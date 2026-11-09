@@ -26,9 +26,23 @@ async function confirmDelete() {
 }
 const menu = ref<{ items: MenuItem[]; x: number; y: number } | null>(null)
 const workflowCount = ref<number | null>(null)
+const draggedListID = ref<string | null>(null)
 
 const typeLists = computed(() => library.lists.filter(isDefaultTypeGroup))
 const myLists = computed(() => library.lists.filter((l) => !isDefaultTypeGroup(l) && l.kind !== 'smart'))
+function dropList(targetID: string) {
+  const dragged = draggedListID.value
+  draggedListID.value = null
+  if (!dragged || dragged === targetID) return
+  const ids = library.lists.map((list) => list.id)
+  const from = ids.indexOf(dragged), to = ids.indexOf(targetID)
+  if (from < 0 || to < 0) return
+  ids.splice(from, 1)
+  const insertion = from < to ? to - 1 : to
+  ids.splice(Math.max(0, Math.min(insertion, ids.length)), 0, dragged)
+  void run(reorderLists(ids))
+}
+
 
 onMounted(async () => {
   try { workflowCount.value = (await loadWorkflows()).length } catch { workflowCount.value = null }
@@ -104,7 +118,8 @@ watch(() => library.lists, (lists) => {
         v-for="list in typeLists" :key="list.id" type="button" class="tab"
         :class="{ on: selected === list.id, empty: library.counts[list.id] === 0 && selected !== list.id }"
         :aria-current="selected === list.id || undefined"
-        @click="selected = list.id" @contextmenu="openListMenu($event, list)"
+        draggable="true" @click="selected = list.id" @contextmenu="openListMenu($event, list)"
+        @dragstart="draggedListID = list.id" @dragover.prevent @drop.prevent="dropList(list.id)"
       >
         <span class="glyph"><Icon :name="symbolIcon(list)" :size="14" /></span>
         <span class="name">{{ list.name }}</span>
@@ -117,7 +132,8 @@ watch(() => library.lists, (lists) => {
         v-for="list in myLists" :key="list.id" type="button" class="tab"
         :class="{ on: selected === list.id, empty: library.counts[list.id] === 0 && selected !== list.id }"
         :aria-current="selected === list.id || undefined"
-        @click="selected = list.id" @contextmenu="openListMenu($event, list)"
+        draggable="true" @click="selected = list.id" @contextmenu="openListMenu($event, list)"
+        @dragstart="draggedListID = list.id" @dragover.prevent @drop.prevent="dropList(list.id)"
       >
         <span class="glyph"><Icon :name="symbolIcon(list)" :size="14" /></span>
         <span class="name">{{ list.name }}</span>

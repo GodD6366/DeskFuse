@@ -36,6 +36,10 @@ struct ClipboardLibraryTabs: View {
                             tab("全部", id: nil, count: library.counts["all"])
                             ForEach(library.lists) { list in
                                 tab(list.name, id: list.id, count: library.counts[list.id])
+                                    .draggable(list.id)
+                                    .dropDestination(for: String.self) { values, _ in
+                                        reorder(dragged: values.first, onto: list.id)
+                                    }
                                     .contextMenu {
                                         Button("重命名…") { editing = list }
                                         Button("向前移动") { move(list, by: -1) }.disabled(library.lists.first?.id == list.id)
@@ -74,6 +78,10 @@ struct ClipboardLibraryTabs: View {
 
     private func verticalList(_ list: ClipboardLibraryList) -> some View {
         verticalTab(list.name, id: list.id, symbol: symbol(for: list), count: library.counts[list.id])
+            .draggable(list.id)
+            .dropDestination(for: String.self) { values, _ in
+                reorder(dragged: values.first, onto: list.id)
+            }
             .contextMenu {
                 if list.kind != "smart" { Button("重命名…") { editing = list } }
                 Button("向前移动") { move(list, by: -1) }.disabled(library.lists.first?.id == list.id)
@@ -166,6 +174,19 @@ struct ClipboardLibraryTabs: View {
         guard let index = ids.firstIndex(of: list.id), ids.indices.contains(index + step) else { return }
         ids.swapAt(index, index + step)
         library.perform(["op": "reorder", "ids": ids])
+    }
+
+    /// Drop reorders only persisted lists; the implicit “全部” tab has no ID and stays first.
+    @discardableResult
+    private func reorder(dragged: String?, onto target: String) -> Bool {
+        guard let dragged, dragged != target else { return false }
+        var ids = library.lists.map(\.id)
+        guard let from = ids.firstIndex(of: dragged), let to = ids.firstIndex(of: target) else { return false }
+        ids.remove(at: from)
+        let insertion = from < to ? to - 1 : to
+        ids.insert(dragged, at: max(0, min(insertion, ids.count)))
+        library.perform(["op": "reorder", "ids": ids])
+        return true
     }
 }
 
