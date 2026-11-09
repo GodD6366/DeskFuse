@@ -34,6 +34,7 @@ struct MenuBarClipboardView: View {
     @State private var preparationToken: String?
     @State private var session = UUID()
     @State private var panelActive = false
+    @State private var lastPanelEndedAt: Date?
     @State private var fileAvailability: [UInt64: Bool] = [:]
     @State private var panel = MenuBarPanelHandle()
     @State private var previewing = false
@@ -674,6 +675,12 @@ struct MenuBarClipboardView: View {
     }
 
     private func beginSession() {
+        if let ended = lastPanelEndedAt, Date().timeIntervalSince(ended) >= 10 * 60 {
+            query = ""
+            debouncedSearch = ""
+            source = nil
+            listID = nil
+        }
         presentationOrder = []
         keyboardScrollID = nil
         commandHeld = NSEvent.modifierFlags.contains(.command)
@@ -700,6 +707,7 @@ struct MenuBarClipboardView: View {
         dockRevealed = false
         commandHeld = false
         panelActive = false; session = UUID(); copying = false
+        lastPanelEndedAt = Date()
         pageRequest = UUID(); searching = false
         nextCursor = nil
         if pageItems.count > ClipboardPaging.maxLoadedItems {

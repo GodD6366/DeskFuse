@@ -949,6 +949,27 @@ fn snapshot_of(value: &str) -> PasteboardSnapshot {
 }
 
 #[test]
+fn adding_a_titled_item_to_a_manual_list_preserves_its_title() {
+    let library = Library::open().unwrap();
+    library.set_local_device("test".into()).unwrap();
+    library
+        .mutate(r#"{"op":"save_list","list":{"id":"group","name":"group","kind":"manual"},"compact":true}"#)
+        .unwrap();
+    let id = text(&library, "212098104");
+    library
+        .mutate(&json!({"op":"set_item_title","id":id,"title":"YzClaw 龙虾FDE 专用店铺","compact":true}).to_string())
+        .unwrap();
+    library.membership("group", id, true).unwrap();
+    let result: Value = serde_json::from_str(
+        &library
+            .query(r#"{"op":"items","list_id":"group","include_total":false}"#)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["items"][0]["title"], "YzClaw 龙虾FDE 专用店铺");
+}
+
+#[test]
 fn repeating_text_reuses_the_named_archive_without_a_new_row() {
     let library = Library::open().unwrap();
     library.set_local_device("test".into()).unwrap();

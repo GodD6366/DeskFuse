@@ -2568,7 +2568,7 @@ END;").map_err(err)?;
         }
     }
     fn membership(&self, list: &str, id: u64, present: bool) -> Result<()> {
-        let (gid, summary, ordinary, body_hash) = {
+        let (gid, summary, ordinary, body_hash, title) = {
             let db = self.writer()?;
             let manual: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM cl_records WHERE key=?1 AND deleted=0 AND json_extract(value,'$.kind')='manual')",
@@ -2578,7 +2578,7 @@ END;").map_err(err)?;
                 return Err("只能加入手动列表".into());
             }
             db.query_row(
-                "SELECT global_id,summary,ordinary,blob_hash FROM cl_items WHERE id=?1",
+                "SELECT global_id,summary,ordinary,blob_hash,title FROM cl_items WHERE id=?1",
                 [id],
                 |r| {
                     Ok((
@@ -2586,6 +2586,7 @@ END;").map_err(err)?;
                         r.get::<_, String>(1)?,
                         r.get::<_, bool>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
@@ -2631,7 +2632,7 @@ END;").map_err(err)?;
                         vec![
                             (
                                 format!("item:{gid}"),
-                                json!({"id":gid,"summary":summary_value,"blob_hash":hash}),
+                                json!({"id":gid,"summary":summary_value,"blob_hash":hash,"title":title}),
                                 false,
                             ),
                             (
@@ -2655,7 +2656,7 @@ END;").map_err(err)?;
                 vec![
                     (
                         format!("item:{gid}"),
-                        json!({"id":gid,"summary":summary,"blob_hash":hash}),
+                        json!({"id":gid,"summary":summary,"blob_hash":hash,"title":title}),
                         false,
                     ),
                     (

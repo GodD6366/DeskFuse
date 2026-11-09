@@ -4,7 +4,7 @@ import { ArrowUpRight, LayoutGrid, List, MoreHorizontal, Search } from 'lucide-v
 import type { ItemMeta, LibraryCursor, LibraryItem, LibraryList } from '../types/clipboard'
 import {
   deleteItems, deviceNames, errorMessage, library, newList, queryPage, refreshCounts, refreshState,
-  renameItem, wantPayload,
+  renameItem, reorderLists, wantPayload,
 } from './clipboard/library'
 import HistoryRow from './clipboard/HistoryRow.vue'
 import PanelCard from './clipboard/PanelCard.vue'
@@ -45,6 +45,8 @@ const searchBox = ref<HTMLInputElement | null>(null)
 const rowsBox = ref<HTMLElement | null>(null)
 const showCopyProgress = ref(false)
 let generation = 0, disposed = false, cursor: LibraryCursor | null = null
+let lastPanelShownAt = 0
+let draggedListID: string | null = null
 let nextOffset: number | null = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let libraryTimer: ReturnType<typeof setInterval> | undefined
@@ -400,6 +402,19 @@ function selectList(id: string | null) {
   void loadPage(false)
 }
 
+function dropList(targetID: string) {
+  const dragged = draggedListID
+  draggedListID = null
+  if (!dragged || dragged === targetID) return
+  const ids = library.lists.map((list) => list.id)
+  const from = ids.indexOf(dragged), to = ids.indexOf(targetID)
+  if (from < 0 || to < 0) return
+  ids.splice(from, 1)
+  const insertion = from < to ? to - 1 : to
+  ids.splice(Math.max(0, Math.min(insertion, ids.length)), 0, dragged)
+  void reorderLists(ids).catch((e) => { error.value = errorMessage(e) })
+}
+
 function clearFilters() {
   search.value = ''
   source.value = null
@@ -517,6 +532,14 @@ function onScroll() {
 }
 
 function onPanelShown() {
+  const now = Date.now()
+  if (lastPanelShownAt > 0 && now - lastPanelShownAt >= 10 * 60 * 1000) {
+    clearTimeout(searchTimer)
+    search.value = ''
+    source.value = null
+    listID.value = null
+  }
+  lastPanelShownAt = now
   closePreview()
   dismissQuickLook()
   selectedID.value = null
@@ -601,7 +624,8 @@ function setDisplayMode(mode: 'list' | 'grid') {
         <button type="button" role="tab" :aria-selected="listID === null" :class="{ active: listID === null }" @click="selectList(null)">
           全部<small v-if="library.counts['all']">{{ library.counts['all'] }}</small>
         </button>
-        <button v-for="list in lists" :key="list.id" type="button" role="tab" :aria-selected="listID === list.id" :class="{ active: listID === list.id }" @click="selectList(list.id)">
+        <button v-for="list in lists" :key="list.id" type="button" role="tab" draggable="true" :aria-selected="listID === list.id" :class="{ active: listID === list.id }"
+                @click="selectList(list.id)" @dragstart="draggedListID = list.id" @dragover.prevent @drop.prevent="dropList(list.id)">
           {{ list.name }}<small v-if="library.counts[list.id]">{{ library.counts[list.id] }}</small>
         </button>
       </div>
