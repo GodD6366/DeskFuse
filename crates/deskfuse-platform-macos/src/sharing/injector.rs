@@ -1003,6 +1003,17 @@ impl NativeInjector {
                     return Err(PlatformError::InputInjectionFailed);
                 }
                 let point = CGPoint::new(display.frame_x + x, display.frame_y + y);
+                // Remote application button packets include a position anchor.
+                // An unchanged anchor before button-up must not become a drag:
+                // only an actual position change should emit MouseDragged.
+                if display.id.0 == "remote-application"
+                    && self.positioned
+                    && !self.buttons.is_empty()
+                    && point.x == self.position.x
+                    && point.y == self.position.y
+                {
+                    return Ok(());
+                }
                 let delta_x = if self.positioned {
                     point.x - self.position.x
                 } else {
@@ -2085,6 +2096,64 @@ mod tests {
             .unwrap();
         // 采纳了真实光标就会走到 -798，未采纳才停在 -799。
         assert_eq!((n.position.x, n.position.y), (-799.0, 100.0));
+    }
+    #[test]
+    fn remote_click_position_anchors_do_not_generate_a_drag() {
+        let mut n = NativeInjector::new().unwrap();
+        let mut d = display();
+        d.id = "remote-application".into();
+        let point = SharedInputEvent::Motion { x: 100.0, y: 200.0 };
+        for event in [
+            point.clone(),
+            SharedInputEvent::Button {
+                button: 0,
+                pressed: true,
+            },
+            point,
+            SharedInputEvent::Button {
+                button: 0,
+                pressed: false,
+            },
+        ] {
+            n.inject(&d, &event).unwrap();
+        }
+        let types: Vec<_> = n
+            .posted
+            .borrow()
+            .iter()
+            .map(|event| event.get_type() as u32)
+            .collect();
+        assert_eq!(
+            types,
+            [
+                CGEventType::MouseMoved as u32,
+                CGEventType::LeftMouseDown as u32,
+                CGEventType::LeftMouseUp as u32,
+            ]
+        );
+        n.inject(
+            &d,
+            &SharedInputEvent::Button {
+                button: 0,
+                pressed: true,
+            },
+        )
+        .unwrap();
+        n.inject(&d, &SharedInputEvent::Motion { x: 101.0, y: 201.0 })
+            .unwrap();
+        assert_eq!(
+            n.posted.borrow().last().unwrap().get_type() as u32,
+            CGEventType::LeftMouseDragged as u32
+        );
+        n.inject(
+            &d,
+            &SharedInputEvent::Button {
+                button: 0,
+                pressed: false,
+            },
+        )
+        .unwrap();
+        assert!(n.buttons.is_empty());
     }
     #[test]
     fn native_mouse_coordinates_drag_double_click_and_side_button_ledger() {
