@@ -98,7 +98,13 @@ impl ErrorSummary {
         }
     }
 
-    fn observe(&self, created: Instant, local: SocketAddr, error: &io::Error) {
+    fn observe(
+        &self,
+        created: Instant,
+        local: SocketAddr,
+        remote: Option<SocketAddr>,
+        error: &io::Error,
+    ) {
         let total = self.total.fetch_add(1, Ordering::Relaxed) + 1;
         let pending = self.pending.fetch_add(1, Ordering::Relaxed) + 1;
         let now = created.elapsed().as_secs();
@@ -118,7 +124,7 @@ impl ErrorSummary {
             self.event,
             local,
             format!(
-                "errno={:?} kind={:?} error={error} count={pending} total={total} socket_age_secs={now}",
+                "remote={remote:?} errno={:?} kind={:?} error={error} count={pending} total={total} socket_age_secs={now}",
                 error.raw_os_error(),
                 error.kind(),
             ),
@@ -141,8 +147,9 @@ static SEND_HEALTH: Mutex<BTreeMap<SocketAddr, Weak<SendHealth>>> = Mutex::new(B
 ///
 /// That is a local verdict, not a silent peer. A long-lived process can get it
 /// for every *new* socket while its older sockets, and other processes, still
-/// reach the same address (macOS local-network/NECP policy is evaluated per
-/// process). The process only recovers once it is relaunched.
+/// reach the same address. macOS local-network/NECP policy can contribute to
+/// this, but this signal alone does not identify the denying policy or prove
+/// that a process relaunch will repair it.
 pub(crate) fn send_refused_locally(local: SocketAddr) -> bool {
     SEND_HEALTH
         .lock()
@@ -316,7 +323,12 @@ impl quinn::AsyncUdpSocket for InputUdpSocket {
                 if error.kind() == io::ErrorKind::HostUnreachable {
                     self.health.unreachable.fetch_add(1, Ordering::Relaxed);
                 }
-                self.send_errors.observe(self.created, self.local, &error);
+                self.send_errors.observe(
+                    self.created,
+                    self.local,
+                    Some(transmit.destination),
+                    &error,
+                );
                 Ok(())
             }
         }
@@ -335,7 +347,9 @@ impl quinn::AsyncUdpSocket for InputUdpSocket {
             }) {
                 Ok(count) => return Poll::Ready(Ok(count)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) => self.recv_errors.observe(self.created, self.local, &error),
+                Err(error) => self
+                    .recv_errors
+                    .observe(self.created, self.local, None, &error),
             }
         }
     }

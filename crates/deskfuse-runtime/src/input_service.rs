@@ -341,45 +341,48 @@ mod build_identity_tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    fn input_peer_view(connection: deskfuse_core::ConnectionState) -> crate::SnapshotView {
+        use crate::{NetworkSnapshot, SnapshotView};
+        use deskfuse_core::{
+            Capabilities, DeviceId, Endpoint, LivenessState, PeerSnapshot, RouteCandidate,
+            RouteHealth, RouteSource, TrustState,
+        };
+        let route = RouteCandidate::new(
+            Endpoint::new("10.0.0.2", 42424).unwrap(),
+            RouteSource::Mdns,
+            RouteHealth::Healthy,
+            Capabilities::INPUT_SHARING,
+        );
+        let selected = Some(route.id);
+        SnapshotView {
+            snapshot: NetworkSnapshot::new(
+                1,
+                DeviceId::from_public_key([1; 32]).unwrap(),
+                vec![
+                    PeerSnapshot::new(
+                        DeviceId::from_public_key([2; 32]).unwrap(),
+                        "office",
+                        [2; 32],
+                        LivenessState::Online,
+                        TrustState::Trusted,
+                        connection,
+                        vec![route],
+                        selected,
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap(),
+            discovered_peers: vec![],
+            device_network: Default::default(),
+        }
+    }
+
     #[test]
     fn refused_input_sends_restart_service_only_when_control_reaches_the_same_address() {
         use super::*;
-        use crate::{NetworkSnapshot, SnapshotView};
-        use deskfuse_core::{
-            Capabilities, ConnectionState, DeviceId, Endpoint, LivenessState, PeerSnapshot,
-            RouteCandidate, RouteHealth, RouteSource, TrustState,
-        };
-        let view = |connection| {
-            let route = RouteCandidate::new(
-                Endpoint::new("10.0.0.2", 42424).unwrap(),
-                RouteSource::Mdns,
-                RouteHealth::Healthy,
-                Capabilities::INPUT_SHARING,
-            );
-            let selected = Some(route.id);
-            SnapshotView {
-                snapshot: NetworkSnapshot::new(
-                    1,
-                    DeviceId::from_public_key([1; 32]).unwrap(),
-                    vec![
-                        PeerSnapshot::new(
-                            DeviceId::from_public_key([2; 32]).unwrap(),
-                            "office",
-                            [2; 32],
-                            LivenessState::Online,
-                            TrustState::Trusted,
-                            connection,
-                            vec![route],
-                            selected,
-                        )
-                        .unwrap(),
-                    ],
-                )
-                .unwrap(),
-                discovered_peers: vec![],
-                device_network: Default::default(),
-            }
-        };
+        use deskfuse_core::ConnectionState;
+        let view = input_peer_view;
         let control = ServiceControl::default();
         let connected = view(ConnectionState::Connected);
         assert_eq!(
@@ -423,6 +426,170 @@ mod build_identity_tests {
             send_recovery_check(&control, &connected).decision,
             "restart"
         );
+    }
+
+    #[test]
+    fn manual_retry_targets_refused_peer_even_while_control_reconnects() {
+        use super::*;
+        let mut view = input_peer_view(deskfuse_core::ConnectionState::Connecting);
+        let peer_id = view.snapshot.peers[0].id;
+        view.snapshot.peers[0].selected_route = None;
+        let control = ServiceControl::default();
+        let command = RuntimeCommand::RestartInputActivation { peer_id };
+        assert!(manual_process_recovery_reason(&control, &view, &command).is_none());
+        control.status.lock().unwrap().locally_refused_hosts = vec!["10.0.0.9".parse().unwrap()];
+        assert!(manual_process_recovery_reason(&control, &view, &command).is_none());
+        control.status.lock().unwrap().locally_refused_hosts = vec!["10.0.0.2".parse().unwrap()];
+        assert_eq!(
+            manual_process_recovery_reason(&control, &view, &command),
+            Some("manual_local_send_recovery")
+        );
+        assert!(
+            manual_process_recovery_reason(
+                &control,
+                &view,
+                &RuntimeCommand::RestartInputActivation {
+                    peer_id: DeviceId::from_public_key([3; 32]).unwrap(),
+                },
+            )
+            .is_none()
+        );
+        assert!(
+            manual_process_recovery_reason(&control, &view, &RuntimeCommand::RefreshInputNetwork,)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_retry_replaces_running_refused_service_during_cooldown() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let control = ServiceControl::default();
+        *control.send_recovery_at.lock().unwrap() = Some(std::time::Instant::now());
+        let mut view = input_peer_view(deskfuse_core::ConnectionState::Connecting);
+        let peer_id = view.snapshot.peers[0].id;
+        view.snapshot.peers[0].selected_route = None;
+        let template = ServiceSnapshot {
+            generation: 0,
+            native: NativeStatus {
+                running: true,
+                locally_refused_hosts: vec!["10.0.0.2".parse().unwrap()],
+                ..Default::default()
+            },
+            input: InputSharingSnapshot::default(),
+            diagnostics: String::new(),
+            quality: Default::default(),
+            last_command: 0,
+        };
+        fs::write(
+            dir.join("status.json"),
+            serde_json::to_vec(&template).unwrap(),
+        )
+        .unwrap();
+        // A real child with the production framing/lifetime channels, but no
+        // native input, network access, identity changes or OS permissions.
+        let helper = dir.join("helper");
+        fs::write(
+            &helper,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, select, struct
+root = pathlib.Path(__file__).parent
+def frame():
+    head = os.read(0, 4)
+    if len(head) != 4:
+        raise SystemExit(0)
+    count = struct.unpack('>I', head)[0]
+    data = b''
+    while len(data) < count:
+        chunk = os.read(0, count - len(data))
+        if not chunk:
+            raise SystemExit(0)
+        data += chunk
+    return json.loads(data)
+bootstrap = frame()['Bootstrap']
+status = json.loads((root / 'status.json').read_text())
+status['generation'] = bootstrap['generation']
+status['native']['pid'] = os.getpid()
+data = json.dumps(status).encode()
+os.write(1, struct.pack('>I', len(data)) + data)
+while True:
+    ready, _, _ = select.select([0, 2], [], [])
+    if 2 in ready:
+        signal = os.read(2, 1)
+        if not signal or signal == b'Q':
+            break
+    if 0 in ready:
+        message = frame()
+        with (root / 'commands.jsonl').open('a') as out:
+            out.write(json.dumps({'pid': os.getpid(), 'message': message}) + '\n')
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        let (commands, command_rx) = mpsc::channel(8);
+        let (snapshots, _) = watch::channel(InputSharingSnapshot::default());
+        let (_network, network) = watch::channel(view);
+        let store = Arc::new(crate::MemoryRuntimeStore::default());
+        let settings = store.get_input_sharing_settings().unwrap();
+        let (events, _) = broadcast::channel(16);
+        let supervisor = tokio::spawn(run_host(
+            ServiceOptions {
+                executable: helper,
+                identity_path: dir.join("unused-identity"),
+            },
+            "test".into(),
+            control.clone(),
+            command_rx,
+            snapshots,
+            network,
+            store.clone(),
+            events,
+        ));
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let old_pid = loop {
+                let pid = control.status.lock().unwrap().pid;
+                if pid != 0 {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            commands
+                .send(RuntimeCommand::RestartInputActivation { peer_id })
+                .await
+                .unwrap();
+            loop {
+                let received = fs::read_to_string(dir.join("commands.jsonl")).unwrap_or_default();
+                if let Some(line) = received.lines().next() {
+                    let command: serde_json::Value = serde_json::from_str(line).unwrap();
+                    let new_pid = command["pid"].as_u64().unwrap() as u32;
+                    assert_ne!(old_pid, new_pid, "retry must reach a replacement process");
+                    assert_eq!(received.lines().count(), 1, "replay exactly once");
+                    let replay: HostMessage =
+                        serde_json::from_value(command["message"].clone()).unwrap();
+                    assert!(matches!(replay, HostMessage::Command {
+                        value: RuntimeCommand::RestartInputActivation { peer_id: target }, ..
+                    } if target == peer_id));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        commands.send(RuntimeCommand::Shutdown).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), supervisor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.is_ok(),
+            "manual retry did not bypass recovery cooldown"
+        );
+        assert_eq!(store.get_input_sharing_settings().unwrap(), settings);
+        let evidence = control.diagnostics_json_lines();
+        assert!(evidence.contains("manual_local_send_recovery"));
+        assert!(evidence.contains("\"bypassed_send_cooldown\":true"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -684,6 +851,41 @@ fn process_recovery_required(control: &ServiceControl) -> bool {
         .is_ok_and(|status| status.observer_recovery_required)
 }
 
+/// A user retry must reach the owner of a persistently failing socket, not
+/// merely create another activation in that same process. Do not require a
+/// currently selected control route: the UI reconnects control first, which
+/// can temporarily put it back into Connecting and clear its selection.
+fn manual_process_recovery_reason(
+    control: &ServiceControl,
+    view: &SnapshotView,
+    command: &RuntimeCommand,
+) -> Option<&'static str> {
+    let status = control.status.lock().unwrap_or_else(|e| e.into_inner());
+    match command {
+        RuntimeCommand::RefreshNativeObserver if status.observer_recovery_required => {
+            Some("manual_observer_recovery")
+        }
+        RuntimeCommand::RefreshNativeObserver if !status.locally_refused_hosts.is_empty() => {
+            Some("manual_local_send_recovery")
+        }
+        RuntimeCommand::RestartInputActivation { peer_id }
+            if view.snapshot.peers.iter().any(|peer| {
+                peer.id == *peer_id
+                    && peer.routes.iter().any(|route| {
+                        route
+                            .endpoint
+                            .host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| status.locally_refused_hosts.contains(&ip))
+                    })
+            }) =>
+        {
+            Some("manual_local_send_recovery")
+        }
+        _ => None,
+    }
+}
+
 #[derive(PartialEq, Serialize)]
 struct RecoveryControlRoute {
     peer: DeviceId,
@@ -708,9 +910,9 @@ struct SendRecoveryCheck {
 ///
 /// Refusal alone is ambiguous: a fresh socket to an absent on-link host also
 /// gets `EHOSTUNREACH` once ARP gives up. A live control session to the same
-/// IP proves the peer is there, so the refusal belongs to the input process
-/// (macOS evaluates local-network policy per process and a long-lived one can
-/// stay denied until relaunched). At most one restart
+/// IP establishes reachability from the host, making an isolated input-service
+/// restart reasonable. It does not identify the OS routing/security policy
+/// responsible for the refusal or guarantee that a relaunch fixes it. At most one restart
 /// per interval: if a fresh process is refused too, the status reason tells
 /// the user instead of looping.
 fn send_recovery_check(control: &ServiceControl, view: &SnapshotView) -> SendRecoveryCheck {
@@ -849,6 +1051,7 @@ pub(super) async fn run_host(
             &mut pending,
         )
         .await;
+        let manual_restart = matches!(result, Ok(ProcessStop::ManualRestart));
         *control.sequence.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         *control.urgent.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *control.remote.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -894,6 +1097,12 @@ pub(super) async fn run_host(
             link.reason = Some("独立输入进程已停止".into());
         }
         snapshots.send_replace(unavailable);
+        if manual_restart {
+            // A user-requested replacement is not a crash. Relaunch now instead
+            // of inheriting the supervisor's consecutive-failure backoff.
+            attempts = 0;
+            continue;
+        }
         if error.is_none() {
             break;
         }
@@ -920,6 +1129,12 @@ pub(super) async fn run_host(
         }
     }
 }
+
+enum ProcessStop {
+    Shutdown,
+    ManualRestart,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_process(
     options: &ServiceOptions,
@@ -933,7 +1148,7 @@ async fn run_process(
     events: &broadcast::Sender<RuntimeEvent>,
     mut authority: Authority,
     pending: &mut std::collections::VecDeque<RuntimeCommand>,
-) -> Result<(), String> {
+) -> Result<ProcessStop, String> {
     let (mut command, child_command) = UnixStream::pair().map_err(|e| e.to_string())?;
     let (mut status, child_status) = UnixStream::pair().map_err(|e| e.to_string())?;
     let (urgent, child_urgent) = UnixStream::pair().map_err(|e| e.to_string())?;
@@ -1068,12 +1283,33 @@ async fn run_process(
                     control.signal(b'Q');
                     let deadline = std::time::Instant::now() + Duration::from_secs(1);
                     while std::time::Instant::now() < deadline {
-                        if process.0.try_wait().map_err(|e|e.to_string())?.is_some() { return Ok(()); }
+                        if process.0.try_wait().map_err(|e|e.to_string())?.is_some() { return Ok(ProcessStop::Shutdown); }
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    return Ok(());
+                    return Ok(ProcessStop::Shutdown);
                 }
                 Some(value) if host_command_allowed(&value) => {
+                    let recovery = manual_process_recovery_reason(control, &network.borrow(), &value);
+                    if let Some(reason) = recovery {
+                        control.record_recovery("restart_requested", generation, process.0.id(), serde_json::json!({
+                            "reason": reason,
+                            "command": value,
+                            "bypassed_send_cooldown": true,
+                        }));
+                        // Replay the requested activation/observer action only in
+                        // the replacement process. Manual recovery bypasses an
+                        // existing cooldown, but still bounds subsequent automatic
+                        // restarts if the replacement is refused too.
+                        pending.push_back(value);
+                        *control.send_recovery_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+                        control.signal(b'Q');
+                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            if process.0.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        return Ok(ProcessStop::ManualRestart);
+                    }
                     if let RuntimeCommand::ObserveWifiEnvironment { ssid } = &value {
                         if last_ssid.as_ref().is_some_and(|previous| previous != ssid) {
                             // Coalesce transient readings while DHCP and interfaces
@@ -1090,7 +1326,7 @@ async fn run_process(
                 _ => {},
             },
             changed = network.changed() => {
-                if changed.is_err() { control.signal(b'Q'); return Ok(()); }
+                if changed.is_err() { control.signal(b'Q'); return Ok(ProcessStop::Shutdown); }
                 let next = Authority::from_view(&network.borrow_and_update());
                 if next != authority {
                     authority = next; revision += 1;
