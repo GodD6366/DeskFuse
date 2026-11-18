@@ -174,6 +174,9 @@ if [[ "$SIGNING_KIND" == "developer-id" ]]; then
 else
   echo "notarization: skipped (requires Developer ID Application)"
 fi
+# Probe key access before the multi-minute build: a locked session or keychain
+# otherwise fails at the bundle stage with only errSecInternalComponent.
+deskfuse_verify_signing_access
 if [[ "${DESKFUSE_REQUIRE_NOTARIZE:-0}" == "1" ]]; then
   if [[ "$SIGNING_KIND" != "developer-id" ]]; then
     echo "error: DESKFUSE_REQUIRE_NOTARIZE=1 requires a Developer ID Application identity" >&2

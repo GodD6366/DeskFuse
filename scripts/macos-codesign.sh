@@ -50,6 +50,51 @@ deskfuse_codesign() {
   "${cmd[@]}"
 }
 
+# A locked Mac session or a locked login keychain makes every codesign call
+# fail with errSecInternalComponent, because the private key needs an interactive
+# keychain approval. That used to surface only after the native build, as a bare
+# "packaging failed in stage bundle" line. Probe once and name the real cause.
+deskfuse_verify_signing_access() {
+  if [[ "${CODESIGN_IDENTITY}" == "-" || "${DESKFUSE_SKIP_SIGNING_PREFLIGHT:-0}" == "1" ]]; then
+    return 0
+  fi
+  local probe_dir probe reason hint ioreg_dump keychain_state
+  probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/deskfuse-signing-probe.XXXXXX")" || return 1
+  probe="$probe_dir/probe"
+  # Any unsigned Mach-O proves key access; a copy keeps build outputs untouched.
+  if ! cp /usr/bin/true "$probe" 2>/dev/null; then
+    rm -rf "$probe_dir"
+    return 1
+  fi
+  if codesign --force --strict --timestamp=none --sign "$CODESIGN_IDENTITY" "$probe" 2>"$probe_dir/stderr"; then
+    rm -rf "$probe_dir"
+    return 0
+  fi
+  reason="$(grep -E 'errSec|error|not allowed' "$probe_dir/stderr" | tail -n 1 | sed 's/^[^:]*: //')"
+  if [[ -z "$reason" ]]; then
+    reason="$(tail -n 1 "$probe_dir/stderr")"
+  fi
+  rm -rf "$probe_dir"
+  # Capture full output instead of piping into grep -q: pipefail would otherwise
+  # turn a matching pipeline into a failure via the writer's SIGPIPE.
+  ioreg_dump="$(ioreg -n Root -d1 -a 2>/dev/null | tr -d ' \n\t' || true)"
+  keychain_state="$(security show-keychain-info 2>&1 || true)"
+  if [[ "$ioreg_dump" == *"<key>CGSSessionScreenIsLocked</key><true/>"* ]]; then
+    hint="the macOS session is screen-locked, so the keychain cannot ask for approval; unlock the Mac and re-run"
+  elif [[ "$keychain_state" == *"User interaction is not allowed"* ]]; then
+    hint="the login keychain is locked; run 'security unlock-keychain ~/Library/Keychains/login.keychain-db' in a terminal and enter your login password"
+  else
+    hint="the private key needs a keychain approval that cannot be shown; sign once by hand and choose Always Allow, or import a keychain prepared with 'security set-key-partition-list' (scripts/import-developer-id.sh)"
+  fi
+  {
+    echo "error: cannot sign with ${CODESIGN_IDENTITY} (${SIGNING_KIND:-unknown signing kind})"
+    echo "  codesign: $reason"
+    echo "  cause: $hint"
+    echo "  Skip this preflight with DESKFUSE_SKIP_SIGNING_PREFLIGHT=1."
+  } >&2
+  return 1
+}
+
 deskfuse_write_signing_status() {
   local directory="$1"
   local notarized="${2:-false}"

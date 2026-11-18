@@ -17,6 +17,9 @@ APP_BINARY="$MACOS_DIR/$BINARY_NAME"
 cd "$ROOT_DIR"
 source "$ROOT_DIR/resources/microphone/compatibility.sh" "$ROOT_DIR/config/previous-installation.json"
 source "$ROOT_DIR/scripts/codesign-identity.sh"
+source "$ROOT_DIR/scripts/macos-codesign.sh"
+deskfuse_resolve_signing_kind
+deskfuse_verify_signing_access
 "$ROOT_DIR/scripts/generate-assets.sh"
 "$ROOT_DIR/scripts/build-native-macos.sh" debug
 
