@@ -11,14 +11,17 @@ let package = Package(
         .executable(name: "deskfuse-quic-channels-poc", targets: ["QUICChannelsPoC"]),
         .executable(name: "deskfuse-tcp-mux-poc", targets: ["TCPMuxPoC"]),
         .executable(name: "deskfuse-clipboard-poc", targets: ["ClipboardPoC"]),
+        .executable(name: "deskfuse-history-poc", targets: ["HistoryPoC"]),
     ],
     targets: [
-        .target(name: "DeskFuseCore", path: "DeskFuseCore"),
+        .systemLibrary(name: "CSQLite", path: "CSQLite", pkgConfig: "sqlite3"),
+        .target(name: "DeskFuseCore", dependencies: ["CSQLite"], path: "DeskFuseCore"),
         .executableTarget(name: "InputPoC", dependencies: ["DeskFuseCore"], path: "Tests/InputPoC"),
         .executableTarget(name: "NetworkPoC", dependencies: ["DeskFuseCore"], path: "Tests/NetworkPoC"),
         .executableTarget(name: "QUICChannelsPoC", dependencies: ["DeskFuseCore"], path: "Tests/QUICChannelsPoC"),
         .executableTarget(name: "TCPMuxPoC", dependencies: ["DeskFuseCore"], path: "Tests/TCPMuxPoC"),
         .executableTarget(name: "ClipboardPoC", dependencies: ["DeskFuseCore"], path: "Tests/ClipboardPoC"),
+        .executableTarget(name: "HistoryPoC", dependencies: ["DeskFuseCore"], path: "Tests/HistoryPoC"),
         .testTarget(name: "DeskFuseCoreTests", dependencies: ["DeskFuseCore"], path: "Tests/DeskFuseCoreTests"),
     ],
     swiftLanguageModes: [.v6]
