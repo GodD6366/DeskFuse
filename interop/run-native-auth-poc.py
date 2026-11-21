@@ -20,6 +20,7 @@ def main() -> int:
     parser.add_argument("--tcp-mux", action="store_true", help="also verify real TLS multiplexing, flow control, cancellation and FIN")
     parser.add_argument("--control", action="store_true", help="also verify bounded Control messages, mutual Ready, heartbeat and rejection on real TCP mTLS")
     parser.add_argument("--input-platform", action="store_true", help="also construct real CGEvents on the dedicated input thread; no posting or capture")
+    parser.add_argument("--input-delivery", action="store_true", help="with --app, post marked keyboard events ONLY to the same test App process and observe its local queue")
     parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
     parser.add_argument("--history", action="store_true", help="also verify WAL/FTS, 10000 history rows, 2000 PNGs, reopen and provider integration")
     parser.add_argument("--app", action="store_true", help="also build an isolated native development .app and verify its real UI/runtime")
@@ -27,6 +28,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.resources and not args.app:
         parser.error("--resources requires --app")
+    if args.input_delivery and not args.app:
+        parser.error("--input-delivery requires --app")
     stamp = datetime.now(timezone.utc)
     output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -153,6 +156,17 @@ def main() -> int:
             assert "Vision.framework" in (output / "ocr-worker-linked-libraries.txt").read_text()
             for image in ["history-light.png", "history-dark-narrow.png", "history-error.png", "history-ocr.png"]:
                 assert (output / image).stat().st_size > 1000
+            if args.input_delivery:
+                run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--input-delivery-check"], "input-delivery-report.json", "input-delivery-runtime.log")
+                delivery = json.loads((output / "input-delivery-report.json").read_text())
+                assert delivery["passed"] and delivery["osEventsPosted"] and len(delivery["trials"]) == 3
+                assert {trial["scenario"] for trial in delivery["trials"]} == {"disconnected", "idleExpiry", "ownerStopped"}
+                assert all(delivery[key] is False for key in ["globalHIDPostingPerformed", "globalInputCaptured", "cursorEventsPosted",
+                                                              "permissionPrompted", "usedGeneralPasteboard", "usedV1Data", "keychainWritten", "networkStarted"])
+                for trial in delivery["trials"]:
+                    assert all(trial[key] for key in ["passed", "keyDownObserved", "keyUpObserved", "modifierDownObserved", "modifierUpObserved",
+                                                      "orderedPressAndRelease", "revocationObserved", "executorStopped"])
+                    assert trial["targetScope"] == "current-process-keyboard-only" and trial["terminalFailure"] == "none"
             if args.resources:
                 run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--resource-check"], "resource-report.json", "resource-runtime.log", timeout=780)
                 resources = json.loads((output / "resource-report.json").read_text())
@@ -169,7 +183,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 129 if args.input_platform else 122 if args.app else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 130 if args.input_delivery else 129 if args.input_platform else 122 if args.app else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -179,8 +193,10 @@ def main() -> int:
             "unit_tests": test_count, "test_suites": suite_count,
             "input_scenarios": 6, "network_trials": len(network),
             "protocol_frozen": False, "keychain_persistence_exercised": False,
-            "os_input_injection_performed": False, "quic_datagram_exercised": args.quic_channels,
+            "os_input_injection_performed": args.input_delivery, "quic_datagram_exercised": args.quic_channels,
             "native_input_thread_and_CGEvent_construction_exercised": args.input_platform,
+            "own_process_keyboard_delivery_exercised": args.input_delivery,
+            "global_HID_delivery_verified": False,
             "multiple_active_probe_streams_tested": args.quic_channels, "cross_machine_or_windows_interop": False,
             "tcp_multiplexing_exercised": args.tcp_mux,
             "tcp_mutual_ready_and_control_exercised": args.control,

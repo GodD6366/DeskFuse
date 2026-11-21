@@ -1,0 +1,138 @@
+{
+  "cursorEventsPosted" : false,
+  "globalHIDPostingPerformed" : false,
+  "globalInputCaptured" : false,
+  "keychainWritten" : false,
+  "networkStarted" : false,
+  "osEventsPosted" : true,
+  "passed" : true,
+  "permissionPrompted" : false,
+  "scope" : "own-process-native-keyboard-delivery",
+  "trials" : [
+    {
+      "cursorEventsPosted" : false,
+      "events" : [
+        {
+          "keycode" : 56,
+          "shift" : true,
+          "type" : 12
+        },
+        {
+          "keycode" : 0,
+          "shift" : true,
+          "type" : 10
+        },
+        {
+          "keycode" : 0,
+          "shift" : true,
+          "type" : 11
+        },
+        {
+          "keycode" : 56,
+          "shift" : false,
+          "type" : 12
+        }
+      ],
+      "executorStopped" : true,
+      "globalHIDPostingPerformed" : false,
+      "globalInputCaptured" : false,
+      "keyDownObserved" : true,
+      "keyUpObserved" : true,
+      "modifierDownObserved" : true,
+      "modifierUpObserved" : true,
+      "orderedPressAndRelease" : true,
+      "osEventsPosted" : true,
+      "passed" : true,
+      "permissionPrompted" : false,
+      "revocationObserved" : true,
+      "scenario" : "disconnected",
+      "targetPID" : 5490,
+      "targetScope" : "current-process-keyboard-only",
+      "terminalFailure" : "none"
+    },
+    {
+      "cursorEventsPosted" : false,
+      "events" : [
+        {
+          "keycode" : 56,
+          "shift" : true,
+          "type" : 12
+        },
+        {
+          "keycode" : 0,
+          "shift" : true,
+          "type" : 10
+        },
+        {
+          "keycode" : 0,
+          "shift" : true,
+          "type" : 11
+        },
+        {
+          "keycode" : 56,
+          "shift" : false,
+          "type" : 12
+        }
+      ],
+      "executorStopped" : true,
+      "globalHIDPostingPerformed" : false,
+      "globalInputCaptured" : false,
+      "keyDownObserved" : true,
+      "keyUpObserved" : true,
+      "modifierDownObserved" : true,
+      "modifierUpObserved" : true,
+      "orderedPressAndRelease" : true,
+      "osEventsPosted" : true,
+      "passed" : true,
+      "permissionPrompted" : false,
+      "revocationObserved" : true,
+      "scenario" : "idleExpiry",
+      "targetPID" : 5490,
+      "targetScope" : "current-process-keyboard-only",
+      "terminalFailure" : "none"
+    },
+    {
+      "cursorEventsPosted" : false,
+      "events" : [
+        {
+          "keycode" : 56,
+          "shift" : true,
+          "type" : 12
+        },
+        {
+          "keycode" : 0,
+          "shift" : true,
+          "type" : 10
+        },
+        {
+          "keycode" : 0,
+          "shift" : true,
+          "type" : 11
+        },
+        {
+          "keycode" : 56,
+          "shift" : false,
+          "type" : 12
+        }
+      ],
+      "executorStopped" : true,
+      "globalHIDPostingPerformed" : false,
+      "globalInputCaptured" : false,
+      "keyDownObserved" : true,
+      "keyUpObserved" : true,
+      "modifierDownObserved" : true,
+      "modifierUpObserved" : true,
+      "orderedPressAndRelease" : true,
+      "osEventsPosted" : true,
+      "passed" : true,
+      "permissionPrompted" : false,
+      "revocationObserved" : true,
+      "scenario" : "ownerStopped",
+      "targetPID" : 5490,
+      "targetScope" : "current-process-keyboard-only",
+      "terminalFailure" : "none"
+    }
+  ],
+  "usedGeneralPasteboard" : false,
+  "usedV1Data" : false
+}

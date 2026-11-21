@@ -15,7 +15,7 @@ git diff --check
 
 ## 检查范围
 
-[summary.json](summary.json)：129项测试、9个suite，原输入故障模型、12项mTLS、QUIC多流/Datagram、TCP复用/Control双Ready、provider、10,000条历史和真实App/helper自检均通过。[input-platform-report.json](input-platform-report.json)是release模式的真实CGEvent构造与独立线程探针：
+[summary.json](summary.json)：129项测试、10个suite，原输入故障模型、12项mTLS、QUIC多流/Datagram、TCP复用/Control双Ready、provider、10,000条历史和真实App/helper自检均通过。[input-platform-report.json](input-platform-report.json)是release模式的真实CGEvent构造与独立线程探针：
 
 | 场景 | 结果 |
 |---|---|

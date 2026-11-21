@@ -20,8 +20,9 @@
 - 本地 OCR/资源阶段：独立串行 Vision、图片像素与文字预算、schema 1→2、独立派生 FTS、原内容保持、识别文字复制；117 个测试和真实 .app 动作/渲染通过。首次/5 张批量 OCR 各测 30s/5min，20 次窗口对象释放，网络持续 Ready/心跳。**候选性能未通过**：关窗空闲 30s RSS 122.8MiB；首次 OCR 后 5min physical footprint 222.7MiB，不能以 RSS 回落至29.6MiB宣称内存达标。
 - 按需 OCR worker 阶段：同bundle单请求helper、匿名有界IPC、30s watchdog/取消kill+wait、自终止、无内容测量；主App不再直接链接Vision，122项测试和统一回归通过。首次OCR后5min主Appfootprint为51.4MiB，6个worker全部reap，但活跃worker退出前footprint约242MiB；空闲30s RSS仍123.9MiB，候选门禁未通过。保留按需资源回收方向，不声称总系统/活跃峰值已验收。
 - 输入执行阶段：真实专用Thread拥有model/sink，128条命令+有界遥测、单调timer、溢出/失败终止与独立紧急释放；物理HID映射、modifier/拖动/滚动精度和完整CGEvent批次构造。129项测试和四项release探针通过；默认不post、不捕获，OS投递/真实按键释放仍未验证。
+- 当前进程投递阶段：显式开发自检固定postToPid(getpid())，仅键盘，AppKit只消费本marker事件；主动断连、150ms自然TTL、owner停止三条路径均实际收到Shift下/A下/A上/Shift上。130项测试和统一回归通过；无全局HID/光标/其他应用投递，无全局捕获或权限提示，尚不等同物理状态/双机验收。
 
-这里的“释放”指模型输出或CGEvent对象构造，尚未验证OS sink的实际投递效果。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
+“释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
 ## Phase 0A 门禁
 
@@ -29,7 +30,7 @@
 |---|---|---|
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流与控制消息重组/双 Ready 已验证；跨栈未完成** | 冻结后的业务 schema、QUIC 业务/双连接、双 Mac + 最小 Windows MsQuic 端、各类业务流授权与路由、接口/Link-Local/Bulk 负载 |
 | 配对 | **身份/状态/本地事务模型与证书拒绝已验证** | 网络消息与原生 UI 闭环、真实带外核验、双机中断/断电恢复、持久 Keychain/Secure Enclave 与续证互操作 |
-| 输入 | **模型、专用线程/队列与CGEvent构造已验证；真实投递未完成** | 真实捕获/目标投递、权限/应用矩阵、强杀/热切、双Target仲裁、两机故障与延迟/吞吐 |
+| 输入 | **模型、专用线程/队列、CGEvent与自有App键盘投递已验证** | 全局捕获/HID投递、其他应用、权限矩阵、强杀/热切、双Target仲裁、两机故障与延迟/吞吐 |
 | 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已验证** | 真正网络下载/合并、流式大对象及整库磁盘预算、general pasteboard 应用矩阵、提供者强杀/断电、Windows 最小窗口壳、OCR 大规模准确率/资源方案、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
 | 原生资源基线 | **已有原位/按需 OCR helper 对照；候选预算未通过** | helper回收后主Appfootprint约51–56MiB，空闲30s RSS仍123.9MiB。继续窗口/框架冷启、CPU/能耗/音频/文件负载、活跃worker峰值/同时总成本 |
@@ -56,12 +57,14 @@ TCP 控制会话阶段已提交 `71b6d2a`；117 项统一回归、真实本地 V
 
 按需OCR阶段已提交`8741d57`；最新129项统一回归和原生输入线程/事件构造证据见 [输入执行证据](evidence/2026-11-22-input-execution/README.md)。OSsink尚未连接App/网络，不把事件对象构造当作真实目标投递。
 
+输入执行阶段已提交`473fb8b`；最新130项回归和自有App三条键盘释放的OS→AppKit回执见 [本机投递证据](evidence/2026-11-22-local-keyboard-delivery/README.md)。目标固定当前测试进程，仍未接远端授权或全局输入。
+
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
 ## 下一开发批次
 
 1. 原生网络最小端：在当前有界 TCP Control 基础上继续完整业务路由/授权、QUIC 业务和双连接；建立最小 Windows C++23/MsQuic 互操作端。在 native App 中接入当前身份/配对/Ready 模型，不把单端 Network `.ready` 当业务授权。
-2. 在已有专用线程/有界队列/CGEvent构造基础上，验证自有测试窗口的真实投递，再接捕获与授权路由；权限撤回、强杀、热切和两机故障继续独立留证。
+2. 在已有自有App键盘投递基础上接全局捕获/受控HID与网络授权路由；权限撤回、其他应用、强杀、热切和两机故障继续独立留证。
 3. 并行于上述开发逐项加入剪贴板、HID++、资源及音频/Windows 系统边界 PoC；“未开始”必须保留到有可运行程序和原始结果。
 
 只有 Phase 0A 架构门禁通过，才进入 Phase 0B 建立 `spec/`、规范二进制/schema/状态序列和两端黄金向量。单机模型通过不提前解锁 Phase 1 或发布。

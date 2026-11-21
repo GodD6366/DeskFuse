@@ -1,6 +1,6 @@
 # 原生输入执行线程与事件构造
 
-Phase 0A 开发实现。已有单Target输入模型，当前增加专用执行线程和CGEvent构造/提交sink；网络租约、全局捕获、跨屏拓扑/单位及实机投递仍未接通。默认PoC只构造事件，不注入、不读用户输入、不请求辅助功能。
+Phase 0A 开发实现。已有单Target输入模型、专用执行线程和CGEvent构造/提交sink；另有显式开启的当前进程键盘投递探针。网络租约、全局捕获、跨屏拓扑/单位及双机投递仍未接通。默认PoC只构造事件，不注入、不读用户输入、不请求辅助功能。
 
 ## 执行所有权
 
@@ -27,3 +27,13 @@ PointDelta是整数，不能直接写小数；连续滚动同时使用16.16字�
 单元测试核对真实CGEvent字段、物理keycode、modifier flags、拖动/夹取坐标、连续滚动精度/余数fence及unsupported整批不污染状态。专用线程用独立sink日志检查idle TTL、队列溢出、部分sink失败、主动断连的释放和终止，线程日志确认同一个执行线程。
 
 `deskfuse-input-platform-poc` 在release模式运行真实CGEvent构造sink，分别检查idle expiry、disconnect、queue overflow、unsupported key。它只创建对象并读取字段，明确记录`osEventsPosted=false`、`globalInputCaptured=false`、`realTargetDeliveryVerified=false`。实际本地投递、AX权限撤回、强杀远端、EventTap故障、HID映射矩阵、网络集成和双机延迟/吞吐仍是下一门禁。
+
+## 当前进程的真实键盘投递探针
+
+开发App显式`--input-delivery-check`（统一脚本`--app --input-delivery`）使用`localProcessKeyboardProbe`目的地，固定`CGEvent.postToPid(getpid())`。仅post键盘/flagsChanged；Enter anchor仍构造但不post，motion/button/scroll在preflight前拒绝，所以没有光标或全局HID操作，也没有任意目标PID入口。
+
+AppKit local monitor只记录带本探针marker的事件并返回nil，阻止它们进入文本框/菜单动作；未标记事件原样返回、不记录。没有global monitor/EventTap，不采集用户输入。自检使用临时私有历史目录、命名pasteboard、内存身份，不写Keychain、不启动网络或访问v1。
+
+探针从同一专用线程post Shift下/A下，再分别由主动disconnected、150ms自然TTL、owner停止触发释放。原生App事件队列需按序收到`flagsChanged(56,shift=true)`、`keyDown(0)`、`keyUp(0)`、`flagsChanged(56,shift=false)`，并核对对应模型撤权和线程停止；每场景最多记录32个合成事件。权限只做非提示式preflight，缺少权限明确失败，不提示、不降级为伪造回执。
+
+这证明本机自有App的OS→AppKit队列投递/释放，不证明全局HID、真实硬件状态、其他应用、权限撤回后的释放、远端强杀或双机网络。Release字段构造、当前进程队列回执与物理键释放仍是三个不同结论。
