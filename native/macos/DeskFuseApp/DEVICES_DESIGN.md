@@ -17,6 +17,13 @@ wrap by groups rather than truncating identity. Semantic colors and native
 system Chinese typography follow the history window. No custom theme, motion,
 fake connection indicator or unsupported input/data action is shown.
 
+Saved peers expose a separate main-session wait/connect path with its own port.
+Only mutual Ready plus a current trust-file check shows Connected; preparation,
+waiting, TLS/application verification and closed are separate states. Closing a
+window stops unestablished main attempts but preserves an active runtime session.
+Explicit disconnect and local unpair stop it first. The UI has no fake keyboard,
+clipboard or transfer success indicators while those capabilities are absent.
+
 The persistent list means trust is saved locally. It does not say a device is
 online or a session is Ready. Local completion explicitly requires completion
 on the peer; main session authorization stays separate. Unpair is a clearly
@@ -26,7 +33,8 @@ claims to delete the other computer's trust record.
 
 Closing this window immediately stops pairing listeners/channels and then awaits
 the state owner's cleanup. Pending preparation is fenced so it cannot start
-listening after close. Exiting the App also awaits identity/preparation cleanup.
+listening after close. Exiting the App also awaits identity/preparation cleanup
+and stops main connections. Diagnostics/feedback stay fixed at the window bottom.
 No Keychain operation or trust fsync runs synchronously in a UI callback.
 
 Diagnostics/feedback are reachable from every state, and technical errors stay

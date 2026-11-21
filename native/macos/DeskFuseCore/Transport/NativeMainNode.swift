@@ -1,0 +1,198 @@
+import Foundation
+import Network
+
+public enum MainConnectionPhase: String, Sendable { case prepared, waiting, connecting, checkingTrust, active, closed }
+public struct MainConnectionSnapshot: Equatable, Sendable {
+    public let phase: MainConnectionPhase
+    public let peer: DeviceID
+    public let listeningPort: UInt16?
+    public let binding: ControlBinding?
+    public let reason: String?
+}
+
+private final class MainAdmission: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = false
+    private var stopped = false
+    private var period: UInt64 = 0
+    private var count = 0
+    func reserve() -> Bool {
+        lock.withLock {
+            let now = NativePairingClock.milliseconds
+            if now - period >= 60_000 { period = now; count = 0 }
+            guard !stopped, !active, count < 16 else { return false }
+            count += 1; active = true; return true
+        }
+    }
+    func close() { lock.withLock { stopped = true } }
+}
+
+/// One locally selected trusted peer and one main connection. It never treats
+/// pairing completion, TLS.ready or one Ready as business readiness. The UI
+/// owns this object independently of its window and must stop it before unpair.
+@MainActor
+public final class NativeMainNode {
+    public var onSnapshot: @MainActor (MainConnectionSnapshot) -> Void = { _ in }
+    public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
+    public var onClosed: @MainActor (String) -> Void = { _ in }
+    public private(set) var snapshot: MainConnectionSnapshot
+    public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
+    public var isStopped: Bool { snapshot.phase == .closed }
+    public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
+    public private(set) var authenticatedSockets = 0
+    private let identity: NativeIdentity
+    private let trust: TrustedPeer
+    private let directory: URL
+    private let options: ControlSessionOptions
+    private let admission = MainAdmission()
+    private var listener: NWListener?
+    private var socket: NativeControlPeer?
+    private var timer: Task<Void, Never>?
+    private var checking: Task<Void, Never>?
+    private var listening: CheckedContinuation<UInt16, any Error>?
+    private var finalPongs = 0
+    private var started = false
+    private var pendingProbes: [Data] = []
+    private var pendingProbeBytes = 0
+
+    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions) {
+        self.identity = identity; self.trust = trust; self.directory = directory; self.options = options
+        snapshot = MainConnectionSnapshot(phase: .prepared, peer: trust.deviceID, listeningPort: nil, binding: nil, reason: nil)
+    }
+    /// A stale device list cannot authorize opening a socket. Read the current
+    /// committed record, including context, before constructing the owner.
+    public static func open(identity: NativeIdentity, peer: DeviceID, directory: URL,
+                            options: ControlSessionOptions = .init(capabilities: [.heartbeat])) async throws -> NativeMainNode {
+        guard identity.deviceID != peer,
+              let record = try await PeerTrustAdministration.list(directory: directory).first(where: { $0.deviceID == peer }) else { throw PairingError.incomplete }
+        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options)
+    }
+    public func startAccepting(bindHost: NWEndpoint.Host? = nil) async throws -> UInt16 {
+        guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
+        started = true
+        publish(.waiting)
+        startTimer()
+        return try await withCheckedThrowingContinuation { waiter in
+            listening = waiter
+            do {
+                let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+                if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: .any) }
+                let listener = try NWListener(using: parameters)
+                self.listener = listener
+                let admission = admission
+                listener.newConnectionHandler = { [weak self, admission] connection in
+                    guard admission.reserve() else { connection.cancel(); return }
+                    Task { @MainActor in
+                        guard let self, !self.isStopped, self.socket == nil else { connection.cancel(); return }
+                        self.attach(connection, role: .server)
+                    }
+                }
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    let port = listener?.port?.rawValue
+                    Task { @MainActor in
+                        guard let self, !self.isStopped else { return }
+                        if case .ready = state, let port {
+                            self.publish(.waiting, port: port)
+                            let waiter = self.listening; self.listening = nil; waiter?.resume(returning: port)
+                        } else if case let .failed(error) = state { self.close(reason: "listen:\(error)") }
+                    }
+                }
+                listener.start(queue: DispatchQueue(label: "cc.godd.deskfuse.v2.trusted-main-listener"))
+            } catch { close(reason: "listen:\(error)") }
+        }
+    }
+    public func connect(host: NWEndpoint.Host, port: UInt16) throws {
+        guard !started, !isStopped, port > 0, let port = NWEndpoint.Port(rawValue: port) else { throw ControlProtocolError.unexpectedMessage }
+        started = true
+        publish(.connecting)
+        let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+        attach(NWConnection(host: host, port: port, using: parameters), role: .client)
+        startTimer()
+    }
+    /// Probe capability is opt-in for tests; the default product owner advertises
+    /// heartbeat only. Each explicit send rechecks trust after suspension.
+    public func sendDeliveryProbe(_ bytes: Data) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendDeliveryProbe(bytes)
+    }
+    public func refreshTrust() async {
+        guard !isStopped else { return }
+        do { try await validateTrust() }
+        catch { close(reason: "trust-invalidated:\(error)") }
+    }
+    /// Revocation happens synchronously BEFORE callback/persistence. Pending
+    /// sockets cannot resume after a subsequent actor/file read finishes.
+    public func close(reason: String = "local-disconnected") {
+        guard !isStopped else { return }
+        admission.close()
+        timer?.cancel(); timer = nil
+        checking?.cancel(); checking = nil
+        listener?.cancel(); listener = nil
+        let peer = socket
+        pendingProbes.removeAll(); pendingProbeBytes = 0
+        finalPongs = peer?.receivedPongs ?? finalPongs
+        publish(.closed, reason: reason)
+        peer?.close(reason: reason)
+        let waiter = listening; listening = nil; waiter?.resume(throwing: ControlProtocolError.closed)
+        onClosed(reason)
+    }
+    private func attach(_ connection: NWConnection, role: TCPMuxRole) {
+        do {
+            let peer = try NativeControlPeer(connection: connection, role: role, local: identity.deviceID, trust: trust, options: options)
+            socket = peer
+            peer.onActive = { [weak self, weak peer] in
+                guard let self, !self.isStopped, self.socket === peer else { return }
+                self.authenticatedSockets += 1
+                self.listener?.cancel(); self.listener = nil
+                self.admission.close()
+                self.publish(.checkingTrust)
+                self.checking = Task { [weak self, weak peer] in
+                    guard let self else { return }
+                    do {
+                        try await self.validateTrust()
+                        guard !Task.isCancelled, !self.isStopped, self.socket === peer, peer?.isActive == true else { return }
+                        self.publish(.active, binding: peer?.binding)
+                        let queued = self.pendingProbes
+                        self.pendingProbes.removeAll(); self.pendingProbeBytes = 0
+                        for bytes in queued {
+                            guard self.isActive else { return }
+                            try self.onDeliveryProbe(bytes)
+                        }
+                    } catch { self.close(reason: "trust-invalidated:\(error)") }
+                }
+            }
+            peer.onDeliveryProbe = { [weak self] bytes in
+                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+                if self.snapshot.phase == .checkingTrust {
+                    guard self.pendingProbes.count < 4, self.pendingProbeBytes + bytes.count <= 256 * 1024 else { throw ControlProtocolError.backpressure }
+                    self.pendingProbes.append(bytes); self.pendingProbeBytes += bytes.count
+                    return
+                }
+                guard self.isActive else { throw ControlProtocolError.notReady }
+                try self.onDeliveryProbe(bytes)
+            }
+            peer.onClosed = { [weak self] reason in self?.close(reason: "transport:\(reason)") }
+            peer.start()
+        } catch { connection.cancel(); close(reason: "attach:\(error)") }
+    }
+    private func validateTrust() async throws {
+        let current = try await PeerTrustAdministration.list(directory: directory).first { $0.deviceID == trust.deviceID }
+        guard current == trust else { close(reason: "trust-record-changed"); throw PairingError.incomplete }
+        guard !isStopped else { throw ControlProtocolError.closed }
+    }
+    private func startTimer() {
+        timer = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, !self.isStopped else { return }
+                await self.refreshTrust()
+            }
+        }
+    }
+    private func publish(_ phase: MainConnectionPhase, port: UInt16? = nil, binding: ControlBinding? = nil, reason: String? = nil) {
+        let next = MainConnectionSnapshot(phase: phase, peer: trust.deviceID, listeningPort: port, binding: binding, reason: reason)
+        if next != snapshot { snapshot = next; onSnapshot(next) }
+    }
+}

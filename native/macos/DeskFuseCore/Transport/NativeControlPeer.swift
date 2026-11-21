@@ -12,6 +12,7 @@ public final class NativeControlPeer {
     /// failure. Consumers must revoke any access they associated with this owner.
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public var isActive: Bool { !isStopped && session?.isActive == true }
+    public var binding: ControlBinding? { session?.binding }
     public private(set) var isStopped = false
     public private(set) var authenticatedPeer: DeviceID?
     public private(set) var peakReassemblyBytes = 0
