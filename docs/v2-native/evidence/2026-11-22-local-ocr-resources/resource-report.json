@@ -1,0 +1,198 @@
+{
+  "batchOCRMilliseconds" : 390,
+  "batchRecognizedImages" : 5,
+  "candidateIdleRSSBytes" : 31457280,
+  "firstOCRContainsExpectedText" : true,
+  "firstOCRMilliseconds" : 292,
+  "idleRSSWithinCandidate" : false,
+  "keychainWritten" : false,
+  "network" : "two-loopback-TCP-control-peers-in-same-process",
+  "networkPongs" : 1224,
+  "networkStillActive" : true,
+  "ocrBatchImages" : 5,
+  "passed" : true,
+  "performanceAccepted" : false,
+  "sampleAPI" : "task_info(TASK_VM_INFO): resident_size and phys_footprint",
+  "samples" : [
+    {
+      "elapsedMilliseconds" : 111,
+      "ownProcessOnly" : true,
+      "phase" : "initial-window-network-sqlite",
+      "physicalFootprintBytes" : 59900912,
+      "residentBytes" : 128368640
+    },
+    {
+      "elapsedMilliseconds" : 30130,
+      "ownProcessOnly" : true,
+      "phase" : "idle-window-closed-30s",
+      "physicalFootprintBytes" : 59884528,
+      "residentBytes" : 128729088
+    },
+    {
+      "elapsedMilliseconds" : 32832,
+      "ownProcessOnly" : true,
+      "phase" : "after-20-window-cycles",
+      "physicalFootprintBytes" : 61539312,
+      "residentBytes" : 130514944
+    },
+    {
+      "elapsedMilliseconds" : 33125,
+      "ownProcessOnly" : true,
+      "phase" : "after-first-ocr",
+      "physicalFootprintBytes" : 283411608,
+      "residentBytes" : 315817984
+    },
+    {
+      "elapsedMilliseconds" : 63125,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-30s",
+      "physicalFootprintBytes" : 241124504,
+      "residentBytes" : 315555840
+    },
+    {
+      "elapsedMilliseconds" : 93126,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-60s",
+      "physicalFootprintBytes" : 241140888,
+      "residentBytes" : 315572224
+    },
+    {
+      "elapsedMilliseconds" : 123138,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-90s",
+      "physicalFootprintBytes" : 241140888,
+      "residentBytes" : 315621376
+    },
+    {
+      "elapsedMilliseconds" : 153125,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-120s",
+      "physicalFootprintBytes" : 241042584,
+      "residentBytes" : 314802176
+    },
+    {
+      "elapsedMilliseconds" : 183130,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-150s",
+      "physicalFootprintBytes" : 241042584,
+      "residentBytes" : 136364032
+    },
+    {
+      "elapsedMilliseconds" : 213138,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-180s",
+      "physicalFootprintBytes" : 241026200,
+      "residentBytes" : 82739200
+    },
+    {
+      "elapsedMilliseconds" : 243139,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-210s",
+      "physicalFootprintBytes" : 233571480,
+      "residentBytes" : 66240512
+    },
+    {
+      "elapsedMilliseconds" : 273133,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-240s",
+      "physicalFootprintBytes" : 233587864,
+      "residentBytes" : 66174976
+    },
+    {
+      "elapsedMilliseconds" : 303139,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-270s",
+      "physicalFootprintBytes" : 233604248,
+      "residentBytes" : 64634880
+    },
+    {
+      "elapsedMilliseconds" : 333130,
+      "ownProcessOnly" : true,
+      "phase" : "first-ocr-window-closed-300s",
+      "physicalFootprintBytes" : 233505944,
+      "residentBytes" : 30998528
+    },
+    {
+      "elapsedMilliseconds" : 333521,
+      "ownProcessOnly" : true,
+      "phase" : "after-batch-ocr",
+      "physicalFootprintBytes" : 281576600,
+      "residentBytes" : 60850176
+    },
+    {
+      "elapsedMilliseconds" : 363545,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-30s",
+      "physicalFootprintBytes" : 230884504,
+      "residentBytes" : 47513600
+    },
+    {
+      "elapsedMilliseconds" : 393543,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-60s",
+      "physicalFootprintBytes" : 230818968,
+      "residentBytes" : 39075840
+    },
+    {
+      "elapsedMilliseconds" : 423541,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-90s",
+      "physicalFootprintBytes" : 230786200,
+      "residentBytes" : 39043072
+    },
+    {
+      "elapsedMilliseconds" : 453526,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-120s",
+      "physicalFootprintBytes" : 230786200,
+      "residentBytes" : 38223872
+    },
+    {
+      "elapsedMilliseconds" : 483528,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-150s",
+      "physicalFootprintBytes" : 230753432,
+      "residentBytes" : 38240256
+    },
+    {
+      "elapsedMilliseconds" : 513536,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-180s",
+      "physicalFootprintBytes" : 230753432,
+      "residentBytes" : 38191104
+    },
+    {
+      "elapsedMilliseconds" : 543536,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-210s",
+      "physicalFootprintBytes" : 230753432,
+      "residentBytes" : 38191104
+    },
+    {
+      "elapsedMilliseconds" : 573543,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-240s",
+      "physicalFootprintBytes" : 230769816,
+      "residentBytes" : 38141952
+    },
+    {
+      "elapsedMilliseconds" : 603528,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-270s",
+      "physicalFootprintBytes" : 230900888,
+      "residentBytes" : 30212096
+    },
+    {
+      "elapsedMilliseconds" : 633522,
+      "ownProcessOnly" : true,
+      "phase" : "batch-ocr-window-closed-300s",
+      "physicalFootprintBytes" : 230900888,
+      "residentBytes" : 30244864
+    }
+  ],
+  "scope" : "single-host-native-app-resource-baseline",
+  "usedGeneralPasteboard" : false,
+  "usedV1Data" : false,
+  "windowCycles" : 20,
+  "windowObjectsReleased" : true
+}

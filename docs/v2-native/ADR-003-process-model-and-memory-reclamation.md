@@ -34,3 +34,9 @@
 ## 验收
 
 UI 高负载、窗口反复创建销毁、OCR 后回落、队列溢出、输入线程异常、App/Agent 强杀、HAL 重启、锁屏与会话切换均需覆盖。基础正确性先达标，再根据 [开发计划](DEVELOPMENT_PLAN.md) 冻结有环境条件的性能门禁。
+
+## Phase 0A 首次原生 App 基线（2026-11-22）
+
+已有真实 AppKit/SwiftUI+SQLite+同进程双 loopback mTLS Control 端点。20 次关窗后的 NSWindow/Controller/Model 弱引用均释放，首次及 5 张批量 Vision OCR 各测至 5min。关窗空闲 30s RSS 为122.8MiB；首次 OCR 后5min RSS为29.6MiB，而 physical footprint仍222.7MiB，批量后5min footprint约220.2MiB。候选空闲预算未通过，不能把系统压缩后的 RSS 当总内存已归还。
+
+原始口径与曲线见 [OCR/资源证据](evidence/2026-11-22-local-ocr-resources/README.md)。这是本机单次进程基线，不含系统服务成本、不含输入/HAL/文件负载，尚未改变默认进程图。下一步按本 ADR 第2节评估按需 OCR helper，明确受控 IPC、私有数据/身份边界、退出/取消/失败回收和主进程+helper总预算，再决定是否采用；窗口/框架冷启本身超预算也要单独分析。

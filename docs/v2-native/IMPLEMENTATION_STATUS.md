@@ -17,6 +17,7 @@
 - 历史/Blob 阶段：SQLite WAL/FTS5 trigram、外部内容寻址文件、历史去重与不可变 Offer 分表、保留承诺/收藏/current/read 保护、有界容量淘汰/拒绝、完整性校验、目录独占锁和孤立文件恢复。94 个测试及 10,000 条/2,000 张真实 PNG 数据集重开、搜索和 provider 集成通过；当前只计 payload 配额，流式大对象及完整磁盘预算仍待完成。
 - 原生历史 App 阶段：真实菜单栏、AppKit/SwiftUI 窗口与独立开发 bundle；手动记录、分页搜索、引用/离线收藏、文本/图片详情、复制、诊断/反馈。窗口会话与 provider 生命周期分离，重启核对 current 保护，启动中退出等待收尾，退出物化未读 promise。98 个测试和真实 .app 自检通过；命名 pasteboard/临时数据、浅色/深色窄窗/错误状态渲染验证，不访问 v1。没有自动采集、网络或输入业务接入。
 - TCP 控制会话阶段：有界 4B 长度前缀重组、探索性 Hello/Ready 编码、方向接收预算、版本/必需能力协商、当前 socket 证书绑定、双 Ready、Ping/Pong 与统一关闭。112 个测试和 7 项真实 mTLS 场景通过，含 1MiB 消息、提前业务/错误绑定/超长/缺失 Ready/未支持流/当前 socket pin 不符拒绝。仅开放投递探针，不是输入、剪贴板或文件授权；尚未接入 App 网络界面和 QUIC 业务。
+- 本地 OCR/资源阶段：独立串行 Vision、图片像素与文字预算、schema 1→2、独立派生 FTS、原内容保持、识别文字复制；117 个测试和真实 .app 动作/渲染通过。首次/5 张批量 OCR 各测 30s/5min，20 次窗口对象释放，网络持续 Ready/心跳。**候选性能未通过**：关窗空闲 30s RSS 122.8MiB；首次 OCR 后 5min physical footprint 222.7MiB，不能以 RSS 回落至29.6MiB宣称内存达标。
 
 这里的“释放”指模型输出 Release 事件，尚未验证 OS sink 的真实效果。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
@@ -27,9 +28,9 @@
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流与控制消息重组/双 Ready 已验证；跨栈未完成** | 冻结后的业务 schema、QUIC 业务/双连接、双 Mac + 最小 Windows MsQuic 端、各类业务流授权与路由、接口/Link-Local/Bulk 负载 |
 | 配对 | **身份/状态/本地事务模型与证书拒绝已验证** | 网络消息与原生 UI 闭环、真实带外核验、双机中断/断电恢复、持久 Keychain/Secure Enclave 与续证互操作 |
 | 输入 | **确定性模型已实现；平台 PoC 未完成** | 真实捕获/注入、专用线程与队列、强杀/权限/热切、双 Target 仲裁、两机故障及延迟/吞吐测量 |
-| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、保护生命周期与开发 App 闭环已验证** | 真正网络下载/合并、流式大对象及整库磁盘预算、general pasteboard 应用矩阵、提供者强杀/断电、Windows 最小窗口壳、OCR、文件物化 |
+| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已验证** | 真正网络下载/合并、流式大对象及整库磁盘预算、general pasteboard 应用矩阵、提供者强杀/断电、Windows 最小窗口壳、OCR 大规模准确率/资源方案、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
-| 原生资源基线 | 未开始 | AppKit+SwiftUI+网络+SQLite，OCR/窗口生命周期、RSS 与 physical footprint |
+| 原生资源基线 | **已有 AppKit/SwiftUI/网络/SQLite/OCR 实测；候选预算未通过** | 空闲 30s RSS 122.8MiB；OCR 后 5min footprint 约220MiB。评估按需 OCR helper/窗口冷启成本，继续 CPU/能耗/音频/文件负载与总进程预算 |
 | 音频系统边界 | 未开始 | HAL 回环/共享内存重启/安装卸载与 VAD 最小安装评估 |
 | Windows 会话权限 | 未开始 | 签名服务/实际 Session 代理、IPC ACL、UIPI/UAC/锁屏、用户/RDP 切换 |
 
@@ -46,6 +47,8 @@
 隔离原生 App 与最新 98 项统一回归见 [原生历史 App 证据](evidence/2026-11-22-native-history-app/README.md)。历史/Blob 阶段已提交 `51375e2`。开发 App 可在仓库 artifacts 下启动，仅用于当前功能评估，尚未通过现用客户端替换门禁。
 
 原生 App 阶段已提交 `13a4302`；最新 112 项统一回归、TCP 控制会话和 App 自检夹具修正见 [控制会话证据](evidence/2026-11-22-control-session/README.md)。自检修正为独立临时目录，避免两个夹具并发创建父子目录时的权限检查竞争；连续 8 次重验通过，未放宽目录校验。
+
+TCP 控制会话阶段已提交 `71b6d2a`；117 项统一回归、真实本地 Vision、窗口释放和完整 30s/5min 内存基线见 [OCR/资源证据](evidence/2026-11-22-local-ocr-resources/README.md)。功能正确性通过，内存候选门禁未通过；两者分开记录。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 

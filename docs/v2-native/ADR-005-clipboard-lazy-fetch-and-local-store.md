@@ -65,3 +65,5 @@ macOS 使用 `NSPasteboardItemDataProvider`，Windows 使用 `SetClipboardData(f
 保留承诺使用进程单调时钟，重复同一 Offer 不续期；重启后保守重新给予完整保留期，不以墙钟跳变提前回收。收藏/current/read 保护独立；来源 Withdraw 撤销读取 token，保留本地历史。只收藏引用不宣称离线，本地全格式校验后才能选择离线收藏。相同内容的过期 alias 有界回收，仍被活跃读取使用的 Offer 保留。
 
 本机 10,000 条含 2,000 张真实 PNG 的数据集，WAL/FTS 搜索、外部文件、重开与历史 provider 回写均通过，见 [历史库证据](evidence/2026-11-22-history-store/README.md)。当前 quota 计数唯一 payload，不含 DB/FTS/WAL 开销；8MiB prepared cache、流式大对象、整库磁盘预算/空间预检、OCR、冷盘、真实强杀/断电和通用应用验收仍未完成，不能把本批热搜索结果视为整个一期验收。
+
+后续本地 OCR 已有可运行实现：对已校验 PNG/TIFF 显式执行 Vision，派生文字按图片 hash 单独存入 schema 2/FTS，搜索去重且不修改原 Offer 或图片字节；原生详情提供独立“复制文字”。真实 Vision 图片识别、schema 1 升级、结果持久化/搜索/清理与原内容保持均已验证。像素/文字/总派生 payload 上限、取消边界及资源测量口径见 [OCR 开发说明](../../native/macos/OCR_POC.md)。这不补足网络拉取、流式大对象、整库磁盘配额或应用矩阵门禁。

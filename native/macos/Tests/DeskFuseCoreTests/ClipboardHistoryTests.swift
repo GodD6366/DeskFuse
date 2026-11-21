@@ -30,6 +30,72 @@ private func prepared(_ snapshot: LocalClipboardSnapshot) throws -> PreparedClip
 
 @Suite("SQLite WAL clipboard history and Blob lifecycle")
 struct ClipboardHistoryTests {
+    @Test func recognizedImageTextIsDerivedSearchableAndPersistent() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try f.store()
+        let image = try LocalClipboardSnapshot(source: historySource, bytes: ["public.png": Data([1, 2, 3]), "public.utf8-plain-text": Data("original sharedterm".utf8)])
+        let id = try await store.store(prepared(image))
+        let hash = try #require(image.offer.representations.first { $0.type == "public.png" }?.sha256)
+        let result = HistoryRecognizedText(imageSHA256: hash, text: "图片文字 sharedterm derived-searchable %_", truncated: false)
+        try await store.recordRecognizedText(result, for: id)
+        #expect(try await store.search("图片").map(\.id) == [id])
+        #expect(try await store.search("derived-searchable").map(\.id) == [id])
+        #expect(try await store.search("sharedterm").map(\.id) == [id])
+        #expect(try await store.search("%_").map(\.id) == [id])
+        #expect(try await store.prepare(id).offer == image.offer)
+        #expect(try await store.prepare(id).cachedBytes == image.bytes)
+        try await store.close()
+        let reopened = try f.store()
+        #expect(try await reopened.recognizedText(id) == result)
+        try await reopened.recordRecognizedText(HistoryRecognizedText(imageSHA256: hash, text: "replacement", truncated: true), for: id)
+        #expect(try await reopened.search("derived-searchable").isEmpty)
+        #expect(try await reopened.search("original").map(\.id) == [id])
+        #expect(try await reopened.search("replacement").map(\.id) == [id])
+        try await reopened.close()
+    }
+
+    @Test func OCRCannotAttachToWrongHashOrUnavailableImageAndIsCollectedWithHistory() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try f.store()
+        let image = try LocalClipboardSnapshot(source: historySource, bytes: ["public.png": Data([1, 2, 3])], retentionMilliseconds: 100)
+        let id = try await store.store(prepared(image))
+        let hash = try #require(image.offer.representations.first?.sha256)
+        await #expect(throws: HistoryError.referenceOnly) {
+            try await store.recordRecognizedText(HistoryRecognizedText(imageSHA256: Data(repeating: 0, count: 32), text: "wrong image", truncated: false), for: id)
+        }
+        await #expect(throws: HistoryError.invalidData) {
+            try await store.recordRecognizedText(HistoryRecognizedText(imageSHA256: hash, text: String(repeating: "字", count: 30_000), truncated: false), for: id)
+        }
+        #expect(try await store.recognizedText(id) == nil)
+        try await store.recordRecognizedText(HistoryRecognizedText(imageSHA256: hash, text: "collected-ocr-token", truncated: false), for: id)
+        f.clock.advance(101)
+        try await store.remove(id)
+        #expect(try await store.search("collected-ocr-token").isEmpty)
+        try await store.close()
+    }
+
+    @Test func schemaOneMigrationPreservesOriginalHistoryAndAddsEmptyOCRIndex() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try f.store()
+        let value = try snapshot("existing schema one history")
+        let id = try await store.store(prepared(value))
+        try await store.close()
+        let legacy = try HistorySQLite(f.directory.appendingPathComponent("history.sqlite").path)
+        try legacy.execute("DROP TABLE history_ocr")
+        try legacy.execute("DROP TABLE history_ocr_fts")
+        try legacy.execute("PRAGMA user_version=1")
+        legacy.close()
+        let reopened = try f.store()
+        #expect(try await reopened.diagnostics().schemaVersion == 2)
+        #expect(try await reopened.search("existing").map(\.id) == [id])
+        #expect(try await reopened.prepare(id).cachedBytes == value.bytes)
+        #expect(try await reopened.recognizedText(id) == nil)
+        try await reopened.close()
+    }
+
     @Test func persistenceFTSAndExternalBlobReopen() async throws {
         let f = HistoryFixture()
         defer { f.remove() }
