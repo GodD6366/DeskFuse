@@ -1,20 +1,25 @@
 # DeskFuse v2 macOS 开发入口
 
-当前为 **Phase 0A 输入确定性模型**，最低声明 macOS 15 / Swift 6；尚不是可安装客户端。包没有第三方依赖，不链接 v1 Rust、Go、WebView、FFI 或旧 App。v1 原目录、构建和发行入口保留。
+当前为 **Phase 0A 身份/配对模型、原生网络与输入 PoC**，最低声明 macOS 15 / Swift 6；尚不是可安装客户端。包没有第三方依赖，不链接 v1 Rust、Go、WebView、FFI 或旧 App。v1 原目录、构建和发行入口保留。
 
 ```bash
 swift test --package-path native/macos
 swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-input-poc.sh
+./interop/run-native-auth-poc.py
 ```
 
-第三条命令运行测试、release PoC，并将系统/SDK/编译器、源码哈希、原始日志及 JSON 结果保存在 `artifacts/v2-native/`。可以传入一个新的空目录保存证据；已有证据不会被覆盖。PoC 不读取真实输入、不发送 CGEvent、不请求辅助功能权限、不启动监听器。
+第三条命令运行输入测试、release 模型 PoC；第四条另执行 TCP/QUIC 真实 loopback mTLS。系统/SDK/编译器、源码哈希、原始日志及 JSON 结果保存在 `artifacts/v2-native/`；可以传入新目录，已有证据不会被覆盖。两个入口均不读取真实输入、不发送 CGEvent、不请求辅助功能权限。网络 PoC 只在 loopback 临时端口监听，结束时关闭；使用内存软件密钥，不写用户 Keychain，也不操作已安装的 v1 App。
 
 ## 当前代码
 
 - `DeskFuseCore/Input/`：接收端租约、绑定、累计位移/滚动、可靠屏障、最终快照和释放模型。
+- `DeskFuseCore/Identity/`：Security.framework 软件 P-256、短期自签证书、标准 SPKI SHA-256、完整指纹与证书有效性/自签名校验；另提供 v2 专用 Keychain tag 的加载入口，持久 Keychain 路径尚待 App 内实测。
+- `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
+- `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。
 - `Tests/InputPoC/`：可独立执行的报告程序，包含 1,000 个固定种子的丢包/乱序/重复/未来屏障轨迹，以独立事件接收器积分核对结果。
+- `Tests/NetworkPoC/`：本机 TCP/QUIC 的正常双向 pin、两端错误 pin、缺少客户端证书、有效/过期配对窗口；正向检查双方实际 TLS 1.3 和 ALPN，再验证回显。
 
 所有类型目前用于探索草案，不是 Phase 0B 的冻结合同，不应直接用于网络解码或对外发布。暂不创建只有空目录的 App、HAL、Windows 工程或 `spec/`；对应 PoC 开始时加入可运行实现。
 
@@ -23,6 +28,10 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。
 
 状态机由一个输入执行线程同步拥有；返回的 `injections` 是不可交错的有序批次。所有调用结果中的释放事件都必须执行，包括拒绝包、计时器和换代路径。实际 sink 必须在队列满或注入失败时撤权并执行紧急释放，不能把批次中的 KeyUp 静默丢掉。这里尚未连接 OS sink，所以不宣称真实按键已释放。
+
+`NativeTLS` 负责证书层，不能替代 `PeerTrustStore`、配对状态及 `SessionReadiness`。网络适配器必须只在本地开启窗口时创建配对监听器/接受未知 pin，到期关闭监听；配对 ALPN 只路由配对消息。身份撤销后还必须关闭已有连接、撤回输入并取消数据访问。单端 `.ready` 不代表对端已经接受本机证书；loopback 中确实观测到客户端 `.ready` 后服务端仍拒绝客户端证书。
+
+配对的 `verifyLocally`/`cancelLocally` 只连接本地用户操作；远端 Confirm/Cancel/Complete 使用带 context、已认证身份及本地 connection ID 的独立入口。持久化写入先同步临时文件，再原子替换并同步目录，写入失败不在内存发布信任；断电耐久性尚需故障实测，不能只以单元测试替代。
 
 适配层必须使用接收端同一个单调时钟，并在无流量时持续调用 `tick`；仅靠来包检查 TTL 无法保护对端强杀。断连、权限/拓扑变化、代理死亡和队列溢出调用撤权入口；路径更换会释放旧状态，新 lease + Enter 才开放输入。
 
