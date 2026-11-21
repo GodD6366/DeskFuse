@@ -5,9 +5,10 @@ public enum PairingError: String, Error, Sendable {
     case invalidContext, windowClosed, expired, clockRegression, identityChanged
     case contextMismatch, wrongConnection, fingerprintMismatch, invalidState, alreadyKnown
     case incomplete, invalidTrustStore, trustConflict, peerLimit, insecureDirectory
+    case trustStoreBusy
 }
 
-public enum PairingRole: Sendable { case initiator, acceptor }
+public enum PairingRole: Equatable, Sendable { case initiator, acceptor }
 
 public struct PairingContext: Equatable, Sendable {
     public let initiator: DeviceID
@@ -60,6 +61,7 @@ public struct PairingCoordinator: Sendable {
     private var lastNow: UInt64 = 0
     private var originalConnection: UUID?
     private var pinnedConnection: UUID?
+    private var trustWasCommitted = false
 
     public init(localID: DeviceID, role: PairingRole) {
         self.localID = localID
@@ -134,6 +136,18 @@ public struct PairingCoordinator: Sendable {
         phase = .pinnedReconnect
     }
 
+    /// Local transport failure, never a wire command. A new pinned connection
+    /// can retry inside the SAME still-live window; old connection receipts no
+    /// longer apply. Durable trust remains durable on the committed endpoint.
+    public mutating func abandonPinnedReconnect(connectionID: UUID, now: UInt64) throws {
+        try checkWindow(now)
+        guard phase == .pinnedReconnect, connectionID == pinnedConnection else { throw PairingError.wrongConnection }
+        pinnedConnection = nil
+        localCompleteSent = false
+        peerComplete = false
+        phase = trustWasCommitted ? .locallyCommitted : .pendingPin
+    }
+
     /// Call only after the transport reports the Complete write was processed.
     public mutating func didSendComplete(contextID: Data, connectionID: UUID, now: UInt64) throws {
         try checkWindow(now)
@@ -153,6 +167,7 @@ public struct PairingCoordinator: Sendable {
         try checkWindow(now)
         guard mayCommitTrust, let context, let peerID else { throw PairingError.incomplete }
         try store.trust(TrustedPeer(deviceID: peerID, pairingContextID: context.id, trustedAt: date))
+        trustWasCommitted = true
         phase = .locallyCommitted
     }
 
@@ -180,6 +195,7 @@ public struct PairingCoordinator: Sendable {
         peerConfirmed = false
         localCompleteSent = false
         peerComplete = false
+        trustWasCommitted = false
         deadline = 0
     }
 

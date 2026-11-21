@@ -10,6 +10,9 @@ public final class NativeTCPPeer {
     public var onTransportReady: @MainActor () throws -> Void = {}
     public var onEvent: @MainActor (TCPMuxEvent) throws -> Void = { _ in }
     public var onWriteProgress: @MainActor () throws -> Void = {}
+    /// Receipt for this exact frame after the socket's contentProcessed. It is
+    /// local write processing, not a peer/application acknowledgement.
+    public var onFrameWritten: @MainActor (TCPFrame) throws -> Void = { _ in }
     /// The application must revoke input/Blob access when this fires.
     public var onFailure: @MainActor (String) -> Void = { _ in }
     public private(set) var isReady = false
@@ -163,7 +166,7 @@ public final class NativeTCPPeer {
                     self.writing = false
                     if let error { self.fail(error) }
                     else {
-                        do { try self.onWriteProgress(); self.pump() } catch { self.fail(error) }
+                        do { try self.onFrameWritten(frame); try self.onWriteProgress(); self.pump() } catch { self.fail(error) }
                     }
                 }
             })
