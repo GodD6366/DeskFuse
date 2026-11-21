@@ -1,0 +1,489 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+public struct HistoryClock: Sendable {
+    public let wallMilliseconds: Int64
+    public let uptimeMilliseconds: UInt64
+    public init(wallMilliseconds: Int64, uptimeMilliseconds: UInt64) {
+        self.wallMilliseconds = wallMilliseconds
+        self.uptimeMilliseconds = uptimeMilliseconds
+    }
+    public static var now: Self {
+        Self(wallMilliseconds: Int64(Date().timeIntervalSince1970 * 1000), uptimeMilliseconds: DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+}
+
+public struct HistoryLimits: Sendable {
+    public let entries: Int
+    public let bytes: Int
+    public init(entries: Int = 5000, bytes: Int = 1_073_741_824) throws {
+        guard entries > 0, entries <= 100_000, bytes > 0, bytes <= 16 * 1_073_741_824 else { throw HistoryError.invalidData }
+        self.entries = entries
+        self.bytes = bytes
+    }
+}
+
+public enum HistoryAvailability: String, Sendable { case local, partial, referenceOnly }
+public enum HistoryFavorite: Sendable { case none, reference, offline }
+public struct HistoryEntry: Sendable {
+    public let id: UUID
+    public let preview: String
+    public let favorite: Bool
+    public let offlineFavorite: Bool
+    public let availability: HistoryAvailability
+    public let lastUsedMilliseconds: Int64
+}
+public struct HistoryStatistics: Codable, Sendable {
+    public let entries: Int
+    public let offers: Int
+    public let blobs: Int
+    public let localBytes: Int
+    public let protectedReferences: Int
+}
+public struct HistoryDiagnostics: Codable, Sendable {
+    public let sqliteVersion: String
+    public let journalMode: String
+    public let foreignKeysEnabled: Bool
+    public let schemaVersion: Int
+}
+
+/// Single-writer SQLite WAL/FTS5 store in a dedicated v2 directory. Offers retain
+/// immutable IDs separately from deduplicated history rows. No v1 migration or
+/// general pasteboard access occurs here. Heavy disk/hash work stays off MainActor.
+public actor ClipboardHistoryStore {
+    private let directoryLease: HistoryDirectoryLease
+    private let db: HistorySQLite
+    private let blobDirectory: URL
+    private let limits: HistoryLimits
+    private let clock: @Sendable () -> HistoryClock
+    private var deadlines: [UUID: UInt64] = [:]
+    private var readers: [UUID: UUID] = [:] // token -> immutable offer ID
+    private var lastUptime: UInt64
+    public private(set) var maintenanceFailure: String?
+    public static let inlineLimit = 64 * 1024
+
+    public init(directory: URL, limits: HistoryLimits = try! HistoryLimits(), clock: @escaping @Sendable () -> HistoryClock = { .now }) throws {
+        try Self.privateDirectory(directory)
+        directoryLease = try HistoryDirectoryLease(directory: directory)
+        blobDirectory = directory.appendingPathComponent("blobs", isDirectory: true)
+        try Self.privateDirectory(blobDirectory)
+        let database = directory.appendingPathComponent("history.sqlite")
+        if FileManager.default.fileExists(atPath: database.path) {
+            let attributes = try FileManager.default.attributesOfItem(atPath: database.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw HistoryError.unsafeDirectory }
+        }
+        db = try HistorySQLite(database.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
+        self.limits = limits
+        self.clock = clock
+        let now = clock()
+        lastUptime = now.uptimeMilliseconds
+        try Self.schema(db)
+        // No old process can still own a live read token in this single-owner
+        // store. Current-clipboard/favorite protections intentionally survive.
+        try db.execute("DELETE FROM protections WHERE kind='read'")
+        for row in try db.rows("SELECT id,retention FROM offers WHERE withdrawn=0") {
+            guard let id = row["id"]?.text.flatMap(UUID.init(uuidString:)), let retention = row["retention"]?.int,
+                  retention > 0, retention <= 600_000, now.uptimeMilliseconds <= UInt64.max - UInt64(retention) else { throw HistoryError.invalidData }
+            // After restart, conservatively grant the full promised retention
+            // again. Wall-clock jumps cannot expire an already promised object.
+            deadlines[id] = now.uptimeMilliseconds + UInt64(retention)
+        }
+        guard try db.rows("PRAGMA quick_check").first?.values.first?.text == "ok" else { throw HistoryError.integrityFailure }
+        try Self.sweepFiles(db: db, directory: blobDirectory)
+    }
+
+    /// Atomically admit metadata/cache and trim only unprotected history. On
+    /// capacity failure the transaction rolls back; new on-disk files are harmless
+    /// orphans collected here or on restart, never a published half-written Blob.
+    @discardableResult
+    public func store(_ prepared: PreparedClipboard) throws -> UUID {
+        let now = try instant()
+        let offer = prepared.offer
+        var uniqueSizes: [Data: Int] = [:]
+        for representation in offer.representations where prepared.cachedBytes[representation.type] != nil {
+            uniqueSizes[representation.sha256] = representation.byteCount
+        }
+        guard uniqueSizes.values.reduce(0, +) <= limits.bytes else { throw HistoryError.protectedCapacity }
+        guard now.uptimeMilliseconds <= UInt64.max - offer.retentionMilliseconds else { throw HistoryError.invalidData }
+        if try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0 {
+            guard try loadOffer(offer.entryID) == offer else { throw HistoryError.immutableConflict }
+        }
+        let oldDeadline = deadlines[offer.entryID]
+        // Protect the incoming promise during eviction, including deduped content.
+        deadlines[offer.entryID] = oldDeadline ?? (now.uptimeMilliseconds + offer.retentionMilliseconds)
+        var requiresReconcile = false
+        do {
+            let historyID = try db.transaction {
+                let hash = offer.contentHash.hex
+                let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text
+                let id = existing ?? UUID().uuidString
+                if existing == nil {
+                    try db.execute("INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite) VALUES(?,?,?,'',0,0)",
+                                   [.text(id), .text(hash), .integer(now.wallMilliseconds)])
+                    try db.execute("INSERT INTO history_fts(id,text) VALUES(?,'')", [.text(id)])
+                } else { try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(id)]) }
+                let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
+                if !alreadyOffered {
+                    if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
+                        try pruneExpiredAliases(now: now.uptimeMilliseconds)
+                        try dropOrphanBlobs()
+                        requiresReconcile = true
+                    }
+                    guard try db.scalar("SELECT COUNT(*) FROM offers") < Int64(limits.entries * 4) else { throw HistoryError.protectedCapacity }
+                    try db.execute("INSERT INTO offers(id,history_id,source,retention,withdrawn) VALUES(?,?,?,?,0)",
+                                   [.text(offer.entryID.uuidString), .text(id), .blob(Data(offer.source.spkiSHA256)), .integer(Int64(offer.retentionMilliseconds))])
+                    for representation in offer.representations {
+                        // A Blob ID cannot silently acquire new bytes or type.
+                        let old = try db.rows("SELECT type,hash,size FROM representations WHERE blob_id=? LIMIT 1", [.text(representation.blobID.uuidString)]).first
+                        if let old {
+                            guard old["type"]?.text == representation.type, old["hash"]?.text == representation.sha256.hex,
+                                  old["size"]?.int == Int64(representation.byteCount) else { throw HistoryError.immutableConflict }
+                        }
+                        try db.execute("INSERT INTO representations(offer_id,type,blob_id,hash,size,inline_offer) VALUES(?,?,?,?,?,?)", [
+                            .text(offer.entryID.uuidString), .text(representation.type), .text(representation.blobID.uuidString),
+                            .text(representation.sha256.hex), .integer(Int64(representation.byteCount)), representation.inlineBytes.map(SQLiteValue.blob) ?? .null,
+                        ])
+                    }
+                }
+                for representation in offer.representations {
+                    if let bytes = prepared.cachedBytes[representation.type] { try saveBlob(representation, bytes: bytes) }
+                }
+                if let text = prepared.cachedBytes["public.utf8-plain-text"].flatMap({ String(data: $0, encoding: .utf8) }) {
+                    let preview = String(text.prefix(16_384))
+                    try db.execute("UPDATE history SET preview=? WHERE id=?", [.text(preview), .text(id)])
+                    try db.execute("UPDATE history_fts SET text=? WHERE id=?", [.text(String(text.prefix(1_048_576))), .text(id)])
+                }
+                requiresReconcile = try trim(excluding: id, now: now.uptimeMilliseconds) || requiresReconcile
+                guard let uuid = UUID(uuidString: id) else { throw HistoryError.invalidData }
+                return uuid
+            }
+            // The DB commit is already durable. A later orphan cleanup failure
+            // must not report a rolled-back admission or revoke its promise.
+            do {
+                if requiresReconcile {
+                    try reconcileDeadlines()
+                    try Self.sweepFiles(db: db, directory: blobDirectory)
+                }
+                maintenanceFailure = nil
+            } catch { maintenanceFailure = String(describing: error) }
+            return historyID
+        } catch {
+            deadlines[offer.entryID] = oldDeadline
+            try? Self.sweepFiles(db: db, directory: blobDirectory)
+            throw error
+        }
+    }
+
+    public func search(_ query: String = "", limit: Int = 100) throws -> [HistoryEntry] {
+        guard query.utf8.count <= 4096, (1...200).contains(limit) else { throw HistoryError.invalidData }
+        let rows: [[String: SQLiteValue]]
+        if query.isEmpty {
+            rows = try db.rows("SELECT * FROM history ORDER BY last_used DESC,id LIMIT ?", [.integer(Int64(limit))])
+        } else if query.count >= 3 {
+            let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            rows = try db.rows("SELECT h.* FROM history h JOIN history_fts f ON f.id=h.id WHERE history_fts MATCH ? ORDER BY h.last_used DESC,h.id LIMIT ?", [.text(phrase), .integer(Int64(limit))])
+        } else {
+            let escaped = query.replacingOccurrences(of: "!", with: "!!").replacingOccurrences(of: "%", with: "!%").replacingOccurrences(of: "_", with: "!_")
+            rows = try db.rows("SELECT * FROM history WHERE preview LIKE ? ESCAPE '!' ORDER BY last_used DESC,id LIMIT ?", [.text("%" + escaped + "%"), .integer(Int64(limit))])
+        }
+        return try rows.map { row in
+            guard let text = row["id"]?.text, let id = UUID(uuidString: text) else { throw HistoryError.invalidData }
+            return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", favorite: row["favorite"]?.int == 1,
+                                offlineFavorite: row["offline_favorite"]?.int == 1, availability: try availability(text),
+                                lastUsedMilliseconds: row["last_used"]?.int ?? 0)
+        }
+    }
+
+    public func favorite(_ id: UUID, mode: HistoryFavorite) throws {
+        try requireHistory(id)
+        if mode == .offline {
+            guard try availability(id.uuidString) == .local else { throw HistoryError.referenceOnly }
+            _ = try prepare(id) // Verify actual bytes, not just cached metadata.
+        }
+        try db.execute("UPDATE history SET favorite=?,offline_favorite=? WHERE id=?", [
+            .integer(mode == .none ? 0 : 1), .integer(mode == .offline ? 1 : 0), .text(id.uuidString),
+        ])
+    }
+
+    /// Persistent current-clipboard protection. The owner releases this when the
+    /// system generation changes; restart must revalidate it, never silently drop it.
+    public func protectCurrent(_ id: UUID) throws -> UUID {
+        try requireHistory(id)
+        guard try db.scalar("SELECT COUNT(*) FROM protections WHERE kind='current'") < 32 else { throw HistoryError.readerLimit }
+        let token = UUID()
+        try db.execute("INSERT INTO protections(token,history_id,kind) VALUES(?,?,'current')", [.text(token.uuidString), .text(id.uuidString)])
+        return token
+    }
+    public func releaseProtection(_ token: UUID) throws { try db.execute("DELETE FROM protections WHERE token=? AND kind='current'", [.text(token.uuidString)]) }
+
+    public func beginOfferRead(_ offerID: UUID) throws -> UUID {
+        let now = try instant()
+        guard readers.count < 128 else { throw HistoryError.readerLimit }
+        guard let row = try db.rows("SELECT history_id,withdrawn FROM offers WHERE id=?", [.text(offerID.uuidString)]).first,
+              let historyID = row["history_id"]?.text else { throw HistoryError.missingEntry }
+        guard row["withdrawn"]?.int == 0 else { throw HistoryError.cancelled }
+        guard (deadlines[offerID] ?? 0) > now.uptimeMilliseconds else { throw HistoryError.expired }
+        let token = UUID()
+        try db.execute("INSERT INTO protections(token,history_id,kind) VALUES(?,?,'read')", [.text(token.uuidString), .text(historyID)])
+        readers[token] = offerID
+        return token
+    }
+    public func read(_ token: UUID, type: String) throws -> Data {
+        guard let offerID = readers[token] else { throw HistoryError.cancelled }
+        return try bytes(offerID, type: type)
+    }
+    public func endRead(_ token: UUID) throws {
+        try db.execute("DELETE FROM protections WHERE token=? AND kind='read'", [.text(token.uuidString)])
+        readers.removeValue(forKey: token)
+    }
+    public func withdraw(_ offerID: UUID) throws {
+        try db.transaction {
+            try db.execute("UPDATE offers SET withdrawn=1 WHERE id=?", [.text(offerID.uuidString)])
+            for token in readers.filter({ $0.value == offerID }).map(\.key) {
+                try db.execute("DELETE FROM protections WHERE token=?", [.text(token.uuidString)])
+            }
+        }
+        readers = readers.filter { $0.value != offerID }
+        deadlines.removeValue(forKey: offerID)
+    }
+
+    /// Local history access remains valid after the remote Offer's retention. A
+    /// network BlobPull must instead use an authorized beginOfferRead token.
+    public func prepare(_ historyID: UUID) throws -> PreparedClipboard {
+        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
+              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        let offer = try loadOffer(id)
+        guard offer.representations.reduce(0, { $0 + $1.byteCount }) <= PreparedClipboard.maximumCacheBytes else { throw ClipboardError.cacheLimit }
+        var cached: [String: Data] = [:]
+        for item in offer.representations { cached[item.type] = try bytes(id, type: item.type) }
+        return try PreparedClipboard(offer: offer, downloaded: cached)
+    }
+
+    public func remove(_ historyID: UUID) throws {
+        try requireHistory(historyID)
+        let now = try instant()
+        guard try !isProtected(historyID.uuidString, now: now.uptimeMilliseconds) else { throw HistoryError.protectedEntry }
+        try db.transaction { try delete(historyID.uuidString); try dropOrphanBlobs() }
+        try Self.sweepFiles(db: db, directory: blobDirectory)
+    }
+    public func collect() throws {
+        let now = try instant()
+        try db.transaction {
+            try pruneExpiredAliases(now: now.uptimeMilliseconds)
+            try dropOrphanBlobs()
+            _ = try trim(excluding: nil, now: now.uptimeMilliseconds)
+            try dropOrphanBlobs()
+        }
+        try Self.sweepFiles(db: db, directory: blobDirectory)
+        try reconcileDeadlines()
+    }
+    public func statistics() throws -> HistoryStatistics {
+        HistoryStatistics(entries: Int(try db.scalar("SELECT COUNT(*) FROM history")), offers: Int(try db.scalar("SELECT COUNT(*) FROM offers")),
+                          blobs: Int(try db.scalar("SELECT COUNT(*) FROM blobs")), localBytes: Int(try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")),
+                          protectedReferences: Int(try db.scalar("SELECT COUNT(*) FROM protections")))
+    }
+    public func diagnostics() throws -> HistoryDiagnostics {
+        HistoryDiagnostics(sqliteVersion: try db.rows("SELECT sqlite_version() AS version").first?["version"]?.text ?? "unknown",
+                           journalMode: try db.rows("PRAGMA journal_mode").first?.values.first?.text ?? "unknown",
+                           foreignKeysEnabled: try db.scalar("PRAGMA foreign_keys") == 1,
+                           schemaVersion: Int(try db.scalar("PRAGMA user_version")))
+    }
+
+    public func close() throws {
+        guard !db.isClosed else { return }
+        defer { db.close(); directoryLease.release(); readers.removeAll(); deadlines.removeAll() }
+        try db.execute("DELETE FROM protections WHERE kind='read'")
+        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    private func loadOffer(_ id: UUID) throws -> ClipboardOffer {
+        guard let row = try db.rows("SELECT * FROM offers WHERE id=?", [.text(id.uuidString)]).first,
+              let source = row["source"]?.bytes, let retention = row["retention"]?.int,
+              retention > 0, retention <= 600_000 else { throw HistoryError.missingEntry }
+        let representations = try db.rows("SELECT * FROM representations WHERE offer_id=? ORDER BY type", [.text(id.uuidString)]).map { row in
+            guard let type = row["type"]?.text, let blob = row["blob_id"]?.text.flatMap(UUID.init(uuidString:)),
+                  let hash = row["hash"]?.text.flatMap(Data.init(hex:)), let size = row["size"]?.int else { throw HistoryError.invalidData }
+            return try ClipboardRepresentation(type: type, blobID: blob, byteCount: Int(size), sha256: hash, inlineBytes: row["inline_offer"]?.bytes)
+        }
+        return try ClipboardOffer(entryID: id, source: DeviceID(spkiSHA256: Array(source)), representations: representations,
+                                  retentionMilliseconds: UInt64(retention))
+    }
+
+    private func bytes(_ offerID: UUID, type: String) throws -> Data {
+        guard let row = try db.rows("SELECT r.hash,r.size,b.inline_data FROM representations r LEFT JOIN blobs b ON b.hash=r.hash WHERE r.offer_id=? AND r.type=?",
+                                    [.text(offerID.uuidString), .text(type)]).first,
+              let hash = row["hash"]?.text, let size = row["size"]?.int else { throw HistoryError.missingEntry }
+        guard size >= 0, size <= PreparedClipboard.maximumCacheBytes else { throw HistoryError.invalidData }
+        let data: Data
+        if let inline = row["inline_data"]?.bytes { data = inline }
+        else {
+            guard size > Self.inlineLimit, hash.count == 64, Data(hex: hash) != nil else { throw HistoryError.missingBlob }
+            let url = blobDirectory.appendingPathComponent(hash)
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                try db.execute("DELETE FROM blobs WHERE hash=?", [.text(hash)])
+                throw HistoryError.missingBlob
+            }
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular, (attributes[.size] as? NSNumber)?.int64Value == size else {
+                try db.execute("DELETE FROM blobs WHERE hash=?", [.text(hash)])
+                throw HistoryError.integrityFailure
+            }
+            data = try Data(contentsOf: url)
+        }
+        guard data.count == size, SHA256.hash(data: data).hex == hash else {
+            try db.execute("DELETE FROM blobs WHERE hash=?", [.text(hash)])
+            throw HistoryError.integrityFailure
+        }
+        return data
+    }
+
+    private func saveBlob(_ metadata: ClipboardRepresentation, bytes: Data) throws {
+        guard bytes.count == metadata.byteCount, Data(SHA256.hash(data: bytes)) == metadata.sha256 else { throw HistoryError.integrityFailure }
+        let hash = metadata.sha256.hex
+        if bytes.count > Self.inlineLimit {
+            let temporary = blobDirectory.appendingPathComponent(".\(UUID()).tmp")
+            let fd = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close(); try? FileManager.default.removeItem(at: temporary) }
+            try handle.write(contentsOf: bytes)
+            try handle.synchronize()
+            try handle.close()
+            let target = blobDirectory.appendingPathComponent(hash)
+            guard rename(temporary.path, target.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let directoryFD = open(blobDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard directoryFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { Darwin.close(directoryFD) }
+            guard fsync(directoryFD) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        try db.execute("INSERT INTO blobs(hash,size,inline_data) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET size=excluded.size,inline_data=excluded.inline_data", [
+            .text(hash), .integer(Int64(bytes.count)), bytes.count <= Self.inlineLimit ? .blob(bytes) : .null,
+        ])
+    }
+
+    private func availability(_ historyID: String) throws -> HistoryAvailability {
+        let counts = try db.rows("SELECT COUNT(*) AS total,SUM(CASE WHEN b.hash IS NOT NULL THEN 1 ELSE 0 END) AS local FROM (SELECT DISTINCT hash FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=?) x LEFT JOIN blobs b ON b.hash=x.hash", [.text(historyID)]).first
+        let total = counts?["total"]?.int ?? 0
+        let local = counts?["local"]?.int ?? 0
+        return local == 0 ? .referenceOnly : local == total ? .local : .partial
+    }
+    private func isProtected(_ id: String, now: UInt64) throws -> Bool {
+        if try db.scalar("SELECT favorite FROM history WHERE id=?", [.text(id)]) == 1 { return true }
+        if try db.scalar("SELECT COUNT(*) FROM protections WHERE history_id=?", [.text(id)]) > 0 { return true }
+        return try db.rows("SELECT id FROM offers WHERE history_id=? AND withdrawn=0", [.text(id)]).contains { row in
+            guard let offer = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { return true }
+            return (deadlines[offer] ?? UInt64.max) > now
+        }
+    }
+    private func trim(excluding incoming: String?, now: UInt64) throws -> Bool {
+        var changed = false
+        while try db.scalar("SELECT COUNT(*) FROM history") > limits.entries || db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs") > limits.bytes {
+            var victim: String?
+            for row in try db.rows("SELECT id FROM history ORDER BY last_used,id") {
+                if let id = row["id"]?.text, id != incoming, try !isProtected(id, now: now) { victim = id; break }
+            }
+            guard let victim else { throw HistoryError.protectedCapacity }
+            try delete(victim)
+            changed = true
+            try dropOrphanBlobs()
+        }
+        return changed
+    }
+    private func pruneExpiredAliases(now: UInt64) throws {
+        let histories = try db.rows("SELECT history_id,COUNT(*) AS count FROM offers GROUP BY history_id HAVING COUNT(*)>1")
+        for history in histories {
+            guard let id = history["history_id"]?.text, var count = history["count"]?.int else { throw HistoryError.invalidData }
+            for row in try db.rows("SELECT id,withdrawn FROM offers WHERE history_id=? ORDER BY id", [.text(id)]) {
+                guard count > 1, let text = row["id"]?.text, let offerID = UUID(uuidString: text),
+                      !readers.values.contains(offerID), row["withdrawn"]?.int == 1 || (deadlines[offerID] ?? UInt64.max) <= now else { continue }
+                try db.execute("DELETE FROM offers WHERE id=?", [.text(text)])
+                count -= 1
+            }
+        }
+    }
+    private func delete(_ id: String) throws {
+        try db.execute("DELETE FROM history_fts WHERE id=?", [.text(id)])
+        try db.execute("DELETE FROM history WHERE id=?", [.text(id)])
+    }
+    private func dropOrphanBlobs() throws { try db.execute("DELETE FROM blobs WHERE hash NOT IN (SELECT hash FROM representations)") }
+    private func reconcileDeadlines() throws {
+        let live = Set(try db.rows("SELECT id FROM offers WHERE withdrawn=0").compactMap { $0["id"]?.text.flatMap(UUID.init(uuidString:)) })
+        deadlines = deadlines.filter { live.contains($0.key) }
+    }
+    private func requireHistory(_ id: UUID) throws {
+        guard try db.scalar("SELECT COUNT(*) FROM history WHERE id=?", [.text(id.uuidString)]) == 1 else { throw HistoryError.missingEntry }
+    }
+    private func instant() throws -> HistoryClock {
+        guard !db.isClosed else { throw HistoryError.cancelled }
+        let now = clock()
+        guard now.uptimeMilliseconds >= lastUptime, now.wallMilliseconds >= 0 else { throw HistoryError.invalidData }
+        lastUptime = now.uptimeMilliseconds
+        return now
+    }
+
+    private static func privateDirectory(_ directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory,
+              ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else { throw HistoryError.unsafeDirectory }
+    }
+    private static func sweepFiles(db: HistorySQLite, directory: URL) throws {
+        let hashes = Set(try db.rows("SELECT hash FROM blobs WHERE inline_data IS NULL").compactMap { $0["hash"]?.text })
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            if !hashes.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
+        }
+    }
+    private static func schema(_ db: HistorySQLite) throws {
+        let version = try db.scalar("PRAGMA user_version")
+        guard version == 0 || version == 1 else { throw HistoryError.invalidData }
+        try db.transaction {
+            try db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,content_hash TEXT UNIQUE NOT NULL,last_used INTEGER NOT NULL,preview TEXT NOT NULL,favorite INTEGER NOT NULL,offline_favorite INTEGER NOT NULL)")
+            try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
+            try db.execute("CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,source BLOB NOT NULL,retention INTEGER NOT NULL,withdrawn INTEGER NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS representations(offer_id TEXT NOT NULL REFERENCES offers(id) ON DELETE CASCADE,type TEXT NOT NULL,blob_id TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,inline_offer BLOB,PRIMARY KEY(offer_id,type))")
+            try db.execute("CREATE INDEX IF NOT EXISTS rep_blob ON representations(blob_id)")
+            try db.execute("CREATE INDEX IF NOT EXISTS rep_hash ON representations(hash)")
+            try db.execute("CREATE INDEX IF NOT EXISTS offers_history ON offers(history_id)")
+            try db.execute("CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY,size INTEGER NOT NULL,inline_data BLOB)")
+            try db.execute("CREATE TABLE IF NOT EXISTS protections(token TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,kind TEXT NOT NULL)")
+            try db.execute("PRAGMA user_version=1")
+        }
+    }
+}
+
+/// Keep recovery/GC single-owner even if another app or test tries this directory.
+/// The OS drops flock on process death; an old lock FILE is not a live owner.
+private final class HistoryDirectoryLease {
+    private var descriptor: Int32
+    init(directory: URL) throws {
+        let descriptor = open(directory.appendingPathComponent("history.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw HistoryError.unsafeDirectory }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { Darwin.close(descriptor); throw HistoryError.alreadyOpen }
+        self.descriptor = descriptor
+    }
+    func release() {
+        guard descriptor >= 0 else { return }
+        flock(descriptor, LOCK_UN)
+        Darwin.close(descriptor)
+        descriptor = -1
+    }
+    deinit { release() }
+}
+
+private extension Sequence where Element == UInt8 {
+    var hex: String { map { String(format: "%02x", $0) }.joined() }
+}
+private extension Data {
+    init?(hex: String) {
+        guard hex.utf8.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        let chars = Array(hex)
+        var bytes: [UInt8] = []
+        for index in stride(from: 0, to: 64, by: 2) {
+            guard let byte = UInt8(String(chars[index...index + 1]), radix: 16) else { return nil }
+            bytes.append(byte)
+        }
+        self.init(bytes)
+    }
+}

@@ -57,3 +57,11 @@ macOS 使用 `NSPasteboardItemDataProvider`，Windows 使用 `SetClipboardData(f
 本批实际跨进程回调运行于主线程。因此当前 macOS 路径选择**回调内只读已验证内存缓存，不等待网络或磁盘**；500ms 仍为待平台/应用矩阵验证的上限，并不为了用满期限而阻塞线程。所有权变化后拒绝旧下载回写。来源保留期只限制未物化内容的可重试性；已校验本地缓存可在来源离线/保留期后继续读取。撤销或取消阻止新的 provider 请求，不能撤回目标应用/AppKit 已经取得的字节。
 
 当前内存 PoC 限制 8MiB/条目、32 种格式，拒绝远端 file URL/文件承诺直接发布；大文件需后续流式 Blob/Transfer 存储与本地文件物化。尚无真实网络下载、SQLite/FTS/OCR、生产 general pasteboard、提供者强杀/Windows 系统回调结果，不据此宣称剪贴板业务完成，详见 [provider 证据](evidence/2026-11-22-clipboard-provider/README.md)。
+
+### 后续历史库实现（2026-11-22，未冻结）
+
+已新增 actor 单写的 SQLite WAL/FTS5 trigram 与外部内容寻址存储（<=64KiB 内联）。历史按规范内容 hash 去重，Offer/各 representation/Blob ID 单独持久化，不因后一次复制改写旧映射。文件先写临时文件并同步、原子 rename 和目录同步，再提交数据库引用；失败回滚，提交前遗留文件由启动恢复/GC 清理。当前目录有独占 flock，不能两个实例同时执行恢复。该路径未做真实断电验收。
+
+保留承诺使用进程单调时钟，重复同一 Offer 不续期；重启后保守重新给予完整保留期，不以墙钟跳变提前回收。收藏/current/read 保护独立；来源 Withdraw 撤销读取 token，保留本地历史。只收藏引用不宣称离线，本地全格式校验后才能选择离线收藏。相同内容的过期 alias 有界回收，仍被活跃读取使用的 Offer 保留。
+
+本机 10,000 条含 2,000 张真实 PNG 的数据集，WAL/FTS 搜索、外部文件、重开与历史 provider 回写均通过，见 [历史库证据](evidence/2026-11-22-history-store/README.md)。当前 quota 计数唯一 payload，不含 DB/FTS/WAL 开销；8MiB prepared cache、流式大对象、整库磁盘预算/空间预检、OCR、冷盘、真实强杀/断电和通用应用验收仍未完成，不能把本批热搜索结果视为整个一期验收。
