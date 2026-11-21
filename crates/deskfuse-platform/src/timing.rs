@@ -127,9 +127,32 @@ impl InputQualityWindow {
 // rather than a few seconds, because a choppy-motion report is exported after
 // the fact and rate-limited stages would otherwise evict the interesting part.
 const CAPACITY: usize = 4096;
-static RECORDS: OnceLock<Mutex<VecDeque<InputTiming>>> = OnceLock::new();
+static RECORDS: OnceLock<Mutex<TimingRecords>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+// One lock keeps sequence allocation and incremental snapshots atomic across
+// both rings. Mouse evidence must survive high-rate motion/media logs.
+const REMOTE_INPUT_CAPACITY: usize = 512;
+#[derive(Default)]
+struct TimingRecords {
+    bulk: VecDeque<InputTiming>,
+    remote_input: VecDeque<InputTiming>,
+}
+impl TimingRecords {
+    fn push(&mut self, record: InputTiming) -> bool {
+        let (ring, capacity) = if record.is_remote_input() {
+            (&mut self.remote_input, REMOTE_INPUT_CAPACITY)
+        } else {
+            (&mut self.bulk, CAPACITY)
+        };
+        let evicted = ring.len() == capacity;
+        if evicted {
+            ring.pop_front();
+        }
+        ring.push_back(record);
+        evicted
+    }
+}
 
 #[derive(Clone, serde::Serialize)]
 pub struct InputTiming {
@@ -139,6 +162,27 @@ pub struct InputTiming {
     stage: &'static str,
     duration_us: u128,
     detail: String,
+}
+
+impl InputTiming {
+    pub fn is_remote_input(&self) -> bool {
+        is_remote_input(self.stage, &self.detail)
+    }
+}
+
+fn is_remote_input(stage: &str, detail: &str) -> bool {
+    stage.starts_with("remote_pointer")
+        || stage == "remote_input"
+        || stage == "remote_foreground"
+        || (stage == "remote_app"
+            && [
+                "event=pointer_",
+                "event=canvas_",
+                "event=control_",
+                "event=input_ipc_failed",
+            ]
+            .iter()
+            .any(|prefix| detail.starts_with(prefix)))
 }
 
 pub use deskfuse_core::debug_logging::enabled;
@@ -158,16 +202,12 @@ pub fn record(stage: &'static str, duration: Duration, detail: String) {
     if !enabled() {
         return;
     }
-    let records = RECORDS.get_or_init(|| Mutex::new(VecDeque::with_capacity(CAPACITY)));
+    let records = RECORDS.get_or_init(|| Mutex::new(TimingRecords::default()));
     let Ok(mut records) = records.try_lock() else {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     };
-    if records.len() == CAPACITY {
-        records.pop_front();
-        DROPPED.fetch_add(1, Ordering::Relaxed);
-    }
-    records.push_back(InputTiming {
+    let evicted = records.push(InputTiming {
         sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1,
         timestamp_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -178,6 +218,9 @@ pub fn record(stage: &'static str, duration: Duration, detail: String) {
         duration_us: duration.as_micros(),
         detail,
     });
+    if evicted {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -192,18 +235,22 @@ pub fn snapshot() -> InputTimingSnapshot {
 
 /// Incremental persistence without cloning the whole diagnostic ring each time.
 pub fn snapshot_since(sequence: u64) -> InputTimingSnapshot {
-    let records = RECORDS
+    let mut records: Vec<InputTiming> = RECORDS
         .get()
         .map(|records| {
-            records
+            let records = records
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            records
+                .bulk
                 .iter()
+                .chain(&records.remote_input)
                 .filter(|record| record.sequence > sequence)
                 .cloned()
                 .collect()
         })
         .unwrap_or_default();
+    records.sort_by_key(|record| record.sequence);
     InputTimingSnapshot {
         records,
         dropped_records: DROPPED.load(Ordering::Relaxed),
@@ -213,6 +260,49 @@ pub fn snapshot_since(sequence: u64) -> InputTimingSnapshot {
 #[cfg(test)]
 mod quality_tests {
     use super::*;
+
+    #[test]
+    fn mouse_evidence_survives_bulk_eviction_and_remains_bounded() {
+        let make = |stage, sequence| InputTiming {
+            sequence,
+            timestamp_ms: 0,
+            subsystem: "input_timing",
+            stage,
+            duration_us: 0,
+            detail: String::new(),
+        };
+        let mut records = TimingRecords::default();
+        assert!(!records.push(make("remote_pointer_post", 1)));
+        for i in 0..=CAPACITY {
+            assert_eq!(records.push(make("bulk", i as u64 + 2)), i == CAPACITY);
+        }
+        assert_eq!(records.remote_input.len(), 1);
+        assert_eq!(records.remote_input[0].sequence, 1);
+        for i in 0..REMOTE_INPUT_CAPACITY {
+            assert_eq!(
+                records.push(make("remote_pointer_post", i as u64 + 10_000)),
+                i == REMOTE_INPUT_CAPACITY - 1
+            );
+        }
+        assert_eq!(records.remote_input.len(), REMOTE_INPUT_CAPACITY);
+        assert_eq!(records.remote_input[0].sequence, 10_000);
+    }
+
+    #[test]
+    fn remote_mouse_evidence_is_not_classified_as_bulk_media() {
+        for (stage, detail) in [
+            ("remote_pointer_post", "kind=up"),
+            ("remote_input", "reason=release"),
+            ("remote_foreground", "target_pid=1"),
+            ("remote_app", "event=pointer_up_relay_rejected"),
+            ("remote_app", "event=canvas_blur"),
+            ("remote_app", "event=control_armed"),
+        ] {
+            assert!(is_remote_input(stage, detail));
+        }
+        assert!(!is_remote_input("remote_app", "event=media_stats"));
+        assert!(!is_remote_input("inject_single_slow", "motion"));
+    }
 
     #[test]
     fn incremental_snapshot_excludes_already_persisted_records() {

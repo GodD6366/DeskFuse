@@ -30,6 +30,8 @@ export interface ItemMenuContext {
   fail: (message: string) => void
   /** 工作流功能关闭时，“发送到设备”只提供直接发送。 */
   workflowsEnabled?: boolean
+  /** 文件暂存区默认关闭；关闭时不出现任何暂存入口。 */
+  shelfEnabled?: boolean
 }
 
 const attempt = (ctx: ItemMenuContext, task: () => Promise<unknown>) => () => {
@@ -157,6 +159,6 @@ export function moreMenu(ctx: ItemMenuContext & { copying: boolean; hasMissingFi
       { label: '在“预览”中打开', icon: 'eye', run: attempt(ctx, () => openInPreview(item.id)) },
     )
   }
-  items.push({ separator: true }, { label: '打开文件暂存区', icon: 'tray', run: attempt(ctx, () => showShelf()) })
+  if (ctx.shelfEnabled === true) items.push({ separator: true }, { label: '打开文件暂存区', icon: 'tray', run: attempt(ctx, () => showShelf()) })
   return items
 }

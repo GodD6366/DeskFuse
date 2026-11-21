@@ -164,6 +164,13 @@ enum LogitechHIDProtocol {
             Int(payload[$0]) << 8 | Int(payload[$0 + 1])
         }.filter { $0 != 0 })
     }
+    /// HID++ 1.0 receiver link notification, after stripping the report ID.
+    static func receiverConnection(_ bytes: [UInt8]) -> Bool? {
+        guard bytes.count == 6, (1...6).contains(bytes[0]),
+              bytes[1] == 0x41, bytes[2] > 0 else { return nil }
+        return bytes[2] == 0x02 || bytes[3] & 0x40 == 0
+    }
+
     static func report(_ bytes: [UInt8], reportID: UInt32) -> [UInt8]? {
         guard reportID == 0x10 || reportID == 0x11 else { return nil }
         let size = reportID == 0x10 ? 7 : 20

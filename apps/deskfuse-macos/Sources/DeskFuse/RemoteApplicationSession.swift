@@ -26,7 +26,9 @@ final class SessionDataPlane: @unchecked Sendable {
     init(engine: Engine, peerID: String) {
         self.engine = engine; self.peerID = peerID
         let bridge = RemoteNativeInputBridge(engine: engine, peerID: peerID)
-        input = RemoteInputRelay(sender: { bridge.send($0) })
+        input = RemoteInputRelay(sender: { bridge.send($0) }, diagnostic: { event, detail in
+            engine.remoteApplicationDiagnostic(event: event, detail: "peer=\(peerID) \(detail)")
+        })
     }
     private let lock = NSLock()
     private var decoder: VideoDecoder?
@@ -135,7 +137,7 @@ final class SessionDataPlane: @unchecked Sendable {
         if let message { send(message) }
         if event.kind == .down || event.kind == .up {
             engine.remoteApplicationDiagnostic(event: "pointer_\(event.kind.rawValue)_\(message == nil ? "gate_rejected" : "queued")",
-                detail: "peer=\(peerID) generation=\(surface.generation) sequence=\(message?.sequence ?? 0)")
+                detail: "peer=\(peerID) session=\(surface.session.uuidString) generation=\(surface.generation) sequence=\(message?.sequence ?? 0) button=\(event.button) flags=\(event.flags) clicks=\(event.clicks) point=\(String(describing: event.point))")
         }
     }
     var connectionHealthy: Bool {
@@ -558,7 +560,9 @@ enum RemoteApplicationRole: String, CaseIterable { case viewer = "A 端 · 控�
                     self.failure = self.status
                 }
             }
-        }, keyFrameNeeded: { plane.requestKey() })
+        }, keyFrameNeeded: { plane.requestKey() }, diagnostic: { [engine, peerID] event, detail in
+            engine.remoteApplicationDiagnostic(event: event, detail: "peer=\(peerID) \(detail)")
+        })
         peer = remote; plane.setPeer(remote); plane.startHeartbeats(host: host); remote.start()
     }
     private func receive(_ message: RemoteMessage, token: UUID) async {

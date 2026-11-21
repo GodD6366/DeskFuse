@@ -65,6 +65,8 @@ final class LogitechHIDDevice {
     }
     let device: IOHIDDevice
     private let writer: LogitechHIDWriter
+    private let wheelPreferences: LogitechWheelPreferences
+    private var restoredWheelSlots: Set<UInt8> = []
     private let buffer: UnsafeMutablePointer<UInt8>
     private let bufferSize: Int
     private var pending: CheckedContinuation<[UInt8]?, Never>?
@@ -121,10 +123,12 @@ final class LogitechHIDDevice {
     var onIdentitiesChanged: (() -> Void)?
     /// Fired when battery or SmartShift state changes for any slot.
     var onCapabilitiesChanged: (() -> Void)?
+    var onReconnect: (() -> Void)?
 
-    init?(_ device: IOHIDDevice) {
+    init?(_ device: IOHIDDevice, wheelPreferences: LogitechWheelPreferences) {
         guard IOHIDDeviceOpen(device, 0) == kIOReturnSuccess else { return nil }
         self.device = device
+        self.wheelPreferences = wheelPreferences
         writer = LogitechHIDWriter(device)
         bufferSize = max(64, min(4096, (IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? NSNumber)?.intValue ?? 64))
         buffer = .allocate(capacity: bufferSize)
@@ -152,8 +156,7 @@ final class LogitechHIDDevice {
         let receiver = product.lowercased().contains("receiver")
         // Direct Bluetooth HID++ devices use either ff or 00. Do not probe both
         // after finding the mouse: they may be aliases of the same endpoint.
-        let slots: [UInt8] = receiver ? [1, 2, 3, 4, 5, 6] : [0xff, 0]
-        if !receiver && !identities.isEmpty { return }
+        let slots: [UInt8] = receiver ? [1, 2, 3, 4, 5, 6] : identities.isEmpty ? [0xff, 0] : []
         for slot in slots where mice[slot] == nil && identities[slot] == nil {
             guard !closed, !Task.isCancelled else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -312,22 +315,38 @@ final class LogitechHIDDevice {
         guard let reply = await request(slot, 0, 0, [0x21, 0x10]),
               let idx = reply.first, idx != 0 else { return }
         mice[slot]?.smartshiftFeature = idx
+        await refreshWheelMode(slot)
+    }
+
+    private func refreshWheelMode(_ slot: UInt8) async {
+        guard let mouse = mice[slot], let idx = mouse.smartshiftFeature else { return }
         // getRatchetControlMode = function 0; payload[0] = WheelMode (1=freespin, 2=ratchet)
         guard let mode = await request(slot, idx, 0, []),
-              let byte = mode.first else { return }
+              let byte = mode.first, byte == 1 || byte == 2 else { return }
         let freespin = byte == 1
+        let changed = mice[slot]?.wheelFreespin != freespin
         mice[slot]?.wheelFreespin = freespin
-        record("smartshift slot=\(slot) freespin=\(freespin)")
-        onCapabilitiesChanged?()
+        if changed {
+            record("smartshift slot=\(slot) freespin=\(freespin)")
+            onCapabilitiesChanged?()
+        }
+        // Restore once per connection, not on every poll: physical mode changes remain usable.
+        guard !restoredWheelSlots.contains(slot) else { return }
+        let restored = await wheelPreferences.restore(name: mouse.name, current: freespin) { preferred in
+            await self.setWheelMode(slot: slot, freespin: preferred)
+        }
+        if restored { restoredWheelSlots.insert(slot) }
+        else { record("wheel_restore_failed slot=\(slot)") }
     }
 
     // MARK: - Public read / write APIs
 
-    /// Re-reads battery for all slots that have a battery feature. Called by manager on a timer.
+    /// Re-reads battery and wheel state, and retries pending restores on the manager's timer.
     func refreshBatteries() async {
         for slot in mice.keys.sorted() {
             guard !closed, !Task.isCancelled else { return }
             await refreshBattery(slot)
+            await refreshWheelMode(slot)
         }
     }
 
@@ -341,6 +360,7 @@ final class LogitechHIDDevice {
               let applied = reply.first else { return false }
         let confirmed = applied == modeValue
         if confirmed {
+            restoredWheelSlots.insert(slot)
             mice[slot]?.wheelFreespin = freespin
             onCapabilitiesChanged?()
             record("wheel_mode slot=\(slot) freespin=\(freespin)")
@@ -504,6 +524,16 @@ final class LogitechHIDDevice {
             finish(nil); return
         }
         let slot = bytes[0]
+        // Receiver stays attached when a wireless mouse sleeps or changes hosts.
+        // HID++ 1.0 connection notification: sub-ID 0x41, flags bit 6 = link down.
+        if let connected = LogitechHIDProtocol.receiverConnection(bytes) {
+            restoredWheelSlots.remove(slot)
+            if connected {
+                record("reconnected slot=\(slot)")
+                onReconnect?()
+            }
+            return
+        }
         guard let mouse = mice[slot], bytes[1] == mouse.feature, bytes[2] == 0 else {
             ignoredReports += 1
             return

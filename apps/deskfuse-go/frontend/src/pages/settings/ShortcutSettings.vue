@@ -237,7 +237,7 @@ onMounted(() => {
         </SettingsSection>
 
         <SettingsSection title="固定快捷键" :symbol="Lock" footer="这些组合键由 DeskFuse 保留，不能分配给工作流。">
-          <div v-for="item in FIXED" :key="item.title" class="fixed-row">
+          <div v-for="item in FIXED.filter((f) => f.title !== '文件暂存区' || preference(snapshot, 'shelf_enabled') === true)" :key="item.title" class="fixed-row">
             <div class="wf-text">
               <div>{{ item.title }}</div>
               <div class="caption">{{ item.detail }}</div>

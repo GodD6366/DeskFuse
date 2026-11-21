@@ -100,6 +100,18 @@ func (s *shelfState) empty() bool {
 	return len(s.files) == 0
 }
 
+// ShelfEnabled reports the staging-area preference. It defaults to off.
+func (s *Service) ShelfEnabled() bool { return s.prefs != nil && s.prefs.Bool("shelf_enabled") }
+
+// requireShelf rejects staging actions while the feature is off, with a
+// message that tells the user where to turn it back on.
+func (s *Service) requireShelf() error {
+	if s.ShelfEnabled() {
+		return nil
+	}
+	return &RemoteError{Code: "feature_disabled", Message: "文件暂存区已关闭，可在“设置 → 通用”中开启。"}
+}
+
 // shelfAdd appends local paths to the staging area and shows its window.
 func (s *Service) shelfAdd(args map[string]any, result any) error {
 	raw, ok := args["paths"].([]any)

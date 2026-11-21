@@ -20,6 +20,7 @@ const props = defineProps<{
   workflowRuns?: WorkflowRun[]
   workflowError?: string
   workflowsEnabled?: boolean
+  shelfEnabled?: boolean
 }>()
 const emit = defineEmits<{ edit: []; error: [message: string] }>()
 
@@ -157,8 +158,10 @@ const availability = computed(() => {
 const stagingHint = computed(() => {
   const item = props.item
   if (!item || !content.value) return ''
-  if (savedImagePath.value) return '图片已保存，可加入暂存区。'
-  if (!content.value.filePaths.length && item.has_image) return '这是剪贴板图片；先保存为文件，即可加入暂存区。'
+  if (props.shelfEnabled === true) {
+    if (savedImagePath.value) return '图片已保存，可加入暂存区。'
+    if (!content.value.filePaths.length && item.has_image) return '这是剪贴板图片；先保存为文件，即可加入暂存区。'
+  }
   if (item.file_count > 0 && !canStageFiles.value) {
     return content.value.canRequestFiles
       ? '文件尚未在本地；先复制以获取文件，来源设备需保持连接。'
@@ -307,6 +310,7 @@ function openMore(event: MouseEvent) {
       hasMissingFiles: hasMissingFiles.value,
       hasLocalFiles: hasLocalFiles.value,
       workflowsEnabled: props.workflowsEnabled,
+      shelfEnabled: props.shelfEnabled,
       onCopy: () => { void copy() },
       onEditTitle: () => { /* 预览更多菜单没有标题项 */ },
       onEditText: () => emit('edit'),
@@ -432,13 +436,13 @@ function openMore(event: MouseEvent) {
             <Icon name="download" :size="13" />{{ savingImage ? '正在保存…' : '保存图片…' }}
           </button>
           <button
-            v-else-if="savedImagePath" type="button" class="action"
+            v-else-if="shelfEnabled && savedImagePath" type="button" class="action"
             :disabled="staging" :title="stagingHint" @click="stageSavedImage"
           >
             <Icon name="tray" :size="13" />加入暂存区
           </button>
           <button
-            v-else-if="item.file_count > 0 || paths.length" type="button" class="action"
+            v-else-if="shelfEnabled && (item.file_count > 0 || paths.length)" type="button" class="action"
             :disabled="!canStageFiles || staging" :title="stagingHint || '暂存本地文件，可从暂存区拖出或发送'" @click="stage"
           >
             <Icon name="tray" :size="13" />加入暂存区

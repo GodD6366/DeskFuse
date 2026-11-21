@@ -64,6 +64,9 @@ type Service struct {
 	// projection. The host uses it for notifications; it must be non-blocking
 	// and must not call back into the Service synchronously.
 	OnSnapshot func(map[string]any)
+	// OnShelfEnabled runs after the staging-area preference changes so the
+	// host can show or hide its own entry points (tray menu).
+	OnShelfEnabled func(enabled bool)
 	// fetchRelease is the GitHub Releases probe; tests stub it to stay offline.
 	fetchRelease func(ctx context.Context) (version, url string, err error)
 }
@@ -352,16 +355,28 @@ func (s *Service) invoke(ctx context.Context, params any, result any) error {
 		return s.setPreference(args, result)
 	// Staging area (shelf): host-side references, service-side transfers.
 	case "shelf.add":
+		if err := s.requireShelf(); err != nil {
+			return err
+		}
 		return s.shelfAdd(args, result)
 	case "shelf.remove":
 		return s.shelfRemove(args, result)
 	case "shelf.clear":
 		return s.shelfClear(result)
 	case "shelf.send":
+		if err := s.requireShelf(); err != nil {
+			return err
+		}
 		return s.shelfSend(ctx, args, result)
 	case "shelf.show":
+		if err := s.requireShelf(); err != nil {
+			return err
+		}
 		return s.shelfShow(result)
 	case "clipboard.stage":
+		if err := s.requireShelf(); err != nil {
+			return err
+		}
 		return s.shelfStage(ctx, args, result)
 	// Updates: host-side check against GitHub Releases (no auto-installer).
 	case "updates.check":

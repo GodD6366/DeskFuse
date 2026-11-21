@@ -114,7 +114,16 @@ public final class RemoteInputRelay: @unchecked Sendable {
     private var lastProgress = ProcessInfo.processInfo.systemUptime
     private var latestEncoded: UInt64 = 0
     private let externalSend: (@Sendable (InputHelperPacket) -> Bool)?
-    public init(sender: (@Sendable (InputHelperPacket) -> Bool)? = nil) { externalSend = sender }
+    private let diagnostic: (@Sendable (String, String) -> Void)?
+    public init(sender: (@Sendable (InputHelperPacket) -> Bool)? = nil,
+                diagnostic: (@Sendable (String, String) -> Void)? = nil) {
+        externalSend = sender; self.diagnostic = diagnostic
+    }
+    private func tracePointer(_ message: RemoteMessage, _ stage: String) {
+        guard let event = message.input, event.kind == .down || event.kind == .up else { return }
+        diagnostic?("pointer_\(event.kind.rawValue)_\(stage)",
+            "session=\(message.identity?.session.uuidString ?? "-") generation=\(message.identity?.generation ?? 0) sequence=\(message.sequence) configured=\(configured) focused=\(focused) targetPid=\(target) button=\(event.button) flags=\(event.flags)")
+    }
     private func transmit(_ packet: InputHelperPacket) -> Bool { externalSend?(packet) ?? (pipe?.send(packet) == true) }
     public var gestureActive: Bool { lock.withLock { !buttons.isEmpty } }
     public static var authorized: Bool { AXIsProcessTrusted() }
@@ -155,7 +164,8 @@ public final class RemoteInputRelay: @unchecked Sendable {
     /// Called directly on the QUIC receive queue, not through a UI snapshot/task.
     public func receive(_ message: RemoteMessage) {
         lock.withLock {
-            guard message.identity == surface?.identity else { return }
+            tracePointer(message, "relay_received")
+            guard message.identity == surface?.identity else { tracePointer(message, "relay_surface_rejected"); return }
             if message.kind == .presented {
                 guard gate.acknowledge(message.identity!), message.sequence <= latestEncoded else { return }
                 if message.sequence > lastPresented {
@@ -172,11 +182,15 @@ public final class RemoteInputRelay: @unchecked Sendable {
                 if !transmit(packet) { releaseLocked() }
                 return
             }
-            guard message.kind == .input, configured, let event = message.input,
-                  gate.accept(message.identity!, sequence: message.sequence) else { return }
+            guard message.kind == .input, let event = message.input else { return }
+            guard configured else { tracePointer(message, "relay_unconfigured"); return }
+            guard gate.accept(message.identity!, sequence: message.sequence) else {
+                tracePointer(message, "relay_sequence_rejected"); return
+            }
             var packet = InputHelperPacket(.event); packet.surface = message.identity
             packet.sequence = message.sequence; packet.event = event
-            guard transmit(packet) else { releaseLocked(); return }
+            guard transmit(packet) else { tracePointer(message, "relay_send_failed"); releaseLocked(); return }
+            tracePointer(message, "relay_forwarded")
             if event.kind == .down { buttons.insert(event.button) }
             if event.kind == .up { buttons.remove(event.button) }
         }

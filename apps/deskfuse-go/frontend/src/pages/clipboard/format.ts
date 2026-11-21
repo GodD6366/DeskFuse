@@ -356,7 +356,6 @@ export function masonryColumns(items: LibraryItem[], columnCount: number): Libra
 
 export const defaultTypeGroupIDs = [
   '67f10b9a-9f3c-508d-8090-4192e3ea297f',
-  '9bd6453f-f270-5d1e-b806-b7cab97ae197',
   '96479303-4816-53e6-b7b3-d2b67704d587',
 ]
 

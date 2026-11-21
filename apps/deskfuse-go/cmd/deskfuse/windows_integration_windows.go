@@ -36,26 +36,33 @@ func installWindowsIntegration(window *mygo.Window, panel *panelWindow, shelf *s
 	})
 	host.hotkey = hotkey
 
-	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID:      "deskfuse-main",
-		Icon:    trayIcon,
-		ToolTip: "DeskFuse",
-		Menu: mygo.NewMenu([]*mygo.MenuItem{
+	// The staging-area item follows the preference (off by default).
+	trayMenu := func(shelfEnabled bool) *mygo.Menu {
+		return mygo.NewMenu([]*mygo.MenuItem{
 			{Label: "打开 DeskFuse", Click: func(*mygo.MenuItem, *mygo.Window) {
 				host.ShowMain("", "")
 			}},
 			{Label: "剪贴板面板", Click: func(*mygo.MenuItem, *mygo.Window) {
 				showPanelAtCursor(panel)
 			}},
-			{Label: "文件暂存区", Click: func(*mygo.MenuItem, *mygo.Window) {
+			{Label: "文件暂存区", Hidden: !shelfEnabled, Click: func(*mygo.MenuItem, *mygo.Window) {
 				host.ShowShelf()
 			}},
 			mygo.Separator(),
 			{Label: "退出 DeskFuse", Click: func(*mygo.MenuItem, *mygo.Window) {
 				host.Quit()
 			}},
-		}),
+		})
+	}
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:      "deskfuse-main",
+		Icon:    trayIcon,
+		ToolTip: "DeskFuse",
+		Menu:    trayMenu(service != nil && service.ShelfEnabled()),
 	})
+	if err == nil && service != nil {
+		service.OnShelfEnabled = func(enabled bool) { tray.SetMenu(trayMenu(enabled)) }
+	}
 	if err != nil {
 		log.Printf("tray icon unavailable: %v", err)
 	} else {

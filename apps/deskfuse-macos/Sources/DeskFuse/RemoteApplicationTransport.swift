@@ -20,10 +20,18 @@ final class RemotePeer: @unchecked Sendable {
     private let keyFrameNeeded: @Sendable () -> Void
     private let receive: @Sendable (RemoteMessage) -> Void
     private let state: @Sendable (String, Bool) -> Void
+    private let diagnostic: @Sendable (String, String) -> Void
+    private func tracePointer(_ message: RemoteMessage, _ stage: String) {
+        guard let event = message.input, event.kind == .down || event.kind == .up else { return }
+        diagnostic("pointer_\(event.kind.rawValue)_\(stage)",
+            "session=\(message.identity?.session.uuidString ?? "-") generation=\(message.identity?.generation ?? 0) sequence=\(message.sequence)")
+    }
     init(channel: RemoteApplicationChannel, receive: @escaping @Sendable (RemoteMessage) -> Void,
          state: @escaping @Sendable (String, Bool) -> Void,
-         keyFrameNeeded: @escaping @Sendable () -> Void = {}) {
+         keyFrameNeeded: @escaping @Sendable () -> Void = {},
+         diagnostic: @escaping @Sendable (String, String) -> Void = { _, _ in }) {
         self.channel = channel; self.receive = receive; self.state = state; self.keyFrameNeeded = keyFrameNeeded
+        self.diagnostic = diagnostic
     }
     func start() {
         state("已通过 DeskFuse 配对连接", true)
@@ -31,7 +39,11 @@ final class RemotePeer: @unchecked Sendable {
             guard let self else { return }
             while !self.lock.withLock({ self.stopped }) {
                 do {
-                    if let data = try self.channel.receive(waitMs: 250) { self.receive(try RemoteWire.decode(data)) }
+                    if let data = try self.channel.receive(waitMs: 250) {
+                        let message = try RemoteWire.decode(data)
+                        self.tracePointer(message, "wire_received")
+                        self.receive(message)
+                    }
                 } catch { self.fail(self.displayMessage(for: error)); break }
             }
         }
@@ -56,7 +68,7 @@ final class RemotePeer: @unchecked Sendable {
     }
     func send(_ message: RemoteMessage) {
         var message = message
-        var requestKeyFrame = false, overflow = false
+        var requestKeyFrame = false, overflow = false, accepted = false
         let wake = lock.withLock { () -> Bool in
             guard !stopped else { return false }
             let frameBytes = message.frame?.bytes.count ?? 0
@@ -128,8 +140,10 @@ final class RemotePeer: @unchecked Sendable {
             } else {
                 pending.append(message)
             }
+            accepted = true
             guard !scheduled else { return false }; scheduled = true; return true
         }
+        tracePointer(message, accepted ? "transport_queued" : "transport_rejected")
         if requestKeyFrame { keyFrameNeeded() }
         if overflow { fail("远程应用控制队列超限，连接已关闭以避免按键卡住"); return }
         if wake { writer.async { [weak self] in self?.drain() } }
@@ -141,13 +155,15 @@ final class RemotePeer: @unchecked Sendable {
         }) {
             do {
                 let started = ProcessInfo.processInfo.systemUptime
+                tracePointer(message, "wire_send_start")
                 try channel.send(bytes: Data(RemoteWire.encode(message).dropFirst(4)))
+                tracePointer(message, "wire_sent")
                 if message.kind == .frame {
                     let elapsed = (ProcessInfo.processInfo.systemUptime - started) * 1000
                     lock.withLock { maximumSendWaitMs = max(maximumSendWaitMs, elapsed) }
                 }
             }
-            catch { fail(displayMessage(for: error)); return }
+            catch { tracePointer(message, "wire_send_failed"); fail(displayMessage(for: error)); return }
         }
     }
     private func fail(_ message: String) {

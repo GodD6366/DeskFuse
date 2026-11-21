@@ -261,7 +261,7 @@ struct ClipboardPreviewPane: View, Equatable {
         if !content.imagePng.isEmpty && content.filePaths.isEmpty && !canStageFiles {
             DFActionButton(exportingImage ? "正在保存…" : "保存图片…", systemImage: "square.and.arrow.down", action: saveImage)
                 .disabled(exportingImage)
-        } else if item.fileCount > 0 || image != nil || savedImageURL != nil {
+        } else if store.shelf != nil, item.fileCount > 0 || image != nil || savedImageURL != nil {
             DFActionButton(compact ? "暂存" : "加入暂存区", systemImage: "tray.and.arrow.down", action: stageFiles)
                 .disabled(!canStageFiles || store.shelf == nil || store.shelf?.preparing == true)
                 .help(stagingHint ?? "暂存本地文件，可从暂存区拖出或发送")
@@ -291,8 +291,10 @@ struct ClipboardPreviewPane: View, Equatable {
                     ClipboardItemActions.openInPreview(item.id)
                 }
             }
-            Divider()
-            Button("打开文件暂存区", systemImage: "tray") { store.shelf?.show() }
+            if store.shelf != nil {
+                Divider()
+                Button("打开文件暂存区", systemImage: "tray") { store.shelf?.show() }
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .frame(width: DFMetrics.controlHeight, height: DFMetrics.controlHeight)

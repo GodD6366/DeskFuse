@@ -227,8 +227,36 @@ impl Owner {
             }
         }
     }
+    fn pointer_diagnostic(&self, packet: &Packet, stage: &'static str) {
+        if !matches!(packet.kind.as_str(), "down" | "up") {
+            return;
+        }
+        deskfuse_platform::timing::record!(
+            "remote_pointer_receive",
+            Duration::ZERO,
+            format!(
+                "stage={stage} kind={} session={} generation={} sequence={} last_sequence={} button={} flags={} x={} y={} active={} pending={} lease_alive={} target_pid={} foreground_pid={}",
+                packet.kind,
+                packet.session,
+                packet.generation,
+                packet.sequence,
+                self.sequence,
+                packet.button,
+                packet.flags,
+                packet.x,
+                packet.y,
+                self.active.is_some(),
+                self.pending.is_some(),
+                Instant::now() < self.deadline,
+                self.active.as_ref().map_or(0, |(p, _, _, _)| p.pid),
+                self.platform.frontmost_pid()
+            ),
+        );
+    }
     pub fn receive(&mut self, packet: Packet, authority: &Authority) {
+        self.pointer_diagnostic(&packet, "received");
         if !Self::allowed(&packet, authority) {
+            self.pointer_diagnostic(&packet, "unauthorized");
             self.diagnostic("packet_unauthorized");
             return;
         }
@@ -315,6 +343,7 @@ impl Owner {
             return;
         }
         if let Some((pending, _)) = &self.pending {
+            self.pointer_diagnostic(&packet, "pending_configuration");
             if Self::same(pending, &packet) {
                 if self.buffered.len() < 128 {
                     self.buffered.push_back(packet);
@@ -325,9 +354,11 @@ impl Owner {
             return;
         }
         let Some((owner, session, display, injector)) = &self.active else {
+            self.pointer_diagnostic(&packet, "no_active_lease");
             return;
         };
         if !Self::same(owner, &packet) {
+            self.pointer_diagnostic(&packet, "session_mismatch");
             return;
         }
         // Focus can change between the 50 ms watchdog ticks, especially while
@@ -346,6 +377,7 @@ impl Owner {
             return;
         }
         if Instant::now() >= self.deadline || packet.sequence <= self.sequence {
+            self.pointer_diagnostic(&packet, "expired_or_out_of_order");
             return;
         }
         self.sequence = packet.sequence;
@@ -359,6 +391,7 @@ impl Owner {
                 || !(0.0..=1.0).contains(&packet.x)
                 || !(0.0..=1.0).contains(&packet.y)
             {
+                self.pointer_diagnostic(&packet, "invalid_coordinates");
                 return;
             }
             events.push(SharedInputEvent::Motion {

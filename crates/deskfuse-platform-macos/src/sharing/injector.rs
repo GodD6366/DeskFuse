@@ -775,6 +775,24 @@ fn inject_batch(
     input: &PendingInput,
     debug_enabled: bool,
 ) -> PlatformResult<()> {
+    if debug_enabled
+        && input
+            .events()
+            .any(|event| matches!(event, SharedInputEvent::Button { .. }))
+    {
+        deskfuse_platform::timing::record!(
+            "remote_pointer_batch",
+            Duration::ZERO,
+            format!(
+                "display={} session={:?} generation={} queue_wait_us={} events={}",
+                input.display.id.0,
+                input.session,
+                input.generation,
+                input.enqueued_at.elapsed().as_micros(),
+                input.event_count()
+            ),
+        );
+    }
     let batch_start = debug_enabled.then(Instant::now);
     let mut executed = 0_u64;
     let mut total_lock_time = Duration::ZERO;
@@ -809,6 +827,22 @@ fn inject_batch(
         }
         Ok(())
     })();
+    if debug_enabled
+        && result.is_err()
+        && (input.display.id.0 == "remote-application"
+            || input
+                .events()
+                .any(|event| matches!(event, SharedInputEvent::Button { .. })))
+    {
+        deskfuse_platform::timing::record!(
+            "remote_pointer_batch_failed",
+            Duration::ZERO,
+            format!(
+                "display={} session={:?} generation={} executed={} error={:?}",
+                input.display.id.0, input.session, input.generation, executed, result
+            ),
+        );
+    }
     // One additional bookkeeping lock per batch, outside Quartz posting. Count
     // only completed injections, including a successful prefix before failure.
     if let Ok(mut state) = mailbox.state.lock() {
@@ -865,6 +899,8 @@ struct NativeInjector {
     /// 相对移动的小数残差。整数部分才发给 Quartz。
     motion_residual: (f64, f64),
     clicks: BTreeMap<u8, (Instant, CGPoint, i64)>,
+    // Diagnostics only: monotonic hold duration and drift, never input policy.
+    pointer_downs: BTreeMap<u8, (Instant, CGPoint, u64)>,
     /// 上次与真实光标对账的时刻。
     last_reconcile: Instant,
     #[cfg(test)]
@@ -905,6 +941,7 @@ impl NativeInjector {
             gestures: BTreeSet::new(),
             motion_residual: (0.0, 0.0),
             clicks: BTreeMap::new(),
+            pointer_downs: BTreeMap::new(),
             // 首次相对移动就该对账，因此把上次时刻推到间隔之前。
             last_reconcile: Instant::now()
                 .checked_sub(CURSOR_RECONCILE_INTERVAL)
@@ -980,6 +1017,9 @@ impl NativeInjector {
         }
         event.set_double_value_field(EventField::MOUSE_EVENT_DELTA_X, delta_x);
         event.set_double_value_field(EventField::MOUSE_EVENT_DELTA_Y, delta_y);
+        for (_, _, moves) in self.pointer_downs.values_mut() {
+            *moves = moves.saturating_add(1);
+        }
         self.position = point;
         self.positioned = true;
         self.post(event);
@@ -1003,11 +1043,11 @@ impl NativeInjector {
                     return Err(PlatformError::InputInjectionFailed);
                 }
                 let point = CGPoint::new(display.frame_x + x, display.frame_y + y);
-                // Remote application button packets include a position anchor.
-                // An unchanged anchor before button-up must not become a drag:
+                // Both remote-application button packets and hybrid keyboard/mouse
+                // sharing Transition packets include a position anchor before button-up.
+                // An unchanged anchor must not become a zero-displacement drag:
                 // only an actual position change should emit MouseDragged.
-                if display.id.0 == "remote-application"
-                    && self.positioned
+                if self.positioned
                     && !self.buttons.is_empty()
                     && point.x == self.position.x
                     && point.y == self.position.y
@@ -1069,12 +1109,31 @@ impl NativeInjector {
                     self.clicks.get(button).map_or(1, |(_, _, count)| *count)
                 };
                 self.post_button(*button, *pressed, count)?;
-                if display.id.0 == "remote-application" {
-                    deskfuse_platform::timing::record(
-                        "remote_pointer_post",
-                        Duration::ZERO,
-                        format!("kind={}", if *pressed { "down" } else { "up" }),
-                    );
+                let previous = self.pointer_downs.get(button);
+                deskfuse_platform::timing::record!(
+                    "remote_pointer_post",
+                    Duration::ZERO,
+                    format!(
+                        "display={} kind={} button={} count={} x={} y={} flags={} was_pressed={} hold_us={} drift={} dragged_events={} delivery_ack=false",
+                        display.id.0,
+                        if *pressed { "down" } else { "up" },
+                        button,
+                        count,
+                        self.position.x,
+                        self.position.y,
+                        self.modifiers,
+                        self.buttons.contains(button),
+                        previous.map_or(0, |(at, _, _)| at.elapsed().as_micros()),
+                        previous.map_or(0.0, |(_, p, _)| (p.x - self.position.x)
+                            .hypot(p.y - self.position.y)),
+                        previous.map_or(0, |(_, _, moves)| *moves)
+                    ),
+                );
+                if *pressed {
+                    self.pointer_downs
+                        .insert(*button, (Instant::now(), self.position, 0));
+                } else {
+                    self.pointer_downs.remove(button);
                 }
                 if *pressed {
                     self.buttons.insert(*button);
@@ -1342,6 +1401,16 @@ impl NativeInjector {
             }
         }
         for button in self.buttons.iter().copied().collect::<Vec<_>>() {
+            if let Some((at, _, moves)) = self.pointer_downs.remove(&button) {
+                deskfuse_platform::timing::record!(
+                    "remote_pointer_forced_release",
+                    Duration::ZERO,
+                    format!(
+                        "button={button} hold_us={} dragged_events={moves}",
+                        at.elapsed().as_micros()
+                    ),
+                );
+            }
             if let Err(e) = self.post_button(button, false, 1) {
                 error = Some(e);
             } else {
@@ -1352,6 +1421,7 @@ impl NativeInjector {
             error = Some(e);
         }
         self.clicks.clear();
+        self.pointer_downs.clear();
         if self.caps_hid_down {
             self.post_caps_key(false);
         }
@@ -2099,61 +2169,65 @@ mod tests {
     }
     #[test]
     fn remote_click_position_anchors_do_not_generate_a_drag() {
-        let mut n = NativeInjector::new().unwrap();
-        let mut d = display();
-        d.id = "remote-application".into();
-        let point = SharedInputEvent::Motion { x: 100.0, y: 200.0 };
-        for event in [
-            point.clone(),
-            SharedInputEvent::Button {
-                button: 0,
-                pressed: true,
-            },
-            point,
-            SharedInputEvent::Button {
-                button: 0,
-                pressed: false,
-            },
-        ] {
-            n.inject(&d, &event).unwrap();
-        }
-        let types: Vec<_> = n
-            .posted
-            .borrow()
-            .iter()
-            .map(|event| event.get_type() as u32)
-            .collect();
-        assert_eq!(
-            types,
-            [
-                CGEventType::MouseMoved as u32,
-                CGEventType::LeftMouseDown as u32,
-                CGEventType::LeftMouseUp as u32,
-            ]
-        );
-        n.inject(
-            &d,
-            &SharedInputEvent::Button {
-                button: 0,
-                pressed: true,
-            },
-        )
-        .unwrap();
-        n.inject(&d, &SharedInputEvent::Motion { x: 101.0, y: 201.0 })
+        for display_id in ["display-1", "remote-application"] {
+            let mut n = NativeInjector::new().unwrap();
+            let mut d = display();
+            d.id = display_id.into();
+            let point = SharedInputEvent::Motion { x: 100.0, y: 200.0 };
+            for event in [
+                point.clone(),
+                SharedInputEvent::Button {
+                    button: 0,
+                    pressed: true,
+                },
+                point,
+                SharedInputEvent::Button {
+                    button: 0,
+                    pressed: false,
+                },
+            ] {
+                n.inject(&d, &event).unwrap();
+            }
+            let types: Vec<_> = n
+                .posted
+                .borrow()
+                .iter()
+                .map(|event| event.get_type() as u32)
+                .collect();
+            assert_eq!(
+                types,
+                [
+                    CGEventType::MouseMoved as u32,
+                    CGEventType::LeftMouseDown as u32,
+                    CGEventType::LeftMouseUp as u32,
+                ]
+            );
+            n.inject(
+                &d,
+                &SharedInputEvent::Button {
+                    button: 0,
+                    pressed: true,
+                },
+            )
             .unwrap();
-        assert_eq!(
-            n.posted.borrow().last().unwrap().get_type() as u32,
-            CGEventType::LeftMouseDragged as u32
-        );
-        n.inject(
-            &d,
-            &SharedInputEvent::Button {
-                button: 0,
-                pressed: false,
-            },
-        )
-        .unwrap();
-        assert!(n.buttons.is_empty());
+            n.inject(&d, &SharedInputEvent::Motion { x: 101.0, y: 201.0 })
+                .unwrap();
+            assert_eq!(
+                n.posted.borrow().last().unwrap().get_type() as u32,
+                CGEventType::LeftMouseDragged as u32
+            );
+            assert_eq!(n.pointer_downs.get(&0).unwrap().2, 1);
+            n.inject(
+                &d,
+                &SharedInputEvent::Button {
+                    button: 0,
+                    pressed: false,
+                },
+            )
+            .unwrap();
+            assert!(n.buttons.is_empty());
+            assert!(n.pointer_downs.is_empty());
+        }
     }
     #[test]
     fn native_mouse_coordinates_drag_double_click_and_side_button_ledger() {

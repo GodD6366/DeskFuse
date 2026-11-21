@@ -33,8 +33,7 @@ struct ClipboardLibraryList: Codable, Equatable, Identifiable {
 
     // Canonical IDs from clipboard_library.rs; names remain editable.
     var isDefaultTypeGroup: Bool {
-        ["67f10b9a-9f3c-508d-8090-4192e3ea297f", "9bd6453f-f270-5d1e-b806-b7cab97ae197",
-         "96479303-4816-53e6-b7b3-d2b67704d587"].contains(id)
+        ["67f10b9a-9f3c-508d-8090-4192e3ea297f", "96479303-4816-53e6-b7b3-d2b67704d587"].contains(id)
     }
     var filtersOnlyImages: Bool {
         kind == "smart" && rules.count == 1 && rules[0].field == "kind" && rules[0].op == "is" && rules[0].value == "image"

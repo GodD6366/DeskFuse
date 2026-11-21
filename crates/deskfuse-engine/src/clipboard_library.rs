@@ -813,6 +813,7 @@ END;").map_err(err)?;
         self.local_records_with_delete(changes, &candidates)
     }
     fn seed_default_lists(&self) -> Result<()> {
+        const DEFAULT_FILES_LIST_ID: &str = "9bd6453f-f270-5d1e-b806-b7cab97ae197";
         // Identical bootstrap operations on every device deduplicate on sync.
         // Replay uses the normal merge path, so edits and deletion tombstones win.
         // UUIDs are derived from com.deskfuse.app/clipboard/defaults/v1/{kind}/{list|operation}.
@@ -828,7 +829,7 @@ END;").map_err(err)?;
                 -2_i64,
             ),
             (
-                "9bd6453f-f270-5d1e-b806-b7cab97ae197",
+                DEFAULT_FILES_LIST_ID,
                 "f969b1cd-1ac8-5e24-bc5c-156feb559a80",
                 "文件",
                 "files",
@@ -842,7 +843,7 @@ END;").map_err(err)?;
                 -3_i64,
             ),
         ];
-        let operations = defaults
+        let mut operations: Vec<Value> = defaults
             .into_iter()
             .enumerate()
             .map(|(index, (id, op_id, name, kind, position))| {
@@ -859,6 +860,17 @@ END;").map_err(err)?;
                 })
             })
             .collect();
+        // 内置「文件」分组已下线。列表删除在合并时永久胜出，这条确定性的删除
+        // 操作让已有库、新装设备和仍在播种旧分组的对端都收敛到“无文件分组”。
+        // op_id = uuid5(URL, "https://deskfuse.app/clipboard/defaults/v1/files/delete")。
+        let revision = operations.len() as u64 + 1;
+        operations.push(json!({
+            "op_id": "40519325-9f69-5a54-b327-ce8da5192b74",
+            "key": format!("list:{DEFAULT_FILES_LIST_ID}"),
+            "revision": revision, "author": AUTHOR,
+            "clock": { (AUTHOR): revision }, "deleted": true,
+            "value": null
+        }));
         self.merge_operations(operations)
     }
     fn import_legacy(&self) -> Result<()> {
@@ -3928,6 +3940,30 @@ mod membership_tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn retired_files_type_group_stays_deleted_against_old_peers() {
+        let library = Library::open().unwrap();
+        let key = "list:9bd6453f-f270-5d1e-b806-b7cab97ae197";
+        let deleted = |library: &Library| -> bool {
+            let db = library.db.lock().unwrap();
+            db.query_row("SELECT deleted FROM cl_records WHERE key=?1", [key], |r| r.get(0))
+                .unwrap()
+        };
+        assert!(deleted(&library));
+        // An older peer still seeds the group and may have renamed it later.
+        library
+            .merge_operations(vec![json!({
+                "op_id": "old-peer-rename", "key": key, "revision": 9, "author": "old-peer",
+                "clock": {"old-peer": 9}, "deleted": false,
+                "value": {"id": "9bd6453f-f270-5d1e-b806-b7cab97ae197", "name": "文件",
+                    "kind": "smart", "match_mode": "all", "position": -1,
+                    "rules": [{"field": "kind", "op": "is", "value": "files"}]}
+            })])
+            .unwrap();
+        library.seed_default_lists().unwrap();
+        assert!(deleted(&library));
     }
 
     fn manual_count(library: &Library, list: &str) -> u64 {
