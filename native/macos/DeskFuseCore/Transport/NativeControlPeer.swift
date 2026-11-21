@@ -8,6 +8,7 @@ import Network
 public final class NativeControlPeer {
     public var onActive: @MainActor () throws -> Void = {}
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
+    public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     /// Exactly once for local revoke/close, remote EOF, timeout or parse/callback
     /// failure. Consumers must revoke any access they associated with this owner.
     public var onClosed: @MainActor (String) -> Void = { _ in }
@@ -72,6 +73,11 @@ public final class NativeControlPeer {
         try enqueue(session.deliveryProbe(bytes))
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
+    public func sendClipboard(_ message: ClipboardWireMessage) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueue(session.clipboard(message))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
 
     public func close(reason: String = "local close") {
         guard !isStopped else { return }
@@ -123,6 +129,7 @@ public final class NativeControlPeer {
         try pump()
         if effects.activated { try onActive() }
         if let bytes = effects.delivered { deliveredMessages += 1; try onDeliveryProbe(bytes) }
+        if let message = effects.clipboard { try onClipboard(message) }
     }
     private func enqueue(_ message: ControlMessage) throws {
         let packet = try message.framed(maximum: session?.sendMaximum ?? ControlMessage.minimumReceiveMaximum)

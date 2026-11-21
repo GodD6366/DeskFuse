@@ -10,6 +10,7 @@ enum AppActionError: Error { case clipboardChanged, sessionUnavailable }
 final class AppRuntime: ObservableObject {
     @Published var isReady = false
     @Published var startupError: String?
+    @Published private(set) var historyRevision = 0
     private(set) var session: HistorySession?
     let directory: URL
     let board: NSPasteboard
@@ -18,6 +19,7 @@ final class AppRuntime: ObservableObject {
     private var startupTask: Task<Void, Never>?
     private var stopping = false
     private var publication: NativeClipboardPublication?
+    private var publishedHistoryID: UUID?
     private var currentProtection: UUID?
     private var ownedGeneration: Int?
     private var retiredProtections: Set<UUID> = []
@@ -57,13 +59,21 @@ final class AppRuntime: ObservableObject {
     }
     func devicesModel() -> DevicesModel {
         if let devices { return devices }
-        let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral)
+        let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral, runtime: self)
         devices = model
         return model
     }
+    func historyChanged() { historyRevision += 1 }
     func capture() async throws -> UUID {
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
         return try await session.capture(pasteboardName: board.name.rawValue)
+    }
+    func captureForSharing() async throws -> UUID {
+        guard !stopping else { throw AppActionError.sessionUnavailable }
+        // An explicit send may re-share our verified current publication. Do
+        // not trust an arbitrary origin marker or bypass automatic loop guards.
+        if let publication, publication.stillOwnsClipboard, let publishedHistoryID { return publishedHistoryID }
+        return try await capture()
     }
     func copy(_ id: UUID) async throws {
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
@@ -79,6 +89,7 @@ final class AppRuntime: ObservableObject {
             let next = try NativeClipboardPublication(prepared: detail.prepared, pasteboard: board)
             let old = publication
             publication = next
+            publishedHistoryID = id
             currentProtection = protection
             ownedGeneration = next.generation
             old?.cancel()
@@ -141,6 +152,7 @@ final class AppRuntime: ObservableObject {
                 let noLongerOwned = self.ownedGeneration.map { self.board.changeCount != $0 } ?? false
                 if noLongerOwned || self.publication.map({ !$0.checkOwnership() }) == true {
                     self.publication = nil
+                    self.publishedHistoryID = nil
                     self.ownedGeneration = nil
                     if let token = self.currentProtection {
                         self.currentProtection = nil

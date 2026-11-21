@@ -21,8 +21,18 @@ Saved peers expose a separate main-session wait/connect path with its own port.
 Only mutual Ready plus a current trust-file check shows Connected; preparation,
 waiting, TLS/application verification and closed are separate states. Closing a
 window stops unestablished main attempts but preserves an active runtime session.
-Explicit disconnect and local unpair stop it first. The UI has no fake keyboard,
-clipboard or transfer success indicators while those capabilities are absent.
+Explicit disconnect and local unpair stop it first. Clipboard uses its own
+negotiated capability and an actual ordered handler; keyboard and file-transfer
+capabilities remain absent.
+
+Each connection's clipboard receive toggle starts off. An explicit Send captures
+the current supported content, including verified owned publications when the
+user chooses to re-share. Arrival creates a history reference; locally verified
+content gets Copy, missing content gets Download. Arrival and download never
+publish to the system clipboard automatically. A receipt says only that the
+peer accepted the reference, not that it downloaded or pasted. Expiry and the
+current 1MiB main-download limit are visible beside unavailable items. The
+scrolling group retains native controls; diagnostics and feedback stay fixed.
 
 The persistent list means trust is saved locally. It does not say a device is
 online or a session is Ready. Local completion explicitly requires completion

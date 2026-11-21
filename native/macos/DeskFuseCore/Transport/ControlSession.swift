@@ -14,6 +14,7 @@ public struct ControlEffects: Sendable {
     public var outbound: [ControlMessage] = []
     public var activated = false
     public var delivered: Data?
+    public var clipboard: ClipboardWireMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -111,6 +112,11 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.deliveryProbe) else { throw ControlProtocolError.unsupportedCapability }
                 guard bytes.count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(delivered: bytes)
+            case let .clipboard(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains(.clipboard) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(clipboard: message)
             }
         } catch { close(); throw error }
     }
@@ -120,6 +126,12 @@ public struct ControlSession: Sendable {
         guard negotiated.contains(.deliveryProbe) else { throw ControlProtocolError.unsupportedCapability }
         guard bytes.count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .deliveryProbe(binding, bytes)
+    }
+    public func clipboard(_ message: ClipboardWireMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.clipboard) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .clipboard(binding, message)
     }
 
     /// Called without traffic as well. A peer sending data/pings but withholding

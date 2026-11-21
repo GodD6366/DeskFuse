@@ -61,7 +61,7 @@ struct HistoryView: View {
         }
         .frame(minWidth: 720, minHeight: 480)
         .background(Color(nsColor: .windowBackgroundColor))
-        .task(id: "\(runtime.isReady)-\(model.query)-\(model.favorites)") {
+        .task(id: "\(runtime.isReady)-\(model.query)-\(model.favorites)-\(runtime.historyRevision)") {
             guard runtime.isReady else { return }
             await model.refresh()
         }

@@ -12,6 +12,7 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let heartbeat = Self(rawValue: 1)
     /// Phase 0A arbitrary-byte delivery probe, NOT clipboard/input authorization.
     public static let deliveryProbe = Self(rawValue: 2)
+    public static let clipboard = Self(rawValue: 4)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -51,6 +52,7 @@ public enum ControlMessage: Equatable, Sendable {
     case ping(ControlBinding, UInt64)
     case pong(ControlBinding, UInt64)
     case deliveryProbe(ControlBinding, Data)
+    case clipboard(ControlBinding, ClipboardWireMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -69,6 +71,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .deliveryProbe(binding, bytes):
             guard bytes.count <= Self.maximumBodyBytes - 25 else { throw ControlProtocolError.tooLarge }
             body = Data([5]) + binding.encoded + bytes
+        case let .clipboard(binding, message): body = Data([6]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -96,6 +99,9 @@ public enum ControlMessage: Equatable, Sendable {
             guard data.count == 33, data.controlUInt64(at: 25) > 0 else { throw ControlProtocolError.malformed }
             return tag == 3 ? .ping(binding, data.controlUInt64(at: 25)) : .pong(binding, data.controlUInt64(at: 25))
         case 5: return .deliveryProbe(binding, Data(data.dropFirst(25)))
+        case 6:
+            guard data.count <= 25 + ClipboardWireMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
+            return .clipboard(binding, try ClipboardWireMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }

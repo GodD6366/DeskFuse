@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
 import Network
@@ -20,6 +21,14 @@ final class DevicesModel: ObservableObject {
     @Published var mainHost = ""
     @Published var mainRemotePort = ""
     @Published private(set) var mainError: String?
+    @Published private(set) var receiveClipboard = false
+    @Published private(set) var clipboardItems: [IncomingClipboardItem] = []
+    @Published private(set) var clipboardBusy = false
+    @Published private(set) var clipboardStatus = ""
+    @Published private(set) var clipboardError: String?
+    private weak var runtime: AppRuntime?
+    private var clipboard: ClipboardConnection?
+    private var clipboardCleanup: Task<Void, Never>?
     let directory: URL
     private let ephemeral: Bool
     private var identity: NativeIdentity?
@@ -50,7 +59,10 @@ final class DevicesModel: ObservableObject {
         }
     }
 
-    init(directory: URL, ephemeral: Bool) { self.directory = directory; self.ephemeral = ephemeral }
+    init(directory: URL, ephemeral: Bool, runtime: AppRuntime? = nil) {
+        self.directory = directory; self.ephemeral = ephemeral; self.runtime = runtime
+    }
+    var clipboardAvailable: Bool { mainActive && clipboard?.isStopped == false }
     @concurrent private static func loadIdentity(ephemeral: Bool) async throws -> sending NativeIdentity {
         try ephemeral ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
     }
@@ -165,16 +177,22 @@ final class DevicesModel: ObservableObject {
         let operation = mainGeneration
         defer { busy = false; mainPreparing = nil }
         await stopPairing()
+        await clipboardCleanup?.value
         guard operation == mainGeneration, !stopping else { return }
         do {
-            let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory) }
+            let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
+            guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
+            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard])
+            let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options) }
             mainPreparing = preparation
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
             main = opened; mainSnapshot = opened.snapshot
+            if let exchange { attachClipboard(exchange, to: opened) }
             opened.onSnapshot = { [weak self, weak opened] snapshot in
                 guard let self, self.main === opened else { return }
                 self.mainSnapshot = snapshot
+                if snapshot.phase == .closed { self.stopClipboard() }
                 if let reason = snapshot.reason, snapshot.phase == .closed, !["local-disconnected", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
                     self.recordMain(reason)
                 }
@@ -189,12 +207,13 @@ final class DevicesModel: ObservableObject {
     func disconnectMain(reason: String = "local-disconnected") {
         mainGeneration += 1
         main?.close(reason: reason)
+        stopClipboard()
     }
     func forget(_ peer: TrustedPeer) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired") }
+        if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired"); await clipboardCleanup?.value }
         await stopPairing()
         do { peers = try await PeerTrustAdministration.forgetLocally(peer.deviceID, directory: directory) }
         catch { record(error) }
@@ -206,9 +225,100 @@ final class DevicesModel: ObservableObject {
         if let preparing, let opened = try? await preparing.value { await opened.close() }
         if let mainPreparing, let opened = try? await mainPreparing.value { opened.close(reason: "app-exit") }
         await stopPairing()
+        await clipboardCleanup?.value
+    }
+    private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode) {
+        let bridge = ClipboardConnection(exchange: exchange) { [weak opened] message in
+            guard let opened else { throw ControlProtocolError.notReady }
+            try await opened.sendClipboard(message)
+        }
+        clipboard = bridge; receiveClipboard = false; clipboardItems = []; clipboardStatus = ""; clipboardError = nil
+        opened.onClipboard = { [weak bridge] message in
+            guard let bridge else { throw ClipboardWireError.notAllowed }
+            try bridge.receive(message)
+        }
+        bridge.onFailure = { [weak self, weak bridge] failure in
+            guard let self, self.clipboard === bridge else { return }
+            self.diagnosticError = String(String(describing: failure).prefix(1024))
+            self.clipboardError = "剪贴板会话未能保持，连接已关闭。内容没有自动覆盖本机剪贴板；请重连后重试，仍失败时复制诊断并反馈。"
+            self.disconnectMain(reason: "clipboard-failed")
+        }
+        bridge.onUpdate = { [weak self, weak bridge] items, effects in
+            guard let self, self.clipboard === bridge else { return }
+            self.clipboardItems = items
+            for effect in effects {
+                switch effect {
+                case .received: self.runtime?.historyChanged()
+                case let .receipt(_, status):
+                    self.clipboardStatus = status == .accepted ? "对端已接收内容引用" : "对端未接收：\(Self.clipboardRecovery(status))"
+                case let .failed(_, status): self.clipboardError = Self.clipboardRecovery(status)
+                case .send: break
+                }
+            }
+        }
+    }
+    private func stopClipboard() {
+        guard let bridge = clipboard else { return }
+        clipboard = nil; bridge.stop(); receiveClipboard = false; clipboardItems = []
+        let previous = clipboardCleanup
+        clipboardCleanup = Task { await previous?.value; await bridge.close() }
+    }
+    func setClipboardReceiving(_ enabled: Bool) async {
+        guard clipboardAvailable, let bridge = clipboard else { return }
+        do { try await bridge.setReceiveAllowed(enabled); if clipboard === bridge { receiveClipboard = bridge.receiveAllowed } }
+        catch { recordClipboard(error) }
+    }
+    func sendCurrentClipboard() async {
+        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard, let runtime else { return }
+        clipboardBusy = true; clipboardError = nil; clipboardStatus = ""
+        defer { clipboardBusy = false }
+        do {
+            let id = try await runtime.captureForSharing()
+            runtime.historyChanged()
+            guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+            try await bridge.share(id)
+            if clipboard === bridge, clipboardStatus.isEmpty { clipboardStatus = "内容引用已发送，等待对端确认" }
+        } catch { recordClipboard(error) }
+    }
+    func prepareClipboard(_ item: IncomingClipboardItem) async {
+        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard else { return }
+        clipboardBusy = true; clipboardError = nil
+        defer { clipboardBusy = false }
+        do { try await bridge.prepare(item.offerID) }
+        catch { recordClipboard(error) }
+    }
+    func copyClipboard(_ item: IncomingClipboardItem) async {
+        guard !clipboardBusy, item.locallyAvailable, let runtime else { return }
+        clipboardBusy = true; clipboardError = nil
+        defer { clipboardBusy = false }
+        do { try await runtime.copy(item.historyID); clipboardStatus = "已复制到本机剪贴板" }
+        catch { recordClipboard(error) }
+    }
+    private func recordClipboard(_ value: any Error) {
+        diagnosticError = String(String(describing: value).prefix(1024))
+        if let wire = value as? ClipboardWireError {
+            switch wire {
+            case .requiresBulk: clipboardError = Self.clipboardRecovery(.requiresBulk)
+            case .expired: clipboardError = Self.clipboardRecovery(.expired)
+            case .notAllowed: clipboardError = "当前连接未允许接收，或连接已关闭。请先连接并在本机开启接收。"
+            case .tooLarge: clipboardError = "本次连接的内容数量或排队预算已满。请重连后再发送。"
+            default: clipboardError = "这份内容尚未准备完成。请重试；仍失败时复制诊断并反馈。"
+            }
+        } else if let action = value as? AppActionError, case .clipboardChanged = action {
+            clipboardError = "准备内容时剪贴板发生变化，未覆盖新复制。请再按一次复制。"
+        } else { clipboardError = HistoryPresentation.recovery(value) }
+    }
+    private static func clipboardRecovery(_ status: ClipboardWireStatus) -> String {
+        switch status {
+        case .accepted: "已接收引用"
+        case .permissionDenied: "请在对端开启剪贴板接收，再重新发送。"
+        case .requiresBulk: "内容超过当前主连接 1MiB 下载上限。大对象通道尚未接通，请缩小内容后重新发送。"
+        case .expired: "对端保留期已到，请让对端重新发送。"
+        case .unavailable, .failed: "对端内容不可用或下载超时。请让对端重新发送；仍失败时复制诊断并反馈。"
+        }
     }
     func diagnostics() -> String {
-        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nerror=\(diagnosticError ?? "none")\n"
+        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
     }
     private func recordMain(_ value: String) {
         diagnosticError = String(value.prefix(1024))

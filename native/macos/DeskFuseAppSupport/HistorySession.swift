@@ -32,6 +32,11 @@ public actor HistorySession {
         return try HistorySession(store: ClipboardHistoryStore(directory: directory), source: identity.deviceID, workerExecutable: workerExecutable)
     }
 
+    public func clipboardExchange(local: DeviceID, peer: DeviceID) throws -> ClipboardExchange {
+        guard !closed else { throw ClipboardWireError.notAllowed }
+        return ClipboardExchange(local: local, peer: peer, history: store)
+    }
+
     public func rows(query: String, favorites: Bool, offset: Int = 0) async throws -> [HistoryEntry] {
         try Task.checkCancellation()
         return try await store.search(query, limit: 100, offset: offset, favoritesOnly: favorites)
