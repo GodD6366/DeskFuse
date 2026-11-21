@@ -64,6 +64,15 @@ private func until(_ predicate: () -> Bool) async throws {
 
 @Suite("Native event construction and dedicated input execution")
 struct NativeInputExecutionTests {
+    @Test func localKeyboardProbeRejectsPointerOrButtonCommandsBeforePosting() throws {
+        let sink = try MacCGEventSink(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), initialLocation: .zero, destination: .localProcessKeyboardProbe)
+        for injection: InputInjection in [.motion(.init(dx: 1)), .semantic(.press(.button(0))), .semantic(.discreteScroll(x: 0, y: 1))] {
+            #expect(throws: MacInputError.unsupportedProbeEvent) { try sink.apply([injection]) }
+        }
+        #expect(throws: MacInputError.invalidCoordinates) {
+            try MacInputEventBuilder(bounds: CGRect(x: Double.greatestFiniteMagnitude, y: 0, width: Double.greatestFiniteMagnitude, height: 100), initialLocation: .zero)
+        }
+    }
     @Test func HIDMappingIsPhysicalAndUnsupportedKeysRejectWholeBatch() throws {
         #expect(try MacHIDKeyMap.virtualKey(page: 7, usage: 4) == 0)
         #expect(try MacHIDKeyMap.virtualKey(page: 7, usage: 227) == 55)

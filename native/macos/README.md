@@ -14,6 +14,8 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history --app
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --input-platform --clipboard --history --app
+# Explicit keyboard delivery to this test App process only; requires existing post-event permission.
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --input-platform --input-delivery --clipboard --history --app
 # Resource baseline: two five-minute OCR recovery windows, isolated test data.
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app --resources
 ```
@@ -40,6 +42,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 `--app` 会构建真实 .app 并运行 `--self-check`：临时私有数据库、独立命名 pasteboard、内存身份，不写 Keychain、不读取 general pasteboard、不启动网络。检查手动记录/详情/收藏/复制、图片缩略图、窗口重建、退出物化和启动中退出；保存浅色、深色窄窗及错误恢复的原生渲染 PNG。此证据不替代手动键盘、VoiceOver、真实应用粘贴矩阵或资源基线。
 
 `--resources` 另运行 `--resource-check`：同进程两个 loopback mTLS Control 端点保持双 Ready/心跳，包含真实 AppKit/SwiftUI/SQLite。测量关窗空闲 30s、20 次窗口循环、首次及 5 张不同图片 OCR 后 30s/5min；使用 `task_info(TASK_VM_INFO)` 分别记录 resident_size 与 phys_footprint，弱引用验证窗口/controller/model 的释放。每笔worker另报退出前RSS/footprint和reap状态，不把跨时刻样本相加当同时总量，也不计系统 Vision/WindowServer 等服务成本；不把系统模型warm状态当系统冷启，也不把指标超限转换成预算通过。
+
+`--input-delivery`另运行`--input-delivery-check`：固定向当前测试App的PID post带标记的键盘事件，在AppKit local monitor记录后消费，不进入文本框。检查主动断连、自然TTL、owner停止三条Shift/A释放路径；不发光标事件、不走全局HID、不设global monitor，不读取general pasteboard或写Keychain。只用既有post-event权限，缺少权限直接失败。当前进程回执不等于其他应用/真实硬件/双机投递验收。
 
 ## 当前代码
 

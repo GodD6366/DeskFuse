@@ -1,7 +1,14 @@
 import CoreGraphics
 import Foundation
 
-public enum MacInputError: String, Error { case permissionDenied, unsupportedKey, invalidButton, eventCreation, invalidCoordinates, batchTooLarge }
+public enum MacInputError: String, Error { case permissionDenied, unsupportedKey, invalidButton, eventCreation, invalidCoordinates, batchTooLarge, unsupportedProbeEvent }
+
+public enum MacInputDestination: Sendable {
+    case hid
+    /// Explicit platform probe: keyboard events only, to this same process.
+    /// Enter anchors are constructed but never posted; no cursor manipulation.
+    case localProcessKeyboardProbe
+}
 
 /// Explicit physical USB page-7 to macOS virtual-key mapping. Unsupported keys
 /// fail the whole prepared batch; never substitute Unicode or another shortcut.
@@ -44,10 +51,11 @@ public final class MacInputEventBuilder {
     private var fixedRemainderX = 0.0
     private var fixedRemainderY = 0.0
     public init(bounds: CGRect, initialLocation: CGPoint) throws {
-        guard bounds.width > 0, bounds.height > 0, bounds.origin.x.isFinite, bounds.origin.y.isFinite,
-              bounds.width.isFinite, bounds.height.isFinite, initialLocation.x.isFinite, initialLocation.y.isFinite else { throw MacInputError.invalidCoordinates }
+        guard bounds.width >= 1, bounds.height >= 1, bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+              bounds.maxX.isFinite, bounds.maxY.isFinite, initialLocation.x.isFinite, initialLocation.y.isFinite else { throw MacInputError.invalidCoordinates }
         guard let source = CGEventSource(stateID: .privateState) else { throw MacInputError.eventCreation }
-        self.source = source; self.bounds = bounds; location = initialLocation
+        self.source = source; self.bounds = bounds
+        location = CGPoint(x: min(max(initialLocation.x, bounds.minX), bounds.maxX - 1), y: min(max(initialLocation.y, bounds.minY), bounds.maxY - 1))
     }
     public func prepare(_ injections: [InputInjection]) throws -> [MacPreparedEvent] {
         guard injections.count <= 1024 else { throw MacInputError.batchTooLarge }
@@ -168,15 +176,28 @@ public final class MacInputEventBuilder {
 public final class MacCGEventSink: InputBatchSink {
     private let builder: MacInputEventBuilder
     private var submittedHeld: Set<InputControl> = []
-    public init(bounds: CGRect, initialLocation: CGPoint) throws { builder = try MacInputEventBuilder(bounds: bounds, initialLocation: initialLocation) }
+    private let destination: MacInputDestination
+    public init(bounds: CGRect, initialLocation: CGPoint, destination: MacInputDestination = .hid) throws {
+        builder = try MacInputEventBuilder(bounds: bounds, initialLocation: initialLocation)
+        self.destination = destination
+    }
     public func apply(_ injections: [InputInjection]) throws {
         guard !injections.isEmpty else { return }
+        if case .localProcessKeyboardProbe = destination {
+            for injection in injections {
+                switch injection {
+                case .anchor: break
+                case .semantic(.press(.key)), .semantic(.release(.key)), .semantic(.keyRepeat(.key)): break
+                default: throw MacInputError.unsupportedProbeEvent
+                }
+            }
+        }
         guard CGPreflightPostEventAccess() else { throw MacInputError.permissionDenied }
         let events = try builder.prepare(injections)
         for prepared in events {
             if case let .press(control) = prepared.mutation { submittedHeld.insert(control) }
             guard CGPreflightPostEventAccess() else { throw MacInputError.permissionDenied }
-            prepared.event.post(tap: .cghidEventTap)
+            post(prepared.event)
             if case let .release(control) = prepared.mutation { submittedHeld.remove(control) }
         }
     }
@@ -193,11 +214,18 @@ public final class MacCGEventSink: InputBatchSink {
                 // Try releases even after preflight denial; posting can still be
                 // denied by the OS. Keep/report uncertainty for that condition.
                 let authorized = CGPreflightPostEventAccess()
-                for event in events { event.event.post(tap: .cghidEventTap) }
+                for event in events { post(event.event) }
                 if authorized { submittedHeld.remove(control) } else { failures += 1 }
             } catch { failures += 1 }
         }
         return failures == 0 ? nil : "OS release submission uncertain for \(failures) controls"
     }
     public func fenceMotion() { builder.fenceMotion() }
+    private func post(_ event: CGEvent) {
+        switch destination {
+        case .hid: event.post(tap: .cghidEventTap)
+        case .localProcessKeyboardProbe:
+            if event.type == .keyDown || event.type == .keyUp || event.type == .flagsChanged { event.postToPid(getpid()) }
+        }
+    }
 }
