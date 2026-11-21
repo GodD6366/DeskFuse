@@ -30,6 +30,7 @@ def main() -> None:
             if len(parts) == 2 and parts[1].startswith(executable):
                 raise SystemExit(f"Development app is running (pid {parts[0]}); close it before rebuilding.")
     subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseNativeApp"], cwd=ROOT, check=True)
+    subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseOCRWorker"], cwd=ROOT, check=True)
     bin_path = Path(subprocess.check_output(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--show-bin-path"], cwd=ROOT, text=True).strip())
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".deskfuse-native-dev-", suffix=".app", dir=output.parent))
@@ -38,6 +39,10 @@ def main() -> None:
         contents = staging / "Contents"
         (contents / "MacOS").mkdir(parents=True)
         shutil.copy2(bin_path / "DeskFuseNativeApp", contents / "MacOS/DeskFuseNativeApp")
+        (contents / "Helpers").mkdir()
+        worker = contents / "Helpers/DeskFuseOCRWorker"
+        shutil.copy2(bin_path / "DeskFuseOCRWorker", worker)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(worker)], check=True)
         plist = {
             "CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": "DeskFuseNativeApp",
             "CFBundleName": "DeskFuse Native Dev", "CFBundleDisplayName": "DeskFuse Native Dev",

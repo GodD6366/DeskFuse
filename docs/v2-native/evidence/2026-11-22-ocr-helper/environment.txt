@@ -1,0 +1,33 @@
+2026-11-21T20:45:36.314669+00:00
+$ sw_vers
+ProductName:		macOS
+ProductVersion:		27.3
+BuildVersion:		26C5035r
+$ uname -m
+arm64
+$ xcode-select -p
+/Applications/Xcode.app/Contents/Developer
+$ xcodebuild -version
+Xcode 27.2
+Build version 27B52
+$ xcrun --sdk macosx --show-sdk-version
+27.2
+$ swift --version
+swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
+Target: arm64-apple-macosx27.3.0
+$ git rev-parse HEAD
+570f46e661b2b3c29195e4730a09392338bca5f7
+$ git status --short -- native interop docs/v2-native
+ M docs/v2-native/ADR-003-process-model-and-memory-reclamation.md
+ M interop/build-native-dev-app.py
+ M interop/run-native-auth-poc.py
+ M native/macos/DeskFuseApp/DeskFuseApp.swift
+ M native/macos/DeskFuseApp/ResourceCheck.swift
+ M native/macos/DeskFuseAppSupport/HistorySession.swift
+ D native/macos/DeskFuseAppSupport/LocalImageTextRecognizer.swift
+ M native/macos/Package.swift
+ M native/macos/Tests/DeskFuseAppSupportTests/HistorySessionTests.swift
+?? native/macos/DeskFuseAppSupport/OCRWorkerClient.swift
+?? native/macos/DeskFuseOCR/
+?? native/macos/DeskFuseOCRWorker/
+?? native/macos/Tests/DeskFuseAppSupportTests/OCRWorkerTests.swift

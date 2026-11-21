@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 import Vision
 
-public enum LocalOCRError: Error, Equatable, Sendable { case unsupported, invalidImage, imageTooLarge, busy, unavailable }
+public enum ImageRecognitionError: Error, Equatable, Sendable { case invalidImage, imageTooLarge }
 
 /// One worker; ImageIO/Vision never execute on MainActor. Only verified local
 /// bytes enter this path. No URL/network input, background scanning or helper.
@@ -19,11 +19,11 @@ public actor LocalImageTextRecognizer {
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
-              width > 0, height > 0 else { throw LocalOCRError.invalidImage }
-        guard width <= 32_768, height <= 32_768, width <= 40_000_000 / height else { throw LocalOCRError.imageTooLarge }
+              width > 0, height > 0 else { throw ImageRecognitionError.invalidImage }
+        guard width <= 32_768, height <= 32_768, width <= 40_000_000 / height else { throw ImageRecognitionError.imageTooLarge }
         let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 2560,
                        kCGImageSourceShouldCacheImmediately: true, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { throw LocalOCRError.invalidImage }
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { throw ImageRecognitionError.invalidImage }
         try Task.checkCancellation()
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
