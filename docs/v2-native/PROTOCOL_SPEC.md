@@ -160,10 +160,23 @@ Phase 0B 固定下列 payload 的精确偏移及错误码，不沿用旧的裸 K
 - TLS 客户端创建奇数 stream_id，服务端创建偶数；0 禁用，同一 TCP 连接内不复用 ID。每方向独立 FIN，双 FIN 或 RESET 后关闭；不存在的 ID、重复 OPEN 或 FIN 后 DATA 视为协议错误。
 - Control 和 InputControl 各只有一个双向逻辑流；Motion、Audio 为独立逻辑流；每个 Blob／文件块有独立 Data stream_id。OPEN 绑定 channel、操作头和接收窗口；不再依赖 QUIC Stream ID 或隐含 FIN。
 - 每个外层 payload <=32KiB，Control 内层 4MiB 消息及其他大帧可跨 DATA 分片。各逻辑流单独重组与长度检查；Motion/Audio 每条内层消息带 4B 长度，不把 TCP read 边界当消息边界。
-- 每流初始每方向窗口 256KiB，单连接接收／发送应用缓冲各上限 8MiB，最多 64 个活跃流；OPEN、FIN、RESET、WINDOW_UPDATE 不消耗数据窗口，另行限速并保留控制处理预算。WINDOW_UPDATE 表示已消费字节带来的信用，不允许溢出。数值在 Phase 0A 测量后冻结。
+- 每流窗口由双向 OPEN 协商，上限候选 256KiB；PoC 初始预留 128KiB，单连接接收／发送应用缓冲各上限 8MiB，最多 64 个活跃/等待确认的流。64×256KiB 会超过总预算，不能只限制已经收到的字节而继续超额授信。OPEN、FIN、RESET、WINDOW_UPDATE 不消耗数据窗口，另行限速并保留控制处理预算。WINDOW_UPDATE 只返回实际消费过的字节，不允许溢出。数值在 Phase 0A 测量后冻结。
 - 调度优先输入与音频，并给 Control 保底；Bulk 队列背压，限制提交给 TLS/socket 的未完成写入量，不能把整个文件预排队。FIN 仅表示该方向字节发送结束；业务成功仍需 Blob 哈希校验／块 Ack。
 - RESET 携带有限错误码，取消两方向并回收状态。断连丢弃所有逻辑流，按 session 重建、撤回输入；文件按持久化位图恢复，不续接半个 TCP 帧。
 - Motion 以 125–250Hz 发送最新累计值；可靠屏障与快照保持。音频重新协商为 20ms 帧。TCP 仍有队头阻塞，不能沿用正常 QUIC SLO。
+
+### Phase 0A 流控与关闭细化草案（尚未冻结）
+
+- OPEN payload 为 `[kind:u8][value:u32 LE][operation_header...]`。kind=0 请求，value 是本端预留的接收窗口；kind=1 接受，value 是接收端独立预留的反向窗口；kind=2 拒绝，value 是有限错误码。接受/拒绝不得带 operation header；请求只允许 Data 携带 <=4KiB 的操作头。发起者收到接受之前不得发送 DATA；接受端必须先发出接受帧再发送 DATA。双方窗口上限分别生效，不借用另一方向的信用。
+- PoC 默认每流预留 128KiB（上限 256KiB），总预留不超过 8MiB，最多 64 条流，其中为 Control/InputControl/Motion/Audio 各保留一份窗口及名额；Data 至多占 60 份。资源不足通过 OPEN 拒绝返回，不给未分配缓冲的流授信。该值是验证实现，不是已冻结的吞吐预算。
+- 四种单例通道仅由已确定的主会话发起者 OPEN，单连接内不得重新创建；Data 允许双方发起。ID 各按本方奇/偶角色递增，不复用，拒绝重复或倒退的请求；拒绝掉的 ID 也不再使用。OPEN 接受/拒绝对应原 ID 和 channel，不是另开一个流。
+- 两方向分别 FIN。正常流只有在双方 FIN、待消费字节清空、已发送信用全部返回及最终 WINDOW_UPDATE 已提交后回收；FIN 后仍允许处理信用结算。这样不会把跨方向交错的最后信用更新误判成未知流。FIN 不表示业务完整性通过。
+- RESET payload 为 `[kind:u8][reason:u32 LE]`，kind=0 请求、kind=1 确认，确认回显对应原因。有限原因：Cancelled=0、NoResources=1、Unsupported=2、Failed=3、Protocol=4。请求后停止提交该流新 DATA 并丢弃未发送队列；在确认到达前保留有界取消状态，丢弃对端已在途的 DATA，但仍核算此前授出的剩余信用。对端确认排在已经提交 socket 的数据之后；确认后不存在合法的迟到 DATA。双方同时 RESET 时分别完成确认，不提前回收。
+- 取消状态仍占流名额，初始确认等待上限 1s；超时关闭整个连接并撤回输入，而不是无限保留墓碑。Control/InputControl 的结束或 Reset 结束当前主会话，不能单独重开继续输入。
+- 应用发送队列最多预留 8MiB，Data 不能耗尽为四类实时/控制通道保留的 512KiB。元数据队列另有帧数与字节上限，接收元数据另做速率限制；可靠队列无法维持正确性时关闭连接。提交给 TLS/socket 的 write 必须有界，不能把调度器中的全部帧一次取出交给系统。
+- PoC 同时限制发送队列条目：每流 <=64 份、全连接 <=1024 份、Data <=960 份；只按 payload 字节计数不足以防止大量 1B 消息消耗堆对象。元数据待拒绝队列 <=128 帧，其他操作用每流有界标志/累计信用合并。接收元数据初始预算 16,384 帧/s；OPEN 等待接受上限 5s，超时关闭连接。以上限值仍需负载测量后冻结。
+
+这些补充需要确定性故障与真实 TCP 连接验证，之后还须与最小 C++ 端对照，不能直接当 Phase 0B 冻结完成。
 
 ## 7. 控制消息、错误与互操作门禁
 
