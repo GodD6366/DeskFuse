@@ -75,11 +75,13 @@ private final class LoopbackTrial {
     }
 
     func run() async -> TrialReport {
-        await withCheckedContinuation { continuation in
+        let report: TrialReport = await withCheckedContinuation { continuation in
             self.continuation = continuation
             do { try start() }
             catch { finish(false, "setup: \(error)") }
         }
+        withExtendedLifetime(self) {}
+        return report
     }
 
     private func observe(_ value: TLSVerification) {
@@ -154,9 +156,9 @@ private final class LoopbackTrial {
         group.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in self?.accept(connection) }
         }
-        group.stateUpdateHandler = { [weak self] state in
+        group.stateUpdateHandler = { [weak self, weak group] state in
             Task { @MainActor in
-                guard let self, !self.finished else { return }
+                guard let self, let group, !self.finished else { return }
                 self.trace("group \(isClient ? "client" : "server"): \(state)")
                 switch state {
                 case .ready:
@@ -195,9 +197,9 @@ private final class LoopbackTrial {
     }
 
     private func installState(_ connection: NWConnection, isClient: Bool) {
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
             Task { @MainActor in
-                guard let self, !self.finished else { return }
+                guard let self, let connection, !self.finished else { return }
                 self.trace("stream \(isClient ? "client" : "server"): \(state)")
                 switch state {
                 case .ready:

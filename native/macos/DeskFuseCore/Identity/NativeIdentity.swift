@@ -6,6 +6,7 @@ public enum IdentityError: Error, Equatable {
     case security(OSStatus)
     case keyCreation, unsupportedKey, invalidCertificate, invalidFingerprint, pinMismatch
     case certificateExpired, certificateNotYetValid, certificateSignature, invalidValidity
+    case invalidSessionParameters
 }
 
 extension DeviceID: Codable {

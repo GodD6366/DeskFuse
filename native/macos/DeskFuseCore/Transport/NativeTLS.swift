@@ -61,7 +61,39 @@ public enum NativeTLS {
             options = quic.securityProtocolOptions
             parameters = NWParameters(quic: quic)
         }
-        if let identity { sec_protocol_options_set_local_identity(options, identity.securityIdentity) }
+        configure(options, identity: identity?.securityIdentity, peer: peer, observer: observer)
+        return parameters
+    }
+
+    /// The public Network C API exposes nw_quic_get_stream_type on macOS 12+;
+    /// the Swift overlay does not expose that metadata field. Use the native C
+    /// objects when routing incoming Datagram vs Stream, without private bridging.
+    public static func quicParameters(
+        purpose: ConnectionPurpose, identity: NativeIdentity, peer: PeerAuthentication,
+        observer: @escaping @Sendable (TLSVerification) -> Void = { _ in }
+    ) throws -> nw_parameters_t {
+        if case .pairingWindow = peer, purpose != .pairing { throw PairingError.invalidState }
+        let localIdentity = identity.securityIdentity
+        let parameters = nw_parameters_create_quic({ options in
+            purpose.alpn(for: .quic).withCString { nw_quic_add_tls_application_protocol(options, $0) }
+            nw_quic_set_stream_is_unidirectional(options, false)
+            nw_quic_set_idle_timeout(options, 10_000)
+            nw_quic_set_initial_max_data(options, 8 * 1024 * 1024)
+            nw_quic_set_initial_max_streams_bidirectional(options, 64)
+            nw_quic_set_initial_max_stream_data_bidirectional_local(options, 256 * 1024)
+            nw_quic_set_initial_max_stream_data_bidirectional_remote(options, 256 * 1024)
+            nw_quic_set_initial_max_stream_data_unidirectional(options, 256 * 1024)
+            nw_quic_set_max_datagram_frame_size(options, 1100)
+            configure(nw_quic_copy_sec_protocol_options(options), identity: localIdentity, peer: peer, observer: observer)
+        })
+        return parameters
+    }
+
+    private static func configure(
+        _ options: sec_protocol_options_t, identity: sec_identity_t?, peer: PeerAuthentication,
+        observer: @escaping @Sendable (TLSVerification) -> Void
+    ) {
+        if let identity { sec_protocol_options_set_local_identity(options, identity) }
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
         sec_protocol_options_set_max_tls_protocol_version(options, .TLSv13)
         sec_protocol_options_set_peer_authentication_required(options, true)
@@ -91,6 +123,5 @@ public enum NativeTLS {
                 completion(false)
             }
         }, verificationQueue)
-        return parameters
     }
 }
