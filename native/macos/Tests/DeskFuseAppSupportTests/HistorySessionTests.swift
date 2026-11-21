@@ -1,15 +1,19 @@
 import AppKit
 import DeskFuseCore
+import DeskFuseOCR
 import Foundation
 import Testing
 @testable import DeskFuseAppSupport
 
 @Suite("Native history session and capture")
 struct HistorySessionTests {
+    private var workerExecutable: URL {
+        testOCRWorkerExecutable()
+    }
     @Test @MainActor func realVisionRecognizesLocalImageAndPersistsDerivedText() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-v2-ocr-test-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true)
+        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
         let board = NSPasteboard(name: .init("DeskFuse-v2-ocr-test-\(UUID())"))
         defer { board.releaseGlobally() }
         let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1000, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
@@ -35,7 +39,7 @@ struct HistorySessionTests {
 
     @Test func invalidImagesAndCancelledRecognitionDoNotReturnText() async throws {
         let worker = LocalImageTextRecognizer()
-        await #expect(throws: LocalOCRError.invalidImage) { try await worker.recognize(Data([1, 2, 3])) }
+        await #expect(throws: ImageRecognitionError.invalidImage) { try await worker.recognize(Data([1, 2, 3])) }
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
             return try await worker.recognize(Data([1, 2, 3]))

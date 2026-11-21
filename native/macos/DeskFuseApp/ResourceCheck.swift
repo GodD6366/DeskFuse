@@ -5,7 +5,7 @@ import DeskFuseCore
 import Foundation
 import Network
 
-struct NativeMemorySample: Codable {
+struct NativeMemorySample: Encodable {
     let phase: String
     let elapsedMilliseconds: Int64
     let residentBytes: UInt64

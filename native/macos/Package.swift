@@ -7,6 +7,7 @@ let package = Package(
     products: [
         .library(name: "DeskFuseCore", targets: ["DeskFuseCore"]),
         .executable(name: "DeskFuseNativeApp", targets: ["DeskFuseApp"]),
+        .executable(name: "DeskFuseOCRWorker", targets: ["DeskFuseOCRWorker"]),
         .executable(name: "deskfuse-input-poc", targets: ["InputPoC"]),
         .executable(name: "deskfuse-network-poc", targets: ["NetworkPoC"]),
         .executable(name: "deskfuse-quic-channels-poc", targets: ["QUICChannelsPoC"]),
@@ -19,6 +20,8 @@ let package = Package(
         .systemLibrary(name: "CSQLite", path: "CSQLite", pkgConfig: "sqlite3"),
         .target(name: "DeskFuseCore", dependencies: ["CSQLite"], path: "DeskFuseCore"),
         .target(name: "DeskFuseAppSupport", dependencies: ["DeskFuseCore"], path: "DeskFuseAppSupport"),
+        .target(name: "DeskFuseOCR", dependencies: ["DeskFuseCore"], path: "DeskFuseOCR"),
+        .executableTarget(name: "DeskFuseOCRWorker", dependencies: ["DeskFuseCore", "DeskFuseOCR"], path: "DeskFuseOCRWorker"),
         .executableTarget(name: "DeskFuseApp", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "DeskFuseApp", exclude: ["DESIGN.md"]),
         .executableTarget(name: "InputPoC", dependencies: ["DeskFuseCore"], path: "Tests/InputPoC"),
         .executableTarget(name: "NetworkPoC", dependencies: ["DeskFuseCore"], path: "Tests/NetworkPoC"),
@@ -28,7 +31,7 @@ let package = Package(
         .executableTarget(name: "ClipboardPoC", dependencies: ["DeskFuseCore"], path: "Tests/ClipboardPoC"),
         .executableTarget(name: "HistoryPoC", dependencies: ["DeskFuseCore"], path: "Tests/HistoryPoC"),
         .testTarget(name: "DeskFuseCoreTests", dependencies: ["DeskFuseCore"], path: "Tests/DeskFuseCoreTests"),
-        .testTarget(name: "DeskFuseAppSupportTests", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "Tests/DeskFuseAppSupportTests"),
+        .testTarget(name: "DeskFuseAppSupportTests", dependencies: ["DeskFuseCore", "DeskFuseAppSupport", "DeskFuseOCR", "DeskFuseOCRWorker"], path: "Tests/DeskFuseAppSupportTests"),
     ],
     swiftLanguageModes: [.v6]
 )

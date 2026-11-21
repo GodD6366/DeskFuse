@@ -4,13 +4,17 @@ Phase 0A 本地 Vision 路径，仅显式点击“识别图片文字”后运行
 
 ## 数据路径
 
-`HistorySession` 从历史库 prepare 并校验完整 Blob，再取 PNG（优先）或 TIFF。图片内容 hash 与识别结果绑定；同一内容已存在结果时返回缓存。一个会话最多一笔识别，独立 actor 串行执行 ImageIO/Vision，主线程只更新进度和原生控件。取消在解码/识别前后检查；Vision 同步 perform 已开始时不能保证即时停止，但取消任务不提交结果。App 关闭会话后也拒绝晚到提交；关窗可以完成已经明确发起的识别并存库，释放的窗口不重新加载详情。
+`HistorySession` 从历史库 prepare 并校验完整 Blob，再取 PNG（优先）或 TIFF。图片内容 hash 与识别结果绑定；同一内容已存在结果时返回缓存。一个会话最多一笔识别，主线程只更新进度和原生控件。首轮原位 actor 实现的 Vision 常驻成本未满足候选预算，目前改为按需 worker PoC，进程/权限边界先记录在 [ADR-003](../../docs/v2-native/ADR-003-process-model-and-memory-reclamation.md)。
+
+`OCRWorkerClient` 在后台执行阻塞管道 IO，只启动同 bundle `Contents/Helpers/DeskFuseOCRWorker`，无 shell 或外部命令参数。子进程独立串行 actor 执行 ImageIO/Vision。输入是匿名 stdin 的4B LE长度+<=8MiB图片，写完关闭；helper必须读到准确长度和EOF。输出是单份版本化JSON，父进程最多接收512KiB（覆盖64KiB文字被JSON控制字符转义后的膨胀），再次验证版本、退出状态和文字长度。stderr不转发到产品诊断。
+
+父进程30s watchdog或任务取消会SIGKILL并wait子进程，SIGPIPE按写管道局部禁用，避免子进程早退杀死主App。worker自身也有30s watchdog，父进程强杀后不会永久留存。进程只是资源隔离，仍是同一用户权限，不是安全沙箱。App关闭会话拒绝晚到存库；关窗可以完成已经明确发起的识别并存库，释放的窗口不重新加载详情。没有隐式回退到主App内Vision。
 
 通过图片头读取宽高，拒绝任一维 >32768 或总像素 >40,000,000，再将最长边缩至 2560 后识别。准备缓存总计仍 <=8MiB，且 ImageIO/Vision 内部分配不由这个缓存大小约束。图片头检查和降采样降低常见资源开销，不构成对任意恶意图片/系统解码器的硬内存或时间保证。
 
 Vision 使用 accurate、自动语言检测和系统语言修正。最多取 1024 行第一候选，结果 <=64KiB UTF-8；超限保留完整可容纳的行并标注部分结果，不在 UTF-8 字符中间截断。空结果同样缓存并明确显示“没有识别到文字”；这不是失败。当前没有重识别/语言选择/置信度 UI，准确率不作普遍承诺。
 
-`autoreleasepool` 释放本次图像/request 的 Objective-C 临时对象。它不能强制 Vision 模型、Metal/分配器或系统服务归还内存，资源门禁以实际 RSS/physical footprint 样本为准。
+worker内`autoreleasepool`释放图像/request临时对象，进程结果返回后立即退出并由父进程reap。首轮进程内基线证明仅`autoreleasepool`不能强制Vision模型、Metal/分配器或系统服务归还内存；资源门禁以实际主App、worker及总成本样本为准。
 
 ## 持久化与复制
 
@@ -28,4 +32,6 @@ Swift Testing 使用真实像素缓冲绘制 `DeskFuse OCR 7429` 并编码 PNG�
 
 真实 .app 自检验证识别、搜索定位图片、原 PNG 不变及“复制文字”的精确内容，并生成 `history-ocr.png`。资源探针使用 1 张首次图片和 5 张不同批量图片，各观察 30s/5min，并保持同进程双 TCP mTLS 端点与历史库；系统模型缓存可能已被前序测试预热，不能称为系统冷模型测试。
 
-尚缺大规模图片/语言/旋转/复杂版式准确率矩阵、取消中系统调用的最坏耗时、持续负载/CPU/能耗与最低系统/Intel 测量。平台识别和原生截图不替代 general pasteboard 应用矩阵或人工 VoiceOver/键盘验收。
+生命周期测试另覆盖真实helper无效图片、组件缺失、超时/主动取消后的kill+wait、启动前取消不派生进程、空/超大/错误版本/非零退出。worker退出前回报自身RSS/physical footprint，父进程保存最多32笔无内容测量；这是退出前采样，不是峰值，也不与跨时刻主App样本相加冒充同时总量。
+
+尚缺大规模图片/语言/旋转/复杂版式准确率矩阵、持续负载/CPU/能耗与最低系统/Intel 测量。平台识别和原生截图不替代 general pasteboard 应用矩阵或人工 VoiceOver/键盘验收。生产helper签名、沙箱/权限、启动和打包验收须单独完成；当前开发App使用ad-hoc签名。

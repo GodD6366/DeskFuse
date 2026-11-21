@@ -18,6 +18,7 @@
 - 原生历史 App 阶段：真实菜单栏、AppKit/SwiftUI 窗口与独立开发 bundle；手动记录、分页搜索、引用/离线收藏、文本/图片详情、复制、诊断/反馈。窗口会话与 provider 生命周期分离，重启核对 current 保护，启动中退出等待收尾，退出物化未读 promise。98 个测试和真实 .app 自检通过；命名 pasteboard/临时数据、浅色/深色窄窗/错误状态渲染验证，不访问 v1。没有自动采集、网络或输入业务接入。
 - TCP 控制会话阶段：有界 4B 长度前缀重组、探索性 Hello/Ready 编码、方向接收预算、版本/必需能力协商、当前 socket 证书绑定、双 Ready、Ping/Pong 与统一关闭。112 个测试和 7 项真实 mTLS 场景通过，含 1MiB 消息、提前业务/错误绑定/超长/缺失 Ready/未支持流/当前 socket pin 不符拒绝。仅开放投递探针，不是输入、剪贴板或文件授权；尚未接入 App 网络界面和 QUIC 业务。
 - 本地 OCR/资源阶段：独立串行 Vision、图片像素与文字预算、schema 1→2、独立派生 FTS、原内容保持、识别文字复制；117 个测试和真实 .app 动作/渲染通过。首次/5 张批量 OCR 各测 30s/5min，20 次窗口对象释放，网络持续 Ready/心跳。**候选性能未通过**：关窗空闲 30s RSS 122.8MiB；首次 OCR 后 5min physical footprint 222.7MiB，不能以 RSS 回落至29.6MiB宣称内存达标。
+- 按需 OCR worker 阶段：同bundle单请求helper、匿名有界IPC、30s watchdog/取消kill+wait、自终止、无内容测量；主App不再直接链接Vision，122项测试和统一回归通过。首次OCR后5min主Appfootprint为51.4MiB，6个worker全部reap，但活跃worker退出前footprint约242MiB；空闲30s RSS仍123.9MiB，候选门禁未通过。保留按需资源回收方向，不声称总系统/活跃峰值已验收。
 
 这里的“释放”指模型输出 Release 事件，尚未验证 OS sink 的真实效果。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
@@ -30,7 +31,7 @@
 | 输入 | **确定性模型已实现；平台 PoC 未完成** | 真实捕获/注入、专用线程与队列、强杀/权限/热切、双 Target 仲裁、两机故障及延迟/吞吐测量 |
 | 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已验证** | 真正网络下载/合并、流式大对象及整库磁盘预算、general pasteboard 应用矩阵、提供者强杀/断电、Windows 最小窗口壳、OCR 大规模准确率/资源方案、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
-| 原生资源基线 | **已有 AppKit/SwiftUI/网络/SQLite/OCR 实测；候选预算未通过** | 空闲 30s RSS 122.8MiB；OCR 后 5min footprint 约220MiB。评估按需 OCR helper/窗口冷启成本，继续 CPU/能耗/音频/文件负载与总进程预算 |
+| 原生资源基线 | **已有原位/按需 OCR helper 对照；候选预算未通过** | helper回收后主Appfootprint约51–56MiB，空闲30s RSS仍123.9MiB。继续窗口/框架冷启、CPU/能耗/音频/文件负载、活跃worker峰值/同时总成本 |
 | 音频系统边界 | 未开始 | HAL 回环/共享内存重启/安装卸载与 VAD 最小安装评估 |
 | Windows 会话权限 | 未开始 | 签名服务/实际 Session 代理、IPC ACL、UIPI/UAC/锁屏、用户/RDP 切换 |
 
@@ -49,6 +50,8 @@
 原生 App 阶段已提交 `13a4302`；最新 112 项统一回归、TCP 控制会话和 App 自检夹具修正见 [控制会话证据](evidence/2026-11-22-control-session/README.md)。自检修正为独立临时目录，避免两个夹具并发创建父子目录时的权限检查竞争；连续 8 次重验通过，未放宽目录校验。
 
 TCP 控制会话阶段已提交 `71b6d2a`；117 项统一回归、真实本地 Vision、窗口释放和完整 30s/5min 内存基线见 [OCR/资源证据](evidence/2026-11-22-local-ocr-resources/README.md)。功能正确性通过，内存候选门禁未通过；两者分开记录。
+
+本地OCR/资源阶段已提交`570f46e`；最新122项回归、helper退出/取消/超时、主App与worker资源对照见 [按需OCR证据](evidence/2026-11-22-ocr-helper/README.md)。临时worker不继承身份/数据库，只接收已校验图片，进程图/权限边界已先写入ADR-003。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 

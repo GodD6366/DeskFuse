@@ -14,18 +14,21 @@ public struct HistoryDetail: Sendable {
 public actor HistorySession {
     private let store: ClipboardHistoryStore
     private let captureService = LocalClipboardCapture()
-    private let textRecognizer = LocalImageTextRecognizer()
+    private let textRecognizer: OCRWorkerClient
+    private var workerMeasurements: [OCRWorkerMeasurement] = []
     private var recognizing = false
     private var closed = false
     public let source: DeviceID
 
-    private init(store: ClipboardHistoryStore, source: DeviceID) { self.store = store; self.source = source }
+    private init(store: ClipboardHistoryStore, source: DeviceID, workerExecutable: URL) {
+        self.store = store; self.source = source; textRecognizer = OCRWorkerClient(executable: workerExecutable)
+    }
 
     /// Explicit executor boundary: Keychain and SQLite opening must not stall the
     /// first native window. No reference to the private key crosses this boundary.
-    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false) async throws -> HistorySession {
+    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false, workerExecutable: URL = OCRWorkerClient.bundledExecutable) async throws -> HistorySession {
         let identity = try ephemeralIdentity ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
-        return try HistorySession(store: ClipboardHistoryStore(directory: directory), source: identity.deviceID)
+        return try HistorySession(store: ClipboardHistoryStore(directory: directory), source: identity.deviceID, workerExecutable: workerExecutable)
     }
 
     public func rows(query: String, favorites: Bool, offset: Int = 0) async throws -> [HistoryEntry] {
@@ -71,6 +74,8 @@ public actor HistorySession {
               let representation = prepared.offer.representations.first(where: { $0.type == type }) else { throw LocalOCRError.unsupported }
         if let cached = try await store.recognizedText(id), cached.imageSHA256 == representation.sha256 { return cached }
         let result = try await textRecognizer.recognize(bytes)
+        if workerMeasurements.count == 32 { workerMeasurements.removeFirst() }
+        workerMeasurements.append(result.measurement)
         try Task.checkCancellation()
         guard !closed else { throw LocalOCRError.unavailable }
         let recognized = HistoryRecognizedText(imageSHA256: representation.sha256, text: result.text, truncated: result.truncated)
@@ -82,6 +87,7 @@ public actor HistorySession {
     public func release(_ token: UUID) async throws { try await store.releaseProtection(token) }
     public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
     public func statistics() async throws -> HistoryStatistics { try await store.statistics() }
+    public func ocrWorkerMeasurements() -> [OCRWorkerMeasurement] { workerMeasurements }
     public func close() async throws { closed = true; try await store.close() }
 }
 
@@ -104,7 +110,9 @@ public enum HistoryPresentation {
             case .invalidImage: return "图片无法解码，未识别文字。请重新获取原图片。"
             case .imageTooLarge: return "图片像素超过当前识别上限。请缩小图片后重试。"
             case .busy: return "正在识别另一张图片，请完成后再试。"
-            case .unavailable: return "历史会话已经关闭。重新打开开发 App 后再试。"
+            case .unavailable: return "图片识别组件或历史会话不可用。重新构建并打开开发 App 后再试。"
+            case .timeout: return "图片识别超时，识别进程已回收。请缩小图片后重试。"
+            case .invalidReply, .workerFailed: return "图片识别进程未能完成，已回收。请重试；仍失败时复制诊断并反馈。"
             }
         }
         if let error = error as? ClipboardCaptureError {

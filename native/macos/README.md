@@ -30,15 +30,15 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录、网络或输入控制。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
 
-本机图片详情提供“识别图片文字”。Vision 在独立串行 actor 上处理已校验的 PNG/TIFF，只在显式点击时运行；图片头限制 <=40MP、每维 <=32768，识别解码最长边缩至 2560。结果最多 1024 行/64KiB UTF-8，文字总存储 <=32MiB；达到上限明确拒绝，不删除原始内容。派生文字与原剪贴板 Offer/Blob 分开，进入独立 FTS/短词搜索，原图与原文字复制语义不变；“复制文字”显式发布识别结果。未识别、无文字、失败与部分结果有各自状态，无法保证任意图片/语言识别准确率。
+本机图片详情提供“识别图片文字”。只在显式点击时，按需派生同 bundle 的 `DeskFuseOCRWorker`，经匿名管道处理已校验的 PNG/TIFF；主 App 不链接 Vision，worker单次结果后退出/reap，30s超时或取消杀死并回收。图片头限制 <=40MP、每维 <=32768，识别解码最长边缩至 2560。结果最多 1024 行/64KiB UTF-8，文字总存储 <=32MiB；达到上限明确拒绝，不删除原始内容。派生文字与原剪贴板 Offer/Blob 分开，进入独立 FTS/短词搜索，原图与原文字复制语义不变；“复制文字”显式发布识别结果。未识别、无文字、失败与部分结果有各自状态，无法保证任意图片/语言识别准确率。
 
-完整数据/取消/版本升级边界见 [OCR_POC.md](OCR_POC.md)。Vision 在本进程内执行，最终资源预算尚未冻结；不能把 `autoreleasepool` 视为释放系统模型缓存的证明。
+完整数据/取消/版本升级边界见 [OCR_POC.md](OCR_POC.md)。首轮本进程Vision基线未达候选预算，当前按需helper尚属评估；它是相同用户权限的资源隔离，不是沙箱。最终资源预算尚未冻结，需同时报告主App/helper/系统成本。
 
 窗口关闭释放视图详情，历史会话与 provider 随 App 常驻；只监测剪贴板所有权变化以解除旧保护。退出等待正在进行的启动、物化未读 promise，然后关闭历史库；失败保留窗口并提供恢复入口。`Cmd-1` 打开历史、`Shift-Cmd-C` 复制历史选项、`Cmd-H` 隐藏 App，文本框沿用系统编辑菜单。
 
 `--app` 会构建真实 .app 并运行 `--self-check`：临时私有数据库、独立命名 pasteboard、内存身份，不写 Keychain、不读取 general pasteboard、不启动网络。检查手动记录/详情/收藏/复制、图片缩略图、窗口重建、退出物化和启动中退出；保存浅色、深色窄窗及错误恢复的原生渲染 PNG。此证据不替代手动键盘、VoiceOver、真实应用粘贴矩阵或资源基线。
 
-`--resources` 另运行 `--resource-check`：同进程两个 loopback mTLS Control 端点保持双 Ready/心跳，包含真实 AppKit/SwiftUI/SQLite。测量关窗空闲 30s、20 次窗口循环、首次及 5 张不同图片 OCR 后 30s/5min；使用 `task_info(TASK_VM_INFO)` 分别记录 resident_size 与 phys_footprint，弱引用验证窗口/controller/model 的释放。只计主进程，不计系统 Vision/WindowServer 等服务成本；不把 OCR 模型 warm 状态当系统冷启，也不把指标超限转换成预算通过。
+`--resources` 另运行 `--resource-check`：同进程两个 loopback mTLS Control 端点保持双 Ready/心跳，包含真实 AppKit/SwiftUI/SQLite。测量关窗空闲 30s、20 次窗口循环、首次及 5 张不同图片 OCR 后 30s/5min；使用 `task_info(TASK_VM_INFO)` 分别记录 resident_size 与 phys_footprint，弱引用验证窗口/controller/model 的释放。每笔worker另报退出前RSS/footprint和reap状态，不把跨时刻样本相加当同时总量，也不计系统 Vision/WindowServer 等服务成本；不把系统模型warm状态当系统冷启，也不把指标超限转换成预算通过。
 
 ## 当前代码
 
@@ -47,7 +47,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
 - `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
 - `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。当前接收已准备的 <=8MiB 内容，流式大对象与总磁盘预算尚待接入。
-- `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、串行本地 Vision OCR、收藏分页和恢复文案；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
+- `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、受控OCR worker client、收藏分页和恢复文案；`DeskFuseOCR/`/`DeskFuseOCRWorker/`仅负责单张本地识别；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
 - `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
 - TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；上层 `NativeControlPeer` 已接双 Ready，租约及各类业务路由仍待接入。
 - `ControlMessage`/`ControlSession`/`NativeControlPeer`：4B 长度前缀有界重组、Hello 版本/能力/方向接收上限、随机 session/generation 与双 Ready；从当前 TLS socket metadata 重新检查实际证书 pin，不以监听器共享 observer 关联身份。仅开放心跳与字节投递探针，不授予输入/剪贴板/文件权限。详见 [控制会话边界](CONTROL_POC.md)。

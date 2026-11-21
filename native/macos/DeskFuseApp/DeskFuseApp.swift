@@ -170,6 +170,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             await controller.model.refresh(select: ocrID)
             await controller.model.loadDetail()
             await controller.model.recognizeText()
+            let ocrWorkers = await session.ocrWorkerMeasurements()
+            report["ocrWorkerReaped"] = ocrWorkers.count == 1 && ocrWorkers.allSatisfy(\.reaped)
             report["ocrTextRecognized"] = controller.model.detail?.recognized?.text.contains("7429") == true
             report["ocrSearchFindsImage"] = try await session.rows(query: "7429", favorites: false).map(\.id) == [ocrID]
             report["ocrPreservedImage"] = try await session.detail(ocrID).prepared.cachedBytes["public.png"] == ocrImageBytes
@@ -227,7 +229,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             try await runtime.copy(id) // Leave the new promise unread until close.
             try await runtime.close()
             report["materializedBeforeExit"] = runtime.board.string(forType: .string) == payload
-            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText"]
+            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
             report.removeValue(forKey: "step")
         } catch {
@@ -341,7 +343,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             }
             report["networkStillActive"] = peers.isActive
             report["networkPongs"] = peers.pongs
-            report["passed"] = weakWindows.allSatisfy(\.released) && recognized == 5 && firstText.text.contains("7429") && peers.isActive
+            let workers = await session.ocrWorkerMeasurements()
+            report["ocrWorkers"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(workers))
+            report["ocrWorkerProcessesReaped"] = workers.count == 6 && workers.allSatisfy(\.reaped)
+            report["passed"] = weakWindows.allSatisfy(\.released) && recognized == 5 && firstText.text.contains("7429") && peers.isActive && workers.count == 6 && workers.allSatisfy(\.reaped)
             // Measurements are facts; exceeding a candidate budget is recorded,
             // not converted into passing performance acceptance.
             report["candidateIdleRSSBytes"] = 30 * 1024 * 1024
