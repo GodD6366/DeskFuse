@@ -18,6 +18,7 @@ def main() -> int:
     parser.add_argument("output", nargs="?", type=Path, help="new evidence directory; existing paths are refused")
     parser.add_argument("--quic-channels", action="store_true", help="also verify three active streams and Datagram with public C metadata")
     parser.add_argument("--tcp-mux", action="store_true", help="also verify real TLS multiplexing, flow control, cancellation and FIN")
+    parser.add_argument("--control", action="store_true", help="also verify bounded Control messages, mutual Ready, heartbeat and rejection on real TCP mTLS")
     parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
     parser.add_argument("--history", action="store_true", help="also verify WAL/FTS, 10000 history rows, 2000 PNGs, reopen and provider integration")
     parser.add_argument("--app", action="store_true", help="also build an isolated native development .app and verify its real UI/runtime")
@@ -90,6 +91,22 @@ def main() -> int:
             assert mux["bulkBytes"] == 1_048_576 and mux["maximumOutstandingSocketWrites"] == 1
             assert mux["mutualCertificateChecks"] == 2 and mux["framesSent"] == mux["framesReceived"]
             assert mux["peakQueuedSendBytes"] <= 8 * 1024 * 1024 and mux["peakReceiveBytes"] <= 8 * 1024 * 1024
+        if args.control:
+            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-control-poc"],
+                "control-report.json", "control-build.log")
+            control = json.loads((output / "control-report.json").read_text())
+            assert len(control) == 7 and all(item["passed"] for item in control)
+            assert {item["scenario"] for item in control} == {
+                "mutualReady", "earlyDelivery", "wrongBinding", "oversizedHeader", "missingReady", "unexpectedStream", "socketPinMismatch",
+            }
+            active = next(item for item in control if item["scenario"] == "mutualReady")
+            assert all(active[key] for key in ["largeHashMatches", "reverseMessageReceived", "smallMessageAfterLargeReceived",
+                                              "preReadySendRejected", "revocationObserved"])
+            assert active["activeEndpoints"] == active["authenticatedSocketPins"] == active["closeCallbacks"] == 2
+            assert active["receivedPongs"] >= 2 and active["largeMessageBytes"] == 1_048_576
+            assert all(item["activeEndpoints"] == 0 and item["authenticatedSocketPins"] == (0 if item["scenario"] == "socketPinMismatch" else 1)
+                       for item in control if item["scenario"] != "mutualReady")
+            assert all(item["peakReassemblyBytes"] <= 4 * 1024 * 1024 + 4 and item["peakOutboundBytes"] <= 8 * 1024 * 1024 + 8 for item in control)
         if args.clipboard:
             run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-clipboard-poc"],
                 "clipboard-report.json", "clipboard-build.log")
@@ -123,7 +140,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 98 if args.app else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 112 if args.control else 98 if args.app else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -136,6 +153,7 @@ def main() -> int:
             "os_input_injection_performed": False, "quic_datagram_exercised": args.quic_channels,
             "multiple_active_probe_streams_tested": args.quic_channels, "cross_machine_or_windows_interop": False,
             "tcp_multiplexing_exercised": args.tcp_mux,
+            "tcp_mutual_ready_and_control_exercised": args.control,
             "named_pasteboard_provider_exercised": args.clipboard,
             "persistent_history_exercised": args.history,
             "native_development_app_exercised": args.app,

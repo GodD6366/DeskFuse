@@ -1,0 +1,161 @@
+import Foundation
+
+public struct ControlSessionOptions: Sendable {
+    public let capabilities: ControlCapabilities
+    public let required: ControlCapabilities
+    public let receiveMaximum: Int
+    public init(capabilities: ControlCapabilities = [.heartbeat, .deliveryProbe], required: ControlCapabilities = [.heartbeat],
+                receiveMaximum: Int = 256 * 1024) {
+        self.capabilities = capabilities; self.required = required; self.receiveMaximum = receiveMaximum
+    }
+}
+
+public struct ControlEffects: Sendable {
+    public var outbound: [ControlMessage] = []
+    public var activated = false
+    public var delivered: Data?
+}
+
+/// Single-owner exploratory main-connection state. The adapter must obtain the
+/// authenticated pin from THIS connection's TLS metadata, never from Hello.
+/// Revocation, EOF, permission loss and callback failures must call close().
+public struct ControlSession: Sendable {
+    public static let handshakeMilliseconds: UInt64 = 5_000
+    public static let heartbeatMilliseconds: UInt64 = 1_000
+    public static let pongMilliseconds: UInt64 = 3_000
+    public private(set) var binding: ControlBinding?
+    public private(set) var negotiated: ControlCapabilities = []
+    public private(set) var sendMaximum = ControlMessage.minimumReceiveMaximum
+    public private(set) var isClosed = false
+    public var isActive: Bool { !isClosed && readiness?.isActive == true }
+    private let local: DeviceID
+    private let peer: DeviceID
+    private let trust: TrustedPeer
+    private let initiator: Bool
+    private let options: ControlSessionOptions
+    private var readiness: SessionReadiness?
+    private var startTime: UInt64?
+    private var helloReceived = false
+    private var readyReceived = false
+    private var lastNow: UInt64 = 0
+    private var lastHeartbeat: UInt64 = 0
+    private var pendingPing: (nonce: UInt64, sent: UInt64)?
+    private var nextNonce: UInt64 = 1
+    private var receivePeriod: UInt64 = 0
+    private var receiveCount = 0
+
+    public init(local: DeviceID, authenticatedPeer: DeviceID, trust: TrustedPeer, initiator: Bool,
+                options: ControlSessionOptions = .init(), initialBinding: ControlBinding? = nil) throws {
+        guard local != authenticatedPeer, authenticatedPeer == trust.deviceID, trust.status == .trusted else { throw PairingError.incomplete }
+        guard (ControlMessage.minimumReceiveMaximum...ControlMessage.maximumBodyBytes).contains(options.receiveMaximum),
+              options.required.isSubset(of: options.capabilities), options.required.contains(.heartbeat) else { throw ControlProtocolError.incompatible }
+        guard initiator || initialBinding == nil else { throw ControlProtocolError.bindingMismatch }
+        self.local = local; peer = authenticatedPeer; self.trust = trust; self.initiator = initiator; self.options = options
+        binding = initiator ? try initialBinding ?? .fresh() : nil
+        if let binding, binding.generation == 0 || binding.generation == .max { throw ControlProtocolError.bindingMismatch }
+    }
+
+    public mutating func start(now: UInt64) throws -> ControlEffects {
+        guard !isClosed, startTime == nil else { throw ControlProtocolError.unexpectedMessage }
+        startTime = now
+        lastNow = now
+        lastHeartbeat = now
+        receivePeriod = now
+        return ControlEffects(outbound: initiator ? [.hello(try hello())] : [])
+    }
+
+    public mutating func receive(_ message: ControlMessage, now: UInt64) throws -> ControlEffects {
+        do {
+            try checkTime(now)
+            if now - receivePeriod >= 1_000 { receivePeriod = now; receiveCount = 0 }
+            receiveCount += 1
+            guard receiveCount <= 1_024 else { throw ControlProtocolError.messageFlood }
+            switch message {
+            case let .hello(remote):
+                guard !helloReceived, remote.initiator != initiator else { throw ControlProtocolError.unexpectedMessage }
+                guard remote.device == peer else { throw ControlProtocolError.identityChanged }
+                guard remote.version == 2, remote.required.isSubset(of: remote.capabilities),
+                      options.required.isSubset(of: remote.capabilities), remote.required.isSubset(of: options.capabilities),
+                      (ControlMessage.minimumReceiveMaximum...ControlMessage.maximumBodyBytes).contains(remote.receiveMaximum) else {
+                    throw ControlProtocolError.incompatible
+                }
+                guard remote.binding.generation > 0, remote.binding.generation < .max,
+                      binding == nil || remote.binding == binding else { throw ControlProtocolError.bindingMismatch }
+                binding = remote.binding
+                negotiated = options.capabilities.intersection(remote.capabilities)
+                sendMaximum = remote.receiveMaximum
+                helloReceived = true
+                readiness = try SessionReadiness(peer: peer, localTrust: trust, sessionID: remote.binding.sessionID, generation: remote.binding.generation)
+                var outbound: [ControlMessage] = initiator ? [] : [.hello(try hello())]
+                outbound.append(.ready(remote.binding, trusted: true))
+                try readiness?.markLocalReady()
+                return ControlEffects(outbound: outbound)
+            case let .ready(remote, trusted):
+                guard helloReceived, !readyReceived, let binding, remote == binding else { throw ControlProtocolError.bindingMismatch }
+                let authenticated = peer
+                try readiness?.receiveReady(authenticatedPeer: authenticated, sessionID: remote.sessionID, generation: remote.generation, trusted: trusted)
+                readyReceived = true
+                lastHeartbeat = now
+                return ControlEffects(activated: isActive)
+            case let .ping(remote, nonce):
+                try requireActive(remote)
+                guard nonce > 0 else { throw ControlProtocolError.malformed }
+                return ControlEffects(outbound: [.pong(remote, nonce)])
+            case let .pong(remote, nonce):
+                try requireActive(remote)
+                guard pendingPing?.nonce == nonce else { throw ControlProtocolError.unexpectedMessage }
+                pendingPing = nil
+                return ControlEffects()
+            case let .deliveryProbe(remote, bytes):
+                try requireActive(remote)
+                guard negotiated.contains(.deliveryProbe) else { throw ControlProtocolError.unsupportedCapability }
+                guard bytes.count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(delivered: bytes)
+            }
+        } catch { close(); throw error }
+    }
+
+    public func deliveryProbe(_ bytes: Data) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.deliveryProbe) else { throw ControlProtocolError.unsupportedCapability }
+        guard bytes.count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .deliveryProbe(binding, bytes)
+    }
+
+    /// Called without traffic as well. A peer sending data/pings but withholding
+    /// Pong cannot keep an unresponsive session alive indefinitely.
+    public mutating func tick(now: UInt64) throws -> ControlEffects {
+        do {
+            try checkTime(now)
+            if isActive, pendingPing == nil, now - lastHeartbeat >= Self.heartbeatMilliseconds, let binding {
+                guard nextNonce < .max else { throw ControlProtocolError.unexpectedMessage }
+                let nonce = nextNonce
+                nextNonce += 1
+                pendingPing = (nonce, now)
+                lastHeartbeat = now
+                return ControlEffects(outbound: [.ping(binding, nonce)])
+            }
+            return ControlEffects()
+        } catch { close(); throw error }
+    }
+
+    public mutating func close() { isClosed = true; readiness?.close(); pendingPing = nil }
+
+    private func hello() throws -> ControlHello {
+        guard let binding else { throw ControlProtocolError.bindingMismatch }
+        return ControlHello(device: local, initiator: initiator, binding: binding, capabilities: options.capabilities,
+                            required: options.required, receiveMaximum: options.receiveMaximum)
+    }
+    private func requireActive(_ remote: ControlBinding) throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        guard remote == binding else { throw ControlProtocolError.bindingMismatch }
+    }
+    private mutating func checkTime(_ now: UInt64) throws {
+        guard !isClosed else { throw ControlProtocolError.closed }
+        guard let startTime else { throw ControlProtocolError.notReady }
+        guard now >= lastNow else { throw ControlProtocolError.clockRegression }
+        lastNow = now
+        if let pendingPing, now - pendingPing.sent >= Self.pongMilliseconds { throw ControlProtocolError.heartbeatTimeout }
+        if !isActive && now - startTime >= Self.handshakeMilliseconds { throw ControlProtocolError.handshakeTimeout }
+    }
+}

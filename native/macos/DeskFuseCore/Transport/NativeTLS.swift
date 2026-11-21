@@ -34,6 +34,25 @@ public enum TLSVerification: Sendable {
 public enum NativeTLS {
     private static let verificationQueue = DispatchQueue(label: "cc.godd.deskfuse.v2.tls-verification")
 
+    /// Re-read this ready socket's certificate rather than correlating a listener's
+    /// shared verify observer with an accepted connection. TLS parameters must
+    /// still require peer authentication; this is the application binding check.
+    public static func authenticatedTCPPeer(_ connection: NWConnection, expected: DeviceID) throws -> DeviceID {
+        guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
+              let alpn = sec_protocol_metadata_get_negotiated_protocol(tls.securityProtocolMetadata),
+              String(cString: alpn) == ConnectionPurpose.main.alpn(for: .tcp),
+              sec_protocol_metadata_get_negotiated_tls_protocol_version(tls.securityProtocolMetadata) == .TLSv13 else {
+            throw ControlProtocolError.incompatible
+        }
+        var certificates: [Data] = []
+        let accessible = sec_protocol_metadata_access_peer_certificate_chain(tls.securityProtocolMetadata) { certificate in
+            let native = sec_certificate_copy_ref(certificate).takeRetainedValue()
+            certificates.append(SecCertificateCopyData(native) as Data)
+        }
+        guard accessible, certificates.count == 1, let certificate = certificates.first else { throw IdentityError.invalidCertificate }
+        return try CertificatePin.validate(certificate, expected: expected)
+    }
+
     public static func parameters(
         transport: NativeTransport, purpose: ConnectionPurpose, identity: NativeIdentity?,
         peer: PeerAuthentication, observer: @escaping @Sendable (TLSVerification) -> Void = { _ in }
