@@ -1,0 +1,18 @@
+{
+  "scope": "single-host-native-auth-and-pairing-model",
+  "unit_tests": 112,
+  "test_suites": 8,
+  "input_scenarios": 6,
+  "network_trials": 12,
+  "protocol_frozen": false,
+  "keychain_persistence_exercised": false,
+  "os_input_injection_performed": false,
+  "quic_datagram_exercised": true,
+  "multiple_active_probe_streams_tested": true,
+  "cross_machine_or_windows_interop": false,
+  "tcp_multiplexing_exercised": true,
+  "tcp_mutual_ready_and_control_exercised": true,
+  "named_pasteboard_provider_exercised": true,
+  "persistent_history_exercised": true,
+  "native_development_app_exercised": true
+}

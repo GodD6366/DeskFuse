@@ -1,0 +1,9 @@
+Building for production...
+[Planning deferred tasks]
+[2 / 7]
+[3 / 10] DeskFuseAppSupport
+[5 / 11] DeskFuseAppSupport
+Build complete! (1.25秒)
+/Users/godd/workspace/DeskFuse/artifacts/v2-native/.deskfuse-native-dev-lw91blwi.app/Contents/Info.plist: OK
+/Users/godd/workspace/DeskFuse/artifacts/v2-native/.deskfuse-native-dev-lw91blwi.app: replacing existing signature
+Development app: /Users/godd/workspace/DeskFuse/artifacts/v2-native/DeskFuse Native Dev.app

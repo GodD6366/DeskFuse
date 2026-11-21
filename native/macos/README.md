@@ -12,6 +12,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history --app
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app
 ```
 
 第三条命令运行输入测试、release 模型 PoC；第四条另执行 TCP/QUIC 真实 loopback mTLS。系统/SDK/编译器、源码哈希、原始日志及 JSON 结果保存在 `artifacts/v2-native/`；可以传入新目录，已有证据不会被覆盖。两个入口均不读取真实输入、不发送 CGEvent、不请求辅助功能权限。网络 PoC 只在 loopback 临时端口监听，结束时关闭；使用内存软件密钥，不写用户 Keychain，也不操作已安装的 v1 App。
@@ -40,12 +41,14 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。当前接收已准备的 <=8MiB 内容，流式大对象与总磁盘预算尚待接入。
 - `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、收藏分页和恢复文案；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
 - `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
-- TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；其业务层仍需接入双 Ready/租约及消息路由。
+- TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；上层 `NativeControlPeer` 已接双 Ready，租约及各类业务路由仍待接入。
+- `ControlMessage`/`ControlSession`/`NativeControlPeer`：4B 长度前缀有界重组、Hello 版本/能力/方向接收上限、随机 session/generation 与双 Ready；从当前 TLS socket metadata 重新检查实际证书 pin，不以监听器共享 observer 关联身份。仅开放心跳与字节投递探针，不授予输入/剪贴板/文件权限。详见 [控制会话边界](CONTROL_POC.md)。
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。
 - `Tests/InputPoC/`：可独立执行的报告程序，包含 1,000 个固定种子的丢包/乱序/重复/未来屏障轨迹，以独立事件接收器积分核对结果。
 - `Tests/NetworkPoC/`：本机 TCP/QUIC 的正常双向 pin、两端错误 pin、缺少客户端证书、有效/过期配对窗口；正向检查双方实际 TLS 1.3 和 ALPN，再验证回显。
 - `Tests/QUICChannelsPoC/`：三个独立双向探针流、1MiB Bulk 和 Datagram 同连接往返。使用公开 Network C 接口取得实际 flow 类型并完成收发，不依赖私有对象桥接。写入按 <=32KiB 单笔完成回调节流。
 - `Tests/TCPMuxPoC/`：真实 mTLS 上 1MiB 分片/信用恢复、Control/Input 回显、服务端偶数 ID 流、取消及 FIN 结算；对照哈希和队列峰值。探针字节不是冻结后的业务消息。
+- `Tests/ControlPoC/`：真实 pinned mTLS 上双 Ready、1MiB 完整控制消息、方向接收预算、双向 Pong、本地撤销/远端 EOF；恶意/不完整握手和未支持流明确关闭，不把 TLS `.ready` 计作业务已就绪。
 - `Tests/ClipboardPoC/`：独立命名 pasteboard + 并发子进程，验证缓存命中、未下载返回 nil、显式物化后重试、过期/离线和新复制隔离；不读取或覆盖用户当前 general pasteboard，子进程有超时回收。
 - `Tests/HistoryPoC/`：10,000 条、2,000 张 ImageIO 实际编码 PNG，真实 WAL/FTS、外部 Blob、旧 Offer/去重、重开和历史到原生 provider 的验证；分开记录首次查询、100 次热搜索 P95，不冒充冷盘或 UI 性能。
 

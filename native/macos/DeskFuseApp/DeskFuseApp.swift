@@ -120,24 +120,35 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private func selfCheck() async {
         var report: [String: Any] = ["scope": "native-development-app-only", "usedGeneralPasteboard": false, "usedV1Data": false,
                                      "keychainWritten": false, "networkStarted": false, "bundleID": Bundle.main.bundleIdentifier ?? "none"]
+        // The early-exit fixture owns an independent directory. Creating a child
+        // while the primary session is creating/checking its parent races the
+        // filesystem's mkdir/permission setup instead of testing App lifetime.
+        let startupDirectory = runtime.directory.appendingPathExtension("startup-exit")
         do {
-            let startupDirectory = runtime.directory.appendingPathComponent("startup-exit")
+            report["step"] = "startup-exit"
             let startupRuntime = AppRuntime(directory: startupDirectory, board: runtime.board, ephemeral: true)
             startupRuntime.start()
             try await startupRuntime.close()
             let reopened = try await HistorySession.open(directory: startupDirectory, ephemeralIdentity: true)
             report["startupExitSettled"] = !startupRuntime.isReady && startupRuntime.session == nil
             try await reopened.close()
+            report["step"] = "await-startup"
             let deadline = ContinuousClock.now.advanced(by: .seconds(10))
             while !runtime.isReady && runtime.startupError == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
             guard runtime.isReady, let session = runtime.session, let controller else { throw AppActionError.sessionUnavailable }
+            report["step"] = "manual-capture"
             let payload = "原生剪贴板已经接入历史库。\n搜索、收藏和复制，直接使用本机内容。\nNative AppKit + SwiftUI"
             runtime.board.clearContents()
             runtime.board.setString(payload, forType: .string)
             await controller.model.capture()
-            guard controller.model.error == nil else { throw AppActionError.sessionUnavailable }
+            guard controller.model.error == nil else {
+                report["actionError"] = controller.model.error
+                throw AppActionError.sessionUnavailable
+            }
+            report["step"] = "find-captured-row"
             let id = try await session.rows(query: "原生剪贴板", favorites: false).first?.id
             guard let id else { throw AppActionError.sessionUnavailable }
+            report["step"] = "image-fixture"
             _ = try await session.insertFixture(text: "会议记录\n讨论双机配对与撤权恢复，下一步验证真实输入。")
             _ = try await session.insertFixture(text: "https://github.com/GodD6366/DeskFuse\n项目问题与反馈入口")
             let image = NSImage(size: NSSize(width: 96, height: 96), flipped: false) { rect in
@@ -151,6 +162,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             runtime.board.clearContents()
             runtime.board.setData(imageBytes, forType: .tiff)
             let imageID = try await runtime.capture()
+            report["step"] = "history-actions"
             await controller.model.refresh(select: id)
             await controller.model.loadDetail()
             await controller.model.favorite(.offline)
@@ -200,9 +212,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["materializedBeforeExit"] = runtime.board.string(forType: .string) == payload
             let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
-        } catch { report["passed"] = false; report["error"] = String(describing: error); try? await runtime.close() }
+            report.removeValue(forKey: "step")
+        } catch {
+            report["passed"] = false
+            report["error"] = String(describing: error)
+            report["diagnostic"] = await runtime.diagnostics(error: runtime.startupError)
+            try? await runtime.close()
+        }
         runtime.board.releaseGlobally()
         try? FileManager.default.removeItem(at: runtime.directory)
+        try? FileManager.default.removeItem(at: startupDirectory)
         do {
             let json = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
             FileHandle.standardOutput.write(json)
