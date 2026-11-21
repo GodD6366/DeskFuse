@@ -17,6 +17,8 @@ final class LogitechHIDManager {
     private var inventory: [ObjectIdentifier: [String: Any]] = [:]
     private var lastIdentities: Set<String> = []
     private var batteryRefreshTask: Task<Void, Never>?
+    private let wheelPreferences = LogitechWheelPreferences()
+    var hasWheelPreferences: Bool { !wheelPreferences.isEmpty }
     var desired: Set<Int> = [] {
         didSet { if desired != oldValue { wakes.values.forEach { $0.yield(()) } } }
     }
@@ -67,7 +69,9 @@ final class LogitechHIDManager {
     func setWheelMode(name: String, freespin: Bool) async -> Bool {
         for endpoint in devices.values {
             for (slot, mouse) in endpoint.mice where mouse.name == name {
-                return await endpoint.setWheelMode(slot: slot, freespin: freespin)
+                guard await endpoint.setWheelMode(slot: slot, freespin: freespin) else { return false }
+                wheelPreferences.save(name: name, freespin: freespin)
+                return true
             }
         }
         return false
@@ -113,7 +117,9 @@ final class LogitechHIDManager {
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(30)) } catch { return }
                     guard let self else { return }
-                    if !self.desired.isEmpty { self.wakes.values.forEach { $0.yield(()) } }
+                    if !self.desired.isEmpty || self.hasWheelPreferences {
+                        self.wakes.values.forEach { $0.yield(()) }
+                    }
                 }
             }
             inventoryTimeout = Task { [weak self] in
@@ -150,7 +156,7 @@ final class LogitechHIDManager {
             ignoredInterfaces += 1
             return
         }
-        guard let endpoint = LogitechHIDDevice(device) else {
+        guard let endpoint = LogitechHIDDevice(device, wheelPreferences: wheelPreferences) else {
             openFailures += 1
             onStatus?("无法打开 Logitech HID++ 接口，请检查输入监控权限或设备占用")
             return
@@ -167,6 +173,7 @@ final class LogitechHIDManager {
         endpoint.onCapabilitiesChanged = { [weak self] in self?.onCapabilitiesChanged?() }
         let (events, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         wakes[id] = wake
+        endpoint.onReconnect = { wake.yield(()) }
         wake.yield(())
         tasks[id] = Task { [weak self, weak endpoint] in
             for await _ in events {
@@ -182,6 +189,7 @@ final class LogitechHIDManager {
          "open_result": openResult as Any? ?? NSNull(),
          "input_monitoring_access": IOHIDCheckAccess(kIOHIDRequestTypeListenEvent).rawValue,
          "inventory": Array(inventory.values), "desired_controls": desired.sorted(),
+         "wheel_preferences": wheelPreferences.modes,
          "endpoints": devices.values.map { $0.diagnostics() }]
     }
 

@@ -20,7 +20,9 @@ import DeskFuseEngine
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu("共享") {
-                Button("文件暂存区") { store.shelf?.show() }.keyboardShortcut("d", modifiers: [.command, .shift])
+                if store.shelf != nil {
+                    Button("文件暂存区") { store.shelf?.show() }.keyboardShortcut("d", modifiers: [.command, .shift])
+                }
                 Button("立即收回键鼠") { store.reclaim() }.keyboardShortcut(.escape, modifiers: [.control, .option, .command])
                     .disabled(!(store.snapshot?.input.managed == true || store.snapshot?.input.settings.enabled == true))
                 Divider()

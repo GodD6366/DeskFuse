@@ -105,5 +105,10 @@ func (p *panelWindow) hide() {
 	if p.preview != nil {
 		_ = p.preview.Hide()
 	}
+	wasVisible := p.window.IsVisible()
 	p.window.Hide()
+	// 空闲计时从收起开始：页面据此在下次打开时决定是否恢复默认状态。
+	if page := p.window.Page(); wasVisible && page != nil {
+		_, _ = page.Eval(`window.__deskfusePanelHidden && window.__deskfusePanelHidden()`)
+	}
 }

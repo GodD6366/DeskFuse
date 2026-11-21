@@ -58,6 +58,23 @@ import DeskFuseEngine
         didSet { UserDefaults.standard.set(lightweightMode, forKey: AppStore.lightweightModeDefaultsKey) }
     }
     static let lightweightModeDefaultsKey = "deskfuse.lightweightMode"
+    /// 文件暂存区默认关闭：关闭时不创建控制器，拖拽摇晃监听与全部入口一起消失。
+    var shelfEnabled = UserDefaults.standard.bool(forKey: AppStore.shelfEnabledDefaultsKey) {
+        didSet {
+            guard shelfEnabled != oldValue else { return }
+            UserDefaults.standard.set(shelfEnabled, forKey: AppStore.shelfEnabledDefaultsKey)
+            applyShelfPolicy()
+        }
+    }
+    static let shelfEnabledDefaultsKey = "deskfuse.shelfEnabled"
+    private var workspaceReady = false
+    private func applyShelfPolicy() {
+        if shelfEnabled, workspaceReady {
+            if shelf == nil { shelf = ShelfController(store: self) }
+        } else {
+            shelf?.stop(); shelf = nil
+        }
+    }
     private let caffeineController = CaffeineController()
     @ObservationIgnored private let displayWallpaperPublisher = DisplayWallpaperPublisher()
     @ObservationIgnored private var wallpaperPublicationTask: Task<Void, Never>?
@@ -178,7 +195,8 @@ import DeskFuseEngine
                 recordStartup("listener_ready")
                 // 先取一次局域网共享状态，第一次打开文件页也能直接用已知结果渲染。
                 LanWebSharing.shared.warmUp(client)
-                shelf = ShelfController(store: self)
+                workspaceReady = true
+                applyShelfPolicy()
                 starting = false
                 recordStartup("workspace_ready")
                 MicrophoneSharing.shared.start(engine: engine)

@@ -150,6 +150,20 @@ func (s *Service) setPreference(args map[string]any, result any) error {
 		if err := s.prefs.Set(key, enabled); err != nil {
 			return nativeError(err)
 		}
+	case "shelf_enabled":
+		if err := s.prefs.Set(key, enabled); err != nil {
+			return nativeError(err)
+		}
+		if !enabled {
+			// Turning the feature off drops staged references and closes the window.
+			s.shelf.clear()
+			if s.host != nil {
+				s.host.HideShelf()
+			}
+		}
+		if s.OnShelfEnabled != nil {
+			s.OnShelfEnabled(enabled)
+		}
 	default:
 		return unsupported(fmt.Sprintf("Windows 版没有设置项 %s。", key))
 	}

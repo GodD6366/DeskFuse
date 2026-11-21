@@ -11,6 +11,8 @@ import (
 // be asserted against real commands without a live service.
 func newFeatureService(t *testing.T, reply func(command map[string]any) map[string]any) (*Service, *fakePipe) {
 	t.Helper()
+	// Preferences persist under LOCALAPPDATA; keep each test's choices isolated.
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 	pipe, dial := newDesktopPipe(t, sampleSnapshot, reply)
 	service := NewService(dial)
 	service.SetNative(&fakeNative{})
@@ -21,6 +23,13 @@ func newFeatureService(t *testing.T, reply func(command map[string]any) map[stri
 
 func TestShelfAddRemoveClearProjectsToSnapshot(t *testing.T) {
 	service, _ := newFeatureService(t, queuedReply)
+
+	// The staging area is off by default and says where to enable it.
+	if err := service.Call(context.Background(), "app.invoke", map[string]any{"action": "shelf.add",
+		"params": map[string]any{"paths": []any{`C:\tmp\a.txt`}}}, nil); err == nil || !strings.Contains(err.Error(), "设置") {
+		t.Fatalf("disabled shelf.add err = %v", err)
+	}
+	mustInvoke(t, service, "settings.set", map[string]any{"key": "shelf_enabled", "value": true})
 
 	mustInvoke(t, service, "shelf.add", map[string]any{"paths": []any{`C:\tmp\a.txt`, `C:\tmp\b.txt`}})
 	host := &fakeHost{}
@@ -60,6 +69,7 @@ func TestShelfSendPublishesFileClipboardToPeer(t *testing.T) {
 		}
 		return queuedReply(command)
 	})
+	mustInvoke(t, service, "settings.set", map[string]any{"key": "shelf_enabled", "value": true})
 	mustInvoke(t, service, "shelf.add", map[string]any{"paths": []any{`C:\tmp\a.txt`}})
 
 	mustInvoke(t, service, "shelf.send", map[string]any{"peer_id": "peer-1"})

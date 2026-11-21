@@ -115,6 +115,7 @@ final class MouseButtonController {
             self.hardwareMice = devices
             self.rebuildDetectedMice()
         }
+        if hid.hasWheelPreferences { hid.start() }
         startPolling()
     }
 
@@ -132,7 +133,7 @@ final class MouseButtonController {
         inventory.stop()
         hardwareMice = []
         rebuildDetectedMice()
-        if settings.enabled { configureHID() } else { stop() }
+        if settings.enabled { configureHID() } else { stop(preservingWheelPreferences: true) }
     }
 
     private func rebuildDetectedMice() {
@@ -199,7 +200,7 @@ final class MouseButtonController {
             let needsTap = (settings.enabled || detecting) && !tapReady
             if settings.enabled || detecting { installTap() }
             if changed || needsTap { configureHID() }
-            if !settings.enabled && !scanning { stop() }
+            if !settings.enabled && !scanning { stop(preservingWheelPreferences: true) }
         } catch {
             refreshFailures += 1
             if lastRefreshError != error.localizedDescription {
@@ -223,7 +224,7 @@ final class MouseButtonController {
         let generation = editGeneration
         error = nil
         if settings.enabled { installTap(); configureHID(); startPolling() }
-        else { stop() }
+        else { stop(preservingWheelPreferences: true) }
         // Serialize writes. A newer edit never cancels an already submitted save.
         let previous = saveTask
         saveTask = Task { [weak self] in
@@ -239,16 +240,18 @@ final class MouseButtonController {
                     self?.saveStatus = "保存失败，请重试"
                     self?.settings = previousSettings
                     if previousSettings.enabled { self?.installTap(); self?.configureHID(); self?.startPolling() }
-                    else { self?.stop() }
+                    else { self?.stop(preservingWheelPreferences: true) }
                 }
             }
             if self?.editGeneration == generation { self?.saveTask = nil; self?.saving = false }
         }
     }
-    func stop() {
+    func stop(preservingWheelPreferences: Bool = false) {
         endDetection()
         if !scanning {
-            hid.stop()
+            hid.desired = []
+            if preservingWheelPreferences && hid.hasWheelPreferences { hid.start() }
+            else { hid.stop() }
             poll?.cancel(); poll = nil
         }
         let location = CGEvent(source: nil)?.location ?? .zero
@@ -310,10 +313,10 @@ final class MouseButtonController {
     }
 
     private func configureHID() {
-        if settings.enabled || detecting || scanning { hid.start() }
+        if settings.enabled || detecting || scanning || hid.hasWheelPreferences { hid.start() }
         hid.desired = detecting ? (detectingG502 ? LogitechHIDProtocol.g502Buttons : LogitechHIDProtocol.mxButtons) : settings.enabled && tapReady
             ? Set(settings.bindings.map(\.button)).intersection(LogitechHIDProtocol.buttons) : []
-        if !settings.enabled && !detecting && !scanning && nativeCaptured.isEmpty { hid.stop() }
+        if !settings.enabled && !detecting && !scanning && nativeCaptured.isEmpty && !hid.hasWheelPreferences { hid.stop() }
     }
     private func nativeButton(_ id: String, button: Int, down: Bool) {
         guard settings.enabled else { return }

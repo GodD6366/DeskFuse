@@ -873,6 +873,7 @@ function groupTitle(item: LibraryItem) {
       :item="selected" :meta="selected ? metaFor(selected) : undefined" :notice="notice"
       :history-empty="historyEmpty" :workflow-runs="workflowRuns" :workflow-error="workflowError"
       :workflows-enabled="snapshot?.workflows?.enabled !== false"
+      :shelf-enabled="snapshot?.app?.shelf_enabled === true"
       @edit="selected && edit(selected)" @error="error = $event"
     />
     <TitleEditorDialog v-if="titleItem" :title="titleItem.title" @save="saveTitle" @close="titleItem = null" />

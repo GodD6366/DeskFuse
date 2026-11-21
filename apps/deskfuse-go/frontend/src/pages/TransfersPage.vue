@@ -21,6 +21,7 @@ const snap = computed<Record<string, any> | null>(() => (props.snapshot ? cameli
 const devices = computed<any[]>(() => snap.value?.devices ?? [])
 const transfers = computed<any[]>(() => snap.value?.transfers ?? [])
 // 注意：布尔 prop 缺失时 Vue 会注入 false，不能把它当作“未传值”的兜底；直接读快照。
+const shelfEnabled = computed(() => props.snapshot?.app?.shelf_enabled === true)
 const enabled = computed(() => snap.value?.features?.files ?? snap.value?.files?.enabled)
 
 // 与原生 ByteCountFormatter(.file) 接近：1000 进制，小于 10 时保留两位、其余按需。
@@ -229,7 +230,7 @@ const uploads = computed(() => [...(lan.value?.tasks ?? [])].reverse())
             <div class="df-row label-row">
               <div class="df-section-label nomargin">发送文件</div>
               <span class="df-spacer" />
-              <span class="df-caption df-secondary">也可拖到菜单栏图标，或按 ⇧⌘D 呼出暂存区</span>
+              <span v-if="shelfEnabled" class="df-caption df-secondary">也可拖到菜单栏图标，或按 ⇧⌘D 呼出暂存区</span>
             </div>
             <div class="card send-card">
               <div class="drop-wrap" @dragover.prevent="dropTargeted = true" @dragleave="dropTargeted = false">
@@ -269,7 +270,7 @@ const uploads = computed(() => [...(lan.value?.tasks ?? [])].reverse())
                   </select>
                 </template>
                 <span class="df-spacer" />
-                <button v-if="staged.length" type="button" class="button" :disabled="busy['shelf.add']" @click="addToShelf">加入暂存区</button>
+                <button v-if="shelfEnabled && staged.length" type="button" class="button" :disabled="busy['shelf.add']" @click="addToShelf">加入暂存区</button>
                 <button type="button" class="button primary" :disabled="!staged.length || !target || busy['transfers.send']" @click="send">
                   {{ staged.length ? `发送 ${staged.length} 个项目` : '发送' }}
                 </button>
@@ -324,7 +325,7 @@ const uploads = computed(() => [...(lan.value?.tasks ?? [])].reverse())
                 </template>
               </template>
             </div>
-            <p v-if="transfers.length === 0" class="df-detail df-secondary foot">在另一台电脑粘贴文件时会自动开始传输，也可以从暂存区立即发送。</p>
+            <p v-if="transfers.length === 0" class="df-detail df-secondary foot">在另一台电脑粘贴文件时会自动开始传输{{ shelfEnabled ? '，也可以从暂存区立即发送' : '' }}。</p>
           </section>
 
           <section v-if="uploads.length">

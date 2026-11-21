@@ -100,6 +100,10 @@ onBeforeUnmount(() => window.removeEventListener('focus', refreshLogin))
         <AsyncToggle :value="preference(snapshot, 'workflows_enabled') === true" action="settings.set"
           :params="(value) => ({ key: 'workflows_enabled', value })" label="工作流" :disabled="!snapshot" />
       </SettingsRow>
+      <SettingsRow title="文件暂存区" detail="临时收集文件，再拖出或发送到其他设备；关闭后相关入口与快捷键一起隐藏。">
+        <AsyncToggle :value="preference(snapshot, 'shelf_enabled') === true" action="settings.set"
+          :params="(value) => ({ key: 'shelf_enabled', value })" label="文件暂存区" :disabled="!snapshot" />
+      </SettingsRow>
     </SettingsSection>
 
     <SettingsSection title="启动">

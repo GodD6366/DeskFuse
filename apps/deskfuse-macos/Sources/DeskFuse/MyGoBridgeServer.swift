@@ -89,7 +89,7 @@ enum MyGoSnapshot {
                     "loading": store.isEngineLoading, "error": nullable(store.error), "selected_page": selectedPage,
                     "settings_category": store.settingsDestination.category.rawValue, "keep_awake": store.keepAwake,
                     "hide_dock_icon": store.hideDockIcon, "workflows_enabled": store.workflowsEnabled,
-                    "lightweight_mode": store.lightweightMode,
+                    "lightweight_mode": store.lightweightMode, "shelf_enabled": store.shelfEnabled,
                     "channel": UpdateInstallationChannel.current.rawValue,
                     "clipboard_panel_horizontal": ClipboardPanelPreference.horizontal]
         ]
@@ -536,7 +536,8 @@ enum MyGoSnapshot {
             _ = try await client.prepareClipboardPaste(id, session: UUID().uuidString)
             if action == "clipboard.stage" {
                 let content = try await client.content(id)
-                guard let shelf = store.shelf, !content.filePaths.isEmpty else { throw MyGoBridgeError(code: "native_error", message: "没有可暂存的本地文件") }
+                guard let shelf = store.shelf else { throw MyGoBridgeError.shelfDisabled }
+                guard !content.filePaths.isEmpty else { throw MyGoBridgeError(code: "native_error", message: "没有可暂存的本地文件") }
                 shelf.append(content.filePaths.map { URL(fileURLWithPath: $0) })
             }
             return try result(true)
@@ -666,12 +667,14 @@ enum MyGoSnapshot {
             guard let peer = string("peer_id"), let paths = params["paths"] as? [String], !paths.isEmpty else { throw MyGoBridgeError(code: "invalid_params", message: "请选择文件和接收设备") }
             command = .sendFiles(peerId: peer, paths: paths)
         case "shelf.add":
-            guard let paths = params["paths"] as? [String], !paths.isEmpty, let shelf = store.shelf else { throw MyGoBridgeError(code: "invalid_params", message: "请选择本地文件") }
+            guard let shelf = store.shelf else { throw MyGoBridgeError.shelfDisabled }
+            guard let paths = params["paths"] as? [String], !paths.isEmpty else { throw MyGoBridgeError(code: "invalid_params", message: "请选择本地文件") }
             shelf.append(paths.map { URL(fileURLWithPath: $0) })
             if let error = store.error { throw MyGoBridgeError(code: "native_error", message: error) }
             return Data(#"{"outcome":"dispatched"}"#.utf8)
         case "shelf.send":
-            guard let peer = string("peer_id"), let shelf = store.shelf, !shelf.files.isEmpty else {
+            guard let shelf = store.shelf else { throw MyGoBridgeError.shelfDisabled }
+            guard let peer = string("peer_id"), !shelf.files.isEmpty else {
                 throw MyGoBridgeError(code: "invalid_params", message: "暂存区没有可发送的文件")
             }
             command = .sendFiles(peerId: peer, paths: shelf.files.map(\.path))
@@ -748,6 +751,7 @@ enum MyGoSnapshot {
             case "hide_dock_icon": store.hideDockIcon = value; UserDefaults.standard.set(value, forKey: AppStore.hideDockIconDefaultsKey); store.applyDockIconPolicy()
             case "workflows_enabled": store.workflowsEnabled = value
             case "lightweight_mode": store.lightweightMode = value
+            case "shelf_enabled": store.shelfEnabled = value
             case "automatic_ocr": UserDefaults.standard.set(value, forKey: ClipboardOCRIndexer.automaticIndexingKey)
             case "clipboard_panel_horizontal": ClipboardPanelPreference.setHorizontal(value)
             default: throw MyGoBridgeError(code: "unsupported_action", message: "不支持此设置")
@@ -895,7 +899,9 @@ enum MyGoSnapshot {
         case "clipboard.showPanel", "clipboard.togglePanel":
             ClipboardPanelController.shared.toggle()
             return Data(#"{"outcome":"dispatched"}"#.utf8)
-        case "shelf.show": store.shelf?.show(); return Data(#"{"status":"dispatched"}"#.utf8)
+        case "shelf.show":
+            guard let shelf = store.shelf else { throw MyGoBridgeError.shelfDisabled }
+            shelf.show(); return Data(#"{"status":"dispatched"}"#.utf8)
         case "support.report", "support.reportProblem": SupportCenter.reportProblem(store, error: string("error")); return Data(#"{"status":"dispatched"}"#.utf8)
         case "feature.setEnabled":
             guard let feature = string("feature"), let enabled = params["enabled"] as? Bool else { throw MyGoBridgeError(code: "invalid_params", message: "需要 feature 和 enabled") }

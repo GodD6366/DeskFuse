@@ -45,7 +45,8 @@ const searchBox = ref<HTMLInputElement | null>(null)
 const rowsBox = ref<HTMLElement | null>(null)
 const showCopyProgress = ref(false)
 let generation = 0, disposed = false, cursor: LibraryCursor | null = null
-let lastPanelShownAt = 0
+let lastPanelHiddenAt = 0
+const PANEL_IDLE_RESET_MS = 10 * 60 * 1000
 let draggedListID: string | null = null
 let nextOffset: number | null = 0
 let searchTimer: ReturnType<typeof setTimeout> | undefined
@@ -67,6 +68,7 @@ const hasFilters = computed(() => search.value.trim() !== '' || source.value !==
 const workflowRuns = computed(() => snapshotWorkflowRuns(snapshot.value))
 const workflowError = computed(() => snapshotWorkflowError(snapshot.value))
 const snapshotReady = computed(() => snapshot.value !== null)
+const shelfEnabled = computed(() => snapshot.value?.app?.shelf_enabled === true)
 const starting = computed(() => snapshot.value?.app?.starting === true || snapshot.value === null)
 const engineReady = computed(() => snapshot.value?.engine_ready !== false)
 const historyEmpty = computed(() => {
@@ -319,6 +321,7 @@ function showItemMenu(item: LibraryItem, event: MouseEvent) {
       meta: metaFor(item),
       copyEnabled: true,
       workflowsEnabled: snapshot.value?.workflows?.enabled !== false,
+      shelfEnabled: shelfEnabled.value,
       pasteTarget: pasteTargetName(),
       onPaste: () => void copyItem(item, true),
       onPastePlainText: () => void pastePlain(item),
@@ -356,7 +359,7 @@ function showMoreMenu(event: MouseEvent) {
     y: rect.bottom + 4,
     items: [
       { label: '打开 DeskFuse', run: () => void backend.invoke('app.showMain') },
-      { label: '文件暂存区', run: () => void backend.invoke('shelf.show') },
+      ...(shelfEnabled.value ? [{ label: '文件暂存区', run: () => void backend.invoke('shelf.show') }] : []),
       { separator: true },
       { label: '设置…', run: () => void backend.invoke('native.openPage', { page: 'settings' }) },
       { label: '反馈问题…', run: () => void backend.invoke('support.report', {}) },
@@ -531,15 +534,25 @@ function onScroll() {
   if (box.scrollTop + box.clientHeight >= box.scrollHeight - 80) void loadPage(true)
 }
 
+function onPanelHidden() {
+  lastPanelHiddenAt = Date.now()
+}
+
+/** 收起超过 10 分钟再打开：清空搜索、来源和列表选择，回到「全部」的第一屏。 */
+function resetIdleState() {
+  clearTimeout(searchTimer)
+  search.value = ''
+  source.value = null
+  listID.value = null
+  menu.value = null
+  editingList.value = null
+  titleItem.value = null
+  rowsBox.value?.scrollTo({ top: 0 })
+}
+
 function onPanelShown() {
-  const now = Date.now()
-  if (lastPanelShownAt > 0 && now - lastPanelShownAt >= 10 * 60 * 1000) {
-    clearTimeout(searchTimer)
-    search.value = ''
-    source.value = null
-    listID.value = null
-  }
-  lastPanelShownAt = now
+  if (lastPanelHiddenAt > 0 && Date.now() - lastPanelHiddenAt >= PANEL_IDLE_RESET_MS) resetIdleState()
+  lastPanelHiddenAt = 0
   closePreview()
   dismissQuickLook()
   selectedID.value = null
@@ -551,6 +564,7 @@ function onPanelShown() {
 
 onMounted(() => {
   ;(window as any).__deskfusePanelShown = onPanelShown
+  ;(window as any).__deskfusePanelHidden = onPanelHidden
   // popover 持有键盘时（系统 popover 打开动画结束后可能重新夺回），
   // 把 Space/Esc/方向键/回车转回面板，和原生 popover 的 key monitor 一致。
   ;(window as any).__deskfusePreviewKey = (key: string) => {
@@ -586,6 +600,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', keydown)
   window.removeEventListener('keyup', keyup)
   delete (window as any).__deskfusePanelShown
+  delete (window as any).__deskfusePanelHidden
   delete (window as any).__deskfusePreviewKey
 })
 
@@ -608,7 +623,7 @@ function setDisplayMode(mode: 'list' | 'grid') {
       <button type="button" class="icon source" :title="`来源：${sourceName}`" aria-label="来源设备" @click="showSourceMenu">
         <span class="source-name">{{ sourceName }}</span>
       </button>
-      <button type="button" class="icon" title="打开文件暂存区" aria-label="文件暂存区" @click="backend.invoke('shelf.show')"><Icon name="tray" :size="16" /></button>
+      <button v-if="shelfEnabled" type="button" class="icon" title="打开文件暂存区" aria-label="文件暂存区" @click="backend.invoke('shelf.show')"><Icon name="tray" :size="16" /></button>
       <button type="button" class="icon" title="更多操作" aria-label="更多操作" @click="showMoreMenu"><MoreHorizontal :size="16" /></button>
     </header>
 

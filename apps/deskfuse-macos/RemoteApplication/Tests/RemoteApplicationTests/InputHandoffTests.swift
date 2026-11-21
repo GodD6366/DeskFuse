@@ -5,14 +5,17 @@ import Testing
 private final class HandoffPackets: @unchecked Sendable {
     private let lock = NSLock()
     private var packets: [InputHelperPacket] = []
+    private var traces: [String] = []
+    func trace(_ event: String, _ detail: String) { lock.withLock { traces.append("\(event) \(detail)") } }
+    func diagnostics() -> [String] { lock.withLock { traces } }
     func send(_ packet: InputHelperPacket) -> Bool { lock.withLock { packets.append(packet) }; return true }
     func snapshot() -> [InputHelperPacket] { lock.withLock { packets } }
 }
 
 @Test func inputHandoffKeepsBothSurfacesButOnlyNewApplicationAcceptsInput() throws {
     let packets = HandoffPackets()
-    let first = RemoteInputRelay(sender: { packets.send($0) })
-    let second = RemoteInputRelay(sender: { packets.send($0) })
+    let first = RemoteInputRelay(sender: { packets.send($0) }, diagnostic: { packets.trace($0, $1) })
+    let second = RemoteInputRelay(sender: { packets.send($0) }, diagnostic: { packets.trace($0, $1) })
     let one = SurfaceIdentity(session: UUID(), epoch: 1, generation: 1, configuration: 1)
     let two = SurfaceIdentity(session: UUID(), epoch: 1, generation: 1, configuration: 1)
     let display = CGRect(x: 3840, y: 0, width: 1920, height: 1080)
@@ -48,6 +51,13 @@ private final class HandoffPackets: @unchecked Sendable {
     #expect(sent[2].processID == 102)
     #expect(sent[2].rect == rect)
     #expect(sent[3].surface == two)
+    // A repeated input is rejected but leaves a correlation breadcrumb.
+    second.receive(input)
+    let traces = packets.diagnostics()
+    #expect(traces.contains { $0.contains("pointer_down_relay_unconfigured") })
+    #expect(traces.contains { $0.contains("pointer_down_relay_forwarded") && $0.contains("sequence=1") })
+    #expect(traces.contains { $0.contains("pointer_down_relay_sequence_rejected") })
+    #expect(packets.snapshot().count == sent.count)
 }
 
 @Test func inputHandoffPendingOrFailedRequestDoesNotAutomaticallyRetry() {

@@ -29,6 +29,9 @@ struct MyGoBridgeError: Error, Equatable {
     var retryable = false
     var id: String?
 
+    /// 文件暂存区默认关闭；告诉用户去哪里重新开启。
+    static let shelfDisabled = MyGoBridgeError(code: "feature_disabled", message: "文件暂存区已关闭，可在“设置 → 通用”中开启。")
+
     /// A malformed frame stream cannot be resynchronised; the channel is closed.
     var isFatal: Bool { code == "bad_frame" || code == "frame_too_large" }
 }

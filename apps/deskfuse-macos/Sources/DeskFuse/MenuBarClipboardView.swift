@@ -208,7 +208,7 @@ struct MenuBarClipboardView: View {
             ClipboardLibraryTabs(selectedListID: $listID, inlineAddButton: true)
             Spacer(minLength: 8)
             sourceMenu
-            dockTrayButton
+            if store.shelf != nil { dockTrayButton }
             moreMenu
         }
         .padding(.horizontal, 14)
@@ -368,15 +368,17 @@ struct MenuBarClipboardView: View {
                     Spacer(minLength: 4)
                     ClipboardDisplayModePicker(mode: $displayMode)
                     sourceMenu
-                    Button { closePanel(); store.shelf?.show() } label: {
-                        Image(systemName: "tray")
-                            .font(DFType.icon(.regular, weight: .medium))
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
+                    if store.shelf != nil {
+                        Button { closePanel(); store.shelf?.show() } label: {
+                            Image(systemName: "tray")
+                                .font(DFType.icon(.regular, weight: .medium))
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(ClipboardHeaderButtonStyle())
+                        .help("打开文件暂存区")
+                        .accessibilityLabel("文件暂存区")
                     }
-                    .buttonStyle(ClipboardHeaderButtonStyle())
-                    .help("打开文件暂存区")
-                    .accessibilityLabel("文件暂存区")
                     moreMenu
                 }
                 HStack(spacing: 8) {
@@ -429,7 +431,9 @@ struct MenuBarClipboardView: View {
                 Divider()
             }
             Button("打开 DeskFuse") { closePanel(); openMainWindow() }
-            Button("文件暂存区") { closePanel(); store.shelf?.show() }
+            if store.shelf != nil {
+                Button("文件暂存区") { closePanel(); store.shelf?.show() }
+            }
             Divider()
             Button("设置…") { closePanel(); store.openSettings() }
             Button("反馈问题…") { closePanel(); SupportCenter.reportProblem(store) }
