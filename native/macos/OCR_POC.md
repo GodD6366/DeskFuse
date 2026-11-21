@@ -10,6 +10,8 @@ Phase 0A 本地 Vision 路径，仅显式点击“识别图片文字”后运行
 
 父进程30s watchdog或任务取消会SIGKILL并wait子进程，SIGPIPE按写管道局部禁用，避免子进程早退杀死主App。worker自身也有30s watchdog，父进程强杀后不会永久留存。进程只是资源隔离，仍是同一用户权限，不是安全沙箱。App关闭会话拒绝晚到存库；关窗可以完成已经明确发起的识别并存库，释放的窗口不重新加载详情。没有隐式回退到主App内Vision。
 
+`OCRWorkerClient.close()`关闭接收入口、取消当前operation并等待同一个Task完成kill/wait；即使调用close的Task已经取消，也须等回收和终态诊断完成。HistorySession先await它，再关闭/解锁SQLite。匿名管道未用的父端在launch后明确关闭，最大8MiB输入遇到子进程早退仍能以EPIPE返回，不会让父进程收SIGPIPE或因自持读端而永久阻塞。
+
 通过图片头读取宽高，拒绝任一维 >32768 或总像素 >40,000,000，再将最长边缩至 2560 后识别。准备缓存总计仍 <=8MiB，且 ImageIO/Vision 内部分配不由这个缓存大小约束。图片头检查和降采样降低常见资源开销，不构成对任意恶意图片/系统解码器的硬内存或时间保证。
 
 Vision 使用 accurate、自动语言检测和系统语言修正。最多取 1024 行第一候选，结果 <=64KiB UTF-8；超限保留完整可容纳的行并标注部分结果，不在 UTF-8 字符中间截断。空结果同样缓存并明确显示“没有识别到文字”；这不是失败。当前没有重识别/语言选择/置信度 UI，准确率不作普遍承诺。
@@ -33,5 +35,9 @@ Swift Testing 使用真实像素缓冲绘制 `DeskFuse OCR 7429` 并编码 PNG�
 真实 .app 自检验证识别、搜索定位图片、原 PNG 不变及“复制文字”的精确内容，并生成 `history-ocr.png`。资源探针使用 1 张首次图片和 5 张不同批量图片，各观察 30s/5min，并保持同进程双 TCP mTLS 端点与历史库；系统模型缓存可能已被前序测试预热，不能称为系统冷模型测试。
 
 生命周期测试另覆盖真实helper无效图片、组件缺失、超时/主动取消后的kill+wait、启动前取消不派生进程、空/超大/错误版本/非零退出。worker退出前回报自身RSS/physical footprint，父进程保存最多32笔无内容测量；这是退出前采样，不是峰值，也不与跨时刻主App样本相加冒充同时总量。
+
+每个client另保存最多32笔终态attempt，包含launch/send-image/read-reply/wait-exit/validate-reply阶段、完成/父watchdog/子watchdog/取消/启动/IO/协议/Vision失败分类、PID、请求/响应字节数、elapsed、退出原因/状态和reap。中断记录被中断时的阶段，不被之后的wait-exit覆盖。App复制诊断只取最近6笔，无图片/识别文字/原始stderr/错误localizedDescription。Vision失败只回传安全域和数字错误码，不再一律冒充图片解码失败；子watchdog的124退出单独分类为超时，而不是JSON缺失。
+
+新增5项测试及完整135项回归见 [生命周期/诊断证据](../../docs/v2-native/evidence/2026-11-22-ocr-attempt-lifecycle/README.md)。这为下次间歇失败提供直接证据，不证明旧冷初始化问题已消除，也不改变原设备选择/30s预算。
 
 尚缺大规模图片/语言/旋转/复杂版式准确率矩阵、持续负载/CPU/能耗与最低系统/Intel 测量。平台识别和原生截图不替代 general pasteboard 应用矩阵或人工 VoiceOver/键盘验收。生产helper签名、沙箱/权限、启动和打包验收须单独完成；当前开发App使用ad-hoc签名。

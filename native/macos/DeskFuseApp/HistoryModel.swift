@@ -113,7 +113,9 @@ final class AppRuntime: ObservableObject {
     }
     func diagnostics(error: String?) async -> String {
         let stats = try? await session?.statistics()
-        return "DeskFuse Native Development\nbundle=cc.godd.deskfuse.v2.development\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\n"
+        let attempts = await session?.ocrWorkerAttempts() ?? []
+        let workerDiagnostics = (try? JSONEncoder().encode(Array(attempts.suffix(6)))).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        return "DeskFuse Native Development\nbundle=cc.godd.deskfuse.v2.development\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\nocr_attempts=\(workerDiagnostics)\n"
     }
     func recordFailure(_ error: any Error) { diagnosticError = String(String(describing: error).prefix(4096)) }
     private func monitorOwnership() {

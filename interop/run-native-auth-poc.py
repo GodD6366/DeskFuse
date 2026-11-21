@@ -150,7 +150,7 @@ def main() -> int:
             assert all(app_report[key] is True for key in ["passed", "startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch",
                                                           "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "imageThumbnailLoaded",
                                                           "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped",
-                                                          "changedSelectionDuringOCR", "selectionSurvivedOCR"])
+                                                          "changedSelectionDuringOCR", "selectionSurvivedOCR", "ocrAttemptOutcomeRecorded", "ocrDiagnosticsOmitContent"])
             assert all(app_report[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "networkStarted"])
             assert "/usr/lib/libsqlite3.dylib" in (output / "app-linked-libraries.txt").read_text()
             assert "Vision.framework" not in (output / "app-linked-libraries.txt").read_text()
@@ -184,7 +184,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 130 if args.input_delivery else 129 if args.input_platform else 122 if args.app else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")

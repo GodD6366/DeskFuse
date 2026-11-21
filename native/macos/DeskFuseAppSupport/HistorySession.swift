@@ -70,10 +70,15 @@ public actor HistorySession {
         recognizing = true
         defer { recognizing = false }
         let prepared = try await store.prepare(id)
+        guard !closed else { throw LocalOCRError.unavailable }
         guard let type = ["public.png", "public.tiff"].first(where: { prepared.cachedBytes[$0] != nil }),
               let bytes = prepared.cachedBytes[type],
               let representation = prepared.offer.representations.first(where: { $0.type == type }) else { throw LocalOCRError.unsupported }
-        if let cached = try await store.recognizedText(id), cached.imageSHA256 == representation.sha256 { return cached }
+        if let cached = try await store.recognizedText(id), cached.imageSHA256 == representation.sha256 {
+            guard !closed else { throw LocalOCRError.unavailable }
+            return cached
+        }
+        guard !closed else { throw LocalOCRError.unavailable }
         let result = try await textRecognizer.recognize(bytes)
         if workerMeasurements.count == 32 { workerMeasurements.removeFirst() }
         workerMeasurements.append(result.measurement)
@@ -89,7 +94,8 @@ public actor HistorySession {
     public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
     public func statistics() async throws -> HistoryStatistics { try await store.statistics() }
     public func ocrWorkerMeasurements() -> [OCRWorkerMeasurement] { workerMeasurements }
-    public func close() async throws { closed = true; try await store.close() }
+    public func ocrWorkerAttempts() async -> [OCRWorkerAttempt] { await textRecognizer.diagnostics() }
+    public func close() async throws { closed = true; await textRecognizer.close(); try await store.close() }
 }
 
 public enum HistoryPresentation {
@@ -114,6 +120,7 @@ public enum HistoryPresentation {
             case .unavailable: return "图片识别组件或历史会话不可用。重新构建并打开开发 App 后再试。"
             case .timeout: return "图片识别超时，识别进程已回收。请缩小图片后重试。"
             case .invalidReply, .workerFailed: return "图片识别进程未能完成，已回收。请重试；仍失败时复制诊断并反馈。"
+            case .recognitionFailed: return "图片文字识别失败，识别进程已回收。请重试；仍失败时复制诊断并反馈。"
             }
         }
         if let error = error as? ClipboardCaptureError {

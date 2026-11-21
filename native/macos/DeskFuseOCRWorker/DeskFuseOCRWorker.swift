@@ -10,6 +10,8 @@ private struct WorkerReply: Encodable {
     let error: String?
     let residentBytes: UInt64
     let physicalFootprintBytes: UInt64
+    let errorDomain: String?
+    let errorCode: Int?
 }
 
 @main
@@ -22,6 +24,8 @@ private struct DeskFuseOCRWorker {
         var text: String?
         var truncated = false
         var failure: String?
+        var errorDomain: String?
+        var errorCode: Int?
         do {
             guard CommandLine.arguments.count == 1 else { throw ImageRecognitionError.invalidImage }
             let input = FileHandle.standardInput
@@ -34,7 +38,13 @@ private struct DeskFuseOCRWorker {
             text = result.text
             truncated = result.truncated
         } catch ImageRecognitionError.imageTooLarge { failure = "imageTooLarge" }
-        catch { failure = "invalidImage" }
+        catch ImageRecognitionError.invalidImage { failure = "invalidImage" }
+        catch {
+            failure = "recognitionFailed"
+            let native = error as NSError
+            errorDomain = String(native.domain.prefix(128))
+            errorCode = native.code
+        }
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         let capacity = Int(count)
@@ -45,7 +55,8 @@ private struct DeskFuseOCRWorker {
         }
         let reply = WorkerReply(text: text, truncated: truncated, error: failure,
                                 residentBytes: status == KERN_SUCCESS ? info.resident_size : 0,
-                                physicalFootprintBytes: status == KERN_SUCCESS ? info.phys_footprint : 0)
+                                physicalFootprintBytes: status == KERN_SUCCESS ? info.phys_footprint : 0,
+                                errorDomain: errorDomain, errorCode: errorCode)
         if let bytes = try? JSONEncoder().encode(reply) { try? FileHandle.standardOutput.write(contentsOf: bytes) }
         exit(failure == nil ? 0 : 1)
     }
