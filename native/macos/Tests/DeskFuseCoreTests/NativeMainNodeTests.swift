@@ -123,4 +123,23 @@ struct NativeMainNodeTests {
         try await fixture.wait { client.isStopped && server.isStopped }
         #expect(!client.isActive && !server.isActive && client.authenticatedSockets == 0 && server.authenticatedSockets == 0)
     }
+    @Test func typedClipboardMessageTraversesOnlyExplicitlyNegotiatedMainCapability() async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        let (client, server) = try await fixture.pair(options: .init(capabilities: [.heartbeat, .clipboard]))
+        defer { client.close(); server.close() }
+        var received: [ClipboardWireMessage] = []
+        server.onClipboard = { received.append($0) }
+        let snapshot = try LocalClipboardSnapshot(source: fixture.first.deviceID, bytes: ["public.utf8-plain-text": Data("typed offer over actual main".utf8)])
+        try await client.sendClipboard(.offer(snapshot.offer))
+        try await fixture.wait { received.count == 1 }
+        #expect(received == [.offer(snapshot.offer)])
+        var receipts: [ClipboardWireMessage] = []
+        client.onClipboard = { receipts.append($0) }
+        try await server.sendClipboard(.receipt(offerID: snapshot.offer.entryID, status: .permissionDenied))
+        try await fixture.wait { receipts.count == 1 }
+        #expect(receipts == [.receipt(offerID: snapshot.offer.entryID, status: .permissionDenied)])
+        client.close()
+        await #expect(throws: ControlProtocolError.notReady) { try await client.sendClipboard(.offer(snapshot.offer)) }
+    }
 }

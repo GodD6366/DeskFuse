@@ -34,6 +34,7 @@ private final class MainAdmission: @unchecked Sendable {
 public final class NativeMainNode {
     public var onSnapshot: @MainActor (MainConnectionSnapshot) -> Void = { _ in }
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
+    public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: MainConnectionSnapshot
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
@@ -52,8 +53,9 @@ public final class NativeMainNode {
     private var listening: CheckedContinuation<UInt16, any Error>?
     private var finalPongs = 0
     private var started = false
-    private var pendingProbes: [Data] = []
-    private var pendingProbeBytes = 0
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage) }
+    private var pendingDeliveries: [PendingDelivery] = []
+    private var pendingDeliveryBytes = 0
 
     private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions) {
         self.identity = identity; self.trust = trust; self.directory = directory; self.options = options
@@ -117,6 +119,12 @@ public final class NativeMainNode {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendDeliveryProbe(bytes)
     }
+    public func sendClipboard(_ message: ClipboardWireMessage) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendClipboard(message)
+    }
     public func refreshTrust() async {
         guard !isStopped else { return }
         do { try await validateTrust() }
@@ -131,7 +139,7 @@ public final class NativeMainNode {
         checking?.cancel(); checking = nil
         listener?.cancel(); listener = nil
         let peer = socket
-        pendingProbes.removeAll(); pendingProbeBytes = 0
+        pendingDeliveries.removeAll(); pendingDeliveryBytes = 0
         finalPongs = peer?.receivedPongs ?? finalPongs
         publish(.closed, reason: reason)
         peer?.close(reason: reason)
@@ -154,11 +162,14 @@ public final class NativeMainNode {
                         try await self.validateTrust()
                         guard !Task.isCancelled, !self.isStopped, self.socket === peer, peer?.isActive == true else { return }
                         self.publish(.active, binding: peer?.binding)
-                        let queued = self.pendingProbes
-                        self.pendingProbes.removeAll(); self.pendingProbeBytes = 0
-                        for bytes in queued {
+                        let queued = self.pendingDeliveries
+                        self.pendingDeliveries.removeAll(); self.pendingDeliveryBytes = 0
+                        for delivery in queued {
                             guard self.isActive else { return }
-                            try self.onDeliveryProbe(bytes)
+                            switch delivery {
+                            case let .probe(bytes): try self.onDeliveryProbe(bytes)
+                            case let .clipboard(message): try self.onClipboard(message)
+                            }
                         }
                     } catch { self.close(reason: "trust-invalidated:\(error)") }
                 }
@@ -166,12 +177,20 @@ public final class NativeMainNode {
             peer.onDeliveryProbe = { [weak self] bytes in
                 guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
                 if self.snapshot.phase == .checkingTrust {
-                    guard self.pendingProbes.count < 4, self.pendingProbeBytes + bytes.count <= 256 * 1024 else { throw ControlProtocolError.backpressure }
-                    self.pendingProbes.append(bytes); self.pendingProbeBytes += bytes.count
+                    try self.queue(.probe(bytes), bytes: bytes.count)
                     return
                 }
                 guard self.isActive else { throw ControlProtocolError.notReady }
                 try self.onDeliveryProbe(bytes)
+            }
+            peer.onClipboard = { [weak self] message in
+                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+                if self.snapshot.phase == .checkingTrust {
+                    try self.queue(.clipboard(message), bytes: message.encoded().count)
+                    return
+                }
+                guard self.isActive else { throw ControlProtocolError.notReady }
+                try self.onClipboard(message)
             }
             peer.onClosed = { [weak self] reason in self?.close(reason: "transport:\(reason)") }
             peer.start()
@@ -194,5 +213,9 @@ public final class NativeMainNode {
     private func publish(_ phase: MainConnectionPhase, port: UInt16? = nil, binding: ControlBinding? = nil, reason: String? = nil) {
         let next = MainConnectionSnapshot(phase: phase, peer: trust.deviceID, listeningPort: port, binding: binding, reason: reason)
         if next != snapshot { snapshot = next; onSnapshot(next) }
+    }
+    private func queue(_ delivery: PendingDelivery, bytes: Int) throws {
+        guard pendingDeliveries.count < 4, pendingDeliveryBytes + bytes <= 256 * 1024 else { throw ControlProtocolError.backpressure }
+        pendingDeliveries.append(delivery); pendingDeliveryBytes += bytes
     }
 }

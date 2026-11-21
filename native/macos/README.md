@@ -33,7 +33,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 此入口只构建独立 bundle `cc.godd.deskfuse.v2.development`，ad-hoc 签名，版本 `0.0.0`，不安装或发布。输出路径禁止 `/Applications`，既有 App 必须标识匹配且未运行才替换。普通启动使用 `~/Library/Application Support/DeskFuse-v2-Development` 和专用 Keychain tag `cc.godd.deskfuse.v2.development.identity`；不读取 v1 数据。真实持久 Keychain 路径仍待交互验收。
 
-菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录、网络或输入控制。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
+菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录或输入控制；网络只在用户明确配对/连接时开启。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
 
 本机图片详情提供“识别图片文字”。只在显式点击时，按需派生同 bundle 的 `DeskFuseOCRWorker`，经匿名管道处理已校验的 PNG/TIFF；主 App 不链接 Vision，worker单次结果后退出/reap，30s超时或取消杀死并回收。图片头限制 <=40MP、每维 <=32768，识别解码最长边缩至 2560。结果最多 1024 行/64KiB UTF-8，文字总存储 <=32MiB；达到上限明确拒绝，不删除原始内容。派生文字与原剪贴板 Offer/Blob 分开，进入独立 FTS/短词搜索，原图与原文字复制语义不变；“复制文字”显式发布识别结果。未识别、无文字、失败与部分结果有各自状态，无法保证任意图片/语言识别准确率。
 
@@ -67,7 +67,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、受控OCR worker client、收藏分页和恢复文案；`DeskFuseOCR/`/`DeskFuseOCRWorker/`仅负责单张本地识别；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
 - `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
 - TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；上层 `NativeControlPeer` 已接双 Ready，租约及各类业务路由仍待接入。
-- `ControlMessage`/`ControlSession`/`NativeControlPeer`：4B 长度前缀有界重组、Hello 版本/能力/方向接收上限、随机 session/generation 与双 Ready；从当前 TLS socket metadata 重新检查实际证书 pin，不以监听器共享 observer 关联身份。仅开放心跳与字节投递探针，不授予输入/剪贴板/文件权限。详见 [控制会话边界](CONTROL_POC.md)。
+- `ControlMessage`/`ControlSession`/`NativeControlPeer`：4B 长度前缀有界重组、Hello 版本/能力/方向接收上限、随机 session/generation 与双 Ready；从当前 TLS socket metadata 重新检查实际证书 pin，不以监听器共享 observer 关联身份。基础默认只开放心跳；字节投递探针显式启用且不授予业务权限。App剪贴板使用独立能力和类型化消息，输入/文件仍未接入。详见 [控制会话边界](CONTROL_POC.md)。
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。
 - `Tests/InputPoC/`：可独立执行的报告程序，包含 1,000 个固定种子的丢包/乱序/重复/未来屏障轨迹，以独立事件接收器积分核对结果。
 - `Tests/InputPlatformPoC/`：release模式在专用线程构造真实CGEvent，检查idle TTL、断连、128条队列溢出与不支持键；未post、未捕获或提示权限，不代表目标应用投递已验证。
@@ -79,7 +79,9 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `Tests/ClipboardPoC/`：独立命名 pasteboard + 并发子进程，验证缓存命中、未下载返回 nil、显式物化后重试、过期/离线和新复制隔离；不读取或覆盖用户当前 general pasteboard，子进程有超时回收。
 - `Tests/HistoryPoC/`：10,000 条、2,000 张 ImageIO 实际编码 PNG，真实 WAL/FTS、外部 Blob、旧 Offer/去重、重开和历史到原生 provider 的验证；分开记录首次查询、100 次热搜索 P95，不冒充冷盘或 UI 性能。
 
-所有类型目前用于探索草案，不是 Phase 0B 的冻结合同，不应直接用于网络解码或对外发布。暂不创建只有空目录的 App、HAL、Windows 工程或 `spec/`；对应 PoC 开始时加入可运行实现。
+所有类型目前用于探索草案，不是 Phase 0B 的冻结合同；网络解码必须经过对应有界边界校验，不得把内存模型或fixture当作冻结的对外协议。暂不创建只有空目录的 App、HAL、Windows 工程或 `spec/`；对应 PoC 开始时加入可运行实现。
+
+新增主连接剪贴板支持：设备窗口每连接默认拒收，明确开启后接收历史引用；用户手动发送当前剪贴板、下载 <=1MiB 内容并复制。到达和下载均不自动覆盖general pasteboard，显式重分享新建当前发送者的不可变Offer。绑定/队列/保留期和未完成范围见 [CLIPBOARD_EXCHANGE_POC.md](CLIPBOARD_EXCHANGE_POC.md)。`--pairing-ui`现在同时验证实际App的这一闭环。
 
 ## 调用责任
 

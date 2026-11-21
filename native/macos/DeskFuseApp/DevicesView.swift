@@ -80,6 +80,36 @@ struct DevicesView: View {
                     if let error = model.mainError {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
+                    if model.clipboardAvailable {
+                        GroupBox("剪贴板") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle("允许这次连接接收剪贴板", isOn: Binding(get: { model.receiveClipboard }, set: { enabled in Task { await model.setClipboardReceiving(enabled) } }))
+                                HStack {
+                                    Button("发送当前剪贴板") { Task { await model.sendCurrentClipboard() } }.disabled(model.clipboardBusy)
+                                    if model.clipboardBusy { ProgressView().controlSize(.small) }
+                                }
+                                Text("手动发送文字、图片或富文本。收到后保存在历史中；下载和复制由本机操作，远端不会自动覆盖剪贴板。")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                ForEach(model.clipboardItems, id: \.offerID) { item in
+                                    HStack(alignment: .top, spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.title).lineLimit(2)
+                                            if !item.locallyAvailable {
+                                                Text(item.expired ? "保留期已到，请对端重新发送" : item.requiresBulk ? "超过当前 1MiB 下载上限" : "尚未下载")
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                            }
+                                        }.frame(maxWidth: .infinity, alignment: .leading)
+                                        if item.locallyAvailable { Button("复制") { Task { await model.copyClipboard(item) } }.disabled(model.clipboardBusy) }
+                                        else { Button("下载") { Task { await model.prepareClipboard(item) } }.disabled(model.clipboardBusy || !model.receiveClipboard || item.expired || item.requiresBulk) }
+                                    }
+                                }
+                                if !model.clipboardStatus.isEmpty { Text(model.clipboardStatus).font(.callout).foregroundStyle(.secondary) }
+                            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    if let error = model.clipboardError {
+                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
                     if !model.peers.isEmpty, !model.hasMainAttempt {
                         HStack {
                             TextField("对端 IP 或主机名", text: $model.mainHost).textFieldStyle(.roundedBorder)

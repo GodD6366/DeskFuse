@@ -163,10 +163,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func pairingUICheck() async {
-        var report: [String: Any] = ["scope": "native-pairing-ui-loopback", "usedGeneralPasteboard": false,
+        var report: [String: Any] = ["scope": "native-pairing-main-clipboard-ui-loopback", "usedGeneralPasteboard": false,
                                      "usedV1Data": false, "keychainWritten": false, "realOutOfBandUserVerification": false]
-        let first = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-first"), ephemeral: true)
-        let second = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-second"), ephemeral: true)
+        let firstRuntime = AppRuntime(directory: runtime.directory.appendingPathExtension("clipboard-first"), board: NSPasteboard(name: .init("DeskFuse-clipboard-first-\(UUID())")), ephemeral: true)
+        let secondRuntime = AppRuntime(directory: runtime.directory.appendingPathExtension("clipboard-second"), board: NSPasteboard(name: .init("DeskFuse-clipboard-second-\(UUID())")), ephemeral: true)
+        let first = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-first"), ephemeral: true, runtime: firstRuntime)
+        let second = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-second"), ephemeral: true, runtime: secondRuntime)
         let earlyClose = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-early-close"), ephemeral: true)
         let firstWindow = DevicesWindowController(model: first)
         let secondWindow = DevicesWindowController(model: second)
@@ -177,6 +179,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             await earlyClose.close()
             await preparing.value
             report["preparationSettledOnClose"] = !earlyClose.hasAttempt && earlyClose.port == nil && !earlyClose.busy
+            firstRuntime.start(); secondRuntime.start()
+            try await waitForPairing { firstRuntime.isReady && secondRuntime.isReady }
             await first.start(); await second.start()
             guard !first.localFingerprint.isEmpty, !second.localFingerprint.isEmpty else { throw AppActionError.sessionUnavailable }
             firstWindow.present(); secondWindow.present()
@@ -227,6 +231,64 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             await first.beginMainConnecting(to: firstPeer)
             try await waitForPairing { first.mainActive && second.mainActive }
             report["mutualMainReadyInApp"] = first.mainSnapshot?.binding != nil && first.mainSnapshot?.binding == second.mainSnapshot?.binding
+            report["clipboardPermissionDefaultsOff"] = !first.receiveClipboard && !second.receiveClipboard && first.clipboardAvailable && second.clipboardAvailable
+            let inline = "跨设备剪贴板 · 明确接收后保存在历史"
+            secondRuntime.board.clearContents(); secondRuntime.board.setString("本机已有内容", forType: .string)
+            let unchangedGeneration = secondRuntime.board.changeCount
+            firstRuntime.board.clearContents(); firstRuntime.board.setString(inline, forType: .string)
+            await first.sendCurrentClipboard()
+            try await waitForPairing { first.clipboardStatus.contains("未接收") }
+            report["clipboardDeniedWithoutStore"] = try await secondRuntime.session?.statistics().entries == 0 && second.clipboardItems.isEmpty
+            await second.setClipboardReceiving(true)
+            await first.sendCurrentClipboard()
+            try await waitForPairing { second.clipboardItems.first?.locallyAvailable == true }
+            report["remoteArrivalDoesNotOverwrite"] = secondRuntime.board.changeCount == unchangedGeneration && secondRuntime.board.string(forType: .string) == "本机已有内容"
+            guard let inlineItem = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            await second.copyClipboard(inlineItem)
+            report["clipboardInlineCopiedExactly"] = secondRuntime.board.string(forType: .string) == inline && second.clipboardError == nil
+            let longText = String(repeating: "原生网络剪贴板 · 分块下载后完整验证。\n", count: 2_000)
+            firstRuntime.board.clearContents(); firstRuntime.board.setString(longText, forType: .string)
+            await first.sendCurrentClipboard()
+            try await waitForPairing { second.clipboardItems.count == 2 }
+            guard let reference = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            report["clipboardReferenceNotPrematurelyLocal"] = !reference.locallyAvailable && !reference.requiresBulk
+            // A later copy on the sender cannot mutate an already announced Offer.
+            firstRuntime.board.clearContents(); firstRuntime.board.setString("之后复制的新内容", forType: .string)
+            secondRuntime.board.clearContents(); secondRuntime.board.setString("下载期间本机的新复制", forType: .string)
+            await second.prepareClipboard(reference)
+            try await waitForPairing { second.clipboardItems.first?.locallyAvailable == true }
+            guard let downloaded = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            report["clipboardDownloadDoesNotOverwriteLocalCopy"] = secondRuntime.board.string(forType: .string) == "下载期间本机的新复制"
+            report["clipboardDownloadPreservesSourceSnapshot"] = try await secondRuntime.session?.detail(downloaded.historyID).text == longText
+            await second.copyClipboard(downloaded)
+            report["clipboardDownloadedCopiedExactly"] = secondRuntime.board.string(forType: .string) == longText && second.clipboardError == nil
+            let png = try textImageFixture()
+            firstRuntime.board.clearContents(); firstRuntime.board.setData(png, forType: .png)
+            await first.sendCurrentClipboard()
+            try await waitForPairing { second.clipboardItems.count == 3 }
+            guard let imageReference = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            await second.prepareClipboard(imageReference)
+            try await waitForPairing { second.clipboardItems.first?.locallyAvailable == true }
+            guard let imageItem = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            await second.copyClipboard(imageItem)
+            report["clipboardPNGDownloadedCopiedExactly"] = secondRuntime.board.data(forType: .png) == png && second.clipboardError == nil
+            await first.setClipboardReceiving(true)
+            await second.sendCurrentClipboard() // Explicit re-share of a provider we own.
+            try await waitForPairing { first.clipboardItems.first?.locallyAvailable == true }
+            report["clipboardExplicitReshareMergesLocally"] = first.clipboardError == nil && second.clipboardError == nil && first.clipboardItems.count == 1
+            report["clipboardHistoryRefreshPublished"] = secondRuntime.historyRevision >= 5
+            report["clipboardBytes"] = longText.utf8.count
+            if let evidenceDirectory {
+                secondWindow.window?.setContentSize(NSSize(width: 720, height: 900))
+                try await Task.sleep(for: .milliseconds(150))
+                try snapshotWindow(secondWindow, at: evidenceDirectory.appendingPathComponent("clipboard-received.png"))
+                secondWindow.window?.appearance = NSAppearance(named: .darkAqua)
+                secondWindow.window?.setContentSize(NSSize(width: 640, height: 500))
+                try await Task.sleep(for: .milliseconds(150))
+                scrollWindowToBottom(secondWindow)
+                try snapshotWindow(secondWindow, at: evidenceDirectory.appendingPathComponent("clipboard-dark-narrow.png"))
+                secondWindow.window?.appearance = NSAppearance(named: .aqua)
+            }
             if let evidenceDirectory {
                 firstWindow.window?.setContentSize(NSSize(width: 720, height: 800))
                 try await Task.sleep(for: .milliseconds(150))
@@ -238,8 +300,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             firstWindow.present()
             if let saved = first.peers.first { await first.forget(saved) }
             report["localUnpairStopsMain"] = !first.mainActive && first.mainSnapshot?.phase == .closed
+            report["unpairRevokesClipboard"] = !first.clipboardAvailable && !first.receiveClipboard
             try await waitForPairing { !second.mainActive && second.mainSnapshot?.phase == .closed }
             report["remoteEOFStopsMain"] = !second.mainActive && second.mainSnapshot?.phase == .closed
+            report["remoteEOFRevokesClipboard"] = !second.clipboardAvailable && !second.receiveClipboard
             report["localForgetPersisted"] = try await PeerTrustAdministration.list(directory: first.directory).isEmpty
             report["remoteTrustNotSilentlyRemoved"] = try await PeerTrustAdministration.list(directory: second.directory).count == 1
             await first.beginAccepting(bindHost: .ipv4(.loopback))
@@ -249,10 +313,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["closedWindowStopsPairing"] = !first.hasAttempt && first.port == nil
             let diagnostic = first.diagnostics()
             report["diagnosticsOmitIdentity"] = !diagnostic.contains(first.localFingerprint) && !diagnostic.contains(second.localFingerprint)
-            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain"]
+            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
         } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
         await first.close(); await second.close(); await earlyClose.close()
+        try? await firstRuntime.close(); try? await secondRuntime.close()
+        firstRuntime.board.releaseGlobally(); secondRuntime.board.releaseGlobally()
+        try? FileManager.default.removeItem(at: firstRuntime.directory)
+        try? FileManager.default.removeItem(at: secondRuntime.directory)
         firstWindow.close(); secondWindow.close()
         try? await runtime.close()
         runtime.board.releaseGlobally()
@@ -269,6 +337,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         guard ready() else { throw AppActionError.sessionUnavailable }
+    }
+    private func scrollWindowToBottom(_ controller: NSWindowController) {
+        func find(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews { if let found = find(child) { return found } }
+            return nil
+        }
+        if let content = controller.window?.contentView, let document = find(content)?.documentView {
+            document.scrollToVisible(NSRect(x: 0, y: document.bounds.maxY - 1, width: 1, height: 1))
+            content.layoutSubtreeIfNeeded()
+        }
     }
     private func snapshotWindow(_ controller: NSWindowController, at url: URL) throws {
         guard let view = controller.window?.contentView else { throw AppActionError.sessionUnavailable }

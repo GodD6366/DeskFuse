@@ -313,6 +313,16 @@ public actor ClipboardHistoryStore {
         return try PreparedClipboard(offer: offer, downloaded: cached)
     }
 
+    /// Explicit local re-share creates a NEW immutable Offer/source identity,
+    /// including when the selected history originally came from another peer.
+    /// The returned ID is not whichever old alias prepare(historyID) selected.
+    public func makeLocalShare(_ historyID: UUID, source: DeviceID) throws -> ClipboardOffer {
+        let prepared = try prepare(historyID)
+        let snapshot = try LocalClipboardSnapshot(source: source, bytes: prepared.cachedBytes)
+        _ = try store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
+        return snapshot.offer
+    }
+
     public func remove(_ historyID: UUID) throws {
         try requireHistory(historyID)
         let now = try instant()

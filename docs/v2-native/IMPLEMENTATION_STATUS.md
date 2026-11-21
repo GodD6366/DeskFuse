@@ -27,6 +27,8 @@
 - 原生配对UI阶段：Cmd-2/菜单栏设备窗口、手动地址/限时等待、完整指纹多行核验、已保存记录/显式本地forget、关窗及准备中关闭回收；147项测试和真实App两个fixture窗口闭环通过，错误跨timer保留、诊断/反馈固定可达。本机保存不标在线/Ready，App主业务会话尚待接入，fixture不算人工OOB。
 - App可信主会话阶段：已保存peer手动等待/连接、pinned mTLS/双Ready/当前完整trust重读后active；153项测试和实际窗口闭环通过。默认heartbeat、单peer/单main，关窗保留active但停未建立等待；本地unpair先关main/pairing再移除trust，远端EOF收尾。外部trust变化另有定时检查，尚未接剪贴板/输入/文件业务。
 
+- App剪贴板业务阶段：独立clipboard能力/会话绑定、类型化有界消息、来源与不可变Offer校验；默认拒收、手动发送/接收历史引用、<=1MiB显式分块下载/完整校验/复制、已有本地内容复用和显式重分享。169项测试及真实App pinned主连接闭环通过；接收与下载不自动覆盖pasteboard，断连/unpair先stop队列再await读盘收尾。自动采集、Bulk/大对象、文件物化与双机general pasteboard矩阵仍未完成。
+
 “释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
 ## Phase 0A 门禁
@@ -36,7 +38,7 @@
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流与控制消息重组/双 Ready 已验证；跨栈未完成** | 冻结后的业务 schema、QUIC 业务/双连接、双 Mac + 最小 Windows MsQuic 端、各类业务流授权与路由、接口/Link-Local/Bulk 负载 |
 | 配对 | **模型/事务、原生核验/记录UI与App pinned主会话/双Ready已验证** | 人工带外核验、各业务授权、双机中断/断电和重启不对称恢复、持久Keychain/SecureEnclave/续证、Bulk/租约等后续关联撤销 |
 | 输入 | **模型、专用线程/队列、CGEvent与自有App键盘投递已验证** | 全局捕获/HID投递、其他应用、权限矩阵、强杀/热切、双Target仲裁、两机故障与延迟/吞吐 |
-| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已有通过结果** | OCR间歇未完成/冷初始化稳定性未排除；真正网络下载/合并、流式大对象及整库预算、general pasteboard矩阵、强杀/断电、Windows窗口壳、准确率/资源、文件物化 |
+| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已有通过结果** | OCR间歇未完成/冷初始化稳定性未排除；App已接真实TCP小对象下载/本地合并；仍缺跨机与断线重试、流式大对象及整库预算、general pasteboard矩阵、强杀/断电、Windows窗口壳、准确率/资源、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
 | 原生资源基线 | **已有原位/按需 OCR helper 对照；候选预算未通过** | helper回收后主Appfootprint约51–56MiB，空闲30s RSS仍123.9MiB。继续窗口/框架冷启、CPU/能耗/音频/文件负载、活跃worker峰值/同时总成本 |
 | 音频系统边界 | 未开始 | HAL 回环/共享内存重启/安装卸载与 VAD 最小安装评估 |
@@ -72,13 +74,15 @@ OCR尝试生命周期已提交`d57f019`；最新146项统一回归、五项真�
 
 TCP配对阶段已提交`dfc7ff3`；最新147项统一回归、原生核验/错误/已保存渲染与本地forget/关窗生命周期见 [原生配对UI证据](evidence/2026-11-22-native-pairing-ui/README.md)。普通启动使用开发Keychain身份，但自检仅内存身份，持久交互仍未验收。
 
-配对UI阶段已提交`136304b`；最新153项回归和App可信main/双Ready/关窗保持/unpair与远端EOF见 [主会话证据](evidence/2026-11-22-app-trusted-main/README.md)。当前只协商heartbeat，不把连接成功当剪贴板/输入已授权。
+配对UI阶段已提交`136304b`；最新153项回归和App可信main/双Ready/关窗保持/unpair与远端EOF见 [主会话证据](evidence/2026-11-22-app-trusted-main/README.md)。此证据阶段只协商heartbeat，不把连接成功当剪贴板/输入已授权。
+
+主会话阶段已提交`0162f4a`；最新169项测试、真实App默认拒收/开启后引用与文本/PNG下载复制/本地去重重分享/关闭撤销见 [剪贴板业务证据](evidence/2026-11-22-app-clipboard-exchange/README.md)。这只覆盖命名pasteboard、临时库和loopback，未把单机回归当作双Mac替换验收。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
 ## 下一开发批次
 
-1. 原生网络最小端：已有App可信main/双Ready，继续剪贴板/输入等业务的能力与本地授权，再接QUIC业务/双连接；建立最小Windows C++23/MsQuic互操作端，不把connected当具体业务已交付。
+1. 原生网络最小端：已有App可信main/双Ready，剪贴板小对象业务已接入，继续输入业务的能力与本地授权、Bulk/流式大对象，再接QUIC业务/双连接；建立最小Windows C++23/MsQuic互操作端，不把connected当具体业务已交付。
 2. 在已有自有App键盘投递基础上接全局捕获/受控HID与网络授权路由；权限撤回、其他应用、强杀、热切和两机故障继续独立留证。
 3. 并行于上述开发逐项加入剪贴板、HID++、资源及音频/Windows 系统边界 PoC；“未开始”必须保留到有可运行程序和原始结果。
 4. 单独诊断OCR冷初始化/模型装载与30s watchdog间歇失败，保留直接错误和耗时；CPU/automatic独立对照尚不支持改变产品策略，不以重跑通过代替稳定性验收。
