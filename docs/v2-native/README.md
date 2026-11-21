@@ -63,4 +63,4 @@ flowchart TB
 3. [统一词汇表](GLOSSARY.md)
 4. 上表对应 ADR（001–007）
 
-文档中的目标不代表已经实测通过；PoC 需记录系统／硬件版本、命令、原始结果和失败边界。2026-11-22 已开始 Phase 0A，首批交付独立 Swift 6 包与输入确定性故障模型，详见 [开发状态](IMPLEMENTATION_STATUS.md) 和 [开发入口](../../native/macos/README.md)。平台 PoC 尚未验收，也没有建立冻结后的 `spec/`。文档修订不授权删除旧源码、移动 tag、发布或修改生产配置。
+文档中的目标不代表已经实测通过；PoC 需记录系统／硬件版本、命令、原始结果和失败边界。2026-11-22 已开始 Phase 0A，已交付独立 Swift 6 包、输入故障模型、P-256 身份/配对模型和 TCP/QUIC 单机 mTLS PoC，详见 [开发状态](IMPLEMENTATION_STATUS.md) 和 [开发入口](../../native/macos/README.md)。完整平台 PoC 尚未验收，也没有建立冻结后的 `spec/`。文档修订不授权删除旧源码、移动 tag、发布或修改生产配置。

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Capture native authentication evidence; no v1 runtime, Keychain writes or release."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", nargs="?", type=Path, help="new evidence directory; existing paths are refused")
+    args = parser.parse_args()
+    stamp = datetime.now(timezone.utc)
+    output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
+    output.mkdir(parents=True, exist_ok=False)
+
+    def run(command: list[str], log: str, stderr: str | None = None) -> None:
+        print(f"Running: {' '.join(command)}", flush=True)
+        with (output / log).open("wb") as destination:
+            if stderr:
+                with (output / stderr).open("wb") as errors:
+                    subprocess.run(command, cwd=ROOT, stdout=destination, stderr=errors, check=True, timeout=180)
+            else:
+                subprocess.run(command, cwd=ROOT, stdout=destination, stderr=subprocess.STDOUT, check=True, timeout=180)
+
+    with (output / "environment.txt").open("w") as environment:
+        environment.write(stamp.isoformat() + "\n")
+        for command in [
+            ["sw_vers"], ["uname", "-m"], ["xcode-select", "-p"], ["xcodebuild", "-version"],
+            ["xcrun", "--sdk", "macosx", "--show-sdk-version"], ["swift", "--version"],
+            ["git", "rev-parse", "HEAD"], ["git", "status", "--short", "--", "native", "interop", "docs/v2-native"],
+        ]:
+            environment.write(f"$ {' '.join(command)}\n")
+            environment.flush()
+            subprocess.run(command, cwd=ROOT, stdout=environment, stderr=subprocess.STDOUT, check=True, timeout=30)
+
+    sources = subprocess.check_output(["rg", "--files", "native/macos", "-g", "*.swift"], cwd=ROOT, text=True).splitlines()
+    sources.append("interop/run-native-auth-poc.py")
+    hashes = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in sorted(sources)}
+    (output / "source-sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
+    try:
+        run(["swift", "test", "--package-path", "native/macos"], "swift-test.log")
+        run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-input-poc"],
+            "input-report.json", "input-build.log")
+        run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-network-poc"],
+            "network-report.json", "network-build.log")
+        input_report = json.loads((output / "input-report.json").read_text())
+        network = json.loads((output / "network-report.json").read_text())
+        assert len(input_report["scenarios"]) == 6 and all(item["passed"] for item in input_report["scenarios"])
+        assert len(network) == 12 and all(item["passed"] for item in network)
+        for transport in ["tcp", "quic"]:
+            cases = [item for item in network if item["transport"] == transport]
+            assert {item["scenario"] for item in cases} == {
+                "mutualPins", "wrongServerPin", "wrongClientPin", "missingClientCertificate", "pairingWindow", "expiredPairingWindow",
+            }
+        for item in network:
+            if item["scenario"] in {"mutualPins", "pairingWindow"}:
+                assert item["payloadEchoed"] and item["tls13ALPNChecks"] == 2 and item["peerCertificateChecks"] == 2
+            else:
+                assert not item["payloadEchoed"] and not item["serverReady"]
+        tests = re.search(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
+        assert tests and int(tests[1]) >= 49
+        verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
+        (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
+        assert all(verification.values()), "source changed while collecting evidence"
+        summary = {
+            "scope": "single-host-native-auth-and-pairing-model",
+            "unit_tests": int(tests[1]), "test_suites": int(tests[2]),
+            "input_scenarios": 6, "network_trials": len(network),
+            "protocol_frozen": False, "keychain_persistence_exercised": False,
+            "os_input_injection_performed": False, "quic_datagram_exercised": False,
+            "multiple_active_business_streams_tested": False, "cross_machine_or_windows_interop": False,
+        }
+        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(f"Passed {tests[1]} tests, 6 input scenarios, 12 real loopback trials. Evidence: {output}")
+        return 0
+    except (AssertionError, subprocess.SubprocessError, ValueError) as error:
+        print(f"Evidence failed: {error}; raw output retained at {output}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

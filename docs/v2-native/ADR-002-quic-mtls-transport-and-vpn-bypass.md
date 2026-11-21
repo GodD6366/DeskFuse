@@ -65,3 +65,9 @@
 ## 后果
 
 保留纯原生网络栈和双连接方向，但以跨栈 PoC 为落地门禁。完整指纹核验比短码繁琐，是当前明确的体验取舍；安全短码未完成审查前不进入发布路径。连接隔离、接口绑定和释放缓存是优化手段，不是性能达标结论。
+
+## Phase 0A 当前实现证据（2026-11-22，未冻结）
+
+`native/macos` 已实现软件 P-256、标准 SPKI 指纹、自签证书和双向 TLS 1.3 pin 校验。候选证书有效期 30 天、起始回退 5 分钟；显式检查有效期及自签名，不依赖 trust anchor 自动检查自身签名。`PairingContext` 暂以带域分隔的固定字段序列哈希，双端确认/受限新连接/Complete 和持久信任/双 Ready 分离；编码仍需 Phase 0B 与 C++ 一起冻结。
+
+TCP 与 QUIC 单机 loopback 已验证正确双向 pin、双端错误 pin、缺少客户端证书、有效/过期配对窗口及实际 TLS/ALPN。单端 Network `.ready` 可先于对端拒绝证书出现，必须保持业务双 Ready 门禁。多流/Datagram、双机、MsQuic、持久 Keychain 和真实配对尚未验收，详见 [本批证据](evidence/2026-11-22-native-auth/README.md)。
