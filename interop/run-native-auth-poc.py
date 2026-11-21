@@ -18,6 +18,7 @@ def main() -> int:
     parser.add_argument("output", nargs="?", type=Path, help="new evidence directory; existing paths are refused")
     parser.add_argument("--quic-channels", action="store_true", help="also verify three active streams and Datagram with public C metadata")
     parser.add_argument("--tcp-mux", action="store_true", help="also verify real TLS multiplexing, flow control, cancellation and FIN")
+    parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
     args = parser.parse_args()
     stamp = datetime.now(timezone.utc)
     output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
@@ -85,8 +86,16 @@ def main() -> int:
             assert mux["bulkBytes"] == 1_048_576 and mux["maximumOutstandingSocketWrites"] == 1
             assert mux["mutualCertificateChecks"] == 2 and mux["framesSent"] == mux["framesReceived"]
             assert mux["peakQueuedSendBytes"] <= 8 * 1024 * 1024 and mux["peakReceiveBytes"] <= 8 * 1024 * 1024
+        if args.clipboard:
+            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-clipboard-poc"],
+                "clipboard-report.json", "clipboard-build.log")
+            clipboard = json.loads((output / "clipboard-report.json").read_text())
+            assert len(clipboard["scenarios"]) == 5 and all(item["passed"] for item in clipboard["scenarios"])
+            assert clipboard["usedGeneralPasteboard"] is False and clipboard["emptyFailureObserved"] is False
+            assert clipboard["observedCallbacks"] >= 5
         tests = re.search(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
-        assert tests and int(tests[1]) >= 49
+        minimum_tests = 79 if args.clipboard else 71 if args.tcp_mux else 49
+        assert tests and int(tests[1]) >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
         assert all(verification.values()), "source changed while collecting evidence"
@@ -98,6 +107,7 @@ def main() -> int:
             "os_input_injection_performed": False, "quic_datagram_exercised": args.quic_channels,
             "multiple_active_probe_streams_tested": args.quic_channels, "cross_machine_or_windows_interop": False,
             "tcp_multiplexing_exercised": args.tcp_mux,
+            "named_pasteboard_provider_exercised": args.clipboard,
         }
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(f"Passed {tests[1]} tests, 6 input scenarios, 12 real loopback trials; channels={args.quic_channels}. Evidence: {output}")

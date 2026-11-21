@@ -1,0 +1,29 @@
+2026-11-21T18:58:48.953171+00:00
+$ sw_vers
+ProductName:		macOS
+ProductVersion:		27.3
+BuildVersion:		26C5035r
+$ uname -m
+arm64
+$ xcode-select -p
+/Applications/Xcode.app/Contents/Developer
+$ xcodebuild -version
+Xcode 27.2
+Build version 27B52
+$ xcrun --sdk macosx --show-sdk-version
+27.2
+$ swift --version
+swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
+Target: arm64-apple-macosx27.3.0
+$ git rev-parse HEAD
+1bf7c2c4d187f5d1e7940d5348c29c84ece8f4d7
+$ git status --short -- native interop docs/v2-native
+ M docs/v2-native/ADR-005-clipboard-lazy-fetch-and-local-store.md
+ M docs/v2-native/IMPLEMENTATION_STATUS.md
+ M interop/run-native-auth-poc.py
+ M native/macos/Package.swift
+ M native/macos/README.md
+?? docs/v2-native/evidence/2026-11-22-clipboard-provider/
+?? native/macos/DeskFuseCore/Clipboard/
+?? native/macos/Tests/ClipboardPoC/
+?? native/macos/Tests/DeskFuseCoreTests/ClipboardTests.swift

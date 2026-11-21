@@ -9,6 +9,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-auth-poc.py
 ./interop/run-native-auth-poc.py --quic-channels
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard
 ```
 
 第三条命令运行输入测试、release 模型 PoC；第四条另执行 TCP/QUIC 真实 loopback mTLS。系统/SDK/编译器、源码哈希、原始日志及 JSON 结果保存在 `artifacts/v2-native/`；可以传入新目录，已有证据不会被覆盖。两个入口均不读取真实输入、不发送 CGEvent、不请求辅助功能权限。网络 PoC 只在 loopback 临时端口监听，结束时关闭；使用内存软件密钥，不写用户 Keychain，也不操作已安装的 v1 App。
@@ -18,6 +19,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 - `DeskFuseCore/Input/`：接收端租约、绑定、累计位移/滚动、可靠屏障、最终快照和释放模型。
 - `DeskFuseCore/Identity/`：Security.framework 软件 P-256、短期自签证书、标准 SPKI SHA-256、完整指纹与证书有效性/自签名校验；另提供 v2 专用 Keychain tag 的加载入口，持久 Keychain 路径尚待 App 内实测。
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
+- `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
 - `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
 - TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；其业务层仍需接入双 Ready/租约及消息路由。
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。
@@ -25,6 +27,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 - `Tests/NetworkPoC/`：本机 TCP/QUIC 的正常双向 pin、两端错误 pin、缺少客户端证书、有效/过期配对窗口；正向检查双方实际 TLS 1.3 和 ALPN，再验证回显。
 - `Tests/QUICChannelsPoC/`：三个独立双向探针流、1MiB Bulk 和 Datagram 同连接往返。使用公开 Network C 接口取得实际 flow 类型并完成收发，不依赖私有对象桥接。写入按 <=32KiB 单笔完成回调节流。
 - `Tests/TCPMuxPoC/`：真实 mTLS 上 1MiB 分片/信用恢复、Control/Input 回显、服务端偶数 ID 流、取消及 FIN 结算；对照哈希和队列峰值。探针字节不是冻结后的业务消息。
+- `Tests/ClipboardPoC/`：独立命名 pasteboard + 并发子进程，验证缓存命中、未下载返回 nil、显式物化后重试、过期/离线和新复制隔离；不读取或覆盖用户当前 general pasteboard，子进程有超时回收。
 
 所有类型目前用于探索草案，不是 Phase 0B 的冻结合同，不应直接用于网络解码或对外发布。暂不创建只有空目录的 App、HAL、Windows 工程或 `spec/`；对应 PoC 开始时加入可运行实现。
 
@@ -39,6 +42,8 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 配对的 `verifyLocally`/`cancelLocally` 只连接本地用户操作；远端 Confirm/Cancel/Complete 使用带 context、已认证身份及本地 connection ID 的独立入口。持久化写入先同步临时文件，再原子替换并同步目录，写入失败不在内存发布信任；断电耐久性尚需故障实测，不能只以单元测试替代。
 
 适配层必须使用接收端同一个单调时钟，并在无流量时持续调用 `tick`；仅靠来包检查 TTL 无法保护对端强杀。断连、权限/拓扑变化、代理死亡和队列溢出调用撤权入口；路径更换会释放旧状态，新 lease + Enter 才开放输入。
+
+剪贴板回调不等待网络、MainActor 或磁盘；需要下载的内容由上层提供明确操作，下载完成后重新发布/重试。已 materialize 的缓存不会仅因来源保留期结束而丢失；撤销也不能撤回 AppKit/目标应用已取得的字节。当前只有有界内存缓存（8MiB），外部 Blob、文件引用、SQLite 历史和 OCR 尚未实现。
 
 ## PoC 临时决策（尚未冻结）
 

@@ -13,6 +13,7 @@
 - `DeskFuseCore/Transport/` 与 `interop/run-native-auth-poc.py`：原生 TCP/QUIC 单机真实 mTLS，双方 pin/缺少证书/配对窗口等 12 项检查；证据包含实际 TLS 1.3/ALPN 与有序回显。
 - `Tests/QUICChannelsPoC/`：通过公开 Network C flow metadata 验证三个活跃双向流、1MiB Bulk 与 Datagram；接收路由不依赖 Swift options 中的默认值。完整回归保持通过。
 - TCP 阶段：增量外层帧、逻辑字节流、双向 OPEN/窗口/拒绝、消费信用、FIN 与有确认的 RESET、单例角色/奇偶 ID、有界队列/资源预留及调度。`NativeTCPPeer` 接入真实 socket/计时器与单笔 write；71 个测试与真实 1MiB mTLS 多流探针通过，业务消息重组/预算仍待接入。
+- 剪贴板平台阶段：不可变格式/长度/完整哈希与 Blob ID、小文本内联、下载验证、有界内存缓存、真实原生 data provider 和 generation 隔离。79 个测试与跨进程 named-pasteboard 读取通过；回调只读缓存，miss 明确返回不可用，显式物化后重发。未修改用户当前剪贴板。
 
 这里的“释放”指模型输出 Release 事件，尚未验证 OS sink 的真实效果。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
@@ -23,7 +24,7 @@
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流及取消流控已验证；跨栈未完成** | 完整业务消息与重组预算、双 Mac + 最小 Windows MsQuic 端、业务流路由、接口/Link-Local/Bulk 负载 |
 | 配对 | **身份/状态/本地事务模型与证书拒绝已验证** | 网络消息与原生 UI 闭环、真实带外核验、双机中断/断电恢复、持久 Keychain/Secure Enclave 与续证互操作 |
 | 输入 | **确定性模型已实现；平台 PoC 未完成** | 真实捕获/注入、专用线程与队列、强杀/权限/热切、双 Target 仲裁、两机故障及延迟/吞吐测量 |
-| 剪贴板 | 未开始 | macOS provider / Windows 最小窗口壳、限时渲染与所有权/来源离线/文件物化 |
+| 剪贴板 | **macOS 不可变缓存/provider 跨进程 PoC 已验证** | 真正网络下载/合并、general pasteboard 应用矩阵、提供者强杀、Windows 最小窗口壳、外部 Blob/历史/OCR、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
 | 原生资源基线 | 未开始 | AppKit+SwiftUI+网络+SQLite，OCR/窗口生命周期、RSS 与 physical footprint |
 | 音频系统边界 | 未开始 | HAL 回环/共享内存重启/安装卸载与 VAD 最小安装评估 |
@@ -34,6 +35,8 @@
 本机 arm64，macOS 27.3，Xcode 27.2 / SDK 27.2，Swift 6.4.2，编译目标 macOS 15。最低系统、Intel、Windows、两机互操作仍未验证。原始输出与源码哈希见 [输入证据](evidence/2026-11-22-input-model/README.md)、[身份/网络证据](evidence/2026-11-22-native-auth/README.md) 和 [QUIC 通道证据](evidence/2026-11-22-quic-channels/README.md)。
 
 最新统一回归见 [TCP 复用证据](evidence/2026-11-22-tcp-multiplexing/README.md)。
+
+新增平台验证与最新回归见 [剪贴板 provider 证据](evidence/2026-11-22-clipboard-provider/README.md)。TCP 阶段已提交 `1bf7c2c`，后续提交以 Git 历史及证据源码哈希为准。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
