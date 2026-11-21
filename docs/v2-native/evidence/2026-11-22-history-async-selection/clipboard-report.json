@@ -1,0 +1,38 @@
+{
+  "callbacksOnMainThread" : 5,
+  "coldOrHotUIPerformanceMeasured" : false,
+  "emptyFailureObserved" : false,
+  "maximumCallbackNanoseconds" : 141083,
+  "observedCallbacks" : 5,
+  "scenarios" : [
+    {
+      "detail" : "two concurrent child processes read exact Unicode bytes; provider callbacks=1; origin marker present=true",
+      "name" : "cross-process-cached-unicode",
+      "passed" : true
+    },
+    {
+      "detail" : "uncached read returned nil; explicit materialization+generation-checked republish then fresh read returned 32000 exact bytes",
+      "name" : "cache-miss-returns-unavailable",
+      "passed" : true
+    },
+    {
+      "detail" : "expired uncached content returned nil; provider recorded explicit expired state",
+      "name" : "expired-missing-data",
+      "passed" : true
+    },
+    {
+      "detail" : "verified local cache remained readable after source unavailable and source retention expiry",
+      "name" : "source-offline-with-local-cache",
+      "passed" : true
+    },
+    {
+      "detail" : "changeCount fence refused late publication; newer named-pasteboard copy preserved",
+      "name" : "new-copy-fences-background-completion",
+      "passed" : true
+    }
+  ],
+  "scope" : "native-named-pasteboard-only",
+  "simulatedNetworkFetch" : false,
+  "usedGeneralPasteboard" : false,
+  "windowsClipboardTested" : false
+}

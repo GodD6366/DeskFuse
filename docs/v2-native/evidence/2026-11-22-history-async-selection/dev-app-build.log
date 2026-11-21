@@ -1,0 +1,15 @@
+Building for production...
+[Planning deferred tasks]
+[2 / 8]
+[3 / 10] DeskFuseAppSupport
+[5 / 11] DeskFuseAppSupport
+Build complete! (1.52秒)
+Building for production...
+[Planning deferred tasks]
+[3 / 10] DeskFuseOCR
+[5 / 11] DeskFuseOCR
+Build complete! (0.80秒)
+/Users/godd/workspace/DeskFuse/artifacts/v2-native/.deskfuse-native-dev-18wwq5or.app/Contents/Helpers/DeskFuseOCRWorker: replacing existing signature
+/Users/godd/workspace/DeskFuse/artifacts/v2-native/.deskfuse-native-dev-18wwq5or.app/Contents/Info.plist: OK
+/Users/godd/workspace/DeskFuse/artifacts/v2-native/.deskfuse-native-dev-18wwq5or.app: replacing existing signature
+Development app: /Users/godd/workspace/DeskFuse/artifacts/v2-native/DeskFuse Native Dev.app

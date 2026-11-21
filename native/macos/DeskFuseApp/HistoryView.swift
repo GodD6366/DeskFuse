@@ -43,7 +43,7 @@ struct HistoryView: View {
                 HStack(alignment: .top, spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text(error).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                    Button("重新读取") { model.error = nil; Task { await model.refresh(); await model.loadDetail() } }
+                    Button("重新读取") { model.error = nil; Task { await model.refresh(); await model.loadDetail(force: true) } }
                     Button("关闭", systemImage: "xmark") { model.error = nil }.labelStyle(.iconOnly)
                 }.padding(12).background(.quaternary.opacity(0.3))
             }
@@ -136,7 +136,7 @@ struct HistoryView: View {
                         .disabled(model.actionBusy || entry.availability != .local || model.detail == nil)
                 }
                 if model.loadingDetail { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-                else if let loaded = model.detail {
+                else if let loaded = model.detail, loaded.historyID == entry.id {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
                             if let image = model.thumbnail {

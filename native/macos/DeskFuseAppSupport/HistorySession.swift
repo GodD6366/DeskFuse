@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 
 public struct HistoryDetail: Sendable {
+    public let historyID: UUID
     public let prepared: PreparedClipboard
     public let text: String?
     public let thumbnail: Data?
@@ -61,7 +62,7 @@ public actor HistorySession {
                 }
             }
         }
-        return HistoryDetail(prepared: prepared, text: text, thumbnail: thumbnail, recognized: try await store.recognizedText(id))
+        return HistoryDetail(historyID: id, prepared: prepared, text: text, thumbnail: thumbnail, recognized: try await store.recognizedText(id))
     }
     public func recognizeText(_ id: UUID) async throws -> HistoryRecognizedText {
         guard !closed else { throw LocalOCRError.unavailable }
