@@ -1,0 +1,33 @@
+{
+  "actualPNGRepresentations" : 2000,
+  "coldDiskCacheMeasured" : false,
+  "datasetBuildMilliseconds" : 17009,
+  "diagnostics" : {
+    "foreignKeysEnabled" : true,
+    "journalMode" : "wal",
+    "schemaVersion" : 1,
+    "sqliteVersion" : "3.54.0"
+  },
+  "distinctExternalFiles" : 2000,
+  "entries" : 10000,
+  "firstQueryNanoseconds" : 423625,
+  "historyPublishedToProvider" : true,
+  "ocrMeasured" : false,
+  "oldOfferReadable" : true,
+  "passed" : true,
+  "persistedAfterReopen" : true,
+  "replayDeduplicated" : true,
+  "scope" : "native-history-disk-and-named-pasteboard",
+  "statistics" : {
+    "blobs" : 12000,
+    "entries" : 10000,
+    "localBytes" : 182740656,
+    "offers" : 10001,
+    "protectedReferences" : 1
+  },
+  "uiScrollMeasured" : false,
+  "usedGeneralPasteboard" : false,
+  "usedV1Data" : false,
+  "warmSearchP95Nanoseconds" : 311958,
+  "warmSearchSamples" : 100
+}

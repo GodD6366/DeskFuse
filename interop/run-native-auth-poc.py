@@ -20,6 +20,7 @@ def main() -> int:
     parser.add_argument("--tcp-mux", action="store_true", help="also verify real TLS multiplexing, flow control, cancellation and FIN")
     parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
     parser.add_argument("--history", action="store_true", help="also verify WAL/FTS, 10000 history rows, 2000 PNGs, reopen and provider integration")
+    parser.add_argument("--app", action="store_true", help="also build an isolated native development .app and verify its real UI/runtime")
     args = parser.parse_args()
     stamp = datetime.now(timezone.utc)
     output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
@@ -47,6 +48,8 @@ def main() -> int:
 
     sources = subprocess.check_output(["rg", "--files", "native/macos", "-g", "*.swift", "-g", "*.h", "-g", "*.modulemap"], cwd=ROOT, text=True).splitlines()
     sources.append("interop/run-native-auth-poc.py")
+    if args.app:
+        sources.append("interop/build-native-dev-app.py")
     hashes = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in sorted(sources)}
     (output / "source-sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
     try:
@@ -103,15 +106,31 @@ def main() -> int:
             assert history["distinctExternalFiles"] == 2000 and history["statistics"]["blobs"] == 12000
             assert history["diagnostics"]["journalMode"] == "wal" and history["diagnostics"]["foreignKeysEnabled"]
             assert history["warmSearchSamples"] == 100
-        tests = re.search(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
-        minimum_tests = 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
-        assert tests and int(tests[1]) >= minimum_tests
+        if args.app:
+            run([sys.executable, "interop/build-native-dev-app.py"], "dev-app-build.log")
+            app = ROOT / "artifacts/v2-native/DeskFuse Native Dev.app"
+            run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--self-check", "--evidence-directory", str(output)],
+                "app-report.json", "app-runtime.log")
+            run(["otool", "-L", str(app / "Contents/MacOS/DeskFuseNativeApp")], "app-linked-libraries.txt")
+            app_report = json.loads((output / "app-report.json").read_text())
+            assert app_report["bundleID"] == "cc.godd.deskfuse.v2.development"
+            assert all(app_report[key] is True for key in ["passed", "startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch",
+                                                          "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "imageThumbnailLoaded"])
+            assert all(app_report[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "networkStarted"])
+            assert "/usr/lib/libsqlite3.dylib" in (output / "app-linked-libraries.txt").read_text()
+            for image in ["history-light.png", "history-dark-narrow.png", "history-error.png"]:
+                assert (output / image).stat().st_size > 1000
+        test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
+        test_count = sum(int(run[0]) for run in test_runs)
+        suite_count = sum(int(run[1]) for run in test_runs)
+        minimum_tests = 98 if args.app else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
         assert all(verification.values()), "source changed while collecting evidence"
         summary = {
             "scope": "single-host-native-auth-and-pairing-model",
-            "unit_tests": int(tests[1]), "test_suites": int(tests[2]),
+            "unit_tests": test_count, "test_suites": suite_count,
             "input_scenarios": 6, "network_trials": len(network),
             "protocol_frozen": False, "keychain_persistence_exercised": False,
             "os_input_injection_performed": False, "quic_datagram_exercised": args.quic_channels,
@@ -119,9 +138,10 @@ def main() -> int:
             "tcp_multiplexing_exercised": args.tcp_mux,
             "named_pasteboard_provider_exercised": args.clipboard,
             "persistent_history_exercised": args.history,
+            "native_development_app_exercised": args.app,
         }
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(f"Passed {tests[1]} tests, 6 input scenarios, 12 real loopback trials; channels={args.quic_channels}. Evidence: {output}")
+        print(f"Passed {test_count} tests, 6 input scenarios, 12 real loopback trials; channels={args.quic_channels}; app={args.app}. Evidence: {output}")
         return 0
     except (AssertionError, subprocess.SubprocessError, ValueError) as error:
         print(f"Evidence failed: {error}; raw output retained at {output}", file=sys.stderr)

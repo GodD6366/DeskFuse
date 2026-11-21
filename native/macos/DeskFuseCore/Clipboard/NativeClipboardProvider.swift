@@ -115,4 +115,13 @@ public final class NativeClipboardPublication {
     }
 
     public func cancel() { provider.invalidate(.cancelled); item = nil }
+
+    /// The application must call this before process exit. Promised cache bytes
+    /// otherwise vanish with their provider, even though copying appeared successful.
+    public func materializeBeforeExit() throws {
+        guard checkOwnership(), let item else { return }
+        for representation in offer.representations {
+            guard item.data(forType: .init(representation.type)) != nil else { throw ClipboardError.publicationFailed }
+        }
+    }
 }

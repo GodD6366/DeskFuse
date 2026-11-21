@@ -1,0 +1,233 @@
+import AppKit
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+import SwiftUI
+
+@MainActor
+final class HistoryWindowController: NSWindowController, NSWindowDelegate {
+    let model: HistoryModel
+    var didClose: (() -> Void)?
+
+    init(runtime: AppRuntime) {
+        model = HistoryModel(runtime: runtime)
+        let view = HistoryView(runtime: runtime, model: model)
+        let hosting = NSHostingController(rootView: view)
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "DeskFuse Native Dev"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 960, height: 640))
+        window.minSize = NSSize(width: 720, height: 500)
+        window.isReleasedWhenClosed = false
+        window.center()
+        super.init(window: window)
+        window.delegate = self
+        window.setAccessibilityIdentifier("DeskFuseNativeHistory")
+    }
+    required init?(coder: NSCoder) { fatalError("Programmatic native window") }
+    func windowWillClose(_ notification: Notification) { model.releaseViews(); didClose?() }
+    func present() { showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+}
+
+@MainActor
+final class ApplicationDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem?
+    private var controller: HistoryWindowController?
+    private var runtime: AppRuntime!
+    private var selfChecking = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        selfChecking = CommandLine.arguments.contains("--self-check")
+        let directory: URL
+        let board: NSPasteboard
+        if selfChecking {
+            directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-v2-app-check-\(UUID())")
+            board = NSPasteboard(name: .init("DeskFuse-v2-app-check-\(UUID())"))
+        } else {
+            directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("DeskFuse-v2-Development", isDirectory: true)
+            board = .general
+        }
+        runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
+        installMenus()
+        runtime.start()
+        showHistory()
+        if selfChecking { Task { await selfCheck() } }
+    }
+
+    private func installMenus() {
+        let main = NSMenu()
+        let application = NSMenuItem()
+        let appMenu = NSMenu()
+        let history = NSMenuItem(title: "剪贴板历史", action: #selector(showHistory), keyEquivalent: "1")
+        history.target = self
+        appMenu.addItem(history)
+        appMenu.addItem(withTitle: "隐藏 DeskFuse Native Dev", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 DeskFuse Native Dev", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        application.submenu = appMenu
+        main.addItem(application)
+        let edit = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: "编辑")
+        for (title, action, key) in [("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
+            editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
+        }
+        edit.submenu = editMenu
+        main.addItem(edit)
+        NSApp.mainMenu = main
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "DeskFuse Native Dev")
+        let menu = NSMenu()
+        let open = NSMenuItem(title: "剪贴板历史…", action: #selector(showHistory), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+        let capture = NSMenuItem(title: "记录当前剪贴板", action: #selector(captureCurrent), keyEquivalent: "")
+        capture.target = self
+        menu.addItem(capture)
+        menu.addItem(.separator())
+        let feedback = NSMenuItem(title: "反馈问题…", action: #selector(feedback), keyEquivalent: "")
+        feedback.target = self
+        menu.addItem(feedback)
+        menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        item.menu = menu
+        statusItem = item
+    }
+
+    @objc private func showHistory() {
+        if controller == nil {
+            let next = HistoryWindowController(runtime: runtime)
+            next.didClose = { [weak self] in self?.controller = nil }
+            controller = next
+        }
+        controller?.present()
+    }
+    @objc private func captureCurrent() { showHistory(); Task { await controller?.model.capture() } }
+    @objc private func feedback() { HistoryView.feedback() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if selfChecking { return .terminateNow }
+        Task {
+            do { try await runtime.close(); sender.reply(toApplicationShouldTerminate: true) }
+            catch {
+                showHistory()
+                controller?.model.error = "退出前未能物化剪贴板内容，已保留窗口。请重试退出或复制诊断后反馈。"
+                sender.reply(toApplicationShouldTerminate: false)
+            }
+        }
+        return .terminateLater
+    }
+
+    private func selfCheck() async {
+        var report: [String: Any] = ["scope": "native-development-app-only", "usedGeneralPasteboard": false, "usedV1Data": false,
+                                     "keychainWritten": false, "networkStarted": false, "bundleID": Bundle.main.bundleIdentifier ?? "none"]
+        do {
+            let startupDirectory = runtime.directory.appendingPathComponent("startup-exit")
+            let startupRuntime = AppRuntime(directory: startupDirectory, board: runtime.board, ephemeral: true)
+            startupRuntime.start()
+            try await startupRuntime.close()
+            let reopened = try await HistorySession.open(directory: startupDirectory, ephemeralIdentity: true)
+            report["startupExitSettled"] = !startupRuntime.isReady && startupRuntime.session == nil
+            try await reopened.close()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !runtime.isReady && runtime.startupError == nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            guard runtime.isReady, let session = runtime.session, let controller else { throw AppActionError.sessionUnavailable }
+            let payload = "原生剪贴板已经接入历史库。\n搜索、收藏和复制，直接使用本机内容。\nNative AppKit + SwiftUI"
+            runtime.board.clearContents()
+            runtime.board.setString(payload, forType: .string)
+            await controller.model.capture()
+            guard controller.model.error == nil else { throw AppActionError.sessionUnavailable }
+            let id = try await session.rows(query: "原生剪贴板", favorites: false).first?.id
+            guard let id else { throw AppActionError.sessionUnavailable }
+            _ = try await session.insertFixture(text: "会议记录\n讨论双机配对与撤权恢复，下一步验证真实输入。")
+            _ = try await session.insertFixture(text: "https://github.com/GodD6366/DeskFuse\n项目问题与反馈入口")
+            let image = NSImage(size: NSSize(width: 96, height: 96), flipped: false) { rect in
+                NSColor.systemTeal.setFill()
+                rect.fill()
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: rect.insetBy(dx: 24, dy: 24)).fill()
+                return true
+            }
+            guard let imageBytes = image.tiffRepresentation else { throw AppActionError.sessionUnavailable }
+            runtime.board.clearContents()
+            runtime.board.setData(imageBytes, forType: .tiff)
+            let imageID = try await runtime.capture()
+            await controller.model.refresh(select: id)
+            await controller.model.loadDetail()
+            await controller.model.favorite(.offline)
+            report["offlineFavorite"] = try await session.rows(query: "原生剪贴板", favorites: true).count == 1
+            await controller.model.copy()
+            report["copiedExactBytes"] = runtime.board.string(forType: .string) == payload
+            report["detailLoaded"] = controller.model.detail?.text == payload
+            controller.model.query = "找不到的内容"
+            await controller.model.refresh()
+            report["emptySearch"] = controller.model.rows.isEmpty
+            controller.model.query = ""
+            await controller.model.refresh(select: id)
+            await controller.model.loadDetail()
+            try await Task.sleep(for: .milliseconds(250))
+            let arguments = CommandLine.arguments
+            if let index = arguments.firstIndex(of: "--evidence-directory"), index + 1 < arguments.count {
+                let directory = URL(fileURLWithPath: arguments[index + 1])
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try snapshot(controller, at: directory.appendingPathComponent("history-light.png"))
+                controller.window?.appearance = NSAppearance(named: .darkAqua)
+                controller.window?.setContentSize(NSSize(width: 720, height: 500))
+                controller.model.selection = imageID
+                await controller.model.loadDetail()
+                try await Task.sleep(for: .milliseconds(250))
+                report["imageThumbnailLoaded"] = controller.model.thumbnail != nil
+                try snapshot(controller, at: directory.appendingPathComponent("history-dark-narrow.png"))
+                controller.model.error = "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
+                try await Task.sleep(for: .milliseconds(100))
+                try snapshot(controller, at: directory.appendingPathComponent("history-error.png"))
+                controller.model.error = nil
+            }
+            let releasedWindow = controller.window
+            controller.close()
+            self.controller = nil
+            // The local variable owns this controller until the check ends;
+            // validate recreation now, not a false deallocation claim.
+            showHistory()
+            report["windowRecreated"] = self.controller?.window !== releasedWindow
+            await self.controller?.model.refresh(select: id)
+            let reopenedDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while self.controller?.model.rows.isEmpty == true && ContinuousClock.now < reopenedDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            report["historySurvivedWindowClose"] = self.controller?.model.rows.contains(where: { $0.id == id }) == true
+            try await runtime.copy(id) // Leave the new promise unread until close.
+            try await runtime.close()
+            report["materializedBeforeExit"] = runtime.board.string(forType: .string) == payload
+            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit"]
+            report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
+        } catch { report["passed"] = false; report["error"] = String(describing: error); try? await runtime.close() }
+        runtime.board.releaseGlobally()
+        try? FileManager.default.removeItem(at: runtime.directory)
+        do {
+            let json = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            FileHandle.standardOutput.write(json)
+            FileHandle.standardOutput.write(Data([10]))
+        } catch { }
+        exit(report["passed"] as? Bool == true ? 0 : 1)
+    }
+
+    private func snapshot(_ controller: HistoryWindowController, at url: URL) throws {
+        guard let view = controller.window?.contentView else { throw AppActionError.sessionUnavailable }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw AppActionError.sessionUnavailable }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw AppActionError.sessionUnavailable }
+        try data.write(to: url)
+    }
+}
+
+@main
+struct DeskFuseNativeApp {
+    @MainActor static func main() {
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        let delegate = ApplicationDelegate()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) { application.run() }
+    }
+}

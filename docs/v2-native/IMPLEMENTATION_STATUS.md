@@ -1,6 +1,6 @@
 # v2 开发状态与下一门禁
 
-更新：2026-11-22。已进入 **Phase 0A**；当前交付输入模型、P-256 身份/配对状态及 TCP/QUIC 单机 mTLS PoC。协议未冻结，v1 源码、安装、数据及发行入口保留。目标继续推进到 macOS 一期可替换当前版本，各阶段本地提交，期间不发布。
+更新：2026-11-22。已进入 **Phase 0A**；当前交付输入模型、P-256 身份/配对状态、TCP/QUIC 单机 mTLS PoC，以及可运行的隔离原生历史 App。协议未冻结，尚不能替换现用 macOS 客户端；v1 源码、安装、数据及发行入口保留。目标继续推进到 macOS 一期可替换当前版本，各阶段本地提交，期间不发布。
 
 ## 本批交付
 
@@ -15,6 +15,7 @@
 - TCP 阶段：增量外层帧、逻辑字节流、双向 OPEN/窗口/拒绝、消费信用、FIN 与有确认的 RESET、单例角色/奇偶 ID、有界队列/资源预留及调度。`NativeTCPPeer` 接入真实 socket/计时器与单笔 write；71 个测试与真实 1MiB mTLS 多流探针通过，业务消息重组/预算仍待接入。
 - 剪贴板平台阶段：不可变格式/长度/完整哈希与 Blob ID、小文本内联、下载验证、有界内存缓存、真实原生 data provider 和 generation 隔离。79 个测试与跨进程 named-pasteboard 读取通过；回调只读缓存，miss 明确返回不可用，显式物化后重发。未修改用户当前剪贴板。
 - 历史/Blob 阶段：SQLite WAL/FTS5 trigram、外部内容寻址文件、历史去重与不可变 Offer 分表、保留承诺/收藏/current/read 保护、有界容量淘汰/拒绝、完整性校验、目录独占锁和孤立文件恢复。94 个测试及 10,000 条/2,000 张真实 PNG 数据集重开、搜索和 provider 集成通过；当前只计 payload 配额，流式大对象及完整磁盘预算仍待完成。
+- 原生历史 App 阶段：真实菜单栏、AppKit/SwiftUI 窗口与独立开发 bundle；手动记录、分页搜索、引用/离线收藏、文本/图片详情、复制、诊断/反馈。窗口会话与 provider 生命周期分离，重启核对 current 保护，启动中退出等待收尾，退出物化未读 promise。98 个测试和真实 .app 自检通过；命名 pasteboard/临时数据、浅色/深色窄窗/错误状态渲染验证，不访问 v1。没有自动采集、网络或输入业务接入。
 
 这里的“释放”指模型输出 Release 事件，尚未验证 OS sink 的真实效果。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
@@ -25,7 +26,7 @@
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流及取消流控已验证；跨栈未完成** | 完整业务消息与重组预算、双 Mac + 最小 Windows MsQuic 端、业务流路由、接口/Link-Local/Bulk 负载 |
 | 配对 | **身份/状态/本地事务模型与证书拒绝已验证** | 网络消息与原生 UI 闭环、真实带外核验、双机中断/断电恢复、持久 Keychain/Secure Enclave 与续证互操作 |
 | 输入 | **确定性模型已实现；平台 PoC 未完成** | 真实捕获/注入、专用线程与队列、强杀/权限/热切、双 Target 仲裁、两机故障及延迟/吞吐测量 |
-| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob 与保护生命周期已验证** | 真正网络下载/合并、流式大对象及整库磁盘预算、general pasteboard 应用矩阵、提供者强杀/断电、Windows 最小窗口壳、OCR、文件物化 |
+| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、保护生命周期与开发 App 闭环已验证** | 真正网络下载/合并、流式大对象及整库磁盘预算、general pasteboard 应用矩阵、提供者强杀/断电、Windows 最小窗口壳、OCR、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
 | 原生资源基线 | 未开始 | AppKit+SwiftUI+网络+SQLite，OCR/窗口生命周期、RSS 与 physical footprint |
 | 音频系统边界 | 未开始 | HAL 回环/共享内存重启/安装卸载与 VAD 最小安装评估 |
@@ -40,6 +41,8 @@
 新增平台验证与最新回归见 [剪贴板 provider 证据](evidence/2026-11-22-clipboard-provider/README.md)。TCP 阶段已提交 `1bf7c2c`，后续提交以 Git 历史及证据源码哈希为准。
 
 历史/Blob 与最新统一回归见 [历史库存储证据](evidence/2026-11-22-history-store/README.md)。此前 provider 阶段已提交 `98c1ba5`；本批仍不访问或迁移 v1 数据。
+
+隔离原生 App 与最新 98 项统一回归见 [原生历史 App 证据](evidence/2026-11-22-native-history-app/README.md)。历史/Blob 阶段已提交 `51375e2`。开发 App 可在仓库 artifacts 下启动，仅用于当前功能评估，尚未通过现用客户端替换门禁。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 

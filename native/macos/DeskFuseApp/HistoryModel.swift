@@ -1,0 +1,249 @@
+import AppKit
+import Combine
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+
+enum AppActionError: Error { case clipboardChanged, sessionUnavailable }
+
+@MainActor
+final class AppRuntime: ObservableObject {
+    @Published var isReady = false
+    @Published var startupError: String?
+    private(set) var session: HistorySession?
+    let directory: URL
+    let board: NSPasteboard
+    private let ephemeral: Bool
+    private var opening = false
+    private var startupTask: Task<Void, Never>?
+    private var stopping = false
+    private var publication: NativeClipboardPublication?
+    private var currentProtection: UUID?
+    private var ownedGeneration: Int?
+    private var retiredProtections: Set<UUID> = []
+    private var generationMonitor: Task<Void, Never>?
+    private var diagnosticError: String?
+
+    init(directory: URL, board: NSPasteboard, ephemeral: Bool) {
+        self.directory = directory
+        self.board = board
+        self.ephemeral = ephemeral
+    }
+    func start() {
+        guard !opening, !isReady, !stopping else { return }
+        opening = true
+        stopping = false
+        startupError = nil
+        startupTask = Task {
+            do {
+                let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral)
+                session = opened
+                let marker = board.data(forType: NativeClipboardPublication.originType).flatMap { String(data: $0, encoding: .utf8) }?.split(separator: ":") ?? []
+                let source = await opened.source
+                let currentOffer = marker.count == 4 && marker[0] == "v2" && marker[1] == source.fingerprint ? UUID(uuidString: String(marker[2])) : nil
+                currentProtection = try await opened.reconcileCurrent(offerID: currentOffer)
+                ownedGeneration = currentProtection == nil ? nil : board.changeCount
+                isReady = true
+                if !stopping { monitorOwnership() }
+            } catch {
+                try? await session?.close()
+                session = nil
+                recordFailure(error)
+                startupError = HistoryPresentation.recovery(error)
+            }
+            opening = false
+        }
+    }
+    func capture() async throws -> UUID {
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        return try await session.capture(pasteboardName: board.name.rawValue)
+    }
+    func copy(_ id: UUID) async throws {
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        let initialGeneration = board.changeCount
+        let detail = try await session.detail(id)
+        try Task.checkCancellation()
+        let protection = try await session.protect(id)
+        let previousProtection = currentProtection
+        do {
+            try Task.checkCancellation()
+            guard !stopping else { throw AppActionError.sessionUnavailable }
+            guard board.changeCount == initialGeneration else { throw AppActionError.clipboardChanged }
+            let next = try NativeClipboardPublication(prepared: detail.prepared, pasteboard: board)
+            let old = publication
+            publication = next
+            currentProtection = protection
+            ownedGeneration = next.generation
+            old?.cancel()
+        } catch { try? await session.release(protection); throw error }
+        if let previousProtection {
+            do { try await session.release(previousProtection) }
+            catch { retiredProtections.insert(previousProtection) }
+        }
+    }
+    func close() async throws {
+        stopping = true
+        // Quit can arrive before Keychain/SQLite opening has returned. Settle
+        // that owner before closing so it cannot publish a live session later.
+        await startupTask?.value
+        startupTask = nil
+        do {
+            try publication?.materializeBeforeExit()
+            generationMonitor?.cancel()
+            generationMonitor = nil
+            // Materialized bytes no longer depend on a disk protection token.
+            if let currentProtection { try await session?.release(currentProtection); self.currentProtection = nil }
+            ownedGeneration = nil
+            for token in retiredProtections { try await session?.release(token) }
+            retiredProtections.removeAll()
+            try await session?.close()
+            session = nil
+            isReady = false
+        } catch {
+            stopping = false
+            recordFailure(error)
+            if isReady { monitorOwnership() }
+            throw error
+        }
+    }
+    func diagnostics(error: String?) async -> String {
+        let stats = try? await session?.statistics()
+        return "DeskFuse Native Development\nbundle=cc.godd.deskfuse.v2.development\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\n"
+    }
+    func recordFailure(_ error: any Error) { diagnosticError = String(String(describing: error).prefix(4096)) }
+    private func monitorOwnership() {
+        generationMonitor?.cancel()
+        generationMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                guard let self else { return }
+                for token in self.retiredProtections {
+                    do { try await self.session?.release(token); self.retiredProtections.remove(token) } catch { }
+                }
+                let noLongerOwned = self.ownedGeneration.map { self.board.changeCount != $0 } ?? false
+                if noLongerOwned || self.publication.map({ !$0.checkOwnership() }) == true {
+                    self.publication = nil
+                    self.ownedGeneration = nil
+                    if let token = self.currentProtection {
+                        self.currentProtection = nil
+                        do { try await self.session?.release(token) }
+                        catch { self.retiredProtections.insert(token) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+final class HistoryModel: ObservableObject {
+    @Published var query = ""
+    @Published var favorites = false
+    @Published var rows: [HistoryEntry] = []
+    @Published var selection: UUID?
+    @Published var detail: HistoryDetail?
+    @Published var thumbnail: NSImage?
+    @Published var loading = false
+    @Published var loadingDetail = false
+    @Published var actionBusy = false
+    @Published var hasMore = false
+    @Published var error: String?
+    @Published var confirmation: String?
+    let runtime: AppRuntime
+    private var searchGeneration = 0
+    private var detailGeneration = 0
+    private var pendingSelection: UUID?
+    private var noticeTask: Task<Void, Never>?
+    var selected: HistoryEntry? { rows.first { $0.id == selection } }
+
+    init(runtime: AppRuntime) { self.runtime = runtime }
+
+    func refresh(more: Bool = false, select: UUID? = nil) async {
+        guard let session = runtime.session else { return }
+        if let select { pendingSelection = select }
+        searchGeneration += 1
+        let generation = searchGeneration
+        let query = query
+        let favorites = favorites
+        let offset = more ? rows.count : 0
+        loading = true
+        do {
+            let found = try await session.rows(query: query, favorites: favorites, offset: offset)
+            try Task.checkCancellation()
+            guard generation == searchGeneration else { return }
+            if more { rows.append(contentsOf: found.filter { row in !rows.contains { $0.id == row.id } }) }
+            else { rows = found }
+            hasMore = found.count == 100
+            if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
+            else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            pendingSelection = nil
+        } catch is CancellationError { }
+        catch { if generation == searchGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }
+        if generation == searchGeneration { loading = false }
+    }
+
+    func loadDetail() async {
+        detailGeneration += 1
+        let generation = detailGeneration
+        detail = nil
+        thumbnail = nil
+        guard let selection, let session = runtime.session else { loadingDetail = false; return }
+        loadingDetail = true
+        do {
+            let loaded = try await session.detail(selection)
+            try Task.checkCancellation()
+            guard generation == detailGeneration, self.selection == selection else { return }
+            detail = loaded
+            thumbnail = loaded.thumbnail.flatMap(NSImage.init(data:))
+        } catch is CancellationError { }
+        catch { if generation == detailGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }
+        if generation == detailGeneration { loadingDetail = false }
+    }
+
+    func capture() async {
+        await action {
+            let id = try await self.runtime.capture()
+            self.query = ""
+            self.favorites = false
+            await self.refresh(select: id)
+            self.showNotice("已记录")
+        }
+    }
+    func copy() async {
+        guard let selection else { return }
+        await action {
+            try await self.runtime.copy(selection)
+            self.showNotice("已复制")
+        }
+    }
+    func favorite(_ mode: HistoryFavorite) async {
+        guard let selection, let session = runtime.session else { return }
+        await action { try await session.favorite(selection, mode: mode); await self.refresh(select: selection) }
+    }
+    func releaseViews() {
+        searchGeneration += 1
+        detailGeneration += 1
+        noticeTask?.cancel()
+        detail = nil
+        thumbnail = nil
+        rows = []
+    }
+    private func action(_ work: () async throws -> Void) async {
+        guard !actionBusy else { return }
+        actionBusy = true
+        error = nil
+        defer { actionBusy = false }
+        do { try await work() }
+        catch is CancellationError { }
+        catch AppActionError.clipboardChanged { error = "准备内容时剪贴板发生变化，未覆盖新复制。请再按一次复制。" }
+        catch { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) }
+    }
+    private func showNotice(_ message: String) {
+        noticeTask?.cancel()
+        confirmation = message
+        noticeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.confirmation = nil
+        }
+    }
+}

@@ -1,0 +1,103 @@
+import DeskFuseCore
+import Foundation
+import ImageIO
+
+public struct HistoryDetail: Sendable {
+    public let prepared: PreparedClipboard
+    public let text: String?
+    public let thumbnail: Data?
+}
+
+/// App-owned session persists independently of windows; the history window can
+/// release its view/controllers/details without closing the database or provider.
+public actor HistorySession {
+    private let store: ClipboardHistoryStore
+    private let captureService = LocalClipboardCapture()
+    public let source: DeviceID
+
+    private init(store: ClipboardHistoryStore, source: DeviceID) { self.store = store; self.source = source }
+
+    /// Explicit executor boundary: Keychain and SQLite opening must not stall the
+    /// first native window. No reference to the private key crosses this boundary.
+    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false) async throws -> HistorySession {
+        let identity = try ephemeralIdentity ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
+        return try HistorySession(store: ClipboardHistoryStore(directory: directory), source: identity.deviceID)
+    }
+
+    public func rows(query: String, favorites: Bool, offset: Int = 0) async throws -> [HistoryEntry] {
+        try Task.checkCancellation()
+        return try await store.search(query, limit: 100, offset: offset, favoritesOnly: favorites)
+    }
+    public func capture(pasteboardName: String) async throws -> UUID {
+        let snapshot = try await captureService.capture(name: pasteboardName, source: source)
+        try Task.checkCancellation()
+        return try await store.store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
+    }
+    public func insertFixture(text: String) async throws -> UUID {
+        let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])
+        return try await store.store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
+    }
+    public func detail(_ id: UUID) async throws -> HistoryDetail {
+        let prepared = try await store.prepare(id)
+        try Task.checkCancellation()
+        let text = prepared.cachedBytes["public.utf8-plain-text"].flatMap { String(data: $0, encoding: .utf8) }
+        let image = prepared.cachedBytes["public.png"] ?? prepared.cachedBytes["public.tiff"]
+        var thumbnail: Data?
+        if let image, let source = CGImageSourceCreateWithData(image as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+            let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1024,
+                           kCGImageSourceShouldCacheImmediately: true, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
+            if let scaled = CGImageSourceCreateThumbnailAtIndex(source, 0, options) {
+                let encoded = NSMutableData()
+                if let destination = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(destination, scaled, nil)
+                    if CGImageDestinationFinalize(destination) { thumbnail = encoded as Data }
+                }
+            }
+        }
+        return HistoryDetail(prepared: prepared, text: text, thumbnail: thumbnail)
+    }
+    public func favorite(_ id: UUID, mode: HistoryFavorite) async throws { try await store.favorite(id, mode: mode) }
+    public func protect(_ id: UUID) async throws -> UUID { try await store.protectCurrent(id) }
+    public func release(_ token: UUID) async throws { try await store.releaseProtection(token) }
+    public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
+    public func statistics() async throws -> HistoryStatistics { try await store.statistics() }
+    public func close() async throws { try await store.close() }
+}
+
+public enum HistoryPresentation {
+    public static func title(_ entry: HistoryEntry) -> String {
+        let text = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !text.isEmpty { return String(text.prefix(120)) }
+        if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") { return "图片" }
+        if entry.formats.contains("public.rtf") || entry.formats.contains("public.html") { return "富文本" }
+        return "无文本预览"
+    }
+    public static func availability(_ value: HistoryAvailability) -> String {
+        switch value { case .local: "本机可用"; case .partial: "部分内容未下载"; case .referenceOnly: "尚未下载" }
+    }
+    public static func recovery(_ error: any Error) -> String {
+        if let error = error as? ClipboardCaptureError {
+            switch error {
+            case .empty: return "剪贴板为空。复制一些文字或图片后再试。"
+            case .sensitive: return "这份内容标记为敏感或临时内容，未记录。"
+            case .ownPublication: return "这份内容已从 DeskFuse 历史复制，无需重复记录。"
+            case .multipleItems: return "这次复制包含多个项目。当前入口支持单份文字、图片或富文本。"
+            case .fileTransferRequired: return "文件需要先通过文件传输物化到本机，当前未记录文件路径。"
+            case .unsupported: return "这份内容没有可记录的文字、图片或富文本格式。"
+            case .changedDuringRead: return "读取时剪贴板发生变化。请重新记录。"
+            case .tooLarge: return "这份内容超过当前 8MiB 准备缓存，未记录。大对象流式路径尚未接通。"
+            }
+        }
+        if let error = error as? HistoryError {
+            switch error {
+            case .protectedCapacity, .protectedEntry: return "当前内容受收藏、剪贴板或保留期保护。请释放不再需要的保护后重试。"
+            case .missingBlob, .referenceOnly: return "内容尚未保存在本机。跨设备下载接通后可重新下载；引用仍保留。"
+            case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
+            case .alreadyOpen: return "这份历史库正由另一个实例使用。退出另一个开发版实例后重试。"
+            default: return "历史库操作失败。请重试；仍失败时可复制诊断并反馈。"
+            }
+        }
+        if error is CancellationError { return "操作已取消。" }
+        return "操作失败。请重试；仍失败时可复制诊断并反馈。"
+    }
+}
