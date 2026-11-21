@@ -7,6 +7,7 @@ swift test --package-path native/macos
 swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-input-poc.sh
 ./interop/run-native-auth-poc.py
+./interop/run-native-auth-poc.py --quic-channels
 ```
 
 第三条命令运行输入测试、release 模型 PoC；第四条另执行 TCP/QUIC 真实 loopback mTLS。系统/SDK/编译器、源码哈希、原始日志及 JSON 结果保存在 `artifacts/v2-native/`；可以传入新目录，已有证据不会被覆盖。两个入口均不读取真实输入、不发送 CGEvent、不请求辅助功能权限。网络 PoC 只在 loopback 临时端口监听，结束时关闭；使用内存软件密钥，不写用户 Keychain，也不操作已安装的 v1 App。
@@ -20,6 +21,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。
 - `Tests/InputPoC/`：可独立执行的报告程序，包含 1,000 个固定种子的丢包/乱序/重复/未来屏障轨迹，以独立事件接收器积分核对结果。
 - `Tests/NetworkPoC/`：本机 TCP/QUIC 的正常双向 pin、两端错误 pin、缺少客户端证书、有效/过期配对窗口；正向检查双方实际 TLS 1.3 和 ALPN，再验证回显。
+- `Tests/QUICChannelsPoC/`：三个独立双向探针流、1MiB Bulk 和 Datagram 同连接往返。使用公开 Network C 接口取得实际 flow 类型并完成收发，不依赖私有对象桥接。写入按 <=32KiB 单笔完成回调节流。
 
 所有类型目前用于探索草案，不是 Phase 0B 的冻结合同，不应直接用于网络解码或对外发布。暂不创建只有空目录的 App、HAL、Windows 工程或 `spec/`；对应 PoC 开始时加入可运行实现。
 

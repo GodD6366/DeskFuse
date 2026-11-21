@@ -1,0 +1,15 @@
+{
+  "scope": "sanitized-own-probe-failure-before-sendable-fix",
+  "exception": "EXC_BREAKPOINT",
+  "signal": "SIGTRAP",
+  "queue": "cc.godd.deskfuse.v2.quic-channels",
+  "frames": [
+    "_dispatch_assert_queue_fail",
+    "dispatch_assert_queue$V2.cold.1",
+    "dispatch_assert_queue",
+    "_swift_task_checkIsolatedSwift",
+    "swift_task_isCurrentExecutorWithFlagsImpl(swift::SerialExecutorRef, swift::swift_task_is_current_executor_flag)",
+    "closure #3 in ChannelsTrial.start()",
+    "thunk for @escaping @callee_guaranteed (@unowned nw_listener_state_t, @guaranteed OS_nw_error?) -> ()"
+  ]
+}

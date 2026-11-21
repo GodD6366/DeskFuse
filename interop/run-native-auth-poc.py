@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", nargs="?", type=Path, help="new evidence directory; existing paths are refused")
+    parser.add_argument("--quic-channels", action="store_true", help="also verify three active streams and Datagram with public C metadata")
     args = parser.parse_args()
     stamp = datetime.now(timezone.utc)
     output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
@@ -65,6 +66,15 @@ def main() -> int:
                 assert item["payloadEchoed"] and item["tls13ALPNChecks"] == 2 and item["peerCertificateChecks"] == 2
             else:
                 assert not item["payloadEchoed"] and not item["serverReady"]
+        if args.quic_channels:
+            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-quic-channels-poc"],
+                "quic-channels-report.json", "quic-channels-build.log")
+            channels = json.loads((output / "quic-channels-report.json").read_text())
+            assert channels["passed"] and channels["datagramEchoed"]
+            assert channels["streamRoles"] == [1, 2, 3] and channels["mutualCertificateChecks"] == 2
+            assert len(set(channels["clientStreamIDs"])) == 3
+            assert channels["clientStreamIDs"] == channels["serverStreamIDs"]
+            assert channels["bulkBytes"] == 1_048_576 and 25 <= channels["usableDatagramBytes"] <= 1100
         tests = re.search(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         assert tests and int(tests[1]) >= 49
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
@@ -75,11 +85,11 @@ def main() -> int:
             "unit_tests": int(tests[1]), "test_suites": int(tests[2]),
             "input_scenarios": 6, "network_trials": len(network),
             "protocol_frozen": False, "keychain_persistence_exercised": False,
-            "os_input_injection_performed": False, "quic_datagram_exercised": False,
-            "multiple_active_business_streams_tested": False, "cross_machine_or_windows_interop": False,
+            "os_input_injection_performed": False, "quic_datagram_exercised": args.quic_channels,
+            "multiple_active_probe_streams_tested": args.quic_channels, "cross_machine_or_windows_interop": False,
         }
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        print(f"Passed {tests[1]} tests, 6 input scenarios, 12 real loopback trials. Evidence: {output}")
+        print(f"Passed {tests[1]} tests, 6 input scenarios, 12 real loopback trials; channels={args.quic_channels}. Evidence: {output}")
         return 0
     except (AssertionError, subprocess.SubprocessError, ValueError) as error:
         print(f"Evidence failed: {error}; raw output retained at {output}", file=sys.stderr)
