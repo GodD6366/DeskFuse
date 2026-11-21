@@ -16,6 +16,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --input-platform --clipboard --history --app
 # Explicit keyboard delivery to this test App process only; requires existing post-event permission.
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --input-platform --input-delivery --clipboard --history --app
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --pairing --input-platform --input-delivery --clipboard --history --app
 # Resource baseline: two five-minute OCR recovery windows, isolated test data.
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app --resources
 ```
@@ -51,6 +52,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `InputExecutionThread`/`MacInputEventBuilder`/`MacCGEventSink`：专用线程+有界命令/遥测队列、单调timer、溢出/失败的撤权和独立紧急释放；物理HID映射、真实CGEvent批次构造、modifier/拖动/滚动精度。默认probe不post，实际OSsink尚未接App或网络，详见 [INPUT_PLATFORM_POC.md](INPUT_PLATFORM_POC.md)。
 - `DeskFuseCore/Identity/`：Security.framework 软件 P-256、短期自签证书、标准 SPKI SHA-256、完整指纹与证书有效性/自签名校验；另提供 v2 专用 Keychain tag 的加载入口，持久 Keychain 路径尚待 App 内实测。
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
+- `PairingSession`/`NativePairingNode`/`NativePairingChannel`：本地窗口、受限消息、当前socket身份绑定、FIFO本地核验/网络事件、独占trust写者、新pinned连接Complete实际写回执、事务化提交、取消/期限/资源回收。真实探针继续新建main连接双Ready；仍未接完整原生配对UI，见 [PAIRING_POC.md](PAIRING_POC.md)。
 - `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
 - `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。当前接收已准备的 <=8MiB 内容，流式大对象与总磁盘预算尚待接入。
 - `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、受控OCR worker client、收藏分页和恢复文案；`DeskFuseOCR/`/`DeskFuseOCRWorker/`仅负责单张本地识别；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
@@ -64,6 +66,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `Tests/QUICChannelsPoC/`：三个独立双向探针流、1MiB Bulk 和 Datagram 同连接往返。使用公开 Network C 接口取得实际 flow 类型并完成收发，不依赖私有对象桥接。写入按 <=32KiB 单笔完成回调节流。
 - `Tests/TCPMuxPoC/`：真实 mTLS 上 1MiB 分片/信用恢复、Control/Input 回显、服务端偶数 ID 流、取消及 FIN 结算；对照哈希和队列峰值。探针字节不是冻结后的业务消息。
 - `Tests/ControlPoC/`：真实 pinned mTLS 上双 Ready、1MiB 完整控制消息、方向接收预算、双向 Pong、本地撤销/远端 EOF；恶意/不完整握手和未支持流明确关闭，不把 TLS `.ready` 计作业务已就绪。
+- `Tests/PairingPoC/`：真实初次pair TLS→双端本地核验→新pinned pair Complete→双端durable trust→新main双Ready；另覆盖单端确认/取消/到期/已知pin拒绝。fixture本地核验不算人工带外核验或双机验收。
 - `Tests/ClipboardPoC/`：独立命名 pasteboard + 并发子进程，验证缓存命中、未下载返回 nil、显式物化后重试、过期/离线和新复制隔离；不读取或覆盖用户当前 general pasteboard，子进程有超时回收。
 - `Tests/HistoryPoC/`：10,000 条、2,000 张 ImageIO 实际编码 PNG，真实 WAL/FTS、外部 Blob、旧 Offer/去重、重开和历史到原生 provider 的验证；分开记录首次查询、100 次热搜索 P95，不冒充冷盘或 UI 性能。
 

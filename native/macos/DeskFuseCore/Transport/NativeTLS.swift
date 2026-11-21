@@ -37,10 +37,11 @@ public enum NativeTLS {
     /// Re-read this ready socket's certificate rather than correlating a listener's
     /// shared verify observer with an accepted connection. TLS parameters must
     /// still require peer authentication; this is the application binding check.
-    public static func authenticatedTCPPeer(_ connection: NWConnection, expected: DeviceID) throws -> DeviceID {
+    public static func authenticatedTCPPeer(_ connection: NWConnection, expected: DeviceID?, purpose: ConnectionPurpose = .main) throws -> DeviceID {
+        guard expected != nil || purpose == .pairing else { throw PairingError.invalidState }
         guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
               let alpn = sec_protocol_metadata_get_negotiated_protocol(tls.securityProtocolMetadata),
-              String(cString: alpn) == ConnectionPurpose.main.alpn(for: .tcp),
+              String(cString: alpn) == purpose.alpn(for: .tcp),
               sec_protocol_metadata_get_negotiated_tls_protocol_version(tls.securityProtocolMetadata) == .TLSv13 else {
             throw ControlProtocolError.incompatible
         }

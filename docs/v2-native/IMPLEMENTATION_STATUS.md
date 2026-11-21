@@ -23,6 +23,7 @@
 - 当前进程投递阶段：显式开发自检固定postToPid(getpid())，仅键盘，AppKit只消费本marker事件；主动断连、150ms自然TTL、owner停止三条路径均实际收到Shift下/A下/A上/Shift上。130项测试和统一回归通过；无全局HID/光标/其他应用投递，无全局捕获或权限提示，尚不等同物理状态/双机验收。
 - 异步窗口状态修正：OCR/收藏完成不抢回旧选择，同ID不可变详情不重复清空读取，展示/复制核对historyID，更新/恢复显式force刷新。3次App并发自检与最终130项统一回归通过；另外出现过一次OCR未完成且未入库，原因未排除，保留失败/模型装载/CPU对照证据，不扩大原超时或隐式切CPU。
 - OCR尝试/退出边界：有界终态诊断覆盖启动/IO/协议/父子watchdog/取消/Vision失败，记录中断阶段/退出码/reap，不记录正文。关闭会话先取消并await worker，再解锁SQLite；135项测试和App回归通过，含最大输入早退、取消状态关闭、子watchdog、Vision分类及不保存晚到结果。冷初始化门禁仍未通过。
+- 原生TCP配对阶段：受限消息/本地窗口、FIFO核验事件、独占信任写者、实际socket身份、新pinned连接Complete真实write receipt和durable trust；146项测试/五项真实配对场景通过，再建新main双Ready投递。含单边确认不授权、取消/到期/已知pin拒绝；尚未接原生配对UI或人工OOB，不替代跨机故障验收。
 
 “释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
@@ -31,7 +32,7 @@
 | PoC | 当前状态 | 完成所缺证据 |
 |---|---|---|
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流与控制消息重组/双 Ready 已验证；跨栈未完成** | 冻结后的业务 schema、QUIC 业务/双连接、双 Mac + 最小 Windows MsQuic 端、各类业务流授权与路由、接口/Link-Local/Bulk 负载 |
-| 配对 | **身份/状态/本地事务模型与证书拒绝已验证** | 网络消息与原生 UI 闭环、真实带外核验、双机中断/断电恢复、持久 Keychain/Secure Enclave 与续证互操作 |
+| 配对 | **模型/事务与真实TCP两次mTLS Complete→新main双Ready闭环已验证** | 原生UI/真实带外核验、双机中断/断电及重启不对称恢复、持久Keychain/SecureEnclave与续证、撤销全部关联连接 |
 | 输入 | **模型、专用线程/队列、CGEvent与自有App键盘投递已验证** | 全局捕获/HID投递、其他应用、权限矩阵、强杀/热切、双Target仲裁、两机故障与延迟/吞吐 |
 | 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已有通过结果** | OCR间歇未完成/冷初始化稳定性未排除；真正网络下载/合并、流式大对象及整库预算、general pasteboard矩阵、强杀/断电、Windows窗口壳、准确率/资源、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
@@ -64,6 +65,8 @@ TCP 控制会话阶段已提交 `71b6d2a`；117 项统一回归、真实本地 V
 本机投递阶段已提交`1b1a8b9`；异步选择/详情去重的最新通过结果及未排除的OCR初始化失败见 [异步窗口证据](evidence/2026-11-22-history-async-selection/README.md)。最后一次完整回归通过不代表OCR冷初始化稳定性已经验收。
 
 异步选择阶段已提交`a876420`；最新135项回归和失败诊断/退出回收证据见 [OCR尝试生命周期](evidence/2026-11-22-ocr-attempt-lifecycle/README.md)。没有扩大watchdog或采用CPU-only来绕过原门禁。
+
+OCR尝试生命周期已提交`d57f019`；最新146项统一回归、五项真实TCP配对/Complete/新main双Ready见 [原生配对证据](evidence/2026-11-22-native-pairing/README.md)。单边提交恢复是模型/文件序列，人工OOB和跨机故障仍未验收。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
