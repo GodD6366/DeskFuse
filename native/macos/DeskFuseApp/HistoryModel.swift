@@ -23,6 +23,7 @@ final class AppRuntime: ObservableObject {
     private var retiredProtections: Set<UUID> = []
     private var generationMonitor: Task<Void, Never>?
     private var diagnosticError: String?
+    private var devices: DevicesModel?
 
     init(directory: URL, board: NSPasteboard, ephemeral: Bool) {
         self.directory = directory
@@ -53,6 +54,12 @@ final class AppRuntime: ObservableObject {
             }
             opening = false
         }
+    }
+    func devicesModel() -> DevicesModel {
+        if let devices { return devices }
+        let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral)
+        devices = model
+        return model
     }
     func capture() async throws -> UUID {
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
@@ -92,6 +99,7 @@ final class AppRuntime: ObservableObject {
         // that owner before closing so it cannot publish a live session later.
         await startupTask?.value
         startupTask = nil
+        await devices?.close()
         do {
             try publication?.materializeBeforeExit()
             generationMonitor?.cancel()
@@ -106,6 +114,9 @@ final class AppRuntime: ObservableObject {
             isReady = false
         } catch {
             stopping = false
+            // Device resources have already closed. A cancelled quit may open
+            // a fresh Devices model instead of reusing its terminal owner.
+            devices = nil
             recordFailure(error)
             if isReady { monitorOwnership() }
             throw error

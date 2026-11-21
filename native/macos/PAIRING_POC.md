@@ -38,3 +38,7 @@ Swift Testing覆盖消息分割/合并和非法编码、远端Confirm不能本�
 真实loopback探针`deskfuse-pairing-poc`覆盖完整两次pair TLS+新main双Ready投递、仅单端确认、取消、到期、已知pin拒绝。软件内存P-256/临时信任文件，不写Keychain、不读general pasteboard。读写系统调用发生在actor/后台；socket owner当前仍在MainActor，不是实时输入路径。
 
 仍缺原生UI/人工带外核验、双Mac/Windows、接口/多网卡、可信设备列表与本地撤销全关联连接、重启恢复/断电、持久Keychain/SecureEnclave/续证和生产发行。当前探索编码不进入spec/，也不提前解除Phase0A架构门禁。
+
+后续原生`DevicesModel/View`已接入手动host/port、等待窗口、完整指纹输入/校验、已保存信任列表和显式本地forget。不会仅因开窗监听，关窗stop并等待准备/actor收尾；错误指纹保持到本地正确验证，不被timer清空。`PeerTrustAdministration`在独占writer lease下重读当前文件再本地forget，当前owner的pairing channels先关闭；对端记录保持。未来main/Bulk/租约仍须同一撤销路径全部关闭，当前UI不提供伪“连接成功”。
+
+UI自检同进程两套fixture身份走真实loopback和原生model动作，保留核验/错误/保存渲染；不算人工OOB/双机/键盘/VoiceOver。App普通启动使用独立开发Keychain身份，仍缺真实持久交互/续证、重启不对称恢复UI和全业务会话授权。界面边界见 [设备窗口说明](DeskFuseApp/DEVICES_DESIGN.md)。

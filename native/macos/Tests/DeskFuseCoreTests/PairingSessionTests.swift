@@ -99,6 +99,7 @@ struct PairingSessionTests {
         try await fixture.hello(first, second)
         let bad = await first.verifyLocally(fullFingerprint: pairFirst.fingerprint)
         #expect(bad.snapshot.failure == "fingerprintMismatch" && !bad.snapshot.localVerified && bad.snapshot.phase == .peerObserved)
+        #expect(await first.tick().snapshot.failure == "fingerprintMismatch")
         let corrected = await first.verifyLocally(fullFingerprint: pairSecond.fingerprint)
         #expect(corrected.snapshot.localVerified && corrected.snapshot.failure == nil)
         let confirm = try #require(sent(corrected).first)
@@ -202,10 +203,23 @@ struct PairingSessionTests {
         await #expect(throws: PairingError.trustStoreBusy) {
             try await PairingSession.open(local: pairFirst, role: .initiator, directory: fixture.directory)
         }
+        await #expect(throws: PairingError.trustStoreBusy) { try await PeerTrustAdministration.forgetLocally(pairSecond, directory: fixture.directory) }
         _ = await first.close()
         let next = try await PairingSession.open(local: pairFirst, role: .initiator, directory: fixture.directory)
         #expect(await next.snapshot().phase == .pairingWindow)
         _ = await next.close()
+    }
+    @Test func explicitLocalForgetKeepsOtherPeersAndDoesNotChangeRemoteStore() async throws {
+        let fixture = PairSessionFixture()
+        defer { fixture.remove() }
+        var store = try PeerTrustStore(directory: fixture.directory)
+        let other = try DeviceID(spkiSHA256: Array(repeating: 99, count: 32))
+        try store.trust(TrustedPeer(deviceID: pairSecond, pairingContextID: Data(repeating: 1, count: 32), trustedAt: Date()))
+        try store.trust(TrustedPeer(deviceID: other, pairingContextID: Data(repeating: 2, count: 32), trustedAt: Date()))
+        let left = try await PeerTrustAdministration.forgetLocally(pairSecond, directory: fixture.directory)
+        #expect(left.map(\.deviceID) == [other])
+        #expect(try await PeerTrustAdministration.list(directory: fixture.directory).map(\.deviceID) == [other])
+        #expect(try await PeerTrustAdministration.forgetLocally(pairSecond, directory: fixture.directory).map(\.deviceID) == [other])
     }
     @Test func persistenceFailureDoesNotPublishTrustOrCompleteSuccess() async throws {
         let fixture = PairSessionFixture()

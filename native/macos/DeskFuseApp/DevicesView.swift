@@ -1,0 +1,115 @@
+import AppKit
+import DeskFuseCore
+import SwiftUI
+
+struct DevicesView: View {
+    @ObservedObject var model: DevicesModel
+    @State private var forgetting: TrustedPeer?
+    var body: some View {
+        VStack(spacing: 0) {
+          ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                Text("设备与配对").font(.title2.weight(.semibold))
+                if model.localFingerprint.isEmpty {
+                    ProgressView("正在读取本机身份…")
+                    if model.error != nil { Button("重新读取身份") { Task { await model.start() } }.disabled(model.busy) }
+                } else {
+                    GroupBox("本机指纹") {
+                        Text(model.localFingerprint).font(.system(.body, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                    }
+                    Text("在对端屏幕核对上面的完整指纹；在本机输入对端屏幕显示的完整指纹。网络传来的指纹不能单独证明身份。")
+                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if model.hasAttempt {
+                        HStack {
+                            Text(model.status).font(.headline)
+                            Spacer()
+                            Button(model.localTrustCommitted ? "结束配对窗口" : "取消配对") { Task { await model.stopPairing() } }
+                        }
+                        if let error = model.error {
+                            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let port = model.port {
+                            Text("等待端口：\(String(port))").textSelection(.enabled)
+                            Text("在另一台 Mac 输入本机局域网 IP 和这个端口。关闭本窗口会停止等待。")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if let peer = model.peerFingerprint {
+                            GroupBox("本次连接的对端指纹") {
+                                Text(peer).font(.system(.body, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                            }
+                            if !model.localTrustCommitted {
+                                Text("输入对端屏幕上的完整指纹").font(.callout)
+                                TextEditor(text: $model.fingerprintInput).font(.system(.body, design: .monospaced))
+                                    .scrollContentBackground(.hidden).padding(6).frame(height: 64)
+                                    .background(Color(nsColor: .textBackgroundColor))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                                    .accessibilityLabel("对端屏幕上的完整指纹")
+                                Button("已核对完整指纹") { model.verifyLocally() }
+                                    .disabled(model.fingerprintInput.isEmpty || model.snapshot?.localVerified == true || model.snapshot?.phase == .closed)
+                            } else {
+                                Text("本机记录已保存；请也在对端确认完成。设备连接仍需双方验证，单端保存不开放键鼠或数据访问。")
+                                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    } else {
+                        Button("等待另一台 Mac 配对") { Task { await model.beginAccepting() } }.disabled(model.busy)
+                        Divider()
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            TextField("对端 IP 或主机名", text: $model.host).textFieldStyle(.roundedBorder)
+                            TextField("端口", text: $model.remotePort).textFieldStyle(.roundedBorder).frame(width: 100)
+                            Button("连接配对") { Task { await model.beginConnecting() } }.disabled(model.busy)
+                        }
+                    }
+                    Divider()
+                    Text("已保存设备").font(.headline)
+                    if model.peers.isEmpty { Text("还没有已保存的配对。").foregroundStyle(.secondary) }
+                    ForEach(model.peers, id: \.deviceID) { peer in
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
+                            Text(peer.deviceID.displayFingerprint).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                            Spacer()
+                            Button("解除配对…") { forgetting = peer }.disabled(model.busy)
+                        }.padding(.vertical, 6)
+                    }
+                }
+                if model.busy { ProgressView().controlSize(.small) }
+                if let error = model.error, !model.hasAttempt {
+                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled)
+                }
+            }.padding(20).frame(maxWidth: .infinity, alignment: .leading)
+          }
+          Divider()
+          HStack(spacing: 16) {
+                    Spacer()
+                    Button("复制诊断") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(model.diagnostics(), forType: .string)
+                    }
+                    Button("反馈问题", systemImage: "bubble.left") { HistoryView.feedback() }
+          }.buttonStyle(.plain).font(.callout).padding(.horizontal, 20).padding(.vertical, 12)
+        }.background(Color(nsColor: .windowBackgroundColor)).frame(minWidth: 640, minHeight: 500)
+        .task { await model.start() }
+        .confirmationDialog("解除本机与这台设备的配对？", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }), titleVisibility: .visible) {
+            if let peer = forgetting { Button("解除配对", role: .destructive) { Task { await model.forget(peer); forgetting = nil } } }
+            Button("取消", role: .cancel) { forgetting = nil }
+        } message: { Text("本机将移除信任记录。之后需要在两端重新核验；对端的记录需在对端单独解除。") }
+    }
+}
+
+@MainActor
+final class DevicesWindowController: NSWindowController, NSWindowDelegate {
+    let model: DevicesModel
+    var didClose: (() -> Void)?
+    init(model: DevicesModel) {
+        self.model = model
+        let window = NSWindow(contentViewController: NSHostingController(rootView: DevicesView(model: model)))
+        window.title = "DeskFuse Native Dev · 设备与配对"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 720, height: 700)); window.minSize = NSSize(width: 640, height: 500)
+        window.isReleasedWhenClosed = false; window.center()
+        super.init(window: window); window.delegate = self
+    }
+    required init?(coder: NSCoder) { fatalError("Programmatic window") }
+    func present() { showWindow(nil); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
+    func windowWillClose(_ notification: Notification) { model.cancelFromWindow(); didClose?() }
+}
