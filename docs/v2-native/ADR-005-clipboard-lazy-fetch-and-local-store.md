@@ -49,3 +49,11 @@ macOS 使用 `NSPasteboardItemDataProvider`，Windows 使用 `SetClipboardData(f
 至少覆盖：来源断网／休眠／退出、新复制覆盖旧 Offer、保留期与 LRU 竞争、两应用同时读取、目标端更换剪贴板、慢网大图片、格式探测触发拉取、超时后重试、文件下载中源内容变化、收藏离线访问、OCR 前后搜索和内存回落。
 
 在这些行为验证前，“毫秒级粘贴”“固定 RSS”“120fps 零掉帧”只作为有明确负载的性能目标，不作为 Lazy Fetch 的必然后果。
+
+## Phase 0A 当前实施策略（2026-11-22，未冻结）
+
+已在独立命名 pasteboard 上通过真实子进程读取验证 provider：缓存命中返回已验 SHA-256 的不可变字节；未命中直接不提供数据，本机 AppKit 返回 `nil`，不以空 Data 冒充成功。显式准备本地内容后，检查 entry/完整 Offer/changeCount，再重新发布并让调用者重试；不假设先前的系统读取还在等待。
+
+本批实际跨进程回调运行于主线程。因此当前 macOS 路径选择**回调内只读已验证内存缓存，不等待网络或磁盘**；500ms 仍为待平台/应用矩阵验证的上限，并不为了用满期限而阻塞线程。所有权变化后拒绝旧下载回写。来源保留期只限制未物化内容的可重试性；已校验本地缓存可在来源离线/保留期后继续读取。撤销或取消阻止新的 provider 请求，不能撤回目标应用/AppKit 已经取得的字节。
+
+当前内存 PoC 限制 8MiB/条目、32 种格式，拒绝远端 file URL/文件承诺直接发布；大文件需后续流式 Blob/Transfer 存储与本地文件物化。尚无真实网络下载、SQLite/FTS/OCR、生产 general pasteboard、提供者强杀/Windows 系统回调结果，不据此宣称剪贴板业务完成，详见 [provider 证据](evidence/2026-11-22-clipboard-provider/README.md)。
