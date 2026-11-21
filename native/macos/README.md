@@ -13,6 +13,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history --app
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --input-platform --clipboard --history --app
 # Resource baseline: two five-minute OCR recovery windows, isolated test data.
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app --resources
 ```
@@ -43,6 +44,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 ## 当前代码
 
 - `DeskFuseCore/Input/`：接收端租约、绑定、累计位移/滚动、可靠屏障、最终快照和释放模型。
+- `InputExecutionThread`/`MacInputEventBuilder`/`MacCGEventSink`：专用线程+有界命令/遥测队列、单调timer、溢出/失败的撤权和独立紧急释放；物理HID映射、真实CGEvent批次构造、modifier/拖动/滚动精度。默认probe不post，实际OSsink尚未接App或网络，详见 [INPUT_PLATFORM_POC.md](INPUT_PLATFORM_POC.md)。
 - `DeskFuseCore/Identity/`：Security.framework 软件 P-256、短期自签证书、标准 SPKI SHA-256、完整指纹与证书有效性/自签名校验；另提供 v2 专用 Keychain tag 的加载入口，持久 Keychain 路径尚待 App 内实测。
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
 - `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
@@ -53,6 +55,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `ControlMessage`/`ControlSession`/`NativeControlPeer`：4B 长度前缀有界重组、Hello 版本/能力/方向接收上限、随机 session/generation 与双 Ready；从当前 TLS socket metadata 重新检查实际证书 pin，不以监听器共享 observer 关联身份。仅开放心跳与字节投递探针，不授予输入/剪贴板/文件权限。详见 [控制会话边界](CONTROL_POC.md)。
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。
 - `Tests/InputPoC/`：可独立执行的报告程序，包含 1,000 个固定种子的丢包/乱序/重复/未来屏障轨迹，以独立事件接收器积分核对结果。
+- `Tests/InputPlatformPoC/`：release模式在专用线程构造真实CGEvent，检查idle TTL、断连、128条队列溢出与不支持键；未post、未捕获或提示权限，不代表目标应用投递已验证。
 - `Tests/NetworkPoC/`：本机 TCP/QUIC 的正常双向 pin、两端错误 pin、缺少客户端证书、有效/过期配对窗口；正向检查双方实际 TLS 1.3 和 ALPN，再验证回显。
 - `Tests/QUICChannelsPoC/`：三个独立双向探针流、1MiB Bulk 和 Datagram 同连接往返。使用公开 Network C 接口取得实际 flow 类型并完成收发，不依赖私有对象桥接。写入按 <=32KiB 单笔完成回调节流。
 - `Tests/TCPMuxPoC/`：真实 mTLS 上 1MiB 分片/信用恢复、Control/Input 回显、服务端偶数 ID 流、取消及 FIN 结算；对照哈希和队列峰值。探针字节不是冻结后的业务消息。
@@ -66,7 +69,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。
 
-状态机由一个输入执行线程同步拥有；返回的 `injections` 是不可交错的有序批次。所有调用结果中的释放事件都必须执行，包括拒绝包、计时器和换代路径。实际 sink 必须在队列满或注入失败时撤权并执行紧急释放，不能把批次中的 KeyUp 静默丢掉。这里尚未连接 OS sink，所以不宣称真实按键已释放。
+状态机由一个输入执行线程同步拥有；返回的 `injections` 是不可交错的有序批次。所有调用结果中的释放事件都必须执行，包括拒绝包、计时器和换代路径。实际 sink 必须在队列满或注入失败时撤权并执行紧急释放，不能把批次中的 KeyUp 静默丢掉。当前专用线程和原生sink已可构造，默认PoC只检查CGEvent字段，不post；因此仍不宣称真实按键已释放。
 
 `NativeTLS` 负责证书层，不能替代 `PeerTrustStore`、配对状态及 `SessionReadiness`。网络适配器必须只在本地开启窗口时创建配对监听器/接受未知 pin，到期关闭监听；配对 ALPN 只路由配对消息。身份撤销后还必须关闭已有连接、撤回输入并取消数据访问。单端 `.ready` 不代表对端已经接受本机证书；loopback 中确实观测到客户端 `.ready` 后服务端仍拒绝客户端证书。
 
