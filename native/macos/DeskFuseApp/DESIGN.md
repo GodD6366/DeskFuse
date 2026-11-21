@@ -29,6 +29,8 @@ Search can find derived text without changing the immutable source clipboard.
 Recognition progress, no text, partial text and failures remain visible; no
 background scan starts from window creation or selection alone. Image symbols
 keep recognized-text list titles distinguishable from plain-text history.
+Finishing OCR refreshes the index/title without taking selection away from a
+user who has moved to another row; the old result must not replace its detail.
 
 Window content minimum is 720×480pt, tested at 960×640 and 720×500 in both native
 appearances. Keyboard focus starts in search, native selection/copy/paste works,

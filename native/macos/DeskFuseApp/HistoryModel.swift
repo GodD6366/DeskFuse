@@ -189,7 +189,10 @@ final class HistoryModel: ObservableObject {
         if generation == searchGeneration { loading = false }
     }
 
-    func loadDetail() async {
+    func loadDetail(force: Bool = false) async {
+        // A selection .task can arrive after an explicit load has completed.
+        // Keep a current immutable detail instead of clearing/re-reading it.
+        if !force, let selection, detail?.historyID == selection { return }
         detailGeneration += 1
         let generation = detailGeneration
         detail = nil
@@ -225,7 +228,7 @@ final class HistoryModel: ObservableObject {
     }
     func favorite(_ mode: HistoryFavorite) async {
         guard let selection, let session = runtime.session else { return }
-        await action { try await session.favorite(selection, mode: mode); await self.refresh(select: selection) }
+        await action { try await session.favorite(selection, mode: mode); await self.refresh() }
     }
     func recognizeText() async {
         guard let selection, let session = runtime.session else { return }
@@ -234,13 +237,15 @@ final class HistoryModel: ObservableObject {
             defer { self.recognizingText = false }
             _ = try await session.recognizeText(selection)
             guard !self.released else { return }
-            await self.refresh(select: selection)
-            await self.loadDetail()
+            // Recognition can take seconds. Refresh titles/index without taking
+            // selection back from a user who has already moved to another row.
+            await self.refresh()
+            if self.selection == selection { await self.loadDetail(force: true) }
             self.showNotice("识别完成")
         }
     }
     func copyRecognizedText() async {
-        guard let recognized = detail?.recognized, !recognized.text.isEmpty else { return }
+        guard detail?.historyID == selection, let recognized = detail?.recognized, !recognized.text.isEmpty else { return }
         await action { try self.runtime.copyRecognizedText(recognized.text); self.showNotice("已复制图片文字") }
     }
     func releaseViews() {

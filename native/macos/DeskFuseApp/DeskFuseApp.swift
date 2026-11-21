@@ -175,7 +175,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             let id = try await session.rows(query: "原生剪贴板", favorites: false).first?.id
             guard let id else { throw AppActionError.sessionUnavailable }
             report["step"] = "image-fixture"
-            _ = try await session.insertFixture(text: "会议记录\n讨论双机配对与撤权恢复，下一步验证真实输入。")
+            let alternateText = "会议记录\n讨论双机配对与撤权恢复，下一步验证真实输入。"
+            let alternateID = try await session.insertFixture(text: alternateText)
             _ = try await session.insertFixture(text: "https://github.com/GodD6366/DeskFuse\n项目问题与反馈入口")
             let image = NSImage(size: NSSize(width: 96, height: 96), flipped: false) { rect in
                 NSColor.systemTeal.setFill()
@@ -193,18 +194,33 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             runtime.board.setData(ocrImageBytes, forType: .png)
             let ocrID = try await runtime.capture()
             await controller.model.refresh(select: ocrID)
-            await controller.model.loadDetail()
-            await controller.model.recognizeText()
+            try await loadSelectedDetail(ocrID, model: controller.model)
+            report["step"] = "recognition-with-selection-change"
+            let recognition = Task { await controller.model.recognizeText() }
+            let recognitionStartedDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !controller.model.recognizingText, ContinuousClock.now < recognitionStartedDeadline { try await Task.sleep(for: .milliseconds(5)) }
+            report["changedSelectionDuringOCR"] = controller.model.recognizingText
+            controller.model.selection = alternateID
+            try await loadSelectedDetail(alternateID, model: controller.model)
+            await recognition.value
+            if let recognitionError = controller.model.error {
+                report["recognitionError"] = recognitionError
+                throw AppActionError.sessionUnavailable
+            }
+            report["selectionSurvivedOCR"] = controller.model.selection == alternateID && controller.model.detail?.text == alternateText
+            controller.model.selection = ocrID
+            try await loadSelectedDetail(ocrID, model: controller.model)
             let ocrWorkers = await session.ocrWorkerMeasurements()
             report["ocrWorkerReaped"] = ocrWorkers.count == 1 && ocrWorkers.allSatisfy(\.reaped)
             report["ocrTextRecognized"] = controller.model.detail?.recognized?.text.contains("7429") == true
             report["ocrSearchFindsImage"] = try await session.rows(query: "7429", favorites: false).map(\.id) == [ocrID]
             report["ocrPreservedImage"] = try await session.detail(ocrID).prepared.cachedBytes["public.png"] == ocrImageBytes
             await controller.model.copyRecognizedText()
-            report["copiedOCRText"] = runtime.board.string(forType: .string) == controller.model.detail?.recognized?.text
+            let recognizedText = controller.model.detail?.recognized?.text
+            report["copiedOCRText"] = recognizedText?.isEmpty == false && runtime.board.string(forType: .string) == recognizedText
             report["step"] = "history-actions"
             await controller.model.refresh(select: id)
-            await controller.model.loadDetail()
+            try await loadSelectedDetail(id, model: controller.model)
             await controller.model.favorite(.offline)
             report["offlineFavorite"] = try await session.rows(query: "原生剪贴板", favorites: true).count == 1
             await controller.model.copy()
@@ -215,7 +231,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["emptySearch"] = controller.model.rows.isEmpty
             controller.model.query = ""
             await controller.model.refresh(select: id)
-            await controller.model.loadDetail()
+            try await loadSelectedDetail(id, model: controller.model)
             try await Task.sleep(for: .milliseconds(250))
             let arguments = CommandLine.arguments
             if let index = arguments.firstIndex(of: "--evidence-directory"), index + 1 < arguments.count {
@@ -225,12 +241,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 controller.window?.appearance = NSAppearance(named: .darkAqua)
                 controller.window?.setContentSize(NSSize(width: 720, height: 500))
                 controller.model.selection = imageID
-                await controller.model.loadDetail()
+                try await loadSelectedDetail(imageID, model: controller.model)
                 try await Task.sleep(for: .milliseconds(250))
                 report["imageThumbnailLoaded"] = controller.model.thumbnail != nil
                 try snapshot(controller, at: directory.appendingPathComponent("history-dark-narrow.png"))
                 controller.model.selection = ocrID
-                await controller.model.loadDetail()
+                try await loadSelectedDetail(ocrID, model: controller.model)
                 try await Task.sleep(for: .milliseconds(250))
                 try snapshot(controller, at: directory.appendingPathComponent("history-ocr.png"))
                 controller.model.error = "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
@@ -254,7 +270,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             try await runtime.copy(id) // Leave the new promise unread until close.
             try await runtime.close()
             report["materializedBeforeExit"] = runtime.board.string(forType: .string) == payload
-            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped"]
+            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped", "changedSelectionDuringOCR", "selectionSurvivedOCR"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
             report.removeValue(forKey: "step")
         } catch {
@@ -281,6 +297,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         view.cacheDisplay(in: view.bounds, to: bitmap)
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw AppActionError.sessionUnavailable }
         try data.write(to: url)
+    }
+
+    private func loadSelectedDetail(_ id: UUID, model: HistoryModel) async throws {
+        model.selection = id
+        await model.loadDetail()
+        // SwiftUI's selection .task may supersede this explicit request. Await
+        // the observed ID rather than assuming our own call won the generation.
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while model.selection == id, model.detail?.historyID != id, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        guard model.selection == id, model.detail?.historyID == id else { throw AppActionError.sessionUnavailable }
     }
 
     private func textImageFixture(label: String = "DeskFuse OCR 7429") throws -> Data {

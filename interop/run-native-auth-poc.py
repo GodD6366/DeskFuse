@@ -149,7 +149,8 @@ def main() -> int:
             assert app_report["bundleID"] == "cc.godd.deskfuse.v2.development"
             assert all(app_report[key] is True for key in ["passed", "startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch",
                                                           "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "imageThumbnailLoaded",
-                                                          "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped"])
+                                                          "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped",
+                                                          "changedSelectionDuringOCR", "selectionSurvivedOCR"])
             assert all(app_report[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "networkStarted"])
             assert "/usr/lib/libsqlite3.dylib" in (output / "app-linked-libraries.txt").read_text()
             assert "Vision.framework" not in (output / "app-linked-libraries.txt").read_text()
