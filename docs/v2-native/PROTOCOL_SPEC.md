@@ -1,0 +1,192 @@
+# DeskFuse v2 协议草案（Protocol Specification）
+
+> 状态：评审修订，尚未冻结；ALPN 主版本 `deskfuse/2`，不兼容 v1 网络协议。
+>
+> 本文定义必须保持的不变量与候选编码。Phase 0A 验证后，Phase 0B 将最小合同落入 `spec/`；未生成完整 schema、错误码和黄金向量前，不得宣称字节级互操作完成。
+
+## 1. 发现、身份与配对
+
+### 1.1 发现与认证
+
+- DNS-SD 服务：`_deskfuse2._udp.local.` 与 `_deskfuse2._tcp.local.`，分别公告实际监听端口；支持手动地址与端口，不要求 UDP 阻断时 mDNS 仍可用。
+- TXT 仅包含主版本、平台、能力位图、DeviceId 前缀；前缀和显示名只能用于发现，不能认证。接口筛选、IPv6 scope 与 VPN 限制见 [ADR-002](ADR-002-quic-mtls-transport-and-vpn-bypass.md)。
+- `DeviceId = SHA-256(SPKI DER)`，32 字节；P-256 自签证书与 TLS 1.3 mTLS。双方必须呈现证书、验证私钥持有证明及完整 pin。业务连接拒绝未知／撤销身份。
+- 证书续期不改变同一 SPKI 的身份；换密钥重新配对。关闭连接、清理租约和取消 Blob 访问必须随撤销一起执行。禁用有副作用业务的 TLS/QUIC 0-RTT。
+
+### 1.2 首次配对状态机
+
+一期采用**双端核验完整 256 位 SPKI 指纹**，不使用静态 6 位公钥哈希。通过直接查看对端屏幕或扫描其二维码核验完整指纹；同一未认证网络传来的指纹不构成可信核验。短码方案暂缓，采用条件见 ADR-002。
+
+```text
+Closed → PairingWindow → PeerObserved → LocalVerified
+       → BothConfirmed → PendingPin → PinnedReconnect → Trusted
+任一步取消／120s 到期／身份变化 → Closed（删除未完成状态）
+```
+
+- 只有用户主动开启 PairingWindow 才监听配对请求。QUIC 使用 `deskfuse/2-pair`，TCP 使用 `deskfuse/2-pair-tcp`；双方呈现证书，但此阶段不能授权业务。
+- `PairingContext` 包含发起方／接受方完整 DeviceId、各自 32B CSPRNG nonce 和协议版本。确认、取消、完成消息必须携带整个 context 的标识；Phase 0B 固定其规范编码和哈希向量。
+- `LocalVerified` 只能由本机用户核验触发；收到对端 Confirm 不得替代本地确认。双方 Confirm 必须绑定同一 context，身份／nonce 变更要求重新核验。
+- PendingPin 是临时配对授权，仅允许新的 pinned mTLS 连接完成配对，不得执行输入、剪贴板、文件或工作流。双方通过新连接交换匹配 context 的 Complete 后各自事务化保存 TrustedPeer。
+- 不假设跨机器持久化是原子的。新业务连接必须双方报告 Trusted/Ready 才激活；一端提交后另一端断电时显示未完成，仅允许有效窗口内受限恢复，否则重新配对。PendingPin 不跨进程重启恢复。
+- PairingContext 不作为 bearer secret；安全依据是完整带外指纹核验与 TLS 私钥证明。已配对 pin 冲突必须报错，不自动覆盖。
+
+## 2. 连接、逻辑会话与通道
+
+### 2.1 连接绑定
+
+- 主连接 `deskfuse/2`：控制、输入、音频及小 Blob；大流量连接 `deskfuse/2-bulk`：文件及 >1MiB Blob，空闲 30s 关闭。
+- mTLS 后 Hello 协商版本、能力及接收上限。低版本或缺少必需能力时明确拒绝，不靠未知字段默认值继续运行。
+- `PeerSession` 带随机 128 位 `session_id` 和 `connection_generation`。由双方确定的主连接发起者创建（同时建连时按完整 DeviceId 字典序选发起者），另一方 Ack 后激活；重启必须新建 session。
+- Bulk 与替代连接必须经同一完整 DeviceId 的 mTLS 验证，并绑定当前 session/generation，经主会话确认后才能访问数据。身份认证不等于任意会话、租约或 Blob 的访问授权。
+- 每代只有一个活跃主连接、一个 Control 双向流和一个 InputControl 双向流，由主连接发起者创建；重复流拒绝。主流丢失则结束该代并撤回输入，不静默重开后续接未知状态。
+
+### 2.2 QUIC 角色路由
+
+每条 QUIC Stream 由发起方首先写入 1B `stream_role`；响应方向不重复写角色字节。
+
+| 角色／载体 | 用途 | 约束 |
+|---|---|---|
+| `0x01 Control` 双向流 | Hello、租约协商、拓扑、剪贴板 Offer、传输和音频控制 | 4B LE 长度前缀 + Protobuf，每条 <=4MiB |
+| `0x02 InputControl` 双向流 | 可靠输入状态转换、快照与 Reset | 先校验绑定／长度，再解析；不可被持续 Datagram 饿死 |
+| `0x03 Data` 多条双向流 | Blob 请求／响应或文件块发送／确认 | 单个流只关联一个数据操作，响应包含状态和实际长度 |
+| Datagram `0x01 Motion` | 累计位移／平滑滚动 | 丢包后可从后续累计样本恢复净增量 |
+| Datagram `0x02 Audio` | 协商音频帧 | 有界抖动缓冲、过期丢弃、PLC |
+| Datagram `0x03 PathProbe` | nonce、发送时间、响应标记 | 只测当前绑定路径 RTT；不把两机时钟相减当单程延迟 |
+
+双连接不能隔离物理链路拥塞。应用层限制 Bulk 发送队列和并发，为 Datagram 与可靠输入均保留预算；系统栈内调度能力由 PoC 验证。
+
+### 2.3 热切与断连基线
+
+1. 新路径完成 mTLS 与 session 绑定，但尚无输入权限。
+2. 旧路径停止发送输入；双方撤销旧 lease、释放已注入按键，确认旧 generation 被隔离。未获确认则等待旧 lease 过期，不假设远端已停止控制。
+3. 通过切换提议／确认选定新 generation；竞争提议按主连接发起者规则仲裁，旧 generation 后续消息拒绝。
+4. 新路径重新授予 lease、Enter 和建立计数基线。不得自动重放 KeyDown 或恢复拖动。
+
+只保证安全恢复，允许短暂中断。若未来保留租约无缝切换，须先定义旧流 drain watermark、双端 Ack、原子输入快照与旧连接 fencing，完成故障注入后再增加 capability。
+
+## 3. 输入状态机与候选热路径编码
+
+### 3.1 授权与不变量
+
+- 输入先通过 PeerSession、活跃 generation、`lease_id`、controller/target、display、topology_generation、有效期及本地权限校验，再进入解码／注入。
+- 目标端授予随机 128 位 `lease_id` 并按接收端单调时钟计 TTL；Motion 不续租。LeaseRequest/Grant/Renew/Release/Revoked 走 Control，包含请求号、双方 DeviceId、目标显示器与拓扑代次。
+- 一个共享控制组最多一个 Target；切换到其他 Target 前必须收到旧 Target 撤权确认或确认租约已过期。单个目标拒绝第二个有效 Controller；分区时优先停止控制，不自行形成两个全局主控。
+- `control_seq` 与 `motion_seq` 是独立 u64 序号；`state_epoch` 只由可靠 Enter/Transition 推进。在同一 lease 内不归零、不允许回绕；耗尽前撤权重建 lease。
+- `ResetInputState`、租约过期、断连、权限撤回、输入代理死亡和紧急收回均释放该 lease 注入的全部键／修饰键／按钮并关闭 motion gate；迟到包不能重开。新 lease + Enter 才能再次开放。
+
+### 3.2 累计位移与状态屏障
+
+每个 epoch 内累计四个有符号量 `total_dx, total_dy, total_scroll_x, total_scroll_y`。同 epoch 接收更新样本后，应用“新累计值 - 已应用累计值”，而非把最新包当单次增量。重复或旧 motion_seq 丢弃；因此中间丢包／乱序不丢失最终净增量，但不承诺恢复所有中间运动轨迹。
+
+- Enter 指定目标显示器、拓扑代次、绝对位置锚点与全量输入状态，创建首个 epoch，累计基线为 0。
+- Key/Button/DiscreteScroll/MouseIntent 等语义事件封装为可靠 Transition：携带上一 epoch 的最终累计值、最终 motion_seq、转换时绝对位置锚点、事件和下一 epoch。发送端从转换点起停止生成旧 epoch 样本，新 epoch 累计从 0 开始。
+- 接收端把“结算上一 epoch 剩余位移／滚动 → 校准位置锚点 → 注入语义事件 → 切换 epoch”作为不可交错的注入批次。已由 Motion 应用的增量不能重复注入。
+- 新 epoch Motion 早到时仅有界保留最新样本（初始上限 64 个未来 epoch、每 epoch 一份、TTL 100ms），等待对应可靠屏障；超限丢弃并请求快照，持续异常撤权。旧 epoch Motion 在屏障后丢弃。
+- 发送停止移动／滚动时必须发可靠 MotionSnapshot，携带当前 epoch 最终累计值与 motion_seq；活跃期也周期发送快照（初始 100ms）。否则“最后一个 Datagram 丢失且不再移动”仍会永久损失增量。
+- 同 epoch 快照与 Datagram 共用 motion 水位，快照不推进 epoch；用于结算而不是重复累计。Leave 前也结算最终状态，随后关闭 gate。
+- 坐标单位、DPI／缩放、多显示器变换和指针加速归属在 Phase 0B 固定。运动累计值与锚点使用一致的目标逻辑坐标，不能双重应用源端和目标端加速。滚动使用协议逻辑单位并定义到平台像素／刻度的映射。
+
+### 3.3 候选二进制布局
+
+多字节字段统一 LE；逐字段读写，不将不对齐网络内存直接强转成本机结构体。浮点数必须有限且在协商范围内，NaN/Inf、未知必需标志、超长及截断帧拒绝。
+
+`MotionDatagram` 候选 76B，不再以 32B 为硬约束：
+
+```text
+[1B magic=0x01][1B flags][2B reserved=0]
+[16B lease_id][8B state_epoch:u64][8B motion_seq:u64][8B timestamp_us:u64]
+[8B total_dx:f64][8B total_dy:f64][8B total_scroll_x:f64][8B total_scroll_y:f64]
+```
+
+session/generation 由已确认的连接绑定，不重复放入每包；timestamp 是源端单调时钟，仅用于排序辅助／诊断，不用于跨机 TTL。
+
+InputControl 候选公共头为 40B，payload 上限 64KiB：
+
+```text
+[1B event_type][1B flags][2B reserved=0][4B payload_len:u32]
+[16B lease_id][8B control_seq:u64][8B state_epoch:u64][payload...]
+```
+
+Phase 0B 固定下列 payload 的精确偏移及错误码，不沿用旧的裸 KeyEvent/MouseButtonEvent 帧：
+
+| 类型 | 必需内容 |
+|---|---|
+| Enter | display_id、topology_generation、位置锚点、初始状态；头中 epoch 为新 epoch |
+| Transition | 前一 epoch、最终累计值／motion_seq、位置锚点、语义事件；头中 epoch 为下一 epoch |
+| MotionSnapshot | 当前 epoch 的累计值、motion_seq；不改变 epoch |
+| Leave | 当前 epoch 最终累计值、motion_seq、位置；关闭输入 gate |
+| ResetInputState | 原因；释放并撤销 lease，不等待丢失的旧事件 |
+
+语义事件：USB HID Usage ID KeyEvent（down/up/repeat）、MouseButtonEvent、DiscreteScrollEvent、MouseIntentEvent。离散滚轮可靠传输；鼠标意图事件统一为 `profile_id, profile_version:u64, control_id, phase, gesture_delta`，**不是已解析 intent_code**。受控端持有并 Ack 对应配置后按前台应用解析为 ActionIntent；缺版本请求同步并拒绝该事件，不猜测执行。down/up 使用同一次动作绑定，应用切换不得导致释放另一组键。
+
+## 4. 音频
+
+- Control 协商随机音频会话 ID、方向、VirtualMic/SystemOutput、声道、码率、帧长、采样率、最大包长、静音及抖动缓冲范围。SystemOutput 只预留能力，不默认启用。
+- AudioDatagram 候选字段：magic、audio_session_id、seq:u32、timestamp_48k:u64、kind、flags、opus_len、payload；绑定当前 PeerSession。序号回绕算法和迟到窗口由黄金向量固定；重启音频必须新 session ID。
+- 常态目标 Opus 5ms / 48kHz，抖动缓冲初始 5–10ms；TCP 使用 20ms 帧和单独延迟预算。Opus 编码延迟、采集／播放缓冲、重采样和系统调度全部计入端到端测量。
+- 包长不得超过协商的 Datagram 上限；不保证立体声所有码率都 <120B。接收端有界缓冲、PLC、时钟漂移补偿及欠载／溢出策略；断连输出静音，不播放无限积压的旧帧。
+
+## 5. 剪贴板与文件数据
+
+### 5.1 不可变 Offer
+
+- ClipboardOffer 含 entry_id、来源、格式版本、各 representation 的 MIME/UTI、长度、SHA-256、blob_id、可用性及 `retention_ms`；小文本 <=16KiB 可内联。
+- `blob_id` 对应不可变格式快照；后续复制不修改旧内容。跨端规范化格式清单和 content_hash 算法在 schema 中固定，不对未物化内容伪造 hash。
+- BlobPull 先返回状态（OK/Expired/Unavailable/Denied/Cancelled）、长度和哈希，再发送字节。按实际请求者和当前会话授权；知道 blob_id 不等于有访问权。
+- 保留、GC、限时渲染、离线 UI、OCR 和本地文件引用转换详见 [ADR-005](ADR-005-clipboard-lazy-fetch-and-local-store.md)。禁止把源机器 file URL 直接发布成目标端可用文件。
+
+### 5.2 QUIC Data Stream
+
+角色 `0x03` 后为 `[1B data_kind][1B flags][2B reserved][4B header_len]`，再跟 <=64KiB Protobuf 操作头与数据。请求／响应各自有明确状态头，不能靠 FIN 猜测成功。
+
+- BlobPull：客户端发送 blob_id/representation 和请求结束；服务端响应状态／长度／哈希、字节、FIN。
+- FileChunkPush：发送 job_id、manifest_hash、file_index、chunk_index、offset、length、可选 CRC32C、字节及 FIN；接收端校验并落盘后 Ack。CRC 使用显式 presence，不能用 0 同时表示合法 CRC 和缺失。
+- 文件清单不可变，固定每文件分块大小；续传绑定 manifest_hash 并确认源文件未变。最终 SHA-256 验证后原子落盘。AEAD 不替代持久化完整性校验。
+- 校验目录路径穿越、符号链接、跨平台文件名冲突、配额和块边界；失败保留可诊断任务状态，不报告完成。取消中断流和临时写入，临时文件按任务策略清理。
+
+## 6. TCP 降级逻辑流
+
+`deskfuse/2-tcp` 使用与 QUIC 相同的身份、会话和输入状态机；`deskfuse/2-pair-tcp` 仅允许配对控制。TCP 监听端口通过 TCP DNS-SD 或手动配置取得。
+
+候选外层头 12B：
+
+```text
+[1B channel_id][1B op][2B reserved=0][4B stream_id:u32][4B payload_len:u32]
+[payload...]
+```
+
+- channel：Control=1、InputControl=2、Motion=3、Audio=4、Data=5。
+- op：OPEN=1、DATA=2、FIN=3、RESET=4、WINDOW_UPDATE=5。
+- TLS 客户端创建奇数 stream_id，服务端创建偶数；0 禁用，同一 TCP 连接内不复用 ID。每方向独立 FIN，双 FIN 或 RESET 后关闭；不存在的 ID、重复 OPEN 或 FIN 后 DATA 视为协议错误。
+- Control 和 InputControl 各只有一个双向逻辑流；Motion、Audio 为独立逻辑流；每个 Blob／文件块有独立 Data stream_id。OPEN 绑定 channel、操作头和接收窗口；不再依赖 QUIC Stream ID 或隐含 FIN。
+- 每个外层 payload <=32KiB，Control 内层 4MiB 消息及其他大帧可跨 DATA 分片。各逻辑流单独重组与长度检查；Motion/Audio 每条内层消息带 4B 长度，不把 TCP read 边界当消息边界。
+- 每流初始每方向窗口 256KiB，单连接接收／发送应用缓冲各上限 8MiB，最多 64 个活跃流；OPEN、FIN、RESET、WINDOW_UPDATE 不消耗数据窗口，另行限速并保留控制处理预算。WINDOW_UPDATE 表示已消费字节带来的信用，不允许溢出。数值在 Phase 0A 测量后冻结。
+- 调度优先输入与音频，并给 Control 保底；Bulk 队列背压，限制提交给 TLS/socket 的未完成写入量，不能把整个文件预排队。FIN 仅表示该方向字节发送结束；业务成功仍需 Blob 哈希校验／块 Ack。
+- RESET 携带有限错误码，取消两方向并回收状态。断连丢弃所有逻辑流，按 session 重建、撤回输入；文件按持久化位图恢复，不续接半个 TCP 帧。
+- Motion 以 125–250Hz 发送最新累计值；可靠屏障与快照保持。音频重新协商为 20ms 帧。TCP 仍有队头阻塞，不能沿用正常 QUIC SLO。
+
+## 7. 控制消息、错误与互操作门禁
+
+Phase 0B 生成可编译的 `spec/proto/control.proto`，不把只有 oneof 名称的示意代码当完整合同。最小消息族：
+
+- 配对：PairHello / Confirm / Cancel / Complete（仅配对通道或受限 pending 连接）；
+- 会话：Hello / Ready / Ping / Pong / BindConnection / SwitchPropose / SwitchAck / Error；
+- 输入：LeaseRequest / Grant / Renew / Release / Revoked、TopologyUpdate、SnapshotRequest；
+- 剪贴板：Offer / Withdraw / Blob 状态；传输：Offer / Decision / ResumeBitmap / Complete / Cancel；
+- 扩展：AudioSessionRequest/State、MouseProfileSync/Ack、WorkflowRemoteTrigger/Result。
+
+每条请求有 request_id、超时、幂等／重复语义和错误码。未知 capability 不启用；未经本地授权的远程工作流拒绝，不把配对等同任意执行许可。
+
+`spec/` 建立后是冻结合同的唯一真理源：
+
+```text
+spec/
+  proto/       # 最小完整 schema，后续能力逐项扩展
+  binary/      # 字节布局、HID 映射、坐标／滚动单位
+  state/       # 配对、会话切换、租约、输入屏障、Blob 生命周期、TCP 复用
+  vectors/     # 编解码与状态转换输入、预期输出、失败样本
+```
+
+必须包含：证书 pin 错误／中间人替换、配对取消／单边提交、断连重启、重复建连、两个控制者竞争、旧 lease 重放、Motion 先于 Enter/Down/Up、最终包丢失、按键中热切、旧路径迟到、配置未 Ack、Blob 过期／换内容、TCP 并发流交错／取消／超长、音频迟到与时钟漂移。
+
+先修改合同和向量再修改实现。Swift 与 C++ 编解码一致还不够；Phase 0A 即运行最小双向真实连接，后续持续扩展到完整业务。PoC 若推翻候选编码，修改本文和相关 ADR 后再冻结，不为保住草案而绕过平台限制。

@@ -1,0 +1,102 @@
+Building for debugging...
+[3 / 21] DeskFuseCore
+[6 / 24] DeskFuseCore
+[13 / 25] DeskFuseCore
+[17 / 24] DeskFuseCoreTests-product
+[21 / 26] DeskFuseCoreTests-product
+[26 / 29] DeskFuseCoreTests-product
+[28 / 29] DeskFuseCoreTests-product
+Build complete! (2.26秒)
+Test Suite 'All tests' started at 2026-11-22 00:57:00.328.
+Test Suite 'All tests' passed at 2026-11-22 00:57:00.329.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+􀟈  Test run started.
+􀄵  Testing Library Version: 2403
+􀄵  Target Platform: arm64e-apple-macos14.0
+􀟈  Suite "Phase 0A cumulative input correctness" started.
+􀟈  Test sameSequenceCannotChangeCumulativeTotals() started.
+􀟈  Test reliableSnapshotRecoversLostFinalDatagramOnce() started.
+􀟈  Test invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test expiryReleasesAreNotLostOnPacketRejection() started.
+􀟈  Test emptyEpochCanTransitionWithoutInventingMotion() started.
+􀟈  Test secondControllerCannotStealAnActiveTarget() started.
+􀟈  Test permissionIsLocalAndRegrantRequiresFreshLeaseAndEnter() started.
+􀟈  Test idleSnapshotAcceptsTheZeroBaseline() started.
+􀟈  Test everyBindingFieldIsChecked(field:) started.
+􀟈  Test pathSwitchReleasesBeforeNewGenerationAndRejectsOldBindings() started.
+􀟈  Test backwardsClockReleasesWithoutUnderflow() started.
+􀟈  Test resetAndLeaveReleaseAndCannotBeReopenedByEnter() started.
+􀟈  Test severalFutureEpochsRetainIndependentLatestSamples() started.
+􀟈  Test leaseHistoryHasAHardResourceLimit() started.
+􀟈  Test replacingFutureSamplesDoesNotExtendBarrierDeadline() started.
+􀟈  Test renewalUsesReceiverClockAndCannotResurrectExpiredLease() started.
+􀟈  Test futureCacheIsBoundedAndPersistentFaultsRevoke() started.
+􀟈  Test futureDragWaitsForAtomicSettlementAnchorAndButton() started.
+􀟈  Test reliableReplayFailsClosedAndSequenceExhaustionNeverWraps() started.
+􀟈  Test allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test enterPressesModifiersFirstAndRevokeReleasesThemAfterKeys() started.
+􀟈  Test processRestartCannotAcceptOldSessionPackets() started.
+􀟈  Test lossReorderAndDuplicateConvergeInAllFourDimensions() started.
+􀟈  Test malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test currentMotionPreservesSnapshotRequestFromExpiredFutureSample() started.
+􀟈  Test identityRequiresTheFullFingerprint() started.
+􀟈  Test preEnterMotionIsBufferedAndCannotOpenGate() started.
+􀟈  Test motionCannotRenewAndTTLExpiresAtExactDeadlineWithoutTraffic() started.
+􀟈  Test contradictoryTransitionReleasesWithoutPartialMotionOrClick() started.
+􀟈  Test case passing 1 argument field → 2 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 0 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test invalidTTLAndOverflowAreRejected() started.
+􀟈  Test case passing 1 argument field → 1 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 3 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 4 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 5 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 1 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 0 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 4 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 3 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 5 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 2 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 6 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument value → nan to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument value → -inf to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument value → inf to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument reason → .permissionRevoked to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument value → 1000000001.0 to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument reason → .emergency to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .pathChanged to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .agentDied to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .disconnected to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .topologyChanged to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .queueOverflow to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􁁛  Test reliableSnapshotRecoversLostFinalDatagramOnce() passed after 0.001 seconds.
+􁁛  Test sameSequenceCannotChangeCumulativeTotals() passed after 0.001 seconds.
+􁁛  Test idleSnapshotAcceptsTheZeroBaseline() passed after 0.001 seconds.
+􁁛  Test secondControllerCannotStealAnActiveTarget() passed after 0.001 seconds.
+􁁛  Test emptyEpochCanTransitionWithoutInventingMotion() passed after 0.001 seconds.
+􁁛  Test everyBindingFieldIsChecked(field:) with 7 test cases passed after 0.001 seconds.
+􁁛  Test expiryReleasesAreNotLostOnPacketRejection() passed after 0.001 seconds.
+􁁛  Test permissionIsLocalAndRegrantRequiresFreshLeaseAndEnter() passed after 0.001 seconds.
+􁁛  Test backwardsClockReleasesWithoutUnderflow() passed after 0.001 seconds.
+􁁛  Test resetAndLeaveReleaseAndCannotBeReopenedByEnter() passed after 0.001 seconds.
+􁁛  Test pathSwitchReleasesBeforeNewGenerationAndRejectsOldBindings() passed after 0.001 seconds.
+􁁛  Test invalidReliablePayloadNeverPartiallyExecutes(field:) with 6 test cases passed after 0.001 seconds.
+􁁛  Test severalFutureEpochsRetainIndependentLatestSamples() passed after 0.001 seconds.
+􁁛  Test replacingFutureSamplesDoesNotExtendBarrierDeadline() passed after 0.001 seconds.
+􁁛  Test processRestartCannotAcceptOldSessionPackets() passed after 0.001 seconds.
+􁁛  Test futureDragWaitsForAtomicSettlementAnchorAndButton() passed after 0.001 seconds.
+􁁛  Test enterPressesModifiersFirstAndRevokeReleasesThemAfterKeys() passed after 0.001 seconds.
+􁁛  Test lossReorderAndDuplicateConvergeInAllFourDimensions() passed after 0.001 seconds.
+􁁛  Test malformedMotionCannotPoisonWatermarks(value:) with 4 test cases passed after 0.001 seconds.
+􁁛  Test renewalUsesReceiverClockAndCannotResurrectExpiredLease() passed after 0.001 seconds.
+􁁛  Test currentMotionPreservesSnapshotRequestFromExpiredFutureSample() passed after 0.001 seconds.
+􁁛  Test motionCannotRenewAndTTLExpiresAtExactDeadlineWithoutTraffic() passed after 0.001 seconds.
+􁁛  Test allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) with 7 test cases passed after 0.001 seconds.
+􁁛  Test reliableReplayFailsClosedAndSequenceExhaustionNeverWraps() passed after 0.001 seconds.
+􁁛  Test contradictoryTransitionReleasesWithoutPartialMotionOrClick() passed after 0.001 seconds.
+􁁛  Test futureCacheIsBoundedAndPersistentFaultsRevoke() passed after 0.001 seconds.
+􁁛  Test preEnterMotionIsBufferedAndCannotOpenGate() passed after 0.001 seconds.
+􁁛  Test invalidTTLAndOverflowAreRejected() passed after 0.001 seconds.
+􁁛  Test identityRequiresTheFullFingerprint() passed after 0.001 seconds.
+􁁛  Test leaseHistoryHasAHardResourceLimit() passed after 0.008 seconds.
+􁁛  Suite "Phase 0A cumulative input correctness" passed after 0.008 seconds.
+􁁛  Test run with 30 tests in 1 suite passed after 0.008 seconds.
