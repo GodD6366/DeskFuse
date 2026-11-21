@@ -52,24 +52,53 @@ struct DevicesView: View {
                             }
                         }
                     } else {
-                        Button("等待另一台 Mac 配对") { Task { await model.beginAccepting() } }.disabled(model.busy)
+                        Button("等待另一台 Mac 配对") { Task { await model.beginAccepting() } }.disabled(model.busy || model.hasMainAttempt)
                         Divider()
                         HStack(alignment: .firstTextBaseline, spacing: 12) {
                             TextField("对端 IP 或主机名", text: $model.host).textFieldStyle(.roundedBorder)
                             TextField("端口", text: $model.remotePort).textFieldStyle(.roundedBorder).frame(width: 100)
-                            Button("连接配对") { Task { await model.beginConnecting() } }.disabled(model.busy)
+                            Button("连接配对") { Task { await model.beginConnecting() } }.disabled(model.busy || model.hasMainAttempt)
                         }
                     }
                     Divider()
                     Text("已保存设备").font(.headline)
                     if model.peers.isEmpty { Text("还没有已保存的配对。").foregroundStyle(.secondary) }
+                    if let connection = model.mainSnapshot {
+                        HStack {
+                            Label(model.mainStatus, systemImage: model.mainActive ? "checkmark.shield" : "network")
+                                .font(.headline)
+                            Spacer()
+                            if model.hasMainAttempt { Button("断开连接") { model.disconnectMain() } }
+                        }
+                        Text(connection.peer.displayFingerprint).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                        if let port = connection.listeningPort {
+                            Text("等待连接端口：\(String(port))").textSelection(.enabled)
+                            Text("在对端已保存设备中选择本机，输入本机局域网 IP 和这个端口。")
+                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if let error = model.mainError {
+                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !model.peers.isEmpty, !model.hasMainAttempt {
+                        HStack {
+                            TextField("对端 IP 或主机名", text: $model.mainHost).textFieldStyle(.roundedBorder)
+                            TextField("等待连接端口", text: $model.mainRemotePort).textFieldStyle(.roundedBorder).frame(width: 140)
+                        }
+                    }
                     ForEach(model.peers, id: \.deviceID) { peer in
+                      VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top, spacing: 12) {
                             Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
                             Text(peer.deviceID.displayFingerprint).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
                             Spacer()
                             Button("解除配对…") { forgetting = peer }.disabled(model.busy)
-                        }.padding(.vertical, 6)
+                        }
+                        HStack(spacing: 12) {
+                            Button("等待这台设备连接") { Task { await model.beginMainWaiting(for: peer) } }
+                            Button("连接这台设备") { Task { await model.beginMainConnecting(to: peer) } }
+                        }.disabled(model.busy || model.hasMainAttempt)
+                      }.padding(.vertical, 6)
                     }
                 }
                 if model.busy { ProgressView().controlSize(.small) }

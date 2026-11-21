@@ -220,7 +220,26 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             await first.stopPairing(); await second.stopPairing()
             let reloaded = try await PeerTrustAdministration.list(directory: first.directory)
             report["trustReloaded"] = reloaded.count == 1
+            guard let secondPeer = second.peers.first, let firstPeer = first.peers.first else { throw AppActionError.sessionUnavailable }
+            await second.beginMainWaiting(for: secondPeer, bindHost: .ipv4(.loopback))
+            guard let mainPort = second.mainSnapshot?.listeningPort else { throw AppActionError.sessionUnavailable }
+            first.mainHost = "127.0.0.1"; first.mainRemotePort = String(mainPort)
+            await first.beginMainConnecting(to: firstPeer)
+            try await waitForPairing { first.mainActive && second.mainActive }
+            report["mutualMainReadyInApp"] = first.mainSnapshot?.binding != nil && first.mainSnapshot?.binding == second.mainSnapshot?.binding
+            if let evidenceDirectory {
+                firstWindow.window?.setContentSize(NSSize(width: 720, height: 800))
+                try await Task.sleep(for: .milliseconds(150))
+                try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("devices-connected.png"))
+            }
+            firstWindow.close()
+            try await Task.sleep(for: .milliseconds(100))
+            report["activeSessionSurvivesWindowClose"] = first.mainActive && second.mainActive
+            firstWindow.present()
             if let saved = first.peers.first { await first.forget(saved) }
+            report["localUnpairStopsMain"] = !first.mainActive && first.mainSnapshot?.phase == .closed
+            try await waitForPairing { !second.mainActive && second.mainSnapshot?.phase == .closed }
+            report["remoteEOFStopsMain"] = !second.mainActive && second.mainSnapshot?.phase == .closed
             report["localForgetPersisted"] = try await PeerTrustAdministration.list(directory: first.directory).isEmpty
             report["remoteTrustNotSilentlyRemoved"] = try await PeerTrustAdministration.list(directory: second.directory).count == 1
             await first.beginAccepting(bindHost: .ipv4(.loopback))
@@ -230,7 +249,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["closedWindowStopsPairing"] = !first.hasAttempt && first.port == nil
             let diagnostic = first.diagnostics()
             report["diagnosticsOmitIdentity"] = !diagnostic.contains(first.localFingerprint) && !diagnostic.contains(second.localFingerprint)
-            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity"]
+            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
         } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
         await first.close(); await second.close(); await earlyClose.close()

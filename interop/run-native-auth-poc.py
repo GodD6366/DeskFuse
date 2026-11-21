@@ -179,9 +179,10 @@ def main() -> int:
                 assert all(pairing_ui[key] is True for key in ["passed", "preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer",
                                                               "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded",
                                                               "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening",
-                                                              "closedWindowStopsPairing", "diagnosticsOmitIdentity"])
+                                                              "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp",
+                                                              "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain"])
                 assert all(pairing_ui[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "realOutOfBandUserVerification"])
-                for image in ["pairing-awaiting.png", "pairing-mismatch.png", "pairing-saved.png"]:
+                for image in ["pairing-awaiting.png", "pairing-mismatch.png", "pairing-saved.png", "devices-connected.png"]:
                     assert (output / image).stat().st_size > 1000
             if args.input_delivery:
                 run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--input-delivery-check"], "input-delivery-report.json", "input-delivery-runtime.log")
@@ -210,7 +211,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 147 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 153 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -229,6 +230,7 @@ def main() -> int:
             "tcp_mutual_ready_and_control_exercised": args.control,
             "tcp_pairing_and_new_pinned_complete_exercised": args.pairing,
             "native_pairing_UI_exercised": args.pairing_ui,
+            "native_app_trusted_main_exercised": args.pairing_ui,
             "named_pasteboard_provider_exercised": args.clipboard,
             "persistent_history_exercised": args.history,
             "native_development_app_exercised": args.app,
