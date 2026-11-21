@@ -20,6 +20,7 @@ def main() -> int:
     parser.add_argument("--tcp-mux", action="store_true", help="also verify real TLS multiplexing, flow control, cancellation and FIN")
     parser.add_argument("--control", action="store_true", help="also verify bounded Control messages, mutual Ready, heartbeat and rejection on real TCP mTLS")
     parser.add_argument("--pairing", action="store_true", help="also verify real restricted pairing, local confirmations, NEW pinned Complete, durable trust and NEW mutual main Ready")
+    parser.add_argument("--pairing-ui", action="store_true", help="with --app, verify the native devices/fingerprint window and explicit local unpair over loopback")
     parser.add_argument("--input-platform", action="store_true", help="also construct real CGEvents on the dedicated input thread; no posting or capture")
     parser.add_argument("--input-delivery", action="store_true", help="with --app, post marked keyboard events ONLY to the same test App process and observe its local queue")
     parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
@@ -31,6 +32,8 @@ def main() -> int:
         parser.error("--resources requires --app")
     if args.input_delivery and not args.app:
         parser.error("--input-delivery requires --app")
+    if args.pairing_ui and not args.app:
+        parser.error("--pairing-ui requires --app")
     stamp = datetime.now(timezone.utc)
     output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -169,6 +172,17 @@ def main() -> int:
             assert "Vision.framework" in (output / "ocr-worker-linked-libraries.txt").read_text()
             for image in ["history-light.png", "history-dark-narrow.png", "history-error.png", "history-ocr.png"]:
                 assert (output / image).stat().st_size > 1000
+            if args.pairing_ui:
+                run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--pairing-ui-check", "--evidence-directory", str(output)],
+                    "pairing-ui-report.json", "pairing-ui-runtime.log")
+                pairing_ui = json.loads((output / "pairing-ui-report.json").read_text())
+                assert all(pairing_ui[key] is True for key in ["passed", "preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer",
+                                                              "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded",
+                                                              "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening",
+                                                              "closedWindowStopsPairing", "diagnosticsOmitIdentity"])
+                assert all(pairing_ui[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "realOutOfBandUserVerification"])
+                for image in ["pairing-awaiting.png", "pairing-mismatch.png", "pairing-saved.png"]:
+                    assert (output / image).stat().st_size > 1000
             if args.input_delivery:
                 run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--input-delivery-check"], "input-delivery-report.json", "input-delivery-runtime.log")
                 delivery = json.loads((output / "input-delivery-report.json").read_text())
@@ -196,7 +210,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 147 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -214,6 +228,7 @@ def main() -> int:
             "tcp_multiplexing_exercised": args.tcp_mux,
             "tcp_mutual_ready_and_control_exercised": args.control,
             "tcp_pairing_and_new_pinned_complete_exercised": args.pairing,
+            "native_pairing_UI_exercised": args.pairing_ui,
             "named_pasteboard_provider_exercised": args.clipboard,
             "persistent_history_exercised": args.history,
             "native_development_app_exercised": args.app,

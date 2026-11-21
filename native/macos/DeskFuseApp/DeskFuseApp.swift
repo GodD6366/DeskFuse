@@ -2,6 +2,7 @@ import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
+import Network
 import SwiftUI
 
 @MainActor
@@ -33,11 +34,12 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
 final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var controller: HistoryWindowController?
+    private var devicesController: DevicesWindowController?
     private var runtime: AppRuntime!
     private var selfChecking = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check") || CommandLine.arguments.contains("--input-delivery-check")
+        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check") || CommandLine.arguments.contains("--input-delivery-check") || CommandLine.arguments.contains("--pairing-ui-check")
         let directory: URL
         let board: NSPasteboard
         if selfChecking {
@@ -52,7 +54,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         installMenus()
         runtime.start()
         showHistory()
-        if CommandLine.arguments.contains("--input-delivery-check") { Task { await inputDeliveryCheck() } }
+        if CommandLine.arguments.contains("--pairing-ui-check") { Task { await pairingUICheck() } }
+        else if CommandLine.arguments.contains("--input-delivery-check") { Task { await inputDeliveryCheck() } }
         else if CommandLine.arguments.contains("--resource-check") { Task { await resourceCheck() } }
         else if selfChecking { Task { await selfCheck() } }
     }
@@ -64,6 +67,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let history = NSMenuItem(title: "剪贴板历史", action: #selector(showHistory), keyEquivalent: "1")
         history.target = self
         appMenu.addItem(history)
+        let devices = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "2")
+        devices.target = self
+        appMenu.addItem(devices)
         appMenu.addItem(withTitle: "隐藏 DeskFuse Native Dev", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 DeskFuse Native Dev", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -83,6 +89,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let open = NSMenuItem(title: "剪贴板历史…", action: #selector(showHistory), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
+        let devicesMenu = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "")
+        devicesMenu.target = self
+        menu.addItem(devicesMenu)
         let capture = NSMenuItem(title: "记录当前剪贴板", action: #selector(captureCurrent), keyEquivalent: "")
         capture.target = self
         menu.addItem(capture)
@@ -104,6 +113,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         controller?.present()
     }
     @objc private func captureCurrent() { showHistory(); Task { await controller?.model.capture() } }
+    @objc private func showDevices() {
+        guard runtime.isReady else { showHistory(); return }
+        if devicesController == nil {
+            let next = DevicesWindowController(model: runtime.devicesModel())
+            next.didClose = { [weak self] in self?.devicesController = nil }
+            devicesController = next
+        }
+        devicesController?.present()
+    }
     @objc private func feedback() { HistoryView.feedback() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -111,6 +129,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         Task {
             do { try await runtime.close(); sender.reply(toApplicationShouldTerminate: true) }
             catch {
+                devicesController?.close(); devicesController = nil
                 showHistory()
                 controller?.model.error = "退出前未能物化剪贴板内容，已保留窗口。请重试退出或复制诊断后反馈。"
                 sender.reply(toApplicationShouldTerminate: false)
@@ -141,6 +160,104 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             FileHandle.standardOutput.write(json); FileHandle.standardOutput.write(Data([10]))
         }
         exit(report["passed"] as? Bool == true ? 0 : 1)
+    }
+
+    private func pairingUICheck() async {
+        var report: [String: Any] = ["scope": "native-pairing-ui-loopback", "usedGeneralPasteboard": false,
+                                     "usedV1Data": false, "keychainWritten": false, "realOutOfBandUserVerification": false]
+        let first = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-first"), ephemeral: true)
+        let second = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-second"), ephemeral: true)
+        let earlyClose = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-early-close"), ephemeral: true)
+        let firstWindow = DevicesWindowController(model: first)
+        let secondWindow = DevicesWindowController(model: second)
+        do {
+            await earlyClose.start()
+            let preparing = Task { await earlyClose.beginAccepting(bindHost: .ipv4(.loopback)) }
+            await Task.yield()
+            await earlyClose.close()
+            await preparing.value
+            report["preparationSettledOnClose"] = !earlyClose.hasAttempt && earlyClose.port == nil && !earlyClose.busy
+            await first.start(); await second.start()
+            guard !first.localFingerprint.isEmpty, !second.localFingerprint.isEmpty else { throw AppActionError.sessionUnavailable }
+            firstWindow.present(); secondWindow.present()
+            await second.beginAccepting(bindHost: .ipv4(.loopback))
+            guard let port = second.port else { throw AppActionError.sessionUnavailable }
+            first.host = "127.0.0.1"; first.remotePort = String(port)
+            await first.beginConnecting()
+            try await waitForPairing { first.snapshot?.phase == .peerObserved && second.snapshot?.phase == .peerObserved }
+            let evidenceDirectory = CommandLine.arguments.firstIndex(of: "--evidence-directory").flatMap { index in
+                index + 1 < CommandLine.arguments.count ? URL(fileURLWithPath: CommandLine.arguments[index + 1]) : nil
+            }
+            if let evidenceDirectory {
+                try FileManager.default.createDirectory(at: evidenceDirectory, withIntermediateDirectories: true)
+                try await Task.sleep(for: .milliseconds(150))
+                try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-awaiting.png"))
+            }
+            first.fingerprintInput = first.localFingerprint
+            first.verifyLocally()
+            try await waitForPairing { first.error != nil }
+            report["mismatchVisibleAndNoTrust"] = first.peers.isEmpty && first.snapshot?.localVerified == false
+            if let evidenceDirectory {
+                try await Task.sleep(for: .milliseconds(200))
+                report["mismatchSurvivesTimer"] = first.error != nil
+                firstWindow.window?.appearance = NSAppearance(named: .darkAqua)
+                firstWindow.window?.setContentSize(NSSize(width: 640, height: 500))
+                try await Task.sleep(for: .milliseconds(150))
+                try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-mismatch.png"))
+                firstWindow.window?.appearance = NSAppearance(named: .aqua)
+                firstWindow.window?.setContentSize(NSSize(width: 720, height: 700))
+            } else {
+                try await Task.sleep(for: .milliseconds(200))
+                report["mismatchSurvivesTimer"] = first.error != nil
+            }
+            first.fingerprintInput = second.localFingerprint; first.verifyLocally()
+            try await waitForPairing { first.snapshot?.localVerified == true && second.snapshot?.peerConfirmed == true }
+            report["oneLocalConfirmationDoesNotPairPeer"] = second.snapshot?.localVerified == false && second.peers.isEmpty
+            second.fingerprintInput = first.localFingerprint; second.verifyLocally()
+            try await waitForPairing { first.localTrustCommitted && second.localTrustCommitted && first.peers.count == 1 && second.peers.count == 1 }
+            report["bothSaved"] = first.peers[0].pairingContextID == second.peers[0].pairingContextID
+            if let evidenceDirectory { try await Task.sleep(for: .milliseconds(150)); try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-saved.png")) }
+            await first.stopPairing(); await second.stopPairing()
+            let reloaded = try await PeerTrustAdministration.list(directory: first.directory)
+            report["trustReloaded"] = reloaded.count == 1
+            if let saved = first.peers.first { await first.forget(saved) }
+            report["localForgetPersisted"] = try await PeerTrustAdministration.list(directory: first.directory).isEmpty
+            report["remoteTrustNotSilentlyRemoved"] = try await PeerTrustAdministration.list(directory: second.directory).count == 1
+            await first.beginAccepting(bindHost: .ipv4(.loopback))
+            report["windowWasListening"] = first.port != nil
+            firstWindow.close()
+            await first.stopPairing()
+            report["closedWindowStopsPairing"] = !first.hasAttempt && first.port == nil
+            let diagnostic = first.diagnostics()
+            report["diagnosticsOmitIdentity"] = !diagnostic.contains(first.localFingerprint) && !diagnostic.contains(second.localFingerprint)
+            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity"]
+            report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
+        } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
+        await first.close(); await second.close(); await earlyClose.close()
+        firstWindow.close(); secondWindow.close()
+        try? await runtime.close()
+        runtime.board.releaseGlobally()
+        try? FileManager.default.removeItem(at: runtime.directory)
+        try? FileManager.default.removeItem(at: first.directory)
+        try? FileManager.default.removeItem(at: second.directory)
+        try? FileManager.default.removeItem(at: earlyClose.directory)
+        if let json = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            FileHandle.standardOutput.write(json); FileHandle.standardOutput.write(Data([10]))
+        }
+        exit(report["passed"] as? Bool == true ? 0 : 1)
+    }
+    private func waitForPairing(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        guard ready() else { throw AppActionError.sessionUnavailable }
+    }
+    private func snapshotWindow(_ controller: NSWindowController, at url: URL) throws {
+        guard let view = controller.window?.contentView else { throw AppActionError.sessionUnavailable }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw AppActionError.sessionUnavailable }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw AppActionError.sessionUnavailable }
+        try data.write(to: url)
     }
 
     private func selfCheck() async {

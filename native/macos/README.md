@@ -17,6 +17,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 # Explicit keyboard delivery to this test App process only; requires existing post-event permission.
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --input-platform --input-delivery --clipboard --history --app
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --pairing --input-platform --input-delivery --clipboard --history --app
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --pairing --pairing-ui --input-platform --input-delivery --clipboard --history --app
 # Resource baseline: two five-minute OCR recovery windows, isolated test data.
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --control --clipboard --history --app --resources
 ```
@@ -46,13 +47,19 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 `--input-delivery`另运行`--input-delivery-check`：固定向当前测试App的PID post带标记的键盘事件，在AppKit local monitor记录后消费，不进入文本框。检查主动断连、自然TTL、owner停止三条Shift/A释放路径；不发光标事件、不走全局HID、不设global monitor，不读取general pasteboard或写Keychain。只用既有post-event权限，缺少权限直接失败。当前进程回执不等于其他应用/真实硬件/双机投递验收。
 
+`Cmd-2`或菜单栏“设备与配对”打开原生窗口，首次读取同一开发Keychain身份，不在开窗时启动网络。点击等待才开最多120s TCP pair窗口，在对端手动输入本机LAN IP/该端口；也可本机输入对端地址/端口连接。双方在各自屏幕完整核对256位指纹后独立确认，才经新pinned连接Complete保存信任；窗口显示“本机已保存”，不会把它当在线或业务Ready。当前App尚未接main会话/剪贴板/输入业务，网络探针里的新main双Ready仍是独立验证。
+
+关设备窗口立即stop监听/连接，等待已开始的身份/会话准备收尾，防止关窗后才开始监听；App退出也等待清理。已保存信任位于独立开发目录的`Peers/trusted-peers.json`，只有显式“解除配对”确认后本地移除；它不删除对端记录。当前App活跃关联资源仅pairing channels，解除前均关闭；未来main/Bulk/输入接入后须扩展同一撤销路径。身份Keychain持久读取和真实人工OOB仍待验收。
+
+`--pairing-ui`另启动`--pairing-ui-check`，使用两套内存身份/临时私有目录和loopback，通过实际DevicesModel/窗口走完整核验动作，验证错误提示跨timer保持、单端Confirm不配对、双端保存/重读、本地forget与远端记录分离、关窗及准备中关闭回收，并生成浅色核验/深色窄窗错误/保存状态PNG。fixture自动提供已知指纹，不是人工带外核验或鼠标/键盘/VoiceOver验收；不点击写general pasteboard的诊断复制按钮。
+
 ## 当前代码
 
 - `DeskFuseCore/Input/`：接收端租约、绑定、累计位移/滚动、可靠屏障、最终快照和释放模型。
 - `InputExecutionThread`/`MacInputEventBuilder`/`MacCGEventSink`：专用线程+有界命令/遥测队列、单调timer、溢出/失败的撤权和独立紧急释放；物理HID映射、真实CGEvent批次构造、modifier/拖动/滚动精度。默认probe不post，实际OSsink尚未接App或网络，详见 [INPUT_PLATFORM_POC.md](INPUT_PLATFORM_POC.md)。
 - `DeskFuseCore/Identity/`：Security.framework 软件 P-256、短期自签证书、标准 SPKI SHA-256、完整指纹与证书有效性/自签名校验；另提供 v2 专用 Keychain tag 的加载入口，持久 Keychain 路径尚待 App 内实测。
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
-- `PairingSession`/`NativePairingNode`/`NativePairingChannel`：本地窗口、受限消息、当前socket身份绑定、FIFO本地核验/网络事件、独占trust写者、新pinned连接Complete实际写回执、事务化提交、取消/期限/资源回收。真实探针继续新建main连接双Ready；仍未接完整原生配对UI，见 [PAIRING_POC.md](PAIRING_POC.md)。
+- `PairingSession`/`NativePairingNode`/`NativePairingChannel`：本地窗口、受限消息、当前socket身份绑定、FIFO本地核验/网络事件、独占trust写者、新pinned连接Complete实际写回执、事务化提交、取消/期限/资源回收。DevicesModel/View已接原生核验/信任列表/本地forget；main双Ready仍由独立网络探针验证，见 [PAIRING_POC.md](PAIRING_POC.md)。
 - `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
 - `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。当前接收已准备的 <=8MiB 内容，流式大对象与总磁盘预算尚待接入。
 - `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、受控OCR worker client、收藏分页和恢复文案；`DeskFuseOCR/`/`DeskFuseOCRWorker/`仅负责单张本地识别；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。

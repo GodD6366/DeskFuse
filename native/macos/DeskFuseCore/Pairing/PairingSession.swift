@@ -224,7 +224,7 @@ public actor PairingSession {
         return [.completed(record)]
     }
     private func perform(_ action: () throws -> [PairingEffect]) -> PairingUpdate {
-        do { failure = nil; return update(try action()) }
+        do { return update(try action()) }
         catch { return fail(error) }
     }
     private func fail(_ error: any Error, suffix: String? = nil) -> PairingUpdate {
@@ -237,7 +237,7 @@ public actor PairingSession {
 
 /// Do not let two process-local actors commit stale snapshots to one trust file.
 /// Read-only PeerTrustStore inspection remains available for diagnostics/tests.
-private final class PairingDirectoryLease {
+final class PairingDirectoryLease {
     private var descriptor: Int32
     init(directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])

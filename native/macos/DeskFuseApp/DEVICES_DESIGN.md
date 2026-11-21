@@ -1,0 +1,36 @@
+# Native devices and pairing window
+
+This follows the existing AppKit/SwiftUI direction, not a new visual style.
+The user opens Devices with Command-2 or the menu bar, chooses waiting or a
+manual host/port, then verifies the full peer fingerprint through its trusted
+screen. Nothing listens merely because the history app or device window opened.
+
+The local fingerprint is always visible. The observed peer fingerprint is
+labelled as this connection's fingerprint; the explanation requires an
+independent full 256-bit comparison, not a network value copied back to itself.
+Fingerprints use system monospaced text and normal native selection. Input
+accepts grouped hex; mismatch is inline beside verification and remains visible
+across timer ticks until the local value is successfully verified.
+
+Window minimum is 640×500. Content scrolls with native controls; long fingerprints
+wrap by groups rather than truncating identity. Semantic colors and native
+system Chinese typography follow the history window. No custom theme, motion,
+fake connection indicator or unsupported input/data action is shown.
+
+The persistent list means trust is saved locally. It does not say a device is
+online or a session is Ready. Local completion explicitly requires completion
+on the peer; main session authorization stays separate. Unpair is a clearly
+labelled local action with a native confirmation; it closes this owner's peer
+resources first, then performs an exclusive durable local removal. It never
+claims to delete the other computer's trust record.
+
+Closing this window immediately stops pairing listeners/channels and then awaits
+the state owner's cleanup. Pending preparation is fenced so it cannot start
+listening after close. Exiting the App also awaits identity/preparation cleanup.
+No Keychain operation or trust fsync runs synchronously in a UI callback.
+
+Diagnostics/feedback are reachable from every state, and technical errors stay
+in bounded diagnostic text. Diagnostics omit full identities, entered
+fingerprints, context nonces and clipboard content. Programmatic self-checks
+may exercise local actions with known fixture identities; those are not human
+out-of-band verification, pointer/keyboard or VoiceOver acceptance.

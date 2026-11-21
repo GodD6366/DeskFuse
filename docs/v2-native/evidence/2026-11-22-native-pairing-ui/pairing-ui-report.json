@@ -1,0 +1,19 @@
+{
+  "bothSaved" : true,
+  "closedWindowStopsPairing" : true,
+  "diagnosticsOmitIdentity" : true,
+  "keychainWritten" : false,
+  "localForgetPersisted" : true,
+  "mismatchSurvivesTimer" : true,
+  "mismatchVisibleAndNoTrust" : true,
+  "oneLocalConfirmationDoesNotPairPeer" : true,
+  "passed" : true,
+  "preparationSettledOnClose" : true,
+  "realOutOfBandUserVerification" : false,
+  "remoteTrustNotSilentlyRemoved" : true,
+  "scope" : "native-pairing-ui-loopback",
+  "trustReloaded" : true,
+  "usedGeneralPasteboard" : false,
+  "usedV1Data" : false,
+  "windowWasListening" : true
+}
