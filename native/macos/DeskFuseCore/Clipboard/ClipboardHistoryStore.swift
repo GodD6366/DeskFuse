@@ -34,6 +34,7 @@ public struct HistoryEntry: Sendable {
     public let availability: HistoryAvailability
     public let lastUsedMilliseconds: Int64
     public let formats: [String]
+    public let recognizedPreview: String?
 }
 public struct HistoryStatistics: Codable, Sendable {
     public let entries: Int
@@ -41,6 +42,15 @@ public struct HistoryStatistics: Codable, Sendable {
     public let blobs: Int
     public let localBytes: Int
     public let protectedReferences: Int
+}
+public struct HistoryRecognizedText: Equatable, Sendable {
+    public static let maximumUTF8Bytes = 64 * 1024
+    public let imageSHA256: Data
+    public let text: String
+    public let truncated: Bool
+    public init(imageSHA256: Data, text: String, truncated: Bool) {
+        self.imageSHA256 = imageSHA256; self.text = text; self.truncated = truncated
+    }
 }
 public struct HistoryDiagnostics: Codable, Sendable {
     public let sqliteVersion: String
@@ -184,17 +194,39 @@ public actor ClipboardHistoryStore {
             rows = try db.rows("SELECT * FROM history \(favoritesOnly ? "WHERE favorite=1" : "") ORDER BY last_used DESC,id LIMIT ? OFFSET ?", [.integer(Int64(limit)), .integer(Int64(offset))])
         } else if query.count >= 3 {
             let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            rows = try db.rows("SELECT h.* FROM history h JOIN history_fts f ON f.id=h.id WHERE history_fts MATCH ? \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text(phrase), .integer(Int64(limit)), .integer(Int64(offset))])
+            rows = try db.rows("SELECT h.* FROM history h WHERE h.id IN (SELECT id FROM history_fts WHERE history_fts MATCH ? UNION SELECT id FROM history_ocr_fts WHERE history_ocr_fts MATCH ?) \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text(phrase), .text(phrase), .integer(Int64(limit)), .integer(Int64(offset))])
         } else {
             let escaped = query.replacingOccurrences(of: "!", with: "!!").replacingOccurrences(of: "%", with: "!%").replacingOccurrences(of: "_", with: "!_")
-            rows = try db.rows("SELECT * FROM history WHERE preview LIKE ? ESCAPE '!' \(favoritesOnly ? "AND favorite=1" : "") ORDER BY last_used DESC,id LIMIT ? OFFSET ?", [.text("%" + escaped + "%"), .integer(Int64(limit)), .integer(Int64(offset))])
+            rows = try db.rows("SELECT h.* FROM history h LEFT JOIN history_ocr o ON o.history_id=h.id WHERE (h.preview LIKE ? ESCAPE '!' OR o.text LIKE ? ESCAPE '!') \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text("%" + escaped + "%"), .text("%" + escaped + "%"), .integer(Int64(limit)), .integer(Int64(offset))])
         }
         return try rows.map { row in
             guard let text = row["id"]?.text, let id = UUID(uuidString: text) else { throw HistoryError.invalidData }
             return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", favorite: row["favorite"]?.int == 1,
                                 offlineFavorite: row["offline_favorite"]?.int == 1, availability: try availability(text),
                                 lastUsedMilliseconds: row["last_used"]?.int ?? 0,
-                                formats: try db.rows("SELECT DISTINCT r.type FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=? ORDER BY r.type", [.text(text)]).compactMap { $0["type"]?.text })
+                                formats: try db.rows("SELECT DISTINCT r.type FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=? ORDER BY r.type", [.text(text)]).compactMap { $0["type"]?.text },
+                                recognizedPreview: try db.rows("SELECT substr(text,1,120) AS preview FROM history_ocr WHERE history_id=?", [.text(text)]).first?["preview"]?.text)
+        }
+    }
+
+    public func recognizedText(_ id: UUID) throws -> HistoryRecognizedText? {
+        try requireHistory(id)
+        guard let row = try db.rows("SELECT image_hash,text,truncated FROM history_ocr WHERE history_id=?", [.text(id.uuidString)]).first,
+              let hash = row["image_hash"]?.bytes, let text = row["text"]?.text else { return nil }
+        return HistoryRecognizedText(imageSHA256: hash, text: text, truncated: row["truncated"]?.int == 1)
+    }
+
+    /// Local derived metadata only. Does not mutate an Offer, Blob or original
+    /// text index. Image identity/local availability are rechecked on commit.
+    public func recordRecognizedText(_ result: HistoryRecognizedText, for id: UUID) throws {
+        try requireHistory(id)
+        guard result.imageSHA256.count == 32, result.text.utf8.count <= HistoryRecognizedText.maximumUTF8Bytes else { throw HistoryError.invalidData }
+        guard try db.scalar("SELECT COUNT(*) FROM representations r JOIN offers o ON o.id=r.offer_id JOIN blobs b ON b.hash=r.hash WHERE o.history_id=? AND r.hash=? AND r.type IN ('public.png','public.tiff')", [.text(id.uuidString), .text(result.imageSHA256.hex)]) > 0 else { throw HistoryError.referenceOnly }
+        try db.transaction {
+            try db.execute("INSERT INTO history_ocr(history_id,image_hash,text,truncated) VALUES(?,?,?,?) ON CONFLICT(history_id) DO UPDATE SET image_hash=excluded.image_hash,text=excluded.text,truncated=excluded.truncated", [.text(id.uuidString), .blob(result.imageSHA256), .text(result.text), .integer(result.truncated ? 1 : 0)])
+            guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
+            try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id.uuidString)])
+            try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [.text(id.uuidString), .text(result.text)])
         }
     }
 
@@ -424,6 +456,7 @@ public actor ClipboardHistoryStore {
         }
     }
     private func delete(_ id: String) throws {
+        try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id)])
         try db.execute("DELETE FROM history_fts WHERE id=?", [.text(id)])
         try db.execute("DELETE FROM history WHERE id=?", [.text(id)])
     }
@@ -457,7 +490,7 @@ public actor ClipboardHistoryStore {
     }
     private static func schema(_ db: HistorySQLite) throws {
         let version = try db.scalar("PRAGMA user_version")
-        guard version == 0 || version == 1 else { throw HistoryError.invalidData }
+        guard (0...2).contains(version) else { throw HistoryError.invalidData }
         try db.transaction {
             try db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,content_hash TEXT UNIQUE NOT NULL,last_used INTEGER NOT NULL,preview TEXT NOT NULL,favorite INTEGER NOT NULL,offline_favorite INTEGER NOT NULL)")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
@@ -468,7 +501,9 @@ public actor ClipboardHistoryStore {
             try db.execute("CREATE INDEX IF NOT EXISTS offers_history ON offers(history_id)")
             try db.execute("CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY,size INTEGER NOT NULL,inline_data BLOB)")
             try db.execute("CREATE TABLE IF NOT EXISTS protections(token TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,kind TEXT NOT NULL)")
-            try db.execute("PRAGMA user_version=1")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_ocr(history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,image_hash BLOB NOT NULL,text TEXT NOT NULL,truncated INTEGER NOT NULL)")
+            try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_ocr_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
+            try db.execute("PRAGMA user_version=2")
         }
     }
 }

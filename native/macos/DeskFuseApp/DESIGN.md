@@ -22,6 +22,14 @@ with explicit paging rather than filtering only the first loaded page. Search
 results remain while refreshing; initial load, empty results, missing content,
 errors, recovery and transient success are distinct states.
 
+Local images expose an explicit Recognize Text action below the main copy/favorite
+row, so the minimum-width toolbar stays readable. OCR text appears beneath the
+image with its own Copy Text action; normal Copy still copies original formats.
+Search can find derived text without changing the immutable source clipboard.
+Recognition progress, no text, partial text and failures remain visible; no
+background scan starts from window creation or selection alone. Image symbols
+keep recognized-text list titles distinguishable from plain-text history.
+
 Window content minimum is 720×480pt, tested at 960×640 and 720×500 in both native
 appearances. Keyboard focus starts in search, native selection/copy/paste works,
 and Shift-Command-C invokes the history Copy action. High-frequency selection

@@ -6,6 +6,7 @@ public struct HistoryDetail: Sendable {
     public let prepared: PreparedClipboard
     public let text: String?
     public let thumbnail: Data?
+    public let recognized: HistoryRecognizedText?
 }
 
 /// App-owned session persists independently of windows; the history window can
@@ -13,6 +14,9 @@ public struct HistoryDetail: Sendable {
 public actor HistorySession {
     private let store: ClipboardHistoryStore
     private let captureService = LocalClipboardCapture()
+    private let textRecognizer = LocalImageTextRecognizer()
+    private var recognizing = false
+    private var closed = false
     public let source: DeviceID
 
     private init(store: ClipboardHistoryStore, source: DeviceID) { self.store = store; self.source = source }
@@ -54,20 +58,38 @@ public actor HistorySession {
                 }
             }
         }
-        return HistoryDetail(prepared: prepared, text: text, thumbnail: thumbnail)
+        return HistoryDetail(prepared: prepared, text: text, thumbnail: thumbnail, recognized: try await store.recognizedText(id))
+    }
+    public func recognizeText(_ id: UUID) async throws -> HistoryRecognizedText {
+        guard !closed else { throw LocalOCRError.unavailable }
+        guard !recognizing else { throw LocalOCRError.busy }
+        recognizing = true
+        defer { recognizing = false }
+        let prepared = try await store.prepare(id)
+        guard let type = ["public.png", "public.tiff"].first(where: { prepared.cachedBytes[$0] != nil }),
+              let bytes = prepared.cachedBytes[type],
+              let representation = prepared.offer.representations.first(where: { $0.type == type }) else { throw LocalOCRError.unsupported }
+        if let cached = try await store.recognizedText(id), cached.imageSHA256 == representation.sha256 { return cached }
+        let result = try await textRecognizer.recognize(bytes)
+        try Task.checkCancellation()
+        guard !closed else { throw LocalOCRError.unavailable }
+        let recognized = HistoryRecognizedText(imageSHA256: representation.sha256, text: result.text, truncated: result.truncated)
+        try await store.recordRecognizedText(recognized, for: id)
+        return recognized
     }
     public func favorite(_ id: UUID, mode: HistoryFavorite) async throws { try await store.favorite(id, mode: mode) }
     public func protect(_ id: UUID) async throws -> UUID { try await store.protectCurrent(id) }
     public func release(_ token: UUID) async throws { try await store.releaseProtection(token) }
     public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
     public func statistics() async throws -> HistoryStatistics { try await store.statistics() }
-    public func close() async throws { try await store.close() }
+    public func close() async throws { closed = true; try await store.close() }
 }
 
 public enum HistoryPresentation {
     public static func title(_ entry: HistoryEntry) -> String {
         let text = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         if !text.isEmpty { return String(text.prefix(120)) }
+        if let recognized = entry.recognizedPreview, !recognized.isEmpty { return recognized }
         if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") { return "图片" }
         if entry.formats.contains("public.rtf") || entry.formats.contains("public.html") { return "富文本" }
         return "无文本预览"
@@ -76,6 +98,15 @@ public enum HistoryPresentation {
         switch value { case .local: "本机可用"; case .partial: "部分内容未下载"; case .referenceOnly: "尚未下载" }
     }
     public static func recovery(_ error: any Error) -> String {
+        if let error = error as? LocalOCRError {
+            switch error {
+            case .unsupported: return "这条历史不包含本机图片。请先准备图片内容。"
+            case .invalidImage: return "图片无法解码，未识别文字。请重新获取原图片。"
+            case .imageTooLarge: return "图片像素超过当前识别上限。请缩小图片后重试。"
+            case .busy: return "正在识别另一张图片，请完成后再试。"
+            case .unavailable: return "历史会话已经关闭。重新打开开发 App 后再试。"
+            }
+        }
         if let error = error as? ClipboardCaptureError {
             switch error {
             case .empty: return "剪贴板为空。复制一些文字或图片后再试。"
@@ -94,6 +125,7 @@ public enum HistoryPresentation {
             case .missingBlob, .referenceOnly: return "内容尚未保存在本机。跨设备下载接通后可重新下载；引用仍保留。"
             case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
             case .alreadyOpen: return "这份历史库正由另一个实例使用。退出另一个开发版实例后重试。"
+            case .derivedTextCapacity: return "图片文字存储已达到当前上限。清理不再需要的历史后再试。"
             default: return "历史库操作失败。请重试；仍失败时可复制诊断并反馈。"
             }
         }

@@ -37,7 +37,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var selfChecking = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        selfChecking = CommandLine.arguments.contains("--self-check")
+        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check")
         let directory: URL
         let board: NSPasteboard
         if selfChecking {
@@ -52,7 +52,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         installMenus()
         runtime.start()
         showHistory()
-        if selfChecking { Task { await selfCheck() } }
+        if CommandLine.arguments.contains("--resource-check") { Task { await resourceCheck() } }
+        else if selfChecking { Task { await selfCheck() } }
     }
 
     private func installMenus() {
@@ -162,6 +163,18 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             runtime.board.clearContents()
             runtime.board.setData(imageBytes, forType: .tiff)
             let imageID = try await runtime.capture()
+            runtime.board.clearContents()
+            let ocrImageBytes = try textImageFixture()
+            runtime.board.setData(ocrImageBytes, forType: .png)
+            let ocrID = try await runtime.capture()
+            await controller.model.refresh(select: ocrID)
+            await controller.model.loadDetail()
+            await controller.model.recognizeText()
+            report["ocrTextRecognized"] = controller.model.detail?.recognized?.text.contains("7429") == true
+            report["ocrSearchFindsImage"] = try await session.rows(query: "7429", favorites: false).map(\.id) == [ocrID]
+            report["ocrPreservedImage"] = try await session.detail(ocrID).prepared.cachedBytes["public.png"] == ocrImageBytes
+            await controller.model.copyRecognizedText()
+            report["copiedOCRText"] = runtime.board.string(forType: .string) == controller.model.detail?.recognized?.text
             report["step"] = "history-actions"
             await controller.model.refresh(select: id)
             await controller.model.loadDetail()
@@ -189,6 +202,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 try await Task.sleep(for: .milliseconds(250))
                 report["imageThumbnailLoaded"] = controller.model.thumbnail != nil
                 try snapshot(controller, at: directory.appendingPathComponent("history-dark-narrow.png"))
+                controller.model.selection = ocrID
+                await controller.model.loadDetail()
+                try await Task.sleep(for: .milliseconds(250))
+                try snapshot(controller, at: directory.appendingPathComponent("history-ocr.png"))
                 controller.model.error = "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
                 try await Task.sleep(for: .milliseconds(100))
                 try snapshot(controller, at: directory.appendingPathComponent("history-error.png"))
@@ -210,7 +227,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             try await runtime.copy(id) // Leave the new promise unread until close.
             try await runtime.close()
             report["materializedBeforeExit"] = runtime.board.string(forType: .string) == payload
-            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit"]
+            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
             report.removeValue(forKey: "step")
         } catch {
@@ -237,6 +254,110 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         view.cacheDisplay(in: view.bounds, to: bitmap)
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw AppActionError.sessionUnavailable }
         try data.write(to: url)
+    }
+
+    private func textImageFixture(label: String = "DeskFuse OCR 7429") throws -> Data {
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1000, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { throw LocalOCRError.invalidImage }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 1000, height: 200).fill()
+        (label as NSString).draw(at: NSPoint(x: 30, y: 65), withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 64, weight: .regular), .foregroundColor: NSColor.black])
+        NSGraphicsContext.restoreGraphicsState()
+        guard let bytes = bitmap.representation(using: .png, properties: [:]) else { throw LocalOCRError.invalidImage }
+        return bytes
+    }
+
+    private func closedWindowCycle() -> WeakHistoryWindow {
+        let next = HistoryWindowController(runtime: runtime)
+        let weakReferences = WeakHistoryWindow(next)
+        next.present()
+        next.close()
+        return weakReferences
+    }
+
+    private func resourceCheck() async {
+        let started = ContinuousClock.now
+        var samples: [NativeMemorySample] = []
+        var report: [String: Any] = ["scope": "single-host-native-app-resource-baseline", "usedGeneralPasteboard": false,
+                                     "keychainWritten": false, "usedV1Data": false, "network": "two-loopback-TCP-control-peers-in-same-process",
+                                     "sampleAPI": "task_info(TASK_VM_INFO): resident_size and phys_footprint", "ocrBatchImages": 5]
+        var network: ResourceNetwork?
+        func sample(_ name: String) throws {
+            samples.append(try NativeMemorySample.take(name, started: started))
+            FileHandle.standardError.write(Data("resource sample: \(name)\n".utf8))
+        }
+        do {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !runtime.isReady, runtime.startupError == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            guard runtime.isReady, let session = runtime.session else { throw AppActionError.sessionUnavailable }
+            let peers = try ResourceNetwork()
+            network = peers
+            try await peers.start()
+            try sample("initial-window-network-sqlite")
+            controller?.close()
+            controller = nil
+            try await Task.sleep(for: .seconds(30))
+            try sample("idle-window-closed-30s")
+            var weakWindows: [WeakHistoryWindow] = []
+            for _ in 0..<20 {
+                weakWindows.append(closedWindowCycle())
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try await Task.sleep(for: .seconds(1))
+            report["windowCycles"] = 20
+            report["windowObjectsReleased"] = weakWindows.allSatisfy(\.released)
+            try sample("after-20-window-cycles")
+            let firstStarted = ContinuousClock.now
+            runtime.board.clearContents()
+            runtime.board.setData(try textImageFixture(), forType: .png)
+            let firstID = try await runtime.capture()
+            let firstText = try await session.recognizeText(firstID)
+            report["firstOCRContainsExpectedText"] = firstText.text.contains("7429")
+            let firstDuration = firstStarted.duration(to: .now).components
+            report["firstOCRMilliseconds"] = firstDuration.seconds * 1000 + firstDuration.attoseconds / 1_000_000_000_000_000
+            try sample("after-first-ocr")
+            let firstEnd = ContinuousClock.now
+            for seconds in stride(from: 30, through: 300, by: 30) {
+                try await Task.sleep(until: firstEnd.advanced(by: .seconds(seconds)), clock: .continuous)
+                try sample("first-ocr-window-closed-\(seconds)s")
+            }
+            var recognized = 0
+            let batchStarted = ContinuousClock.now
+            for index in 0..<5 {
+                runtime.board.clearContents()
+                runtime.board.setData(try textImageFixture(label: "DeskFuse batch \(8100 + index)"), forType: .png)
+                let id = try await runtime.capture()
+                if try await session.recognizeText(id).text.contains(String(8100 + index)) { recognized += 1 }
+            }
+            report["batchRecognizedImages"] = recognized
+            let batchDuration = batchStarted.duration(to: .now).components
+            report["batchOCRMilliseconds"] = batchDuration.seconds * 1000 + batchDuration.attoseconds / 1_000_000_000_000_000
+            try sample("after-batch-ocr")
+            let batchEnd = ContinuousClock.now
+            for seconds in stride(from: 30, through: 300, by: 30) {
+                try await Task.sleep(until: batchEnd.advanced(by: .seconds(seconds)), clock: .continuous)
+                try sample("batch-ocr-window-closed-\(seconds)s")
+            }
+            report["networkStillActive"] = peers.isActive
+            report["networkPongs"] = peers.pongs
+            report["passed"] = weakWindows.allSatisfy(\.released) && recognized == 5 && firstText.text.contains("7429") && peers.isActive
+            // Measurements are facts; exceeding a candidate budget is recorded,
+            // not converted into passing performance acceptance.
+            report["candidateIdleRSSBytes"] = 30 * 1024 * 1024
+            report["idleRSSWithinCandidate"] = samples.first { $0.phase == "idle-window-closed-30s" }.map { $0.residentBytes <= 30 * 1024 * 1024 } ?? false
+            report["performanceAccepted"] = false
+        } catch { report["passed"] = false; report["error"] = String(describing: error) }
+        network?.stop()
+        try? await runtime.close()
+        runtime.board.releaseGlobally()
+        try? FileManager.default.removeItem(at: runtime.directory)
+        do {
+            report["samples"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(samples))
+            let json = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+            FileHandle.standardOutput.write(json); FileHandle.standardOutput.write(Data([10]))
+        } catch { }
+        exit(report["passed"] as? Bool == true ? 0 : 1)
     }
 }
 

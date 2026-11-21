@@ -84,6 +84,7 @@ struct HistoryView: View {
                     ForEach(model.rows, id: \.id) { entry in
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(alignment: .top) {
+                                if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") { Image(systemName: "photo").foregroundStyle(.secondary).accessibilityLabel("图片") }
                                 Text(HistoryPresentation.title(entry)).font(.system(size: 14)).lineLimit(3)
                                 Spacer(minLength: 4)
                                 if entry.favorite { Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("已收藏") }
@@ -130,6 +131,10 @@ struct HistoryView: View {
                         .disabled(entry.availability != .local)
                 }.disabled(model.actionBusy || model.loading)
                 Divider()
+                if (entry.formats.contains("public.png") || entry.formats.contains("public.tiff")), model.detail?.recognized == nil {
+                    Button(model.recognizingText ? "正在识别…" : "识别图片文字") { Task { await model.recognizeText() } }
+                        .disabled(model.actionBusy || entry.availability != .local || model.detail == nil)
+                }
                 if model.loadingDetail { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
                 else if let loaded = model.detail {
                     ScrollView {
@@ -138,6 +143,17 @@ struct HistoryView: View {
                                 Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 320).accessibilityLabel("历史图片预览")
                             }
                             if let text = loaded.text { Text(text).font(.system(size: 15)).lineSpacing(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            if let recognized = loaded.recognized {
+                                Divider()
+                                HStack {
+                                    Text("图片文字").font(.headline)
+                                    Spacer()
+                                    if !recognized.text.isEmpty { Button("复制文字") { Task { await model.copyRecognizedText() } }.disabled(model.actionBusy) }
+                                }
+                                if recognized.text.isEmpty { Text("没有识别到文字。").foregroundStyle(.secondary) }
+                                else { Text(recognized.text).font(.system(size: 15)).lineSpacing(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                                if recognized.truncated { Text("文字较多，当前仅保留部分识别结果。").font(.callout).foregroundStyle(.secondary) }
+                            }
                             if loaded.text == nil && model.thumbnail == nil {
                                 Text("富文本内容已保存在本机，可复制到支持的应用中查看。").foregroundStyle(.secondary)
                             }

@@ -81,6 +81,11 @@ final class AppRuntime: ObservableObject {
             catch { retiredProtections.insert(previousProtection) }
         }
     }
+    func copyRecognizedText(_ text: String) throws {
+        guard !stopping, isReady else { throw AppActionError.sessionUnavailable }
+        board.clearContents()
+        guard board.setString(text, forType: .string) else { throw ClipboardError.publicationFailed }
+    }
     func close() async throws {
         stopping = true
         // Quit can arrive before Keychain/SQLite opening has returned. Settle
@@ -146,6 +151,7 @@ final class HistoryModel: ObservableObject {
     @Published var loading = false
     @Published var loadingDetail = false
     @Published var actionBusy = false
+    @Published var recognizingText = false
     @Published var hasMore = false
     @Published var error: String?
     @Published var confirmation: String?
@@ -154,6 +160,7 @@ final class HistoryModel: ObservableObject {
     private var detailGeneration = 0
     private var pendingSelection: UUID?
     private var noticeTask: Task<Void, Never>?
+    private var released = false
     var selected: HistoryEntry? { rows.first { $0.id == selection } }
 
     init(runtime: AppRuntime) { self.runtime = runtime }
@@ -220,7 +227,24 @@ final class HistoryModel: ObservableObject {
         guard let selection, let session = runtime.session else { return }
         await action { try await session.favorite(selection, mode: mode); await self.refresh(select: selection) }
     }
+    func recognizeText() async {
+        guard let selection, let session = runtime.session else { return }
+        await action {
+            self.recognizingText = true
+            defer { self.recognizingText = false }
+            _ = try await session.recognizeText(selection)
+            guard !self.released else { return }
+            await self.refresh(select: selection)
+            await self.loadDetail()
+            self.showNotice("识别完成")
+        }
+    }
+    func copyRecognizedText() async {
+        guard let recognized = detail?.recognized, !recognized.text.isEmpty else { return }
+        await action { try self.runtime.copyRecognizedText(recognized.text); self.showNotice("已复制图片文字") }
+    }
     func releaseViews() {
+        released = true
         searchGeneration += 1
         detailGeneration += 1
         noticeTask?.cancel()

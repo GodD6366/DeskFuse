@@ -22,19 +22,22 @@ def main() -> int:
     parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
     parser.add_argument("--history", action="store_true", help="also verify WAL/FTS, 10000 history rows, 2000 PNGs, reopen and provider integration")
     parser.add_argument("--app", action="store_true", help="also build an isolated native development .app and verify its real UI/runtime")
+    parser.add_argument("--resources", action="store_true", help="with --app, measure actual idle/window/OCR RSS and physical footprint through two 5-minute recovery windows")
     args = parser.parse_args()
+    if args.resources and not args.app:
+        parser.error("--resources requires --app")
     stamp = datetime.now(timezone.utc)
     output = (args.output or ROOT / "artifacts/v2-native" / stamp.strftime("auth-%Y%m%dT%H%M%SZ")).resolve()
     output.mkdir(parents=True, exist_ok=False)
 
-    def run(command: list[str], log: str, stderr: str | None = None) -> None:
+    def run(command: list[str], log: str, stderr: str | None = None, timeout: int = 180) -> None:
         print(f"Running: {' '.join(command)}", flush=True)
         with (output / log).open("wb") as destination:
             if stderr:
                 with (output / stderr).open("wb") as errors:
-                    subprocess.run(command, cwd=ROOT, stdout=destination, stderr=errors, check=True, timeout=180)
+                    subprocess.run(command, cwd=ROOT, stdout=destination, stderr=errors, check=True, timeout=timeout)
             else:
-                subprocess.run(command, cwd=ROOT, stdout=destination, stderr=subprocess.STDOUT, check=True, timeout=180)
+                subprocess.run(command, cwd=ROOT, stdout=destination, stderr=subprocess.STDOUT, check=True, timeout=timeout)
 
     with (output / "environment.txt").open("w") as environment:
         environment.write(stamp.isoformat() + "\n")
@@ -132,15 +135,27 @@ def main() -> int:
             app_report = json.loads((output / "app-report.json").read_text())
             assert app_report["bundleID"] == "cc.godd.deskfuse.v2.development"
             assert all(app_report[key] is True for key in ["passed", "startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch",
-                                                          "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "imageThumbnailLoaded"])
+                                                          "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "imageThumbnailLoaded",
+                                                          "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText"])
             assert all(app_report[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "networkStarted"])
             assert "/usr/lib/libsqlite3.dylib" in (output / "app-linked-libraries.txt").read_text()
-            for image in ["history-light.png", "history-dark-narrow.png", "history-error.png"]:
+            for image in ["history-light.png", "history-dark-narrow.png", "history-error.png", "history-ocr.png"]:
                 assert (output / image).stat().st_size > 1000
+            if args.resources:
+                run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--resource-check"], "resource-report.json", "resource-runtime.log", timeout=780)
+                resources = json.loads((output / "resource-report.json").read_text())
+                assert resources["passed"] and resources["windowObjectsReleased"] and resources["networkStillActive"]
+                assert resources["windowCycles"] == 20 and resources["batchRecognizedImages"] == 5
+                assert resources["firstOCRContainsExpectedText"] and resources["networkPongs"] > 0
+                assert not resources["usedGeneralPasteboard"] and not resources["keychainWritten"] and not resources["usedV1Data"]
+                samples = {item["phase"]: item for item in resources["samples"]}
+                for name in ["idle-window-closed-30s", "first-ocr-window-closed-30s", "first-ocr-window-closed-300s",
+                             "batch-ocr-window-closed-30s", "batch-ocr-window-closed-300s"]:
+                    assert samples[name]["residentBytes"] > 0 and samples[name]["physicalFootprintBytes"] > 0
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 112 if args.control else 98 if args.app else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 117 if args.app else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -157,6 +172,7 @@ def main() -> int:
             "named_pasteboard_provider_exercised": args.clipboard,
             "persistent_history_exercised": args.history,
             "native_development_app_exercised": args.app,
+            "native_resource_baseline_measured": args.resources,
         }
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(f"Passed {test_count} tests, 6 input scenarios, 12 real loopback trials; channels={args.quic_channels}; app={args.app}. Evidence: {output}")
