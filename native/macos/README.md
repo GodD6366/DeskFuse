@@ -1,6 +1,6 @@
 # DeskFuse v2 macOS 开发入口
 
-当前为 **Phase 0A 身份/配对模型、原生网络与输入 PoC**，最低声明 macOS 15 / Swift 6；尚不是可安装客户端。包没有第三方依赖，不链接 v1 Rust、Go、WebView、FFI 或旧 App。v1 原目录、构建和发行入口保留。
+当前为 **Phase 0A 身份/配对模型、原生网络、输入与历史 App PoC**，最低声明 macOS 15 / Swift tools 6.2（Swift 6 语言模式，当前实测 Swift 6.4.2）。已有可运行的隔离开发 App，尚不能替换现用客户端。包没有第三方依赖，不链接 v1 Rust、Go、WebView、FFI 或旧 App。v1 原目录、构建和发行入口保留。
 
 ```bash
 swift test --package-path native/macos
@@ -11,9 +11,25 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard
 ./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history
+./interop/run-native-auth-poc.py --quic-channels --tcp-mux --clipboard --history --app
 ```
 
 第三条命令运行输入测试、release 模型 PoC；第四条另执行 TCP/QUIC 真实 loopback mTLS。系统/SDK/编译器、源码哈希、原始日志及 JSON 结果保存在 `artifacts/v2-native/`；可以传入新目录，已有证据不会被覆盖。两个入口均不读取真实输入、不发送 CGEvent、不请求辅助功能权限。网络 PoC 只在 loopback 临时端口监听，结束时关闭；使用内存软件密钥，不写用户 Keychain，也不操作已安装的 v1 App。
+
+## 原生开发 App
+
+```bash
+python3 interop/build-native-dev-app.py
+open "artifacts/v2-native/DeskFuse Native Dev.app"
+```
+
+此入口只构建独立 bundle `cc.godd.deskfuse.v2.development`，ad-hoc 签名，版本 `0.0.0`，不安装或发布。输出路径禁止 `/Applications`，既有 App 必须标识匹配且未运行才替换。普通启动使用 `~/Library/Application Support/DeskFuse-v2-Development` 和专用 Keychain tag `cc.godd.deskfuse.v2.development.identity`；不读取 v1 数据。真实持久 Keychain 路径仍待交互验收。
+
+菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录、网络或输入控制。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
+
+窗口关闭释放视图详情，历史会话与 provider 随 App 常驻；只监测剪贴板所有权变化以解除旧保护。退出等待正在进行的启动、物化未读 promise，然后关闭历史库；失败保留窗口并提供恢复入口。`Cmd-1` 打开历史、`Shift-Cmd-C` 复制历史选项、`Cmd-H` 隐藏 App，文本框沿用系统编辑菜单。
+
+`--app` 会构建真实 .app 并运行 `--self-check`：临时私有数据库、独立命名 pasteboard、内存身份，不写 Keychain、不读取 general pasteboard、不启动网络。检查手动记录/详情/收藏/复制、图片缩略图、窗口重建、退出物化和启动中退出；保存浅色、深色窄窗及错误恢复的原生渲染 PNG。此证据不替代手动键盘、VoiceOver、真实应用粘贴矩阵或资源基线。
 
 ## 当前代码
 
@@ -22,6 +38,7 @@ swift run --package-path native/macos --configuration release deskfuse-input-poc
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
 - `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
 - `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。当前接收已准备的 <=8MiB 内容，流式大对象与总磁盘预算尚待接入。
+- `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、收藏分页和恢复文案；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
 - `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
 - TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；其业务层仍需接入双 Ready/租约及消息路由。
 - `Tests/DeskFuseCoreTests/`：故障与边界测试。

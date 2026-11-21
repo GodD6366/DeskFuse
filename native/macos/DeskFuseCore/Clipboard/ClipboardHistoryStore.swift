@@ -33,6 +33,7 @@ public struct HistoryEntry: Sendable {
     public let offlineFavorite: Bool
     public let availability: HistoryAvailability
     public let lastUsedMilliseconds: Int64
+    public let formats: [String]
 }
 public struct HistoryStatistics: Codable, Sendable {
     public let entries: Int
@@ -176,23 +177,24 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    public func search(_ query: String = "", limit: Int = 100) throws -> [HistoryEntry] {
-        guard query.utf8.count <= 4096, (1...200).contains(limit) else { throw HistoryError.invalidData }
+    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0, favoritesOnly: Bool = false) throws -> [HistoryEntry] {
+        guard query.utf8.count <= 4096, (1...200).contains(limit), (0...100_000).contains(offset) else { throw HistoryError.invalidData }
         let rows: [[String: SQLiteValue]]
         if query.isEmpty {
-            rows = try db.rows("SELECT * FROM history ORDER BY last_used DESC,id LIMIT ?", [.integer(Int64(limit))])
+            rows = try db.rows("SELECT * FROM history \(favoritesOnly ? "WHERE favorite=1" : "") ORDER BY last_used DESC,id LIMIT ? OFFSET ?", [.integer(Int64(limit)), .integer(Int64(offset))])
         } else if query.count >= 3 {
             let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            rows = try db.rows("SELECT h.* FROM history h JOIN history_fts f ON f.id=h.id WHERE history_fts MATCH ? ORDER BY h.last_used DESC,h.id LIMIT ?", [.text(phrase), .integer(Int64(limit))])
+            rows = try db.rows("SELECT h.* FROM history h JOIN history_fts f ON f.id=h.id WHERE history_fts MATCH ? \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text(phrase), .integer(Int64(limit)), .integer(Int64(offset))])
         } else {
             let escaped = query.replacingOccurrences(of: "!", with: "!!").replacingOccurrences(of: "%", with: "!%").replacingOccurrences(of: "_", with: "!_")
-            rows = try db.rows("SELECT * FROM history WHERE preview LIKE ? ESCAPE '!' ORDER BY last_used DESC,id LIMIT ?", [.text("%" + escaped + "%"), .integer(Int64(limit))])
+            rows = try db.rows("SELECT * FROM history WHERE preview LIKE ? ESCAPE '!' \(favoritesOnly ? "AND favorite=1" : "") ORDER BY last_used DESC,id LIMIT ? OFFSET ?", [.text("%" + escaped + "%"), .integer(Int64(limit)), .integer(Int64(offset))])
         }
         return try rows.map { row in
             guard let text = row["id"]?.text, let id = UUID(uuidString: text) else { throw HistoryError.invalidData }
             return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", favorite: row["favorite"]?.int == 1,
                                 offlineFavorite: row["offline_favorite"]?.int == 1, availability: try availability(text),
-                                lastUsedMilliseconds: row["last_used"]?.int ?? 0)
+                                lastUsedMilliseconds: row["last_used"]?.int ?? 0,
+                                formats: try db.rows("SELECT DISTINCT r.type FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=? ORDER BY r.type", [.text(text)]).compactMap { $0["type"]?.text })
         }
     }
 
@@ -217,6 +219,24 @@ public actor ClipboardHistoryStore {
         return token
     }
     public func releaseProtection(_ token: UUID) throws { try db.execute("DELETE FROM protections WHERE token=? AND kind='current'", [.text(token.uuidString)]) }
+
+    /// Revalidate durable clipboard pins after an application restart. The caller
+    /// passes ONLY the entry from its own currently observed origin marker.
+    public func reconcileCurrent(offerID: UUID?) throws -> UUID? {
+        let historyID: String?
+        if let offerID {
+            historyID = try db.rows("SELECT history_id FROM offers WHERE id=?", [.text(offerID.uuidString)]).first?["history_id"]?.text
+        } else { historyID = nil }
+        return try db.transaction {
+            var keep: UUID?
+            for row in try db.rows("SELECT token,history_id FROM protections WHERE kind='current' ORDER BY token") {
+                guard let token = row["token"]?.text, let id = UUID(uuidString: token) else { throw HistoryError.invalidData }
+                if keep == nil, historyID != nil, row["history_id"]?.text == historyID { keep = id }
+                else { try db.execute("DELETE FROM protections WHERE token=?", [.text(token)]) }
+            }
+            return keep
+        }
+    }
 
     public func beginOfferRead(_ offerID: UUID) throws -> UUID {
         let now = try instant()
