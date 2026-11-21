@@ -212,6 +212,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             try await loadSelectedDetail(ocrID, model: controller.model)
             let ocrWorkers = await session.ocrWorkerMeasurements()
             report["ocrWorkerReaped"] = ocrWorkers.count == 1 && ocrWorkers.allSatisfy(\.reaped)
+            let attempts = await session.ocrWorkerAttempts()
+            report["ocrAttemptOutcomeRecorded"] = attempts.count == 1 && attempts[0].outcome == "completed" && attempts[0].reaped
+            let diagnostic = await runtime.diagnostics(error: controller.model.error)
+            report["ocrDiagnosticsOmitContent"] = !diagnostic.contains("DeskFuse OCR 7429") && !diagnostic.contains(payload) && !diagnostic.contains(alternateText)
             report["ocrTextRecognized"] = controller.model.detail?.recognized?.text.contains("7429") == true
             report["ocrSearchFindsImage"] = try await session.rows(query: "7429", favorites: false).map(\.id) == [ocrID]
             report["ocrPreservedImage"] = try await session.detail(ocrID).prepared.cachedBytes["public.png"] == ocrImageBytes
@@ -270,7 +274,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             try await runtime.copy(id) // Leave the new promise unread until close.
             try await runtime.close()
             report["materializedBeforeExit"] = runtime.board.string(forType: .string) == payload
-            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped", "changedSelectionDuringOCR", "selectionSurvivedOCR"]
+            let checks = ["startupExitSettled", "offlineFavorite", "copiedExactBytes", "detailLoaded", "emptySearch", "windowRecreated", "historySurvivedWindowClose", "materializedBeforeExit", "ocrTextRecognized", "ocrSearchFindsImage", "ocrPreservedImage", "copiedOCRText", "ocrWorkerReaped", "changedSelectionDuringOCR", "selectionSurvivedOCR", "ocrAttemptOutcomeRecorded", "ocrDiagnosticsOmitContent"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
             report.removeValue(forKey: "step")
         } catch {

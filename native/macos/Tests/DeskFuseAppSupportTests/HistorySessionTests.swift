@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import DeskFuseCore
 import DeskFuseOCR
 import Foundation
@@ -9,6 +10,29 @@ import Testing
 struct HistorySessionTests {
     private var workerExecutable: URL {
         testOCRWorkerExecutable()
+    }
+    @Test func closingHistoryCancelsWorkerBeforeUnlockingDatabaseAndDoesNotSaveLateText() async throws {
+        let fixture = WorkerFixture()
+        defer { fixture.remove() }
+        let executable = try fixture.sleepingWorker()
+        let directory = fixture.directory.appendingPathComponent("history")
+        let store = try ClipboardHistoryStore(directory: directory)
+        let source = try DeviceID(spkiSHA256: Array(repeating: 13, count: 32))
+        let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.png": Data([1, 2, 3])])
+        let id = try await store.store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
+        try await store.close()
+        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: executable)
+        let recognition = Task { try await session.recognizeText(id) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !FileManager.default.fileExists(atPath: fixture.pidFile.path), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        let pid = try fixture.pid()
+        try await session.close()
+        #expect(kill(pid, 0) == -1 && errno == ESRCH)
+        await #expect(throws: CancellationError.self) { try await recognition.value }
+        #expect(await session.ocrWorkerAttempts().last?.reaped == true)
+        let reopened = try await HistorySession.open(directory: directory, ephemeralIdentity: true)
+        #expect(try await reopened.detail(id).recognized == nil)
+        try await reopened.close()
     }
     @Test @MainActor func realVisionRecognizesLocalImageAndPersistsDerivedText() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-v2-ocr-test-\(UUID())")
