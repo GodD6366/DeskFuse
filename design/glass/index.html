@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>DeskFuse Mac · Liquid Glass 界面稿</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; padding: 44px 28px 72px;
+    font-family: -apple-system, "PingFang SC", sans-serif;
+    background: #f4f3f0; color: #222;
+    font-size: 13px; line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  main { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 8px; letter-spacing: -0.3px; }
+  .lead { color: #595959; margin: 0 0 24px; max-width: 760px; }
+  .note {
+    border: 1px solid rgba(0,0,0,.08); border-radius: 12px; padding: 12px 16px;
+    margin: 0 0 30px; max-width: 780px; background: #fff; color: #444;
+  }
+  .note b { color: #222; }
+  figure { margin: 0 0 30px; }
+  figure img { width: 100%; display: block; border-radius: 12px; box-shadow: 0 10px 30px rgba(38,54,92,.16); }
+  figcaption { display: flex; align-items: baseline; gap: 10px; margin-top: 9px; }
+  figcaption .n { font-size: 11px; color: #9a9aa2; font-variant-numeric: tabular-nums; }
+  figcaption .t { font-weight: 600; }
+  figcaption .d { color: #595959; font-size: 12px; }
+  figcaption a { margin-left: auto; color: #3276f3; text-decoration: none; font-size: 11.5px; }
+  footer { color: #8e8e96; font-size: 12px; border-top: 1px solid rgba(0,0,0,.08); padding-top: 14px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #131316; color: #f1f1f3; }
+    .lead { color: #b4b4bc; }
+    .note { background: #1c1c20; border-color: rgba(255,255,255,.1); color: #c9c9cf; }
+    .note b { color: #f1f1f3; }
+    figcaption .d { color: #b4b4bc; }
+    footer { border-color: rgba(255,255,255,.1); }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>DeskFuse Mac · Liquid Glass 界面稿</h1>
+  <p class="lead">按现在这套 Mac 应用（<code>apps/deskfuse-go/frontend</code>）的真实结构画：212 侧栏、52 顶栏面包屑、13px 密度、<code>#3276f3</code> 强调色。玻璃由原生窗口提供，Web 层只叠半透明表面。</p>
+
+  <div class="note">
+    <b>只出稿，不实现。</b>信息架构、密度、文案与交互都没动；三处结构提案见同目录 <code>README.md</code> §6。
+    键鼠共享与剪贴板的交互契约仍在 <code>apps/deskfuse-go/frontend/DESIGN.md</code>。HTML 是源文件，PNG 由 <code>render.sh</code> 渲染。
+  </div>
+
+  <figure>
+    <img src="screens/d1-clipboard.png" alt="剪贴板三栏" />
+    <figcaption><span class="n">D1</span><span class="t">剪贴板</span><span class="d">分类 / 历史 / 预览三栏，同步开关仍在页头</span><a href="mac/d1-clipboard.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/d2-input.png" alt="键鼠共享屏幕排布" />
+    <figcaption><span class="n">D2</span><span class="t">键鼠共享</span><span class="d">屏幕排布画布、流畅度收敛成一个 chip</span><a href="mac/d2-input.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/d3-devices.png" alt="设备列表与详情" />
+    <figcaption><span class="n">D3</span><span class="t">设备</span><span class="d">列表 + 详情，指纹分 8 组两行</span><a href="mac/d3-devices.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/d4-transfers.png" alt="局域网传输" />
+    <figcaption><span class="n">D4</span><span class="t">局域网传输</span><span class="d">发送区 + 队列 + 手机扫码</span><a href="mac/d4-transfers.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/d5-settings.png" alt="设置 · 通用" />
+    <figcaption><span class="n">D5</span><span class="t">设置</span><span class="d">分类栏移进内容区（提案 1）</span><a href="mac/d5-settings.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/d6-menubar.png" alt="菜单栏剪贴板面板" />
+    <figcaption><span class="n">D6</span><span class="t">菜单栏面板</span><span class="d">360 宽玻璃浮层，快速拾取</span><a href="mac/d6-menubar.html">源文件</a></figcaption>
+  </figure>
+
+  <footer>壁纸由 Atelier 生成，仅作稿子背景；界面全部是 HTML/CSS 手绘，无 Web 字体、图标库或图片依赖。</footer>
+</main>
+</body>
+</html>

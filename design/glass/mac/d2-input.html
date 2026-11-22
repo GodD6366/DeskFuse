@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>D2 · 键鼠共享</title>
+<link rel="stylesheet" href="../glass.css" />
+<style>
+  .canvas-note { font-size: 11px; color: var(--tertiary); }
+</style>
+</head>
+<body class="shot">
+<div class="desktop">
+  <img class="wall" src="../assets/wall-mac.png" alt="" />
+
+  <div class="menubar">
+    <span class="app">DeskFuse</span><span>文件</span><span>编辑</span><span>显示</span><span>窗口</span><span>帮助</span>
+    <span class="grow"></span>
+    <span class="icons">
+      <svg width="17" height="13" viewBox="0 0 17 13" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="1" y="1.6" width="6.6" height="4.6" rx="1.2"/><rect x="9.4" y="1.6" width="6.6" height="4.6" rx="1.2"/><rect x="4.2" y="7.8" width="6.6" height="4.6" rx="1.2"/></svg>
+      <span>9:41</span>
+    </span>
+  </div>
+
+  <div class="window">
+    <div class="traffic"><i></i><i></i><i></i></div>
+
+    <aside class="sidebar">
+      <div class="brand"><span class="mark"></span><span>DeskFuse</span></div>
+      <nav>
+        <div class="nav-section">基础</div>
+        <div class="nav-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.6" y="2.2" width="10.8" height="12" rx="2.6"/><rect x="5.6" y="1.2" width="4.8" height="2.6" rx="1.3" fill="currentColor" stroke="none"/><path d="M5.2 7.2h5.6M5.2 10h3.6" stroke-linecap="round"/></svg>
+          <span>剪贴板</span>
+        </div>
+        <div class="nav-row on">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.2" y="4.2" width="13.6" height="7.4" rx="1.8"/><path d="M4 6.6h1.6M6.6 6.6h1.6M9.2 6.6h1.6M11.8 6.6h1.2M4 9.4h6" stroke-linecap="round"/></svg>
+          <span>键鼠共享</span>
+        </div>
+        <div class="nav-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.6v8.2M5 7.8 8 10.8l3-3" stroke-linecap="round"/><path d="M2.6 12.4h10.8" stroke-linecap="round"/></svg>
+          <span>局域网传输</span>
+        </div>
+        <div class="nav-section">高级</div>
+        <div class="nav-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5" y="1.6" width="6" height="8.4" rx="3"/><path d="M2.8 7.6a5.2 5.2 0 0 0 10.4 0M8 12.8v1.6" stroke-linecap="round"/></svg>
+          <span>麦克风共享</span>
+        </div>
+        <div class="nav-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="4.4" y="1.6" width="7.2" height="12.8" rx="3.6"/><path d="M8 4.2v4.4" stroke-linecap="round"/></svg>
+          <span>鼠标按键</span><span class="badge beta">Beta</span>
+        </div>
+        <div class="nav-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.4" y="3" width="13.2" height="10" rx="2"/><path d="M1.4 6.2h13.2" /></svg>
+          <span>远程应用</span><span class="badge beta">Beta</span>
+        </div>
+        <div class="nav-section">配置</div>
+        <div class="nav-row">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.6" y="2.8" width="9.4" height="6.6" rx="1.4"/><path d="M4.6 11.8h3.4" stroke-linecap="round"/><rect x="10.4" y="6.8" width="4" height="6.8" rx="1.3"/></svg>
+          <span>设备</span><span class="trail">1 台在线</span>
+        </div>
+      </nav>
+      <div class="side-foot">
+        <div class="nav-row"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.8v1.8M8 12.4v1.8M1.8 8h1.8M12.4 8h1.8M3.6 3.6l1.3 1.3M11.1 11.1l1.3 1.3M12.4 3.6l-1.3 1.3M4.9 11.1l-1.3 1.3" stroke-linecap="round"/></svg><span>设置</span></div>
+        <div class="health-row">
+          <div class="health-button"><i></i><span>一切正常</span></div>
+          <div class="gear"><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="9" cy="9" r="6.6"/><path d="M9 5.6v3.9M9 12.1v.1" stroke-linecap="round"/></svg></div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <div class="topbar">
+        <span>基础</span>
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3.4 1.8 6.6 5l-3.2 3.2" stroke-linecap="round"/></svg>
+        <strong>键鼠共享</strong>
+      </div>
+
+      <div class="page">
+        <div class="page-head">
+          <h1>当前屏幕排布</h1>
+          <span class="grow"></span>
+          <button class="btn">结束主控</button>
+          <span class="chip"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 6.2a9 9 0 0 1 12 0M4.4 8.9a5.6 5.6 0 0 1 7.2 0M6.7 11.5a2.4 2.4 0 0 1 2.6 0" stroke-linecap="round"/></svg>Home-5G</span>
+          <button class="btn primary"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>添加设备</button>
+        </div>
+
+        <section class="stage group">
+          <div class="head">
+            <span class="name">屏幕排布</span>
+            <span class="chip"><span class="dot ok"></span>流畅度 良好 · P50 9 ms</span>
+            <span class="grow"></span>
+            <span class="canvas-note">本机 3 屏 · 对端 1 屏 · 拖到边缘即穿越</span>
+          </div>
+
+          <div class="canvas">
+            <div style="display:flex;align-items:flex-end;gap:16px">
+              <div class="pod">
+                <div class="screen" style="width:134px;height:88px">
+                  <div class="bar"><i></i><i></i><i></i></div>
+                  <div class="body">1512 × 982</div>
+                </div>
+                <div class="cap">本机 · 内建</div>
+              </div>
+              <div class="pod">
+                <div class="screen" style="width:190px;height:118px">
+                  <div class="bar"><i></i><i></i><i></i></div>
+                  <div class="body">2560 × 1440</div>
+                </div>
+                <div class="cap">本机 · Studio Display</div>
+              </div>
+            </div>
+
+            <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
+              <svg width="56" height="6" viewBox="0 0 56 6" fill="none"><path d="M1 3h48" stroke="#3276f3" stroke-width="1.2" stroke-dasharray="4 4" opacity=".6"/><path d="M48 0.4 54 3l-6 2.6" fill="#3276f3" opacity=".75"/></svg>
+              <span style="font-size:10px;color:var(--tertiary)" class="mono">8 ms</span>
+            </div>
+
+            <div class="pod">
+              <div class="screen mirror" style="width:196px;height:122px">
+                <div class="bar"><i></i><i></i><i></i></div>
+                <div class="body">1920 × 1080</div>
+              </div>
+              <div class="cap">Mac mini · 对端</div>
+            </div>
+
+            <svg class="cursor" style="left:50.2%;top:44%" viewBox="0 0 11 16" fill="currentColor"><path d="M1 1l8.4 12.2-4.2-.6L3 16 1 1z"/></svg>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:16px;font-size:11px;color:var(--secondary)">
+            <span>鼠标锁定：否</span>
+            <span>返回本机：<b class="mono" style="color:var(--text)">Control+Option+Command+Esc</b></span>
+            <span class="grow" style="flex:1"></span>
+            <span>传输 TCP · 数据报已确认</span>
+          </div>
+        </section>
+
+        <div class="sec-title">参与者<span class="grow"></span><span class="trail">3 台</span></div>
+        <div class="group">
+          <div class="row">
+            <span class="dot ok"></span>
+            <span class="label">MacBook Pro</span>
+            <span class="hint">本机</span>
+            <span class="value">主控中</span>
+          </div>
+          <div class="row">
+            <span class="dot ok"></span>
+            <span class="label">Mac mini</span>
+            <span class="hint">192.168.1.42</span>
+            <span class="value">在线 · 8 ms</span>
+          </div>
+          <div class="row">
+            <span class="dot idle"></span>
+            <span class="label">Mac Studio</span>
+            <span class="hint">上次连接 3 天前</span>
+            <span class="value">离线</span>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+</body>
+</html>

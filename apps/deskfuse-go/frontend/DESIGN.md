@@ -1,6 +1,6 @@
 # DeskFuse MyGo UI · 设计规范
 
-适用范围：`apps/deskfuse-go/frontend`。记录 2026-10-31 完成的「麦克风共享」页重设计（声桥），
+适用范围：`apps/deskfuse-go/frontend`。Liquid Glass 材质稿（未生效）见 `design/glass/README.md`；本文的交互与文案约定继续有效。记录 2026-10-31 完成的「麦克风共享」页重设计（声桥），
 以及同日确定的浅色应用 shell 排版、动效与交互基线。其他功能页沿用 shell 的浅色规范，
 不复制本页的链路舞台。
 
