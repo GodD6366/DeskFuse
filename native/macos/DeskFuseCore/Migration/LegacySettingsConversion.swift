@@ -46,6 +46,9 @@ public struct LegacySettingsConversion: Sendable {
     }
 
     public var hasScreenLayouts: Bool { !preferences.screenLayouts.isEmpty }
+    private var hasHistoryPolicy: Bool {
+        fieldMappings.contains { $0.target == "NativePreferences.historyRetentionDays" || $0.target == "NativePreferences.historyExcludedBundleIDs" }
+    }
 
     public func reviewOutputs() throws -> [MigrationConvertedOutput] {
         let review = LegacySettingsReviewDocument(
@@ -74,7 +77,7 @@ public struct LegacySettingsConversion: Sendable {
     }
 
     public func conversionResult() throws -> MigrationConversionResult {
-        guard hasScreenLayouts else {
+        guard hasScreenLayouts || hasHistoryPolicy else {
             return try MigrationConversionResult(outputs: [], issues: issues, activation: .backupOnly)
         }
         return try MigrationConversionResult(
@@ -98,6 +101,15 @@ public struct LegacySettingsConversion: Sendable {
             )
         }
         var merged = try base.validated()
+        if hasHistoryPolicy {
+            if !overwriteExisting,
+               (base.historyRetentionDays != nil && base.historyRetentionDays != preferences.historyRetentionDays
+                || !base.historyExcludedBundleIDs.isEmpty && base.historyExcludedBundleIDs != preferences.historyExcludedBundleIDs) {
+                throw MigrationError.invalidArgument("v2 already stores a different history policy; review and pass overwriteExisting")
+            }
+            merged.historyRetentionDays = preferences.historyRetentionDays
+            merged.historyExcludedBundleIDs = preferences.historyExcludedBundleIDs
+        }
         for (peer, layout) in preferences.screenLayouts {
             if let existing = merged.screenLayouts[peer] {
                 guard existing == layout else {
@@ -381,59 +393,43 @@ public struct LegacySettingsConverter: Sendable {
         )
     }
 
-    /// v1 clipboard library `settings` row (`cl_meta.settings`).  It has no v2
-    /// NativePreferences carrier; every field is reported explicitly.
+    /// Day retention and source exclusions now have native carriers; the
+    /// clipboard-library hot key remains an explicit unsupported binding.
     public func convertClipboardLibrary(_ data: Data) throws -> LegacySettingsConversion {
-        let value = try LegacyV1JSON.parse(data)
-        let root = try LegacyV1JSON.object(
-            value,
-            path: "$",
-            required: ["retention_days", "excluded_apps", "shortcut"]
-        )
-        _ = try LegacyV1JSON.uint64(root["retention_days"], path: "$.retention_days")
+        let root = try LegacyV1JSON.object(try LegacyV1JSON.parse(data), path: "$",
+                                          required: ["retention_days", "excluded_apps", "shortcut"])
+        let days = try LegacyV1JSON.uint64(root["retention_days"], path: "$.retention_days", maximum: UInt64(UInt32.max))
+        guard days > 0 else { throw MigrationError.unsupportedConversion("retention_days must be positive") }
         let apps = try LegacyV1JSON.array(root["excluded_apps"], path: "$.excluded_apps")
+        guard apps.count <= 256 else { throw MigrationError.unsupportedConversion("excluded_apps exceeds 256 entries") }
+        var ids: [String] = []
         for (index, raw) in apps.enumerated() {
-            _ = try LegacyV1JSON.object(
-                raw,
-                path: "$.excluded_apps[\(index)]",
-                required: ["bundle_id", "name"]
-            )
+            let app = try LegacyV1JSON.object(raw, path: "$.excluded_apps[\(index)]", required: ["bundle_id", "name"])
+            let id = try LegacyV1JSON.string(app["bundle_id"], path: "$.excluded_apps[\(index)].bundle_id")
+            _ = try LegacyV1JSON.string(app["name"], path: "$.excluded_apps[\(index)].name")
+            if !ids.contains(id) { ids.append(id) }
         }
-        let shortcut = try LegacyV1JSON.object(
-            root["shortcut"],
-            path: "$.shortcut",
-            required: ["enabled", "key_code", "modifiers"]
-        )
+        let shortcut = try LegacyV1JSON.object(root["shortcut"], path: "$.shortcut", required: ["enabled", "key_code", "modifiers"])
         _ = try LegacyV1JSON.bool(shortcut["enabled"], path: "$.shortcut.enabled")
-        _ = try LegacyV1JSON.uint64(
-            shortcut["key_code"], path: "$.shortcut.key_code", maximum: UInt64(UInt16.max)
-        )
+        _ = try LegacyV1JSON.uint64(shortcut["key_code"], path: "$.shortcut.key_code", maximum: UInt64(UInt16.max))
         _ = try LegacyV1JSON.uint64(shortcut["modifiers"], path: "$.shortcut.modifiers")
-
+        var preferences = NativePreferences()
+        preferences.historyRetentionDays = UInt32(days)
+        preferences.historyExcludedBundleIDs = ids
+        preferences = try preferences.validated()
         var blocked: [LegacyMigrationBlockedItem] = []
-        var mappings: [LegacyFieldMapping] = []
+        var mappings = [
+            LegacyFieldMapping(source: "retention_days", target: "NativePreferences.historyRetentionDays", status: .carriedWithNote,
+                               reason: "age pruning preserves v2 favorites, lists, current clipboard and active offer protections"),
+            LegacyFieldMapping(source: "excluded_apps.bundle_id", target: "NativePreferences.historyExcludedBundleIDs", status: .carried),
+            LegacyFieldMapping(source: "excluded_apps.name", target: nil, status: .carriedWithNote,
+                               reason: "bundle IDs determine exclusion; display names remain in the protected source backup"),
+        ]
         var issues: [MigrationConversionIssue] = []
-        for (field, reason) in [
-            ("retention_days", "v2 history limits are entry/byte counts, not a day-based retention window"),
-            ("excluded_apps", "v2 has no persisted clipboard source-app exclusion list"),
-            ("shortcut", "v2 has no persisted clipboard-library shortcut binding"),
-        ] {
-            record(
-                field: field,
-                reason: reason,
-                severity: .unsupported,
-                blocked: &blocked,
-                mappings: &mappings,
-                issues: &issues
-            )
-        }
-        return LegacySettingsConversion(
-            preferences: NativePreferences(),
-            blocked: blocked,
-            fieldMappings: mappings,
-            issues: issues,
-            isPartial: true
-        )
+        record(field: "shortcut", reason: "clipboard-library shortcut needs explicit native rebinding", severity: .unsupported,
+               blocked: &blocked, mappings: &mappings, issues: &issues)
+        return LegacySettingsConversion(preferences: preferences, blocked: blocked, fieldMappings: mappings,
+                                        issues: issues, isPartial: true)
     }
 
     /// v1 `clipboard_enabled` / `debug_logging` rows store plain `true`/`false`

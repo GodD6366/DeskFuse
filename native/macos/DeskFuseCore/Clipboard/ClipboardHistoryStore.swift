@@ -590,6 +590,32 @@ public actor ClipboardHistoryStore {
         try db.transaction { try delete(historyID.uuidString); try dropOrphanBlobs() }
         try sweepFiles()
     }
+    /// Bounded age-based maintenance; favorites, named lists, readers/writers,
+    /// the current clipboard and unexpired offers always take precedence.
+    @discardableResult
+    public func pruneHistory(retentionDays: UInt32, limit: Int = 200) throws -> Int {
+        guard retentionDays > 0, (1...1000).contains(limit) else { throw HistoryError.invalidData }
+        let now = try instant()
+        let duration = Int64(retentionDays) * 86_400_000
+        let subtraction = now.wallMilliseconds.subtractingReportingOverflow(duration)
+        let cutoff = subtraction.overflow ? Int64.min : subtraction.partialValue
+        var removed = 0
+        try db.transaction {
+            for row in try db.rows("SELECT id FROM history WHERE last_used<? ORDER BY last_used,id", [.integer(cutoff)]) {
+                try Task.checkCancellation()
+                guard let id = row["id"]?.text else { throw HistoryError.invalidData }
+                if try !isProtected(id, now: now.uptimeMilliseconds) {
+                    try delete(id); removed += 1
+                    if removed == limit { break }
+                }
+            }
+            try dropOrphanBlobs()
+        }
+        try sweepFiles()
+        try reconcileDeadlines()
+        return removed
+    }
+
     public func collect() throws {
         let now = try instant()
         try expireBlobWrites(now: now.uptimeMilliseconds)

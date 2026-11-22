@@ -5,6 +5,10 @@ import DeskFuseCore
 import Foundation
 
 enum AppActionError: Error { case clipboardChanged, sessionUnavailable }
+enum AppHistoryPolicyError: LocalizedError {
+    case excludedApplication
+    var errorDescription: String? { "当前来源应用在历史排除列表中，未记录。可在设置中调整。" }
+}
 
 @MainActor
 final class AppRuntime: ObservableObject {
@@ -24,7 +28,9 @@ final class AppRuntime: ObservableObject {
     var onLocalClipboardChange: (@MainActor (Int) -> Void)?
     private var observedClipboardGeneration: Int?
     private var automaticCaptureTask: Task<Void, Never>?
-    private var pendingCaptureGeneration: Int?
+    private struct AutomaticHistoryInput { let generation: Int; let bundleID: String? }
+    private var pendingHistoryInput: AutomaticHistoryInput?
+    private var historyMaintenance: Task<Void, Never>?
     private(set) var session: HistorySession?
     private(set) var transfers: TransferLibrary?
     private static let fileMarker = NSPasteboard.PasteboardType("cc.godd.deskfuse.files")
@@ -92,7 +98,7 @@ final class AppRuntime: ObservableObject {
                 currentProtection = try await opened.reconcileCurrent(offerID: currentOffer)
                 ownedGeneration = currentProtection == nil ? nil : board.changeCount
                 isReady = true
-                if !stopping { monitorOwnership() }
+                if !stopping { monitorOwnership(); startHistoryMaintenance() }
                 await openWorkflows(deviceID: source.fingerprint)
             } catch {
                 try? await session?.close()
@@ -154,7 +160,7 @@ final class AppRuntime: ObservableObject {
     }
     func setAutomaticHistory(_ enabled: Bool) {
         guard preferencesLoaded, !stopping else { return }
-        if !enabled { pendingCaptureGeneration = nil }
+        if !enabled { pendingHistoryInput = nil }
         var next = preferences; next.automaticHistory = enabled; updatePreferences(next)
     }
     func updatePreferences(_ next: NativePreferences) {
@@ -197,8 +203,33 @@ final class AppRuntime: ObservableObject {
     }
     func historyChanged() { historyRevision += 1 }
     func capture() async throws -> UUID {
+        try await captureHistory(expectedGeneration: board.changeCount,
+                                 bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+    }
+    private func captureHistory(expectedGeneration: Int, bundleID: String?) async throws -> UUID {
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
-        return try await session.capture(pasteboardName: board.name.rawValue)
+        if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
+            throw AppHistoryPolicyError.excludedApplication
+        }
+        return try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: expectedGeneration)
+    }
+    private func startHistoryMaintenance() {
+        historyMaintenance?.cancel()
+        historyMaintenance = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                guard let self, !self.stopping, let session = self.session else { return }
+                // Wait for durable preferences; a failed save must not make an
+                // uncommitted age policy delete history.
+                guard !self.preferencesSaving, self.preferencesError == nil,
+                      let days = self.preferences.historyRetentionDays else { continue }
+                do {
+                    let removed = try await session.pruneHistory(retentionDays: days)
+                    if removed > 0 { self.historyChanged() }
+                } catch is CancellationError { return }
+                catch { self.recordFailure(error) }
+            }
+        }
     }
     func captureForSharing() async throws -> UUID {
         guard !stopping else { throw AppActionError.sessionUnavailable }
@@ -399,6 +430,7 @@ final class AppRuntime: ObservableObject {
         await startupTask?.value
         startupTask = nil
         await preferencesWriter?.value
+        historyMaintenance?.cancel(); await historyMaintenance?.value; historyMaintenance = nil
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
         onLocalClipboardChange = nil
         await devices?.close()
@@ -551,16 +583,18 @@ final class AppRuntime: ObservableObject {
         guard types.isDisjoint(with: ignored) else { return }
         onLocalClipboardChange?(generation)
         guard automaticHistory else { return }
-        pendingCaptureGeneration = generation
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) { return }
+        pendingHistoryInput = AutomaticHistoryInput(generation: generation, bundleID: bundleID)
         guard automaticCaptureTask == nil else { return }
         automaticCaptureTask = Task { [weak self] in
             guard let self else { return }
             defer { self.automaticCaptureTask = nil }
-            while let expected = self.pendingCaptureGeneration, !self.stopping, self.automaticHistory, !Task.isCancelled {
-                self.pendingCaptureGeneration = nil
-                guard self.board.changeCount == expected else { continue }
+            while let input = self.pendingHistoryInput, !self.stopping, self.automaticHistory, !Task.isCancelled {
+                self.pendingHistoryInput = nil
+                guard self.board.changeCount == input.generation else { continue }
                 do {
-                    _ = try await self.capture()
+                    _ = try await self.captureHistory(expectedGeneration: input.generation, bundleID: input.bundleID)
                     self.historyChanged()
                 } catch {
                     if ![.empty,.sensitive,.ownPublication,.multipleItems,.fileTransferRequired,.unsupported,.changedDuringRead].contains(error as? ClipboardCaptureError ?? .tooLarge) { self.recordFailure(error) }
@@ -742,6 +776,7 @@ final class HistoryModel: ObservableObject {
         defer { actionBusy = false }
         do { try await work() }
         catch is CancellationError { }
+        catch let policy as AppHistoryPolicyError { error = policy.localizedDescription }
         catch AppActionError.clipboardChanged { error = "准备内容时剪贴板发生变化，未覆盖新复制。请再按一次复制。" }
         catch { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) }
     }

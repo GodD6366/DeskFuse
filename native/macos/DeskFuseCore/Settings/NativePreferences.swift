@@ -13,17 +13,44 @@ public struct PeerScreenLayout: Codable, Equatable, Sendable {
 public struct NativePreferences: Codable, Equatable, Sendable {
     public var schema = 1
     public var automaticHistory = false
+    /// nil preserves the existing count/byte-only policy until explicitly set.
+    public var historyRetentionDays: UInt32?
+    public var historyExcludedBundleIDs: [String] = []
     public var historyEntries = 5000
     public var historyPayloadBytes = 1_073_741_824
     public var transferPayloadBytes: UInt64 = 1_073_741_824
     public var screenLayouts: [String: PeerScreenLayout] = [:]
     public var networkInterfaceName: String?
     public init() {}
+    private enum CodingKeys: String, CodingKey {
+        case schema, automaticHistory, historyRetentionDays, historyExcludedBundleIDs
+        case historyEntries, historyPayloadBytes, transferPayloadBytes, screenLayouts, networkInterfaceName
+    }
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try values.decode(Int.self, forKey: .schema)
+        automaticHistory = try values.decode(Bool.self, forKey: .automaticHistory)
+        historyRetentionDays = try values.decodeIfPresent(UInt32.self, forKey: .historyRetentionDays)
+        historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []
+        historyEntries = try values.decode(Int.self, forKey: .historyEntries)
+        historyPayloadBytes = try values.decode(Int.self, forKey: .historyPayloadBytes)
+        transferPayloadBytes = try values.decode(UInt64.self, forKey: .transferPayloadBytes)
+        screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
+        networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
+        self = try validated()
+    }
     public func validated() throws -> Self {
         guard schema == 1, (100...100_000).contains(historyEntries),
               (8 * 1024 * 1024...16 * 1_073_741_824).contains(historyPayloadBytes),
               (16 * 1024 * 1024...TransferManifest.maximumTotalBytes).contains(transferPayloadBytes),
               screenLayouts.count <= 256 else { throw HistoryError.invalidData }
+        guard historyRetentionDays.map({ $0 > 0 }) ?? true,
+              historyExcludedBundleIDs.count <= 256,
+              Set(historyExcludedBundleIDs).count == historyExcludedBundleIDs.count,
+              historyExcludedBundleIDs.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255
+                  && !$0.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) }) else {
+            throw HistoryError.invalidData
+        }
         if let name = networkInterfaceName {
             guard !name.isEmpty, name.utf8.count <= 31, name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }) else { throw HistoryError.invalidData }
         }

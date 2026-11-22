@@ -59,14 +59,14 @@ public actor HistorySession {
     public func removeListMember(_ historyID: UUID, from listID: String) async throws { try requireOpen(); try await store.removeListMember(historyID, from: listID) }
     private func requireOpen() throws { guard !closed else { throw HistoryError.cancelled } }
 
-    public func capture(pasteboardName: String) async throws -> UUID {
+    public func capture(pasteboardName: String, expectedChangeCount: Int? = nil) async throws -> UUID {
         guard !closed else { throw HistoryError.cancelled }
         guard !preparingPayload else { throw HistoryError.writerLimit }
         preparingPayload = true
         defer { preparingPayload = false }
         // The provider read happens in a disposable helper with a hard deadline;
         // the app never waits on a pasteboard provider in this process.
-        let snapshot = try await captureService.capture(name: pasteboardName, source: source)
+        let snapshot = try await captureService.capture(name: pasteboardName, source: source, expectedChangeCount: expectedChangeCount)
         try Task.checkCancellation()
         guard !closed else { throw HistoryError.cancelled }
         return try await store.storeMaterialized(snapshot)
@@ -146,6 +146,10 @@ public actor HistorySession {
     public func protect(_ id: UUID) async throws -> UUID { try await store.protectCurrent(id) }
     public func release(_ token: UUID) async throws { try await store.releaseProtection(token) }
     public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
+    public func pruneHistory(retentionDays: UInt32) async throws -> Int {
+        try requireOpen()
+        return try await store.pruneHistory(retentionDays: retentionDays)
+    }
     public func statistics() async throws -> HistoryStatistics { try await store.statistics() }
     public func clipboardWorkerAttempts() async -> [ClipboardCaptureAttempt] { await captureService.diagnostics() }
     public func ocrWorkerMeasurements() -> [OCRWorkerMeasurement] { workerMeasurements }

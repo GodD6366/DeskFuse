@@ -274,3 +274,7 @@ swift build --package-path native/macos \
 ## 集成审查修正
 
 无符号 JSON 整数从 NSNumber 的十进制整数串精确解析，不经过 Double；否则大于 2^53 的 revision、counter 或 vector clock 会在迁移时被舍入。数值越界或浮点表示明确拒绝，不把接近 UInt64.max 的值转换为近似整数。此处仅静态审查和编译，边界向量留到集中测试。
+
+## 历史策略后续接入
+
+`retention_days` 和 `excluded_apps.bundle_id` 已有真实 NativePreferences carrier，转换输出待审核偏好并可显式激活；不再整体 backup-only。应用显示名留备份，历史窗口快捷键仍需重绑，转换保持 partial。新字段兼容原 schema 1，未配置的旧 v2 数据默认不自动按天删除。见 [历史策略](HISTORY_POLICY_IMPLEMENTATION.md)。
