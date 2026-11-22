@@ -50,6 +50,17 @@ final class AppRuntime: ObservableObject {
     private(set) var workflows: NativeWorkflowSession?
     private var localWorkflowFingerprint: String?
     private var workflowOpening = false
+    private(set) var automation: NativeWorkflowAutomationController?
+    private var automationBridge: WorkflowAutomationBridge?
+    private var automationContexts: [UUID: AutomationRunContext] = [:]
+    private var automationContextOrder: [UUID] = []
+    private var automationWarnings: [String] = []
+    private(set) var manualWorkflowRunActive = false
+
+    struct AutomationRunContext {
+        let generation: Int
+        let pasteTarget: NativeWorkflowPasteTarget?
+    }
 
     init(directory: URL, board: NSPasteboard, ephemeral: Bool) {
         self.directory = directory
@@ -122,9 +133,20 @@ final class AppRuntime: ObservableObject {
                 return
             }
             workflows = opened
+            let bridge = WorkflowAutomationBridge(runtime: self)
+            automationBridge = bridge
+            automation = NativeWorkflowAutomationController(
+                directory: directory.appendingPathComponent("Workflows/Automation", isDirectory: true),
+                hooks: bridge.hooks(),
+                pasteboard: board
+            )
+            automationContexts.removeAll()
+            automationContextOrder.removeAll()
             workflowReady = true
             workflowError = nil
         } catch {
+            automation = nil
+            automationBridge = nil
             workflowReady = false
             workflowError = "工作流目录未能打开：\(String(describing: error))。历史与设备功能不受影响。"
             recordFailure(error)
@@ -389,6 +411,14 @@ final class AppRuntime: ObservableObject {
             ownedGeneration = nil
             for token in retiredProtections { try await session?.release(token) }
             retiredProtections.removeAll()
+            // Automatic rules, Carbon hot keys and clipboard observation are
+            // stopped before the workflow session and history database close.
+            if let automation { await automation.shutdown() }
+            automation = nil
+            automationBridge = nil
+            automationContexts.removeAll()
+            automationContextOrder.removeAll()
+            automationWarnings.removeAll()
             try await session?.close()
             // File URLs already handed to pasteboard survive quit; their current
             // durable protection is reconciled on the next app startup.
@@ -396,6 +426,7 @@ final class AppRuntime: ObservableObject {
             await preferencesStore.close()
             await workflows?.close(); workflows = nil
             workflowReady = false
+            manualWorkflowRunActive = false
             session = nil
             isReady = false
         } catch {
@@ -414,6 +445,97 @@ final class AppRuntime: ObservableObject {
         let workerDiagnostics = (try? JSONEncoder().encode(Array(attempts.suffix(6)))).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         return "DeskFuse Native Development\nbundle=cc.godd.deskfuse.v2.development\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\nocr_attempts=\(workerDiagnostics)\n"
     }
+    var automationController: NativeWorkflowAutomationController? { automation }
+    var isStopping: Bool { stopping }
+
+    func rememberAutomationRun(
+        runID: UUID,
+        generation: Int,
+        pasteTarget: NativeWorkflowPasteTarget?
+    ) {
+        if automationContexts[runID] == nil {
+            automationContextOrder.append(runID)
+        }
+        automationContexts[runID] = AutomationRunContext(
+            generation: generation,
+            pasteTarget: pasteTarget
+        )
+        while automationContextOrder.count > 64 {
+            automationContexts.removeValue(forKey: automationContextOrder.removeFirst())
+        }
+    }
+
+    func automationContext(for runID: UUID) -> AutomationRunContext? {
+        automationContexts[runID]
+    }
+
+    func finishAutomationRun(_ runID: UUID) {
+        automationContexts.removeValue(forKey: runID)
+        automationContextOrder.removeAll { $0 == runID }
+    }
+
+    func updateAutomationRun(runID: UUID, generation: Int) {
+        guard let context = automationContexts[runID] else { return }
+        automationContexts[runID] = AutomationRunContext(
+            generation: generation,
+            pasteTarget: context.pasteTarget
+        )
+    }
+
+    func enqueueAutomationWarning(_ message: String) {
+        automationWarnings.append(message)
+        while automationWarnings.count > 32 {
+            automationWarnings.removeFirst()
+        }
+    }
+
+    func takeAutomationWarnings() -> [String] {
+        defer { automationWarnings.removeAll() }
+        return automationWarnings
+    }
+
+    /// Digest of exactly what is on the board now. The automation engine uses
+    /// it only to recognise its own publication echo.
+    func publishedClipboardDigest() -> String? {
+        if let urls = board.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            let data = urls
+                .prefix(WorkflowLimits.maximumFileEntries)
+                .map(\.standardizedFileURL.absoluteString)
+                .joined(separator: "\n")
+                .data(using: .utf8) ?? Data()
+            return WorkflowAutomationDigest.sha256Hex(data)
+        }
+        if let text = board.string(forType: .string), !text.isEmpty {
+            let data = Data(text.utf8)
+            return data.count <= WorkflowAutomationLimits.maximumDigestBytes
+                ? WorkflowAutomationDigest.sha256Hex(data)
+                : nil
+        }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = board.data(forType: type) {
+                return data.count <= WorkflowAutomationLimits.maximumDigestBytes
+                    ? WorkflowAutomationDigest.sha256Hex(data)
+                    : nil
+            }
+        }
+        return nil
+    }
+
+    /// A person-initiated run takes ownership of the single run slot. An
+    /// automatic run is cancelled explicitly so it can never look like the
+    /// manual run cancelled itself.
+    func beginManualWorkflowRun() async {
+        manualWorkflowRunActive = true
+        if let automation { await automation.cancelActive() }
+    }
+
+    func endManualWorkflowRun() {
+        manualWorkflowRunActive = false
+    }
+
     func recordFailure(_ error: any Error) { diagnosticError = String(String(describing: error).prefix(4096)) }
     private func observeLocalClipboard() {
         let generation = board.changeCount
@@ -485,6 +607,8 @@ final class AppRuntime: ObservableObject {
 final class HistoryModel: ObservableObject {
     @Published var query = ""
     @Published var favorites = false
+    @Published var lists: [HistoryList] = []
+    @Published var listID: String?
     @Published var rows: [HistoryEntry] = []
     @Published var selection: UUID?
     @Published var detail: HistoryDetail?
@@ -513,10 +637,20 @@ final class HistoryModel: ObservableObject {
         let generation = searchGeneration
         let query = query
         let favorites = favorites
+        let listID = listID
         let offset = more ? rows.count : 0
         loading = true
         do {
-            let found = try await session.rows(query: query, favorites: favorites, offset: offset)
+            let collections = try await session.lists()
+            try Task.checkCancellation()
+            guard generation == searchGeneration else { return }
+            lists = collections
+            if let listID, !collections.contains(where: { $0.id == listID }) {
+                self.listID = nil
+                await refresh()
+                return
+            }
+            let found = try await session.rows(query: query, favorites: favorites, offset: offset, listID: listID)
             try Task.checkCancellation()
             guard generation == searchGeneration else { return }
             if more { rows.append(contentsOf: found.filter { row in !rows.contains { $0.id == row.id } }) }
@@ -556,6 +690,7 @@ final class HistoryModel: ObservableObject {
             let id = try await self.runtime.capture()
             self.query = ""
             self.favorites = false
+            self.listID = nil
             await self.refresh(select: id)
             self.showNotice("已记录")
         }

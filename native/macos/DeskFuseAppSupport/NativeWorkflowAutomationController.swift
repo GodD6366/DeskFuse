@@ -49,6 +49,7 @@ public final class NativeWorkflowAutomationController {
     private let clipboardInterval: Duration
 
     private var document = WorkflowAutomationDocument()
+    public private(set) var isDocumentLoaded = false
     private var pumpTask: Task<Void, Never>?
     private var runTask: Task<Void, Never>?
     private var activityContinuations: [UUID: AsyncStream<WorkflowAutomationActivity>.Continuation] = [:]
@@ -79,6 +80,20 @@ public final class NativeWorkflowAutomationController {
         self.clipboardInterval = clipboardInterval
     }
 
+    /// Opens only the local document. No observation, hot keys or execution.
+    public func loadDocument() async throws {
+        guard !isClosed else { throw NativeWorkflowAutomationError.closed }
+        if isDocumentLoaded { return }
+        guard !isStarting, !mutationInFlight else { throw NativeWorkflowAutomationError.busy }
+        mutationInFlight = true
+        defer { mutationInFlight = false }
+        let generation = lifecycleGeneration
+        let loaded = try await store.load()
+        guard !isClosed, lifecycleGeneration == generation else { throw CancellationError() }
+        document = loaded
+        isDocumentLoaded = true
+    }
+
     public func start() async throws {
         guard !isClosed else { throw NativeWorkflowAutomationError.closed }
         guard !isStarted else { throw NativeWorkflowAutomationError.alreadyStarted }
@@ -100,7 +115,9 @@ public final class NativeWorkflowAutomationController {
             throw error
         }
         guard lifecycleGeneration == generation else { throw CancellationError() }
+        guard !isClosed else { throw NativeWorkflowAutomationError.closed }
         document = loaded
+        isDocumentLoaded = true
         do {
             try await engine.configure(loaded)
         } catch {
@@ -680,6 +697,7 @@ public final class NativeWorkflowAutomationController {
         reapplyHotKeys: Bool = true,
         _ body: (inout WorkflowAutomationDocument) throws -> Void
     ) async throws {
+        try await loadDocument()
         guard !isClosed else { throw NativeWorkflowAutomationError.closed }
         guard !isStarting else { throw NativeWorkflowAutomationError.busy }
         guard !mutationInFlight else { throw NativeWorkflowAutomationError.busy }

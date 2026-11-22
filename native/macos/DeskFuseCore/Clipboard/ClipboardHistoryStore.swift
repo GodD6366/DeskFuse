@@ -208,18 +208,34 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0, favoritesOnly: Bool = false) throws -> [HistoryEntry] {
-        guard query.utf8.count <= 4096, (1...200).contains(limit), (0...100_000).contains(offset) else { throw HistoryError.invalidData }
-        let rows: [[String: SQLiteValue]]
-        if query.isEmpty {
-            rows = try db.rows("SELECT * FROM history \(favoritesOnly ? "WHERE favorite=1" : "") ORDER BY last_used DESC,id LIMIT ? OFFSET ?", [.integer(Int64(limit)), .integer(Int64(offset))])
-        } else if query.count >= 3 {
-            let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            rows = try db.rows("SELECT h.* FROM history h WHERE h.id IN (SELECT id FROM history_fts WHERE history_fts MATCH ? UNION SELECT id FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT id FROM history_ocr_fts WHERE history_ocr_fts MATCH ?) \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text(phrase), .text(phrase), .text(phrase), .integer(Int64(limit)), .integer(Int64(offset))])
-        } else {
-            let escaped = query.replacingOccurrences(of: "!", with: "!!").replacingOccurrences(of: "%", with: "!%").replacingOccurrences(of: "_", with: "!_")
-            rows = try db.rows("SELECT h.* FROM history h LEFT JOIN history_ocr o ON o.history_id=h.id WHERE (h.preview LIKE ? ESCAPE '!' OR h.title LIKE ? ESCAPE '!' OR o.text LIKE ? ESCAPE '!') \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text("%" + escaped + "%"), .text("%" + escaped + "%"), .text("%" + escaped + "%"), .integer(Int64(limit)), .integer(Int64(offset))])
+    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0, favoritesOnly: Bool = false, listID: String? = nil) throws -> [HistoryEntry] {
+        guard query.utf8.count <= 4096, (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
+        var predicates: [String] = []
+        var arguments: [SQLiteValue] = []
+        if favoritesOnly { predicates.append("h.favorite=1") }
+        var membershipJoin = ""
+        if let listID {
+            let valid = try HistoryCollectionValidation.listID(listID, limits: limits.collections)
+            guard try db.rows("SELECT id FROM history_lists WHERE id=?", [.text(valid)]).first != nil else { throw HistoryError.invalidData }
+            membershipJoin = " JOIN history_list_members m ON m.history_id=h.id"
+            predicates.append("m.list_id=?")
+            arguments.append(.text(valid))
         }
+        if !query.isEmpty {
+            if query.count >= 3 {
+                let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+                predicates.append("h.id IN (SELECT id FROM history_fts WHERE history_fts MATCH ? UNION SELECT id FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT id FROM history_ocr_fts WHERE history_ocr_fts MATCH ?)")
+                arguments += [.text(phrase), .text(phrase), .text(phrase)]
+            } else {
+                let escaped = query.replacingOccurrences(of: "!", with: "!!").replacingOccurrences(of: "%", with: "!%").replacingOccurrences(of: "_", with: "!_")
+                predicates.append("(h.preview LIKE ? ESCAPE '!' OR h.title LIKE ? ESCAPE '!' OR EXISTS (SELECT 1 FROM history_ocr o WHERE o.history_id=h.id AND o.text LIKE ? ESCAPE '!'))")
+                arguments += Array(repeating: .text("%" + escaped + "%"), count: 3)
+            }
+        }
+        let filter = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
+        let order = listID == nil ? "h.last_used DESC,h.id" : "m.position,h.id"
+        arguments += [.integer(Int64(limit)), .integer(Int64(offset))]
+        let rows = try db.rows("SELECT h.* FROM history h\(membershipJoin)\(filter) ORDER BY \(order) LIMIT ? OFFSET ?", arguments)
         return try rows.map { row in
             guard let text = row["id"]?.text, let id = UUID(uuidString: text) else { throw HistoryError.invalidData }
             return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", title: row["title"]?.text ?? "", favorite: row["favorite"]?.int == 1,

@@ -40,10 +40,21 @@ public actor HistorySession {
         return ClipboardExchange(local: local, peer: peer, history: store)
     }
 
-    public func rows(query: String, favorites: Bool, offset: Int = 0) async throws -> [HistoryEntry] {
+    public func rows(query: String, favorites: Bool, offset: Int = 0, listID: String? = nil) async throws -> [HistoryEntry] {
+        try requireOpen()
         try Task.checkCancellation()
-        return try await store.search(query, limit: 100, offset: offset, favoritesOnly: favorites)
+        return try await store.search(query, limit: 100, offset: offset, favoritesOnly: favorites, listID: listID)
     }
+    public func setTitle(_ id: UUID, title: String?) async throws { try requireOpen(); try await store.setTitle(id, title: title) }
+    public func lists() async throws -> [HistoryList] { try requireOpen(); return try await store.lists() }
+    public func list(_ id: String) async throws -> HistoryListContents { try requireOpen(); return try await store.list(id) }
+    public func createList(name: String) async throws -> HistoryList { try requireOpen(); return try await store.createList(name: name) }
+    public func renameList(_ id: String, to name: String) async throws { try requireOpen(); try await store.renameList(id, to: name) }
+    public func deleteList(_ id: String) async throws { try requireOpen(); try await store.deleteList(id) }
+    public func addListMember(_ historyID: UUID, to listID: String) async throws { try requireOpen(); try await store.addListMember(historyID, to: listID) }
+    public func removeListMember(_ historyID: UUID, from listID: String) async throws { try requireOpen(); try await store.removeListMember(historyID, from: listID) }
+    private func requireOpen() throws { guard !closed else { throw HistoryError.cancelled } }
+
     public func capture(pasteboardName: String) async throws -> UUID {
         guard !closed else { throw HistoryError.cancelled }
         guard !preparingPayload else { throw HistoryError.writerLimit }

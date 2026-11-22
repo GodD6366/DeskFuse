@@ -6,11 +6,23 @@ import SwiftUI
 struct WorkflowsView: View {
     @ObservedObject var runtime: AppRuntime
     @StateObject var model: WorkflowsModel
+    @StateObject var automation: WorkflowsAutomationModel
     @State private var deletePending = false
+    @State private var pane: Pane = .definitions
 
-    init(runtime: AppRuntime, model: WorkflowsModel) {
+    private enum Pane: String, CaseIterable {
+        case definitions
+        case automation
+    }
+
+    init(
+        runtime: AppRuntime,
+        model: WorkflowsModel,
+        automation: WorkflowsAutomationModel
+    ) {
         self.runtime = runtime
         _model = StateObject(wrappedValue: model)
+        _automation = StateObject(wrappedValue: automation)
     }
 
     var body: some View {
@@ -19,6 +31,13 @@ struct WorkflowsView: View {
             Divider()
             if !runtime.workflowReady {
                 unavailable
+            } else if pane == .automation {
+                WorkflowsAutomationPanel(
+                    runtime: runtime,
+                    model: automation,
+                    workflows: model
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HSplitView {
                     sidebar.frame(minWidth: 220, idealWidth: 250, maxWidth: 320)
@@ -69,17 +88,25 @@ struct WorkflowsView: View {
     private var header: some View {
         HStack(spacing: 12) {
             Image(systemName: "square.stack.3d.up").font(.title2).foregroundStyle(.secondary)
-            Text("工作流").font(.title2.weight(.semibold))
+            Picker("", selection: $pane) {
+                Text("工作流").tag(Pane.definitions)
+                Text("自动规则").tag(Pane.automation)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 190)
             Spacer()
             if model.loading || model.saving { ProgressView().controlSize(.small) }
-            Button("新建", systemImage: "plus") { Task { await model.createWorkflow() } }
-                .disabled(model.running || model.saving)
-            Button("复制", systemImage: "doc.on.doc") { Task { await model.duplicateSelected() } }
-                .disabled(model.savedDefinition == nil || model.running || model.saving)
-            Button("删除", systemImage: "trash") { deletePending = true }
-                .disabled(model.savedDefinition == nil || model.running || model.saving)
-            Button("重新载入", systemImage: "arrow.clockwise") { Task { await model.load() } }
-                .disabled(model.running || model.isDirty || model.saving)
+            if pane == .definitions {
+                Button("新建", systemImage: "plus") { Task { await model.createWorkflow() } }
+                    .disabled(model.running || model.saving)
+                Button("复制", systemImage: "doc.on.doc") { Task { await model.duplicateSelected() } }
+                    .disabled(model.savedDefinition == nil || model.running || model.saving)
+                Button("删除", systemImage: "trash") { deletePending = true }
+                    .disabled(model.savedDefinition == nil || model.running || model.saving)
+                Button("重新载入", systemImage: "arrow.clockwise") { Task { await model.load() } }
+                    .disabled(model.running || model.isDirty || model.saving)
+            }
         }.padding(16)
     }
 
