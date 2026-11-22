@@ -8,15 +8,24 @@ ARCH="${DESKFUSE_V2_AUDIO_ARCH:-universal}"
 OUTPUT="$ROOT/target/v2-audio-broker"
 APP_REQUIREMENT=""
 CORE_REQUIREMENT=""
+DEFAULT_CORE_REQUIREMENT='identifier "com.apple.audio.coreaudiod" and anchor apple'
 
 usage() {
   cat <<'USAGE'
 Usage: scripts/build-v2-audio-broker.sh [arm64|x86_64|universal] [--out DIR]
        [--app-requirement REQUIREMENT] [--core-requirement REQUIREMENT]
 
-Builds target/v2-audio-broker/DeskFuseAudioBroker and stages the LaunchDaemon
-plist. Only compilation and staging are performed. No codesign, install,
-launchctl bootstrap, sudo, or broker execution.
+Builds target/v2-audio-broker/DeskFuseAudioBroker, validates the LaunchDaemon
+plist, and writes digest-bound DeskFuseAudioBroker.build.json metadata. The
+previous artifact is replaced only after staging succeeds. Only compilation and
+staging are performed. No codesign, install, launchctl bootstrap, sudo, or
+broker execution.
+
+If the broker is signed after this script runs, re-record the metadata so its
+broker_sha256 binds to the signed binary:
+  scripts/v2-audio.py record-build --binary <signed-broker> \
+    --output <metadata> --architecture <arch> \
+    --app-requirement <requirement>
 USAGE
 }
 
@@ -58,6 +67,20 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
+case "$OUTPUT" in
+  /*) ;;
+  *) OUTPUT="$ROOT/$OUTPUT" ;;
+esac
+OUTPUT="$(/usr/bin/python3 -c 'import os,sys; print(os.path.normpath(os.path.abspath(sys.argv[1])))' "$OUTPUT")"
+if [[ "$OUTPUT" == "/" ]]; then
+  echo "Refusing to use the filesystem root as --out" >&2
+  exit 2
+fi
+if [[ -L "$OUTPUT" ]]; then
+  echo "Refusing a symlink --out directory: $OUTPUT" >&2
+  exit 2
+fi
+
 if [[ -z "${DEVELOPER_DIR:-}" && "$(xcode-select -p)" == */CommandLineTools ]]; then
   for candidate in /Applications/Xcode.app/Contents/Developer /Applications/Xcode-beta.app/Contents/Developer; do
     if [[ -d "$candidate" ]]; then
@@ -93,9 +116,12 @@ if [[ -n "$CORE_REQUIREMENT" ]]; then
   DEFINES+=("-DDFAB_CORE_PEER_REQUIREMENT=\"$(escape_c_string "$CORE_REQUIREMENT")\"")
 fi
 
-STAGE="$OUTPUT/.stage"
-rm -rf "$STAGE" "$OUTPUT/DeskFuseAudioBroker"
-mkdir -p "$STAGE"
+mkdir -p "$OUTPUT"
+STAGE="$(mktemp -d "$OUTPUT/.stage.XXXXXX")"
+cleanup() {
+  rm -rf "$STAGE"
+}
+trap cleanup EXIT
 
 "$CC" \
   -std=c11 \
@@ -116,9 +142,17 @@ mkdir -p "$STAGE"
   -o "$STAGE/DeskFuseAudioBroker"
 
 chmod 755 "$STAGE/DeskFuseAudioBroker"
-/bin/mv "$STAGE/DeskFuseAudioBroker" "$OUTPUT/DeskFuseAudioBroker"
 "$PLUTIL" -lint "$ROOT/native/macos/AudioBroker/com.deskfuse.v2.audio.broker.plist" >/dev/null
+/usr/bin/python3 "$ROOT/scripts/v2-audio.py" record-build \
+  --output "$STAGE/DeskFuseAudioBroker.build.json" \
+  --binary "$STAGE/DeskFuseAudioBroker" \
+  --architecture "$ARCH" \
+  --app-requirement "$APP_REQUIREMENT" \
+  --core-requirement "${CORE_REQUIREMENT:-$DEFAULT_CORE_REQUIREMENT}"
+"/bin/mv" "$STAGE/DeskFuseAudioBroker" "$OUTPUT/DeskFuseAudioBroker"
+"/bin/mv" "$STAGE/DeskFuseAudioBroker.build.json" "$OUTPUT/DeskFuseAudioBroker.build.json"
 echo "Built: $OUTPUT/DeskFuseAudioBroker"
 "$FILE" "$OUTPUT/DeskFuseAudioBroker"
 "$OTOOL" -L "$OUTPUT/DeskFuseAudioBroker"
+echo "Build metadata: $OUTPUT/DeskFuseAudioBroker.build.json"
 echo "Not signed, not installed, no launchctl bootstrap was requested."
