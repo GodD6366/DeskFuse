@@ -46,6 +46,26 @@ public struct WorkflowClipboardSnapshot: Equatable, Sendable {
     }
 }
 
+public struct ClipboardMarkerSnapshot: Equatable, Sendable {
+    public let generation: Int
+    public let values: [String: Data]
+
+    public init(generation: Int, values: [String: Data]) {
+        self.generation = generation
+        self.values = values
+    }
+}
+
+public struct ClipboardReferenceSnapshot: Equatable, Sendable {
+    public let generation: Int
+    public let fileURLs: [URL]
+
+    public init(generation: Int, fileURLs: [URL]) {
+        self.generation = generation
+        self.fileURLs = fileURLs
+    }
+}
+
 /// One child process per capture, one request, then reap. The pasteboard read
 /// that can block on another application's data provider never runs in the app
 /// process; a hard parent deadline kills and reaps the child. Payload bytes
@@ -127,6 +147,37 @@ public actor ClipboardCaptureWorkerClient {
         return try Self.workflowSnapshot(from: payload)
     }
 
+    /// Reads only DeskFuse's origin and file-reference markers. No text, image
+    /// or referenced file content is read, so retention and startup recovery
+    /// never depend on a content provider just to learn what we published.
+    public func readMarkers(name: String) async throws -> ClipboardMarkerSnapshot {
+        let payload = try await perform(
+            mode: .markers,
+            name: name,
+            expectedChangeCount: nil,
+            maximumBytes: MaterializedClipboard.maximumBytes,
+            allowOwnPublication: true
+        )
+        return ClipboardMarkerSnapshot(generation: payload.changeCount, values: payload.markers)
+    }
+
+    /// Reads a bounded file URL list without materializing text or images and
+    /// without opening the referenced files. A worker failure is propagated so
+    /// callers can protect retained results instead of treating it as empty.
+    public func readFileReferences(
+        name: String,
+        expectedChangeCount: Int? = nil
+    ) async throws -> ClipboardReferenceSnapshot {
+        let payload = try await perform(
+            mode: .references,
+            name: name,
+            expectedChangeCount: expectedChangeCount,
+            maximumBytes: MaterializedClipboard.maximumBytes,
+            allowOwnPublication: true
+        )
+        return ClipboardReferenceSnapshot(generation: payload.changeCount, fileURLs: payload.fileURLs)
+    }
+
     private func perform(
         mode: ClipboardCaptureMode,
         name: String,
@@ -192,6 +243,7 @@ private struct CapturePayload: Sendable {
     let payloads: [String: Data]
     let fileURLs: [URL]
     let fileByteCount: Int
+    let markers: [String: Data]
     let isOwnPublication: Bool
 }
 
@@ -429,6 +481,9 @@ private final class CaptureOperation: @unchecked Sendable {
                   reply.mode == mode,
                   reply.changeCount >= 0,
                   reply.formats.count <= ClipboardCaptureWire.maximumFormats,
+                  reply.markers.map({
+                      $0.count <= ClipboardCaptureWire.markerTypes.count
+                  }) ?? true,
                   reply.fileByteCount.map({
                       $0 >= 0 && $0 <= Int(WorkflowLimits.maximumFileTotalBytes)
                   }) ?? true else {
@@ -436,7 +491,7 @@ private final class CaptureOperation: @unchecked Sendable {
             }
             changeCount = reply.changeCount
             if let code = reply.error {
-                guard reply.formats.isEmpty, reply.fileURLs == nil,
+                guard reply.formats.isEmpty, reply.fileURLs == nil, reply.markers == nil,
                       let errorCode = ClipboardCaptureWire.ErrorCode(rawValue: code) else {
                     throw ClipboardCaptureWorkerError.invalidReply
                 }
@@ -449,12 +504,28 @@ private final class CaptureOperation: @unchecked Sendable {
             if let expectedChangeCount, expectedChangeCount != reply.changeCount {
                 throw ClipboardCaptureError.changedDuringRead
             }
-            switch (reply.fileURLs, reply.formats.isEmpty) {
-            case (nil, false), (.some, true): break
-            default: throw ClipboardCaptureWorkerError.invalidReply
-            }
-            if mode == .history {
-                guard reply.fileURLs == nil else { throw ClipboardCaptureWorkerError.invalidReply }
+            switch mode {
+            case .history:
+                guard reply.fileURLs == nil, reply.markers == nil,
+                      !reply.formats.isEmpty else {
+                    throw ClipboardCaptureWorkerError.invalidReply
+                }
+            case .workflow:
+                guard reply.markers == nil else { throw ClipboardCaptureWorkerError.invalidReply }
+                switch (reply.fileURLs, reply.formats.isEmpty) {
+                case (nil, false), (.some, true): break
+                default: throw ClipboardCaptureWorkerError.invalidReply
+                }
+            case .references:
+                guard reply.formats.isEmpty, reply.markers == nil,
+                      reply.fileByteCount == nil else {
+                    throw ClipboardCaptureWorkerError.invalidReply
+                }
+            case .markers:
+                guard reply.formats.isEmpty, reply.fileURLs == nil,
+                      reply.fileByteCount == nil else {
+                    throw ClipboardCaptureWorkerError.invalidReply
+                }
             }
 
             // The child has been reaped; the files can no longer be replaced by
@@ -487,15 +558,23 @@ private final class CaptureOperation: @unchecked Sendable {
             var fileURLs: [URL] = []
             var fileByteCount = 0
             if let list = reply.fileURLs {
-                guard mode == .workflow,
+                guard mode == .workflow || mode == .references,
                       ClipboardCaptureWire.isFileListName(list.file),
                       list.count > 0,
                       list.count <= ClipboardCaptureWire.maximumFileURLEntries,
                       list.byteCount > 0,
                       list.byteCount <= ClipboardCaptureWire.maximumFileURLListBytes,
-                      let expected = ClipboardCaptureWire.digest(fromHex: list.sha256),
-                      let total = reply.fileByteCount, total >= 0 else {
+                      let expected = ClipboardCaptureWire.digest(fromHex: list.sha256) else {
                     throw ClipboardCaptureWorkerError.invalidReply
+                }
+                let total: Int
+                if mode == .workflow {
+                    guard let byteCount = reply.fileByteCount, byteCount >= 0 else {
+                        throw ClipboardCaptureWorkerError.invalidReply
+                    }
+                    total = byteCount
+                } else {
+                    total = 0
                 }
                 let data = try Self.readVerifiedFile(
                     at: temporaryDirectory.appendingPathComponent(list.file),
@@ -523,12 +602,41 @@ private final class CaptureOperation: @unchecked Sendable {
                 fileByteCount = total
             }
 
+            var markers: [String: Data] = [:]
+            if let list = reply.markers {
+                guard mode == .markers, list.count <= ClipboardCaptureWire.markerTypes.count else {
+                    throw ClipboardCaptureWorkerError.invalidReply
+                }
+                var markerBytes = 0
+                for marker in list {
+                    try Task.checkCancellation()
+                    guard ClipboardCaptureWire.markerTypes.contains(marker.type),
+                          ClipboardCaptureWire.isPayloadName(marker.file),
+                          names.insert(marker.file).inserted,
+                          markers[marker.type] == nil,
+                          marker.byteCount >= 0,
+                          marker.byteCount <= ClipboardCaptureWire.maximumMarkerBytes,
+                          marker.byteCount <= ClipboardCaptureWire.maximumMarkerTotalBytes - markerBytes,
+                          let expected = ClipboardCaptureWire.digest(fromHex: marker.sha256) else {
+                        throw ClipboardCaptureWorkerError.invalidReply
+                    }
+                    let data = try Self.readVerifiedFile(
+                        at: temporaryDirectory.appendingPathComponent(marker.file),
+                        byteCount: marker.byteCount,
+                        expected: expected
+                    )
+                    markerBytes += data.count
+                    markers[marker.type] = data
+                }
+            }
+
             outcome = "completed"
             return CapturePayload(
                 changeCount: reply.changeCount,
                 payloads: payloads,
                 fileURLs: fileURLs,
                 fileByteCount: fileByteCount,
+                markers: markers,
                 isOwnPublication: reply.isOwnPublication
             )
         } catch {
