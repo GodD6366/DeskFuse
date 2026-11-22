@@ -10,6 +10,7 @@ public enum PairingMessage: Equatable, Sendable {
     public static let maximumBodyBytes = 512
     private static let magic = Data("DF2PAIR1".utf8)
     case hello(device: DeviceID, role: PairingRole, nonce: Data)
+    case deviceName(String)
     case confirm(Data)
     case cancel(Data)
     /// Same manually selected host, new pinned listener port. Never an arbitrary
@@ -25,6 +26,9 @@ public enum PairingMessage: Equatable, Sendable {
             body.append(contentsOf: [1, 2, 0, role == .initiator ? 0 : 1])
             body.append(contentsOf: device.spkiSHA256)
             body.append(nonce)
+        case let .deviceName(name):
+            guard Self.validDeviceName(name) else { throw PairingWireError.malformed }
+            body.append(6); body.append(Data(name.utf8))
         case let .confirm(context): try appendContext(context, tag: 2, to: &body)
         case let .cancel(context): try appendContext(context, tag: 3, to: &body)
         case let .pinnedEndpoint(context, port):
@@ -45,6 +49,10 @@ public enum PairingMessage: Equatable, Sendable {
             guard data[9] == 2, data[10] == 0 else { throw PairingWireError.unsupportedVersion }
             return .hello(device: try DeviceID(spkiSHA256: Array(data[12..<44])), role: data[11] == 0 ? .initiator : .acceptor, nonce: data.subdata(in: 44..<76))
         }
+        if tag == 6 {
+            guard let name = String(data: data.dropFirst(9), encoding: .utf8), validDeviceName(name) else { throw PairingWireError.malformed }
+            return .deviceName(name)
+        }
         guard data.count == (tag == 4 ? 43 : 41) else { throw PairingWireError.malformed }
         let context = data.subdata(in: 9..<41)
         switch tag {
@@ -57,6 +65,10 @@ public enum PairingMessage: Equatable, Sendable {
         case 5: return .complete(context)
         default: throw PairingWireError.malformed
         }
+    }
+    public static func validDeviceName(_ name: String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 128 && name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
+        !name.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet(charactersIn: "\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}").contains($0) }
     }
     private func appendContext(_ context: Data, tag: UInt8, to body: inout Data) throws {
         guard context.count == 32 else { throw PairingWireError.malformed }

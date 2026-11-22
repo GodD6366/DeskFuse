@@ -7,12 +7,15 @@ public struct TrustedPeer: Codable, Equatable, Sendable {
     public let deviceID: DeviceID
     public let pairingContextID: Data
     public let trustedAt: Date
+    public let displayName: String?
+    public var name: String { displayName.flatMap { PairingMessage.validDeviceName($0) ? $0 : nil } ?? "Mac" }
     public fileprivate(set) var status: PeerTrustStatus
 
-    public init(deviceID: DeviceID, pairingContextID: Data, trustedAt: Date) {
+    public init(deviceID: DeviceID, pairingContextID: Data, trustedAt: Date, displayName: String? = nil) {
         self.deviceID = deviceID
         self.pairingContextID = pairingContextID
         self.trustedAt = trustedAt
+        self.displayName = displayName.flatMap { PairingMessage.validDeviceName($0) ? $0 : nil }
         status = .trusted
     }
 }

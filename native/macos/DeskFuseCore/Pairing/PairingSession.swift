@@ -13,6 +13,7 @@ public struct PairingSnapshot: Equatable, Sendable {
     public let local: DeviceID
     public let peer: DeviceID?
     public let contextID: Data?
+    public let peerName: String?
     public let localVerified: Bool
     public let peerConfirmed: Bool
     public let deadlineMilliseconds: UInt64
@@ -32,6 +33,9 @@ public actor PairingSession {
     private var store: PeerTrustStore
     private let local: DeviceID
     private let role: PairingRole
+    private let approval: PairingApproval
+    private let localName: String
+    private var peerName: String?
     private let now: @Sendable () -> UInt64
     private let deadline: UInt64
     private var initialConnection: UUID?
@@ -48,9 +52,10 @@ public actor PairingSession {
     private let directoryLease: PairingDirectoryLease
     private var ended = false
 
-    private init(local: DeviceID, role: PairingRole, directory: URL, duration: UInt64, now: @escaping @Sendable () -> UInt64) throws {
+    private init(local: DeviceID, role: PairingRole, directory: URL, duration: UInt64, approval: PairingApproval, localName: String, now: @escaping @Sendable () -> UInt64) throws {
         guard (1...PairingCoordinator.windowMilliseconds).contains(duration) else { throw PairingError.invalidContext }
-        self.local = local; self.role = role; self.now = now
+        guard PairingMessage.validDeviceName(localName) else { throw PairingWireError.malformed }
+        self.local = local; self.role = role; self.now = now; self.approval = approval; self.localName = localName
         directoryLease = try PairingDirectoryLease(directory: directory)
         store = try PeerTrustStore(directory: directory)
         var coordinator = PairingCoordinator(localID: local, role: role)
@@ -62,12 +67,13 @@ public actor PairingSession {
     }
     @concurrent public static func open(local: DeviceID, role: PairingRole, directory: URL,
                                         duration: UInt64 = PairingCoordinator.windowMilliseconds,
+                                        approval: PairingApproval = .fullFingerprint, localName: String = "Mac",
                                         now: @escaping @Sendable () -> UInt64 = { NativePairingClock.milliseconds }) async throws -> PairingSession {
-        try PairingSession(local: local, role: role, directory: directory, duration: duration, now: now)
+        try PairingSession(local: local, role: role, directory: directory, duration: duration, approval: approval, localName: localName, now: now)
     }
     public func snapshot() -> PairingSnapshot {
         PairingSnapshot(phase: coordinator.phase, local: local, peer: coordinator.context.map { role == .initiator ? $0.acceptor : $0.initiator } ?? initialPeer,
-                        contextID: coordinator.context?.id, localVerified: coordinator.localVerified, peerConfirmed: coordinator.peerConfirmed,
+                        contextID: coordinator.context?.id, peerName: peerName, localVerified: coordinator.localVerified, peerConfirmed: coordinator.peerConfirmed,
                         deadlineMilliseconds: deadline, failure: failure, localTrustCommitted: committed != nil)
     }
     public func trustedPeers() -> [TrustedPeer] { store.peers.values.filter { $0.status == .trusted } }
@@ -86,7 +92,9 @@ public actor PairingSession {
             guard store.peers[peer] == nil else { throw PairingError.alreadyKnown }
             guard let nonce = coordinator.localNonce else { throw PairingError.invalidState }
             initialConnection = connection; initialPeer = peer
-            return [.send(connection: connection, message: .hello(device: local, role: role, nonce: nonce))]
+            var effects: [PairingEffect] = [.send(connection: connection, message: .hello(device: local, role: role, nonce: nonce))]
+            if approval == .receiverConfirmation { effects.append(.send(connection: connection, message: .deviceName(localName))) }
+            return effects
         }
     }
     public func authenticatedPinned(peer: DeviceID, connection: UUID) -> PairingUpdate {
@@ -112,6 +120,14 @@ public actor PairingSession {
                                                  initiatorNonce: role == .initiator ? localNonce : nonce, acceptorNonce: role == .acceptor ? localNonce : nonce)
                 try coordinator.observe(context, authenticatedPeer: peer, connectionID: connection, peerAlreadyKnown: store.peers[peer] != nil, now: now())
                 helloReceived = true
+                if approval == .receiverConfirmation, role == .initiator {
+                    try coordinator.approveLocally(contextID: context.id, now: now())
+                    return [.send(connection: connection, message: .confirm(context.id))]
+                }
+                return []
+            case let .deviceName(name):
+                guard connection == initialConnection, helloReceived, peerName == nil, PairingMessage.validDeviceName(name) else { throw PairingWireError.unexpectedMessage }
+                peerName = name
                 return []
             case let .confirm(context):
                 try coordinator.receiveConfirm(contextID: context, authenticatedPeer: peer, connectionID: connection, now: now())
@@ -139,6 +155,7 @@ public actor PairingSession {
         do {
             try live()
             if coordinator.localVerified { return update([]) }
+            guard approval == .fullFingerprint else { throw PairingError.invalidState }
             guard fullFingerprint.utf8.count <= 256 else { throw IdentityError.invalidFingerprint }
             try coordinator.verifyLocally(fullFingerprint: fullFingerprint, now: now())
             failure = nil
@@ -149,6 +166,19 @@ public actor PairingSession {
         } catch IdentityError.invalidFingerprint {
             failure = "invalidFingerprint"; return update([])
         } catch { return fail(error) }
+    }
+    /// Called only by the receiving Mac's local Allow action, bound to the
+    /// dialog's original context so a stale click cannot approve a new request.
+    public func approveLocally(contextID: Data) -> PairingUpdate {
+        perform {
+            try live()
+            guard approval == .receiverConfirmation, role == .acceptor,
+                  peerName != nil, coordinator.peerConfirmed,
+                  let connection = initialConnection, contextID == coordinator.context?.id else { throw PairingError.invalidState }
+            if coordinator.localVerified { return [] }
+            try coordinator.approveLocally(contextID: contextID, now: now())
+            return [.send(connection: connection, message: .confirm(contextID))] + requestListenerIfReady()
+        }
     }
     public func pinnedListenerReady(port: UInt16) -> PairingUpdate {
         perform {
@@ -218,7 +248,7 @@ public actor PairingSession {
     }
     private func commitIfReady() throws -> [PairingEffect] {
         guard coordinator.mayCommitTrust else { return [] }
-        try coordinator.commitTrust(to: &store, now: now())
+        try coordinator.commitTrust(to: &store, now: now(), displayName: peerName)
         guard let peer = coordinator.pendingPeerPin, let record = store.trusted(peer) else { throw PairingError.incomplete }
         committed = record
         return [.completed(record)]

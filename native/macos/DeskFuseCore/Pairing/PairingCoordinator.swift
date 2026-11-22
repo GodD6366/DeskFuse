@@ -8,6 +8,10 @@ public enum PairingError: String, Error, Sendable {
     case trustStoreBusy
 }
 
+/// Product pairing uses a local request plus approval on the receiving Mac.
+/// Full-fingerprint mode remains only for historical low-level PoC fixtures.
+public enum PairingApproval: Sendable { case fullFingerprint, receiverConfirmation }
+
 public enum PairingRole: Equatable, Sendable { case initiator, acceptor }
 
 public struct PairingContext: Equatable, Sendable {
@@ -112,6 +116,17 @@ public struct PairingCoordinator: Sendable {
         phase = peerConfirmed ? .pendingPin : .localVerified
     }
 
+    /// Local consent to THIS observed connection/context. The initiator's
+    /// explicit Connect action supplies its consent; the acceptor requires a
+    /// local dialog action. A network Confirm cannot call this method.
+    public mutating func approveLocally(contextID: Data, now: UInt64) throws {
+        try checkWindow(now)
+        guard phase == .peerObserved || phase == .localVerified,
+              contextID == context?.id, peerID != nil else { throw PairingError.invalidState }
+        localVerified = true
+        phase = peerConfirmed ? .pendingPin : .localVerified
+    }
+
     public mutating func receiveConfirm(contextID: Data, authenticatedPeer: DeviceID, connectionID: UUID, now: UInt64) throws {
         try checkWindow(now)
         try checkBinding(contextID, peer: authenticatedPeer)
@@ -163,10 +178,10 @@ public struct PairingCoordinator: Sendable {
         peerComplete = true
     }
 
-    public mutating func commitTrust(to store: inout PeerTrustStore, now: UInt64, date: Date = Date()) throws {
+    public mutating func commitTrust(to store: inout PeerTrustStore, now: UInt64, date: Date = Date(), displayName: String? = nil) throws {
         try checkWindow(now)
         guard mayCommitTrust, let context, let peerID else { throw PairingError.incomplete }
-        try store.trust(TrustedPeer(deviceID: peerID, pairingContextID: context.id, trustedAt: date))
+        try store.trust(TrustedPeer(deviceID: peerID, pairingContextID: context.id, trustedAt: date, displayName: displayName))
         trustWasCommitted = true
         phase = .locallyCommitted
     }

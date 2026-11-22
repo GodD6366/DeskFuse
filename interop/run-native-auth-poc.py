@@ -179,8 +179,7 @@ def main() -> int:
                 run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--pairing-ui-check", "--evidence-directory", str(output)],
                     "pairing-ui-report.json", "pairing-ui-runtime.log")
                 pairing_ui = json.loads((output / "pairing-ui-report.json").read_text())
-                assert all(pairing_ui[key] is True for key in ["passed", "preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer",
-                                                              "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded",
+                assert all(pairing_ui[key] is True for key in ["passed", "preparationSettledOnClose", "receiverConsentPending", "requestWaitsForReceiver", "bothSaved", "trustReloaded",
                                                               "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening",
                                                               "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp",
                                                               "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain",
@@ -190,7 +189,7 @@ def main() -> int:
                                                               "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy",
                                                               "clipboardBulkDownloadedCopiedExactly", "clipboardBulkKeptMainAndInput", "clipboardBulkExplicitReshareMergesLocally"])
                 assert all(pairing_ui[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "realOutOfBandUserVerification"])
-                for image in ["pairing-awaiting.png", "pairing-mismatch.png", "pairing-saved.png", "devices-connected.png", "clipboard-received.png", "clipboard-dark-narrow.png"]:
+                for image in ["pairing-awaiting.png", "pairing-request.png", "pairing-saved.png", "devices-connected.png", "clipboard-received.png", "clipboard-dark-narrow.png"]:
                     assert (output / image).stat().st_size > 1000
             if args.input_delivery:
                 run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--input-delivery-check"], "input-delivery-report.json", "input-delivery-runtime.log")

@@ -15,7 +15,7 @@
 
 ### 1.2 首次配对状态机
 
-一期采用**双端核验完整 256 位 SPKI 指纹**，不使用静态 6 位公钥哈希。通过直接查看对端屏幕或扫描其二维码核验完整指纹；同一未认证网络传来的指纹不构成可信核验。短码方案暂缓，采用条件见 ADR-002。
+一期首次配对采用**发起请求、对端弹窗允许/拒绝**（2026-11-22用户修订），不要求显示或核对指纹/短码。后台保留完整SPKI身份、mTLS及配对后的pin；设备名只作显示。新请求的首次信任由本地交互建立，不宣称带外核验保证，见ADR-002。
 
 ```text
 Closed → PairingWindow → PeerObserved → LocalVerified
@@ -25,10 +25,10 @@ Closed → PairingWindow → PeerObserved → LocalVerified
 
 - 只有用户主动开启 PairingWindow 才监听配对请求。QUIC 使用 `deskfuse/2-pair`，TCP 使用 `deskfuse/2-pair-tcp`；双方呈现证书，但此阶段不能授权业务。
 - `PairingContext` 包含发起方／接受方完整 DeviceId、各自 32B CSPRNG nonce 和协议版本。确认、取消、完成消息必须携带整个 context 的标识；Phase 0B 固定其规范编码和哈希向量。
-- `LocalVerified` 只能由本机用户核验触发；收到对端 Confirm 不得替代本地确认。双方 Confirm 必须绑定同一 context，身份／nonce 变更要求重新核验。
+- `LocalVerified` 在发起端表示本机主动发起的请求，在接受端只能由本机弹窗允许触发；收到对端Confirm不得替代接受端本地允许。双方Confirm绑定同一context；身份/nonce变更要求重新请求并允许。
 - PendingPin 是临时配对授权，仅允许新的 pinned mTLS 连接完成配对，不得执行输入、剪贴板、文件或工作流。双方通过新连接交换匹配 context 的 Complete 后各自事务化保存 TrustedPeer。
 - 不假设跨机器持久化是原子的。新业务连接必须双方报告 Trusted/Ready 才激活；一端提交后另一端断电时显示未完成，仅允许有效窗口内受限恢复，否则重新配对。PendingPin 不跨进程重启恢复。
-- PairingContext 不作为 bearer secret；安全依据是完整带外指纹核验与 TLS 私钥证明。已配对 pin 冲突必须报错，不自动覆盖。
+- PairingContext 不作为 bearer secret；首次信任依据是本地发起/对端允许，后续连接依据是已保存pin与TLS私钥证明。已配对 pin 冲突必须报错，不自动覆盖。
 
 ## 2. 连接、逻辑会话与通道
 

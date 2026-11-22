@@ -213,7 +213,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             guard let port = second.port else { throw AppActionError.sessionUnavailable }
             first.host = "127.0.0.1"; first.remotePort = String(port)
             await first.beginConnecting()
-            try await waitForPairing { first.snapshot?.phase == .peerObserved && second.snapshot?.phase == .peerObserved }
+            try await waitForPairing { first.snapshot?.localVerified == true && second.pairingRequest != nil }
             let evidenceDirectory = CommandLine.arguments.firstIndex(of: "--evidence-directory").flatMap { index in
                 index + 1 < CommandLine.arguments.count ? URL(fileURLWithPath: CommandLine.arguments[index + 1]) : nil
             }
@@ -222,27 +222,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 try await Task.sleep(for: .milliseconds(150))
                 try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-awaiting.png"))
             }
-            first.fingerprintInput = first.localFingerprint
-            first.verifyLocally()
-            try await waitForPairing { first.error != nil }
-            report["mismatchVisibleAndNoTrust"] = first.peers.isEmpty && first.snapshot?.localVerified == false
-            if let evidenceDirectory {
-                try await Task.sleep(for: .milliseconds(200))
-                report["mismatchSurvivesTimer"] = first.error != nil
-                firstWindow.window?.appearance = NSAppearance(named: .darkAqua)
-                firstWindow.window?.setContentSize(NSSize(width: 640, height: 500))
-                try await Task.sleep(for: .milliseconds(150))
-                try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-mismatch.png"))
-                firstWindow.window?.appearance = NSAppearance(named: .aqua)
-                firstWindow.window?.setContentSize(NSSize(width: 720, height: 700))
-            } else {
-                try await Task.sleep(for: .milliseconds(200))
-                report["mismatchSurvivesTimer"] = first.error != nil
-            }
-            first.fingerprintInput = second.localFingerprint; first.verifyLocally()
-            try await waitForPairing { first.snapshot?.localVerified == true && second.snapshot?.peerConfirmed == true }
-            report["oneLocalConfirmationDoesNotPairPeer"] = second.snapshot?.localVerified == false && second.peers.isEmpty
-            second.fingerprintInput = first.localFingerprint; second.verifyLocally()
+            report["receiverConsentPending"] = first.peers.isEmpty && second.peers.isEmpty && second.snapshot?.localVerified == false && first.snapshot?.localVerified == true
+            try await Task.sleep(for: .milliseconds(200))
+            report["requestWaitsForReceiver"] = second.pairingRequest != nil && first.peers.isEmpty && second.peers.isEmpty
+            if let evidenceDirectory { try snapshotWindow(secondWindow, at: evidenceDirectory.appendingPathComponent("pairing-request.png")) }
+            guard let request = second.pairingRequest else { throw AppActionError.sessionUnavailable }
+            second.approvePairing(request)
             try await waitForPairing { first.localTrustCommitted && second.localTrustCommitted && first.peers.count == 1 && second.peers.count == 1 }
             report["bothSaved"] = first.peers[0].pairingContextID == second.peers[0].pairingContextID
             if let evidenceDirectory { try await Task.sleep(for: .milliseconds(150)); try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-saved.png")) }
@@ -364,7 +349,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["closedWindowStopsPairing"] = !first.hasAttempt && first.port == nil
             let diagnostic = first.diagnostics()
             report["diagnosticsOmitIdentity"] = !diagnostic.contains(first.localFingerprint) && !diagnostic.contains(second.localFingerprint)
-            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy", "clipboardBulkDownloadedCopiedExactly", "clipboardBulkKeptMainAndInput", "clipboardBulkExplicitReshareMergesLocally"]
+            let checks = ["preparationSettledOnClose", "receiverConsentPending", "requestWaitsForReceiver", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy", "clipboardBulkDownloadedCopiedExactly", "clipboardBulkKeptMainAndInput", "clipboardBulkExplicitReshareMergesLocally"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
         } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
         await first.close(); await second.close(); await earlyClose.close()

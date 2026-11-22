@@ -1,3 +1,5 @@
+> 2026-11-22 当前产品交互已按用户要求变更为“主动请求 → 对端弹窗允许/拒绝”，不再显示/输入/核对指纹。`NativePairingNode`默认使用`receiverConfirmation`，本页以下指纹流程仅记录历史`fullFingerprint`模型/探针；不能当成新流程的验证结果。后台身份、context、pinned Complete、事务信任和主会话双Ready保留。新代码与原生App仅完成编译检查，集中测试尚未执行。名称通过有界DeviceName消息交换并保存在可选displayName字段，旧记录兼容。
+
 # 受限原生配对与新连接 Complete
 
 Phase 0A可运行实现，不是冻结Protobuf合同。首次配对只在本地显式开的120s窗口接受未知自签证书。完整指纹由本机用户通过可信屏幕核验；网络Confirm从不代替本地核验，探针用已知fixture调用本地入口不算人工带外验收。

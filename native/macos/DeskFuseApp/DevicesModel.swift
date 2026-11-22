@@ -6,6 +6,12 @@ import DeskFuseCore
 import Foundation
 import Network
 
+struct PairingRequest: Identifiable {
+    let contextID: Data
+    let name: String
+    var id: Data { contextID }
+}
+
 @MainActor
 final class DevicesModel: ObservableObject {
     @Published private(set) var localFingerprint = ""
@@ -17,7 +23,9 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var error: String?
     @Published var host = ""
     @Published var remotePort = ""
-    @Published var fingerprintInput = ""
+    @Published private(set) var pairingRequest: PairingRequest?
+    private var pairingRole: PairingRole?
+    private var decidedPairingContext: Data?
     @Published private(set) var mainSnapshot: MainConnectionSnapshot?
     @Published var mainHost = ""
     @Published var mainRemotePort = ""
@@ -62,7 +70,8 @@ final class DevicesModel: ObservableObject {
     private var diagnosticError: String?
     var awaitingPeer: Bool { node != nil && snapshot?.phase == .pairingWindow }
     var hasAttempt: Bool { node != nil }
-    var peerFingerprint: String? { snapshot?.peer?.displayFingerprint }
+    var identityReady: Bool { identity != nil }
+    var peerName: String { snapshot?.peerName ?? "Mac" }
     var localTrustCommitted: Bool { snapshot?.localTrustCommitted == true }
     var mainActive: Bool { main?.isActive == true }
     var hasMainAttempt: Bool { main != nil && main?.isStopped == false }
@@ -120,12 +129,12 @@ final class DevicesModel: ObservableObject {
             guard !address.isEmpty, address.utf8.count <= 253, !address.contains(where: { $0.isWhitespace || $0.isNewline || "/\\?#@".contains($0) }),
                   let targetPort, targetPort > 0 else { error = "请输入对端的主机地址和 1–65535 端口，不包含网址前缀。"; return }
         }
-        busy = true; error = nil; diagnosticError = nil; fingerprintInput = ""
+        busy = true; error = nil; diagnosticError = nil; pairingRequest = nil; decidedPairingContext = nil; pairingRole = role
         generation += 1
         let operation = generation
         defer { busy = false; preparing = nil }
         do {
-            let preparation = Task { try await NativePairingNode.open(identity: identity, role: role, directory: directory, bindHost: bindHost, duration: duration) }
+            let preparation = Task { try await NativePairingNode.open(identity: identity, role: role, directory: directory, bindHost: bindHost, duration: duration, localName: Self.localDeviceName()) }
             preparing = preparation
             let opened = try await preparation.value
             guard operation == generation, !stopping else { await opened.close(); return }
@@ -134,13 +143,19 @@ final class DevicesModel: ObservableObject {
             opened.onSnapshot = { [weak self, weak opened] value in
                 guard let self, self.node === opened else { return }
                 self.snapshot = value
+                if value.phase == .closed || value.localVerified || value.localTrustCommitted { self.pairingRequest = nil }
+                if self.pairingRole == .acceptor, value.phase == .peerObserved, value.peerConfirmed,
+                   let context = value.contextID, let name = value.peerName, self.decidedPairingContext != context {
+                    self.pairingRequest = PairingRequest(contextID: context, name: name)
+                    NSApp.activate(ignoringOtherApps: true)
+                }
                 if value.phase != .pairingWindow { self.port = nil }
                 if let failure = value.failure { self.recordPairing(failure) }
                 else { self.error = nil }
                 switch value.phase {
                 case .pairingWindow: break
-                case .peerObserved: self.status = "核对对端完整指纹"
-                case .localVerified: self.status = "本机已确认，等待对端确认"
+                case .peerObserved: self.status = role == .acceptor ? "收到配对请求，请选择允许或拒绝" : "等待对端允许配对"
+                case .localVerified: self.status = role == .initiator ? "已发送请求，等待对端允许" : "已允许，正在保存配对"
                 case .pendingPin, .pinnedReconnect: self.status = "正在完成双向配对…"
                 case .locallyCommitted: self.status = "配对已保存在本机"
                 case .closed:
@@ -163,9 +178,24 @@ final class DevicesModel: ObservableObject {
             if operation == generation { record(error); node?.stop(); node = nil; port = nil }
         }
     }
-    func verifyLocally() {
-        guard let node, !node.isStopped, !localTrustCommitted else { return }
-        node.verifyLocally(fullFingerprint: fingerprintInput)
+    func approvePairing(_ request: PairingRequest) {
+        guard let node, !node.isStopped, snapshot?.contextID == request.contextID,
+              pairingRequest?.contextID == request.contextID, !localTrustCommitted else { return }
+        decidedPairingContext = request.contextID; pairingRequest = nil
+        node.approveLocally(contextID: request.contextID)
+    }
+    func rejectPairing(_ request: PairingRequest) {
+        guard let node, !node.isStopped, snapshot?.contextID == request.contextID,
+              pairingRequest?.contextID == request.contextID else { return }
+        decidedPairingContext = request.contextID; pairingRequest = nil
+        node.cancelLocally()
+    }
+    private static func localDeviceName() -> String {
+        let raw = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        var name = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while name.utf8.count > 128 { name.removeLast() }
+        return PairingMessage.validDeviceName(name) ? name : "Mac"
     }
     /// Closing the UI stops listeners synchronously before its asynchronous
     /// actor cleanup. A later begin waits for the same directory lease release.
@@ -174,7 +204,7 @@ final class DevicesModel: ObservableObject {
         let old = node
         old?.stop(reason: "local-window-closed")
         await old?.close()
-        if node === old { node = nil; snapshot = nil; port = nil; status = ""; fingerprintInput = ""; error = nil }
+        if node === old { node = nil; snapshot = nil; port = nil; status = ""; pairingRequest = nil; pairingRole = nil; decidedPairingContext = nil; error = nil }
     }
     func cancelFromWindow() {
         generation += 1; node?.stop(reason: "local-window-closed")
@@ -555,10 +585,9 @@ final class DevicesModel: ObservableObject {
     private func record(_ value: any Error) { recordPairing(String(describing: value)) }
     private func recordPairing(_ value: String) {
         diagnosticError = String(value.prefix(1024))
-        if value.contains("fingerprintMismatch") || value.contains("invalidFingerprint") { error = "指纹不一致或不完整。请在对端屏幕核对全部 64 个十六进制字符，不要只核对首尾。" }
-        else if value.contains("alreadyKnown") { error = "这台设备已有配对记录。请先在两端核对记录；需要重配时使用明确的“解除配对”。" }
+        if value.contains("alreadyKnown") { error = "这台设备已有配对记录。请先查看已保存设备；需要重配时使用明确的“解除配对”。" }
         else if value.contains("trustStoreBusy") { error = "另一个配对窗口正在使用设备记录。结束该窗口后再试。" }
-        else if value.contains("expired") { error = "配对窗口已到期。重新开启后，需要在两端重新核验。" }
+        else if value.contains("expired") { error = "配对窗口已到期。重新发起请求后，在对端允许即可。" }
         else { error = "配对未能完成。检查对端仍在等待、地址和端口正确；仍失败时复制诊断并反馈。" }
     }
 }
