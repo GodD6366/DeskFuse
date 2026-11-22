@@ -111,7 +111,44 @@ final class TransferDirectory {
         try flatName(name); try flatName(destination)
         guard renameat(descriptor, name, target.descriptor, destination) == 0 else { throw TransferError.unsafeFile }
     }
+    func moveExclusive(_ name: String, to target: TransferDirectory, name destination: String) throws {
+        try flatName(name); try flatName(destination)
+        guard renameatx_np(descriptor, name, target.descriptor, destination, UInt32(RENAME_EXCL)) == 0 else { throw TransferError.unsafeFile }
+    }
     func synchronize() throws { guard fsync(descriptor) == 0 else { throw TransferError.unsafeFile } }
+    func exists(_ name: String) throws -> Bool {
+        try flatName(name)
+        var info = stat()
+        if fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
+        guard errno == ENOENT else { throw TransferError.unsafeFile }
+        return false
+    }
+    /// Only for an internally owned staging tree. Does not follow links, and
+    /// refuses a larger/deeper tree rather than deleting outside its budget.
+    func removeTree(_ name: String, remaining: inout Int, depth: Int = 0) throws {
+        try flatName(name)
+        guard depth <= 65, remaining > 0 else { throw TransferError.tooLarge }
+        remaining -= 1
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw TransferError.unsafeFile }
+        if info.st_mode & S_IFMT == S_IFDIR {
+            let directory = try child(name)
+            for childName in try directory.names(limit: remaining) {
+                try directory.removeTree(childName, remaining: &remaining, depth: depth + 1)
+            }
+            directory.close()
+            guard unlinkat(descriptor, name, AT_REMOVEDIR) == 0 else { throw TransferError.unsafeFile }
+        } else { try removeFile(name) }
+    }
+    /// Recheck the public path before returning URLs; descriptor-relative work
+    /// must not silently publish a renamed/replaced root under another path.
+    func matches(_ url: URL) throws -> Bool {
+        let other = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard other >= 0 else { return false }
+        defer { Darwin.close(other) }
+        let first = try TransferFileSignature(descriptor), second = try TransferFileSignature(other)
+        return first.device == second.device && first.inode == second.inode
+    }
     func removeFlatDirectory(_ name: String, maximumFiles: Int = TransferManifest.maximumEntries + 1) throws {
         let directory = try child(name)
         for file in try directory.names(limit: maximumFiles) {

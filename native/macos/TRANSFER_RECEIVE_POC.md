@@ -13,3 +13,13 @@ close 保留已确认部分供后续授权会话恢复；remove 先原子重命�
 尚未接网络/原生 App、未物化本地目录树、未发布文件剪贴板引用；磁盘满、强杀/断电、吞吐与跨机均未测试。完整磁盘预算不等于此处 payload 配额。
 
 本阶段实际执行：`swift build --package-path native/macos --product DeskFuseNativeApp`。没有运行测试、发布或改安装。
+
+## 完整本地文件物化与保护
+
+新增 `materialize`：仅verified任务可用，按已验证相对清单用descriptor-relative操作构建私有树；每个文件复制时再次完整hash，文件/目录同步后以排他rename提交`files`。不继承可执行权限/ACL/硬链接，保留空目录和空文件。返回前核对根目录实际inode与URL匹配，不把源端路径当成本地文件。
+
+再次发布已物化文件前检查精确目录子项和文件完整hash；本地消费者修改后拒绝再次发布，不静默覆盖用户修改。每次物化返回一个持久保护token（最多32），references文件原子更新。活跃保护禁止删除；重启保留保护。释放保护不自动GC已物化树，显式清理还需`allowMaterialized`，避免消费者刚取得路径就被删除。后续App需将token生命周期绑定pasteboard/拖出并提供本地清理入口。
+
+物化产生第二份payload，接纳、物化与重启配额均计入双份；仍不包含目录/日志/元数据完整磁盘预算。删除墓碑和中断物化仅在内部拥有的目录树内按fd/no-follow/项目深度预算回收。物化重启恢复、权限/磁盘满、消费者改写及剪贴板交互尚未测试。
+
+本阶段仅运行`swift build --package-path native/macos --product DeskFuseNativeApp`，未运行任何测试，未启动App或发布。
