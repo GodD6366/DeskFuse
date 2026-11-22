@@ -437,7 +437,8 @@ extension AudioPeerSession {
         try self.init(
             peer: peer,
             mainSessionID: AudioMainSessionIdentity.sessionID(for: control),
-            generation: control.generation
+            generation: control.generation,
+            controlSessionID: control.sessionID
         )
     }
 }

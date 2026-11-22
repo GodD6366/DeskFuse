@@ -132,6 +132,43 @@ struct DevicesView: View {
                     if let error = model.inputError {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
+                    if model.audioAvailable {
+                        GroupBox("虚拟麦克风") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if let state = model.audioSnapshot {
+                                    Toggle("允许这次连接发送本机麦克风", isOn: Binding(
+                                        get: { state.captureAllowed }, set: { model.setAudioCaptureAllowed($0) }))
+                                    Toggle("允许这次连接接收对端麦克风", isOn: Binding(
+                                        get: { state.receivingAllowed }, set: { model.setAudioReceivingAllowed($0) }))
+                                    Text("发送许可也允许对端请求本机采集。接收需要本机已安装并配置 v2 音频驱动与 broker。")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    HStack {
+                                        Picker("本机输入", selection: $model.audioDeviceUID) {
+                                            Text("系统默认").tag("")
+                                            ForEach(model.audioDevices) { device in Text(device.name).tag(device.uid) }
+                                        }.onChange(of: model.audioDeviceUID) { _, _ in model.selectAudioInput() }
+                                        Button("刷新设备") { model.refreshAudioDevices() }
+                                        Button("麦克风权限") { Task { await model.requestMicrophonePermission() } }
+                                    }
+                                    HStack {
+                                        if state.capture == nil {
+                                            Button("发送麦克风") { Task { await model.requestAudio(.capture) } }.disabled(!state.captureAllowed)
+                                        } else { Button("停止发送") { model.stopAudio(.capture) } }
+                                        if state.playback == nil {
+                                            Button("接收对端麦克风") { Task { await model.requestAudio(.playback) } }.disabled(!state.receivingAllowed)
+                                        } else { Button("停止接收") { model.stopAudio(.playback) } }
+                                        Toggle("发送静音", isOn: Binding(get: { state.muted }, set: { value in
+                                            Task { await model.setAudioMuted(value) }
+                                        })).disabled(state.capture == nil)
+                                    }
+                                    Text("发送：\(audioPhase(state.capture)) · 接收：\(audioPhase(state.playback))")
+                                        .font(.callout).foregroundStyle(.secondary)
+                                    if let error = state.error { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
+                                } else { Text("正在准备音频会话…").foregroundStyle(.secondary) }
+                                if let error = model.audioError { Text(error).foregroundStyle(.orange).textSelection(.enabled) }
+                            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     if model.filesAvailable {
                         GroupBox("文件与文件夹") {
                             VStack(alignment: .leading, spacing: 12) {
@@ -249,6 +286,16 @@ struct DevicesView: View {
             if let peer = forgetting { Button("解除配对", role: .destructive) { Task { await model.forget(peer); forgetting = nil } } }
             Button("取消", role: .cancel) { forgetting = nil }
         } message: { Text("本机将移除信任记录。之后需要重新发起请求并在对端允许；对端的记录需在对端单独解除。") }
+    }
+
+    private func audioPhase(_ phase: AudioSessionPhase?) -> String {
+        switch phase {
+        case .none: "未开启"
+        case .negotiating: "正在协商"
+        case .active: "运行中"
+        case .draining: "正在停止"
+        case .closed: "已停止"
+        }
     }
 }
 

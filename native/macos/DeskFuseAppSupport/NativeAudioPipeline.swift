@@ -190,9 +190,10 @@ public actor NativeAudioPipeline {
     }
 
     @discardableResult
-    public func receive(_ packet: AudioPacket, mainSession: AudioPeerSession) -> AudioReceiveResult {
+    public func receive(_ packet: AudioPacket, mainSession: AudioPeerSession,
+                        arrivalNanos: UInt64? = nil) -> AudioReceiveResult {
         guard !closed, binding == mainSession else { return .staleSession }
-        return coordinator.receive(packet, arrivalNanos: now())
+        return coordinator.receive(packet, arrivalNanos: arrivalNanos ?? now())
     }
 
     public func setMuted(_ muted: Bool) { capture?.device.setMuted(muted) }
@@ -201,6 +202,13 @@ public actor NativeAudioPipeline {
         if let closure = coordinator.stop(direction: direction, nowNanos: now(), fade: fade) {
             apply([closure])
         }
+    }
+
+    /// Cleanup for a suspended caller. An obsolete operation must never stop
+    /// the new session that has since occupied this direction.
+    public func stop(direction: AudioDirection, sessionID: AudioSessionID, fade: Bool = false) {
+        guard state(for: direction)?.grant.audioSessionID == sessionID else { return }
+        stop(direction: direction, fade: fade)
     }
 
     /// Sleep, lock, permission/device changes and main loss all use immediate

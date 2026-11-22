@@ -50,6 +50,7 @@ def main() -> None:
             "LSMinimumSystemVersion": "15.0", "LSUIElement": True,
             "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
             "NSLocalNetworkUsageDescription": "在局域网发现和连接你允许配对的设备，以共享键鼠、剪贴板和文件。",
+            "NSMicrophoneUsageDescription": "仅在你允许并启动音频会话后，采集所选麦克风发送到已配对设备的虚拟麦克风。",
             "NSBonjourServices": ["_deskfuse2._tcp"],
         }
         with (contents / "Info.plist").open("wb") as target:

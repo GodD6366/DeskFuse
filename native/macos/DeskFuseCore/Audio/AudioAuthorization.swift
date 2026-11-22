@@ -6,14 +6,19 @@ public struct AudioPeerSession: Hashable, Sendable {
     public let peer: AudioPeerID
     public let mainSessionID: UInt64
     public let generation: UInt64
+    /// Exact authenticated Control identity. Legacy pure-model callers may
+    /// omit it, but network-created grants always carry the complete UUID.
+    public let controlSessionID: UUID?
 
-    public init(peer: AudioPeerID, mainSessionID: UInt64, generation: UInt64) throws {
+    public init(peer: AudioPeerID, mainSessionID: UInt64, generation: UInt64,
+                controlSessionID: UUID? = nil) throws {
         guard mainSessionID != 0 else {
             throw AudioDomainError.invalidParameters("主 PeerSession ID 不能为 0")
         }
         self.peer = peer
         self.mainSessionID = mainSessionID
         self.generation = generation
+        self.controlSessionID = controlSessionID
     }
 }
 

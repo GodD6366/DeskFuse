@@ -13,3 +13,11 @@
 新增 `NativeAudioEnvironmentObserver`，显式 start 后观察睡眠、用户会话失活、锁屏、输入设备列表/默认设备及麦克风权限变化；只有失效通知，不会自动恢复采集。调用者必须 stop 释放通知和 CoreAudio listener，通知需要接到管线 suspend。完整包增量构建通过，未注册或运行这些观察器。
 
 目前尚未接入主会话控制消息、设备窗口或虚拟麦克风 broker。此批不是端到端音频可用结论；源/接收 `AudioSessionState.integration` 仍是构造时的能力快照，实际设备状态应由管线及设备检查，不能把它当作动态硬件探测。
+
+## 主会话与 App 接线
+
+`NativeAudioConnection` 已接 Control 请求/响应与媒体管线，两个方向的本地开关默认关闭；保存配对和连接并不授权麦克风。精确匹配请求后才 arm 媒体并 activate。回调各用有界串行队列，迟到响应/取消/重连不作用于新 run；媒体接收保留原到达时间。pipeline 失败、主会话关闭、设备/权限/睡眠/锁屏失效同步停止相应方向，资源关闭由 App 退出等待。
+
+设备窗口新增麦克风输入选择、显式权限请求、发送/接收/停止/静音及错误状态。接收使用 broker-backed `NativeVirtualMicrophonePublisher`，broker 不存在/签名配置缺失会明确失败；不会安装、启动服务或调整系统音频设置。开发 App 增加麦克风用途说明。
+
+音频授权的 `AudioPeerSession` 已保留完整 Control UUID，64 位派生 ID 仅供兼容索引，跨主绑定 grant 不能因前 8 字节碰撞被复用。当前仅编译，无真实系统权限或端到端结果。
