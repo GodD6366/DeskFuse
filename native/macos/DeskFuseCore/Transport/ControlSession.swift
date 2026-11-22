@@ -18,6 +18,7 @@ public struct ControlEffects: Sendable {
     public var inputLease: InputLeaseWireMessage?
     public var bulk: BulkControlMessage?
     public var transfer: TransferControlMessage?
+    public var mouseProfile: MouseProfileWireMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -131,6 +132,11 @@ public struct ControlSession: Sendable {
                 try requireActive(remote)
                 guard negotiated.contains([.transfer, .bulk]), try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.unsupportedCapability }
                 return ControlEffects(transfer: message)
+            case let .mouseProfile(remote, message):
+                try validateInputBinding(remote)
+                guard negotiated.contains(.mouseProfiles) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(mouseProfile: message)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -171,6 +177,13 @@ public struct ControlSession: Sendable {
         guard negotiated.contains([.transfer, .bulk]) else { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .transfer(binding, message)
+    }
+    public func mouseProfile(_ message: MouseProfileWireMessage) throws -> ControlMessage {
+        guard let binding else { throw ControlProtocolError.notReady }
+        try validateInputBinding(binding)
+        guard negotiated.contains(.mouseProfiles) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .mouseProfile(binding, message)
     }
     public func bulk(_ message: BulkControlMessage) throws -> ControlMessage {
         guard let binding else { throw ControlProtocolError.notReady }

@@ -17,7 +17,8 @@ public final class NativeInputController {
     public private(set) var inputRoundTripMaximumMilliseconds: UInt64 = 0
     public private(set) var inputReceiptSamples: UInt64 = 0
     public var currentAnchor: InputAnchor { anchor }
-    public var hasHeldControls: Bool { !held.isEmpty }
+    public var hasHeldControls: Bool { !held.isEmpty || !mouseIntents.isEmpty }
+    public var admitMouseIntent: @MainActor (MouseIntentEvent) throws -> Void = { _ in throw MouseProfileError.notAcknowledged }
     public var canCapture: Bool { phase == .controlling && lease != nil && main.isActive && Self.now < deadline }
     public var captureDeadline: UInt64? { canCapture ? deadline : nil }
     public var isStopped: Bool { phase == .closed }
@@ -40,6 +41,7 @@ public final class NativeInputController {
     private var totals = MotionTotals.zero
     private var anchor = InputAnchor(x: 0, y: 0)
     private var held: Set<InputControl> = []
+    private var mouseIntents = MouseIntentState()
     private var bounds: InputDisplayBounds?
     private var requests = 0
     private var lastSnapshotAt: UInt64 = 0
@@ -82,7 +84,7 @@ public final class NativeInputController {
                       Self.now < deadline else { throw InputControllerError.invalidReply }
                 lease = InputLease(id: leaseID, session: session, displayID: display, topologyGeneration: topology)
                 requestID = nil; renewal = nil; renewAt = requestAt + max(1, ttl / 3)
-                epoch = 0; controlSequence = 0; motionSequence = 0; totals = .zero; held.removeAll()
+                epoch = 0; controlSequence = 0; motionSequence = 0; totals = .zero; held.removeAll(); mouseIntents = MouseIntentState()
                 receiptTimes.removeAll(); appliedSequence = 0
                 inputRoundTripMilliseconds = nil; inputRoundTripMaximumMilliseconds = 0; inputReceiptSamples = 0
                 phase = .granted
@@ -98,7 +100,7 @@ public final class NativeInputController {
                 deadline = renewal.sent + ttl; renewAt = renewal.sent + max(1, ttl / 3); self.renewal = nil
             case let .revoked(leaseID, _):
                 guard let lease, lease.id == leaseID else { throw InputControllerError.invalidReply }
-                self.lease = nil; renewal = nil; held.removeAll(); totals = .zero; deadline = 0; phase = .idle
+                self.lease = nil; renewal = nil; held.removeAll(); mouseIntents = MouseIntentState(); totals = .zero; deadline = 0; phase = .idle
                 receiptTimes.removeAll()
             case let .applied(leaseID, sequence):
                 guard main.inputReceiptsAvailable else { throw InputControllerError.invalidReply }
@@ -126,7 +128,7 @@ public final class NativeInputController {
         guard anchor.isValid, held.count <= 256, held.allSatisfy(\.isValid) else { throw InputWireError.invalidPayload }
         let anchor = bounds?.clamped(anchor) ?? anchor
         do { try sendReliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1, lease: lease) } catch { fail(error); throw error }
-        self.anchor = anchor; self.held = held; epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
+        self.anchor = anchor; self.held = held; mouseIntents = MouseIntentState(); epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
         lastSnapshotAt = Self.now; lastSnapshotMotion = 0
         phase = .controlling; onChanged()
     }
@@ -148,15 +150,22 @@ public final class NativeInputController {
         do {
             guard event.isValid, epoch < UInt64.max - 1, controlSequence < UInt64.max - 1 else { throw InputWireError.invalidPayload }
             var nextHeld = held
+            var nextIntents = mouseIntents
             switch event {
             case let .press(control): guard nextHeld.insert(control).inserted else { throw InputControllerError.invalidState }
             case let .release(control): guard nextHeld.remove(control) != nil else { throw InputControllerError.invalidState }
             case let .keyRepeat(control): guard nextHeld.contains(control) else { throw InputControllerError.invalidState }
             case .discreteScroll: break
+            case let .mouseIntent(event):
+                guard main.mouseProfilesAvailable else { throw ControlProtocolError.unsupportedCapability }
+                // Releases of a held old version remain valid after a profile
+                // edit; only a new down requires the current exact Ack.
+                if event.phase == .down { try admitMouseIntent(event) }
+                try nextIntents.apply(event)
             }
             let final = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
             try sendReliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: controlSequence + 1, lease: lease)
-            held = nextHeld; totals = .zero; epoch += 1; controlSequence += 1
+            held = nextHeld; mouseIntents = nextIntents; totals = .zero; epoch += 1; controlSequence += 1
             lastSnapshotAt = Self.now; lastSnapshotMotion = motionSequence
         } catch { fail(error); throw error }
     }
@@ -176,7 +185,7 @@ public final class NativeInputController {
     /// while leaving a remotely granted lease active is not an allowed API.
     public func stop() {
         guard !isStopped else { return }
-        phase = .closed; lease = nil; requestID = nil; renewal = nil; held.removeAll(); deadline = 0
+        phase = .closed; lease = nil; requestID = nil; renewal = nil; held.removeAll(); mouseIntents = MouseIntentState(); deadline = 0
         receiptTimes.removeAll()
         timer?.cancel(); timer = nil; sending?.cancel(); sending = nil
         onChanged(); main.close(reason: "input-controller-stopped")

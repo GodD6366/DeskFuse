@@ -240,6 +240,9 @@ private struct InputWriter {
         case let .release(control): byte(2); try self.control(control)
         case let .keyRepeat(control): byte(3); try self.control(control)
         case let .discreteScroll(x, y): byte(4); number(x); number(y)
+        case let .mouseIntent(event):
+            byte(5); uuid(event.profileID); u64(event.profileVersion); u16(event.controlID)
+            byte(event.phase.rawValue); number(event.deltaX); number(event.deltaY)
         }
     }
 }
@@ -294,6 +297,10 @@ private struct InputReader {
         case 2: value = try .release(control())
         case 3: value = try .keyRepeat(control())
         case 4: value = try .discreteScroll(x: number(), y: number())
+        case 5:
+            let id = try uuid(), version = try u64(), control = try u16()
+            guard let phase = MouseIntentPhase(rawValue: try byte()) else { throw InputWireError.invalidPayload }
+            value = .mouseIntent(try MouseIntentEvent(profileID: id, profileVersion: version, controlID: control, phase: phase, deltaX: number(), deltaY: number()))
         default: throw InputWireError.malformed
         }
         guard value.isValid else { throw InputWireError.invalidPayload }; return value

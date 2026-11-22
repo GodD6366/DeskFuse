@@ -106,6 +106,7 @@ public enum SemanticInput: Equatable, Sendable {
     case release(InputControl)
     case keyRepeat(InputControl)
     case discreteScroll(x: Double, y: Double)
+    case mouseIntent(MouseIntentEvent)
 
     var isValid: Bool {
         switch self {
@@ -114,6 +115,7 @@ public enum SemanticInput: Equatable, Sendable {
             if case .key = control { control.isValid } else { false }
         case let .discreteScroll(x, y):
             x.isFinite && y.isFinite && abs(x) <= 1_000_000 && abs(y) <= 1_000_000
+        case let .mouseIntent(event): (try? event.validate()) != nil
         }
     }
 }

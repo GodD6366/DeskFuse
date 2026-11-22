@@ -10,6 +10,7 @@ public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
 @MainActor
 public final class NativeInputTarget {
     public var onChanged: @MainActor () -> Void = {}
+    public var onMouseIntent: @MainActor (MouseIntentEvent) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public private(set) var allowed = false
     public private(set) var lease: InputLease?
     public private(set) var isStopped = false
@@ -78,6 +79,10 @@ public final class NativeInputTarget {
         }
         do {
             let packet = try envelope.decode(authorized: lease)
+            if case let .reliable(.transition(_, _, _, .mouseIntent(event)), _) = packet.payload {
+                guard main.mouseProfilesAvailable else { throw ControlProtocolError.unsupportedCapability }
+                try onMouseIntent(event)
+            }
             let accepted: Bool
             switch packet.payload {
             case let .motion(sample): accepted = executor.submit(.motion(sample, lease))
