@@ -7,12 +7,17 @@ struct DevicesView: View {
     @ObservedObject var model: DevicesModel
     @State private var forgetting: TrustedPeer?
     @State private var clearingTransfer: IncomingTransfer?
+    @State private var showingMouseProfiles = false
     var body: some View {
         VStack(spacing: 0) {
           ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("设备与配对").font(.title2.weight(.semibold))
-                MouseHardwareView(model: model.mouseHardware)
+                HStack(alignment: .top, spacing: 16) {
+                    MouseHardwareView(model: model.mouseHardware)
+                    MouseProfilesEntry(model: model.mouseProfilesModel, showing: $showingMouseProfiles)
+                        .frame(width: 280)
+                }
                 Picker("网络接口", selection: Binding(get: { model.selectedNetworkInterface }, set: { model.selectNetworkInterface($0) })) {
                     Text("自动选择").tag("")
                     ForEach(model.networkInterfaces) { interface in Text(interface.title).tag(interface.name) }
@@ -272,6 +277,9 @@ struct DevicesView: View {
           }.buttonStyle(.plain).font(.callout).padding(.horizontal, 20).padding(.vertical, 12)
         }.background(Color(nsColor: .windowBackgroundColor)).frame(minWidth: 640, minHeight: 500)
         .task { await model.start() }
+        .sheet(isPresented: $showingMouseProfiles) {
+            MouseProfilesView(model: model.mouseProfilesModel)
+        }
         .alert("配对请求", isPresented: Binding(get: { model.pairingRequest != nil }, set: { _ in }), presenting: model.pairingRequest) { request in
             Button("允许") { model.approvePairing(request) }
             Button("拒绝", role: .cancel) { model.rejectPairing(request) }
