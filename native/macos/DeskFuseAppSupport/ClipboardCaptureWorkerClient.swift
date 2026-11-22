@@ -21,6 +21,31 @@ public struct ClipboardCaptureAttempt: Codable, Sendable {
     public let reaped: Bool
 }
 
+public enum WorkflowClipboardContent: Equatable, Sendable {
+    case text(String)
+    case image(Data, type: String)
+    case files([URL])
+}
+
+public struct WorkflowClipboardSnapshot: Equatable, Sendable {
+    public let generation: Int
+    public let descriptor: WorkflowAutomationInput
+    public let content: WorkflowClipboardContent
+    public let isOwnPublication: Bool
+
+    public init(
+        generation: Int,
+        descriptor: WorkflowAutomationInput,
+        content: WorkflowClipboardContent,
+        isOwnPublication: Bool
+    ) {
+        self.generation = generation
+        self.descriptor = descriptor
+        self.content = content
+        self.isOwnPublication = isOwnPublication
+    }
+}
+
 /// One child process per capture, one request, then reap. The pasteboard read
 /// that can block on another application's data provider never runs in the app
 /// process; a hard parent deadline kills and reaps the child. Payload bytes
@@ -52,7 +77,7 @@ public actor ClipboardCaptureWorkerClient {
     private let executable: URL
     private let timeoutMilliseconds: Int
     private var activeOperation: CaptureOperation?
-    private var activeTask: Task<MaterializedClipboard, any Error>?
+    private var activeTask: Task<CapturePayload, any Error>?
     private var attempts: [ClipboardCaptureAttempt] = []
     private var closed = false
 
@@ -67,6 +92,48 @@ public actor ClipboardCaptureWorkerClient {
     /// before and after its own reads.
     public func capture(name: String, source: DeviceID, expectedChangeCount: Int? = nil,
                         maximumBytes: Int = MaterializedClipboard.maximumBytes) async throws -> MaterializedClipboard {
+        let payload = try await perform(
+            mode: .history,
+            name: name,
+            expectedChangeCount: expectedChangeCount,
+            maximumBytes: maximumBytes,
+            allowOwnPublication: false
+        )
+        do {
+            return try MaterializedClipboard(source: source, bytes: payload.payloads)
+        } catch let error as ClipboardError {
+            throw error
+        } catch {
+            throw ClipboardCaptureWorkerError.workerFailed
+        }
+    }
+
+    /// Workflow capture uses the same disposable worker but accepts one pasteboard
+    /// item with a bounded file URL list. File URLs are only parsed; no selected
+    /// file is opened here or in the worker.
+    public func captureWorkflow(
+        name: String,
+        allowOwnPublication: Bool,
+        expectedChangeCount: Int? = nil,
+        maximumBytes: Int = MaterializedClipboard.maximumBytes
+    ) async throws -> WorkflowClipboardSnapshot {
+        let payload = try await perform(
+            mode: .workflow,
+            name: name,
+            expectedChangeCount: expectedChangeCount,
+            maximumBytes: maximumBytes,
+            allowOwnPublication: allowOwnPublication
+        )
+        return try Self.workflowSnapshot(from: payload)
+    }
+
+    private func perform(
+        mode: ClipboardCaptureMode,
+        name: String,
+        expectedChangeCount: Int?,
+        maximumBytes: Int,
+        allowOwnPublication: Bool
+    ) async throws -> CapturePayload {
         guard !closed else { throw ClipboardCaptureWorkerError.unavailable }
         guard activeOperation == nil else { throw ClipboardCaptureWorkerError.busy }
         guard !name.isEmpty, name.utf8.count <= ClipboardCaptureWire.maximumPasteboardNameBytes,
@@ -78,21 +145,22 @@ public actor ClipboardCaptureWorkerClient {
         try Task.checkCancellation()
         let operation = CaptureOperation(executable: executable, timeoutMilliseconds: timeoutMilliseconds,
                                          pasteboardName: name, expectedChangeCount: expectedChangeCount,
-                                         maximumBytes: maximumBytes)
+                                         maximumBytes: maximumBytes, mode: mode,
+                                         allowOwnPublication: allowOwnPublication)
         // Shutdown needs the same completion handle; it must not poll the
         // caller's task to learn whether the child was reaped.
-        let task = Task { try await operation.run(source: source) }
+        let task = Task { try await operation.run() }
         activeOperation = operation
         activeTask = task
         defer { finish(operation) }
-        let materialized = try await withTaskCancellationHandler {
+        let payload = try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
             operation.cancel()
             task.cancel()
         }
         guard !closed else { throw CancellationError() }
-        return materialized
+        return payload
     }
 
     public func diagnostics() -> [ClipboardCaptureAttempt] { attempts }
@@ -119,6 +187,75 @@ public actor ClipboardCaptureWorkerClient {
     }
 }
 
+private struct CapturePayload: Sendable {
+    let changeCount: Int
+    let payloads: [String: Data]
+    let fileURLs: [URL]
+    let fileByteCount: Int
+    let isOwnPublication: Bool
+}
+
+private extension ClipboardCaptureWorkerClient {
+    static func workflowSnapshot(from payload: CapturePayload) throws -> WorkflowClipboardSnapshot {
+        if !payload.fileURLs.isEmpty {
+            let identity = payload.fileURLs
+                .prefix(WorkflowLimits.maximumFileEntries)
+                .map(\.standardizedFileURL.absoluteString)
+                .joined(separator: "\n")
+                .data(using: .utf8) ?? Data()
+            let digest = identity.count <= WorkflowAutomationLimits.maximumDigestBytes
+                ? WorkflowAutomationDigest.sha256Hex(identity)
+                : nil
+            return WorkflowClipboardSnapshot(
+                generation: payload.changeCount,
+                descriptor: WorkflowAutomationInput(
+                    contentType: .files,
+                    byteCount: payload.fileByteCount,
+                    digest: digest
+                ),
+                content: .files(payload.fileURLs),
+                isOwnPublication: payload.isOwnPublication
+            )
+        }
+        if let data = payload.payloads["public.utf8-plain-text"] {
+            guard !data.isEmpty else { throw ClipboardCaptureError.empty }
+            guard let text = String(data: data, encoding: .utf8) else {
+                throw ClipboardCaptureError.unsupported
+            }
+            let digest = data.count <= WorkflowAutomationLimits.maximumDigestBytes
+                ? WorkflowAutomationDigest.sha256Hex(data)
+                : nil
+            return WorkflowClipboardSnapshot(
+                generation: payload.changeCount,
+                descriptor: WorkflowAutomationInput(
+                    contentType: .text,
+                    byteCount: data.count,
+                    digest: digest
+                ),
+                content: .text(text),
+                isOwnPublication: payload.isOwnPublication
+            )
+        }
+        for type in ["public.png", "public.tiff"] {
+            guard let data = payload.payloads[type] else { continue }
+            let digest = data.count <= WorkflowAutomationLimits.maximumDigestBytes
+                ? WorkflowAutomationDigest.sha256Hex(data)
+                : nil
+            return WorkflowClipboardSnapshot(
+                generation: payload.changeCount,
+                descriptor: WorkflowAutomationInput(
+                    contentType: .image,
+                    byteCount: data.count,
+                    digest: digest
+                ),
+                content: .image(data, type: type),
+                isOwnPublication: payload.isOwnPublication
+            )
+        }
+        throw ClipboardCaptureWorkerError.invalidReply
+    }
+}
+
 /// Process/pipe state is synchronized by a lock; blocking launch, pipe and file
 /// IO run on @concurrent while cancellation/watchdog can terminate the child and
 /// unblock both pipes.
@@ -128,6 +265,8 @@ private final class CaptureOperation: @unchecked Sendable {
     private let pasteboardName: String
     private let expectedChangeCount: Int?
     private let maximumBytes: Int
+    private let mode: ClipboardCaptureMode
+    private let allowOwnPublication: Bool
     private let lock = NSLock()
     private var process: Process?
     private var cancelled = false
@@ -139,12 +278,15 @@ private final class CaptureOperation: @unchecked Sendable {
     var attempt: ClipboardCaptureAttempt? { lock.withLock { terminalAttempt } }
 
     init(executable: URL, timeoutMilliseconds: Int, pasteboardName: String,
-         expectedChangeCount: Int?, maximumBytes: Int) {
+         expectedChangeCount: Int?, maximumBytes: Int, mode: ClipboardCaptureMode,
+         allowOwnPublication: Bool) {
         self.executable = executable
         self.timeoutMilliseconds = timeoutMilliseconds
         self.pasteboardName = pasteboardName
         self.expectedChangeCount = expectedChangeCount
         self.maximumBytes = maximumBytes
+        self.mode = mode
+        self.allowOwnPublication = allowOwnPublication
     }
 
     func cancel() { terminate(timeout: false) }
@@ -162,7 +304,7 @@ private final class CaptureOperation: @unchecked Sendable {
         }
     }
 
-    @concurrent func run(source: DeviceID) async throws -> MaterializedClipboard {
+    @concurrent func run() async throws -> CapturePayload {
         let started = ContinuousClock.now
         var phase = "prepare"
         var outcome = "failed"
@@ -206,7 +348,8 @@ private final class CaptureOperation: @unchecked Sendable {
             requestData = try JSONEncoder().encode(ClipboardCaptureWire.Request(
                 pasteboardName: pasteboardName, expectedChangeCount: expectedChangeCount,
                 maximumBytes: maximumBytes, deadlineMilliseconds: timeoutMilliseconds,
-                temporaryDirectory: temporaryDirectory.path))
+                temporaryDirectory: temporaryDirectory.path, mode: mode,
+                allowOwnPublication: allowOwnPublication))
         } catch {
             throw ClipboardCaptureWorkerError.workerFailed
         }
@@ -282,13 +425,19 @@ private final class CaptureOperation: @unchecked Sendable {
 
             phase = "validate-reply"; setPhase(phase)
             guard let reply = try? JSONDecoder().decode(ClipboardCaptureWire.Reply.self, from: replyData),
-                  reply.version == ClipboardCaptureWire.version, reply.changeCount >= 0,
-                  reply.formats.count <= ClipboardCaptureWire.maximumFormats else {
+                  reply.version == ClipboardCaptureWire.version,
+                  reply.mode == mode,
+                  reply.changeCount >= 0,
+                  reply.formats.count <= ClipboardCaptureWire.maximumFormats,
+                  reply.fileByteCount.map({
+                      $0 >= 0 && $0 <= Int(WorkflowLimits.maximumFileTotalBytes)
+                  }) ?? true else {
                 throw ClipboardCaptureWorkerError.invalidReply
             }
             changeCount = reply.changeCount
             if let code = reply.error {
-                guard reply.formats.isEmpty, let errorCode = ClipboardCaptureWire.ErrorCode(rawValue: code) else {
+                guard reply.formats.isEmpty, reply.fileURLs == nil,
+                      let errorCode = ClipboardCaptureWire.ErrorCode(rawValue: code) else {
                     throw ClipboardCaptureWorkerError.invalidReply
                 }
                 outcome = "worker-reported"
@@ -300,7 +449,13 @@ private final class CaptureOperation: @unchecked Sendable {
             if let expectedChangeCount, expectedChangeCount != reply.changeCount {
                 throw ClipboardCaptureError.changedDuringRead
             }
-            guard !reply.formats.isEmpty else { throw ClipboardCaptureWorkerError.invalidReply }
+            switch (reply.fileURLs, reply.formats.isEmpty) {
+            case (nil, false), (.some, true): break
+            default: throw ClipboardCaptureWorkerError.invalidReply
+            }
+            if mode == .history {
+                guard reply.fileURLs == nil else { throw ClipboardCaptureWorkerError.invalidReply }
+            }
 
             // The child has been reaped; the files can no longer be replaced by
             // it while they are verified. Every declared byte is re-hashed.
@@ -320,41 +475,62 @@ private final class CaptureOperation: @unchecked Sendable {
                       let expected = ClipboardCaptureWire.digest(fromHex: format.sha256) else {
                     throw ClipboardCaptureWorkerError.invalidReply
                 }
-                let url = temporaryDirectory.appendingPathComponent(format.file)
-                let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-                guard descriptor >= 0 else { throw ClipboardCaptureWorkerError.workerFailed }
-                let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-                defer { try? file.close() }
-                var info = stat()
-                guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-                      info.st_uid == getuid(), info.st_nlink == 1,
-                      (info.st_mode & 0o077) == 0,
-                      info.st_size == off_t(format.byteCount) else {
-                    throw ClipboardCaptureWorkerError.workerFailed
-                }
-                var data = Data()
-                while data.count < format.byteCount {
-                    try Task.checkCancellation()
-                    guard let part = try file.read(upToCount: min(64 * 1024, format.byteCount - data.count)), !part.isEmpty else {
-                        throw ClipboardCaptureWorkerError.workerFailed
-                    }
-                    data.append(part)
-                }
-                guard try file.read(upToCount: 1)?.isEmpty != false else { throw ClipboardCaptureWorkerError.workerFailed }
-                guard data.count == format.byteCount, Data(SHA256.hash(data: data)) == expected else {
-                    throw ClipboardCaptureWorkerError.workerFailed
-                }
+                let data = try Self.readVerifiedFile(
+                    at: temporaryDirectory.appendingPathComponent(format.file),
+                    byteCount: format.byteCount,
+                    expected: expected
+                )
                 capturedBytes += data.count
                 payloads[format.type] = data
             }
 
-            phase = "materialize"; setPhase(phase)
-            let materialized: MaterializedClipboard
-            do { materialized = try MaterializedClipboard(source: source, bytes: payloads) }
-            catch let error as ClipboardError { throw error }
-            catch { throw ClipboardCaptureWorkerError.workerFailed }
+            var fileURLs: [URL] = []
+            var fileByteCount = 0
+            if let list = reply.fileURLs {
+                guard mode == .workflow,
+                      ClipboardCaptureWire.isFileListName(list.file),
+                      list.count > 0,
+                      list.count <= ClipboardCaptureWire.maximumFileURLEntries,
+                      list.byteCount > 0,
+                      list.byteCount <= ClipboardCaptureWire.maximumFileURLListBytes,
+                      let expected = ClipboardCaptureWire.digest(fromHex: list.sha256),
+                      let total = reply.fileByteCount, total >= 0 else {
+                    throw ClipboardCaptureWorkerError.invalidReply
+                }
+                let data = try Self.readVerifiedFile(
+                    at: temporaryDirectory.appendingPathComponent(list.file),
+                    byteCount: list.byteCount,
+                    expected: expected
+                )
+                guard let values = try? JSONDecoder().decode([String].self, from: data),
+                      values.count == list.count else {
+                    throw ClipboardCaptureWorkerError.invalidReply
+                }
+                var expectedBytes = 0
+                fileURLs.reserveCapacity(values.count)
+                for value in values {
+                    guard value.utf8.count <= ClipboardCaptureWire.maximumFileURLBytes,
+                          !value.contains("\0"),
+                          let url = URL(string: value), url.isFileURL else {
+                        throw ClipboardCaptureWorkerError.invalidReply
+                    }
+                    expectedBytes += value.utf8.count + 1
+                    guard expectedBytes <= ClipboardCaptureWire.maximumFileURLListBytes else {
+                        throw ClipboardCaptureWorkerError.invalidReply
+                    }
+                    fileURLs.append(url)
+                }
+                fileByteCount = total
+            }
+
             outcome = "completed"
-            return materialized
+            return CapturePayload(
+                changeCount: reply.changeCount,
+                payloads: payloads,
+                fileURLs: fileURLs,
+                fileByteCount: fileByteCount,
+                isOwnPublication: reply.isOwnPublication
+            )
         } catch {
             let reported: any Error
             do {
@@ -386,6 +562,39 @@ private final class CaptureOperation: @unchecked Sendable {
             if cancelled { throw CancellationError() }
             if timedOut { throw ClipboardCaptureError.timeout }
         }
+    }
+
+    private static func readVerifiedFile(
+        at url: URL,
+        byteCount: Int,
+        expected: Data
+    ) throws -> Data {
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw ClipboardCaptureWorkerError.workerFailed }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(), info.st_nlink == 1,
+              (info.st_mode & 0o077) == 0,
+              info.st_size == off_t(byteCount) else {
+            throw ClipboardCaptureWorkerError.workerFailed
+        }
+        var data = Data()
+        while data.count < byteCount {
+            try Task.checkCancellation()
+            guard let part = try file.read(upToCount: min(64 * 1024, byteCount - data.count)),
+                  !part.isEmpty else {
+                throw ClipboardCaptureWorkerError.workerFailed
+            }
+            data.append(part)
+        }
+        guard try file.read(upToCount: 1)?.isEmpty != false,
+              data.count == byteCount,
+              Data(SHA256.hash(data: data)) == expected else {
+            throw ClipboardCaptureWorkerError.workerFailed
+        }
+        return data
     }
 
     private func setPhase(_ phase: String) { lock.withLock { currentPhase = phase } }

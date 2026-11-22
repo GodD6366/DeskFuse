@@ -20,15 +20,18 @@ public enum NativeWorkflowAutomationError: Error, Equatable, Sendable {
 public struct NativeWorkflowAutomationInput: Sendable {
     public let descriptor: WorkflowAutomationInput
     public let input: WorkflowInput
+    public let pasteTarget: NativeWorkflowPasteTarget?
     public let cleanup: @Sendable () -> Void
 
     public init(
         descriptor: WorkflowAutomationInput,
         input: WorkflowInput,
+        pasteTarget: NativeWorkflowPasteTarget? = nil,
         cleanup: @escaping @Sendable () -> Void = {}
     ) {
         self.descriptor = descriptor
         self.input = input
+        self.pasteTarget = pasteTarget
         self.cleanup = cleanup
     }
 }
@@ -41,6 +44,7 @@ public struct NativeWorkflowAutomationPublishContext: Sendable {
     public let origin: WorkflowAutomationOrigin
     public let depth: UInt32
     public let frontmostBundleID: String?
+    public let pasteTarget: NativeWorkflowPasteTarget?
 
     public init(
         runID: UUID,
@@ -49,7 +53,8 @@ public struct NativeWorkflowAutomationPublishContext: Sendable {
         actionIndex: Int,
         origin: WorkflowAutomationOrigin,
         depth: UInt32,
-        frontmostBundleID: String?
+        frontmostBundleID: String?,
+        pasteTarget: NativeWorkflowPasteTarget? = nil
     ) {
         self.runID = runID
         self.ruleID = ruleID
@@ -58,6 +63,7 @@ public struct NativeWorkflowAutomationPublishContext: Sendable {
         self.origin = origin
         self.depth = depth
         self.frontmostBundleID = frontmostBundleID
+        self.pasteTarget = pasteTarget
     }
 }
 
@@ -85,7 +91,8 @@ public struct NativeWorkflowAutomationPublication: Sendable {
 /// it never opens a second execution path.
 public struct NativeWorkflowAutomationHooks: Sendable {
     public typealias InputProvider = @Sendable (
-        WorkflowAutomationActivation
+        WorkflowAutomationActivation,
+        NativeWorkflowPasteTarget?
     ) async throws -> NativeWorkflowAutomationInput
     public typealias Runner = @Sendable (
         NativeWorkflowRunRequest
@@ -97,6 +104,7 @@ public struct NativeWorkflowAutomationHooks: Sendable {
     public typealias Canceller = @Sendable () async -> Void
     public typealias DefinitionsProvider = @Sendable () async throws -> [WorkflowDefinition]
     public typealias FrontmostProvider = @MainActor @Sendable () -> String?
+    public typealias PasteTargetProvider = @MainActor @Sendable () -> NativeWorkflowPasteTarget?
 
     public let prepareInput: InputProvider
     public let run: Runner
@@ -104,6 +112,7 @@ public struct NativeWorkflowAutomationHooks: Sendable {
     public let cancelActiveRun: Canceller
     public let definitions: DefinitionsProvider
     public let frontmostBundleID: FrontmostProvider
+    public let capturePasteTarget: PasteTargetProvider
 
     public init(
         prepareInput: @escaping InputProvider,
@@ -111,7 +120,8 @@ public struct NativeWorkflowAutomationHooks: Sendable {
         publish: @escaping Publisher,
         cancelActiveRun: @escaping Canceller,
         definitions: @escaping DefinitionsProvider,
-        frontmostBundleID: @escaping FrontmostProvider
+        frontmostBundleID: @escaping FrontmostProvider,
+        capturePasteTarget: @escaping PasteTargetProvider
     ) {
         self.prepareInput = prepareInput
         self.run = run
@@ -119,7 +129,22 @@ public struct NativeWorkflowAutomationHooks: Sendable {
         self.cancelActiveRun = cancelActiveRun
         self.definitions = definitions
         self.frontmostBundleID = frontmostBundleID
+        self.capturePasteTarget = capturePasteTarget
     }
+    /// Keeps the original injected-hook API source compatible. New app hooks
+    /// also receive the target captured at the trigger boundary.
+    public init(
+        prepareInput: @escaping @Sendable (WorkflowAutomationActivation) async throws -> NativeWorkflowAutomationInput,
+        run: @escaping Runner, publish: @escaping Publisher,
+        cancelActiveRun: @escaping Canceller, definitions: @escaping DefinitionsProvider,
+        frontmostBundleID: @escaping FrontmostProvider
+    ) {
+        self.init(prepareInput: { activation, _ in try await prepareInput(activation) },
+                  run: run, publish: publish, cancelActiveRun: cancelActiveRun,
+                  definitions: definitions, frontmostBundleID: frontmostBundleID,
+                  capturePasteTarget: { NativeWorkflowPasteController.captureFrontmost() })
+    }
+
 }
 
 public struct NativeWorkflowAutomationSnapshot: Sendable {
@@ -157,23 +182,27 @@ public struct NativeWorkflowAutomationSnapshot: Sendable {
 }
 
 /// Polls the system pasteboard only on change count. It does not request
-/// Accessibility, install an event tap or write the pasteboard. Reads happen on
-/// the main actor because NSPasteboard is not thread-safe.
+/// Accessibility, install an event tap or write the pasteboard. The main actor
+/// never calls a provider reader; every text, image or file URL read runs in the
+/// disposable worker and is discarded if the generation moved meanwhile.
 @MainActor
 public final class NativeWorkflowClipboardObserver {
     public struct Snapshot: Equatable, Sendable {
         public let generation: Int
         public let input: WorkflowAutomationInput
         public let frontmostBundleID: String?
+        public let pasteTarget: NativeWorkflowPasteTarget?
 
         public init(
             generation: Int,
             input: WorkflowAutomationInput,
-            frontmostBundleID: String?
+            frontmostBundleID: String?,
+            pasteTarget: NativeWorkflowPasteTarget? = nil
         ) {
             self.generation = generation
             self.input = input
             self.frontmostBundleID = frontmostBundleID
+            self.pasteTarget = pasteTarget
         }
     }
 
@@ -183,6 +212,7 @@ public final class NativeWorkflowClipboardObserver {
     private var loopTask: Task<Void, Never>?
     private var changeHandler: ChangeHandler?
     private var lastGeneration: Int?
+    private var lifecycle: UInt64 = 0
 
     public private(set) var latestSnapshot: Snapshot?
     public private(set) var isRunning = false
@@ -198,11 +228,12 @@ public final class NativeWorkflowClipboardObserver {
         stop()
         changeHandler = onChange
         isRunning = true
+        let epoch = lifecycle
         let effectiveInterval = interval < .milliseconds(50)
             ? Duration.milliseconds(50)
             : interval
         lastGeneration = pasteboard.changeCount
-        latestSnapshot = capture(generation: lastGeneration ?? pasteboard.changeCount)
+        latestSnapshot = nil
         loopTask = Task { @MainActor [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
@@ -211,11 +242,23 @@ public final class NativeWorkflowClipboardObserver {
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, self.isRunning else { return }
+                guard !Task.isCancelled, self.isRunning, self.lifecycle == epoch else { return }
                 let generation = self.pasteboard.changeCount
                 guard generation != self.lastGeneration else { continue }
                 self.lastGeneration = generation
-                guard let snapshot = self.capture(generation: generation) else {
+                let snapshot: Snapshot
+                do {
+                    snapshot = try await self.capture(
+                        generation: generation,
+                        allowOwnPublication: false
+                    )
+                } catch {
+                    guard !Task.isCancelled, self.isRunning, self.lifecycle == epoch else { return }
+                    self.latestSnapshot = nil
+                    continue
+                }
+                guard !Task.isCancelled, self.isRunning, self.lifecycle == epoch,
+                      self.pasteboard.changeCount == generation else {
                     self.latestSnapshot = nil
                     continue
                 }
@@ -226,6 +269,7 @@ public final class NativeWorkflowClipboardObserver {
     }
 
     public func stop() {
+        lifecycle &+= 1
         loopTask?.cancel()
         loopTask = nil
         changeHandler = nil
@@ -234,104 +278,56 @@ public final class NativeWorkflowClipboardObserver {
         latestSnapshot = nil
     }
 
+    public func stopAndWait() async {
+        let previous = loopTask
+        stop()
+        await previous?.value
+    }
+
     /// Reads the current pasteboard without emitting a change. This is used by
     /// manual and hot key triggers, where the current input is intentional.
-    public func snapshotNow() -> Snapshot? {
+    /// Manual triggers may read a publication this app previously copied.
+    public func snapshotNow(allowOwnPublication: Bool) async throws -> Snapshot {
+        let epoch = lifecycle
         let generation = pasteboard.changeCount
-        let snapshot = capture(generation: generation)
+        let snapshot = try await capture(
+            generation: generation,
+            allowOwnPublication: allowOwnPublication
+        )
+        guard epoch == lifecycle else { throw CancellationError() }
+        guard pasteboard.changeCount == generation else {
+            throw ClipboardCaptureError.changedDuringRead
+        }
         latestSnapshot = snapshot
         return snapshot
     }
 
-    private func capture(generation: Int) -> Snapshot? {
-        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-
-        if let urls = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty {
-            let bounded = Array(urls.prefix(WorkflowLimits.maximumFileEntries))
-            let bytes = fileByteCount(bounded)
-            let digestData = bounded
-                .map(\.standardizedFileURL.absoluteString)
-                .joined(separator: "\n")
-                .data(using: .utf8) ?? Data()
-            return Snapshot(
-                generation: generation,
-                input: WorkflowAutomationInput(
-                    contentType: .files,
-                    byteCount: bytes,
-                    digest: WorkflowAutomationDigest.sha256Hex(digestData)
-                ),
-                frontmostBundleID: frontmost
-            )
-        }
-
-        if let text = pasteboard.string(forType: .string), !text.isEmpty {
-            let data = Data(text.utf8)
-            return Snapshot(
-                generation: generation,
-                input: WorkflowAutomationInput(
-                    contentType: .text,
-                    byteCount: data.count,
-                    digest: data.count <= WorkflowAutomationLimits.maximumDigestBytes
-                        ? WorkflowAutomationDigest.sha256Hex(data)
-                        : nil
-                ),
-                frontmostBundleID: frontmost
-            )
-        }
-
-        for type in [NSPasteboard.PasteboardType.png, .tiff] {
-            guard let data = pasteboard.data(forType: type) else { continue }
-            return Snapshot(
-                generation: generation,
-                input: WorkflowAutomationInput(
-                    contentType: .image,
-                    byteCount: data.count,
-                    digest: data.count <= WorkflowAutomationLimits.maximumDigestBytes
-                        ? WorkflowAutomationDigest.sha256Hex(data)
-                        : nil
-                ),
-                frontmostBundleID: frontmost
-            )
-        }
-
-        return nil
+    public func isCurrentGeneration(_ generation: Int) -> Bool {
+        pasteboard.changeCount == generation
     }
 
-    private func fileByteCount(_ urls: [URL]) -> Int {
-        var total = 0
-        var entries = 0
-        let limit = Int(WorkflowLimits.maximumFileTotalBytes)
-        for url in urls {
-            if entries >= WorkflowLimits.maximumFileEntries { break }
-            entries += 1
-            let values = try? url.resourceValues(forKeys: [
-                .fileSizeKey,
-                .isDirectoryKey,
-                .isSymbolicLinkKey,
-            ])
-            guard values?.isSymbolicLink != true else { continue }
-            if values?.isDirectory == true {
-                let enumerator = FileManager.default.enumerator(
-                    at: url,
-                    includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey],
-                    options: [.skipsPackageDescendants]
-                )
-                while let child = enumerator?.nextObject() as? URL,
-                      entries < WorkflowLimits.maximumFileEntries {
-                    entries += 1
-                    let childValues = try? child.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
-                    guard childValues?.isSymbolicLink != true else { continue }
-                    total += childValues?.fileSize ?? 0
-                    if total >= limit { return limit }
-                }
-            } else {
-                total += values?.fileSize ?? 0
-            }
-            if total >= limit { return limit }
+    private func capture(
+        generation: Int,
+        allowOwnPublication: Bool
+    ) async throws -> Snapshot {
+        // Capture the target before awaiting the provider read. The publication
+        // path uses this exact target rather than looking up a new frontmost app.
+        let target = NativeWorkflowPasteController.captureFrontmost()
+        let frontmost = target?.bundleIdentifier
+        let capture = try await WorkflowClipboardCapture.shared.capture(
+            pasteboardName: pasteboard.name.rawValue,
+            allowOwnPublication: allowOwnPublication,
+            expectedChangeCount: generation
+        )
+        guard capture.generation == generation,
+              pasteboard.changeCount == generation else {
+            throw ClipboardCaptureError.changedDuringRead
         }
-        return total
+        return Snapshot(
+            generation: generation,
+            input: capture.descriptor,
+            frontmostBundleID: frontmost,
+            pasteTarget: target
+        )
     }
 }

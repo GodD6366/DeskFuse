@@ -487,35 +487,35 @@ final class WorkflowsModel: ObservableObject {
         generation: Int,
         temporary: NativeWorkflowTemporaryInput?
     ) {
-        let board = runtime.board
-        let generation = board.changeCount
-        if let urls = board.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty {
-            return (.files(urls), generation, nil)
-        }
-        if let text = board.string(forType: .string) {
-            guard board.changeCount == generation else {
+        let capture: WorkflowClipboardSnapshot
+        do {
+            capture = try await WorkflowClipboardCapture.shared.capture(
+                pasteboardName: runtime.board.name.rawValue,
+                allowOwnPublication: true
+            )
+        } catch let error as ClipboardCaptureError {
+            switch error {
+            case .empty, .unsupported, .sensitive, .ownPublication, .multipleItems,
+                 .fileTransferRequired:
+                throw NativeWorkflowError.emptyClipboard
+            case .changedDuringRead:
                 throw NativeWorkflowError.clipboardChanged
-            }
-            guard !text.isEmpty else { throw NativeWorkflowError.emptyClipboard }
-            return (.text(text), generation, nil)
-        }
-        for type in [NSPasteboard.PasteboardType.png, .tiff] {
-            if let data = board.data(forType: type) {
-                guard board.changeCount == generation else {
-                    throw NativeWorkflowError.clipboardChanged
-                }
-                let temporary = try await NativeWorkflowClipboardInput.materializeImage(
-                    data,
-                    type: type.rawValue,
-                    baseDirectory: runtime.directory.appendingPathComponent("WorkflowInputs", isDirectory: true)
-                )
-                return (.files([temporary.url]), generation, temporary)
+            case .tooLarge, .timeout:
+                throw error
             }
         }
-        throw NativeWorkflowError.emptyClipboard
+        let materialization = try await WorkflowClipboardCapture.materialize(
+            capture,
+            imageBaseDirectory: runtime.directory.appendingPathComponent(
+                "WorkflowInputs",
+                isDirectory: true
+            )
+        )
+        guard runtime.board.changeCount == capture.generation else {
+            materialization.cleanup()
+            throw NativeWorkflowError.clipboardChanged
+        }
+        return (materialization.input, capture.generation, materialization.temporary)
     }
 
 }
@@ -644,6 +644,9 @@ enum WorkflowPresentation {
     }
 
     static func message(_ error: any Error) -> String {
+        if error is ClipboardCaptureError || error is ClipboardCaptureWorkerError {
+            return HistoryPresentation.recovery(error)
+        }
         if let error = error as? NativeWorkflowError {
             switch error {
             case .closed: return "工作流会话已关闭。重新打开工作流窗口后再试。"
@@ -690,6 +693,29 @@ enum WorkflowPresentation {
         if let error = error as? WorkflowShortcutBindingError {
             switch error {
             case .corrupt: return "本机快捷指令绑定文件损坏。"
+            }
+        }
+        if let error = error as? ClipboardCaptureError {
+            switch error {
+            case .timeout:
+                return "读取剪贴板超过 500 毫秒，已终止采集。请确认来源应用仍在使用中，然后重试。"
+            case .tooLarge:
+                return "剪贴板内容超过工作流输入上限，未读取。"
+            case .changedDuringRead:
+                return "读取期间剪贴板已变化，本次没有使用不完整的内容。"
+            case .empty, .unsupported, .sensitive, .ownPublication, .multipleItems,
+                 .fileTransferRequired:
+                return "当前剪贴板没有可用的文字、文件或图片。"
+            }
+        }
+        if let error = error as? ClipboardCaptureWorkerError {
+            switch error {
+            case .unavailable:
+                return "剪贴板采集组件不可用，未回退到 App 进程内读取。请重新安装或反馈问题。"
+            case .busy:
+                return "上一项剪贴板采集尚未结束，请稍后重试。"
+            case .invalidReply, .workerFailed:
+                return "剪贴板采集组件没有返回完整结果，本次未读取内容。"
             }
         }
         return String(describing: error)

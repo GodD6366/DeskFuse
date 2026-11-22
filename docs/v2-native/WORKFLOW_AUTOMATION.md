@@ -190,15 +190,17 @@ try await automation.start()
 
 ## 剪贴板变化
 
-`NativeWorkflowClipboardObserver` 在 main actor 上按默认 250 ms 轮询 `NSPasteboard.changeCount`：
+`NativeWorkflowClipboardObserver` 在 main actor 上按默认 250 ms 轮询 `NSPasteboard.changeCount`。内容读取不在 App 进程内进行，而是交给一次性的 `DeskFuseClipboardWorker`：
 
 - 启动时记录当前代次但不触发初始规则；只有代次变化才回调。
-- 优先读取文件 URL，其次文字，其次 PNG/TIFF。
-- 文件只统计非符号链接、最多 4096 项、总量封顶 8 GiB；文字/图片只在不超过 1 MiB 时计算 SHA-256，超过时仍触发但摘要为空。
+- 一次观察循环只允许一个 helper 在途；generation 在等待期间变化时丢弃结果，下一轮只读最新代次。
+- 优先读取文件 URL，其次文字，其次 PNG/TIFF；文件只解析 URL 和统计元数据，不读取文件字节。
+- 文件最多 4096 项、单项 URL 封顶 8 KiB、列表封顶 4 MiB；文字/图片只在不超过 1 MiB 时计算 SHA-256，超过时仍触发但摘要为空。
+- 敏感/临时标记始终拒绝；自动观察拒绝 `cc.godd.deskfuse.origin`，手动和热键读取允许本 App 自己的发布。
 - 不请求辅助功能权限，不写剪贴板，不注入按键。
 - 轮询期间多次快速变化可能合并为最后一次；这是有界观察，不宣称逐事件不丢失。
 
-控制器收到变化后先查询引擎的 `causation(forClipboardGeneration:)`，命中则把事件标记为由该运行引起并增加深度；未命中按外部复制处理。
+控制器收到变化后先查询引擎的 `causation(forClipboardGeneration:)`，命中则把事件标记为由该运行引起并增加深度；未命中按外部复制处理。触发边界捕获的原前台 target 会随 activation 保留，运行准备和发布沿用同一目标。
 
 ## v1 规则参考
 
