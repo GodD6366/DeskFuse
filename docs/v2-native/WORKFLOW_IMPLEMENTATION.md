@@ -1,13 +1,14 @@
 # 原生工作流核心（阶段实现）
 
-> 状态：2026-11-22，可编译的 native 核心阶段。只实现 Swift 值模型、目录合并、本地原子持久化和纯文字执行；未接入 App、网络同步、文件/图片/系统快捷指令或真实剪贴板动作。本批未运行测试、PoC 或 App。
+> 状态：2026-11-22，第二个 native 核心阶段。在已提交的 `0aa811b` 之上，新增文件/文件夹私有工作副本、只读源清单复核、顶层重命名、ZIP、ImageIO 图片处理、系统快捷指令本地绑定与受控进程，以及显式结果租约。没有接入 App、网络同步、剪贴板动作或 v1 迁移。本批只编译，没有运行工作流、测试、App、设备访问或系统快捷指令。
 
 ## 结论与边界
 
-- `native/macos/DeskFuseCore/Workflow/` 新增独立模块，不依赖 Rust 引擎，也不改变 v1 的产品执行路径。`docs/WORKFLOWS.md` 描述的产品契约仍由现有 Rust 引擎承担。
-- 已实现：工作流定义与步骤值模型、最多 32 步的输入/输出类型验证、稳定 ID、逻辑修订、向量时钟、删除墓碑、确定性目录合并、冲突分支保留、本地私有目录原子持久化、纯文字字面替换/首尾清理、末尾输出语义、取消和递归/深度防护。
-- 未实现：文件、文件夹、重命名、ZIP、图片压缩/缩放/转换、系统快捷指令执行、本机快捷指令绑定、真实复制/粘贴、全局快捷键、自动规则、触发防回环的完整业务入口、网络摘要/补齐/确认、App 编辑器与运行界面、v1 数据迁移、Windows 端。
-- 模型可以保存暂不执行的步骤类型，但执行器遇到非文字步骤会明确返回 `unsupportedStep`，不会静默跳过或把它当作已完成。
+- 本模块位于 `native/macos/DeskFuseCore/Workflow/`，不依赖 Rust 引擎，也不改变 v1 的产品执行路径。`docs/WORKFLOWS.md` 描述的产品契约仍由现有 Rust 引擎承担。
+- 已实现：值模型与目录合并；纯文字字面替换/首尾清理；文件与文件夹私有工作副本；只读源 manifest 的读入前、复制后、输出前复核；顶层重命名（文件保留扩展名、大小写不敏感去重）；原生 ZIP 写入（保持层级、ZIP64）；ImageIO 压缩/缩放/格式转换；图片像素、编码与目标体积上限；取消清理；显式结果租约；系统快捷指令的本地逻辑 ID 绑定与受控 `/usr/bin/shortcuts` 调用。
+- 未实现：真实复制/粘贴与剪贴板版本、焦点检查；共享结果物化与失败回退；网络摘要/补齐/确认；自动规则、共享任务、全局快捷键；App 编辑器与运行界面；`image_workflows_v1` 迁移；Windows 端；跨栈黄金向量。
+- 图片步骤对系统不支持的编码格式明确失败（当前 macOS ImageIO 不提供 WebP 编码器），不会把源文件当作“转换成功”返回。系统快捷指令不存在或返回类型不符也明确失败。
+- 本批没有运行任何 PoC、测试、App 自检、真实文件/图片处理或快捷指令。下面的结论是编译与静态审查结论，不是运行时验收。
 
 ## 文件
 
@@ -15,123 +16,155 @@
 | --- | --- |
 | `WorkflowModel.swift` | 步骤、定义、内容类型、图片参数、限制与验证错误 |
 | `WorkflowCanonical.swift` | 与 Swift 哈希/JSON 排序无关的确定性字节编码、SHA-256 摘要 |
-| `WorkflowCatalog.swift` | 修订/向量时钟/记录/墓碑、目录合并、冲突保留与恢复、目录校验 |
+| `WorkflowCatalog.swift` | 修订/向量时钟/记录/墓碑、目录合并、冲突保留与恢复 |
 | `WorkflowPersistence.swift` | `WorkflowCatalogStore` 私有目录、独占租约、原子读写 |
-| `WorkflowExecution.swift` | 固定执行计划、取消令牌、循环防护、纯文字执行与输出结果 |
+| `WorkflowNames.swift` | 名称规范化、大小写不敏感键、扩展名拆分、去重命名 |
+| `WorkflowSource.swift` | 只读源树 manifest、签名、符号链接/特殊文件拒绝、前后复核 |
+| `WorkflowWorkspace.swift` | 私有运行目录、复制、结果租约与关闭清理 |
+| `WorkflowRename.swift` | 顶层重命名计划与两阶段 `renameat` |
+| `WorkflowZip.swift` | 无 shell 的确定性 ZIP 写入器（stored + ZIP64） |
+| `WorkflowImage.swift` | ImageIO 解码、缩放、编码、白底、目标体积拟合 |
+| `WorkflowShortcuts.swift` | 本机绑定表、`shortcuts` 列表与受控 `Process` 执行 |
+| `WorkflowExecution.swift` | 固定执行计划、取消、循环防护、文字/文件/图片/快捷指令执行、结果租约 |
 
-## 值模型与验证
+## 输入与私有工作副本
 
-`WorkflowDefinition` 使用版本 `2`，`WorkflowStepKind` 覆盖现有产品步骤。稳定 ID 是定义的身份，名称、启停、输入类型和步骤都可在同一 ID 下产生新修订。
+`WorkflowInput` 保留 `.text(String)`，新增 `.files([URL])`。旧调用 `WorkflowInput.text(...)`、`result.text` 和 `WorkflowExecutor()` / `WorkflowExecutor(loopGuard:)` 仍然可用。文件运行的 `result.text` 为空串；文件结果从 `result.files` 读取。
 
-| 约束 | 规则 |
+文件输入只接受用户显式选择的文件或文件夹：
+
+- 符号链接、FIFO、socket、设备节点一律拒绝，不会跟随链接或阻塞读取。
+- 名称必须是合法 UTF-8 组件，不含控制字符、`/` 或 `\`；显示名称使用 NFC 规范化。
+- 普通文件/文件夹上限沿用传输容量：最多 `4096` 个条目、总大小最多 `8 GiB`，不是图片的 `128 MiB` 限制。
+- 读取源文件时只使用 `O_RDONLY | O_NOFOLLOW`，并在文件描述符上 `fstat` 前后比对设备、inode、大小、mtime、ctime 与链接数。
+
+执行流程：
+
+1. 读入前捕获整棵源树 manifest，生成规范摘要。
+2. 复制到本次运行独有的 `0700` 私有目录；目标文件为 `0600`、单链接、`O_EXCL` 创建。
+3. 复制完成后重新捕获源 manifest，摘要不一致即失败。
+4. 所有步骤只修改私有副本。
+5. 输出前再次复核源 manifest；源被替换、修改或删除时不发布结果。
+
+同一批中来自不同目录的同名顶层项目按 `name`、`name 2` 去重。工作副本根目录必须不属于任何用户源目录；结果只写入私有运行目录，`close()` 只删除该运行目录。
+
+## 顶层重命名
+
+`rename` 只改所选顶层项目的输出名称：
+
+- 文件使用最后一个扩展名作为保留部分，查找/替换、前缀、后缀只作用于主干，例如 `photo.jpg` 的前缀 `2026-` 得到 `2026-photo.jpg`。
+- 目录按完整名称处理，不拆扩展名；目录内部名称不变。
+- 名称冲突按大小写不敏感键（NFC + POSIX case folding）判断，使用 `name 2.ext`、`name 3.ext` 递增。
+- 未修改的项目先保留自己的名称，改名项目不能抢占其他项目已有的名称。
+- 实际改名使用两阶段 `renameatx_np(RENAME_EXCL)`：先把所有旧名移到临时名，再安装最终名，避免 A→B、B→C 时互相覆盖。
+
+## ZIP
+
+`zip` 将当前全部顶层项目打成一个 ZIP，不调用 `ditto`、`zip` 或任何 shell：
+
+- 目录条目与子条目保持原有层级，路径使用 `/`，UTF-8 标志位置位。
+- 条目顺序按当前项目顺序，目录内按 UTF-8 字节序排序；时间戳固定为 1980-01-01，保证同一输入产生确定结果。
+- 单个条目或中央目录超过 `0xFFFFFFFF` 时写入 ZIP64 额外字段、ZIP64 EOCD 与 locator。
+- 输入总大小仍受 `8 GiB` 预算约束，写入前检查归档增长与磁盘余量。
+- **当前使用 stored（method 0），未链接 DEFLATE**；归档层级和内容正确，但文本类文件不会压缩变小。这是本阶段的明确限制，不把压缩率当作已完成。
+
+## 图片
+
+图片步骤只处理显式选择的图片文件；批量中只要有目录或非图片文件，整批明确失败，不静默跳过。
+
+解码：
+
+- 输入编码上限 `128 MiB`，单边不超过 `16384`，解码像素不超过 `32 Mi`（同时是 `128 MiB` RGBA 缓冲）。
+- 多帧/动图拒绝；ImageIO 以 `ShouldCache=false` 打开，按最大边生成缩略图并应用方向变换。
+- 统一在 sRGB 8-bit 上下文处理。
+
+处理：
+
+- 缩放按最长边或比例计算，只缩小不放大；不能缩小的 `resize` 直接返回原编码，避免无意义重编码。
+- `compress` 保持当前格式；没有目标体积时，若重编码结果不小于原文件且格式未变，保留原文件。`convert` 使用步骤声明的 PNG/JPEG/WebP/HEIC。
+- PNG 保留 alpha；JPEG 与 HEIC 在白色不透明底面上合成，避免透明区域变黑。
+- 编码前检查 `CGImageDestinationCopyTypeIdentifiers()` 是否包含目标 UTI。当前系统没有 WebP 编码器时返回 `imageEncodingUnsupported(.webp)`；不会输出伪 WebP。
+
+体积：
+
+- 单张编码结果始终不得超过 `128 MiB`。
+- 声明 `targetBytes` 时，先按质量搜索（下限 40），质量仍不够则按 0.8 逐步缩小到最长边 256，最多 32 次；仍超限则返回 `imageTargetUnreachable`。
+- 后续 `resize`/`convert` 可能让最终文件再次超限，因此所有图片步骤结束后对最终文件再执行一次目标体积约束；仍无法达到则失败，而不是返回超限结果。
+
+## 系统快捷指令
+
+- `WorkflowShortcutBindingStore` 在私有目录保存逻辑 ID → 本机 identifier/name 的 JSON 绑定；原子写入，读取上限 1 MiB，重复逻辑 ID 视为损坏。快捷指令本体不进入同步目录。
+- `WorkflowShortcutRunner` 只用参数数组调用 `/usr/bin/shortcuts`，不经过 shell。先以 `list --show-identifiers` 校验绑定的 identifier 仍存在；列表等待上限 15 秒。
+- 执行最长 600 秒；取消或超时先发送 `SIGTERM`，等待最多 2 秒，仍未退出则 `SIGKILL`，并等待子进程回收。已经产生的外部副作用无法撤销。
+- 输入是私有工作副本：文字写为运行目录中的 UTF-8 文件，文件/文件夹直接使用私有副本。输出写在本运行独立的目录。
+- 返回类型按真实产物校验：文字必须能以 UTF-8 解码；图片必须能被 ImageIO 识别且不超过 `128 MiB`；文件集合必须非空。声明的文字/图片/文件类型与实际产物不符时失败。
+- 多文件 `--input-path` 的具体 CLI 形态尚未实机验证；本实现按重复 `--input-path` 传递，每个输入一个参数对。真实快捷指令的返回类型组合需要实机验收。
+
+## 结果生命周期
+
+`WorkflowResultLease` 拥有结果目录：
+
+- 结果 URL 位于 `lease.rootURL`（私有 `stage` 目录）之下，`relativePath` 是顶层名称，目录结果保留内部层级。
+- 宿主在完成复制、传输或共享接管前必须保持租约；`close()` 幂等删除整个私有运行目录，包括输入副本、中间产物和结果。
+- 租约关闭后再访问结果返回 `resultLeaseClosed`；关闭不会触碰任何用户源路径。
+- 纯文字结果直接保存在内存中，不创建租约；带快捷指令等步骤的文字运行失败或取消同样清理工作目录。
+- 本模块不写剪贴板、不注入按键、不检查前台焦点或剪贴板版本；`copy`/`paste` 仍只是末尾输出语义。
+
+## 取消与清理
+
+- `WorkflowCancellationToken` 在每步前后、复制每个 1 MiB 块、ZIP 的校验和读写循环、图片每次编码/拟合迭代、快捷指令轮询期间检查。
+- 任一步失败或取消，执行器关闭工作目录；结果租约尚未发布时不会留下可见结果。
+- 文字替换是同步 Foundation 调用，不能在单次调用内部中断；取消在调用返回后的检查点生效。
+- `WorkflowLoopGuard` 仍按线程阻止同一流程递归触发，嵌套深度上限 8。
+
+## 限制与错误
+
+| 限制 | 值 |
 | --- | --- |
-| ID | 非空、UTF-8 不超过 128 字节、不含控制字符 |
-| 名称 | 去首尾空白后非空，最多 80 个字符 |
-| 步骤数 | 1–32 |
-| 文字参数 | `find` / `replacement` / `prefix` / `suffix` 各不超过 16 KiB |
-| 文字替换 | `find` 不能为空，执行时为区分大小写的字面替换，不用正则 |
-| 输出 | 必须且只能有一个 `copy`/`paste`，并且位于最后一步 |
-| 图片 | 质量 1–100；目标体积 1 KiB–128 MiB；最长边 1–16384；比例 1–100%；`resize` 必须且只能选择最长边或比例之一 |
-| 系统快捷指令 | 逻辑 ID 非空且同一流程内不重复，名称不超过 1 KiB；本阶段不解析本机绑定 |
+| 普通文件/文件夹条目 | 4096 |
+| 普通文件/文件夹总大小 | 8 GiB |
+| 单张图片输入/输出编码 | 128 MiB |
+| 解码像素 | 32 Mi |
+| 图片单边 | 16384 |
+| 图片目标体积 | 1 KiB–128 MiB |
+| 文字替换/重命名参数 | 每项 16 KiB |
+| 文字运行预算 | 默认 16 MiB，上限 64 MiB |
+| 系统快捷指令等待 | 600 秒 |
+| 运行文件夹深度 | 64 |
 
-类型流按当前输入类型逐步推进：
-
-1. `textReplace` / `textTrim` 只接受 `any` 或 `text`，产生 `text`。
-2. `rename` / `zip` 只接受 `any` 或 `files`，产生 `files`。
-3. 图片步骤只接受 `any` / `image` / `files`，保持当前类型。
-4. `systemShortcut` 使用步骤声明的 `shortcutOutput`。
-5. `copy` / `paste` 接受前序结果，只承担末尾输出语义。
-
-## 目录、修订与合并
-
-记录键为 `workflow:<稳定ID>`。每条记录保存：
-
-- 逻辑修订 `(counter, author)`，`author` 是稳定的设备标识；
-- 有界向量时钟，记录已观察到的设备修订；
-- 定义或 `nil` 墓碑。删除不删除记录，避免离线设备用旧定义复活。
-
-本地保存/删除会观察同键冲突分支的全部时钟，把本地设备计数加一，再生成新修订。这样恢复冲突分支后，本地意图仍支配此前分支。
-
-合并规则是确定性的：
-
-| 情况 | 结果 |
-| --- | --- |
-| 本地没有记录 | 插入 |
-| 入站时钟支配本地 | 接受入站 |
-| 本地时钟支配入站 | 保持本地 |
-| 双方时钟相等且内容相同 | 幂等；若对端给出更大修订，收敛到较大修订，不产生冲突 |
-| 双方时钟相等但内容不同 | 拒绝覆盖，返回 `equalRevisionDifferentContent` |
-| 双方修订完全相同但内容不同 | 拒绝覆盖，避免同版本分叉 |
-| 双方并发 | 按 `(revision.counter, author UTF-8)` 决胜；败者按规范记录摘要存入冲突表 |
-
-冲突表最多 256 条，记录最多 2048 条。恢复冲突不会直接回放旧修订，而是以观察全部时钟的新本地修订保存败者定义。目录摘要只覆盖排序后的记录，不覆盖本地冲突表，因此冲突备份不会让已同步内容显示为不同。规范字节编码用于同版本内容比较、冲突 ID 和摘要，不是已冻结的跨栈线格式。
-
-## 本地持久化
-
-`WorkflowCatalogStore` 是一个 actor，串行化 `load` / `save` / `close`：
-
-- 目录以 `0700` 创建并通过 `TransferDirectory` 做属主、类型和权限检查；
-- 使用独占 `flock` 租约，第二个打开者失败，而不是共用写入；
-- 文件为 `workflows.json`，读取上限 64 MiB；
-- 写入先落到同目录临时文件，`fsync` 后用 `renameat` 替换，再同步目录；
-- JSON 使用排序键，便于诊断和稳定落盘；
-- 解码失败、版本不符或目录校验失败统一返回 `corruptStore`，不覆盖已有文件；
-- 加载/保存时把本地设备 ID 归一化为当前设备，但保留历史作者时钟和修订计数。
-
-目录值是事务性的：保存、删除、合并或恢复失败时，调用方手中的 `WorkflowCatalog` 不变；持久化由宿主显式调用 `save`，本模块不会在每次变更后自动写盘。
-
-## 文本执行核心
-
-`WorkflowExecutionPlan` 在创建时验证定义并复制值语义快照，固定步骤、输出模式、定义摘要和可选的目录摘要。执行期间再编辑目录不会改变正在运行的计划。
-
-- 输入目前只有 `.text(String)`；定义的输入类型必须是 `any` 或 `text`。
-- `textTrim` 去掉整段文字首尾空白和换行，不改动中间内容。
-- `textReplace` 使用 `replacingOccurrences(..., options: [.literal])`，区分大小写，不解释正则。
-- 替换前先扫描并估算结果的 UTF-8 体积；超过运行预算立即失败，避免“短查找 + 大替换”放大内存。
-- 默认文字预算 16 MiB，可配置上限 64 MiB。这是本阶段运行限制，不是已冻结的跨平台产品协议。
-- 最后一步 `copy` / `paste` 只产生 `copy` / `paste` 输出语义；共享调用可用 `.returnResult` 覆盖为返回文字结果。
-- 执行器不读取或写入 pasteboard，不注入按键，也不检查前台焦点、剪贴板版本或粘贴目标。这些仍由宿主和后续业务层负责。
-
-结果包含文字、输出语义、实际执行步数、定义 ID、修订、定义摘要和可选目录摘要。本阶段所有计划都按固定 1–32 步顺序执行一次，不存在动态插入、循环或重复步骤。
-
-## 取消与循环防护
-
-- `WorkflowCancellationToken` 是线程安全的协作取消标记；每个步骤前后、长替换扫描期间每 1024 个匹配、以及输出前都会检查。
-- 文字替换本身是同步 Foundation 调用，不能在单个调用内部中断；取消会在调用返回后的检查点生效。
-- `WorkflowLoopGuard` 按当前线程记录活动定义 ID 和嵌套深度。同一线程递归触发同一工作流会返回 `recursiveExecution`；不同线程可以并行运行同一流程。
-- 嵌套执行深度上限为 8。该防护服务于未来的触发入口，本阶段执行器自身不会回调另一个工作流。
+新增错误包括 `invalidSource`、`sourceChanged`、`fileTooLarge`、`unsafeFileName`、`unsafeWorkspace`、`workspaceClosed`、`resultLeaseClosed`、`imageDecodeFailed`、`imageEncodeFailed`、`imageEncodingUnsupported`、`imageTooLarge`、`imageTargetUnreachable`、`shortcutNotBound`、`shortcutNotFound`、`shortcutFailed`、`shortcutTimedOut`、`shortcutOutputMismatch`、`fileOperationFailed`。执行器不会把未执行的步骤计为完成，也不会用源文件伪装转换结果。
 
 ## 编译验证
 
-实际执行：
-
-```sh
-swift build --package-path native/macos --scratch-path /tmp/deskfuse-workflow-build
-```
-
-该共享工作区命令当前失败在 `native/macos/DeskFuseCore/Migration/`（其他并行进行中的改动：`MigrationSupport` 缺失 `MigrationPaths` 并遮蔽 `lstat`，`MigrationPrecheck` 缺少 `currentSchema`，`MigrationTree` 修改只读汇总字段），不是本批 Workflow 文件。
-
-本批另外执行与 Workflow 相关的编译检查：
+Workflow 相关类型检查通过：
 
 ```sh
 cd native/macos
 swiftc -typecheck -swift-version 6 -module-name DeskFuseCore \
   DeskFuseCore/Transfer/TransferManifest.swift \
   DeskFuseCore/Transfer/TransferDisk.swift \
-  DeskFuseCore/Workflow/WorkflowCanonical.swift \
-  DeskFuseCore/Workflow/WorkflowModel.swift \
-  DeskFuseCore/Workflow/WorkflowCatalog.swift \
-  DeskFuseCore/Workflow/WorkflowPersistence.swift \
-  DeskFuseCore/Workflow/WorkflowExecution.swift
+  DeskFuseCore/Workflow/*.swift
 ```
 
-以上类型检查通过。将 `native/macos` 复制到临时目录并排除未完成的 `DeskFuseCore/Migration/` 后，用同一 `Package.swift` 构建全部产品得到 `Build complete!`。**没有运行测试、PoC、App 自检或硬件/双机操作**，因此以上只是编译通过，不是目录合并、持久化、取消或文字结果的运行时验收。
+共享工作区中其他 Agent 正在修改 `Migration/`、`Mouse/`、`HIDPP/`、Transport 和 App 文件，直接在工作树上运行完整 `swift build` 不能归因于本批 Workflow 变更。因此完整产品构建使用已提交的 `HEAD` 快照，只把本批 `DeskFuseCore/Workflow/` 覆盖进去：
+
+```sh
+git archive HEAD native/macos | tar -x -C "$SNAPSHOT"
+cp -R native/macos/DeskFuseCore/Workflow "$SNAPSHOT/native/macos/DeskFuseCore/Workflow"
+swift build --package-path "$SNAPSHOT/native/macos" --scratch-path /tmp/deskfuse-wf-scratch
+```
+
+该快照构建得到 `Build complete!`。这证明 当前Swift 6.4.2工具链、Swift tools 6.2声明下的类型与链接正确，**不证明** ZIP 可被解压、ImageIO 在真实素材上的结果、`shortcuts` 的真实返回类型、取消时序或源文件竞态。没有运行测试、PoC、App 或设备操作。
 
 ## 未完成与下一门禁
 
-1. **文件与图片**：文件/文件夹租约、源清单复核、重命名、ZIP、图片解码/编码、体积约束和失败回退尚未接入执行器；当前只做类型建模与验证。
-2. **系统快捷指令**：同步逻辑 ID 与本机绑定表、真实调用、输入私有副本、10 分钟等待、取消和副作用边界尚未实现。
-3. **真实输出**：复制/粘贴的 pasteboard 写入、剪贴板版本复核、焦点/目标检查、共享结果物化和失败回退尚未实现；不能把 `WorkflowOutputDisposition` 当作已粘贴。
-4. **同步业务**：没有对端摘要交换、可信会话绑定、缺失记录补齐、确认摘要或离线完成状态。目录摘要只证明本地记录内容，不代表任何对端已确认。
-5. **App/规则/迁移**：没有工作流编辑器、运行入口、全局快捷键、自动规则、共享任务、`image_workflows_v1` 迁移或 v1 数据读取。
-6. **跨栈合同**：规范编码和合并规则尚未与 Rust 实现做黄金向量互操作，也没有写入 `spec/`。在协议冻结前，不应把本地 JSON 或规范字节当作跨栈稳定格式。
+1. **真实输出**：pasteboard 写入、剪贴板版本复核、焦点/粘贴目标检查、共享结果物化与失败回退。
+2. **同步业务**：可信会话上的摘要交换、缺失记录补齐、对端确认、离线完成状态。
+3. **App 与规则**：工作流编辑器、运行状态、快捷键、自动规则、共享任务、快捷指令绑定界面、`image_workflows_v1` 迁移。
+4. **ZIP 压缩**：当前为 stored；若需要压缩率，应引入可控的 DEFLATE 实现并补真实解压验收。
+5. **快捷指令边界**：多文件输入 CLI 形态、10 分钟取消、真实文字/图片/文件返回类型、快速指令嵌套回调防护。
+6. **运行时验收**：源变化竞态、取消清理、文件夹/ZIP 层级、图片白底与目标体积、两机共享都需要真实 App 与设备验证；编译通过不能替代。
+7. **输出形态**：`WorkflowImageOutputShape` 尚未影响结果元数据；共享文字结果的 `result.txt` 物化尚未实现。
+8. **跨栈合同**：规范编码与合并规则尚未与 Rust 做黄金向量互操作。
+
+集成审查补充：快捷指令超时/终止宽限改用ContinuousClock，列表输出运行中限长；文字/图片返回通过O_NOFOLLOW描述符、长度及前后文件签名读取。本地绑定目录取得独占租约。图片输入先复制到私有目录再识别格式，不直接mmap用户源。集成快照全量Swift产品编译通过，未运行工作流。

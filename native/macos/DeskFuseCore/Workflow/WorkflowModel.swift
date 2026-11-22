@@ -33,6 +33,24 @@ public enum WorkflowError: Error, Equatable, Sendable {
     case recursiveExecution
     case textTooLarge
     case corruptStore
+    case unsafeFileName
+    case invalidSource
+    case sourceChanged
+    case fileTooLarge
+    case unsafeWorkspace
+    case workspaceClosed
+    case resultLeaseClosed
+    case imageDecodeFailed
+    case imageEncodeFailed
+    case imageEncodingUnsupported(WorkflowImageFormat)
+    case imageTooLarge
+    case imageTargetUnreachable
+    case shortcutNotBound
+    case shortcutNotFound
+    case shortcutFailed
+    case shortcutTimedOut
+    case shortcutOutputMismatch
+    case fileOperationFailed
 }
 
 public enum WorkflowLimits {
@@ -49,6 +67,11 @@ public enum WorkflowLimits {
     public static let defaultTextBytes = 16 * 1024 * 1024
     public static let maximumTextBytes = 64 * 1024 * 1024
     public static let maximumExecutionDepth = 8
+    public static let maximumFileTotalBytes = TransferManifest.maximumTotalBytes
+    public static let maximumFileEntries = TransferManifest.maximumEntries
+    public static let maximumImageBytes = 128 * 1024 * 1024
+    public static let maximumImagePixels = 32 * 1024 * 1024
+    public static let maximumImageDimension = 16_384
 }
 
 public enum WorkflowIdentifierRules {
@@ -222,7 +245,8 @@ public struct WorkflowStep: Codable, Equatable, Sendable {
         if kind == .textReplace, find.isEmpty { throw WorkflowError.emptyFind }
         if kind == .rename,
            textFields.contains(where: {
-               $0.contains("/") || $0.unicodeScalars.contains(where: { $0.value == 0 })
+               $0.contains("/") || $0.contains("\\")
+                   || $0.unicodeScalars.contains(where: { $0.value == 0 })
            }) {
             throw WorkflowError.invalidRename
         }
