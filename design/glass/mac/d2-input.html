@@ -86,44 +86,50 @@
 
         <section class="stage group">
           <div class="head">
-            <span class="name">屏幕排布</span>
-            <span class="chip"><span class="dot ok"></span>流畅度 良好 · P50 9 ms</span>
-            <span class="grow"></span>
-            <span class="canvas-note">本机 3 屏 · 对端 1 屏 · 拖到边缘即穿越</span>
+            <span class="chip" style="padding-right:10px"><span class="spark">
+              <svg width="46" height="14" viewBox="0 0 46 14" fill="none">
+                <path d="M1 10.5 6 9.2 11 10 16 7.6 21 8.4 26 6.2 31 7 36 5.4 41 6 45 4.6" stroke="#3276f3" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                <circle cx="45" cy="4.6" r="2" fill="#3276f3"/>
+              </svg>
+              <b style="font-size:11.5px;font-variant-numeric:tabular-nums">9 ms</b>
+              <span class="dot ok"></span>
+              <span style="font-size:11.5px;color:var(--secondary)">流畅</span>
+            </span></span>
+            <span class="grow" style="flex:1"></span>
+            <span style="font-size:11px;color:var(--tertiary)">拖动屏幕以匹配实际摆放位置 · pt 为 macOS 逻辑尺寸</span>
           </div>
 
-          <div class="canvas">
-            <div style="display:flex;align-items:flex-end;gap:16px">
-              <div class="pod">
-                <div class="screen" style="width:134px;height:88px">
-                  <div class="bar"><i></i><i></i><i></i></div>
-                  <div class="body">1512 × 982</div>
-                </div>
-                <div class="cap">本机 · 内建</div>
-              </div>
-              <div class="pod">
-                <div class="screen" style="width:190px;height:118px">
-                  <div class="bar"><i></i><i></i><i></i></div>
-                  <div class="body">2560 × 1440</div>
-                </div>
-                <div class="cap">本机 · Studio Display</div>
-              </div>
-            </div>
+          <div class="canvas dots">
+            <figure class="screen" style="width:204px;height:133px;margin:0 0 44px">
+              <img src="../assets/screen-b.png" alt="" />
+              <span class="badge">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.4" y="2.6" width="10.4" height="7.4" rx="1.4"/><path d="M4.4 12.6h4.4" stroke-linecap="round"/><rect x="12.4" y="7" width="2.2" height="6" rx="1"/></svg>
+                <span class="lines"><span class="n" style="display:block">godd-MBP-108</span><span class="s" style="display:block">1512 × 982 pt · 本机</span></span>
+              </span>
+            </figure>
 
-            <div style="display:flex;flex-direction:column;align-items:center;gap:8px">
-              <svg width="56" height="6" viewBox="0 0 56 6" fill="none"><path d="M1 3h48" stroke="#3276f3" stroke-width="1.2" stroke-dasharray="4 4" opacity=".6"/><path d="M48 0.4 54 3l-6 2.6" fill="#3276f3" opacity=".75"/></svg>
+            <figure class="screen" style="width:346px;height:194px;margin:0">
+              <img src="../assets/screen-a.png" alt="" />
+              <span class="badge">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="2.2" width="14" height="9" rx="1.6"/><path d="M5.4 13.6h5.2" stroke-linecap="round"/></svg>
+                <span class="lines"><span class="n" style="display:block">Studio Display</span><span class="s" style="display:block">2560 × 1440 pt · 本机</span></span>
+              </span>
+            </figure>
+
+            <div class="link">
+              <svg width="44" height="6" viewBox="0 0 44 6" fill="none"><path d="M1 3h36" stroke="#3276f3" stroke-width="1.2" stroke-dasharray="3 4" opacity=".55"/><path d="M36 0.4 42 3l-6 2.6" fill="#3276f3" opacity=".7"/></svg>
               <span style="font-size:10px;color:var(--tertiary)" class="mono">8 ms</span>
             </div>
 
-            <div class="pod">
-              <div class="screen mirror" style="width:196px;height:122px">
-                <div class="bar"><i></i><i></i><i></i></div>
-                <div class="body">1920 × 1080</div>
-              </div>
-              <div class="cap">Mac mini · 对端</div>
-            </div>
+            <figure class="screen" style="width:259px;height:146px;margin:0 0 30px">
+              <img src="../assets/screen-c.png" alt="" />
+              <svg class="cursor" style="left:10px;bottom:44%" viewBox="0 0 11 16" fill="#fff" stroke="rgba(18,20,26,.55)" stroke-width=".7"><path d="M1 1l8.4 12.2-4.2-.6L3 16 1 1z"/></svg>
+              <span class="badge">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.4" width="12" height="8.4" rx="1.6"/><path d="M6 13.4h4" stroke-linecap="round"/></svg>
+                <span class="lines"><span class="n" style="display:block">Mac mini</span><span class="s" style="display:block">1920 × 1080 pt · 对端</span></span>
+              </span>
+            </figure>
 
-            <svg class="cursor" style="left:50.2%;top:44%" viewBox="0 0 11 16" fill="currentColor"><path d="M1 1l8.4 12.2-4.2-.6L3 16 1 1z"/></svg>
           </div>
 
           <div style="display:flex;align-items:center;gap:16px;font-size:11px;color:var(--secondary)">
