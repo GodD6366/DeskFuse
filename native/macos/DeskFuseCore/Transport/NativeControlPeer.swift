@@ -15,6 +15,12 @@ public final class NativeControlPeer {
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onMouseProfile: @MainActor (MouseProfileWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onWorkflow: @MainActor (WorkflowSyncMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    /// Audio negotiation is advisory to this owner. Errors are dropped rather
+    /// than closing the authenticated main session, so a hostile media request
+    /// cannot disturb input.
+    public var onAudio: @MainActor (AudioControlMessage) -> Void = { _ in }
+    public var onAudioPacket: @MainActor (Data, UInt64) -> Void = { _, _ in }
+    public var onAudioMediaClosed: @MainActor (AudioClosureReason) -> Void = { _ in }
     public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var inputChannelsReady: Bool { isActive && inputControlID != nil && motionID != nil }
     /// Exactly once for local revoke/close, remote EOF, timeout or parse/callback
@@ -28,6 +34,11 @@ public final class NativeControlPeer {
     public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public var mouseProfilesAvailable: Bool { isActive && session?.negotiated.contains([.input, .mouseProfiles]) == true }
     public var workflowsAvailable: Bool { isActive && session?.negotiated.contains(.workflows) == true }
+    public var audioAvailable: Bool { isActive && session?.negotiated.contains(.audio) == true }
+    public var audioTransportKind: AudioTransportKind? {
+        audioAvailable ? (socket.usesDatagrams ? .quic : .tcp) : nil
+    }
+    public var audioMediaStatus: AudioMediaStatus { audioStatus }
     public private(set) var isStopped = false
     public private(set) var authenticatedPeer: DeviceID?
     public private(set) var peakReassemblyBytes = 0
@@ -35,6 +46,13 @@ public final class NativeControlPeer {
     public private(set) var deliveredMessages = 0
     public private(set) var receivedPongs = 0
     public static let outboundLimit = 8 * 1024 * 1024 + 8
+    private static let audioQueuePackets = 8
+    private static let audioQueueBytes = 16 * 1024
+    private static let audioChannelDeadlineNanos: UInt64 = 5_000_000_000
+    private static let audioRequestTimeoutNanos: UInt64 = 3_000_000_000
+    private static let audioAnsweredRetentionNanos: UInt64 = 10_000_000_000
+    private static let maximumAudioMediaIDs = 1_024
+    private static let maximumPendingAudioRequests = 16
     private struct Pending { let bytes: Data; var offset = 0 }
     private let socket: any MainBusinessTransport
     private let local: DeviceID
@@ -55,8 +73,74 @@ public final class NativeControlPeer {
     private var inputReceivedCount = 0
     private var pending: [Pending] = []
     private var pendingBytes = 0
+    private var audioID: UInt32?
+    private var audioOpenedNanos: UInt64?
+    private var audioArmedNanos: UInt64?
+    private var audioSend: AudioMediaBinding?
+    private var audioReceive: AudioMediaBinding?
+    /// Exact Control-level negotiation state. A media ID is never a capability
+    /// on its own: it is bound to one request ID, direction, endpoint,
+    /// transport, parameter set and main binding.
+    private var audioBinding: ControlBinding?
+    private var audioOutboundRequests: [UInt32: AudioOutboundRequest] = [:]
+    private var audioInboundRequests: [UInt32: AudioInboundRequest] = [:]
+    private var audioAnsweredOutbound: [UInt32: AudioAnsweredExchange] = [:]
+    private var audioAnsweredInbound: [UInt32: AudioAnsweredExchange] = [:]
+    /// Every media ID used under the current main binding, bounded to the same
+    /// 1024 ceiling as `AudioAuthorization`. Active approvals are pinned;
+    /// retired entries are evicted oldest-first only under pressure.
+    private var audioMediaUsage: [AudioSessionID: AudioMediaUsage] = [:]
+    private var audioMediaOrder: [AudioSessionID] = []
+    private var approvedMedia: [AudioDirection: AudioApproval] = [:]
+    private var audioQueue: [AudioQueuedPacket] = []
+    private var audioQueueBytes = 0
+    private var audioFramer = AudioStreamFramer()
+    private var audioStatus = AudioMediaStatus()
     private var timer: Task<Void, Never>?
     private var started = false
+
+    private struct AudioQueuedPacket {
+        let bytes: Data
+        let enqueuedNanos: UInt64
+    }
+
+    private struct AudioOutboundRequest {
+        let message: AudioControlMessage
+        let sentAtNanos: UInt64
+    }
+
+    private struct AudioInboundRequest {
+        let message: AudioControlMessage
+        let receivedAtNanos: UInt64
+    }
+
+    private struct AudioAnsweredExchange {
+        let request: AudioControlMessage
+        let response: AudioControlMessage
+        let atNanos: UInt64
+    }
+
+    private struct AudioMediaUsage: Equatable {
+        let requestID: UInt32
+        let sessionDirection: AudioDirection
+        let localDirection: AudioDirection
+        let endpoint: AudioEndpoint
+        let transport: AudioTransportKind
+        let mediaSessionID: AudioSessionID
+        let parameters: AudioSessionParameters
+        var approved: Bool
+        var everApproved: Bool
+    }
+
+    private struct AudioApproval: Equatable {
+        let requestID: UInt32
+        let sessionDirection: AudioDirection
+        let localDirection: AudioDirection
+        let endpoint: AudioEndpoint
+        let transport: AudioTransportKind
+        let mediaSessionID: AudioSessionID
+        let parameters: AudioSessionParameters
+    }
 
     /// Construct connection/listener with NativeTLS's .pinned(trust.deviceID)
     /// policy. The peer pin and main ALPN are checked again on this exact socket.
@@ -95,6 +179,7 @@ public final class NativeControlPeer {
                     try self.inputDecoder.tick(now: Self.now)
                     try self.motionDecoder.tick(now: Self.now)
                     if let effects = try self.session?.tick(now: Self.now) { try self.apply(effects) }
+                    self.audioHousekeeping(nowNanos: Self.nowNanos)
                 } catch { self.close(reason: String(describing: error)); return }
             }
         }
@@ -153,6 +238,146 @@ public final class NativeControlPeer {
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
 
+    // MARK: - Audio Control and media
+
+    public func sendAudioControl(_ message: AudioControlMessage) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        guard session.negotiated.contains(.audio) else { throw ControlProtocolError.unsupportedCapability }
+        synchronizeAudioBinding()
+        let now = Self.nowNanos
+        expireAudioNegotiation(nowNanos: now)
+        switch message.kind {
+        case .request:
+            try validateOutboundAudioRequest(message, nowNanos: now)
+        case .state:
+            try validateOutboundAudioState(message, nowNanos: now)
+        case .stop:
+            try validateOutboundAudioStop(message)
+        }
+        try enqueue(session.audio(message))
+        commitSentAudioControl(message, nowNanos: now)
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+
+    /// Arms exactly one direction. Both the local grant and the authenticated
+    /// main binding must match; the peer identity comes from TLS, never Hello.
+    public func armAudio(_ binding: AudioMediaBinding, nowNanos: UInt64 = AudioMonotonicClock.nowNanos()) throws {
+        guard !isStopped, isActive, let session, let control = session.binding, let peer = authenticatedPeer else {
+            throw AudioMediaError.notActive
+        }
+        guard session.negotiated.contains(.audio) else { throw AudioMediaError.notNegotiated }
+        synchronizeAudioBinding()
+        expireAudioNegotiation(nowNanos: nowNanos)
+        guard binding.matches(control: control, peer: peer), binding.control == control else {
+            throw AudioMediaError.bindingMismatch
+        }
+        let actual: AudioTransportKind = socket.usesDatagrams ? .quic : .tcp
+        guard binding.transport == actual else { throw AudioMediaError.transportMismatch }
+        let cap = binding.transport == .quic
+            ? AudioControlMessage.quicMaximumDatagramBytes
+            : AudioControlMessage.tcpMaximumPacketBytes
+        guard binding.parameters.maximumPacketBytes <= cap else { throw AudioMediaError.payloadTooLarge }
+        guard let approval = approvedMedia[binding.direction],
+              approval.localDirection == binding.direction,
+              approval.mediaSessionID == binding.mediaSessionID,
+              approval.endpoint == binding.endpoint,
+              approval.transport == binding.transport,
+              approval.parameters == binding.parameters,
+              let usage = audioMediaUsage[binding.mediaSessionID],
+              usage.approved,
+              usage.requestID == approval.requestID,
+              usage.localDirection == binding.direction,
+              usage.sessionDirection == approval.sessionDirection,
+              usage.endpoint == binding.endpoint,
+              usage.transport == binding.transport,
+              usage.parameters == binding.parameters
+        else { throw AudioMediaError.notNegotiated }
+        let opposite: AudioDirection = binding.direction == .capture ? .playback : .capture
+        if let other = approvedMedia[opposite], other.mediaSessionID == binding.mediaSessionID {
+            throw AudioMediaError.duplicateSession
+        }
+        switch binding.direction {
+        case .capture:
+            guard audioSend == nil else { throw AudioMediaError.directionBusy }
+            guard audioReceive?.mediaSessionID != binding.mediaSessionID else { throw AudioMediaError.duplicateSession }
+            audioSend = binding
+        case .playback:
+            guard audioReceive == nil else { throw AudioMediaError.directionBusy }
+            guard audioSend?.mediaSessionID != binding.mediaSessionID else { throw AudioMediaError.duplicateSession }
+            audioReceive = binding
+        }
+        audioArmedNanos = nowNanos
+        if audioID == nil, socket.isInitiator {
+            do {
+                audioID = try socket.open(.audio, header: Data())
+                audioOpenedNanos = nowNanos
+                audioFramer.reset()
+            } catch TCPMuxError.invalidState {
+                // A previous Audio stream may still be waiting for its RESET
+                // fence. Keep the binding armed; housekeeping retries inside
+                // the same 5 s deadline.
+            } catch {
+                audioSend = nil
+                audioReceive = nil
+                audioArmedNanos = nil
+                throw AudioMediaError.channelUnavailable
+            }
+        }
+        audioStatus.channelOpen = audioID != nil
+        audioStatus.sendArmed = audioSend != nil
+        audioStatus.receiveArmed = audioReceive != nil
+        audioStatus.lastError = nil
+    }
+
+    /// Stops one direction without touching Control or Input. The shared audio
+    /// channel closes only after both directions are disarmed.
+    public func disarmAudio(direction: AudioDirection, reason: AudioClosureReason = .manualStop) {
+        switch direction {
+        case .capture:
+            audioSend = nil
+            audioQueue.removeAll()
+            audioQueueBytes = 0
+        case .playback:
+            audioReceive = nil
+        }
+        audioStatus.sendArmed = audioSend != nil
+        audioStatus.receiveArmed = audioReceive != nil
+        audioStatus.queuedPackets = audioQueue.count
+        audioStatus.queuedBytes = audioQueueBytes
+        if audioSend == nil, audioReceive == nil {
+            closeAudioChannel(reason: String(describing: reason), notify: false)
+        }
+    }
+
+    /// Enqueues one already encoded AudioPacket. The packet session ID must be
+    /// the armed capture session; PCM or arbitrary bytes are rejected by the
+    /// structural wire check before they reach the socket.
+    public func sendAudio(_ bytes: Data, nowNanos: UInt64 = AudioMonotonicClock.nowNanos()) throws {
+        guard !isStopped, isActive, let binding = audioSend, let id = audioID else {
+            throw AudioMediaError.channelUnavailable
+        }
+        guard approvedMedia[binding.direction]?.mediaSessionID == binding.mediaSessionID else {
+            throw AudioMediaError.notNegotiated
+        }
+        let cap = binding.transport == .quic
+            ? AudioControlMessage.quicMaximumDatagramBytes
+            : AudioControlMessage.tcpMaximumPacketBytes
+        let maximum = min(binding.parameters.maximumPacketBytes, cap)
+        guard let inspection = AudioMediaWire.inspect(bytes, maximum: maximum),
+              inspection.byteCount == bytes.count else { throw AudioMediaError.payloadTooLarge }
+        guard inspection.sessionID == binding.mediaSessionID else { throw AudioMediaError.wrongSession }
+        do {
+            try socket.enqueue(bytes, on: id)
+            audioStatus.sentPackets += 1
+        } catch TCPMuxError.backpressure {
+            queueAudio(bytes, nowNanos: nowNanos)
+        } catch TCPMuxError.invalidState {
+            queueAudio(bytes, nowNanos: nowNanos)
+        } catch {
+            throw AudioMediaError.channelUnavailable
+        }
+    }
+
     public func close(reason: String = "local close") {
         guard !isStopped else { return }
         isStopped = true
@@ -161,6 +386,20 @@ public final class NativeControlPeer {
         inputPending.removeAll(); motionPending.removeAll(); inputPendingBytes = 0
         pending.removeAll()
         pendingBytes = 0
+        audioID = nil
+        audioOpenedNanos = nil
+        audioArmedNanos = nil
+        audioSend = nil
+        audioReceive = nil
+        resetAudioNegotiation()
+        audioQueue.removeAll()
+        audioQueueBytes = 0
+        audioFramer.reset()
+        audioStatus.channelOpen = false
+        audioStatus.sendArmed = false
+        audioStatus.receiveArmed = false
+        audioStatus.queuedPackets = 0
+        audioStatus.queuedBytes = 0
         timer?.cancel()
         timer = nil
         socket.stop()
@@ -168,6 +407,7 @@ public final class NativeControlPeer {
     }
 
     private static var now: UInt64 { DispatchTime.now().uptimeNanoseconds / 1_000_000 }
+    private static var nowNanos: UInt64 { DispatchTime.now().uptimeNanoseconds }
     private func transportReady() throws {
         let peer = try socket.authenticatedPeer(expected: trust.deviceID)
         authenticatedPeer = peer
@@ -185,6 +425,17 @@ public final class NativeControlPeer {
             if channel == .control {
                 guard controlID == nil else { throw ControlProtocolError.unexpectedStream }
                 controlID = id
+            } else if channel == .audio {
+                // Media is optional. A stray or premature OPEN closes only that
+                // logical channel, never the authenticated main session.
+                guard session?.negotiated.contains(.audio) == true, audioID == nil else {
+                    try? socket.closeChannel(id)
+                    return
+                }
+                audioID = id
+                audioOpenedNanos = Self.nowNanos
+                audioFramer.reset()
+                audioStatus.channelOpen = true
             } else {
                 guard options.capabilities.contains(.input), channel == .inputControl || channel == .motion else { throw ControlProtocolError.unexpectedStream }
                 guard let session, let binding = session.binding else { throw ControlProtocolError.notReady }
@@ -197,6 +448,7 @@ public final class NativeControlPeer {
             }
         case let .readable(id):
             if id == inputControlID || id == motionID { try receiveInput(on: id); return }
+            if id == audioID { receiveAudio(); return }
             guard id == controlID else { throw ControlProtocolError.unexpectedStream }
             let bytes = try socket.consume(id, maximum: TCPFrame.maximumPayload)
             let bodies = try decoder.append(bytes, now: Self.now)
@@ -209,7 +461,16 @@ public final class NativeControlPeer {
                 try apply(effects)
             }
         case .accepted, .writable: try pump()
-        case .rejected, .remoteFinished, .reset, .closed: throw ControlProtocolError.unexpectedStream
+        case let .rejected(id, _), let .remoteFinished(id), let .reset(id, _), let .closed(id):
+            if id == audioID {
+                audioChannelFailed("audio-channel-remote-closed")
+                return
+            }
+            // A cancelled/closed audio stream can emit a delayed tombstone
+            // after audioID was cleared. Unknown IDs are not Control/Input and
+            // must not be able to tear down the authenticated session.
+            if id != controlID, id != inputControlID, id != motionID { return }
+            throw ControlProtocolError.unexpectedStream
         }
     }
     private func apply(_ effects: ControlEffects) throws {
@@ -221,6 +482,16 @@ public final class NativeControlPeer {
         if let message = effects.transfer { try onTransfer(message) }
         if let message = effects.mouseProfile { try onMouseProfile(message) }
         if let message = effects.workflow { try onWorkflow(message) }
+        if let message = effects.audio {
+            synchronizeAudioBinding()
+            let now = Self.nowNanos
+            expireAudioNegotiation(nowNanos: now)
+            if admitInboundAudioControl(message, nowNanos: now) {
+                onAudio(message)
+            } else {
+                audioStatus.droppedControlMessages += 1
+            }
+        }
         if let message = effects.bulk { try onBulk(message) }
         if let message = effects.inputLease {
             // Receiving a lease Control record proves the peer has processed
@@ -254,8 +525,638 @@ public final class NativeControlPeer {
         pendingBytes += packet.count
         peakOutboundBytes = max(peakOutboundBytes, pendingBytes)
     }
+    private var actualAudioTransport: AudioTransportKind { socket.usesDatagrams ? .quic : .tcp }
+
+    private func synchronizeAudioBinding() {
+        guard let control = session?.binding else { return }
+        guard audioBinding != control else { return }
+        if audioSend != nil || audioReceive != nil {
+            closeAudioChannel(reason: "audio-main-binding-changed", notify: true)
+        }
+        resetAudioNegotiation()
+        audioBinding = control
+    }
+
+    private func resetAudioNegotiation() {
+        audioBinding = nil
+        audioOutboundRequests.removeAll()
+        audioInboundRequests.removeAll()
+        audioAnsweredOutbound.removeAll()
+        audioAnsweredInbound.removeAll()
+        audioMediaUsage.removeAll()
+        audioMediaOrder.removeAll()
+        approvedMedia.removeAll()
+    }
+
+    private func expireAudioNegotiation(nowNanos: UInt64) {
+        audioOutboundRequests = audioOutboundRequests.filter {
+            nowNanos >= $0.value.sentAtNanos &&
+                nowNanos - $0.value.sentAtNanos < Self.audioRequestTimeoutNanos
+        }
+        audioInboundRequests = audioInboundRequests.filter {
+            nowNanos >= $0.value.receivedAtNanos &&
+                nowNanos - $0.value.receivedAtNanos < Self.audioRequestTimeoutNanos
+        }
+        audioAnsweredOutbound = audioAnsweredOutbound.filter {
+            nowNanos >= $0.value.atNanos &&
+                nowNanos - $0.value.atNanos < Self.audioAnsweredRetentionNanos
+        }
+        audioAnsweredInbound = audioAnsweredInbound.filter {
+            nowNanos >= $0.value.atNanos &&
+                nowNanos - $0.value.atNanos < Self.audioAnsweredRetentionNanos
+        }
+        audioMediaOrder.removeAll { audioMediaUsage[$0] == nil }
+    }
+
+    private func pruneAudioAnswered() {
+        if audioAnsweredOutbound.count > Self.maximumPendingAudioRequests {
+            let ordered = audioAnsweredOutbound.sorted { $0.value.atNanos < $1.value.atNanos }
+            for (id, _) in ordered.prefix(audioAnsweredOutbound.count - Self.maximumPendingAudioRequests) {
+                audioAnsweredOutbound.removeValue(forKey: id)
+            }
+        }
+        if audioAnsweredInbound.count > Self.maximumPendingAudioRequests {
+            let ordered = audioAnsweredInbound.sorted { $0.value.atNanos < $1.value.atNanos }
+            for (id, _) in ordered.prefix(audioAnsweredInbound.count - Self.maximumPendingAudioRequests) {
+                audioAnsweredInbound.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private func opposite(_ direction: AudioDirection) -> AudioDirection {
+        direction == .capture ? .playback : .capture
+    }
+
+    private func audioUsage(
+        _ request: AudioControlMessage,
+        localDirection: AudioDirection
+    ) -> AudioMediaUsage? {
+        guard request.kind == .request, let parameters = request.parameters else { return nil }
+        return AudioMediaUsage(
+            requestID: request.requestID,
+            sessionDirection: request.direction,
+            localDirection: localDirection,
+            endpoint: request.endpoint,
+            transport: request.transport,
+            mediaSessionID: request.mediaSessionID,
+            parameters: parameters,
+            approved: false,
+            everApproved: false
+        )
+    }
+
+    private func sameMediaIdentity(_ lhs: AudioMediaUsage, _ rhs: AudioMediaUsage) -> Bool {
+        lhs.requestID == rhs.requestID &&
+            lhs.sessionDirection == rhs.sessionDirection &&
+            lhs.localDirection == rhs.localDirection &&
+            lhs.endpoint == rhs.endpoint &&
+            lhs.transport == rhs.transport &&
+            lhs.mediaSessionID == rhs.mediaSessionID &&
+            lhs.parameters == rhs.parameters
+    }
+
+    private func isPendingAudioMedia(_ id: AudioSessionID) -> Bool {
+        audioOutboundRequests.values.contains { $0.message.mediaSessionID == id } ||
+            audioInboundRequests.values.contains { $0.message.mediaSessionID == id }
+    }
+
+    private func canReserveAudioMedia(_ id: AudioSessionID) -> Bool {
+        audioMediaUsage[id] != nil || audioMediaUsage.count < Self.maximumAudioMediaIDs
+    }
+
+    /// Retired IDs remain spent for this entire main binding. At capacity a
+    /// fresh main handshake is required; eviction must not reopen replay IDs.
+    private func reserveAudioMedia(_ usage: AudioMediaUsage) {
+        if let existing = audioMediaUsage[usage.mediaSessionID] {
+            guard sameMediaIdentity(existing, usage) else { return }
+            if usage.approved {
+                var updated = existing
+                updated.approved = true
+                updated.everApproved = true
+                audioMediaUsage[usage.mediaSessionID] = updated
+            }
+            return
+        }
+        guard audioMediaUsage.count < Self.maximumAudioMediaIDs else {
+            audioStatus.lastError = "audio-media-capacity-reconnect-required"
+            return
+        }
+        audioMediaUsage[usage.mediaSessionID] = usage
+        audioMediaOrder.append(usage.mediaSessionID)
+    }
+
+    private func approveAudioMedia(_ usage: AudioMediaUsage) {
+        var approved = usage
+        approved.approved = true
+        approved.everApproved = true
+        reserveAudioMedia(approved)
+    }
+
+    private func approval(from usage: AudioMediaUsage) -> AudioApproval {
+        AudioApproval(
+            requestID: usage.requestID,
+            sessionDirection: usage.sessionDirection,
+            localDirection: usage.localDirection,
+            endpoint: usage.endpoint,
+            transport: usage.transport,
+            mediaSessionID: usage.mediaSessionID,
+            parameters: usage.parameters
+        )
+    }
+
+    private func audioRequestMatches(_ message: AudioControlMessage, _ request: AudioControlMessage) -> Bool {
+        message.requestID == request.requestID &&
+            message.direction == request.direction &&
+            message.endpoint == request.endpoint &&
+            message.transport == request.transport &&
+            message.mediaSessionID == request.mediaSessionID
+    }
+
+    private func validateOutboundAudioRequest(_ message: AudioControlMessage, nowNanos: UInt64) throws {
+        guard let usage = audioUsage(message, localDirection: message.direction) else {
+            throw AudioControlError.malformed
+        }
+        guard message.transport == actualAudioTransport else { throw AudioMediaError.transportMismatch }
+        if let pending = audioOutboundRequests[message.requestID] {
+            guard pending.message == message else { throw AudioControlError.duplicateContent }
+            return
+        }
+        if audioAnsweredOutbound[message.requestID] != nil { throw AudioControlError.duplicateRequest }
+        guard !audioOutboundRequests.values.contains(where: { $0.message.direction == message.direction }) else {
+            throw AudioControlError.directionBusy
+        }
+        guard audioOutboundRequests.count < Self.maximumPendingAudioRequests else {
+            throw AudioControlError.directionBusy
+        }
+        if let existing = approvedMedia[message.direction],
+           existing.mediaSessionID != message.mediaSessionID {
+            throw AudioControlError.directionBusy
+        }
+        if let existing = audioMediaUsage[message.mediaSessionID] {
+            guard sameMediaIdentity(existing, usage) else { throw AudioControlError.duplicateSession }
+            if existing.everApproved && !existing.approved {
+                throw AudioControlError.duplicateSession
+            }
+        } else if !canReserveAudioMedia(message.mediaSessionID) {
+            throw AudioControlError.sessionCapacity
+        }
+        if let other = approvedMedia[opposite(message.direction)],
+           other.mediaSessionID == message.mediaSessionID {
+            throw AudioControlError.duplicateSession
+        }
+        if audioInboundRequests.values.contains(where: { $0.message.mediaSessionID == message.mediaSessionID }) {
+            throw AudioControlError.duplicateSession
+        }
+    }
+
+    private func validateOutboundAudioState(_ message: AudioControlMessage, nowNanos: UInt64) throws {
+        if let answered = audioAnsweredInbound[message.requestID] {
+            guard answered.response == message else { throw AudioControlError.malformedState }
+            return
+        }
+        guard let pending = audioInboundRequests[message.requestID] else {
+            throw AudioControlError.requestNotFound
+        }
+        guard nowNanos >= pending.receivedAtNanos,
+              nowNanos - pending.receivedAtNanos < Self.audioRequestTimeoutNanos else {
+            audioInboundRequests.removeValue(forKey: message.requestID)
+            throw AudioControlError.requestTimeout
+        }
+        let request = pending.message
+        guard audioRequestMatches(message, request) else { throw AudioControlError.malformedState }
+        if message.accepted {
+            guard message.parameters == request.parameters else { throw AudioControlError.malformedState }
+            guard message.transport == actualAudioTransport else {
+                throw AudioMediaError.transportMismatch
+            }
+            guard let usage = audioUsage(request, localDirection: opposite(request.direction)) else {
+                throw AudioControlError.malformed
+            }
+            if let existing = approvedMedia[usage.localDirection],
+               existing.requestID != request.requestID {
+                throw AudioControlError.directionBusy
+            }
+            if let other = approvedMedia[opposite(usage.localDirection)],
+               other.mediaSessionID == request.mediaSessionID {
+                throw AudioControlError.duplicateSession
+            }
+            if let existing = audioMediaUsage[request.mediaSessionID] {
+                guard sameMediaIdentity(existing, usage) else { throw AudioControlError.duplicateSession }
+                if existing.everApproved && !existing.approved {
+                    throw AudioControlError.duplicateSession
+                }
+            } else if !canReserveAudioMedia(request.mediaSessionID) {
+                throw AudioControlError.sessionCapacity
+            }
+        } else {
+            guard message.parameters == nil, message.reason != .none else {
+                throw AudioControlError.malformedState
+            }
+        }
+    }
+
+    private func validateOutboundAudioStop(_ message: AudioControlMessage) throws {
+        guard let usage = audioMediaUsage[message.mediaSessionID] else { return }
+        guard usage.requestID == message.requestID,
+              usage.sessionDirection == message.direction,
+              usage.endpoint == message.endpoint,
+              usage.transport == message.transport else {
+            throw AudioControlError.malformedState
+        }
+    }
+
+    private func commitSentAudioControl(_ message: AudioControlMessage, nowNanos: UInt64) {
+        switch message.kind {
+        case .request:
+            guard let usage = audioUsage(message, localDirection: message.direction) else { return }
+            reserveAudioMedia(usage)
+            audioOutboundRequests[message.requestID] = AudioOutboundRequest(
+                message: message,
+                sentAtNanos: nowNanos
+            )
+            audioAnsweredOutbound.removeValue(forKey: message.requestID)
+        case .state:
+            guard let pending = audioInboundRequests.removeValue(forKey: message.requestID) else { return }
+            audioAnsweredInbound[message.requestID] = AudioAnsweredExchange(
+                request: pending.message,
+                response: message,
+                atNanos: nowNanos
+            )
+            if message.accepted {
+                guard let usage = audioUsage(
+                    pending.message,
+                    localDirection: opposite(pending.message.direction)
+                ) else { return }
+                approveAudioMedia(usage)
+                approvedMedia[usage.localDirection] = approval(from: usage)
+            }
+            pruneAudioAnswered()
+        case .stop:
+            guard let usage = audioMediaUsage[message.mediaSessionID],
+                  usage.requestID == message.requestID,
+                  usage.sessionDirection == message.direction,
+                  usage.endpoint == message.endpoint,
+                  usage.transport == message.transport else { return }
+            clearAudioApproval(mediaSessionID: message.mediaSessionID, sessionDirection: message.direction)
+            audioOutboundRequests.removeValue(forKey: usage.requestID)
+            audioInboundRequests.removeValue(forKey: usage.requestID)
+            disarmAudio(direction: usage.localDirection, reason: closureReason(for: message.reason))
+        }
+    }
+
+    private func admitInboundAudioControl(_ message: AudioControlMessage, nowNanos: UInt64) -> Bool {
+        switch message.kind {
+        case .request:
+            return admitInboundAudioRequest(message, nowNanos: nowNanos)
+        case .state:
+            return admitInboundAudioState(message, nowNanos: nowNanos)
+        case .stop:
+            return admitInboundAudioStop(message)
+        }
+    }
+
+    private func admitInboundAudioRequest(_ message: AudioControlMessage, nowNanos: UInt64) -> Bool {
+        guard let usage = audioUsage(message, localDirection: opposite(message.direction)) else {
+            return false
+        }
+        if let pending = audioInboundRequests[message.requestID] {
+            guard pending.message == message else {
+                audioStatus.lastError = "audio-duplicate-request-content"
+                return false
+            }
+            if nowNanos >= pending.receivedAtNanos,
+               nowNanos - pending.receivedAtNanos < Self.audioRequestTimeoutNanos {
+                return true
+            }
+            audioInboundRequests[message.requestID] = AudioInboundRequest(
+                message: message,
+                receivedAtNanos: nowNanos
+            )
+            return true
+        }
+        if let answered = audioAnsweredInbound[message.requestID] {
+            return answered.request == message
+        }
+        if let existing = audioMediaUsage[message.mediaSessionID] {
+            guard sameMediaIdentity(existing, usage) else {
+                audioStatus.lastError = "audio-media-id-reused"
+                return false
+            }
+            if existing.everApproved && !existing.approved {
+                audioStatus.lastError = "audio-media-id-reused"
+                return false
+            }
+        } else if !canReserveAudioMedia(message.mediaSessionID) {
+            audioStatus.lastError = "audio-media-capacity"
+            return false
+        }
+        if audioOutboundRequests.values.contains(where: { $0.message.mediaSessionID == message.mediaSessionID }) {
+            audioStatus.lastError = "audio-media-id-collision"
+            return false
+        }
+        if let other = approvedMedia[opposite(usage.localDirection)],
+           other.mediaSessionID == message.mediaSessionID {
+            audioStatus.lastError = "audio-media-id-reused"
+            return false
+        }
+        if audioInboundRequests.count >= Self.maximumPendingAudioRequests {
+            audioInboundRequests = audioInboundRequests.filter {
+                nowNanos >= $0.value.receivedAtNanos &&
+                    nowNanos - $0.value.receivedAtNanos < Self.audioRequestTimeoutNanos
+            }
+            if audioInboundRequests.count >= Self.maximumPendingAudioRequests,
+               let oldest = audioInboundRequests.min(by: { $0.value.receivedAtNanos < $1.value.receivedAtNanos }) {
+                audioInboundRequests.removeValue(forKey: oldest.key)
+            }
+        }
+        audioInboundRequests[message.requestID] = AudioInboundRequest(
+            message: message,
+            receivedAtNanos: nowNanos
+        )
+        reserveAudioMedia(usage)
+        return true
+    }
+
+    private func admitInboundAudioState(_ message: AudioControlMessage, nowNanos: UInt64) -> Bool {
+        guard audioAnsweredOutbound[message.requestID] == nil else { return false }
+        guard let pending = audioOutboundRequests[message.requestID] else {
+            audioStatus.lastError = "audio-state-unrequested"
+            return false
+        }
+        guard nowNanos >= pending.sentAtNanos,
+              nowNanos - pending.sentAtNanos < Self.audioRequestTimeoutNanos else {
+            audioOutboundRequests.removeValue(forKey: message.requestID)
+            audioStatus.lastError = "audio-state-timeout"
+            return false
+        }
+        let request = pending.message
+        guard message.transport == actualAudioTransport,
+              audioRequestMatches(message, request) else {
+            audioOutboundRequests.removeValue(forKey: message.requestID)
+            audioStatus.lastError = "audio-state-mismatch"
+            return false
+        }
+        if message.accepted {
+            guard message.parameters == request.parameters,
+                  let usage = audioUsage(request, localDirection: request.direction) else {
+                audioOutboundRequests.removeValue(forKey: message.requestID)
+                audioStatus.lastError = "audio-state-parameters"
+                return false
+            }
+            if let existing = approvedMedia[request.direction],
+               existing.mediaSessionID != request.mediaSessionID {
+                audioOutboundRequests.removeValue(forKey: message.requestID)
+                audioStatus.lastError = "audio-direction-busy"
+                return false
+            }
+            if let other = approvedMedia[opposite(request.direction)],
+               other.mediaSessionID == request.mediaSessionID {
+                audioOutboundRequests.removeValue(forKey: message.requestID)
+                audioStatus.lastError = "audio-session-reused"
+                return false
+            }
+            guard let media = audioMediaUsage[request.mediaSessionID],
+                  sameMediaIdentity(media, usage) else {
+                audioOutboundRequests.removeValue(forKey: message.requestID)
+                audioStatus.lastError = "audio-media-unknown"
+                return false
+            }
+            guard !(media.everApproved && !media.approved) else {
+                audioOutboundRequests.removeValue(forKey: message.requestID)
+                audioStatus.lastError = "audio-media-id-reused"
+                return false
+            }
+            approveAudioMedia(usage)
+            approvedMedia[request.direction] = approval(from: usage)
+        } else {
+            guard message.parameters == nil, message.reason != .none else {
+                audioOutboundRequests.removeValue(forKey: message.requestID)
+                audioStatus.lastError = "audio-state-flags"
+                return false
+            }
+        }
+        audioOutboundRequests.removeValue(forKey: message.requestID)
+        audioAnsweredOutbound[message.requestID] = AudioAnsweredExchange(
+            request: request,
+            response: message,
+            atNanos: nowNanos
+        )
+        pruneAudioAnswered()
+        return true
+    }
+
+    private func admitInboundAudioStop(_ message: AudioControlMessage) -> Bool {
+        guard message.transport == actualAudioTransport,
+              let usage = audioMediaUsage[message.mediaSessionID],
+              usage.requestID == message.requestID,
+              usage.sessionDirection == message.direction,
+              usage.endpoint == message.endpoint,
+              usage.transport == message.transport else {
+            audioStatus.lastError = "audio-stop-mismatch"
+            return false
+        }
+        clearAudioApproval(mediaSessionID: message.mediaSessionID, sessionDirection: message.direction)
+        audioOutboundRequests.removeValue(forKey: usage.requestID)
+        audioInboundRequests.removeValue(forKey: usage.requestID)
+        disarmAudio(direction: usage.localDirection, reason: closureReason(for: message.reason))
+        return true
+    }
+
+    private func clearAudioApproval(mediaSessionID: AudioSessionID, sessionDirection: AudioDirection) {
+        for direction in AudioDirection.allCases {
+            guard let approval = approvedMedia[direction],
+                  approval.mediaSessionID == mediaSessionID,
+                  approval.sessionDirection == sessionDirection else { continue }
+            approvedMedia.removeValue(forKey: direction)
+            if var usage = audioMediaUsage[mediaSessionID] {
+                usage.approved = false
+                audioMediaUsage[mediaSessionID] = usage
+            }
+        }
+    }
+
+    private func closureReason(for reason: AudioControlReason) -> AudioClosureReason {
+        switch reason {
+        case .timeout, .mediaStalled, .transportLost:
+            return .transportLost
+        case .replaced, .sessionIDReused:
+            return .replaced
+        case .authorizationRevoked, .featureDisabled, .peerNotTrusted:
+            return .authorizationRevoked
+        case .protocolViolation, .bindingMismatch, .parametersUnsupported:
+            return .protocolViolation
+        default:
+            return .manualStop
+        }
+    }
+
+    private func receiveAudio() {
+        // Drain even while the owner is not active or the direction is not
+        // armed. Leaving bytes in the flow makes the transport backpressure or
+        // tear down the media channel for an early packet.
+        guard !isStopped, let id = audioID else { return }
+        do {
+            // A datagram read is one packet. A mux DATA frame can carry several
+            // small audio frames, so consume the whole 32KiB frame; leaving a
+            // remainder would strand it until unrelated traffic arrives.
+            let maximum = socket.usesDatagrams ? AudioMediaWire.maximumPacketBytes : TCPFrame.maximumPayload
+            let bytes = try socket.consume(id, maximum: maximum)
+            guard !bytes.isEmpty else { return }
+            if socket.usesDatagrams {
+                // Early packets before the playback direction is armed must be
+                // drained. Leaving them in the flow makes the QUIC adapter
+                // backpressure (or close) the whole group.
+                guard audioReceive != nil else {
+                    audioStatus.droppedPackets += 1
+                    return
+                }
+                deliverAudio(bytes)
+            } else {
+                let frames: [Data]
+                do {
+                    frames = try audioFramer.append(bytes)
+                } catch {
+                    audioStatus.framingFailures += 1
+                    audioChannelFailed("audio-framer-\(error)")
+                    return
+                }
+                guard audioReceive != nil else {
+                    audioStatus.droppedPackets += frames.count
+                    return
+                }
+                for frame in frames { deliverAudio(frame) }
+            }
+        } catch {
+            // Reading a broken media channel never escalates to Control/Input.
+            audioStatus.droppedPackets += 1
+        }
+    }
+    private func deliverAudio(_ bytes: Data) {
+        guard let receive = audioReceive else {
+            audioStatus.droppedPackets += 1
+            return
+        }
+        let cap = receive.transport == .quic
+            ? AudioControlMessage.quicMaximumDatagramBytes
+            : AudioControlMessage.tcpMaximumPacketBytes
+        let maximum = min(receive.parameters.maximumPacketBytes, cap)
+        guard let inspection = AudioMediaWire.inspect(bytes, maximum: maximum) else {
+            audioStatus.malformedFrames += 1
+            audioStatus.droppedPackets += 1
+            return
+        }
+        guard inspection.sessionID == receive.mediaSessionID else {
+            audioStatus.droppedPackets += 1
+            return
+        }
+        audioStatus.receivedPackets += 1
+        onAudioPacket(bytes, Self.nowNanos)
+    }
+    private func queueAudio(_ bytes: Data, nowNanos: UInt64) {
+        while audioQueue.count >= Self.audioQueuePackets || audioQueueBytes + bytes.count > Self.audioQueueBytes {
+            guard !audioQueue.isEmpty else { return }
+            let dropped = audioQueue.removeFirst()
+            audioQueueBytes -= dropped.bytes.count
+            audioStatus.droppedPackets += 1
+        }
+        audioQueue.append(AudioQueuedPacket(bytes: bytes, enqueuedNanos: nowNanos))
+        audioQueueBytes += bytes.count
+        audioStatus.queuedPackets = audioQueue.count
+        audioStatus.queuedBytes = audioQueueBytes
+    }
+    private func flushAudio(nowNanos: UInt64) {
+        guard let id = audioID, let binding = audioSend else {
+            if !audioQueue.isEmpty {
+                audioQueue.removeAll()
+                audioQueueBytes = 0
+            }
+            audioStatus.queuedPackets = 0
+            audioStatus.queuedBytes = 0
+            return
+        }
+        while let first = audioQueue.first {
+            if nowNanos >= first.enqueuedNanos,
+               nowNanos - first.enqueuedNanos > binding.budget.maximumDelayNanos {
+                audioQueue.removeFirst()
+                audioQueueBytes -= first.bytes.count
+                audioStatus.droppedPackets += 1
+                continue
+            }
+            do { try socket.enqueue(first.bytes, on: id) }
+            catch TCPMuxError.backpressure { break }
+            catch TCPMuxError.invalidState { break }
+            catch {
+                audioStatus.lastError = "audio-enqueue:\(error)"
+                audioQueue.removeAll()
+                audioQueueBytes = 0
+                break
+            }
+            audioQueue.removeFirst()
+            audioQueueBytes -= first.bytes.count
+            audioStatus.sentPackets += 1
+        }
+        audioStatus.queuedPackets = audioQueue.count
+        audioStatus.queuedBytes = audioQueueBytes
+    }
+    private func audioHousekeeping(nowNanos: UInt64) {
+        expireAudioNegotiation(nowNanos: nowNanos)
+        flushAudio(nowNanos: nowNanos)
+        let armed = audioSend != nil || audioReceive != nil
+        if audioID == nil, armed, socket.isInitiator {
+            do {
+                audioID = try socket.open(.audio, header: Data())
+                audioOpenedNanos = nowNanos
+                audioStatus.channelOpen = true
+            } catch {
+                // Retry next tick until the deadline below expires.
+            }
+        }
+        if let id = audioID, !socket.containsChannel(id) {
+            audioChannelFailed("audio-channel-lost")
+            return
+        }
+        if audioID == nil, let armedAt = audioArmedNanos, armed,
+           nowNanos >= armedAt, nowNanos - armedAt >= Self.audioChannelDeadlineNanos {
+            audioSend = nil
+            audioReceive = nil
+            audioArmedNanos = nil
+            audioStatus.sendArmed = false
+            audioStatus.receiveArmed = false
+            audioStatus.lastError = "audio-channel-timeout"
+            onAudioMediaClosed(.transportLost)
+            return
+        }
+        if audioID != nil, !armed,
+           let opened = audioOpenedNanos, nowNanos >= opened,
+           nowNanos - opened >= Self.audioChannelDeadlineNanos {
+            closeAudioChannel(reason: "audio-channel-idle", notify: false)
+        }
+    }
+    private func audioChannelFailed(_ reason: String) {
+        closeAudioChannel(reason: reason, notify: true)
+    }
+    private func closeAudioChannel(reason: String, notify: Bool) {
+        let hadBinding = audioSend != nil || audioReceive != nil
+        if let id = audioID { try? socket.closeChannel(id) }
+        audioID = nil
+        audioOpenedNanos = nil
+        audioArmedNanos = nil
+        audioSend = nil
+        audioReceive = nil
+        audioQueue.removeAll()
+        audioQueueBytes = 0
+        audioFramer.reset()
+        audioStatus.channelOpen = false
+        audioStatus.sendArmed = false
+        audioStatus.receiveArmed = false
+        audioStatus.queuedPackets = 0
+        audioStatus.queuedBytes = 0
+        audioStatus.lastError = reason
+        if notify, hadBinding { onAudioMediaClosed(.transportLost) }
+    }
     private func pump() throws {
         guard !isStopped, let controlID else { return }
+        flushAudio(nowNanos: Self.nowNanos)
         if let id = inputControlID {
             while let first = inputPending.first {
                 do { try socket.enqueue(first, on: id) } catch TCPMuxError.backpressure { break }

@@ -19,6 +19,9 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let inputReceipts = Self(rawValue: 64)
     public static let mouseProfiles = Self(rawValue: 128)
     public static let workflows = Self(rawValue: 256)
+    /// Audio Control negotiation only. Media never travels on this stream, and
+    /// enabling the capability does not grant any local audio access.
+    public static let audio = Self(rawValue: 512)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -64,6 +67,7 @@ public enum ControlMessage: Equatable, Sendable {
     case transfer(ControlBinding, TransferControlMessage)
     case mouseProfile(ControlBinding, MouseProfileWireMessage)
     case workflow(ControlBinding, WorkflowSyncMessage)
+    case audio(ControlBinding, AudioControlMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -88,6 +92,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .bulk(binding, message): body = Data([8]) + binding.encoded + (try message.encoded())
         case let .mouseProfile(binding, message): body = Data([10]) + binding.encoded + (try message.encoded())
         case let .workflow(binding, message): body = Data([11]) + binding.encoded + (try message.encoded())
+        case let .audio(binding, message): body = Data([12]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -125,6 +130,9 @@ public enum ControlMessage: Equatable, Sendable {
         case 8: return .bulk(binding, try BulkControlMessage.decode(Data(data.dropFirst(25))))
         case 10: return .mouseProfile(binding, try MouseProfileWireMessage.decode(Data(data.dropFirst(25))))
         case 11: return .workflow(binding, try WorkflowSyncMessage.decode(Data(data.dropFirst(25))))
+        case 12:
+            guard data.count == 25 + AudioControlMessage.encodedBytes else { throw ControlProtocolError.malformed }
+            return .audio(binding, try AudioControlMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }

@@ -20,6 +20,7 @@ public struct ControlEffects: Sendable {
     public var transfer: TransferControlMessage?
     public var mouseProfile: MouseProfileWireMessage?
     public var workflow: WorkflowSyncMessage?
+    public var audio: AudioControlMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -143,6 +144,11 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.workflows) else { throw ControlProtocolError.unsupportedCapability }
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(workflow: message)
+            case let .audio(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains(.audio) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(audio: message)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -202,6 +208,12 @@ public struct ControlSession: Sendable {
         try validateBulkBinding(binding)
         _ = try message.encoded()
         return .bulk(binding, message)
+    }
+    public func audio(_ message: AudioControlMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.audio) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .audio(binding, message)
     }
     public func validateBulkBinding(_ remote: ControlBinding) throws {
         try requireActive(remote)
