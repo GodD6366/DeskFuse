@@ -31,6 +31,7 @@ public struct ControlSession: Sendable {
     public private(set) var negotiated: ControlCapabilities = []
     public private(set) var sendMaximum = ControlMessage.minimumReceiveMaximum
     public private(set) var isClosed = false
+    public private(set) var lastRoundTripMilliseconds: UInt64?
     public var isActive: Bool { !isClosed && readiness?.isActive == true }
     private let local: DeviceID
     private let peer: DeviceID
@@ -107,7 +108,8 @@ public struct ControlSession: Sendable {
                 return ControlEffects(outbound: [.pong(remote, nonce)])
             case let .pong(remote, nonce):
                 try requireActive(remote)
-                guard pendingPing?.nonce == nonce else { throw ControlProtocolError.unexpectedMessage }
+                guard let ping = pendingPing, ping.nonce == nonce else { throw ControlProtocolError.unexpectedMessage }
+                lastRoundTripMilliseconds = now - ping.sent
                 pendingPing = nil
                 return ControlEffects()
             case let .deliveryProbe(remote, bytes):

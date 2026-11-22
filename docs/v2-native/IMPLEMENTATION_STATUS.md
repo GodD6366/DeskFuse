@@ -123,6 +123,12 @@ NativeInputTarget扩展为最多16个display/sink映射，仍保持单lease/执�
 
 QUIC业务阶段已提交`4b25bbe`。本批全部产品仅构建通过，未运行测试；自动回退/系统UDP阻断/IPv6、双机与网络重连仍待集中验证和后续开发。
 
+## Bulk发送节流与控制通道RTT
+
+独立Bulk新增64KiB突发/有界token bucket：默认16MiB/s，输入活跃时2MiB/s，认证Control RTT>=30ms时512KiB/s；握手与取消/关闭生命周期保持独立，等待可取消且不阻塞主actor。ControlSession记录当前nonce/binding匹配的往返时间，设备诊断显示Control RTT及当前发送上限。
+
+自动选择阶段已提交`8d521d9`。本批全部Swift产品仅构建通过，未跑测试或性能测量；Control RTT不是输入投递RTT，不能当作P99或双机SLO证据，候选限速仍待集中负载验证。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |

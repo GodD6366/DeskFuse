@@ -923,7 +923,7 @@ final class DevicesModel: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
     func diagnostics() -> String {
-        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
+        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\ncontrol_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")\nbulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
     }
     private func recordMain(_ value: String) {
         diagnosticError = String(value.prefix(1024))

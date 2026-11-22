@@ -34,9 +34,11 @@ public final class NativeBulkNode {
     private var decoder: ControlMessageDecoder
     private var timer: Task<Void, Never>?
     private var confirming: Task<Void, Never>?
-    private var pending: [(Data, CheckedContinuation<Void, any Error>?)] = []
+    private var pending: [(Data, Bool, CheckedContinuation<Void, any Error>?)] = []
     private var pendingBytes = 0
     private var writing = false
+    private var budget = BulkSendBudget()
+    private var pacing: Task<Void, Never>?
     private var writeCompletion: CheckedContinuation<Void, any Error>?
     private var closeToken: UUID?
     private var waiting: CheckedContinuation<UInt16, any Error>?
@@ -116,12 +118,13 @@ public final class NativeBulkNode {
         guard !isStopped else { return }
         phase = .closed; self.reason = String(reason.prefix(1_024))
         timer?.cancel(); timer = nil; confirming?.cancel(); confirming = nil
+        pacing?.cancel(); pacing = nil
         listener?.cancel(); listener = nil; listeningPort = nil
         socket?.stateUpdateHandler = nil; socket?.cancel(); socket = nil
         decoder.close()
         let waiter = waiting; waiting = nil; waiter?.resume(throwing: BulkProtocolError.closed)
         let completion = writeCompletion; writeCompletion = nil; completion?.resume(throwing: BulkProtocolError.closed)
-        for (_, completion) in pending { completion?.resume(throwing: BulkProtocolError.closed) }
+        for (_, _, completion) in pending { completion?.resume(throwing: BulkProtocolError.closed) }
         pending.removeAll(); pendingBytes = 0; writing = false
         if let closeToken { main.removeCloseObserver(closeToken); self.closeToken = nil }
         onClosed(reason)
@@ -217,12 +220,29 @@ public final class NativeBulkNode {
         guard !isStopped, socket != nil else { throw BulkProtocolError.closed }
         let bytes = try message.framed()
         guard pending.count < 4, pendingBytes + bytes.count <= 128 * 1024 else { throw BulkProtocolError.backpressure }
-        pending.append((bytes, completion)); pendingBytes += bytes.count; peakQueuedBytes = max(peakQueuedBytes, pendingBytes)
+        let payload: Bool
+        if case .payload = message { payload = true } else { payload = false }
+        pending.append((bytes, payload, completion)); pendingBytes += bytes.count; peakQueuedBytes = max(peakQueuedBytes, pendingBytes)
         pump()
     }
     private func pump() {
-        guard !isStopped, !writing, let socket, !pending.isEmpty else { return }
-        let (bytes, completion) = pending.removeFirst(); pendingBytes -= bytes.count
+        guard !isStopped, !writing, pacing == nil, let socket, let first = pending.first else { return }
+        if first.1 {
+            do {
+                let delay = try budget.admit(bytes: first.0.count, now: Self.now, rate: main.bulkBytesPerSecond)
+                if delay > 0 {
+                    pacing = Task { [weak self] in
+                        do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                        guard let self, !self.isStopped else { return }
+                        self.pacing = nil
+                        guard self.main.isActive, self.main.snapshot.binding == self.binding else { self.close(reason: "pacing-main-closed"); return }
+                        self.pump()
+                    }
+                    return
+                }
+            } catch { close(reason: "pacing:\(error)"); return }
+        }
+        let (bytes, _, completion) = pending.removeFirst(); pendingBytes -= bytes.count
         writing = true; writeCompletion = completion
         socket.send(content: bytes, contentContext: .defaultStream, isComplete: false, completion: .contentProcessed { [weak self] error in
             Task { @MainActor in
