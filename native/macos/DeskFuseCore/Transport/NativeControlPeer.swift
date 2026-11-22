@@ -2,13 +2,17 @@ import Foundation
 import Network
 
 /// Owns one trusted TCP main connection, one Control stream and bounded message
-/// queues. No lease, clipboard, file or workflow capability is advertised yet.
-/// MainActor matches the socket PoC; a future real input path is separate.
+/// queues, with opt-in clipboard and input capabilities. Input events have their
+/// own logical streams and fixed admission envelope; they cannot grant a lease.
+/// MainActor matches the socket PoC; OS injection stays on its dedicated thread.
 @MainActor
 public final class NativeControlPeer {
     public var onActive: @MainActor () throws -> Void = {}
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
     public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var inputChannelsReady: Bool { isActive && inputControlID != nil && motionID != nil }
     /// Exactly once for local revoke/close, remote EOF, timeout or parse/callback
     /// failure. Consumers must revoke any access they associated with this owner.
     public var onClosed: @MainActor (String) -> Void = { _ in }
@@ -31,6 +35,15 @@ public final class NativeControlPeer {
     private var session: ControlSession?
     private var decoder: ControlMessageDecoder
     private var controlID: UInt32?
+    private var inputControlID: UInt32?
+    private var motionID: UInt32?
+    private var inputDecoder: ControlMessageDecoder
+    private var motionDecoder: ControlMessageDecoder
+    private var inputPending: [Data] = []
+    private var motionPending: [Data] = []
+    private var inputPendingBytes = 0
+    private var inputPeriod: UInt64 = 0
+    private var inputReceivedCount = 0
     private var pending: [Pending] = []
     private var pendingBytes = 0
     private var timer: Task<Void, Never>?
@@ -44,6 +57,8 @@ public final class NativeControlPeer {
         self.connection = connection; self.local = local; self.trust = trust; self.options = options
         initiator = role == .client
         decoder = try ControlMessageDecoder(maximum: options.receiveMaximum)
+        inputDecoder = try ControlMessageDecoder(maximum: InputWireEnvelope.maximumBodyBytes)
+        motionDecoder = try ControlMessageDecoder(maximum: InputWireEnvelope.maximumBodyBytes)
         socket = NativeTCPPeer(connection: connection, role: role, localSessionInitiator: role == .client)
     }
 
@@ -61,6 +76,8 @@ public final class NativeControlPeer {
                 guard let self, !self.isStopped else { return }
                 do {
                     try self.decoder.tick(now: Self.now)
+                    try self.inputDecoder.tick(now: Self.now)
+                    try self.motionDecoder.tick(now: Self.now)
                     if let effects = try self.session?.tick(now: Self.now) { try self.apply(effects) }
                 } catch { self.close(reason: String(describing: error)); return }
             }
@@ -79,11 +96,27 @@ public final class NativeControlPeer {
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
 
+    public func sendInputLease(_ message: InputLeaseWireMessage) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueue(session.inputLease(message))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+    public func sendInput(_ packet: InputWirePacket) throws {
+        guard !isStopped, let session, inputChannelsReady else { throw ControlProtocolError.notReady }
+        try session.validateInputBinding(ControlBinding(sessionID: packet.lease.session.id, generation: packet.lease.session.generation))
+        let bytes = try packet.framed()
+        guard inputPending.count + motionPending.count < 128, inputPendingBytes + bytes.count <= 256 * 1024 else { throw ControlProtocolError.backpressure }
+        if packet.payload.channel == .motion { motionPending.append(bytes) } else { inputPending.append(bytes) }
+        inputPendingBytes += bytes.count
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+
     public func close(reason: String = "local close") {
         guard !isStopped else { return }
         isStopped = true
         session?.close()
-        decoder.close()
+        decoder.close(); inputDecoder.close(); motionDecoder.close()
+        inputPending.removeAll(); motionPending.removeAll(); inputPendingBytes = 0
         pending.removeAll()
         pendingBytes = 0
         timer?.cancel()
@@ -106,9 +139,22 @@ public final class NativeControlPeer {
         guard !isStopped else { return }
         switch event {
         case let .opened(id, channel, header):
-            guard !initiator, controlID == nil, channel == .control, header.isEmpty else { throw ControlProtocolError.unexpectedStream }
-            controlID = id
+            guard !initiator, header.isEmpty else { throw ControlProtocolError.unexpectedStream }
+            if channel == .control {
+                guard controlID == nil else { throw ControlProtocolError.unexpectedStream }
+                controlID = id
+            } else {
+                guard options.capabilities.contains(.input), channel == .inputControl || channel == .motion else { throw ControlProtocolError.unexpectedStream }
+                guard let session, let binding = session.binding else { throw ControlProtocolError.notReady }
+                try session.validateInputBinding(binding)
+                switch channel {
+                case .inputControl: guard inputControlID == nil else { throw ControlProtocolError.unexpectedStream }; inputControlID = id
+                case .motion: guard motionID == nil else { throw ControlProtocolError.unexpectedStream }; motionID = id
+                default: throw ControlProtocolError.unexpectedStream
+                }
+            }
         case let .readable(id):
+            if id == inputControlID || id == motionID { try receiveInput(on: id); return }
             guard id == controlID else { throw ControlProtocolError.unexpectedStream }
             let bytes = try socket.consume(id)
             let bodies = try decoder.append(bytes, now: Self.now)
@@ -130,6 +176,30 @@ public final class NativeControlPeer {
         if effects.activated { try onActive() }
         if let bytes = effects.delivered { deliveredMessages += 1; try onDeliveryProbe(bytes) }
         if let message = effects.clipboard { try onClipboard(message) }
+        if let message = effects.inputLease {
+            // Receiving a lease Control record proves the peer has processed
+            // this side's Ready (same ordered Control stream). Opening earlier
+            // could let a mux OPEN overtake the still-queued Ready record.
+            if initiator, inputControlID == nil {
+                inputControlID = try socket.open(.inputControl)
+                motionID = try socket.open(.motion)
+            }
+            try onInputLease(message)
+        }
+    }
+    private func receiveInput(on id: UInt32) throws {
+        guard let session, let binding = session.binding else { throw ControlProtocolError.notReady }
+        try session.validateInputBinding(binding)
+        let bytes = try socket.consume(id)
+        let channel: TCPChannel = id == inputControlID ? .inputControl : .motion
+        let bodies = try channel == .inputControl ? inputDecoder.append(bytes, now: Self.now) : motionDecoder.append(bytes, now: Self.now)
+        if Self.now - inputPeriod >= 1_000 { inputPeriod = Self.now; inputReceivedCount = 0 }
+        inputReceivedCount += bodies.count
+        guard inputReceivedCount <= 2_048 else { throw ControlProtocolError.messageFlood }
+        for body in bodies {
+            guard !isStopped else { return }
+            try onInputEnvelope(InputWireEnvelope(body: body, channel: channel, expectedBinding: binding))
+        }
     }
     private func enqueue(_ message: ControlMessage) throws {
         let packet = try message.framed(maximum: session?.sendMaximum ?? ControlMessage.minimumReceiveMaximum)
@@ -140,6 +210,18 @@ public final class NativeControlPeer {
     }
     private func pump() throws {
         guard !isStopped, let controlID else { return }
+        if let id = inputControlID {
+            while let first = inputPending.first {
+                do { try socket.enqueue(first, on: id) } catch TCPMuxError.backpressure { break }
+                inputPendingBytes -= first.count; inputPending.removeFirst()
+            }
+        }
+        if let id = motionID {
+            while let first = motionPending.first {
+                do { try socket.enqueue(first, on: id) } catch TCPMuxError.backpressure { break }
+                inputPendingBytes -= first.count; motionPending.removeFirst()
+            }
+        }
         while let first = pending.first {
             let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
             do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }

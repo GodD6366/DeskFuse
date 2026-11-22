@@ -15,6 +15,7 @@ public struct ControlEffects: Sendable {
     public var activated = false
     public var delivered: Data?
     public var clipboard: ClipboardWireMessage?
+    public var inputLease: InputLeaseWireMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -117,6 +118,10 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.clipboard) else { throw ControlProtocolError.unsupportedCapability }
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(clipboard: message)
+            case let .inputLease(remote, message):
+                try validateInputBinding(remote)
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(inputLease: message)
             }
         } catch { close(); throw error }
     }
@@ -132,6 +137,17 @@ public struct ControlSession: Sendable {
         guard negotiated.contains(.clipboard) else { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .clipboard(binding, message)
+    }
+
+    public func inputLease(_ message: InputLeaseWireMessage) throws -> ControlMessage {
+        guard let binding else { throw ControlProtocolError.notReady }
+        try validateInputBinding(binding)
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .inputLease(binding, message)
+    }
+    public func validateInputBinding(_ remote: ControlBinding) throws {
+        try requireActive(remote)
+        guard negotiated.contains(.input) else { throw ControlProtocolError.unsupportedCapability }
     }
 
     /// Called without traffic as well. A peer sending data/pings but withholding

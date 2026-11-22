@@ -142,4 +142,66 @@ struct NativeMainNodeTests {
         client.close()
         await #expect(throws: ControlProtocolError.notReady) { try await client.sendClipboard(.offer(snapshot.offer)) }
     }
+    @Test func inputLeaseControlAndDedicatedStreamsPreserveBindingAndPayloads() async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        let (client, server) = try await fixture.pair(options: .init(capabilities: [.heartbeat, .input]))
+        defer { client.close(); server.close() }
+        #expect(!client.inputChannelsReady && !server.inputChannelsReady)
+        let binding = try #require(client.snapshot.binding)
+        let lease = InputLease(id: UUID(), session: InputSession(id: binding.sessionID, generation: binding.generation, controller: fixture.first.deviceID, target: fixture.second.deviceID), displayID: "test-display", topologyGeneration: 1)
+        let requestID = UUID()
+        var requests: [InputLeaseWireMessage] = [], grants: [InputLeaseWireMessage] = [], packets: [InputWirePacket] = []
+        server.onInputLease = { requests.append($0) }; client.onInputLease = { grants.append($0) }
+        server.onInputEnvelope = { packets.append(try $0.decode(authorized: lease)) }
+        let request = InputLeaseWireMessage.request(requestID: requestID, displayID: lease.displayID, topologyGeneration: 1, ttl: 500)
+        try await client.sendInputLease(request)
+        try await fixture.wait { requests.count == 1 }
+        #expect(requests == [request])
+        let grant = InputLeaseWireMessage.grant(requestID: requestID, leaseID: lease.id, displayID: lease.displayID, topologyGeneration: 1, ttl: 500)
+        try await server.sendInputLease(grant)
+        try await fixture.wait { client.inputChannelsReady && server.inputChannelsReady && grants.count == 1 }
+        let reliable = InputWirePacket(lease: lease, payload: .reliable(.enter(epoch: 1, anchor: .init(x: 2, y: 3), held: [.key(page: 7, usage: 4)]), sequence: 1))
+        let motion = InputWirePacket(lease: lease, payload: .motion(.init(epoch: 1, sequence: 1, totals: .init(dx: 4, dy: 5))))
+        try client.sendInput(reliable); try client.sendInput(motion)
+        try await fixture.wait { packets.count == 2 }
+        #expect(Set(packets.map { $0.payload.channel }) == [.inputControl, .motion])
+        #expect(packets.contains(reliable) && packets.contains(motion))
+        let stale = InputLease(id: lease.id, session: .init(id: UUID(), generation: 1, controller: fixture.first.deviceID, target: fixture.second.deviceID), displayID: lease.displayID, topologyGeneration: 1)
+        #expect(throws: ControlProtocolError.bindingMismatch) { try client.sendInput(.init(lease: stale, payload: .reliable(.reset, sequence: 2))) }
+        #expect(client.isActive && server.isActive)
+        client.close()
+        #expect(throws: ControlProtocolError.notReady) { try client.sendInput(reliable) }
+    }
+    @Test func inputCapabilityDoesNotProvideAReceiverOrLocallyGrantedLease() async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        let (client, server) = try await fixture.pair(options: .init(capabilities: [.heartbeat, .input]))
+        defer { client.close(); server.close() }
+        try await client.sendInputLease(.request(requestID: UUID(), displayID: "ungranted", topologyGeneration: 1, ttl: 500))
+        try await fixture.wait { client.isStopped && server.isStopped }
+        #expect(!client.isActive && !server.isActive)
+    }
+
+    @Test func mainAcceptorCanBeTheInputControllerWithoutOpeningForbiddenStreams() async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        let (client, server) = try await fixture.pair(options: .init(capabilities: [.heartbeat, .input]))
+        defer { client.close(); server.close() }
+        let binding = try #require(client.snapshot.binding)
+        let lease = InputLease(id: UUID(), session: .init(id: binding.sessionID, generation: binding.generation, controller: fixture.second.deviceID, target: fixture.first.deviceID), displayID: "client-target", topologyGeneration: 1)
+        var requests = 0, grants = 0, received: InputWirePacket?
+        client.onInputLease = { _ in requests += 1 }; server.onInputLease = { _ in grants += 1 }
+        client.onInputEnvelope = { received = try $0.decode(authorized: lease) }
+        let requestID = UUID()
+        try await server.sendInputLease(.request(requestID: requestID, displayID: lease.displayID, topologyGeneration: 1, ttl: 500))
+        try await fixture.wait { requests == 1 && client.inputChannelsReady && server.inputChannelsReady }
+        try await client.sendInputLease(.grant(requestID: requestID, leaseID: lease.id, displayID: lease.displayID, topologyGeneration: 1, ttl: 500))
+        try await fixture.wait { grants == 1 }
+        let packet = InputWirePacket(lease: lease, payload: .reliable(.enter(epoch: 1, anchor: .init(x: 0, y: 0), held: []), sequence: 1))
+        try server.sendInput(packet)
+        try await fixture.wait { received != nil }
+        #expect(received == packet && client.isActive && server.isActive)
+    }
+
 }
