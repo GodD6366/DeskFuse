@@ -28,6 +28,13 @@ final class AppRuntime: ObservableObject {
     var onLocalClipboardChange: (@MainActor (Int) -> Void)?
     private var observedClipboardGeneration: Int?
     private var automaticCaptureTask: Task<Void, Never>?
+    private struct HistoryCaptureRequest {
+        let id: UUID
+        let generation: Int
+        let bundleID: String?
+        let task: Task<UUID, any Error>
+    }
+    private var historyCaptureRequest: HistoryCaptureRequest?
     private struct AutomaticHistoryInput { let generation: Int; let bundleID: String? }
     private var pendingHistoryInput: AutomaticHistoryInput?
     private var historyMaintenance: Task<Void, Never>?
@@ -230,11 +237,39 @@ final class AppRuntime: ObservableObject {
                                  bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
     }
     private func captureHistory(expectedGeneration: Int, bundleID: String?) async throws -> UUID {
+        while let request = historyCaptureRequest {
+            try Task.checkCancellation()
+            guard !stopping else { throw AppActionError.sessionUnavailable }
+            if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
+                throw AppHistoryPolicyError.excludedApplication
+            }
+            if request.generation == expectedGeneration, request.bundleID == bundleID {
+                defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
+                let id = try await request.task.value
+                try Task.checkCancellation()
+                guard !stopping, board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+                return id
+            }
+            // A new generation waits for the bounded old helper instead of
+            // racing its single-client busy gate. Never cancel other consumers.
+            _ = try? await request.task.value
+            if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil }
+        }
+        try Task.checkCancellation()
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
         if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
             throw AppHistoryPolicyError.excludedApplication
         }
-        return try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: expectedGeneration)
+        let name = board.name.rawValue
+        let request = HistoryCaptureRequest(id: UUID(), generation: expectedGeneration, bundleID: bundleID,
+            task: Task { try await session.capture(pasteboardName: name, expectedChangeCount: expectedGeneration) })
+        historyCaptureRequest = request
+        defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
+        let id = try await request.task.value
+        try Task.checkCancellation()
+        guard !stopping, board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        return id
     }
     private func startHistoryMaintenance() {
         historyMaintenance?.cancel()
@@ -476,6 +511,9 @@ final class AppRuntime: ObservableObject {
         await startupTask?.value
         startupTask = nil
         await preferencesWriter?.value
+        historyCaptureRequest?.task.cancel()
+        _ = try? await historyCaptureRequest?.task.value
+        historyCaptureRequest = nil
         historyMaintenance?.cancel(); await historyMaintenance?.value; historyMaintenance = nil
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
         onLocalClipboardChange = nil
