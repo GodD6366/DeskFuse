@@ -27,3 +27,5 @@ stop、队列溢出、sink初始化失败和同批前项失败均会settle未执
 sink固定`localProcessKeyboardProbe`，仅post到`getpid()`，仅键盘/flagsChanged，anchor构造但不post；AppKit local monitor只记录并吞掉本marker的合成事件，不读取用户输入或全局事件。不提供任意PID/全局HID/光标操作。每场景实际收到Shift下、A下、A上、Shift上，分别由主动断连、250ms自然TTL和本机撤回许可触发释放；后两者还检查Revoked控制回执。退出前等待thread drain。
 
 这证明真实网络授权→类型化InputControl→专用线程→OS→自有AppKit队列的键盘闭环，不证明全局HID、真实硬件状态、其他App、跨Mac、EventTap捕获、跨屏鼠标或权限被系统撤回后的释放。普通App仍不协商input；没有自动捕获/注入或Keychain/v1/general pasteboard访问。
+
+源端owner、自动续约与释放确认另见 [INPUT_CONTROLLER_POC.md](INPUT_CONTROLLER_POC.md)。它不启动捕获；新增真实App自检使用250ms租约保持600ms以上并通过显式Release收尾，仍是固定当前进程的OS键盘回执。

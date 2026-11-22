@@ -149,7 +149,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             var trials: [[String: Any]] = []
             for scenario in NetworkInputScenario.allCases { trials.append(try await runNetworkInputTargetCheck(scenario)) }
             report["trials"] = trials
-            report["passed"] = trials.allSatisfy { $0["passed"] as? Bool == true }
+            let controller = try await runNetworkInputControllerCheck()
+            report["controller"] = controller
+            report["passed"] = trials.allSatisfy { $0["passed"] as? Bool == true } && controller["passed"] as? Bool == true
             report["osEventsPosted"] = true
         } catch { report["passed"] = false; report["error"] = String(describing: error) }
         try? await runtime.close()

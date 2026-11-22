@@ -1,0 +1,44 @@
+{
+  "osInjectionPerformed" : false,
+  "phase" : "0A",
+  "protocolFrozen" : false,
+  "scenarios" : [
+    {
+      "detail" : "final dx=20 scrollY=-2; snapshot replay added zero; epoch remained 1",
+      "name" : "lost-final-datagram-and-duplicate-snapshot",
+      "passed" : true
+    },
+    {
+      "detail" : "settle old totals -> anchor -> ButtonDown -> future epoch delta",
+      "name" : "atomic-click-barrier-with-future-motion",
+      "passed" : true
+    },
+    {
+      "detail" : "motion at 99ms did not renew; receiver timer released key+button at 100ms",
+      "name" : "lease-expiry-without-traffic",
+      "passed" : true
+    },
+    {
+      "detail" : "old button released, old generation fenced, drag was not replayed",
+      "name" : "generation-switch-and-stale-lease",
+      "passed" : true
+    },
+    {
+      "detail" : "100ms TTL anchored to first arrival; future epoch distance >64 rejected with snapshot request",
+      "name" : "future-motion-bounds-and-timeout",
+      "passed" : true
+    },
+    {
+      "detail" : "seeds=1...1000; epochs=8000; source_samples=256000; batches=336000; all four totals and held-state matched independent sink",
+      "name" : "seeded-loss-reorder-duplicate-and-future-barriers",
+      "passed" : true
+    }
+  ],
+  "scope" : "deterministic-input-model-only",
+  "unverified" : [
+    "CGEvent/HID capture and injection, permissions, input-thread scheduling",
+    "Real process death, two-device disconnect and path switching",
+    "QUIC/TCP, pairing/mTLS and Swift/C++ interoperability",
+    "End-to-end latency, concurrent Bulk throughput and memory budgets"
+  ]
+}
