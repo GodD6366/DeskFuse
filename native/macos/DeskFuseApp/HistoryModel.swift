@@ -11,7 +11,14 @@ final class AppRuntime: ObservableObject {
     @Published var isReady = false
     @Published var startupError: String?
     @Published private(set) var historyRevision = 0
-    @Published var automaticHistory = false
+    @Published private(set) var automaticHistory = false
+    @Published private(set) var preferences = NativePreferences()
+    @Published private(set) var preferencesError: String?
+    @Published private(set) var preferencesLoaded = false
+    @Published private(set) var preferencesSaving = false
+    private let preferencesStore: NativePreferencesStore
+    private var preferencesWriter: Task<Void, Never>?
+    private var preferencesDirty = false
     var onLocalClipboardChange: (@MainActor (Int) -> Void)?
     private var observedClipboardGeneration: Int?
     private var automaticCaptureTask: Task<Void, Never>?
@@ -42,6 +49,7 @@ final class AppRuntime: ObservableObject {
         self.directory = directory
         self.board = board
         self.ephemeral = ephemeral
+        preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
     }
     func start() {
         guard !opening, !isReady, !stopping else { return }
@@ -50,9 +58,12 @@ final class AppRuntime: ObservableObject {
         startupError = nil
         startupTask = Task {
             do {
-                let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral)
+                let loaded = try await preferencesStore.load()
+                preferences = loaded; automaticHistory = loaded.automaticHistory; preferencesLoaded = true
+                let limits = try HistoryLimits(entries: loaded.historyEntries, bytes: loaded.historyPayloadBytes)
+                let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral, limits: limits)
                 session = opened
-                let library = try await TransferLibrary.open(directory: directory.appendingPathComponent("Transfers"))
+                let library = try await TransferLibrary.open(directory: directory.appendingPathComponent("Transfers"), quotaBytes: preferences.transferPayloadBytes)
                 transfers = library
                 let reference = board.data(forType: Self.fileMarker).flatMap { try? JSONDecoder().decode(FileReference.self, from: $0) }
                 let keep = try await library.receiver.reconcileMaterializations(transferID: reference?.transferID, protection: reference?.token)
@@ -79,6 +90,49 @@ final class AppRuntime: ObservableObject {
         let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral, runtime: self)
         devices = model
         return model
+    }
+    func setAutomaticHistory(_ enabled: Bool) {
+        guard preferencesLoaded, !stopping else { return }
+        if !enabled { pendingCaptureGeneration = nil }
+        var next = preferences; next.automaticHistory = enabled; updatePreferences(next)
+    }
+    func updatePreferences(_ next: NativePreferences) {
+        guard preferencesLoaded, !stopping else { return }
+        do {
+            preferences = try next.validated(); automaticHistory = next.automaticHistory
+            preferencesDirty = true; preferencesError = nil
+        } catch { preferencesError = "设置超出支持范围，请调整后重试。"; return }
+        guard preferencesWriter == nil else { return }
+        preferencesSaving = true
+        preferencesWriter = Task {
+            defer { preferencesWriter = nil; preferencesSaving = false }
+            while preferencesDirty {
+                preferencesDirty = false
+                let next = preferences
+                do { try await preferencesStore.save(next); preferencesError = nil }
+                catch { preferencesError = "设置未能保存。请检查磁盘空间和数据目录权限，再重试。"; recordFailure(error) }
+            }
+        }
+    }
+    func resetPreferencesAndRetry() {
+        guard !opening, !stopping, !preferencesLoaded else { return }
+        opening = true; preferencesSaving = true
+        startupTask = Task {
+            do {
+                let defaults = NativePreferences()
+                try await preferencesStore.save(defaults)
+                preferences = defaults; preferencesLoaded = true; preferencesError = nil
+                preferencesSaving = false; opening = false
+                if !stopping { start() }
+            } catch {
+                recordFailure(error); preferencesError = "默认设置未能保存，请检查磁盘空间与数据目录权限。"
+                preferencesSaving = false; opening = false
+            }
+        }
+    }
+    func saveScreenLayout(peer: DeviceID, layout: PeerScreenLayout) {
+        guard isReady, !stopping else { return }
+        var next = preferences; next.screenLayouts[peer.fingerprint] = layout; updatePreferences(next)
     }
     func historyChanged() { historyRevision += 1 }
     func capture() async throws -> UUID {
@@ -156,6 +210,7 @@ final class AppRuntime: ObservableObject {
         // that owner before closing so it cannot publish a live session later.
         await startupTask?.value
         startupTask = nil
+        await preferencesWriter?.value
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
         onLocalClipboardChange = nil
         await devices?.close()
@@ -172,6 +227,7 @@ final class AppRuntime: ObservableObject {
             // File URLs already handed to pasteboard survive quit; their current
             // durable protection is reconciled on the next app startup.
             await transfers?.close(); transfers = nil
+            await preferencesStore.close()
             session = nil
             isReady = false
         } catch {

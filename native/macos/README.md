@@ -47,11 +47,11 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 `--input-delivery`另运行`--input-delivery-check`：固定向当前测试App的PID post带标记的键盘事件，在AppKit local monitor记录后消费，不进入文本框。检查主动断连、自然TTL、owner停止三条Shift/A释放路径；不发光标事件、不走全局HID、不设global monitor，不读取general pasteboard或写Keychain。只用既有post-event权限，缺少权限直接失败。当前进程回执不等于其他应用/真实硬件/双机投递验收。
 
-`Cmd-2`或菜单栏“设备与配对”打开原生窗口，首次读取同一开发Keychain身份，不在开窗时启动网络。点击等待才开最多120s TCP pair窗口，在对端手动输入本机LAN IP/该端口；也可本机输入对端地址/端口连接。双方在各自屏幕完整核对256位指纹后独立确认，才经新pinned连接Complete保存信任；窗口显示“本机已保存”，不会把它当在线或业务Ready。
+`Cmd-2`或菜单栏“设备与配对”打开原生窗口，首次读取同一开发Keychain身份，不在开窗时启动网络。点击等待才开最多120s TCP pair窗口，在对端手动输入本机LAN IP/该端口；也可本机输入对端地址/端口连接。发起端点击连接后，对端弹窗选择允许或拒绝；产品流程不显示或核对指纹。后台仍验证身份并经新pinned连接Complete保存信任，随后自动交换主会话端口并建立双Ready连接；保存信任本身不等于业务已授权。
 
 已保存设备可单独等待/连接主会话，需使用对端主连接等待端口；真实pinned mTLS、双Ready及当前信任重读通过才显示“已连接·TCP”。当前主owner已协商heartbeat/clipboard/input/bulk；剪贴板接收和本机受控仍需各自本地授权，连接成功不等于获准执行。关窗保留active main，但停止未建立的等待/连接；解除配对先关目标关联main/pairing再移除本机记录，远端EOF关闭。详情及信任变更轮询边界见 [MAIN_SESSION_POC.md](MAIN_SESSION_POC.md)。
 
-关设备窗口立即stop配对监听/连接，等待已开始的身份/会话准备收尾，防止关窗后才开始监听；App退出也等待清理。已保存信任位于独立开发目录的`Peers/trusted-peers.json`，只有显式“解除配对”确认后本地移除；它不删除对端记录。当前App的main/pairing解除前均关闭；Bulk/输入已接入同一撤销与收尾路径。身份Keychain持久读取和真实人工OOB仍待验收。
+关设备窗口立即stop配对监听/连接，等待已开始的身份/会话准备收尾，防止关窗后才开始监听；App退出也等待清理。已保存信任位于独立开发目录的`Peers/trusted-peers.json`，只有显式“解除配对”确认后本地移除；它不删除对端记录。当前App的main/pairing解除前均关闭；Bulk/输入已接入同一撤销与收尾路径。身份Keychain持久读取和对端确认的双机流程仍待集中验收。
 
 `--pairing-ui`另启动`--pairing-ui-check`，使用两套内存身份/临时私有目录和loopback，通过实际DevicesModel/窗口走完整核验动作，验证错误提示跨timer保持、单端Confirm不配对、双端保存/重读、本地forget与远端记录分离、关窗及准备中关闭回收，并生成浅色核验/深色窄窗错误/保存状态PNG。fixture自动提供已知指纹，不是人工带外核验或鼠标/键盘/VoiceOver验收；不点击写general pasteboard的诊断复制按钮。
 
@@ -142,3 +142,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 局域网发现已接NWBrowser和用户主动等待时的DNS-SD广告，列表可直接请求配对/连接；配对保存后自动经context绑定端口建立main，双Ready后停止pair资源。手动地址保留，发现名称不授予信任。仅编译未启动或测试；见 [DISCOVERY_POC.md](DISCOVERY_POC.md)。
 
 输入现公告最多16个本机接收显示器，仍只有一个活跃lease；新增显式方向/屏幕选择的自动跨屏，边缘比例映射、按住不切换、返回等远端释放确认再复位。仅全部产品编译，未运行全局tap或光标操作；见 [SCREEN_CROSSING_POC.md](SCREEN_CROSSING_POC.md)。
+
+最新设置与登录项入口见 [SETTINGS_POC.md](SETTINGS_POC.md)；自动历史可显式开启并持久保存。上文早期PoC证据仅代表当时版本，后续功能进度以 `docs/v2-native/IMPLEMENTATION_STATUS.md` 为准。

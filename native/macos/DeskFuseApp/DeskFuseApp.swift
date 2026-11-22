@@ -35,6 +35,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var controller: HistoryWindowController?
     private var devicesController: DevicesWindowController?
+    private var settingsController: SettingsWindowController?
     private var runtime: AppRuntime!
     private var selfChecking = false
 
@@ -71,6 +72,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let devices = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "2")
         devices.target = self
         appMenu.addItem(devices)
+        let settings = NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self; appMenu.addItem(settings)
         appMenu.addItem(withTitle: "隐藏 DeskFuse Native Dev", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 DeskFuse Native Dev", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -114,6 +117,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         controller?.present()
     }
     @objc private func captureCurrent() { showHistory(); Task { await controller?.model.capture() } }
+    @objc private func showSettings() {
+        if settingsController == nil {
+            let opened = SettingsWindowController(runtime: runtime)
+            opened.didClose = { [weak self] in self?.settingsController = nil }
+            settingsController = opened
+        }
+        settingsController?.present()
+    }
     @objc private func showDevices() {
         guard runtime.isReady else { showHistory(); return }
         if devicesController == nil {

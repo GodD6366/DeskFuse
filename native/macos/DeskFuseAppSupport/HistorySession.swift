@@ -27,9 +27,9 @@ public actor HistorySession {
 
     /// Explicit executor boundary: Keychain and SQLite opening must not stall the
     /// first native window. No reference to the private key crosses this boundary.
-    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false, workerExecutable: URL = OCRWorkerClient.bundledExecutable) async throws -> HistorySession {
+    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false, workerExecutable: URL = OCRWorkerClient.bundledExecutable, limits: HistoryLimits = try! HistoryLimits()) async throws -> HistorySession {
         let identity = try ephemeralIdentity ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
-        return try HistorySession(store: ClipboardHistoryStore(directory: directory), source: identity.deviceID, workerExecutable: workerExecutable)
+        return try HistorySession(store: ClipboardHistoryStore(directory: directory, limits: limits), source: identity.deviceID, workerExecutable: workerExecutable)
     }
 
     public func clipboardExchange(local: DeviceID, peer: DeviceID) throws -> ClipboardExchange {
