@@ -10,4 +10,6 @@
 
 接入责任：应用持有管线并在退出时 `close`；睡眠/锁屏/main 关闭时调用 `suspend`；transport 回调提供当前 `AudioPeerSession`；渲染设备的 open/close 必须管理同一个资源并支持失败清理。权限弹窗仍只能由显式用户操作发起。
 
-目前尚未接入主会话控制消息、设备窗口、系统睡眠通知或虚拟麦克风 broker。此批不是端到端音频可用结论；源/接收 `AudioSessionState.integration` 仍是构造时的能力快照，实际设备状态应由管线及设备检查，不能把它当作动态硬件探测。
+新增 `NativeAudioEnvironmentObserver`，显式 start 后观察睡眠、用户会话失活、锁屏、输入设备列表/默认设备及麦克风权限变化；只有失效通知，不会自动恢复采集。调用者必须 stop 释放通知和 CoreAudio listener，通知需要接到管线 suspend。完整包增量构建通过，未注册或运行这些观察器。
+
+目前尚未接入主会话控制消息、设备窗口或虚拟麦克风 broker。此批不是端到端音频可用结论；源/接收 `AudioSessionState.integration` 仍是构造时的能力快照，实际设备状态应由管线及设备检查，不能把它当作动态硬件探测。
