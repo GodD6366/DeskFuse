@@ -89,7 +89,7 @@ struct ClipboardHistoryTests {
         try legacy.execute("PRAGMA user_version=1")
         legacy.close()
         let reopened = try f.store()
-        #expect(try await reopened.diagnostics().schemaVersion == 2)
+        #expect(try await reopened.diagnostics().schemaVersion == 3)
         #expect(try await reopened.search("existing").map(\.id) == [id])
         #expect(try await reopened.prepare(id).cachedBytes == value.bytes)
         #expect(try await reopened.recognizedText(id) == nil)
