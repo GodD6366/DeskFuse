@@ -33,7 +33,7 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var mainSnapshot: MainConnectionSnapshot?
     @Published var mainHost = ""
     @Published var mainRemotePort = ""
-    @Published var mainTransport: NativeTransport = .tcp
+    @Published var mainTransport: MainTransportMode = .automatic
     @Published private(set) var mainError: String?
     @Published private(set) var receiveClipboard = false
     @Published private(set) var transferItems: [IncomingTransfer] = []
@@ -174,7 +174,7 @@ final class DevicesModel: ObservableObject {
             guard let peer = peers.first(where: { $0.deviceID == current.advertisedIdentity }) else {
                 discoveryError = "这台设备尚未配对，请先在对端开启配对。"; return
             }
-            await beginMain(for: peer, accepting: false, bindHost: nil, endpoint: current.endpoint, transport: .tcp)
+            await beginMain(for: peer, accepting: false, bindHost: nil, endpoint: current.endpoint, mode: .tcp)
         }
     }
     func beginAccepting(bindHost: NWEndpoint.Host? = nil, duration: UInt64 = 120_000) async {
@@ -231,7 +231,7 @@ final class DevicesModel: ObservableObject {
                 if role == .acceptor {
                     Task { [weak self, weak opened] in
                         guard let self, self.node === opened, let opened, !opened.isStopped else { return }
-                        await self.beginMain(for: record, accepting: true, bindHost: bindHost, keepPairing: true, transport: .tcp)
+                        await self.beginMain(for: record, accepting: true, bindHost: bindHost, keepPairing: true, mode: .automatic)
                         guard self.node === opened, let port = self.mainSnapshot?.listeningPort else { return }
                         opened.announceMainListener(port: port)
                     }
@@ -241,7 +241,7 @@ final class DevicesModel: ObservableObject {
                 guard let self, self.node === opened, let peer = self.peers.first(where: { $0.deviceID == opened?.snapshot.peer }) else { return }
                 Task { [weak self, weak opened] in
                     guard let self, self.node === opened else { return }
-                    await self.beginMain(for: peer, accepting: false, bindHost: nil, endpoint: .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!), keepPairing: true, transport: .tcp)
+                    await self.beginMain(for: peer, accepting: false, bindHost: nil, endpoint: .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!), keepPairing: true, mode: .automatic)
                 }
             }
             if role == .acceptor {
@@ -295,7 +295,7 @@ final class DevicesModel: ObservableObject {
     func beginMainConnecting(to peer: TrustedPeer) async {
         await beginMain(for: peer, accepting: false, bindHost: nil)
     }
-    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, transport: NativeTransport? = nil) async {
+    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, mode: MainTransportMode? = nil) async {
         guard !busy, !stopping, !hasMainAttempt, let identity else { return }
         let address = mainHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(mainRemotePort.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -318,8 +318,8 @@ final class DevicesModel: ObservableObject {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer], receiveMaximum: 2 * 1024 * 1024)
-            let selectedTransport = transport ?? mainTransport
-            let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedTransport) }
+            let selectedMode = mode ?? mainTransport
+            let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic) }
             mainPreparing = preparation
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
@@ -923,7 +923,7 @@ final class DevicesModel: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
     func diagnostics() -> String {
-        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
+        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
     }
     private func recordMain(_ value: String) {
         diagnosticError = String(value.prefix(1024))

@@ -4,7 +4,7 @@
 
 ## 当前入口
 
-已保存设备的手动连接可选择TCP或QUIC，两端须选择相同传输。主会话显示实际使用的传输。默认仍为TCP；配对后自动主连接和当前Bonjour入口继续使用TCP，QUIC自动选择/回退及UDP发现留给下一阶段。
+已保存设备的手动连接可选择自动、TCP或QUIC。自动模式在同一个数字端口等待TCP与UDP，连接端优先QUIC，握手失败后仅尝试一次全新TCP会话；纯TCP/QUIC模式不回退。主会话显示实际使用的传输。配对后默认走自动模式，对端允许后无需再选择协议。当前Bonjour入口仍使用TCP定位与连接，UDP发现/接口选择仍未完成。
 
 QUIC主会话复用同一个ControlSession，业务能力、完整peer pin、当前信任重读、双Ready、binding和输入lease检查不变。每个原生flow从其自身QUIC security metadata再次验证证书、TLS1.3与ALPN，不能用共享listener verify回调代替实际socket绑定。
 
@@ -25,6 +25,16 @@ TCP main和TCP Bulk路径保留，仍使用原有逻辑mux/绑定合同。
 
 ## 尚缺
 
-未做QUIC业务loopback或双机验证、错误pin/流角色/EOF故障矩阵、丢包/乱序、并发Bulk输入RTT和吞吐测量。自动QUIC选择与TCP回退、UDP Bonjour、多网卡/安全切换/恢复、公平限速、独立Snapshot流以及Windows互操作仍未完成。原生App尚不能替换现用客户端。
+未做QUIC业务loopback或双机验证、错误pin/流角色/EOF故障矩阵、丢包/乱序、并发Bulk输入RTT和吞吐测量。UDP Bonjour、多网卡/安全切换/恢复、公平限速、独立Snapshot流以及Windows互操作仍未完成。原生App尚不能替换现用客户端。
 
 本阶段执行 `swift build --package-path native/macos`，全部产品构建通过；没有运行测试、CGEvent捕获/投递、登录项或系统安装操作。
+
+## 后续：自动模式与回退边界
+
+等待端先建立TCP，再在相同数字端口创建QUIC listener，任意一条完成业务Ready/当前trust检查后关闭两个listener。UDP listener不可用时保留TCP；端口族交由Network.framework选择，不硬编码IPv4或IPv6通配地址。
+
+连接端最多QUIC→TCP两次尝试，每次使用独立ControlSession/随机binding。等待端可用TCP替换尚未Ready的QUIC尝试，避免UDP超时与TCP到达次序造成拒绝；只能替换一次待完成尝试，同一admission仍限制16次/分钟。旧尝试关闭前先从owner摘除，迟到回调不能关闭新socket。双Ready后不再走这种回退，必须关闭owner并撤销输入/Bulk；网络故障后的重连仍待实现。
+
+listener ready事件不能把已连接状态覆盖回等待；取消的trust检查必须确认仍是当前socket才发布/关闭。退出关闭等待continuation，外层启动在await后重查终止状态。
+
+本阶段仍只构建所有Swift产品，未运行自动回退、双机或故障测试。

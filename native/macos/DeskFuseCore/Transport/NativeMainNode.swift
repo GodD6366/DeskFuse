@@ -2,6 +2,7 @@ import Foundation
 @preconcurrency import Network
 
 public enum MainConnectionPhase: String, Sendable { case prepared, waiting, connecting, checkingTrust, active, closed }
+public enum MainTransportMode: String, Codable, Sendable { case automatic, tcp, quic }
 public struct MainConnectionSnapshot: Equatable, Sendable {
     public let transport: NativeTransport
     public let phase: MainConnectionPhase
@@ -17,15 +18,18 @@ private final class MainAdmission: @unchecked Sendable {
     private var stopped = false
     private var period: UInt64 = 0
     private var count = 0
-    func reserve() -> Bool {
+    private var replacementReserved = false
+    func reserve(allowPendingReplacement: Bool = false) -> Bool {
         lock.withLock {
             let now = NativePairingClock.milliseconds
             if now - period >= 60_000 { period = now; count = 0 }
-            guard !stopped, !active, count < 16 else { return false }
+            guard !stopped, (!active || allowPendingReplacement && !replacementReserved), count < 16 else { return false }
+            if active { replacementReserved = true }
             count += 1; active = true; return true
         }
     }
     func close() { lock.withLock { stopped = true } }
+    func release() { lock.withLock { active = false; replacementReserved = false } }
 }
 
 /// One locally selected trusted peer and one main connection. It never treats
@@ -44,7 +48,7 @@ public final class NativeMainNode {
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: MainConnectionSnapshot
     public var localDeviceID: DeviceID { identity.deviceID }
-    public let transport: NativeTransport
+    public private(set) var transport: NativeTransport
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }
     public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
@@ -53,6 +57,11 @@ public final class NativeMainNode {
     public var bulkConnectHost: NWEndpoint.Host? { isActive ? connectedHost : nil }
     public private(set) var authenticatedSockets = 0
     private var connectedHost: NWEndpoint.Host?
+    private let tcpFallback: Bool
+    private var acceptingPort: UInt16?
+    private var fallbackEndpoint: NWEndpoint?
+    private var attemptedTCPFallback = false
+    private var sessionCommitted = false
     private let identity: NativeIdentity
     private let trust: TrustedPeer
     private let directory: URL
@@ -72,25 +81,39 @@ public final class NativeMainNode {
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
-    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions, transport: NativeTransport) {
+    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions, transport: NativeTransport, tcpFallback: Bool) {
         self.identity = identity; self.trust = trust; self.directory = directory; self.options = options
-        self.transport = transport
+        self.transport = transport; self.tcpFallback = tcpFallback && transport == .quic
         snapshot = MainConnectionSnapshot(transport: transport, phase: .prepared, peer: trust.deviceID, listeningPort: nil, binding: nil, reason: nil)
     }
     /// A stale device list cannot authorize opening a socket. Read the current
     /// committed record, including context, before constructing the owner.
     public static func open(identity: NativeIdentity, peer: DeviceID, directory: URL,
-                            options: ControlSessionOptions = .init(capabilities: [.heartbeat]), transport: NativeTransport = .tcp) async throws -> NativeMainNode {
+                            options: ControlSessionOptions = .init(capabilities: [.heartbeat]), transport: NativeTransport = .tcp, tcpFallback: Bool = false) async throws -> NativeMainNode {
         guard identity.deviceID != peer,
               let record = try await PeerTrustAdministration.list(directory: directory).first(where: { $0.deviceID == peer }) else { throw PairingError.incomplete }
-        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport)
+        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport, tcpFallback: tcpFallback)
     }
     public func startAccepting(bindHost: NWEndpoint.Host? = nil) async throws -> UInt16 {
         guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
         started = true
         publish(.waiting)
         startTimer()
-        if transport == .quic { return try await acceptQUIC(bindHost: bindHost) }
+        if transport == .quic, !tcpFallback { return try await acceptQUIC(bindHost: bindHost) }
+        let port = try await acceptTCP(bindHost: bindHost)
+        guard !isStopped else { throw ControlProtocolError.closed }
+        acceptingPort = port
+        if tcpFallback, !isStopped, snapshot.phase != .active {
+            do { _ = try await acceptQUIC(bindHost: bindHost, port: port, optional: true) }
+            catch {
+                guard !isStopped else { throw error }
+                if socket == nil { transport = .tcp; publish(.waiting, port: port) }
+            }
+        }
+        guard !isStopped else { throw ControlProtocolError.closed }
+        return port
+    }
+    private func acceptTCP(bindHost: NWEndpoint.Host?) async throws -> UInt16 {
         return try await withCheckedThrowingContinuation { waiter in
             listening = waiter
             do {
@@ -100,10 +123,20 @@ public final class NativeMainNode {
                 if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: Host.current().localizedName ?? "Mac", purpose: .main, intendedPeer: trust.deviceID) }
                 self.listener = listener
                 let admission = admission
+                let tcpFallback = tcpFallback
                 listener.newConnectionHandler = { [weak self, admission] connection in
-                    guard admission.reserve() else { connection.cancel(); return }
+                    guard admission.reserve(allowPendingReplacement: tcpFallback) else { connection.cancel(); return }
                     Task { @MainActor in
-                        guard let self, !self.isStopped, self.socket == nil else { connection.cancel(); return }
+                        guard let self, !self.isStopped else { connection.cancel(); return }
+                        if let old = self.socket {
+                            // A TCP fallback must not be refused just because
+                            // the failed UDP handshake has not timed out yet.
+                            // Only an uncommitted QUIC attempt may be replaced;
+                            // no business permission or lease exists here.
+                            guard self.tcpFallback, self.transport == .quic, !self.sessionCommitted, !old.isActive else { connection.cancel(); return }
+                            self.socket = nil; old.close(reason: "tcp-fallback")
+                            self.pendingDeliveries.removeAll(); self.pendingDeliveryBytes = 0
+                        }
                         self.attach(connection, role: .server)
                     }
                 }
@@ -112,7 +145,8 @@ public final class NativeMainNode {
                     Task { @MainActor in
                         guard let self, !self.isStopped else { return }
                         if case .ready = state, let port {
-                            self.publish(.waiting, port: port)
+                            self.acceptingPort = port
+                            if self.socket == nil { self.publish(.waiting, port: port) }
                             let waiter = self.listening; self.listening = nil; waiter?.resume(returning: port)
                         } else if case let .failed(error) = state { self.close(reason: "listen:\(error)") }
                     }
@@ -132,6 +166,7 @@ public final class NativeMainNode {
             let parameters = try NativeTLS.quicParameters(purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
             let remote = nw_endpoint_create_host(String(describing: host), String(port.rawValue))
             let group = nw_connection_group_create(nw_group_descriptor_create_multiplex(remote), parameters)
+            if tcpFallback { fallbackEndpoint = endpoint }
             started = true; publish(.connecting)
             attach(group, role: .client); startTimer(); return
         }
@@ -218,27 +253,35 @@ public final class NativeMainNode {
     private func attach(_ connection: NWConnection, role: TCPMuxRole) {
         do {
             let peer = try NativeControlPeer(connection: connection, role: role, local: identity.deviceID, trust: trust, options: options)
+            transport = .tcp
             attach(peer)
         } catch { connection.cancel(); close(reason: "attach:\(error)") }
     }
     private func attach(_ group: nw_connection_group_t, role: TCPMuxRole) {
-        do { attach(try NativeControlPeer(group: group, role: role, local: identity.deviceID, trust: trust, options: options)) }
+        do {
+            let peer = try NativeControlPeer(group: group, role: role, local: identity.deviceID, trust: trust, options: options)
+            transport = .quic; attach(peer)
+        }
         catch { nw_connection_group_cancel(group); close(reason: "quic-attach:\(error)") }
     }
     private func attach(_ peer: NativeControlPeer) {
         socket = peer
         peer.onActive = { [weak self, weak peer] in
             guard let self, !self.isStopped, self.socket === peer else { return }
+            self.sessionCommitted = true
             self.authenticatedSockets += 1
-            self.listener?.cancel(); self.listener = nil
-            if let listener = self.quicListener { nw_listener_cancel(listener); self.quicListener = nil }
-            self.admission.close()
             self.publish(.checkingTrust)
             self.checking = Task { [weak self, weak peer] in
                 guard let self else { return }
                 do {
                     try await self.validateTrust()
                     guard !Task.isCancelled, !self.isStopped, self.socket === peer, peer?.isActive == true else { return }
+                    self.listener?.cancel(); self.listener = nil
+                    if let listener = self.quicListener { nw_listener_cancel(listener); self.quicListener = nil }
+                    self.admission.close()
+                    if let port = self.acceptingPort {
+                        let waiter = self.listening; self.listening = nil; waiter?.resume(returning: port)
+                    }
                     self.connectedHost = peer?.remoteHost
                     self.publish(.active, binding: peer?.binding)
                     let queued = self.pendingDeliveries
@@ -253,7 +296,10 @@ public final class NativeMainNode {
                         case let .bulk(message): try self.onBulk(message)
                         }
                     }
-                } catch { self.close(reason: "trust-invalidated:\(error)") }
+                } catch {
+                    guard !Task.isCancelled, !self.isStopped, self.socket === peer else { return }
+                    self.close(reason: "trust-invalidated:\(error)")
+                }
             }
         }
         peer.onDeliveryProbe = { [weak self] bytes in
@@ -298,16 +344,38 @@ public final class NativeMainNode {
             guard let self, self.isActive else { throw ControlProtocolError.notReady }
             try self.onInputEnvelope(envelope)
         }
-        peer.onClosed = { [weak self] reason in self?.close(reason: "transport:\(reason)") }
+        peer.onClosed = { [weak self, weak peer] reason in
+            guard let self, !self.isStopped, self.socket === peer else { return }
+            self.peerClosed(reason)
+        }
         peer.start()
     }
-    private func acceptQUIC(bindHost: NWEndpoint.Host?) async throws -> UInt16 {
+    private func peerClosed(_ reason: String) {
+        // Once business is active, every failure closes the owner and revokes
+        // all leases. Only an unauthorised handshake may try another transport.
+        guard tcpFallback, !sessionCommitted else { close(reason: "transport:\(reason)"); return }
+        checking?.cancel(); checking = nil
+        pendingDeliveries.removeAll(); pendingDeliveryBytes = 0; socket = nil
+        if let port = acceptingPort, listener != nil {
+            admission.release(); publish(.waiting, port: port)
+        } else if let endpoint = fallbackEndpoint, !attemptedTCPFallback, transport == .quic {
+            attemptedTCPFallback = true; transport = .tcp; publish(.connecting)
+            do {
+                let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+                // A new ControlSession creates a new random binding. No Ready,
+                // pending deliveries, input lease or Bulk crosses this boundary.
+                attach(NWConnection(to: endpoint, using: parameters), role: .client)
+            } catch { close(reason: "fallback:\(error)") }
+        } else { close(reason: "transport:\(reason)") }
+    }
+    private func acceptQUIC(bindHost: NWEndpoint.Host?, port: UInt16 = 0, optional: Bool = false) async throws -> UInt16 {
         try await withCheckedThrowingContinuation { waiter in
             listening = waiter
             do {
                 let parameters = try NativeTLS.quicParameters(purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
-                if let bindHost { nw_parameters_set_local_endpoint(parameters, nw_endpoint_create_host(String(describing: bindHost), "0")) }
-                guard let listener = nw_listener_create(parameters) else { throw IdentityError.invalidSessionParameters }
+                if let bindHost { nw_parameters_set_local_endpoint(parameters, nw_endpoint_create_host(String(describing: bindHost), String(port))) }
+                let opened = port > 0 ? nw_listener_create_with_port(String(port), parameters) : nw_listener_create(parameters)
+                guard let listener = opened else { throw IdentityError.invalidSessionParameters }
                 quicListener = listener; nw_listener_set_queue(listener, quicQueue)
                 let admission = admission
                 nw_listener_set_new_connection_group_handler(listener) { @Sendable [weak self, admission] group in
@@ -324,13 +392,21 @@ public final class NativeMainNode {
                         if state == nw_listener_state_ready, let listener = self.quicListener {
                             let port = nw_listener_get_port(listener)
                             guard port > 0 else { self.close(reason: "quic-listen-no-port"); return }
-                            self.publish(.waiting, port: port)
+                            if self.socket == nil { self.publish(.waiting, port: port) }
                             let waiter = self.listening; self.listening = nil; waiter?.resume(returning: port)
-                        } else if state == nw_listener_state_failed { self.close(reason: "quic-listen:\(failure ?? "unknown")") }
+                        } else if state == nw_listener_state_failed {
+                            if optional {
+                                if let listener = self.quicListener { nw_listener_cancel(listener); self.quicListener = nil }
+                                let waiter = self.listening; self.listening = nil; waiter?.resume(throwing: ControlProtocolError.closed)
+                            } else { self.close(reason: "quic-listen:\(failure ?? "unknown")") }
+                        }
                     }
                 }
                 nw_listener_start(listener)
-            } catch { close(reason: "quic-listen:\(error)") }
+            } catch {
+                if optional { let waiter = listening; listening = nil; waiter?.resume(throwing: error) }
+                else { close(reason: "quic-listen:\(error)") }
+            }
         }
     }
     private func validateTrust() async throws {
