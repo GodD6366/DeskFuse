@@ -31,6 +31,7 @@ def main() -> None:
                 raise SystemExit(f"Development app is running (pid {parts[0]}); close it before rebuilding.")
     subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseNativeApp"], cwd=ROOT, check=True)
     subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseOCRWorker"], cwd=ROOT, check=True)
+    subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseClipboardWorker"], cwd=ROOT, check=True)
     bin_path = Path(subprocess.check_output(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--show-bin-path"], cwd=ROOT, text=True).strip())
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".deskfuse-native-dev-", suffix=".app", dir=output.parent))
@@ -43,6 +44,9 @@ def main() -> None:
         worker = contents / "Helpers/DeskFuseOCRWorker"
         shutil.copy2(bin_path / "DeskFuseOCRWorker", worker)
         subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(worker)], check=True)
+        clipboardWorker = contents / "Helpers/DeskFuseClipboardWorker"
+        shutil.copy2(bin_path / "DeskFuseClipboardWorker", clipboardWorker)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(clipboardWorker)], check=True)
         plist = {
             "CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": "DeskFuseNativeApp",
             "CFBundleName": "DeskFuse Native Dev", "CFBundleDisplayName": "DeskFuse Native Dev",

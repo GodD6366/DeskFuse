@@ -1,0 +1,160 @@
+import AppKit
+import CryptoKit
+import Darwin
+import DeskFuseCore
+import Foundation
+
+private struct Failure: Error {
+    let code: ClipboardCaptureWire.ErrorCode
+}
+
+/// One pasteboard, one request, then exit. The child receives no identity,
+/// credential, network or history database access. Its only output channel is a
+/// bounded JSON reply on stdout; payload bytes are handed over through files in
+/// a private directory that the parent deletes after verified reads.
+@main
+private struct DeskFuseClipboardWorker {
+    static func main() {
+        var watchdog: (any DispatchSourceTimer)?
+        var status: Int32 = 1
+        do {
+            // Bound the request read too; a parent stopped mid-write must not
+            // leave this process waiting forever for the rest of its input.
+            let bootstrap = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            bootstrap.schedule(deadline: .now() + .seconds(ClipboardCaptureWire.maximumDeadlineMilliseconds / 1000 + 5))
+            bootstrap.setEventHandler { _exit(124) }
+            bootstrap.resume()
+            watchdog = bootstrap
+            let request = try readRequest()
+            bootstrap.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + .milliseconds(request.deadlineMilliseconds + 2_000))
+            // Orphan protection: if the parent died without killing us, a
+            // provider call blocked in AppKit must not leave this process alive.
+            timer.setEventHandler { _exit(124) }
+            timer.resume()
+            watchdog = timer
+            do {
+                let reply = try capture(request)
+                try write(reply)
+                status = 0
+            } catch let failure as Failure {
+                try? write(.failure(failure.code))
+            } catch {
+                try? write(.failure(.workerFailed))
+            }
+        } catch let failure as Failure {
+            try? write(.failure(failure.code))
+        } catch {
+            try? write(.failure(.invalidRequest))
+        }
+        watchdog?.cancel()
+        exit(status)
+    }
+
+    private static func readRequest() throws -> ClipboardCaptureWire.Request {
+        let input = FileHandle.standardInput
+        let header = try exact(4, from: input)
+        let size = header.enumerated().reduce(0) { total, byte in total | Int(byte.element) << (byte.offset * 8) }
+        guard size > 0, size <= ClipboardCaptureWire.maximumRequestBytes else { throw Failure(code: .invalidRequest) }
+        let payload = try exact(size, from: input)
+        guard try input.read(upToCount: 1)?.isEmpty != false else { throw Failure(code: .invalidRequest) }
+        let request: ClipboardCaptureWire.Request
+        do { request = try JSONDecoder().decode(ClipboardCaptureWire.Request.self, from: payload) }
+        catch { throw Failure(code: .invalidRequest) }
+        guard request.version == ClipboardCaptureWire.version,
+              !request.pasteboardName.isEmpty,
+              request.pasteboardName.utf8.count <= ClipboardCaptureWire.maximumPasteboardNameBytes,
+              !request.pasteboardName.contains("\0"),
+              request.maximumBytes > 0, request.maximumBytes <= MaterializedClipboard.maximumBytes,
+              request.deadlineMilliseconds >= ClipboardCaptureWire.minimumDeadlineMilliseconds,
+              request.deadlineMilliseconds <= ClipboardCaptureWire.maximumDeadlineMilliseconds,
+              request.temporaryDirectory.hasPrefix("/"),
+              request.temporaryDirectory.utf8.count <= ClipboardCaptureWire.maximumTemporaryPathBytes,
+              request.expectedChangeCount.map({ $0 >= 0 }) ?? true else { throw Failure(code: .invalidRequest) }
+        try validateDirectory(request.temporaryDirectory)
+        return request
+    }
+
+    private static func capture(_ request: ClipboardCaptureWire.Request) throws -> ClipboardCaptureWire.Reply {
+        let board = NSPasteboard(name: .init(request.pasteboardName))
+        let generation = board.changeCount
+        if let expected = request.expectedChangeCount, expected != generation {
+            throw Failure(code: .changedDuringRead)
+        }
+        let types = Set((board.types ?? []).map(\.rawValue))
+        // Guards run before any provider read and before any payload file exists.
+        guard types.isDisjoint(with: ClipboardCaptureWire.sensitiveTypes) else { throw Failure(code: .sensitive) }
+        guard !types.contains(ClipboardCaptureWire.originType) else { throw Failure(code: .ownPublication) }
+        guard let items = board.pasteboardItems, !items.isEmpty else { throw Failure(code: .empty) }
+        guard items.count == 1 else { throw Failure(code: .multipleItems) }
+        guard types.isDisjoint(with: ClipboardCaptureWire.fileTypes) else { throw Failure(code: .fileTransferRequired) }
+
+        var formats: [ClipboardCaptureWire.Format] = []
+        var total = 0
+        for type in ClipboardCaptureWire.supportedTypes where types.contains(type) {
+            // This call is the one that can block on another application's
+            // data provider; the parent deadline and this process' watchdog
+            // bound it without involving the main app.
+            if let bytes = board.data(forType: NSPasteboard.PasteboardType(type)) {
+                guard bytes.count <= request.maximumBytes - total else { throw Failure(code: .tooLarge) }
+                total += bytes.count
+                let name = "payload-\(formats.count).bin"
+                try writePayload(bytes, name: name, directory: request.temporaryDirectory)
+                formats.append(.init(type: type, byteCount: bytes.count,
+                                     sha256: ClipboardCaptureWire.hex(Data(SHA256.hash(data: bytes))), file: name))
+            }
+        }
+        guard board.changeCount == generation else { throw Failure(code: .changedDuringRead) }
+        guard !formats.isEmpty else { throw Failure(code: .unsupported) }
+        return .init(changeCount: generation, error: nil, formats: formats)
+    }
+
+    private static func validateDirectory(_ path: String) throws {
+        var info = stat()
+        guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid(),
+              (info.st_mode & 0o077) == 0 else {
+            throw Failure(code: .invalidRequest)
+        }
+    }
+
+    private static func writePayload(_ bytes: Data, name: String, directory: String) throws {
+        let descriptor = open(directory + "/" + name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw Failure(code: .ioFailed) }
+        var closed = false
+        defer { if !closed { close(descriptor) } }
+        try bytes.withUnsafeBytes { buffer in
+            guard let base = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let written = Darwin.write(descriptor, base.advanced(by: offset), buffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw Failure(code: .ioFailed)
+                }
+                guard written > 0 else { throw Failure(code: .ioFailed) }
+                offset += written
+            }
+        }
+        let closeResult = close(descriptor)
+        closed = true
+        guard closeResult == 0 else { throw Failure(code: .ioFailed) }
+    }
+
+    private static func write(_ reply: ClipboardCaptureWire.Reply) throws {
+        let data = try JSONEncoder().encode(reply)
+        guard data.count <= ClipboardCaptureWire.maximumReplyBytes else { throw Failure(code: .invalidRequest) }
+        try FileHandle.standardOutput.write(contentsOf: data)
+    }
+
+    private static func exact(_ size: Int, from input: FileHandle) throws -> Data {
+        var bytes = Data()
+        while bytes.count < size {
+            guard let part = try input.read(upToCount: min(8 * 1024, size - bytes.count)), !part.isEmpty else {
+                throw Failure(code: .invalidRequest)
+            }
+            bytes.append(part)
+        }
+        return bytes
+    }
+}

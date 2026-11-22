@@ -443,7 +443,9 @@ final class AppRuntime: ObservableObject {
         let stats = try? await session?.statistics()
         let attempts = await session?.ocrWorkerAttempts() ?? []
         let workerDiagnostics = (try? JSONEncoder().encode(Array(attempts.suffix(6)))).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
-        return "DeskFuse Native Development\nbundle=cc.godd.deskfuse.v2.development\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\nocr_attempts=\(workerDiagnostics)\n"
+        let captures = await session?.clipboardWorkerAttempts() ?? []
+        let captureDiagnostics = (try? JSONEncoder().encode(Array(captures.suffix(6)))).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        return "DeskFuse Native Development\nbundle=cc.godd.deskfuse.v2.development\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\nocr_attempts=\(workerDiagnostics)\nclipboard_attempts=\(captureDiagnostics)\n"
     }
     var automationController: NativeWorkflowAutomationController? { automation }
     var isStopping: Bool { stopping }

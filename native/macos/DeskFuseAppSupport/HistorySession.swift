@@ -16,7 +16,7 @@ public struct HistoryDetail: Sendable {
 /// release its view/controllers/details without closing the database or provider.
 public actor HistorySession {
     private let store: ClipboardHistoryStore
-    private let captureService = LocalClipboardCapture()
+    private let captureService: ClipboardCaptureWorkerClient
     private let textRecognizer: OCRWorkerClient
     private var workerMeasurements: [OCRWorkerMeasurement] = []
     private var recognizing = false
@@ -24,15 +24,19 @@ public actor HistorySession {
     private var closed = false
     public let source: DeviceID
 
-    private init(store: ClipboardHistoryStore, source: DeviceID, workerExecutable: URL) {
-        self.store = store; self.source = source; textRecognizer = OCRWorkerClient(executable: workerExecutable)
+    private init(store: ClipboardHistoryStore, source: DeviceID, workerExecutable: URL, clipboardWorkerExecutable: URL) {
+        self.store = store; self.source = source
+        textRecognizer = OCRWorkerClient(executable: workerExecutable)
+        captureService = ClipboardCaptureWorkerClient(executable: clipboardWorkerExecutable)
     }
 
     /// Explicit executor boundary: Keychain and SQLite opening must not stall the
     /// first native window. No reference to the private key crosses this boundary.
-    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false, workerExecutable: URL = OCRWorkerClient.bundledExecutable, limits: HistoryLimits = try! HistoryLimits()) async throws -> HistorySession {
+    @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false, workerExecutable: URL = OCRWorkerClient.bundledExecutable, clipboardWorkerExecutable: URL? = nil, limits: HistoryLimits = try! HistoryLimits()) async throws -> HistorySession {
         let identity = try ephemeralIdentity ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
-        return try HistorySession(store: ClipboardHistoryStore(directory: directory, limits: limits), source: identity.deviceID, workerExecutable: workerExecutable)
+        let clipboardWorker = clipboardWorkerExecutable ?? ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable)
+        return try HistorySession(store: ClipboardHistoryStore(directory: directory, limits: limits), source: identity.deviceID,
+                                  workerExecutable: workerExecutable, clipboardWorkerExecutable: clipboardWorker)
     }
 
     public func clipboardExchange(local: DeviceID, peer: DeviceID) throws -> ClipboardExchange {
@@ -60,7 +64,9 @@ public actor HistorySession {
         guard !preparingPayload else { throw HistoryError.writerLimit }
         preparingPayload = true
         defer { preparingPayload = false }
-        let snapshot = try await captureService.captureMaterialized(name: pasteboardName, source: source)
+        // The provider read happens in a disposable helper with a hard deadline;
+        // the app never waits on a pasteboard provider in this process.
+        let snapshot = try await captureService.capture(name: pasteboardName, source: source)
         try Task.checkCancellation()
         guard !closed else { throw HistoryError.cancelled }
         return try await store.storeMaterialized(snapshot)
@@ -141,9 +147,10 @@ public actor HistorySession {
     public func release(_ token: UUID) async throws { try await store.releaseProtection(token) }
     public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
     public func statistics() async throws -> HistoryStatistics { try await store.statistics() }
+    public func clipboardWorkerAttempts() async -> [ClipboardCaptureAttempt] { await captureService.diagnostics() }
     public func ocrWorkerMeasurements() -> [OCRWorkerMeasurement] { workerMeasurements }
     public func ocrWorkerAttempts() async -> [OCRWorkerAttempt] { await textRecognizer.diagnostics() }
-    public func close() async throws { closed = true; await textRecognizer.close(); try await store.close() }
+    public func close() async throws { closed = true; await textRecognizer.close(); await captureService.close(); try await store.close() }
 }
 
 public enum HistoryPresentation {
@@ -182,6 +189,14 @@ public enum HistoryPresentation {
             case .unsupported: return "这份内容没有可记录的文字、图片或富文本格式。"
             case .changedDuringRead: return "读取时剪贴板发生变化。请重新记录。"
             case .tooLarge: return "这份内容超过当前 128MiB 本机采集上限，未记录。可改用文件传输。"
+            case .timeout: return "读取剪贴板超时，已停止等待并结束读取进程。请重试；仍失败时改用文件传输。"
+            }
+        }
+        if let error = error as? ClipboardCaptureWorkerError {
+            switch error {
+            case .unavailable: return "剪贴板读取组件缺失或无法启动。重新构建并打开开发 App 后再试。"
+            case .busy: return "正在读取另一份剪贴板内容，请稍后重试。"
+            case .invalidReply, .workerFailed: return "剪贴板读取进程未能完成，已回收。请重试；仍失败时复制诊断并反馈。"
             }
         }
         if let error = error as? HistoryError {
