@@ -146,3 +146,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 最新设置与登录项入口见 [SETTINGS_POC.md](SETTINGS_POC.md)；自动历史可显式开启并持久保存。上文早期PoC证据仅代表当时版本，后续功能进度以 `docs/v2-native/IMPLEMENTATION_STATUS.md` 为准。
 
 QUIC业务与独立Bulk的当前入口和限制见 [QUIC_BUSINESS_POC.md](QUIC_BUSINESS_POC.md)；全部产品仅构建通过，旧通道echo不代表当前业务已验收。
+
+输入执行回执的协商、采样和测量边界见 [INPUT_RECEIPTS_POC.md](INPUT_RECEIPTS_POC.md)。

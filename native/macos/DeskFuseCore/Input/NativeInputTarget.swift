@@ -26,6 +26,10 @@ public final class NativeInputTarget {
     private var requestIDs: Set<UUID> = []
     private var generation = 0
     private var deadline: UInt64 = 0
+    private var appliedSequence: UInt64 = 0
+    private var acknowledgedSequence: UInt64 = 0
+    private var receiptAt: UInt64 = 0
+    private var receiptTask: Task<Void, Never>?
 
     public convenience init(main: NativeMainNode, local: DeviceID, displayID: String, topologyGeneration: UInt64,
                             makeSink: @escaping InputSinkFactory) throws {
@@ -86,6 +90,7 @@ public final class NativeInputTarget {
         guard !isStopped else { return }
         isStopped = true; allowed = false; generation += 1; lease = nil; deadline = 0
         timer?.cancel(); timer = nil; processing?.cancel(); pending.removeAll()
+        receiptTask?.cancel()
         retireExecutor(); onChanged()
     }
     /// Await before closing main-associated resources. Does not claim CGEvent
@@ -93,6 +98,7 @@ public final class NativeInputTarget {
     public func close() async {
         stop()
         await processing?.value; processing = nil
+        await receiptTask?.value; receiptTask = nil
         for executor in retired { await executor.waitUntilStopped() }
         if let error = retired.compactMap(\.terminalFailure).first {
             failure = failure ?? String(error.prefix(1_024))
@@ -131,6 +137,7 @@ public final class NativeInputTarget {
                     guard let granted = await executor.execute(.grant(fresh, ttl: ttl)), granted.failure == nil, granted.result.disposition == .accepted else { throw InputTargetError.threadRejected }
                     try check(operation)
                     lease = fresh; deadline = granted.uptimeMilliseconds + ttl
+                    appliedSequence = 0; acknowledgedSequence = 0
                     guard Self.now < deadline else { revokeLocally(.expired); continue }
                     // Recheck local authorization AFTER main trust IO and before
                     // enqueue, so withdrawal cannot send a stale Grant.
@@ -179,12 +186,36 @@ public final class NativeInputTarget {
             case let .revoked(reason): if lease != nil { revokeLocally(reason); return }
             default: break
             }
+            if observation.leaseID == lease?.id, let sequence = observation.reliableSequence {
+                appliedSequence = max(appliedSequence, sequence)
+            }
         }
         if lease != nil, Self.now >= deadline { revokeLocally(.expired) }
+        sendReceiptIfNeeded()
+    }
+    private func sendReceiptIfNeeded() {
+        guard main.inputReceiptsAvailable, allowed, let lease, appliedSequence > acknowledgedSequence,
+              Self.now < deadline, Self.now - receiptAt >= 50, receiptTask == nil else { return }
+        let sequence = appliedSequence, operation = generation
+        receiptAt = Self.now
+        receiptTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.receiptTask = nil }
+            do {
+                try await self.main.sendInputLease(.applied(leaseID: lease.id, sequence: sequence)) {
+                    !self.isStopped && self.allowed && operation == self.generation && self.lease == lease && Self.now < self.deadline
+                }
+                if operation == self.generation, self.lease == lease { self.acknowledgedSequence = sequence }
+            } catch {
+                // Diagnostics must not revoke a healthy input lease merely
+                // because the Control queue is full. A later tick coalesces it.
+            }
+        }
     }
     private func revokeLocally(_ reason: InputRevocation) {
         let previous = lease
         lease = nil; deadline = 0; generation += 1
+        receiptTask?.cancel(); appliedSequence = 0; acknowledgedSequence = 0
         retireExecutor()
         onChanged()
         if let previous {

@@ -13,6 +13,9 @@ public final class NativeInputController {
     public private(set) var lease: InputLease?
     public private(set) var denial: InputLeaseDenial?
     public private(set) var failure: String?
+    public private(set) var inputRoundTripMilliseconds: UInt64?
+    public private(set) var inputRoundTripMaximumMilliseconds: UInt64 = 0
+    public private(set) var inputReceiptSamples: UInt64 = 0
     public var currentAnchor: InputAnchor { anchor }
     public var hasHeldControls: Bool { !held.isEmpty }
     public var canCapture: Bool { phase == .controlling && lease != nil && main.isActive && Self.now < deadline }
@@ -41,6 +44,8 @@ public final class NativeInputController {
     private var requests = 0
     private var lastSnapshotAt: UInt64 = 0
     private var lastSnapshotMotion: UInt64 = 0
+    private var receiptTimes: [(sequence: UInt64, sent: UInt64)] = []
+    private var appliedSequence: UInt64 = 0
 
     public init(main: NativeMainNode) throws {
         guard main.isActive, let binding = main.snapshot.binding else { throw InputControllerError.unavailable }
@@ -78,6 +83,8 @@ public final class NativeInputController {
                 lease = InputLease(id: leaseID, session: session, displayID: display, topologyGeneration: topology)
                 requestID = nil; renewal = nil; renewAt = requestAt + max(1, ttl / 3)
                 epoch = 0; controlSequence = 0; motionSequence = 0; totals = .zero; held.removeAll()
+                receiptTimes.removeAll(); appliedSequence = 0
+                inputRoundTripMilliseconds = nil; inputRoundTripMaximumMilliseconds = 0; inputReceiptSamples = 0
                 phase = .granted
             case let .denied(request, reason):
                 guard phase == .requesting, requestID == request else { throw InputControllerError.invalidReply }
@@ -92,6 +99,23 @@ public final class NativeInputController {
             case let .revoked(leaseID, _):
                 guard let lease, lease.id == leaseID else { throw InputControllerError.invalidReply }
                 self.lease = nil; renewal = nil; held.removeAll(); totals = .zero; deadline = 0; phase = .idle
+                receiptTimes.removeAll()
+            case let .applied(leaseID, sequence):
+                guard main.inputReceiptsAvailable else { throw InputControllerError.invalidReply }
+                // An already queued diagnostic may arrive after Revoked; it
+                // cannot re-grant/renew a lease or affect the next lease.
+                guard lease?.id == leaseID else { return }
+                guard sequence <= controlSequence else { throw InputControllerError.invalidReply }
+                guard sequence > appliedSequence else { return }
+                appliedSequence = sequence
+                if let sent = receiptTimes.first(where: { $0.sequence == sequence })?.sent {
+                    let elapsed = Self.now - sent
+                    inputRoundTripMilliseconds = elapsed
+                    inputRoundTripMaximumMilliseconds = max(inputRoundTripMaximumMilliseconds, elapsed)
+                    inputReceiptSamples += 1
+                }
+                receiptTimes.removeAll { $0.sequence <= sequence }
+                return
             default: throw InputControllerError.invalidReply
             }
             onChanged()
@@ -101,8 +125,7 @@ public final class NativeInputController {
         guard phase == .granted, main.inputChannelsReady, let lease, Self.now < deadline else { throw InputControllerError.unavailable }
         guard anchor.isValid, held.count <= 256, held.allSatisfy(\.isValid) else { throw InputWireError.invalidPayload }
         let anchor = bounds?.clamped(anchor) ?? anchor
-        let packet = InputWirePacket(lease: lease, payload: .reliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1))
-        do { try main.sendInput(packet) } catch { fail(error); throw error }
+        do { try sendReliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1, lease: lease) } catch { fail(error); throw error }
         self.anchor = anchor; self.held = held; epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
         lastSnapshotAt = Self.now; lastSnapshotMotion = 0
         phase = .controlling; onChanged()
@@ -132,7 +155,7 @@ public final class NativeInputController {
             case .discreteScroll: break
             }
             let final = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
-            try main.sendInput(.init(lease: lease, payload: .reliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: controlSequence + 1)))
+            try sendReliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: controlSequence + 1, lease: lease)
             held = nextHeld; totals = .zero; epoch += 1; controlSequence += 1
             lastSnapshotAt = Self.now; lastSnapshotMotion = motionSequence
         } catch { fail(error); throw error }
@@ -154,6 +177,7 @@ public final class NativeInputController {
     public func stop() {
         guard !isStopped else { return }
         phase = .closed; lease = nil; requestID = nil; renewal = nil; held.removeAll(); deadline = 0
+        receiptTimes.removeAll()
         timer?.cancel(); timer = nil; sending?.cancel(); sending = nil
         onChanged(); main.close(reason: "input-controller-stopped")
     }
@@ -171,7 +195,7 @@ public final class NativeInputController {
             do {
                 guard controlSequence < UInt64.max - 1 else { throw InputWireError.invalidPayload }
                 let sample = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
-                try main.sendInput(.init(lease: lease, payload: .reliable(.snapshot(sample), sequence: controlSequence + 1)))
+                try sendReliable(.snapshot(sample), sequence: controlSequence + 1, lease: lease)
                 controlSequence += 1; lastSnapshotAt = Self.now; lastSnapshotMotion = motionSequence
             } catch { fail(error); return }
         }
@@ -188,6 +212,14 @@ public final class NativeInputController {
                     if !self.isStopped, self.lease == lease, self.phase == .granted || self.phase == .controlling { self.fail(error) }
                 }
             }
+        }
+    }
+    private func sendReliable(_ input: ReliableInput, sequence: UInt64, lease: InputLease) throws {
+        let sent = Self.now
+        try main.sendInput(.init(lease: lease, payload: .reliable(input, sequence: sequence)))
+        if main.inputReceiptsAvailable {
+            if receiptTimes.count == 128 { receiptTimes.removeFirst() }
+            receiptTimes.append((sequence, sent))
         }
     }
     private func fail(_ error: any Error) { failure = String(String(describing: error).prefix(1_024)); stop() }

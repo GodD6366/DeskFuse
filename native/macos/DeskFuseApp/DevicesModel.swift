@@ -317,7 +317,7 @@ final class DevicesModel: ObservableObject {
         do {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer], receiveMaximum: 2 * 1024 * 1024)
+            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts], receiveMaximum: 2 * 1024 * 1024)
             let selectedMode = mode ?? mainTransport
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic) }
             mainPreparing = preparation
@@ -923,7 +923,7 @@ final class DevicesModel: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
     func diagnostics() -> String {
-        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\ncontrol_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")\nbulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
+        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\ncontrol_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")\nbulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)\ninput_sink_round_trip_ms=\(inputSource?.inputRoundTripMilliseconds.map { String($0) } ?? "unknown")\ninput_sink_round_trip_max_ms=\(inputSource?.inputRoundTripMaximumMilliseconds ?? 0)\ninput_receipt_samples=\(inputSource?.inputReceiptSamples ?? 0)\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
     }
     private func recordMain(_ value: String) {
         diagnosticError = String(value.prefix(1024))

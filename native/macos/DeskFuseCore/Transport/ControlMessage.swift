@@ -16,6 +16,7 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let input = Self(rawValue: 8)
     public static let bulk = Self(rawValue: 16)
     public static let transfer = Self(rawValue: 32)
+    public static let inputReceipts = Self(rawValue: 64)
 }
 
 public struct ControlBinding: Equatable, Sendable {

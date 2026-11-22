@@ -129,6 +129,12 @@ QUIC业务阶段已提交`4b25bbe`。本批全部产品仅构建通过，未运�
 
 自动选择阶段已提交`8d521d9`。本批全部Swift产品仅构建通过，未跑测试或性能测量；Control RTT不是输入投递RTT，不能当作P99或双机SLO证据，候选限速仍待集中负载验证。
 
+## 输入执行线程回执
+
+新增独立inputReceipts协商及当前binding/lease/可靠序号绑定的applied回执。专用线程只在sink正常返回后记录，Target由既有monitor最多20Hz合并、单任务发送；Source保留128个时间戳，记录最新/最大往返及回执样本数。撤权取消旧任务，旧lease回执不影响新lease，诊断明确区分Control RTT与输入sink回执。
+
+Bulk节流阶段已提交`7d7eed7`。本批全部Swift产品构建通过，未跑测试/捕获/注入；回执含观察/合并延迟，sink返回不等于目标应用消费，不能作为实际输入P99通过证据。详见 [输入回执说明](../../native/macos/INPUT_RECEIPTS_POC.md)。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |
