@@ -14,6 +14,7 @@ public final class NativeInputController {
     public private(set) var denial: InputLeaseDenial?
     public private(set) var failure: String?
     public var canCapture: Bool { phase == .controlling && lease != nil && main.isActive && Self.now < deadline }
+    public var captureDeadline: UInt64? { canCapture ? deadline : nil }
     public var isStopped: Bool { phase == .closed }
     private let main: NativeMainNode
     private let session: InputSession
@@ -35,6 +36,8 @@ public final class NativeInputController {
     private var anchor = InputAnchor(x: 0, y: 0)
     private var held: Set<InputControl> = []
     private var requests = 0
+    private var lastSnapshotAt: UInt64 = 0
+    private var lastSnapshotMotion: UInt64 = 0
 
     public init(main: NativeMainNode) throws {
         guard main.isActive, let binding = main.snapshot.binding else { throw InputControllerError.unavailable }
@@ -96,6 +99,7 @@ public final class NativeInputController {
         let packet = InputWirePacket(lease: lease, payload: .reliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1))
         do { try main.sendInput(packet) } catch { fail(error); throw error }
         self.anchor = anchor; self.held = held; epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
+        lastSnapshotAt = Self.now; lastSnapshotMotion = 0
         phase = .controlling; onChanged()
     }
     public func move(dx: Double = 0, dy: Double = 0, scrollX: Double = 0, scrollY: Double = 0) throws {
@@ -123,6 +127,7 @@ public final class NativeInputController {
             let final = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
             try main.sendInput(.init(lease: lease, payload: .reliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: controlSequence + 1)))
             held = nextHeld; totals = .zero; epoch += 1; controlSequence += 1
+            lastSnapshotAt = Self.now; lastSnapshotMotion = motionSequence
         } catch { fail(error); throw error }
     }
     /// Stops local capture synchronously. Only Revoked (after target thread
@@ -155,6 +160,14 @@ public final class NativeInputController {
         }
         guard phase == .granted || phase == .controlling else { return }
         guard Self.now < deadline else { fail(InputControllerError.expired); return }
+        if phase == .controlling, Self.now - lastSnapshotAt >= 50, lastSnapshotMotion != motionSequence, let lease {
+            do {
+                guard controlSequence < UInt64.max - 1 else { throw InputWireError.invalidPayload }
+                let sample = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
+                try main.sendInput(.init(lease: lease, payload: .reliable(.snapshot(sample), sequence: controlSequence + 1)))
+                controlSequence += 1; lastSnapshotAt = Self.now; lastSnapshotMotion = motionSequence
+            } catch { fail(error); return }
+        }
         if renewal == nil, Self.now >= renewAt, let lease {
             let sent = Self.now
             renewal = (sent, ttl)

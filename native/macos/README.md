@@ -89,6 +89,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 源端租约与可靠屏障见 [INPUT_CONTROLLER_POC.md](INPUT_CONTROLLER_POC.md)：显式Request、保守本地TTL/自动续约、累计Motion与可靠Transition、释放确认；`--network-input`同时验证真实源端owner到自有App队列。普通App输入UI与系统捕获仍待接入。
 
+系统捕获基础见 [INPUT_CAPTURE_POC.md](INPUT_CAPTURE_POC.md)：独立截止门禁、有界队列/相邻Motion合并、物理事件转换与紧急返回。当前仅构建和合成测试，不自动启动tap；普通App控制UI/TCC/真实捕获尚待接入验收。源端增加50ms可靠快照，模拟丢弃最终Motion可补齐累计位移。
+
 ## 调用责任
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。

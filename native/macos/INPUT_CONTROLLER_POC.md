@@ -8,7 +8,7 @@ idle → requesting → granted → controlling → releasing → idle；错误/
 
 本地deadline从Request**发送前**的单调时间+TTL计算，续约从Renew发送前+TTL计算，不用回执到达时间延长它。每TTL/3发一个Renew，等待对应Renewed后才继续；超时立即关闭控制gate/main。该保守期限可能比目标的实际到期更早，选择停止而不是猜测远端仍有效。
 
-begin必须已获Grant、有两条输入逻辑流、仍在有效期；发送Enter并初始化epoch1/controlSeq1。move累计本epoch四维MotionTotals，motionSeq在lease内持续递增；semantic先带最终累计sample/anchor形成可靠Transition，再推进epoch并归零累计量。重复Down、未持有Up/Repeat、非有限值或序号耗尽均关闭会话，目标通过EOF/TTL释放。未来捕获层必须过滤合成marker、防回环、处理modifier/滚动单位和显示坐标夹取；当前只是探索性原始累计坐标，未完成实际跨屏映射。当前TCP路径本身可靠，尚未增加面向QUIC最终Datagram丢失的周期快照。
+begin必须已获Grant、有两条输入逻辑流、仍在有效期；发送Enter并初始化epoch1/controlSeq1。move累计本epoch四维MotionTotals，motionSeq在lease内持续递增；semantic先带最终累计sample/anchor形成可靠Transition，再推进epoch并归零累计量。重复Down、未持有Up/Repeat、非有限值或序号耗尽均关闭会话，目标通过EOF/TTL释放。未来捕获层必须过滤合成marker、防回环、处理modifier/滚动单位和显示坐标夹取；当前只是探索性原始累计坐标，未完成实际跨屏映射。当前增加50ms可靠快照，只在Motion水位变化时发；真实TCP应用入口模拟丢弃最后Motion后可由快照补齐，尚未做QUIC丢包/性能验收。
 
 release同步关canCapture再发Release，只有目标等实际线程释放后返回Revoked才恢复idle。等待3s无确认则关main，不自行重入新Target。stop是终态并关main，不静默遗留远端lease。关联平台capture必须在onChanged关闭时**同步**解除本地事件抑制，并自行按单调deadline检查，不能把MainActor timer当作EventTap硬实时门禁。
 
@@ -22,4 +22,6 @@ release同步关canCapture再发Release，只有目标等实际线程释放后�
 
 App `--network-input-check`另加入真实源端owner：250ms租约实际保持600ms以上，期间自动续约；Shift+A经独立可靠流和目标专用线程进入当前AppKit队列，再由源端release等待回执，收到完整按序Up。它依然固定postToPid(getpid())，不捕获全局输入、不操作其他App或光标。此前Target断连/自然TTL/本机撤回三项故障自检保持。
 
-尚缺普通App控制UI、目标显示布局协商、系统EventTap、紧急返回/独立deadline、全局HID与其他应用、周期快照/QUIC输入、跨Mac强杀/睡眠/权限及性能。API本身不做跨main的多Target仲裁，后续App runtime必须保证只选一个Target，且旧Target释放确认或保守到期后才切换。
+尚缺普通App控制UI、目标显示布局协商、系统EventTap、紧急返回/独立deadline、全局HID与其他应用、QUIC输入、跨Mac强杀/睡眠/权限及性能。API本身不做跨main的多Target仲裁，后续App runtime必须保证只选一个Target，且旧Target释放确认或保守到期后才切换。
+
+显式系统tap基础、有界捕获队列和未验收平台边界见 [INPUT_CAPTURE_POC.md](INPUT_CAPTURE_POC.md)。当前只有合成模型测试，普通App未启用tap。

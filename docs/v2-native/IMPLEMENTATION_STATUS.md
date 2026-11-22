@@ -35,6 +35,8 @@
 
 - 网络输入Controller阶段：源端显式Request/Grant匹配、保守单调TTL/自动续约、累计Motion/可靠Transition、先关capture gate再等Revoked。191项测试与真实App源端250ms租约保持600ms/Shift+A/Release回执通过；没有启动系统捕获，普通App尚未协商input。
 
+- 捕获基础阶段：显式session EventTap/专用RunLoop、独立lease deadline、128项队列/相邻Motion合并、物理事件转换/marker过滤/紧急返回；198项测试和统一回归通过。新增可靠50ms快照，模拟丢掉全部Motion仍结算最后位移。**没有启动全局tap**，仅模型/构建验证，普通App尚未接入，TCC/硬件/抑制恢复仍未验收。
+
 “释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
 ## Phase 0A 门禁
@@ -89,6 +91,8 @@ TCP配对阶段已提交`dfc7ff3`；最新147项统一回归、原生核验/错�
 输入路由阶段已提交`f84a9fe`；最新188项测试和真实网络授权/线程受理/当前进程OS键盘回执见 [输入Target证据](evidence/2026-11-22-network-input-target/README.md)。释放失败可见，仍不能据此声称物理按键或双机HID已验证。
 
 输入Target阶段已提交`a1a3a8d`；源端owner最新191项回归和App自动续约/释放确认见 [输入Controller证据](evidence/2026-11-22-network-input-controller/README.md)。目标继续到一期可替换，仍缺普通输入UI/捕获、跨屏/真实硬件及其它一期功能。
+
+输入Controller阶段已提交`b544492`；最新198项回归与捕获队列/事件转换、可靠快照模拟见 [捕获基础证据](evidence/2026-11-22-capture-gate/README.md)。tap代码存在不代表物理输入已验证；自检仍没有全局捕获。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
