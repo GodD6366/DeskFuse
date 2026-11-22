@@ -1,8 +1,8 @@
 # 一期音频独立核心
 
-> 状态：Phase 1 音频核心已实现并通过编译检查；**未接入 libopus、CoreAudio HAL、虚拟驱动和 Control 消息层**，未运行音频、麦克风、驱动、硬件、App、PoC 或测试，也没有端到端延迟/音质验收。
+> 状态：Phase 1 音频核心、真实 libopus 编解码和显式 CoreAudio 采集适配已实现并通过双架构编译/链接检查；**未接入 Transport、App/UI、Control 消息层和虚拟麦克风驱动**，未运行音频、麦克风、驱动、硬件、App、PoC 或测试，也没有端到端延迟/音质/权限验收。
 >
-> 代码边界：`native/macos/DeskFuseCore/Audio/**`。本文档是唯一相关文档；未修改 `Package.swift`、旧音频实现或其他目录。
+> 代码边界：`native/macos/DeskFuseCore/Audio/**`、`native/macos/DeskFuseAppSupport/NativeAudioCapture.swift`、`native/macos/COpus/**`、`native/third-party/opus/**`。`Package.swift` 只新增 `COpus` 目标及 `DeskFuseCore` 对它的依赖；未修改 Transport、旧音频实现、App/UI 或其他目录。
 
 ## 1. 目标与结论
 
@@ -13,9 +13,9 @@
 - 有界 jitter buffer、自适应目标延迟、丢包 PLC 调度、欠载/溢出/重同步；
 - 时钟漂移估计与 ±0.5% 有界线性重采样；
 - 静音/DTX、淡入淡出、基础噪声门；
-- 明确的 codec 依赖注入接口和未接入状态。
+- 真实的 libopus 1.5.2 encode/decode/PLC（每会话独立状态）和显式 start/stop 的 CoreAudio 麦克风采集适配。
 
-当前代码可以编译、可以调用，但默认注入的是 `AudioCodecUnavailable`：采集方向的编码会返回 `codecUnavailable`，播放方向的解码/播放同样会失败。**不能把当前编译通过表述为音频可用。**
+`AudioCodecUnavailable` 仍是核心的默认值，避免调用方在未显式注入时误以为有 codec。生产路径必须用 `OpusCodecFactory.makeCodec(for:)` 为每个会话创建实例。`NativeAudioCapture` 构造时不创建设备，只有调用 `start()` 才打开麦克风。**编译和链接通过不等于音频可用。**
 
 ## 2. 文件结构
 
@@ -29,8 +29,9 @@
 | `AudioDrift.swift` | 端点回归漂移估计、±0.5% 有界重采样与斜率限制 |
 | `AudioDSP.swift` | 静音检测、噪声门、淡入淡出、PLC 淡出回退、采集/渲染处理链 |
 | `AudioSession.swift` | 会话生命周期、`AudioSourceSession`、`AudioSinkSession`、`AudioCoordinator` |
+| `OpusCodec.swift` | libopus 编解码/PLC、每会话实例、互斥、包长与帧数校验、确定性销毁 |
 
-核心不 `import CoreAudio`/`AVFoundation`，也不建立 socket、设备或进程。
+核心 `Audio/` 仍不 `import CoreAudio`/`AVFoundation`，也不建立 socket、设备或进程。C 边界和采集适配分别在 `COpus` 与 `DeskFuseAppSupport`。
 
 ## 3. 授权与主会话 binding
 
@@ -111,7 +112,7 @@ TCP 使用独立的 `AudioTransportBudget.tcp`。没有把 QUIC 的 <20 ms 目�
 
 这保证 PCM 不会被当作 Opus 直接发包；但它不是密码学证明，也不能验证码流内容是否真的是可解码语音。真正的解码仍由注入的 codec 完成。
 
-## 7. Codec 注入与未接入状态
+## 7. 真实 libopus 接入
 
 ```swift
 public protocol AudioOpusCoding: Sendable {
@@ -124,10 +125,30 @@ public protocol AudioOpusCoding: Sendable {
 ```
 
 - 采集链路调用 `encodeFrame`，要求输入正好是一帧 48 kHz PCM；播放链路再次校验解码帧长和声道。
-- 默认 `AudioCodecUnavailable` 的 `availability` 为 `.notLinked`，三个方法都抛出 `codecUnavailable`，不会生成假 Opus。
-- `AudioIntegrationStatus.phase1Unattached` 明确报告 `opus=not_linked`、capture/render HAL 与虚拟驱动均未连接；`isEndToEndCapable == false`。
-- 本机虽然存在 `/opt/homebrew/lib/libopus.dylib`（仅只读定位），代码没有引用该绝对路径。后续接入必须由构建系统提供模块/库路径，不能把 Homebrew 绝对依赖写死。
-- `AudioCaptureSource` / `AudioRenderSink` 只定义边界协议，没有实现；当前模块不会打开麦克风、设备或驱动。
+- `OpusCodec` 实现真实 `opus_encode_float` / `opus_decode_float` / 原生 PLC（`opus_decode_float(NULL)`），固定 48 kHz，支持 mono/stereo 和 5/10/20 ms。
+- 每次 `makeCodec` 创建独立的 encoder/decoder。解码器的 PLC 历史属于实例状态，不能跨会话共享；`AudioSourceSession` 与 `AudioSinkSession` 应各自持有自己的实例。
+- `OpusCodec` 用 `Mutex` 串行化 C 调用；`close()` 与 `deinit` 释放两个 libopus 对象，关闭后的调用返回 `codecRejected`，不会解引用已释放指针。
+- 编码输出必须为正数、≤1276B，并再次通过 `AudioOpusPayload` 的 TOC/帧表/时长校验；解码与 PLC 的返回帧数必须精确等于协商帧长，否则报错。
+- 默认 `AudioCodecUnavailable` 仍报告 `.notLinked`，用于明确“未注入”；不再声称默认路径可用。
+- `OpusCodecFactory` 默认 32 kbps（取 `AudioSessionParameters.bitrate`）、complexity 10、VOIP/voice、VBR、关闭 libopus 内置 DTX（静音由核心的 `silence` 包负责）。
+
+### 7.1 vendored 版本与构建
+
+- 版本固定为 Opus **1.5.2**（上游 2024-09-11 Release）。
+- 归档：`https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz`
+- SHA-256：`65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1`
+- 许可证：BSD 3-Clause，见 `native/third-party/opus/COPYING`。
+- `native/third-party/opus/PROVENANCE.md` 记录来源、裁剪范围与唯一本地补丁；`PATCHES.md` 给出补丁 diff。
+- 只保留 `include/`、`src/`（核心 + repacketizer/extensions + float analysis）、`celt/`、`silk/`、`silk/float/`；排除 tests、demo、DNN/DRED/OSCE、multistream/projection 和架构汇编。
+- `native/macos/Package.swift` 新增 C 目标 `COpus`，由 SwiftPM 直接编译 vendored 源码：
+
+```text
+-DOPUS_BUILD -DFLOAT -DVAR_ARRAYS -DPACKAGE_VERSION="1.5.2" -DHAVE_LRINT -DHAVE_LRINTF -DHAVE_ALLOCA_H
+```
+
+- `native/macos/COpus/vendor` 是指向 `native/third-party/opus/opus-1.5.2` 的相对符号链接。SwiftPM 要求 target 源码位于 package 根内，符号链接避免把同一份第三方源码复制两份。
+- 不读取 Homebrew、pkg-config、`DYLD_*`、系统级 libopus 或网络；不存在运行时 `dlopen`/全局 dylib 查找。`df_opus_version_string()` 来自同一次静态编译。
+- `AudioIntegrationStatus` 仍把 render HAL、虚拟驱动标为未连接，`isEndToEndCapable == false`。
 
 ## 8. 接收路径
 
@@ -178,6 +199,21 @@ public protocol AudioOpusCoding: Sendable {
 
 默认噪声门是语音场景的候选参数，尚未做主观音质验收；需要时可注入自定义 `AudioCaptureProcessor`。
 
+### 10.1 CoreAudio 采集适配
+
+`DeskFuseAppSupport/NativeAudioCapture.swift` 实现 `AudioCaptureSource`，边界固定：
+
+- `init` 和静态设备枚举都不创建设备或启动采集；只有显式 `start()` 才创建 input-only HAL Output Unit。
+- `start()` 先检查 `AVCaptureDevice.authorizationStatus(for: .audio)`；未决定时返回 `.permissionNotDetermined`，**不会自动弹权限**。只有显式调用 `requestMicrophonePermission()` 才触发系统授权。
+- 默认使用系统默认输入设备；`configuration.deviceUID` 可指定设备。`inputDevices()` 通过 CoreAudio HAL 枚举带输入流的设备。
+- 客户格式固定为 48 kHz、Float32、packed、interleaved；设备原生采样率由 HAL 的 AudioUnit 转换。硬件声道数取 `min(2, deviceInputChannels)`，回调里再按配置做 mono→stereo 复制或 stereo→mono 平均。
+- 回调只做 `AudioUnitRender`、声道适配和写入固定容量环形缓冲；持有 `Mutex` 的时间很短，不等待 actor、不读写磁盘、不发网络请求、不创建 Task。
+- 环形队列容量为 `maximumQueuedFrames × samplesPerFrame`（默认 8 帧；合法范围 1…64）。容量不足时按整帧丢弃最旧数据，避免破坏声道/帧对齐，并计入 `droppedFrames`。
+- `read(nowNanos:)` 在不足一帧时返回 `nil`；`readOrSilence` 在运行中返回等长静音帧，保持采集时间线。`setMuted(true)` 让回调写入零样本而不是停止设备。
+- 采集实例的 `channelCount`/`frameDuration` 必须与 `AudioSourceSession` 的协商参数一致；`AudioSourceSession.submit` 会拒绝不匹配的帧。
+- 每次 `start` 分配新的 generation；回调携带该值，`stop` 递增 generation 并在 `AudioOutputUnitStop` 返回前保持 context 强引用。旧 generation 的回调直接返回，不会写入新会话。
+- `stop()` 与 `start()` 共用生命周期互斥；`deinit` 兜底停止。停止顺序是先在锁内撤销 running/generation，再在锁外 `AudioOutputUnitStop`/`Uninitialize`/`Dispose`，避免回调与停设备互相等待。
+
 ## 11. 调用方式
 
 ```swift
@@ -191,18 +227,26 @@ _ = coordinator.bindMainSession(main)
 
 let params = try AudioSessionParameters(channels: 1, frameDuration: .ms5)
 let mediaID = AudioSessionID.systemRandom()
+let codec = try OpusCodecFactory().makeCodec(for: params) // 每会话一个新实例
 _ = coordinator.startSource(
     peer: peer,
     parameters: params,
     transport: .quic,
     sessionID: mediaID,
-    codec: codec,          // 当前默认 AudioCodecUnavailable()
+    codec: codec,
     nowNanos: AudioMonotonicClock.nowNanos()
 )
 _ = coordinator.markNegotiated(direction: .capture, nowNanos: AudioMonotonicClock.nowNanos())
 
-// 采集回调：固定 5 ms 帧
-_ = coordinator.submitCapture(frame, nowNanos: now)
+// AppSupport 适配层：显式 start/stop；read 只返回固定帧长
+let capture = try NativeAudioCapture(
+    configuration: .init(channelCount: params.channels, frameDuration: params.frameDuration)
+)
+try capture.start()
+while let frame = try capture.readOrSilence(nowNanos: now) {
+    _ = coordinator.submitCapture(frame, nowNanos: now)
+}
+capture.stop()
 for packet in coordinator.pollOutbound(nowNanos: now) {
     let bytes = try packet.encoded(maximumPacketBytes: params.maximumPacketBytes)
     // 交给 Transport；当前模块不建立连接
@@ -214,7 +258,7 @@ for received in datagrams {
 }
 switch coordinator.render(nowNanos: now) {
 case let .samples(pcm), let .conceal(pcm, _):
-    // 交给 HAL；当前未接入
+    // 渲染 HAL 尚未实现；此处只保留 PCM
     _ = pcm
 default:
     break
@@ -227,36 +271,53 @@ Control 层尚未生成 `AudioSessionRequest/State`；调用方需要把协商�
 
 ## 12. 编译验证
 
-因为同一 target 中可能同时存在其他 agent 的未完工文件，验证使用只包含 `Audio/*.swift` 的临时快照，不修改 `Package.swift`：
+因为同一 `DeskFuseCore` target 中可能同时存在其他 agent 的未完工文件，验证不编译整个产品，只编译本次边界：
 
 ```bash
-D=$(mktemp -d /tmp/deskfuse-audio-check.XXXXXX)
-cp native/macos/DeskFuseCore/Audio/*.swift "$D"/
-swiftc -typecheck -warnings-as-errors -swift-version 6 \
-  -target arm64-apple-macos15.0 "$D"/*.swift
-swiftc -typecheck -warnings-as-errors -swift-version 6 \
-  -target x86_64-apple-macos15.0 "$D"/*.swift
-swiftc -emit-module -parse-as-library -warnings-as-errors -swift-version 6 \
-  -target arm64-apple-macos15.0 -module-name DeskFuseAudioCore \
-  -emit-module-path "$D/DeskFuseAudioCore.swiftmodule" "$D"/*.swift
+# 1. vendored libopus + C 桥，双架构
+swift build --package-path native/macos -c release --target COpus
+swift build --package-path native/macos -c release --target COpus --arch x86_64
+
+# 2. 用 COpus 头文件生成临时 Clang module，供 Swift 编译器解析 import COpus
+M=$(mktemp -d /tmp/deskfuse-copus.XXXXXX)
+printf 'module COpus [system] {\n  header "%s"\n  export *\n}\n' \
+  "$PWD/native/macos/COpus/include/df_opus.h" > "$M/module.modulemap"
+
+# 3. 核心 + 采集适配分别 emit-library（链接 COpus.o，验证符号完整）
+swiftc -emit-library -swift-version 6 -target arm64-apple-macos15.0 \
+  -module-name DeskFuseCore -I "$M" \
+  native/macos/DeskFuseCore/Audio/*.swift \
+  native/macos/.build/out/Products/Release/COpus.o \
+  -o /tmp/libDeskFuseCore.dylib
+swiftc -emit-library -swift-version 6 -target arm64-apple-macos15.0 \
+  -module-name DeskFuseAppSupport -I "$M" -I /tmp \
+  native/macos/DeskFuseAppSupport/NativeAudioCapture.swift \
+  -L /tmp -lDeskFuseCore -o /tmp/libNativeAudioCapture.dylib
 ```
 
-另用只含公共 API 调用的临时客户端文件，对生成的 `.swiftmodule` 做 `import` + `-typecheck`，确认授权、binding、启动、协商、提交帧和 tick 均可从外部模块调用。
+`--arch x86_64` 会覆盖 `.build/out/Products/Release/COpus.o` 的架构；双架构检查时应先复制 arm64 对象，再用 x86_64 对象分别链接。链接不执行任何音频/设备代码。
 
-实际结果：arm64/x86_64 typecheck、module 生成和外部客户端 typecheck 均通过（Swift 6.4.2）。这是编译结论，不是运行时、音频设备或双机互操作结论。
+实际结果（Swift 6.4.2 / macOS 26 SDK）：
+
+- `COpus` 在 arm64 与 x86_64 下均编译并生成对象；
+- `Audio/*.swift` 与 `NativeAudioCapture.swift` 在 `-warnings-as-errors`、Swift 6 下通过类型检查；
+- 两个架构都能把 `DeskFuseCore` 与 `DeskFuseAppSupport` 链接成 dylib，libopus/Opus 符号无未解析项；
+- 没有运行测试、PoC、App、音频或麦克风。
 
 ## 13. 尚未接入 / 未验证
 
-- libopus 本体与 C 桥接、Opus 原生 PLC、编码器码率/复杂度调优；
-- CoreAudio 采集/渲染、AudioServerPlugIn、虚拟麦克风驱动、共享内存生命周期；
-- 旧版的输入设备选择、采集电平/波形、驱动安装状态、HAL 读者进程检测、锁屏/休眠暂停、回环反馈通道属于平台/UI 层，本核心只保留会话与授权状态；
+- 没有把 `AudioCoordinator`、`OpusCodecFactory`、`NativeAudioCapture` 接到真实会话/Transport/App；当前只提供可编译的适配层。
+- 没有运行真实 encode/decode/PLC 或麦克风，因此 codec 音质、PLC 连续性、HAL 48 kHz 转换、回调时序、队列深度与过载阈值都未实测。
+- 权限只实现了“检查 + 显式请求”API；没有 UI 解释、系统设置跳转、TCC 被拒后的恢复流程，也没有验证打包产物的 mic entitlement/usage description 在运行时生效。
+- 采集设备选择只在启动时读取 `deviceUID`；没有设备热插拔、默认设备切换、运行中切换设备或重启策略。
+- 没有 render HAL、AudioServerPlugIn、虚拟麦克风驱动、共享内存生命周期、驱动安装状态、HAL 读者检测、锁屏/休眠暂停、回环反馈通道。
 - Control `AudioSessionRequest/State`、TCP Audio 逻辑流、QUIC Datagram 发送；
 - 真实抖动/丢包/时钟漂移测量、TCP 队头阻塞预算冻结、端到端 <20 ms 验收；
 - 完整黄金向量（序号回绕、连续丢包、重连旧包、时钟跳变）、确定性故障注入；
 - Windows 对应实现与跨栈互操作；
 - UI 错误文案和“发现—诊断—反馈”入口。当前错误以枚举返回，尚未投影到界面。
 
-因此当前支持声明应为：**音频核心逻辑已编译通过；音频功能未接入、未验收。**
+因此当前支持声明应为：**音频核心、真实 Opus codec 与 CoreAudio 采集适配已编译/链接通过；音频功能未接入产品、未运行、未验收。**
 
 集成审查补充：接收窗口接受恰好等于expected sequence的迟到补包；漂移重采样方向按本机耗时相对源采样时钟校正，输入步长限制±0.5%，源时钟跳变重置估计。同一main binding内不复用媒体session ID，最多1024次，防止已释放会话的旧包进入新会话。Opus TOC/framing仅结构校验，不能代替真实解码器验证。
 

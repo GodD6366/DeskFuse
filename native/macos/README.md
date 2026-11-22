@@ -2,7 +2,7 @@
 
 鼠标档案同步与原始意图可靠输入已有实现，边界和待接硬件入口见 [MOUSE_INTENT_POC.md](MOUSE_INTENT_POC.md)；尚未进行硬件或输入运行验收。
 
-当前为 **Phase 0A 身份/配对模型、原生网络、输入与历史 App PoC**，最低声明 macOS 15 / Swift tools 6.2（Swift 6 语言模式，当前实测 Swift 6.4.2）。已有可运行的隔离开发 App，尚不能替换现用客户端。包没有第三方依赖，不链接 v1 Rust、Go、WebView、FFI 或旧 App。v1 原目录、构建和发行入口保留。
+当前为 **Phase 0A 身份/配对模型、原生网络、输入与历史 App PoC**，最低声明 macOS 15 / Swift tools 6.2（Swift 6 语言模式，当前实测 Swift 6.4.2）。已有可运行的隔离开发 App，尚不能替换现用客户端。音频编码静态编译仓库内固定版本的 libopus（见 native/third-party/opus/PROVENANCE.md），不依赖 Homebrew 或运行时下载；不链接 v1 Rust、Go、WebView 或旧 App。v1 原目录、构建和发行入口保留。
 
 ```bash
 swift test --package-path native/macos
