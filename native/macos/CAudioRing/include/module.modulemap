@@ -1,0 +1,4 @@
+module CAudioRing [system] {
+  header "deskfuse_audio_ring.h"
+  export *
+}
