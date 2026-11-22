@@ -16,6 +16,7 @@ public struct ControlEffects: Sendable {
     public var delivered: Data?
     public var clipboard: ClipboardWireMessage?
     public var inputLease: InputLeaseWireMessage?
+    public var bulk: BulkControlMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -122,6 +123,9 @@ public struct ControlSession: Sendable {
                 try validateInputBinding(remote)
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(inputLease: message)
+            case let .bulk(remote, message):
+                try validateBulkBinding(remote)
+                return ControlEffects(bulk: message)
             }
         } catch { close(); throw error }
     }
@@ -148,6 +152,17 @@ public struct ControlSession: Sendable {
     public func validateInputBinding(_ remote: ControlBinding) throws {
         try requireActive(remote)
         guard negotiated.contains(.input) else { throw ControlProtocolError.unsupportedCapability }
+    }
+
+    public func bulk(_ message: BulkControlMessage) throws -> ControlMessage {
+        guard let binding else { throw ControlProtocolError.notReady }
+        try validateBulkBinding(binding)
+        _ = try message.encoded()
+        return .bulk(binding, message)
+    }
+    public func validateBulkBinding(_ remote: ControlBinding) throws {
+        try requireActive(remote)
+        guard negotiated.contains(.bulk) else { throw ControlProtocolError.unsupportedCapability }
     }
 
     /// Called without traffic as well. A peer sending data/pings but withholding

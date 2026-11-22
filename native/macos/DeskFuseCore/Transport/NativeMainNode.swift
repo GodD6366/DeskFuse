@@ -35,6 +35,7 @@ public final class NativeMainNode {
     public var onSnapshot: @MainActor (MainConnectionSnapshot) -> Void = { _ in }
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
     public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onBulk: @MainActor (BulkControlMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var inputChannelsReady: Bool { isActive && socket?.inputChannelsReady == true }
@@ -57,7 +58,8 @@ public final class NativeMainNode {
     private var listening: CheckedContinuation<UInt16, any Error>?
     private var finalPongs = 0
     private var started = false
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage) }
+    private var closeObservers: [UUID: @MainActor (String) -> Void] = [:]
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
@@ -129,6 +131,25 @@ public final class NativeMainNode {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendClipboard(message)
     }
+    /// Child resources stop synchronously with this main before persistent
+    /// unpair. Observers are separate from the application's onClosed callback.
+    public func observeClose(_ handler: @escaping @MainActor (String) -> Void) throws -> UUID {
+        guard isActive else { throw ControlProtocolError.notReady }
+        let token = UUID(); closeObservers[token] = handler; return token
+    }
+    public func removeCloseObserver(_ token: UUID) { closeObservers.removeValue(forKey: token) }
+    public func bulkParameters() throws -> NWParameters {
+        guard isActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
+        try socket.validateBulk(binding)
+        return try NativeTLS.parameters(transport: .tcp, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
+    }
+    public func sendBulk(_ message: BulkControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard admitted() else { throw ControlProtocolError.notReady }
+        try socket.sendBulk(message)
+    }
     public func sendInputLease(_ message: InputLeaseWireMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
@@ -160,6 +181,8 @@ public final class NativeMainNode {
         finalPongs = peer?.receivedPongs ?? finalPongs
         publish(.closed, reason: reason)
         peer?.close(reason: reason)
+        let children = Array(closeObservers.values); closeObservers.removeAll()
+        for stop in children { stop(reason) }
         let waiter = listening; listening = nil; waiter?.resume(throwing: ControlProtocolError.closed)
         onClosed(reason)
     }
@@ -187,6 +210,7 @@ public final class NativeMainNode {
                             case let .probe(bytes): try self.onDeliveryProbe(bytes)
                             case let .clipboard(message): try self.onClipboard(message)
                             case let .inputLease(message): try self.onInputLease(message)
+                            case let .bulk(message): try self.onBulk(message)
                             }
                         }
                     } catch { self.close(reason: "trust-invalidated:\(error)") }
@@ -209,6 +233,12 @@ public final class NativeMainNode {
                 }
                 guard self.isActive else { throw ControlProtocolError.notReady }
                 try self.onClipboard(message)
+            }
+            peer.onBulk = { [weak self] message in
+                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+                if self.snapshot.phase == .checkingTrust { try self.queue(.bulk(message), bytes: message.encoded().count); return }
+                guard self.isActive else { throw ControlProtocolError.notReady }
+                try self.onBulk(message)
             }
             peer.onInputLease = { [weak self] message in
                 guard let self, !self.isStopped else { throw ControlProtocolError.notReady }

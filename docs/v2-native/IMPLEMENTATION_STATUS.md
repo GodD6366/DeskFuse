@@ -43,6 +43,8 @@
 
 - 流式Blob读取基础：4个受保护token、源文件64KiB完整hash后返回、同inode分块/签名复核、连续offset/10s超时/withdraw/close。210项测试和统一回归通过，含10MiB有界读写与损坏/符号链接/在位变更拒绝；仍未接网络Bulk或大对象provider。
 
+- 主会话绑定Bulk基础：独立pinned TCP socket、同session/generation/ticket、经main确认再双Ready、有界单笔write/5s握手/30s空闲/主关闭同步停child。217项测试与统一回归通过，含2MiB传输/错pin/提前载荷/不确认超时；仍是探针载荷，App尚不协商bulk，未解除剪贴板1MiB限制。
+
 “释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
 ## Phase 0A 门禁
@@ -105,6 +107,8 @@ TCP配对阶段已提交`dfc7ff3`；最新147项统一回归、原生核验/错�
 输入入口阶段已提交`3c51267`；最新206项回归和10MiB流式存储/错误回滚/临时文件生命周期见 [流式Blob证据](evidence/2026-11-22-streaming-blob-store/README.md)。这是存储基础，尚未解除App网络大对象限制。
 
 流式接收阶段已提交`304aece`；最新210项回归和源端有界读取见 [流式读取证据](evidence/2026-11-22-streaming-blob-read/README.md)。Bulk会话授权/绑定和网络下载仍是下一阶段。
+
+流式读取阶段已提交`176b436`；最新217项回归和独立Bulk会话绑定见 [Bulk基础证据](evidence/2026-11-22-main-bound-bulk/README.md)。身份/绑定不等于任意Blob访问，业务授权继续独立接入。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
