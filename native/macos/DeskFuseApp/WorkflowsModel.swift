@@ -37,13 +37,17 @@ final class WorkflowsModel: ObservableObject {
     @Published var lastResultTextTruncated = false
     @Published var lastResultFiles: [URL] = []
     @Published var lastResultSummary: String?
+    @Published var cleanupRequested = false
+    @Published private(set) var cleanupIDs: [UUID] = []
 
     private let runtime: AppRuntime
+    private let launchPasteTarget: NativeWorkflowPasteTarget?
     private var runTask: Task<Void, Never>?
     private var released = false
 
     init(runtime: AppRuntime) {
         self.runtime = runtime
+        self.launchPasteTarget = NativeWorkflowPasteController.captureFrontmost()
     }
 
     var savedDefinition: WorkflowDefinition? {
@@ -59,9 +63,9 @@ final class WorkflowsModel: ObservableObject {
     var canRun: Bool {
         runtime.workflowReady
             && !running
+            && !saving
             && !isDirty
             && savedDefinition?.enabled == true
-            && savedDefinition?.steps.last?.kind != .paste
             && (inputMode == .clipboard || !inputFiles.isEmpty)
     }
 
@@ -335,13 +339,36 @@ final class WorkflowsModel: ObservableObject {
         notice = "正在取消…"
     }
 
+    func prepareResultCleanup() async {
+        guard !running, !saving, let session = runtime.workflows else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let results = try await session.retainedResults(protecting: lastResultFiles)
+            cleanupIDs = results.filter { !$0.isProtected }.map(\.id)
+            if cleanupIDs.isEmpty { notice = "没有可清理的旧结果。" }
+            else { cleanupRequested = true }
+        } catch { self.error = WorkflowPresentation.message(error) }
+    }
+
+    func cleanResults() async {
+        guard !running, !saving, let session = runtime.workflows else { return }
+        saving = true
+        defer { saving = false; cleanupIDs = [] }
+        do {
+            let report = try await session.removeRetainedResults(cleanupIDs, protecting: lastResultFiles)
+            notice = "已清理 \(report.removed.count) 个旧结果；保留 \(report.protected.count) 个使用中的结果。"
+            if !report.skipped.isEmpty { error = "\(report.skipped.count) 个结果未能清理，可稍后重试。" }
+        } catch { self.error = WorkflowPresentation.message(error) }
+    }
+
     func releaseViews() {
         released = true
         if running { cancelRun() }
     }
 
     private func performRun() async {
-        guard !running, !isDirty, let definition = savedDefinition else {
+        guard !running, !saving, !isDirty, let definition = savedDefinition else {
             error = isDirty ? "请先保存当前修改，再运行。" : "请选择一个工作流。"
             return
         }
@@ -349,15 +376,14 @@ final class WorkflowsModel: ObservableObject {
             error = "这个工作流已停用。启用并保存后再运行。"
             return
         }
-        guard definition.steps.last?.kind != .paste else {
-            error = WorkflowPresentation.pasteUnavailable
-            return
-        }
         guard let session = runtime.workflows else {
             error = runtime.workflowError ?? "工作流会话尚未打开。"
             return
         }
 
+        let pasteTarget = definition.steps.last?.kind == .paste
+            ? Self.pasteTarget(launch: launchPasteTarget)
+            : nil
         running = true
         error = nil
         notice = nil
@@ -385,22 +411,33 @@ final class WorkflowsModel: ObservableObject {
             guard let result else { throw NativeWorkflowError.invalidResult }
             let publication = try await runtime.publishWorkflowResult(
                 result,
-                expectedGeneration: prepared.generation
+                expectedGeneration: prepared.generation,
+                pasteTarget: pasteTarget
             )
             lastResultText = String(result.text.prefix(4_000))
             lastResultTextTruncated = result.text.count > 4_000
             lastResultFiles = publication.files
-            if publication.copied {
-                if !result.text.isEmpty {
-                    lastResultSummary = "已复制文字（\(result.text.count) 个字符）"
-                } else if let image = publication.files.first, publication.files.count == 1,
-                          WorkflowPresentation.isImage(image) {
-                    lastResultSummary = "已复制图片 \(image.lastPathComponent)"
+            switch publication.paste {
+            case .pasted(let target):
+                lastResultSummary = "已向 \(target.localizedName) 发送粘贴"
+            case .unavailable(let failure):
+                lastResultSummary = publication.copied
+                    ? "已复制；未粘贴。结果已保留。"
+                    : "已生成结果；未粘贴。结果已保留。"
+                error = WorkflowPresentation.pasteFailure(failure)
+            case .notRequested:
+                if publication.copied {
+                    if !result.text.isEmpty {
+                        lastResultSummary = "已复制文字（\(result.text.count) 个字符）"
+                    } else if let image = publication.files.first, publication.files.count == 1,
+                              !result.presentation.images.isEmpty {
+                        lastResultSummary = "已复制图片 \(image.lastPathComponent)"
+                    } else {
+                        lastResultSummary = "已复制 \(publication.files.count) 个文件或文件夹"
+                    }
                 } else {
-                    lastResultSummary = "已复制 \(publication.files.count) 个文件或文件夹"
+                    lastResultSummary = "已生成结果"
                 }
-            } else {
-                lastResultSummary = "已生成结果"
             }
             if !released {
                 notice = lastResultSummary
@@ -414,6 +451,19 @@ final class WorkflowsModel: ObservableObject {
         } catch {
             self.error = WorkflowPresentation.message(error)
         }
+    }
+
+    private static func pasteTarget(
+        launch: NativeWorkflowPasteTarget?
+    ) -> NativeWorkflowPasteTarget? {
+        let live = NativeWorkflowPasteController.captureFrontmost()
+        if let live, !NativeWorkflowPasteController.isDeskFuse(live) {
+            return live
+        }
+        if let launch, !NativeWorkflowPasteController.isDeskFuse(launch) {
+            return launch
+        }
+        return live ?? launch
     }
 
     private func prepareInput() async throws -> (
@@ -469,7 +519,28 @@ final class WorkflowsModel: ObservableObject {
 }
 
 enum WorkflowPresentation {
-    static let pasteUnavailable = "末尾“粘贴”尚未接入目标前台 PID、辅助功能权限和 DeskFuse 窗口排除校验，因此没有执行，也没有假装复制成功。请把末尾步骤改为“复制”。"
+    static let pasteUnavailable = "“粘贴”只在能确认原前台应用、该应用仍是当前最前应用、不是 DeskFuse，且已授予辅助功能权限时执行；不会自动请求权限。窗口打开前的前台应用会作为候选；发布时目标不在最前或无法确认时，结果会复制到剪贴板并保留为文件，不会把 DeskFuse 当作粘贴目标。"
+
+    static func pasteFailure(_ failure: NativeWorkflowPasteFailure) -> String {
+        switch failure {
+        case .targetNotCaptured:
+            return "没有可确认的原前台应用，未粘贴。结果已复制到剪贴板并保留为结果文件。"
+        case .targetIsDeskFuse:
+            return "当前最前应用是 DeskFuse，不能把编辑器自身当作粘贴目标，未粘贴。结果已复制到剪贴板并保留为结果文件。"
+        case .targetTerminated:
+            return "原目标应用已关闭或已被替换，未粘贴。结果已复制到剪贴板并保留为结果文件。"
+        case .targetNotFrontmost:
+            return "原目标应用已不在最前，焦点发生变化，未粘贴。结果已复制到剪贴板并保留为结果文件。"
+        case .accessibilityDenied:
+            return "没有辅助功能权限，未发送粘贴。结果已复制到剪贴板并保留为结果文件；可在“系统设置 > 隐私与安全性 > 辅助功能”中授权后重试。"
+        case .clipboardChanged:
+            return "发布后剪贴板被其他应用改变，未粘贴。结果文件仍保留，可重新复制。"
+        case .pasteboardUnavailable:
+            return "当前不是系统通用剪贴板，未发送粘贴。结果已保留为文件；正式运行会使用系统剪贴板。"
+        case .eventInjectionFailed:
+            return "系统没有接受粘贴事件，未粘贴。结果已复制到剪贴板并保留为结果文件。"
+        }
+    }
 
     static func stepKind(_ kind: WorkflowStepKind) -> String {
         switch kind {

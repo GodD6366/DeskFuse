@@ -57,6 +57,13 @@ struct WorkflowsView: View {
         } message: {
             Text("删除会保留可恢复的删除标记；当前工作流列表里不再显示。")
         }
+        .confirmationDialog("清理 \(model.cleanupIDs.count) 个旧结果？", isPresented: $model.cleanupRequested,
+                            titleVisibility: .visible) {
+            Button("清理", role: .destructive) { Task { await model.cleanResults() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("保留当前结果、剪贴板引用和运行中的文件。若其他应用仍在使用旧结果文件，请先完成保存。")
+        }
     }
 
     private var header: some View {
@@ -356,7 +363,6 @@ struct WorkflowsView: View {
         if model.running { return nil }
         if model.isDirty { return "先保存当前修改。" }
         if !draft.enabled { return "这个工作流当前停用。" }
-        if draft.steps.last?.kind == .paste { return "把末尾步骤改为“复制”后才能运行。" }
         if model.inputMode == .files, model.inputFiles.isEmpty { return "先选择输入文件或文件夹。" }
         return nil
     }
@@ -366,10 +372,12 @@ struct WorkflowsView: View {
             if let notice = model.notice {
                 Text(notice).foregroundStyle(.secondary)
             } else {
-                Text("本地保存 · 不联网 · 不自动运行")
+                Text("定义可同步 · 接收定义不会运行")
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button("清理旧结果…") { Task { await model.prepareResultCleanup() } }
+                .disabled(model.running || model.saving)
             Button("复制诊断") { Task {
                 let text = await runtime.diagnostics(error: model.error ?? runtime.workflowError)
                 let board = runtime.board

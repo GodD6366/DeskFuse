@@ -249,29 +249,45 @@ final class AppRuntime: ObservableObject {
     @MainActor
     func publishWorkflowResult(
         _ result: WorkflowExecutionResult,
-        expectedGeneration: Int
+        expectedGeneration: Int,
+        pasteTarget: NativeWorkflowPasteTarget? = nil
     ) async throws -> NativeWorkflowPublication {
         guard !stopping else { throw NativeWorkflowError.closed }
-        guard result.output != .paste else { throw NativeWorkflowError.pasteUnavailable }
         guard !preparingPublication else { throw NativeWorkflowError.publicationFailed }
-        guard board.changeCount == expectedGeneration else { throw NativeWorkflowError.clipboardChanged }
+        if result.output == .copy, board.changeCount != expectedGeneration {
+            throw NativeWorkflowError.clipboardChanged
+        }
         preparingPublication = true
         defer { preparingPublication = false }
 
         let staged = try await NativeWorkflowResultMaterializer.stage(
             result,
-            baseDirectory: directory.appendingPathComponent("WorkflowResults", isDirectory: true)
+            baseDirectory: NativeWorkflowSession.resultsDirectory(under: directory),
+            materializeText: result.output != .copy
         )
         do {
             guard !stopping else { throw NativeWorkflowError.closed }
-            guard board.changeCount == expectedGeneration else {
+            if result.output == .returnResult {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: false,
+                    textFile: staged.textFile
+                )
+            }
+            if board.changeCount != expectedGeneration {
+                if result.output == .paste {
+                    return NativeWorkflowPublication(files: staged.files.map(\.url), copied: false,
+                        paste: .unavailable(.clipboardChanged), textFile: staged.textFile)
+                }
                 throw NativeWorkflowError.clipboardChanged
             }
-            if result.output == .returnResult {
-                return NativeWorkflowPublication(files: staged.files.map(\.url), copied: false)
+            guard result.output == .copy || result.output == .paste else {
+                throw NativeWorkflowError.publicationFailed
             }
-            guard result.output == .copy else { throw NativeWorkflowError.publicationFailed }
-            if staged.files.isEmpty {
+            let preflightFailure = result.output == .paste
+                ? NativeWorkflowPasteController.preflight(pasteTarget)
+                : nil
+            if result.files.isEmpty {
                 board.clearContents()
                 guard board.setString(result.text, forType: .string) else {
                     throw NativeWorkflowError.publicationFailed
@@ -295,9 +311,62 @@ final class AppRuntime: ObservableObject {
                     throw NativeWorkflowError.publicationFailed
                 }
             }
-            return NativeWorkflowPublication(files: staged.files.map(\.url), copied: true)
+            let publishedGeneration = board.changeCount
+            guard result.output == .paste else {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    textFile: staged.textFile
+                )
+            }
+            if let preflightFailure {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    paste: .unavailable(preflightFailure),
+                    textFile: staged.textFile
+                )
+            }
+            guard let pasteTarget else {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    paste: .unavailable(.targetNotCaptured),
+                    textFile: staged.textFile
+                )
+            }
+            if let failure = NativeWorkflowPasteController.paste(
+                into: pasteTarget,
+                expectedChangeCount: publishedGeneration,
+                pasteboard: board
+            ) {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    paste: .unavailable(failure),
+                    textFile: staged.textFile
+                )
+            }
+            return NativeWorkflowPublication(
+                files: staged.files.map(\.url),
+                copied: true,
+                paste: .pasted(pasteTarget),
+                textFile: staged.textFile
+            )
         } catch {
-            staged.remove()
+            let exposed = (board.readObjects(
+                forClasses: [NSURL.self],
+                options: [.urlReadingFileURLsOnly: true]
+            ) as? [URL]) ?? []
+            let stagedPaths = Set(
+                staged.files.map { $0.url.standardizedFileURL.path.lowercased() }
+            )
+            let referencesStaged = exposed.contains {
+                stagedPaths.contains($0.standardizedFileURL.path.lowercased())
+            }
+            if !referencesStaged {
+                staged.remove()
+            }
             throw error
         }
     }
