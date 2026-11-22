@@ -144,6 +144,8 @@ struct HistoryView: View {
                                 Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: 320).accessibilityLabel("历史图片预览")
                             }
                             if let text = loaded.text { Text(text).font(.system(size: 15)).lineSpacing(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                            if loaded.textTruncated { Text("当前仅预览前 1MiB 文字，复制时保留完整内容。").font(.callout).foregroundStyle(.secondary) }
+                            if let message = loaded.previewMessage { Text(message).foregroundStyle(.secondary) }
                             if let recognized = loaded.recognized {
                                 Divider()
                                 HStack {
@@ -155,7 +157,7 @@ struct HistoryView: View {
                                 else { Text(recognized.text).font(.system(size: 15)).lineSpacing(6).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
                                 if recognized.truncated { Text("文字较多，当前仅保留部分识别结果。").font(.callout).foregroundStyle(.secondary) }
                             }
-                            if loaded.text == nil && model.thumbnail == nil {
+                            if loaded.text == nil && model.thumbnail == nil && loaded.previewMessage == nil {
                                 Text("富文本内容已保存在本机，可复制到支持的应用中查看。").foregroundStyle(.secondary)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)

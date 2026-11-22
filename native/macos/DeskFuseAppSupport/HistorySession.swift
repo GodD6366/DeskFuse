@@ -8,6 +8,8 @@ public struct HistoryDetail: Sendable {
     public let text: String?
     public let thumbnail: Data?
     public let recognized: HistoryRecognizedText?
+    public let textTruncated: Bool
+    public let previewMessage: String?
 }
 
 /// App-owned session persists independently of windows; the history window can
@@ -18,6 +20,7 @@ public actor HistorySession {
     private let textRecognizer: OCRWorkerClient
     private var workerMeasurements: [OCRWorkerMeasurement] = []
     private var recognizing = false
+    private var preparingPayload = false
     private var closed = false
     public let source: DeviceID
 
@@ -42,21 +45,37 @@ public actor HistorySession {
         return try await store.search(query, limit: 100, offset: offset, favoritesOnly: favorites)
     }
     public func capture(pasteboardName: String) async throws -> UUID {
-        let snapshot = try await captureService.capture(name: pasteboardName, source: source)
+        guard !closed else { throw HistoryError.cancelled }
+        guard !preparingPayload else { throw HistoryError.writerLimit }
+        preparingPayload = true
+        defer { preparingPayload = false }
+        let snapshot = try await captureService.captureMaterialized(name: pasteboardName, source: source)
         try Task.checkCancellation()
-        return try await store.store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
+        guard !closed else { throw HistoryError.cancelled }
+        return try await store.storeMaterialized(snapshot)
     }
     public func insertFixture(text: String) async throws -> UUID {
         let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])
         return try await store.store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
     }
     public func detail(_ id: UUID) async throws -> HistoryDetail {
-        let prepared = try await store.prepare(id)
+        guard !closed else { throw HistoryError.cancelled }
+        guard !preparingPayload else { throw HistoryError.readerLimit }
+        preparingPayload = true
+        defer { preparingPayload = false }
+        let materialized = try await store.materialize(id)
         try Task.checkCancellation()
-        let text = prepared.cachedBytes["public.utf8-plain-text"].flatMap { String(data: $0, encoding: .utf8) }
-        let image = prepared.cachedBytes["public.png"] ?? prepared.cachedBytes["public.tiff"]
+        guard !closed else { throw HistoryError.cancelled }
+        let prepared = try materialized.providerCache()
+        let textBytes = materialized.bytes["public.utf8-plain-text"]
+        let text = textBytes.map { String(decoding: $0.prefix(1_048_576), as: UTF8.self) }
+        let image = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"]
         var thumbnail: Data?
-        if let image, let source = CGImageSourceCreateWithData(image as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) {
+        if let image, let source = CGImageSourceCreateWithData(image as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           width > 0, height > 0, width <= 32_768, height <= 32_768, width <= 40_000_000 / height {
             let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1024,
                            kCGImageSourceShouldCacheImmediately: true, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
             if let scaled = CGImageSourceCreateThumbnailAtIndex(source, 0, options) {
@@ -67,17 +86,30 @@ public actor HistorySession {
                 }
             }
         }
-        return HistoryDetail(historyID: id, prepared: prepared, text: text, thumbnail: thumbnail, recognized: try await store.recognizedText(id))
+        return HistoryDetail(historyID: id, prepared: prepared, text: text, thumbnail: thumbnail, recognized: try await store.recognizedText(id),
+                             textTruncated: (textBytes?.count ?? 0) > 1_048_576, previewMessage: image != nil && thumbnail == nil ? "图片暂时无法预览，原始内容仍可复制。" : nil)
+    }
+    public func publication(_ id: UUID) async throws -> MaterializedClipboard {
+        guard !closed else { throw HistoryError.cancelled }
+        guard !preparingPayload else { throw HistoryError.readerLimit }
+        preparingPayload = true
+        defer { preparingPayload = false }
+        let result = try await store.materialize(id)
+        try Task.checkCancellation()
+        guard !closed else { throw HistoryError.cancelled }
+        return result
     }
     public func recognizeText(_ id: UUID) async throws -> HistoryRecognizedText {
         guard !closed else { throw LocalOCRError.unavailable }
         guard !recognizing else { throw LocalOCRError.busy }
+        guard !preparingPayload else { throw HistoryError.readerLimit }
         recognizing = true
-        defer { recognizing = false }
-        let prepared = try await store.prepare(id)
+        preparingPayload = true
+        defer { recognizing = false; preparingPayload = false }
+        let prepared = try await store.materialize(id)
         guard !closed else { throw LocalOCRError.unavailable }
-        guard let type = ["public.png", "public.tiff"].first(where: { prepared.cachedBytes[$0] != nil }),
-              let bytes = prepared.cachedBytes[type],
+        guard let type = ["public.png", "public.tiff"].first(where: { prepared.bytes[$0] != nil }),
+              let bytes = prepared.bytes[type],
               let representation = prepared.offer.representations.first(where: { $0.type == type }) else { throw LocalOCRError.unsupported }
         if let cached = try await store.recognizedText(id), cached.imageSHA256 == representation.sha256 {
             guard !closed else { throw LocalOCRError.unavailable }
@@ -116,6 +148,7 @@ public enum HistoryPresentation {
         switch value { case .local: "本机可用"; case .partial: "部分内容未下载"; case .referenceOnly: "尚未下载" }
     }
     public static func recovery(_ error: any Error) -> String {
+        if error as? ClipboardError == .cacheLimit { return "这份内容超过当前 128MiB 本机准备上限，可改用文件传输。原内容仍保留。" }
         if let error = error as? LocalOCRError {
             switch error {
             case .unsupported: return "这条历史不包含本机图片。请先准备图片内容。"
@@ -137,7 +170,7 @@ public enum HistoryPresentation {
             case .fileTransferRequired: return "文件需要先通过文件传输物化到本机，当前未记录文件路径。"
             case .unsupported: return "这份内容没有可记录的文字、图片或富文本格式。"
             case .changedDuringRead: return "读取时剪贴板发生变化。请重新记录。"
-            case .tooLarge: return "这份内容超过当前 8MiB 准备缓存，未记录。大对象流式路径尚未接通。"
+            case .tooLarge: return "这份内容超过当前 128MiB 本机采集上限，未记录。可改用文件传输。"
             }
         }
         if let error = error as? HistoryError {
@@ -147,6 +180,7 @@ public enum HistoryPresentation {
             case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
             case .alreadyOpen: return "这份历史库正由另一个实例使用。退出另一个开发版实例后重试。"
             case .derivedTextCapacity: return "图片文字存储已达到当前上限。清理不再需要的历史后再试。"
+            case .readerLimit, .writerLimit: return "正在准备另一份剪贴板内容，请稍后重试。"
             default: return "历史库操作失败。请重试；仍失败时可复制诊断并反馈。"
             }
         }

@@ -37,6 +37,7 @@ final class AppRuntime: ObservableObject {
     private var startupTask: Task<Void, Never>?
     private var stopping = false
     private var publication: NativeClipboardPublication?
+    private var preparingPublication = false
     private var publishedHistoryID: UUID?
     private var currentProtection: UUID?
     private var ownedGeneration: Int?
@@ -148,9 +149,12 @@ final class AppRuntime: ObservableObject {
     }
     func copy(_ id: UUID, expectedGeneration: Int? = nil, admitted: @MainActor () -> Bool = { true }) async throws {
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        guard !preparingPublication else { throw HistoryError.readerLimit }
+        preparingPublication = true
+        defer { preparingPublication = false }
         let initialGeneration = expectedGeneration ?? board.changeCount
         guard board.changeCount == initialGeneration, admitted() else { throw AppActionError.clipboardChanged }
-        let detail = try await session.detail(id)
+        let payload = try await session.publication(id)
         try Task.checkCancellation()
         let protection = try await session.protect(id)
         let previousProtection = currentProtection
@@ -158,7 +162,7 @@ final class AppRuntime: ObservableObject {
             try Task.checkCancellation()
             guard !stopping else { throw AppActionError.sessionUnavailable }
             guard board.changeCount == initialGeneration, admitted() else { throw AppActionError.clipboardChanged }
-            let next = try NativeClipboardPublication(prepared: detail.prepared, pasteboard: board)
+            let next = try NativeClipboardPublication(materialized: payload, pasteboard: board)
             let old = publication
             publication = next
             publishedHistoryID = id

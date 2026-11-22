@@ -14,7 +14,7 @@ public actor LocalImageTextRecognizer {
     }
     private func recognizeImage(_ bytes: Data) throws -> (text: String, truncated: Bool) {
         try Task.checkCancellation()
-        guard bytes.count <= PreparedClipboard.maximumCacheBytes,
+        guard bytes.count <= MaterializedClipboard.maximumBytes,
               let source = CGImageSourceCreateWithData(bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,

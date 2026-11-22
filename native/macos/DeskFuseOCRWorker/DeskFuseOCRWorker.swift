@@ -31,7 +31,7 @@ private struct DeskFuseOCRWorker {
             let input = FileHandle.standardInput
             let header = try exact(4, from: input)
             let size = header.enumerated().reduce(0) { $0 | Int($1.element) << ($1.offset * 8) }
-            guard size > 0, size <= PreparedClipboard.maximumCacheBytes else { throw ImageRecognitionError.invalidImage }
+            guard size > 0, size <= MaterializedClipboard.maximumBytes else { throw ImageRecognitionError.invalidImage }
             let image = try exact(size, from: input)
             guard try input.read(upToCount: 1)?.isEmpty != false else { throw ImageRecognitionError.invalidImage }
             let result = try await LocalImageTextRecognizer().recognize(image)

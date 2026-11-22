@@ -6,13 +6,13 @@ Phase 0A 本地 Vision 路径，仅显式点击“识别图片文字”后运行
 
 `HistorySession` 从历史库 prepare 并校验完整 Blob，再取 PNG（优先）或 TIFF。图片内容 hash 与识别结果绑定；同一内容已存在结果时返回缓存。一个会话最多一笔识别，主线程只更新进度和原生控件。首轮原位 actor 实现的 Vision 常驻成本未满足候选预算，目前改为按需 worker PoC，进程/权限边界先记录在 [ADR-003](../../docs/v2-native/ADR-003-process-model-and-memory-reclamation.md)。
 
-`OCRWorkerClient` 在后台执行阻塞管道 IO，只启动同 bundle `Contents/Helpers/DeskFuseOCRWorker`，无 shell 或外部命令参数。子进程独立串行 actor 执行 ImageIO/Vision。输入是匿名 stdin 的4B LE长度+<=8MiB图片，写完关闭；helper必须读到准确长度和EOF。输出是单份版本化JSON，父进程最多接收512KiB（覆盖64KiB文字被JSON控制字符转义后的膨胀），再次验证版本、退出状态和文字长度。stderr不转发到产品诊断。
+`OCRWorkerClient` 在后台执行阻塞管道 IO，只启动同 bundle `Contents/Helpers/DeskFuseOCRWorker`，无 shell 或外部命令参数。子进程独立串行 actor 执行 ImageIO/Vision。输入是匿名 stdin 的4B LE长度+<=128MiB图片，写完关闭；helper必须读到准确长度和EOF。输出是单份版本化JSON，父进程最多接收512KiB（覆盖64KiB文字被JSON控制字符转义后的膨胀），再次验证版本、退出状态和文字长度。stderr不转发到产品诊断。
 
 父进程30s watchdog或任务取消会SIGKILL并wait子进程，SIGPIPE按写管道局部禁用，避免子进程早退杀死主App。worker自身也有30s watchdog，父进程强杀后不会永久留存。进程只是资源隔离，仍是同一用户权限，不是安全沙箱。App关闭会话拒绝晚到存库；关窗可以完成已经明确发起的识别并存库，释放的窗口不重新加载详情。没有隐式回退到主App内Vision。
 
-`OCRWorkerClient.close()`关闭接收入口、取消当前operation并等待同一个Task完成kill/wait；即使调用close的Task已经取消，也须等回收和终态诊断完成。HistorySession先await它，再关闭/解锁SQLite。匿名管道未用的父端在launch后明确关闭，最大8MiB输入遇到子进程早退仍能以EPIPE返回，不会让父进程收SIGPIPE或因自持读端而永久阻塞。
+`OCRWorkerClient.close()`关闭接收入口、取消当前operation并等待同一个Task完成kill/wait；即使调用close的Task已经取消，也须等回收和终态诊断完成。HistorySession先await它，再关闭/解锁SQLite。匿名管道未用的父端在launch后明确关闭，最大128MiB输入遇到子进程早退仍能以EPIPE返回，不会让父进程收SIGPIPE或因自持读端而永久阻塞。
 
-通过图片头读取宽高，拒绝任一维 >32768 或总像素 >40,000,000，再将最长边缩至 2560 后识别。准备缓存总计仍 <=8MiB，且 ImageIO/Vision 内部分配不由这个缓存大小约束。图片头检查和降采样降低常见资源开销，不构成对任意恶意图片/系统解码器的硬内存或时间保证。
+通过图片头读取宽高，拒绝任一维 >32768 或总像素 >40,000,000，再将最长边缩至 2560 后识别。OCR瞬时输入上限128MiB，长期provider缓存仍<=8MiB，且 ImageIO/Vision 内部分配不由这个缓存大小约束。图片头检查和降采样降低常见资源开销，不构成对任意恶意图片/系统解码器的硬内存或时间保证。
 
 Vision 使用 accurate、自动语言检测和系统语言修正。最多取 1024 行第一候选，结果 <=64KiB UTF-8；超限保留完整可容纳的行并标注部分结果，不在 UTF-8 字符中间截断。空结果同样缓存并明确显示“没有识别到文字”；这不是失败。当前没有重识别/语言选择/置信度 UI，准确率不作普遍承诺。
 

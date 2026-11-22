@@ -52,7 +52,7 @@ public actor OCRWorkerClient {
     public func recognize(_ bytes: Data) async throws -> OCRWorkerResult {
         guard !closed else { throw LocalOCRError.unavailable }
         guard activeOperation == nil else { throw LocalOCRError.busy }
-        guard !bytes.isEmpty, bytes.count <= PreparedClipboard.maximumCacheBytes else { throw LocalOCRError.invalidImage }
+        guard !bytes.isEmpty, bytes.count <= MaterializedClipboard.maximumBytes else { throw LocalOCRError.invalidImage }
         try Task.checkCancellation()
         let operation = WorkerOperation(executable: executable, timeoutMilliseconds: timeoutMilliseconds)
         // This operation's lifetime includes shutdown/cancellation, so close()
