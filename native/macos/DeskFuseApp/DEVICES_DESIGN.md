@@ -1,6 +1,8 @@
 # Native devices and pairing window
 
 This follows the existing AppKit/SwiftUI direction, not a new visual style.
+Layout and information hierarchy follow `docs/v2-native/UI_DESIGN.md`; every
+interaction, default and copy rule in this file stays in force.
 The user opens Devices with Command-2 or the menu bar, chooses waiting or a
 manual host/port, then verifies the full peer fingerprint through its trusted
 screen. Nothing listens merely because the history app or device window opened.

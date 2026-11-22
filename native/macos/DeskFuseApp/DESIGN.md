@@ -1,7 +1,9 @@
 # Native history window
 
 This implements the already chosen AppKit/SwiftUI direction in `docs/v2-native`,
-not a new visual-style proposal. It is an isolated development app, not a claim
+not a new visual-style proposal. Window layout and information hierarchy follow
+`docs/v2-native/UI_DESIGN.md`; the interaction contract in this file stays in
+force. It is an isolated development app, not a claim
 that missing v1 capabilities were removed from the v2 replacement contract.
 
 The user must identify the history list, preview a selection, and copy it without
