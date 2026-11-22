@@ -2,6 +2,11 @@ import CryptoKit
 import Foundation
 
 public enum TransferReceivePhase: String, Sendable { case receiving, verified, failed }
+public struct TransferMaterialization: Sendable {
+    public let transferID: UUID
+    public let protection: UUID
+    public let roots: [URL]
+}
 public struct TransferReceiveStatus: Sendable {
     public let transferID: UUID
     public let source: DeviceID
@@ -12,6 +17,8 @@ public struct TransferReceiveStatus: Sendable {
     public let receivedChunks: Int
     public let totalChunks: Int
     public let lastFailure: String?
+    public let materialized: Bool
+    public let protectedReferences: Int
 }
 /// Durable, flat private staging for an explicitly admitted immutable manifest.
 /// The network owner must separately authorize this peer/main/transfer. No
@@ -20,6 +27,7 @@ public actor TransferReceiveStore {
     public static let maximumJobs = 8
     public static let maximumMissingPage = 256
     private let root: TransferDirectory
+    private let rootURL: URL
     private let quotaBytes: UInt64
     private var jobs: [UUID: ReceiveJob] = [:]
     private var closed = false
@@ -30,16 +38,18 @@ public actor TransferReceiveStore {
         var jobs: [UUID: ReceiveJob] = [:], total: UInt64 = 0
         for name in try root.names(limit: Self.maximumJobs + 128) {
             if Self.ownedTemporary(name, suffix: ".admitting") || Self.ownedTemporary(name, suffix: ".deleting") {
-                try root.removeFlatDirectory(name, maximumFiles: TransferManifest.maximumEntries + 132); continue
+                var budget = TransferManifest.maximumEntries * 3 + 256
+                try root.removeTree(name, remaining: &budget); continue
             }
             guard let id = UUID(uuidString: name), name == id.uuidString, jobs.count < Self.maximumJobs else { throw TransferError.unsafeFile }
             let directory = try root.child(name)
             let manifest = try TransferManifest.decode(directory.read("manifest.json", maximum: TransferManifest.maximumEncodedBytes))
-            guard manifest.transferID == id, manifest.totalBytes <= quotaBytes - total else { throw TransferError.tooLarge }
+            guard manifest.transferID == id else { throw TransferError.bindingMismatch }
             let job = try Self.load(manifest: manifest, directory: directory)
-            jobs[id] = job; total += manifest.totalBytes
+            guard job.storageBytes <= quotaBytes - total else { throw TransferError.tooLarge }
+            jobs[id] = job; total += job.storageBytes
         }
-        self.root = root; self.quotaBytes = quotaBytes; self.jobs = jobs
+        self.root = root; rootURL = directory.standardizedFileURL; self.quotaBytes = quotaBytes; self.jobs = jobs
     }
     /// Admission is a local action. Reusing the UUID with another peer or
     /// another manifest can never silently adopt an existing partial transfer.
@@ -50,7 +60,7 @@ public actor TransferReceiveStore {
             return existing.status
         }
         guard jobs.count < Self.maximumJobs else { throw TransferError.tooLarge }
-        let used = jobs.values.reduce(UInt64(0)) { $0 + $1.manifest.totalBytes }
+        let used = jobs.values.reduce(UInt64(0)) { $0 + $1.storageBytes }
         guard manifest.totalBytes <= quotaBytes - used else { throw TransferError.tooLarge }
         let staging = ".\(manifest.transferID).admitting", directory = try root.child(staging, create: true)
         var renamed = false
@@ -148,11 +158,119 @@ public actor TransferReceiveStore {
             return restored.status
         } catch { old.blocked = true; old.remember(error); throw error }
     }
+    /// Explicit materialization, after all file hashes have passed. Output is
+    /// a private tree of local files, never a source machine URL. New trees are
+    /// copied/verified/synced completely before one atomic directory rename.
+    /// The returned protection is durable and must outlive pasteboard use.
+    public func materialize(transferID: UUID, source: DeviceID, manifestHash: Data) throws -> TransferMaterialization {
+        let job = try authorized(transferID, source: source, hash: manifestHash)
+        guard job.status.phase == .verified, job.protections.count < 32 else { throw TransferError.inUse }
+        try Task.checkCancellation()
+        if !job.materialized {
+            let used = jobs.values.reduce(UInt64(0)) { $0 + $1.storageBytes }
+            guard job.manifest.totalBytes <= quotaBytes - used else { throw TransferError.tooLarge }
+            let temporary = ".\(UUID()).materializing", output = try job.directory.child(temporary, create: true)
+            var renamed = false
+            do {
+                for (index, entry) in job.manifest.entries.enumerated() {
+                    try Task.checkCancellation()
+                    let components = entry.path.split(separator: "/").map(String.init)
+                    guard let leaf = components.last else { throw TransferError.invalidPath }
+                    let parent = try Self.directory(in: output, components: Array(components.dropLast()))
+                    if entry.kind == .directory {
+                        let child = try parent.child(leaf, create: true); try child.synchronize()
+                    } else {
+                        let input = try job.directory.openFile("\(index).part"), target = try parent.createFile(leaf)
+                        do {
+                            let before = try TransferFileSignature(input.fileDescriptor)
+                            guard before.size == entry.byteCount else { throw TransferError.integrityFailure }
+                            var hash = SHA256(), size: UInt64 = 0
+                            while let bytes = try input.read(upToCount: 64 * 1024), !bytes.isEmpty {
+                                try Task.checkCancellation()
+                                guard UInt64(bytes.count) <= entry.byteCount - size else { throw TransferError.integrityFailure }
+                                try target.write(contentsOf: bytes); hash.update(data: bytes); size += UInt64(bytes.count)
+                            }
+                            guard size == entry.byteCount, Data(hash.finalize()) == entry.sha256,
+                                  try TransferFileSignature(input.fileDescriptor) == before else { throw TransferError.integrityFailure }
+                            try target.synchronize(); try target.close(); try input.close()
+                        } catch { try? input.close(); try? target.close(); throw error }
+                    }
+                    try parent.synchronize()
+                }
+                try output.synchronize()
+                try job.directory.moveExclusive(temporary, to: job.directory, name: "files"); renamed = true
+                try job.directory.synchronize(); job.materialized = true
+            } catch {
+                if renamed { job.materialized = true; job.blocked = true }
+                else {
+                    var budget = TransferManifest.maximumEntries + 1
+                    do { try job.directory.removeTree(temporary, remaining: &budget) }
+                    catch { stopAfterUncertainCommit() }
+                }
+                job.remember(error); throw error
+            }
+        }
+        // Materialized files may have been edited by a local consumer. A new
+        // publication verifies the original content again instead of trusting a
+        // stale completion flag. User edits are not overwritten automatically.
+        try Self.verifyTree(job)
+        let url = rootURL.appendingPathComponent(transferID.uuidString).appendingPathComponent("files", isDirectory: true)
+        let tree = try job.directory.child("files")
+        guard try root.matches(rootURL), try job.directory.matches(url.deletingLastPathComponent()), try tree.matches(url) else { throw TransferError.unsafeFile }
+        let token = UUID(), next = job.protections.union([token])
+        try job.directory.atomicWrite("references.json", data: JSONEncoder().encode(Array(next).sorted { $0.uuidString < $1.uuidString }))
+        job.protections = next
+        let roots = job.manifest.entries.filter { !$0.path.contains("/") }.map { url.appendingPathComponent($0.path, isDirectory: $0.kind == .directory) }
+        return TransferMaterialization(transferID: transferID, protection: token, roots: roots)
+    }
+    public func releaseMaterialization(transferID: UUID, protection: UUID) throws {
+        try live(); guard let job = jobs[transferID] else { throw TransferError.missingTransfer }
+        guard job.protections.contains(protection) else { return }
+        var next = job.protections; next.remove(protection)
+        try job.directory.atomicWrite("references.json", data: JSONEncoder().encode(Array(next).sorted { $0.uuidString < $1.uuidString }))
+        job.protections = next
+    }
+    private static func directory(in root: TransferDirectory, components: [String]) throws -> TransferDirectory {
+        var current = root
+        for component in components { current = try current.child(component) }
+        return current
+    }
+    private static func verifyTree(_ job: ReceiveJob) throws {
+        let root = try job.directory.child("files")
+        // Exact names at every level reject local additions and case aliases.
+        var children: [String: Set<String>] = ["": []]
+        for entry in job.manifest.entries {
+            let components = entry.path.split(separator: "/").map(String.init)
+            children[components.dropLast().joined(separator: "/"), default: []].insert(components.last!)
+            if entry.kind == .directory, children[entry.path] == nil { children[entry.path] = [] }
+        }
+        for (path, expected) in children {
+            let directory = try directory(in: root, components: path.isEmpty ? [] : path.split(separator: "/").map(String.init))
+            guard Set(try directory.names(limit: TransferManifest.maximumEntries)) == expected else { throw TransferError.integrityFailure }
+        }
+        for entry in job.manifest.entries where entry.kind == .file {
+            try Task.checkCancellation()
+            let components = entry.path.split(separator: "/").map(String.init)
+            let parent = try directory(in: root, components: Array(components.dropLast()))
+            let handle = try parent.openFile(components.last!); defer { try? handle.close() }
+            let before = try TransferFileSignature(handle.fileDescriptor)
+            guard before.size == entry.byteCount else { throw TransferError.integrityFailure }
+            var hash = SHA256(), size: UInt64 = 0
+            while let bytes = try handle.read(upToCount: 64 * 1024), !bytes.isEmpty {
+                try Task.checkCancellation()
+                guard UInt64(bytes.count) <= entry.byteCount - size else { throw TransferError.integrityFailure }
+                hash.update(data: bytes); size += UInt64(bytes.count)
+            }
+            guard size == entry.byteCount, Data(hash.finalize()) == entry.sha256,
+                  try TransferFileSignature(handle.fileDescriptor) == before else { throw TransferError.integrityFailure }
+        }
+    }
     /// Closing the owner preserves acknowledged blocks for a later authorized
     /// session. Explicit removal uses a tombstone so restart never loads half a
     /// deleted job. No pasteboard URLs have been published by this store.
-    public func remove(_ transferID: UUID) throws {
+    public func remove(_ transferID: UUID, allowMaterialized: Bool = false) throws {
         try live(); guard let job = jobs[transferID] else { throw TransferError.missingTransfer }
+        guard job.protections.isEmpty, !job.materialized || allowMaterialized else { throw TransferError.inUse }
         let tombstone = ".\(transferID).deleting"
         job.closeLog()
         var renamed = false
@@ -160,7 +278,8 @@ public actor TransferReceiveStore {
             try root.move(transferID.uuidString, to: root, name: tombstone); renamed = true
             jobs.removeValue(forKey: transferID)
             try root.synchronize()
-            try root.removeFlatDirectory(tombstone, maximumFiles: TransferManifest.maximumEntries + 132)
+            var budget = TransferManifest.maximumEntries * 3 + 256
+            try root.removeTree(tombstone, remaining: &budget)
             try root.synchronize()
         } catch {
             if renamed { stopAfterUncertainCommit() }
@@ -182,10 +301,14 @@ public actor TransferReceiveStore {
         name.hasPrefix(".") && name.hasSuffix(suffix) && UUID(uuidString: String(name.dropFirst().dropLast(suffix.count))) != nil
     }
     private static func load(manifest: TransferManifest, directory: TransferDirectory) throws -> ReceiveJob {
-        let expected = Set(manifest.entries.indices.filter { manifest.entries[$0].kind == .file }.map { "\($0).part" } + ["manifest.json","chunks.log","failure.json"])
+        let expected = Set(manifest.entries.indices.filter { manifest.entries[$0].kind == .file }.map { "\($0).part" } + ["manifest.json","chunks.log","failure.json","files","references.json"])
         let existing = try directory.names(limit: TransferManifest.maximumEntries + 132)
         for name in existing {
             if ownedTemporary(name, suffix: ".atomic") { try directory.removeFile(name) }
+            else if ownedTemporary(name, suffix: ".materializing") {
+                var budget = TransferManifest.maximumEntries + 1
+                try directory.removeTree(name, remaining: &budget)
+            }
             else { guard expected.contains(name) else { throw TransferError.unsafeFile } }
         }
         let log = try directory.openMutableFile("chunks.log")
@@ -213,6 +336,12 @@ public actor TransferReceiveStore {
             }
             try directory.synchronize()
             let job = try ReceiveJob(manifest: manifest, source: source, directory: directory, log: log)
+            job.materialized = existing.contains("files")
+            if existing.contains("references.json") {
+                let references = try JSONDecoder().decode([UUID].self, from: directory.read("references.json", maximum: 4096))
+                guard references.count <= 32, Set(references).count == references.count else { throw TransferError.integrityFailure }
+                job.protections = Set(references)
+            }
             if let data = try? directory.read("failure.json", maximum: 4096),
                let failure = try? JSONDecoder().decode(ReceiveFailure.self, from: data) { job.lastFailure = String(failure.code.prefix(1024)) }
             let maximumRecords = job.progress.values.reduce(1024) { $0 + $1.count }
@@ -294,6 +423,8 @@ private final class ReceiveJob {
     let progress: [Int: ReceiveFileProgress]
     var log: FileHandle?
     var blocked = false
+    var materialized = false
+    var protections: Set<UUID> = []
     var lastFailure: String?
     init(manifest: TransferManifest, source: DeviceID, directory: TransferDirectory, log: FileHandle) throws {
         self.manifest = manifest; self.source = source; self.directory = directory; self.log = log
@@ -308,11 +439,13 @@ private final class ReceiveJob {
     func authorize(source: DeviceID, hash: Data) throws {
         guard source == self.source, hash == manifest.sha256 else { throw TransferError.bindingMismatch }
     }
+    var storageBytes: UInt64 { manifest.totalBytes * (materialized ? 2 : 1) }
     var status: TransferReceiveStatus {
         TransferReceiveStatus(transferID: manifest.transferID, source: source, manifestHash: manifest.sha256,
                               phase: blocked ? .failed : progress.values.allSatisfy(\.verified) ? .verified : .receiving,
                               receivedBytes: progress.values.reduce(0) { $0 + $1.bytes }, totalBytes: manifest.totalBytes,
-                              receivedChunks: progress.values.reduce(0) { $0 + $1.received }, totalChunks: progress.values.reduce(0) { $0 + $1.count }, lastFailure: lastFailure)
+                              receivedChunks: progress.values.reduce(0) { $0 + $1.received }, totalChunks: progress.values.reduce(0) { $0 + $1.count }, lastFailure: lastFailure,
+                              materialized: materialized, protectedReferences: protections.count)
     }
     func closeLog() { try? log?.close(); log = nil }
     func remember(_ error: any Error) {
