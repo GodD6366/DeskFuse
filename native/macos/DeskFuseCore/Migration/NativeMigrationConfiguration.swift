@@ -39,15 +39,21 @@ public struct NativeMigrationIdentity: Codable, Sendable {
     }
 }
 
-/// A v1 settings export produced from the `settings` table.  The export keeps
-/// the original key and value so the pure converter can reject unknown fields
-/// instead of silently inventing a schema.
+/// Explicit JSON export or stopped SQLite database containing the v1 settings
+/// table. Both retain the original key/value for the pure converter.
 public struct NativeMigrationSettingsInput: Codable, Sendable {
     /// Relative to `roots.source`, or an absolute path below that root.
-    public let export: String
+    public let export: String?
+    public let database: String?
+    public let keys: [String]?
 
     public init(export: String) {
         self.export = export
+        self.database = nil; self.keys = nil
+    }
+
+    public init(database: String, keys: [String]? = nil) {
+        self.export = nil; self.database = database; self.keys = keys
     }
 }
 
@@ -311,24 +317,36 @@ public struct NativeMigrationPlanner: Sendable {
         }
 
         if let settings = configuration.settings {
-            let sourceURL = try sourceURL(settings.export, sourceRoot: paths.sourceRoot)
+            guard (settings.export == nil) != (settings.database == nil),
+                  settings.database != nil || settings.keys == nil else {
+                throw MigrationError.invalidArgument("settings must choose exactly one of export or database; keys only applies to database")
+            }
+            let sourceURL = try sourceURL(settings.export ?? settings.database ?? "", sourceRoot: paths.sourceRoot)
             let entry = try MigrationSourceEntry(
-                id: try MigrationArtifactID("settings-export"),
+                id: try MigrationArtifactID(settings.database == nil ? "settings-export" : "settings-database"),
                 sourceURL: sourceURL,
-                kind: .file,
+                kind: settings.database == nil ? .file : .sqliteDatabase,
                 role: .userConfig
             )
             let pinnedSource = try pinnedEntry(entry, paths: paths, limits: treeLimits)
             let canonical = try paths.canonicalSourceEntry(pinnedSource)
-            let data = try readSourceFile(canonical)
-            let built = try buildSettings(
-                data: data,
-                entry: pinnedSource,
-                identity: identity,
-                startIndex: items.count
-            )
+            let data: Data
+            if settings.database != nil {
+                let keys = settings.keys ?? Self.databaseSettingsKeys
+                guard !keys.isEmpty, keys.count <= 512, Set(keys).count == keys.count,
+                      keys.allSatisfy({ Self.knownSettingsKeys[$0] != nil }) else {
+                    throw MigrationError.invalidArgument("settings.keys must be unique, supported v1 settings keys")
+                }
+                data = try LegacySettingsDatabaseReader().read(database: canonical, root: paths.resolvedSourceRoot, keys: keys, selectWorkflowByPrecedence: settings.keys == nil)
+            } else { data = try readSourceFile(canonical) }
+            let built = try buildSettings(data: data, entry: pinnedSource, identity: identity, startIndex: items.count)
             manifestEntries.append(pinnedSource)
-            items.append(built.item)
+            if settings.database != nil {
+                items.append(try MigrationPlanItem(sourceID: built.item.sourceID,
+                    disposition: built.item.disposition, activation: built.item.activation, outputs: built.item.outputs,
+                    issues: built.item.issues + [MigrationConversionIssue(field: "settings.database", severity: .note,
+                        reason: "only selected supported settings are converted; every other database row remains in the protected full database backup; default workflow selection follows v1 precedence")]))
+            } else { items.append(built.item) }
             conversionInputs["settings"] = built.reportSHA256
         }
 
@@ -354,8 +372,27 @@ public struct NativeMigrationPlanner: Sendable {
                 )
             )
             cleanupActions.append(conversion.cleanup)
-            manifestEntries.append(contentsOf: conversion.sourceEntries)
-            items.append(contentsOf: conversion.planItems)
+            for entry in conversion.sourceEntries {
+                guard let item = conversion.planItems.first(where: { $0.sourceID == entry.id }) else {
+                    throw MigrationError.invalidArgument("history conversion omitted source item")
+                }
+                if let index = manifestEntries.firstIndex(where: { $0.sourceURL.standardizedFileURL.path == entry.sourceURL.standardizedFileURL.path }) {
+                    let previous = manifestEntries[index]
+                    guard previous.id.rawValue == "settings-database", entry.kind == .sqliteDatabase,
+                          previous.expectedSHA256 == entry.expectedSHA256,
+                          let itemIndex = items.firstIndex(where: { $0.sourceID == previous.id }) else {
+                        throw MigrationError.sourceChanged("shared settings/history database changed or overlaps another artifact")
+                    }
+                    let settingsItem = items.remove(at: itemIndex)
+                    manifestEntries[index] = entry
+                    items.append(try MigrationPlanItem(sourceID: entry.id, disposition: .convertToV2,
+                        activation: item.activation,
+                        outputs: item.outputs + settingsItem.outputs,
+                        issues: item.issues + settingsItem.issues))
+                } else {
+                    manifestEntries.append(entry); items.append(item)
+                }
+            }
             conversionInputs["history-report"] = MigrationHash.sha256Hex(conversion.reportJSON)
             conversionInputs["history-sidecar"] = MigrationHash.sha256Hex(conversion.sidecarJSON)
             conversionInputs["history-status"] = conversion.status
@@ -699,6 +736,13 @@ public struct NativeMigrationPlanner: Sendable {
         )
     }
 
+    // Actual v1 store keys, matching the current Rust store read paths.
+    private static let databaseSettingsKeys = [
+        "file_transfer_policy_v1", "workflows_v2", "image_workflows_v1", "workflows_v1",
+        "mouse_settings_v1", "session_policy_v1", "workflow_catalog_v2",
+        "input_sharing_v1", "input_sharing_scenes_v1", "clipboard_enabled", "debug_logging",
+    ]
+
     private static let knownSettingsKeys: [String: (
         artifact: LegacyConfigArtifact, workflowSource: LegacyWorkflowSource?
     )] = [
@@ -708,11 +752,11 @@ public struct NativeMigrationPlanner: Sendable {
         "workflows_v1": (.workflows, .workflowsV1),
         "workflow_catalog_v2": (.workflowCatalog, nil),
         "mouse_settings_v1": (.mouseSettings, nil),
+        "session_policy_v1": (.sessionPolicy, nil),
         "input_sharing_v1": (.inputSharingSettings, nil),
         "input_sharing_scenes_v1": (.inputSharingScenes, nil),
         "clipboard_enabled": (.clipboardSettings, nil),
         "debug_logging": (.clipboardSettings, nil),
-        "session_policy_v1": (.sessionPolicy, nil),
     ]
 
     private func buildSingleConversion(
@@ -1053,7 +1097,7 @@ public struct NativeMigrationPlanner: Sendable {
             }
         }
         if let settings = try object(root["settings"], path: "$.settings") {
-            try rejectUnknown(settings, path: "$.settings", allowed: ["export"])
+            try rejectUnknown(settings, path: "$.settings", allowed: ["export", "database", "keys"])
         }
         if let history = try object(root["history"], path: "$.history") {
             try rejectUnknown(history, path: "$.history", allowed: [
