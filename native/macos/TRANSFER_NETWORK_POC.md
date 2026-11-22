@@ -35,3 +35,5 @@ Phase0A 功能实现；按用户要求先补齐一期、最后集中测试。本
 `TransferDirectory.requireAvailable`以fstatfs查询已打开的实际卷；发送快照按文件预检，接收admit考虑已有未写字节/44B块日志，append再次检查，物化考虑另一份内容及目录开销。保留64MiB余量，不足提示释放空间再继续。这是预检，不是OS分配/预留，也未完成历史+源+接收的全App统一配额。
 
 仅构建原生App，不运行功能/负载/磁盘满测试；流水正确性、取消竞态和吞吐留待集中测试。
+
+> 2026-11-22：接收端已改为最多两个独立 request/reader 文件通道（每路 4 块），可靠状态与 bulk 数据分队列，详见 [PARALLEL_TRANSFER_IMPLEMENTATION.md](../../docs/v2-native/PARALLEL_TRANSFER_IMPLEMENTATION.md)。本文“单任务串行块/单 FIFO”描述已被替代。
