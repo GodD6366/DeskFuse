@@ -298,23 +298,15 @@ public struct LegacyHistoryConverter {
     }
 
     private static func output(id: String, path: String, file: URL) throws -> MigrationOutput {
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        guard attributes[.type] as? FileAttributeType == .typeRegular,
-              let size = (attributes[.size] as? NSNumber)?.intValue, size >= 0 else {
-            throw MigrationError.verificationFailed("v2 history output is not a regular file: \(file.path)")
-        }
-        let data: Data
-        if size == 0 { data = Data() }
-        else { data = try Data(contentsOf: file, options: .mappedIfSafe) }
-        guard data.count == size else {
-            throw MigrationError.verificationFailed("v2 history output changed while being mapped")
-        }
+        let digest = try MigrationTree.digest(url: file, kind: .file, privateOnly: true)
         return try MigrationOutput(
             id: try MigrationArtifactID(id),
             relativePath: try MigrationRelativePath(path),
-            content: .convertedData(data),
+            content: .convertedFile(try MigrationConvertedFile(
+                url: file, sha256: digest.sha256, byteCount: digest.byteCount
+            )),
             finalMode: 0o600,
-            expectedSHA256: MigrationHash.sha256Hex(data)
+            expectedSHA256: digest.sha256
         )
     }
 

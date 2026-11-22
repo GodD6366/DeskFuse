@@ -116,7 +116,8 @@ public struct NativeMigrationPlanBundle: Sendable {
 
         let root = try MigrationPrivateDirectory.openOrCreate(resolvedBundle)
         defer { root.close() }
-        if try root.exists("plan.json") {
+        let hasExistingPlan = try root.exists("plan.json")
+        if hasExistingPlan {
             let existing = try readDocument(root)
             guard existing.document.inputFingerprint == build.inputFingerprint else {
                 throw MigrationError.invalidArgument(
@@ -139,6 +140,9 @@ public struct NativeMigrationPlanBundle: Sendable {
 
         let objects = try root.migrationChild("objects", create: true)
         defer { objects.close() }
+        if !hasExistingPlan {
+            try removeStaleObjectTemporaries(objects)
+        }
         var itemDescriptors: [Item] = []
         for item in build.plan.items {
             var outputs: [OutputDescriptor] = []
@@ -153,18 +157,14 @@ public struct NativeMigrationPlanBundle: Sendable {
                         )
                     }
                     let name = "\(sha256).bin"
-                    if try objects.exists(name) {
-                        let existing = try readObject(
-                            objects, name: name, sha256: sha256, byteCount: UInt64(data.count)
-                        )
-                        guard existing == data else {
-                            throw MigrationError.verificationFailed(
-                                "plan object \(name) already exists with different bytes"
-                            )
-                        }
-                    } else {
-                        try objects.write(name, data: data)
-                    }
+                    try storeObject(
+                        data: data,
+                        name: name,
+                        sha256: sha256,
+                        byteCount: UInt64(data.count),
+                        objects: objects,
+                        allowRepair: !hasExistingPlan
+                    )
                     outputs.append(OutputDescriptor(
                         id: output.id,
                         relativePath: output.relativePath,
@@ -172,6 +172,30 @@ public struct NativeMigrationPlanBundle: Sendable {
                         expectedSHA256: sha256,
                         content: .data(
                             object: name, sha256: sha256, byteCount: UInt64(data.count)
+                        )
+                    ))
+                case .convertedFile(let file):
+                    if let expected = output.expectedSHA256,
+                       expected.caseInsensitiveCompare(file.sha256) != .orderedSame {
+                        throw MigrationError.verificationFailed(
+                            "planned output bytes changed before the plan bundle was written: \(output.id.rawValue)"
+                        )
+                    }
+                    let name = "\(file.sha256).bin"
+                    try storeObject(
+                        file: file,
+                        name: name,
+                        objects: objects,
+                        allowRepair: !hasExistingPlan,
+                        outputID: output.id
+                    )
+                    outputs.append(OutputDescriptor(
+                        id: output.id,
+                        relativePath: output.relativePath,
+                        finalMode: output.finalMode,
+                        expectedSHA256: file.sha256,
+                        content: .data(
+                            object: name, sha256: file.sha256, byteCount: file.byteCount
                         )
                     ))
                 case .sourceObject(let source):
@@ -233,11 +257,14 @@ public struct NativeMigrationPlanBundle: Sendable {
         }
         try root.atomicWrite("configuration.json", data: build.configurationJSON)
         try root.atomicWrite("report.json", data: build.reportJSON)
+        // Objects must be durable before plan.json can reference them.
+        try objects.synchronize()
         try root.atomicWrite("plan.json", data: documentData)
     }
 
     public static func load(from bundleURL: URL) throws -> NativeMigrationLoadedPlan {
-        let root = try MigrationPrivateDirectory.openExisting(bundleURL)
+        let canonicalBundle = try MigrationPaths.canonicalExisting(bundleURL)
+        let root = try MigrationPrivateDirectory.openExisting(canonicalBundle)
         defer { root.close() }
         let loaded = try readDocument(root)
         let document = loaded.document
@@ -253,10 +280,16 @@ public struct NativeMigrationPlanBundle: Sendable {
                 let content: MigrationOutputContent
                 switch output.content {
                 case .data(let object, let sha256, let byteCount):
-                    let data = try readObject(
+                    try verifyObject(
                         objects, name: object, sha256: sha256, byteCount: byteCount
                     )
-                    content = .convertedData(data)
+                    content = .convertedFile(try MigrationConvertedFile(
+                        url: canonicalBundle
+                            .appendingPathComponent("objects", isDirectory: true)
+                            .appendingPathComponent(object, isDirectory: false),
+                        sha256: sha256,
+                        byteCount: byteCount
+                    ))
                 case .source(let source):
                     content = .sourceObject(source)
                 }
@@ -489,26 +522,126 @@ public struct NativeMigrationPlanBundle: Sendable {
         return paths
     }
 
-    private static func readObject(
+    private static func verifyObject(
         _ objects: TransferDirectory,
         name: String,
         sha256: String,
         byteCount: UInt64
-    ) throws -> Data {
+    ) throws {
         guard isObjectName(name) else {
             throw MigrationError.invalidPath(name)
         }
-        guard byteCount < UInt64(Int.max) else {
-            throw MigrationError.invalidArgument("plan object is too large to load")
-        }
-        let data = try objects.read(name, maximum: Int(byteCount))
-        guard UInt64(data.count) == byteCount,
-              MigrationHash.sha256Hex(data).caseInsensitiveCompare(sha256) == .orderedSame else {
+        let digest = try MigrationTree.digest(
+            at: objects, name: name, kind: .file, privateOnly: true
+        )
+        guard digest.byteCount == byteCount,
+              digest.sha256.caseInsensitiveCompare(sha256) == .orderedSame else {
             throw MigrationError.verificationFailed(
                 "plan object \(name) does not match its plan fingerprint"
             )
         }
-        return data
+    }
+
+    /// Writes a converted file through an unreferenced temporary name and only
+    /// renames it into `objects/` after the streamed copy matches the plan
+    /// digest.  A crash during `plan` therefore leaves an unreferenced temp
+    /// file instead of a partial object that plan.json could name.
+    private static func storeObject(
+        file: MigrationConvertedFile,
+        name: String,
+        objects: TransferDirectory,
+        allowRepair: Bool,
+        outputID: MigrationArtifactID
+    ) throws {
+        if try objects.exists(name) {
+            do {
+                try verifyObject(
+                    objects, name: name, sha256: file.sha256, byteCount: file.byteCount
+                )
+                return
+            } catch {
+                guard allowRepair else { throw error }
+                try objects.removeFile(name)
+            }
+        }
+        let temporary = ".\(UUID().uuidString).object"
+        do {
+            let opened = try file.openVerified()
+            defer { close(opened.fd) }
+            let copied = try MigrationTree.copyVerifiedFile(
+                descriptor: opened.fd,
+                signature: opened.signature,
+                sourcePath: file.url.path,
+                into: objects,
+                name: temporary,
+                fileMode: 0o600
+            )
+            guard copied.sha256.caseInsensitiveCompare(file.sha256) == .orderedSame,
+                  copied.byteCount == file.byteCount else {
+                throw MigrationError.verificationFailed(
+                    "planned converted file changed while the plan bundle was written: \(outputID.rawValue)"
+                )
+            }
+            if try objects.exists(name) {
+                try verifyObject(
+                    objects, name: name, sha256: file.sha256, byteCount: file.byteCount
+                )
+                try objects.removeFile(temporary)
+            } else {
+                try objects.move(temporary, to: objects, name: name)
+            }
+        } catch {
+            try? objects.removeFile(temporary)
+            throw error
+        }
+    }
+
+    private static func storeObject(
+        data: Data,
+        name: String,
+        sha256: String,
+        byteCount: UInt64,
+        objects: TransferDirectory,
+        allowRepair: Bool
+    ) throws {
+        if try objects.exists(name) {
+            do {
+                try verifyObject(
+                    objects, name: name, sha256: sha256, byteCount: byteCount
+                )
+                return
+            } catch {
+                guard allowRepair else { throw error }
+                try objects.removeFile(name)
+            }
+        }
+        let temporary = ".\(UUID().uuidString).object"
+        do {
+            try objects.write(temporary, data: data)
+            if try objects.exists(name) {
+                try verifyObject(
+                    objects, name: name, sha256: sha256, byteCount: byteCount
+                )
+                try objects.removeFile(temporary)
+            } else {
+                try objects.move(temporary, to: objects, name: name)
+            }
+        } catch {
+            try? objects.removeFile(temporary)
+            throw error
+        }
+    }
+
+    /// A crash before plan.json was written can leave an unreferenced temp
+    /// object.  Remove only our own temp naming; final objects are verified
+    /// and repaired separately.
+    private static func removeStaleObjectTemporaries(
+        _ objects: TransferDirectory
+    ) throws {
+        for name in try objects.names(limit: 500_000)
+        where name.hasPrefix(".") && name.hasSuffix(".object") {
+            try objects.removeFile(name)
+        }
     }
 
     private static func isObjectName(_ name: String) -> Bool {

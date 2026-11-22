@@ -166,6 +166,14 @@ public struct NativeMigrationArtifactInput: Codable, Sendable {
 
 public struct NativeMigrationConfiguration: Codable, Sendable {
     public static let currentSchema = 1
+    public static let maximumConfigurationBytes = 16 * 1024 * 1024
+    public static let maximumSourceFileBytes = 64 * 1024 * 1024
+
+    /// Reads a CLI configuration through a verified descriptor, enforcing the
+    /// limit before or while bytes are read instead of decoding first.
+    public static func readConfigurationFile(at url: URL) throws -> Data {
+        try MigrationFS.readFile(url, maximum: maximumConfigurationBytes)
+    }
 
     public let schema: Int
     public let transactionID: String?
@@ -228,7 +236,7 @@ public struct NativeMigrationPlanner: Sendable {
         configurationData: Data,
         conversionWorkRoot: URL? = nil
     ) throws -> NativeMigrationPlanBuild {
-        guard configurationData.count <= 16 * 1024 * 1024 else {
+        guard configurationData.count <= NativeMigrationConfiguration.maximumConfigurationBytes else {
             throw MigrationError.invalidArgument(
                 "migration configuration is larger than 16 MiB"
             )
@@ -932,12 +940,14 @@ public struct NativeMigrationPlanner: Sendable {
             throw MigrationError.symlinkRejected(url.path)
         }
         try MigrationFS.requireRegularFile(info, path: url.path, privateOnly: false)
-        guard info.st_size >= 0, info.st_size <= 64 * 1024 * 1024 else {
+        guard info.st_size >= 0, info.st_size <= NativeMigrationConfiguration.maximumSourceFileBytes else {
             throw MigrationError.invalidArgument(
                 "settings export must be at most 64 MiB: \(url.path)"
             )
         }
-        return try Data(contentsOf: url, options: .mappedIfSafe)
+        return try MigrationFS.readFile(
+            url, maximum: NativeMigrationConfiguration.maximumSourceFileBytes
+        )
     }
 
     private func reportEntry(
@@ -960,6 +970,12 @@ public struct NativeMigrationPlanner: Sendable {
                         path: output.relativePath.rawValue,
                         sha256: output.expectedSHA256 ?? MigrationHash.sha256Hex(data),
                         byteCount: UInt64(data.count)
+                    )
+                case .convertedFile(let file):
+                    return NativeMigrationPlanReport.Output(
+                        path: output.relativePath.rawValue,
+                        sha256: output.expectedSHA256 ?? file.sha256,
+                        byteCount: file.byteCount
                     )
                 case .sourceObject(let source):
                     return NativeMigrationPlanReport.Output(

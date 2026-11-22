@@ -190,8 +190,74 @@ public struct MigrationConversionIssue: Codable, Hashable, Sendable {
     }
 }
 
+/// A converted output that stays on disk.  The descriptor binds the exact byte
+/// count and SHA-256 committed by the plan fingerprint; every consumer opens
+/// the private file with `O_NOFOLLOW` and streams it in bounded chunks instead
+/// of retaining the whole object in memory.
+public struct MigrationConvertedFile: Hashable, Sendable {
+    public let url: URL
+    public let sha256: String
+    public let byteCount: UInt64
+
+    public init(url: URL, sha256: String, byteCount: UInt64) throws {
+        guard url.isFileURL, url.path.hasPrefix("/"), url.path.utf8.count <= 4096 else {
+            throw MigrationError.invalidPath(url.path)
+        }
+        guard MigrationHash.isSHA256Hex(sha256) else {
+            throw MigrationError.invalidArgument(
+                "converted file SHA-256 must be 64 hexadecimal characters"
+            )
+        }
+        self.url = url.standardizedFileURL
+        self.sha256 = sha256.lowercased()
+        self.byteCount = byteCount
+    }
+
+    public var digest: MigrationDigest {
+        .file(sha256: sha256, byteCount: byteCount)
+    }
+
+    /// Rehashes the file without materializing it and compares both the byte
+    /// count and the SHA-256 bound into the plan.
+    func verify() throws {
+        let opened = try openVerified()
+        defer { close(opened.fd) }
+        let actual = try MigrationTree.digestVerifiedFile(
+            descriptor: opened.fd, signature: opened.signature
+        )
+        guard actual.sha256.caseInsensitiveCompare(sha256) == .orderedSame,
+              actual.byteCount == byteCount else {
+            throw MigrationError.verificationFailed(
+                "converted file does not match its plan digest: \(url.path)"
+            )
+        }
+    }
+
+    /// Opens the final component below a private, verified parent directory.
+    func openVerified() throws -> (fd: Int32, signature: MigrationFileSignature) {
+        let parent = try MigrationFS.openPrivateDirectory(url.deletingLastPathComponent())
+        let opened: (fd: Int32, signature: MigrationFileSignature)
+        do {
+            opened = try MigrationFS.openVerifiedFileAt(
+                parent.fd, name: url.lastPathComponent, privateOnly: true
+            )
+        } catch {
+            close(parent.fd)
+            throw error
+        }
+        close(parent.fd)
+        guard opened.signature.size >= 0,
+              UInt64(opened.signature.size) == byteCount else {
+            close(opened.fd)
+            throw MigrationError.sizeMismatch(url.path)
+        }
+        return opened
+    }
+}
+
 public enum MigrationOutputContent: Sendable {
     case convertedData(Data)
+    case convertedFile(MigrationConvertedFile)
     case sourceObject(MigrationArtifactID)
 }
 
@@ -216,6 +282,16 @@ public struct MigrationOutput: Sendable {
         case .convertedData:
             guard finalMode != 0o700 else {
                 throw MigrationError.invalidArgument("converted data cannot use directory mode 0700")
+            }
+        case .convertedFile(let file):
+            guard finalMode != 0o700 else {
+                throw MigrationError.invalidArgument("converted files cannot use directory mode 0700")
+            }
+            if let expectedSHA256,
+               expectedSHA256.caseInsensitiveCompare(file.sha256) != .orderedSame {
+                throw MigrationError.invalidArgument(
+                    "converted file digest does not match expectedSHA256"
+                )
             }
         case .sourceObject:
             break
@@ -392,6 +468,18 @@ public struct MigrationPlan: Sendable {
                 objectName: "payload",
                 digest: .file(sha256: sha256, byteCount: UInt64(data.count))
             )
+        case .convertedFile(let file):
+            if let expected = output.expectedSHA256,
+               expected.caseInsensitiveCompare(file.sha256) != .orderedSame {
+                throw MigrationError.verificationFailed(
+                    "planned converted file no longer matches its expected hash: \(output.id.rawValue)"
+                )
+            }
+            return MigrationOutputObject(
+                kind: .file,
+                objectName: "payload",
+                digest: file.digest
+            )
         case .sourceObject(let id):
             guard let source = sourceManifest.entries.first(where: { $0.id == id }) else {
                 throw MigrationError.invalidArgument("unknown source artifact \(id.rawValue)")
@@ -424,6 +512,8 @@ public struct MigrationPlan: Sendable {
     func outputKind(for output: MigrationOutput) throws -> MigrationArtifactKind {
         switch output.content {
         case .convertedData:
+            return .file
+        case .convertedFile:
             return .file
         case .sourceObject(let id):
             guard let source = sourceManifest.entries.first(where: { $0.id == id }) else {
@@ -470,6 +560,7 @@ public struct MigrationPlan: Sendable {
                     let content: String
                     switch output.content {
                     case .convertedData(let data): content = "data:" + MigrationHash.sha256Hex(data)
+                    case .convertedFile(let file): content = "data:" + file.sha256
                     case .sourceObject(let id): content = "source:" + id.rawValue
                     }
                     return OutputDescriptor(

@@ -218,10 +218,7 @@ private func planCommand(_ arguments: ParsedArguments) throws {
         throw CLIError("plan needs --config <file>")
     }
     let configURL = try absoluteURL(config, label: "--config")
-    let data = try Data(contentsOf: configURL)
-    guard data.count <= 16 * 1024 * 1024 else {
-        throw CLIError("--config must be at most 16 MiB")
-    }
+    let data = try NativeMigrationConfiguration.readConfigurationFile(at: configURL)
     let build = try NativeMigrationPlanner().build(configurationData: data)
     defer { build.cleanup() }
     var bundle: URL?

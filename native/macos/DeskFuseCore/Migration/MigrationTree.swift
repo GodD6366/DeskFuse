@@ -199,6 +199,41 @@ enum MigrationTree {
         }
     }
 
+    /// Hashes an already opened and verified file in bounded chunks.
+    static func digestVerifiedFile(
+        descriptor: Int32,
+        signature: MigrationFileSignature,
+        limits: Limits = Limits()
+    ) throws -> MigrationDigest {
+        let hashed = try hashFile(
+            descriptor: descriptor, signature: signature, limits: limits
+        )
+        return .file(sha256: hashed.sha256, byteCount: hashed.byteCount)
+    }
+
+    /// Streams an already opened and verified file into a private destination.
+    /// The size and metadata are checked again after the copy, so a file that
+    /// changes mid-read is rejected rather than published.
+    static func copyVerifiedFile(
+        descriptor: Int32,
+        signature: MigrationFileSignature,
+        sourcePath: String,
+        into destination: TransferDirectory,
+        name: String,
+        fileMode: mode_t,
+        limits: Limits = Limits()
+    ) throws -> MigrationDigest {
+        try copyFile(
+            sourceDescriptor: descriptor,
+            signature: signature,
+            sourcePath: sourcePath,
+            into: destination,
+            name: name,
+            fileMode: fileMode,
+            limits: limits
+        )
+    }
+
     /// Copies an object out of the protected backup.  Every source lookup is
     /// descriptor-relative, so a manifest object name can only select a direct
     /// child of the already verified backup entry.
