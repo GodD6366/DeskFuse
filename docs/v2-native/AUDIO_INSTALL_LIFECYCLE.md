@@ -177,3 +177,7 @@ staging 和备份都在 root-owned 状态目录下；driver 目录不会跨 volu
 父级静态复核补齐了普通文件与 bundle 一致的隔离替换路径：所有目标先排他 rename 到 staging 后核对 inode/device/owner 与内容摘要，再用 macOS `RENAME_EXCL` 装入新组件；恢复移动也不覆盖后来出现的目标。新增目标同样排他发布。无法放回时保留隔离文件与 journal，拒绝继续覆盖。
 
 每个 Mach-O slice 解析 `LC_BUILD_VERSION` / `LC_VERSION_MIN_MACOSX`，校验 load-command 边界、fat/thin CPU 一致性和实际 deployment target 与主机系统兼容；不能只依赖 Info.plist。journal/receipt 与组件复制在文件同步后追加 `F_FULLFSYNC`，目录 fsync 错误向上传播。这些均只通过语法/静态检查，未运行文件事务、断电注入或系统安装。
+
+## App 管理入口
+
+应用菜单“虚拟麦克风组件…”复用本工具的 status/plan/install/uninstall/rollback/recover，系统写操作经确认、停止本机 runtime、macOS 管理员授权后执行。普通开发 App 不匹配生产 broker requirement 时不提供安装。当前随包脚本需要 `/usr/bin/python3`；真实安装/加载验收未运行。见 [AUDIO_COMPONENTS_APP.md](AUDIO_COMPONENTS_APP.md)。

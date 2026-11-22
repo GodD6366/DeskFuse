@@ -1,6 +1,6 @@
 # DeskFuse v1 → v2 离线迁移 CLI（实现说明）
 
-- **状态**：CLI、计划持久化、真实转换接线和审核后激活已实现；未接入 App、安装器或发布流程（2026-11-22）。
+- **状态**：CLI、计划持久化、真实转换接线、审核后激活和 App 显式迁移入口已实现；未接入安装器或发布流程（2026-11-22）。
 - **范围**：`native/macos/DeskFuseMigrationTool/**`、`DeskFuseCore/Migration/NativeMigrationConfiguration.swift`、`DeskFuseCore/Migration/NativeMigrationPlanBundle.swift`、`DeskFuseCore/Migration/NativeMigrationReviewImporter.swift`、`native/macos/Package.swift` 的本工具 product/target，以及本文档和 `MIGRATION_REVIEW_ACTIVATION.md`。
 - **验证**：只执行 Swift 编译。没有运行测试、PoC、App 或 CLI，没有读取迁移生产数据，没有停止服务、修改权限或发布。
 
@@ -384,3 +384,7 @@ swift build --package-path native/macos \
 ```
 
 结果：干净 scratch 下 `Build complete!`；`NativeMigrationReviewImporter.swift` 和 `main.swift` 没有 `error:` 或 `warning:`，只有 `COpus/vendor/src/opus_decoder.c` 既有的未优化构建 pragma warning。没有运行二进制、测试、CLI、真实 store 或 App。
+
+## App 入口
+
+应用菜单“从旧版迁移…”复用本 CLI 的 Core 服务，创建新 Imported 目标并显式切换，不要求把 App 当前非空目录变成离线事务的空目标。完整的计划/续接/回滚/审核激活/数据切回与限制见 [MIGRATION_APP_IMPLEMENTATION.md](MIGRATION_APP_IMPLEMENTATION.md)。CLI 的任意显式目录能力保持不变。

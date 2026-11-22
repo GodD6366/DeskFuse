@@ -163,7 +163,10 @@ public struct MigrationPaths: Sendable {
         )
     }
 
-    static func canonicalCandidate(_ url: URL) throws -> URL {
+    /// Resolves existing ancestors and rejects a final symlink, for callers
+    /// comparing a plan with their explicitly selected target. Source-relative
+    /// traversal is checked separately by canonicalSourceEntry.
+    public static func canonicalCandidate(_ url: URL) throws -> URL {
         let standardized = url.standardizedFileURL
         guard standardized.path.hasPrefix("/") else { throw MigrationError.invalidPath(url.path) }
         if let info = try MigrationFS.lstat(standardized) {

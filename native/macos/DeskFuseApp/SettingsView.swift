@@ -160,7 +160,7 @@ struct SettingsView: View {
                 else if saved, runtime.preferencesError == nil { Text("设置已保存，容量将在下次启动使用。").font(.callout).foregroundStyle(.secondary) }
                 if let error = runtime.preferencesError { Text(error).foregroundStyle(.orange) }
             }.disabled(!runtime.preferencesLoaded)
-            if !runtime.preferencesLoaded, runtime.startupError != nil {
+            if !runtime.preferencesLoaded, runtime.startupError != nil, runtime.canResetPreferences {
                 Text("设置未能读取。恢复默认设置只重置选项，保留历史、文件和配对记录。").font(.callout)
                 Button("恢复默认设置并重试启动") { runtime.resetPreferencesAndRetry() }.disabled(runtime.preferencesSaving)
                 if let error = runtime.preferencesError { Text(error).foregroundStyle(.orange) }

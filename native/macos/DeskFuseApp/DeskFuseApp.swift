@@ -39,6 +39,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var settingsController: SettingsWindowController?
     private var audioComponentsController: AudioComponentsWindowController?
     private var maintenanceActive = false
+    private var migrationController: MigrationWindowController?
+    private var baseDataDirectory: URL!
     private var workflowsController: WorkflowsWindowController?
     private var historyPanelController: HistoryPanelController?
     private var preferencesObserver: AnyCancellable?
@@ -58,7 +60,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
                 .appendingPathComponent("DeskFuse-v2-Development", isDirectory: true)
             board = .general
         }
-        runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
+        baseDataDirectory = directory
+        let selected: URL
+        var locationFailure: String?
+        do { selected = selfChecking ? directory : try NativeRuntimeLocationStore.load(base: directory) }
+        catch {
+            selected = directory
+            locationFailure = "已选迁移数据目录无法打开，未回退到其他数据：\(error.localizedDescription)。请从“从旧版迁移…”菜单明确切回原生旧目录，或检查所选目录权限。"
+        }
+        runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure)
         WorkflowIntentBridge.shared.attach(runtime)
         installMenus()
         runtime.start()
@@ -123,6 +133,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(capture)
         let componentsMenu = NSMenuItem(title: "虚拟麦克风组件…", action: #selector(showAudioComponents), keyEquivalent: "")
         componentsMenu.target = self; menu.addItem(componentsMenu)
+        let migrationMenu = NSMenuItem(title: "从旧版迁移…", action: #selector(showMigration), keyEquivalent: "")
+        migrationMenu.target = self; menu.addItem(migrationMenu)
         menu.addItem(.separator())
         let feedback = NSMenuItem(title: "反馈问题…", action: #selector(feedback), keyEquivalent: "")
         feedback.target = self
@@ -188,7 +200,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         workflowsController?.present()
     }
     @objc private func showAudioComponents() {
-        guard !maintenanceActive else { return }
+        guard !maintenanceActive, migrationController?.model.busy != true else { return }
         if audioComponentsController == nil {
             let next = AudioComponentsWindowController(begin: { [weak self] in
                 guard let self else { throw CocoaError(.userCancelled) }
@@ -198,6 +210,30 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             audioComponentsController = next
         }
         audioComponentsController?.present()
+    }
+
+    @objc private func showMigration() {
+        guard !maintenanceActive, audioComponentsController?.model.busy != true else { return }
+        if let migrationController { migrationController.present(); return }
+        guard let runtime else { return }
+        Task { @MainActor [weak self] in
+            let identity: String
+            do {
+                if let session = runtime.session { identity = await session.source.fingerprint }
+                else { identity = try await NativeMigrationAppService.localIdentity() }
+            } catch { self?.showHistory(); self?.controller?.model.error = "本机身份未能读取：\(error.localizedDescription)"; return }
+            guard let self, self.runtime === runtime, !self.maintenanceActive else { return }
+            if self.migrationController == nil {
+                let next = MigrationWindowController(base: self.baseDataDirectory, current: runtime.directory, identity: identity,
+                    begin: { [weak self] in
+                        guard let self else { throw CocoaError(.userCancelled) }
+                        try await self.beginLocalMaintenance()
+                    }, end: { [weak self] in self?.endLocalMaintenance() })
+                next.didClose = { [weak self] in self?.migrationController = nil }
+                self.migrationController = next
+            }
+            self.migrationController?.present()
+        }
     }
 
     private func beginLocalMaintenance() async throws {
@@ -214,8 +250,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
 
     private func endLocalMaintenance() {
         guard maintenanceActive else { return }
-        let directory = runtime.directory, board = runtime.board
-        runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
+        let board = runtime.board
+        let selected: URL
+        var locationFailure: String?
+        do { selected = selfChecking ? runtime.directory : try NativeRuntimeLocationStore.load(base: baseDataDirectory) }
+        catch { selected = runtime.directory; locationFailure = "迁移数据选择未能读取：\(error.localizedDescription)" }
+        runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure)
         WorkflowIntentBridge.shared.attach(runtime)
         maintenanceActive = false
         runtime.start()
@@ -234,6 +274,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             }
     }
     private func applyHistoryPanelHotKey(_ preferences: NativePreferences) {
+        guard !maintenanceActive, preferences == runtime.preferences else { return }
         guard preferences.historyPanelHotKeyEnabled else {
             historyPanelHotKey.unregister()
             return
@@ -262,7 +303,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if selfChecking { return .terminateNow }
-        if maintenanceActive || audioComponentsController?.model.busy == true { return .terminateCancel }
+        if maintenanceActive || audioComponentsController?.model.busy == true || migrationController?.model.busy == true { return .terminateCancel }
         Task {
             do {
                 try await runtime.close()
