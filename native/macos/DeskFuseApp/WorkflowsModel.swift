@@ -384,7 +384,10 @@ final class WorkflowsModel: ObservableObject {
         let pasteTarget = definition.steps.last?.kind == .paste
             ? Self.pasteTarget(launch: launchPasteTarget)
             : nil
-        await runtime.beginManualWorkflowRun()
+        guard await runtime.beginManualWorkflowRun() else {
+            error = "已有手动或系统快捷指令任务正在运行，请等待完成后再试。"
+            return
+        }
         defer { runtime.endManualWorkflowRun() }
         running = true
         error = nil

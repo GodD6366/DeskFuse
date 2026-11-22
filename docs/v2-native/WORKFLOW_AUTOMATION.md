@@ -217,9 +217,11 @@ id, enabled, sender_id, target_id, content_type, workflow_id, position
 - `position` 对应本批 `order`，但本批动作是数组，不再只有单个 `workflow_id`。
 - v1 目录中共享规则已被标记为不再执行、展示或新建；本批没有修改迁移逻辑，也没有把 v1 规则自动激活。
 
-## AppIntents 缺口
+## AppIntents 本机入口
 
-本批没有新增 AppIntents adapter。原因是：只声明 `AppIntent` 或 `AppShortcutsProvider` 不足以形成 OS 可发现的注册路径；还需要主 App target 的 intent 元数据、Shortcuts/Spotlight 暴露和实际 `perform()` 接线。当前主 App 明确不在本批改动范围内。若后续要支持系统“快捷指令”触发，应在 App target 增加 provider 并把 `perform()` 桥接到 `NativeWorkflowAutomationController.submitManual`，届时再做实机注册验证。
+2026-11-22 已新增 `native/macos/DeskFuseApp/WorkflowAppIntents.swift` 和 `WorkflowIntentBridge.swift`。工作流 intent 走 `NativeWorkflowSession.run`，规则 intent 走 `NativeWorkflowAutomationController.submitManual`；实体查询和 `perform()` 都只接受本机已启用项。开发 App 构建脚本实际产出 Swift const values 并调用 SDK `appintentsmetadataprocessor`，把 `Metadata.appintents` 放入 bundle 后签名。
+
+构建成功只证明 bundle 元数据包含这两个 intent 和 AppShortcuts；macOS 的 Shortcuts/Spotlight/Siri 注册与外部触发仍需实机验收。细节见 [WORKFLOW_APP_INTENTS.md](WORKFLOW_APP_INTENTS.md)。
 
 ## 编译与静态检查
 
@@ -266,6 +268,6 @@ swift build --package-path "$SNAPSHOT/native/macos" \
 3. v1 `image_workflow_rules` 迁移：本批不读写旧规则，不自动激活。
 4. 真实 Carbon 验收：组合冲突、按住重复、释放丢失、睡眠唤醒、注册/注销循环。
 5. 真实剪贴板验收：大文本、图片、文件集合、快速连续变化、自身发布回声。
-6. AppIntents 注册路径：见上文缺口。
+6. AppIntents OS 注册与实机触发：见 [WORKFLOW_APP_INTENTS.md](WORKFLOW_APP_INTENTS.md)。
 
 主 Agent 审查补充：每个动作执行前和结果发布前重新校验活跃 run 与远端授权有效期；取消后不发布结果，墙钟回退到 issuedAt 之前的授权无效。网络远端触发接线已在 `WORKFLOW_REMOTE_IMPLEMENTATION.md` 中补齐，但尚未完成双机实机验收，不据此宣称跨机触发已验证。

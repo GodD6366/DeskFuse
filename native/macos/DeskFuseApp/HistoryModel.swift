@@ -578,9 +578,12 @@ final class AppRuntime: ObservableObject {
     /// A person-initiated run takes ownership of the single run slot. An
     /// automatic run is cancelled explicitly so it can never look like the
     /// manual run cancelled itself.
-    func beginManualWorkflowRun() async {
+    func beginManualWorkflowRun() async -> Bool {
+        guard !stopping, !manualWorkflowRunActive else { return false }
         manualWorkflowRunActive = true
         if let automation { await automation.cancelActive() }
+        guard !stopping else { manualWorkflowRunActive = false; return false }
+        return true
     }
 
     func endManualWorkflowRun() {

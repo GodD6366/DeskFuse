@@ -57,6 +57,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             board = .general
         }
         runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
+        WorkflowIntentBridge.shared.attach(runtime)
         installMenus()
         runtime.start()
         observeHistoryPanelPreferences()
