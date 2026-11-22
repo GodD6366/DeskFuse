@@ -84,7 +84,7 @@ trim 只按 `last_used` 从旧到新选择未保护历史。若剩余全部受�
 
 - `HistorySQLite` 设置 `journal_size_limit=16 MiB` 和 `wal_autocheckpoint=256` 页。
 - 写入提交后执行 PASSIVE checkpoint；维护/关闭使用 TRUNCATE。
-- 新库在 schema 创建前启用 `auto_vacuum=INCREMENTAL`；旧库尝试一次性 `VACUUM` 迁移到 incremental。该迁移失败不会丢弃数据，也不会在每次维护自动重试；预算仍按物理上限拒绝写入，直到重新打开并成功迁移或手动清理。
+- 新库在 schema 创建前启用 `auto_vacuum=INCREMENTAL`；旧库保留既有模式。普通打开不再执行全库 `VACUUM`，避免在预算准入前申请另一份库大小的瞬时空间；旧库无法回收的空闲页仍计预算，空间不足时拒绝写入。
 - `collect(maximumEntries:)` 默认最多删除 512 条，`pruneHistory` 保持默认 200 条上限；`incremental_vacuum` 每次最多 2048/4096 页。
 
 ## 可观察性
@@ -104,7 +104,7 @@ trim 只按 `last_used` 从旧到新选择未保护历史。若剩余全部受�
 - `blobs/` 是扁平目录；不递归、不跟随 symlink。
 - 预算只覆盖 DeskFuse 历史目录内的文件，不是 APFS 配额、磁盘总空间或其它应用/快照的占用。
 - 固定 256 MiB headroom 是保守默认值；大量高压缩文本或极大列表可能更早触发拒绝。需要更大索引空间时应显式传 `HistoryDiskBudget`。
-- 一次性旧库 `VACUUM` 可能需要额外瞬时空间；失败会保留原库并让预算继续拒绝超额写入。
+- 旧库若未启用 incremental auto-vacuum，删除后物理数据库不一定缩小；其空闲页继续计预算，不自动重写生产库。
 
 ## 验证范围
 
