@@ -6,18 +6,27 @@ public enum ClipboardCaptureError: String, Error, Sendable {
     case empty, sensitive, ownPublication, multipleItems, fileTransferRequired, unsupported, changedDuringRead, tooLarge, timeout
 }
 
+public enum ClipboardCaptureMode: String, Codable, Sendable {
+    case history
+    case workflow
+}
+
 /// Versioned contract shared by the app and the disposable clipboard capture
 /// worker. The worker only receives a pasteboard name, an optional expected
 /// generation, a byte budget, a hard deadline and one private temporary
 /// directory. It never receives identity, permissions, network addresses,
-/// history database paths or caller file paths, and it never resolves file URLs.
+/// history database paths or caller file paths. Workflow mode returns a bounded
+/// list of file URLs without reading the files they point at.
 public enum ClipboardCaptureWire {
-    public static let version = 1
+    public static let version = 2
     public static let maximumRequestBytes = 8 * 1024
     public static let maximumReplyBytes = 256 * 1024
     public static let maximumPasteboardNameBytes = 1024
     public static let maximumTemporaryPathBytes = 3072
     public static let maximumFormats = 32
+    public static let maximumFileURLEntries = 4096
+    public static let maximumFileURLBytes = 8 * 1024
+    public static let maximumFileURLListBytes = 4 * 1024 * 1024
     public static let minimumDeadlineMilliseconds = 250
     public static let maximumDeadlineMilliseconds = 60_000
     public static let originType = "cc.godd.deskfuse.origin"
@@ -40,15 +49,20 @@ public enum ClipboardCaptureWire {
         public var maximumBytes: Int
         public var deadlineMilliseconds: Int
         public var temporaryDirectory: String
+        public var mode: ClipboardCaptureMode
+        public var allowOwnPublication: Bool
 
         public init(pasteboardName: String, expectedChangeCount: Int?, maximumBytes: Int,
-                    deadlineMilliseconds: Int, temporaryDirectory: String) {
+                    deadlineMilliseconds: Int, temporaryDirectory: String,
+                    mode: ClipboardCaptureMode = .history, allowOwnPublication: Bool = false) {
             version = ClipboardCaptureWire.version
             self.pasteboardName = pasteboardName
             self.expectedChangeCount = expectedChangeCount
             self.maximumBytes = maximumBytes
             self.deadlineMilliseconds = deadlineMilliseconds
             self.temporaryDirectory = temporaryDirectory
+            self.mode = mode
+            self.allowOwnPublication = allowOwnPublication
         }
     }
 
@@ -69,21 +83,50 @@ public enum ClipboardCaptureWire {
         }
     }
 
+    /// A bounded JSON string array written by the worker. The parent validates
+    /// path, length, owner, link count, size and SHA-256 before decoding it, so
+    /// a file URL list is never trusted from the reply alone.
+    public struct FileList: Codable, Sendable {
+        public var count: Int
+        public var byteCount: Int
+        public var sha256: String
+        public var file: String
+
+        public init(count: Int, byteCount: Int, sha256: String, file: String) {
+            self.count = count
+            self.byteCount = byteCount
+            self.sha256 = sha256
+            self.file = file
+        }
+    }
+
     public struct Reply: Codable, Sendable {
         public var version: Int
+        public var mode: ClipboardCaptureMode
         public var changeCount: Int
         public var error: String?
         public var formats: [Format]
+        public var fileURLs: FileList?
+        public var fileByteCount: Int?
+        public var isOwnPublication: Bool
 
-        public init(version: Int = ClipboardCaptureWire.version, changeCount: Int, error: String?, formats: [Format]) {
+        public init(version: Int = ClipboardCaptureWire.version, mode: ClipboardCaptureMode = .history,
+                    changeCount: Int, error: String?, formats: [Format],
+                    fileURLs: FileList? = nil, fileByteCount: Int? = nil,
+                    isOwnPublication: Bool = false) {
             self.version = version
+            self.mode = mode
             self.changeCount = changeCount
             self.error = error
             self.formats = formats
+            self.fileURLs = fileURLs
+            self.fileByteCount = fileByteCount
+            self.isOwnPublication = isOwnPublication
         }
 
-        public static func failure(_ code: ErrorCode, changeCount: Int = 0) -> Reply {
-            Reply(changeCount: changeCount, error: code.rawValue, formats: [])
+        public static func failure(_ code: ErrorCode, changeCount: Int = 0,
+                                   mode: ClipboardCaptureMode = .history) -> Reply {
+            Reply(mode: mode, changeCount: changeCount, error: code.rawValue, formats: [])
         }
     }
 
@@ -122,6 +165,12 @@ public enum ClipboardCaptureWire {
         let digits = name.dropFirst("payload-".count).dropLast(".bin".count)
         guard !digits.isEmpty, digits.count <= 2 else { return false }
         return digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    public static let fileListName = "payload-file-urls.json"
+
+    public static func isFileListName(_ name: String) -> Bool {
+        name == fileListName
     }
 
     private static func nibble(_ scalar: UInt8) -> UInt8? {

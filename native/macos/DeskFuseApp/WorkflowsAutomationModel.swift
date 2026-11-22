@@ -38,9 +38,9 @@ final class WorkflowAutomationBridge {
 
     func hooks() -> NativeWorkflowAutomationHooks {
         NativeWorkflowAutomationHooks(
-            prepareInput: { [weak self] activation in
+            prepareInput: { [weak self] activation, triggerTarget in
                 guard let self else { throw NativeWorkflowAutomationError.closed }
-                return try await self.prepareInput(activation)
+                return try await self.prepareInput(activation, triggerTarget: triggerTarget)
             },
             run: { [weak self] request in
                 guard let self else { throw NativeWorkflowAutomationError.closed }
@@ -59,136 +59,86 @@ final class WorkflowAutomationBridge {
             },
             frontmostBundleID: {
                 NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            },
+            capturePasteTarget: {
+                NativeWorkflowPasteController.captureFrontmost()
             }
         )
     }
 
     private func prepareInput(
-        _ activation: WorkflowAutomationActivation
+        _ activation: WorkflowAutomationActivation,
+        triggerTarget: NativeWorkflowPasteTarget?
     ) async throws -> NativeWorkflowAutomationInput {
         guard let runtime else { throw WorkflowAutomationBridgeError.unavailable }
         guard !runtime.isStopping else { throw NativeWorkflowAutomationError.closed }
-        let board = runtime.board
-        let generation = board.changeCount
-        if let expected = activation.origin.clipboardGeneration,
-           generation != expected {
+        let pasteTarget: NativeWorkflowPasteTarget?
+        if let expected = activation.frontmostBundleID {
+            pasteTarget = triggerTarget?.bundleIdentifier == expected ? triggerTarget : nil
+        } else {
+            pasteTarget = triggerTarget
+        }
+        let allowOwnPublication = activation.origin.kind == .manual
+            || activation.origin.kind == .hotKey
+        let capture: WorkflowClipboardSnapshot
+        do {
+            capture = try await WorkflowClipboardCapture.shared.capture(
+                pasteboardName: runtime.board.name.rawValue,
+                allowOwnPublication: allowOwnPublication,
+                expectedChangeCount: activation.origin.clipboardGeneration
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as ClipboardCaptureWorkerError {
+            throw error
+        } catch {
             throw WorkflowAutomationBridgeError.staleClipboard
         }
-        let pasteTarget = capturePasteTarget(
-            expectedBundleID: activation.frontmostBundleID
+        guard !runtime.isStopping else { throw NativeWorkflowAutomationError.closed }
+        if let generation = activation.origin.clipboardGeneration,
+           generation != capture.generation {
+            throw WorkflowAutomationBridgeError.staleClipboard
+        }
+        guard Self.matches(activation.input, capture.descriptor) else {
+            throw WorkflowAutomationBridgeError.staleClipboard
+        }
+        let materialization = try await WorkflowClipboardCapture.materialize(
+            capture,
+            imageBaseDirectory: runtime.directory.appendingPathComponent(
+                "WorkflowInputs",
+                isDirectory: true
+            )
         )
-        let prepared: NativeWorkflowAutomationInput
-        switch activation.input.contentType {
-        case .text:
-            guard let text = board.string(forType: .string), !text.isEmpty else {
-                throw NativeWorkflowError.emptyClipboard
-            }
-            let data = Data(text.utf8)
-            try verify(activation.input, data: data)
-            guard board.changeCount == generation else {
-                throw NativeWorkflowError.clipboardChanged
-            }
-            prepared = NativeWorkflowAutomationInput(
-                descriptor: activation.input,
-                input: .text(text)
-            )
-        case .files:
-            let urls = (board.readObjects(
-                forClasses: [NSURL.self],
-                options: [.urlReadingFileURLsOnly: true]
-            ) as? [URL]) ?? []
-            guard !urls.isEmpty else { throw NativeWorkflowError.emptyClipboard }
-            let identity = urls
-                .prefix(WorkflowLimits.maximumFileEntries)
-                .map(\.standardizedFileURL.absoluteString)
-                .joined(separator: "\n")
-                .data(using: .utf8) ?? Data()
-            try verifyIdentity(activation.input, data: identity)
-            guard board.changeCount == generation else {
-                throw NativeWorkflowError.clipboardChanged
-            }
-            prepared = NativeWorkflowAutomationInput(
-                descriptor: activation.input,
-                input: .files(urls)
-            )
-        case .image:
-            var temporary: NativeWorkflowTemporaryInput?
-            for type in [NSPasteboard.PasteboardType.png, .tiff] {
-                guard let data = board.data(forType: type) else { continue }
-                guard board.changeCount == generation else {
-                    throw NativeWorkflowError.clipboardChanged
-                }
-                try verify(activation.input, data: data)
-                let input = try await NativeWorkflowClipboardInput.materializeImage(
-                    data,
-                    type: type.rawValue,
-                    baseDirectory: runtime.directory.appendingPathComponent(
-                        "WorkflowInputs",
-                        isDirectory: true
-                    )
-                )
-                temporary = input
-                break
-            }
-            guard let temporary else { throw NativeWorkflowError.emptyClipboard }
-            prepared = NativeWorkflowAutomationInput(
-                descriptor: activation.input,
-                input: .files([temporary.url]),
-                cleanup: { temporary.remove() }
-            )
-        case .any:
-            throw NativeWorkflowError.noInput
+        guard runtime.board.changeCount == capture.generation else {
+            materialization.cleanup()
+            throw WorkflowAutomationBridgeError.staleClipboard
         }
-        guard board.changeCount == generation else {
-            prepared.cleanup()
-            throw NativeWorkflowError.clipboardChanged
-        }
+        let prepared = NativeWorkflowAutomationInput(
+            descriptor: capture.descriptor,
+            input: materialization.input,
+            pasteTarget: pasteTarget,
+            cleanup: { materialization.cleanup() }
+        )
         runtime.rememberAutomationRun(
             runID: activation.runID,
-            generation: generation,
+            generation: capture.generation,
             pasteTarget: pasteTarget
         )
         return prepared
     }
 
-    private func verify(
-        _ descriptor: WorkflowAutomationInput,
-        data: Data
-    ) throws {
-        guard descriptor.byteCount == data.count else {
-            throw WorkflowAutomationBridgeError.staleClipboard
+    private static func matches(
+        _ expected: WorkflowAutomationInput,
+        _ actual: WorkflowAutomationInput
+    ) -> Bool {
+        guard expected.contentType == actual.contentType,
+              expected.byteCount == actual.byteCount else {
+            return false
         }
-        if let digest = descriptor.digest,
-           data.count <= WorkflowAutomationLimits.maximumDigestBytes {
-            guard WorkflowAutomationDigest.sha256Hex(data) == digest else {
-                throw WorkflowAutomationBridgeError.staleClipboard
-            }
+        if let digest = expected.digest {
+            return actual.digest == digest
         }
-    }
-
-    private func verifyIdentity(
-        _ descriptor: WorkflowAutomationInput,
-        data: Data
-    ) throws {
-        guard let digest = descriptor.digest,
-              data.count <= WorkflowAutomationLimits.maximumDigestBytes else {
-            return
-        }
-        guard WorkflowAutomationDigest.sha256Hex(data) == digest else {
-            throw WorkflowAutomationBridgeError.staleClipboard
-        }
-    }
-
-    private func capturePasteTarget(
-        expectedBundleID: String?
-    ) -> NativeWorkflowPasteTarget? {
-        guard let expectedBundleID,
-              let live = NativeWorkflowPasteController.captureFrontmost(),
-              !NativeWorkflowPasteController.isDeskFuse(live),
-              live.bundleIdentifier == expectedBundleID else {
-            return nil
-        }
-        return live
+        return true
     }
 
     private func run(
@@ -220,7 +170,7 @@ final class WorkflowAutomationBridge {
         let publication = try await runtime.publishWorkflowResult(
             result,
             expectedGeneration: generation,
-            pasteTarget: run.pasteTarget
+            pasteTarget: context.pasteTarget ?? run.pasteTarget
         )
         if publication.copied {
             runtime.updateAutomationRun(
@@ -241,10 +191,32 @@ final class WorkflowAutomationBridge {
         }
         return NativeWorkflowAutomationPublication(
             clipboardGeneration: runtime.board.changeCount,
-            contentDigest: runtime.publishedClipboardDigest(),
+            contentDigest: Self.contentDigest(result, files: publication.files),
             files: publication.files,
             copied: true
         )
+    }
+
+    /// Echo fingerprint from the output we just published, not a second
+    /// pasteboard provider read. The generation remains the primary key.
+    private static func contentDigest(
+        _ result: WorkflowExecutionResult,
+        files: [URL]
+    ) -> String? {
+        let data: Data
+        if result.files.isEmpty {
+            data = Data(result.text.utf8)
+        } else {
+            data = files
+                .prefix(WorkflowLimits.maximumFileEntries)
+                .map(\.standardizedFileURL.absoluteString)
+                .joined(separator: "\n")
+                .data(using: .utf8) ?? Data()
+        }
+        guard data.count <= WorkflowAutomationLimits.maximumDigestBytes else {
+            return nil
+        }
+        return WorkflowAutomationDigest.sha256Hex(data)
     }
 
     private func cancelActiveRun() async {

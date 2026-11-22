@@ -41,6 +41,13 @@ public final class NativeWorkflowAutomationController {
         }
     }
 
+    private struct TriggerTarget {
+        let target: NativeWorkflowPasteTarget?
+        var generation: Int? = nil
+        var admittedRuns: Set<UUID>? = nil
+        var finishedRuns: Set<UUID> = []
+    }
+
     private let store: WorkflowAutomationStore
     private let engine: WorkflowAutomationEngine
     private let hooks: NativeWorkflowAutomationHooks
@@ -54,6 +61,7 @@ public final class NativeWorkflowAutomationController {
     private var runTask: Task<Void, Never>?
     private var activityContinuations: [UUID: AsyncStream<WorkflowAutomationActivity>.Continuation] = [:]
     private var pendingManualInputs: [UUID: ManualInputLease] = [:]
+    private var triggerTargets: [UUID: TriggerTarget] = [:]
     private var hotKeyFailures: [NativeWorkflowHotKeyRegistrationFailure] = []
     private var mutationInFlight = false
     private var isClosed = false
@@ -166,8 +174,8 @@ public final class NativeWorkflowAutomationController {
         guard isStarted else { return }
         isStarted = false
         pumpTask?.cancel()
-        clipboardObserver.stop()
         hotKeys.stop()
+        await clipboardObserver.stopAndWait()
         let engineActive = await engine.activeActivation()
         let hadActiveRun = performing || engineActive != nil
         runEpoch &+= 1
@@ -183,6 +191,7 @@ public final class NativeWorkflowAutomationController {
             lease.cancelRemaining()
         }
         pendingManualInputs.removeAll()
+        triggerTargets.removeAll()
         await engine.reset()
         if let pumpTask {
             _ = await pumpTask.result
@@ -400,32 +409,62 @@ public final class NativeWorkflowAutomationController {
     ) async throws -> WorkflowAutomationAdmission {
         guard isStarted else { throw NativeWorkflowAutomationError.notStarted }
         guard !isClosed else { throw NativeWorkflowAutomationError.closed }
+        if input != nil {
+            guard let ruleIDs, ruleIDs.count == 1 else {
+                throw NativeWorkflowAutomationError.unsupportedInputOverride
+            }
+        }
 
+        let lifecycle = lifecycleGeneration
+        let triggerTarget = hooks.capturePasteTarget()
+        let effectiveTriggerTarget = input?.pasteTarget ?? triggerTarget
         let descriptor: WorkflowAutomationInput
+        var clipboardGeneration: Int?
         if let input {
             descriptor = input.descriptor
         } else {
-            descriptor = try currentClipboardSnapshot().input
+            let snapshot = try await currentClipboardSnapshot(allowOwnPublication: true)
+            guard isStarted, !isClosed, lifecycleGeneration == lifecycle else {
+                throw CancellationError()
+            }
+            descriptor = snapshot.input
+            clipboardGeneration = snapshot.generation
         }
 
         let eventID = UUID()
         if let input {
-            guard let ruleIDs, ruleIDs.count == 1 else {
-                throw NativeWorkflowAutomationError.unsupportedInputOverride
-            }
-            pendingManualInputs[eventID] = ManualInputLease(input: input, consumers: 1)
+            let leased = input.pasteTarget == nil
+                ? NativeWorkflowAutomationInput(
+                    descriptor: input.descriptor,
+                    input: input.input,
+                    pasteTarget: triggerTarget,
+                    cleanup: input.cleanup
+                )
+                : input
+            pendingManualInputs[eventID] = ManualInputLease(input: leased, consumers: 1)
+        } else {
+            triggerTargets[eventID] = TriggerTarget(target: triggerTarget, generation: clipboardGeneration)
         }
 
         do {
             let admission = try await engine.submitManual(
                 ruleIDs: ruleIDs,
                 input: descriptor,
-                frontmostBundleID: hooks.frontmostBundleID(),
+                frontmostBundleID: effectiveTriggerTarget?.bundleIdentifier
+                    ?? hooks.frontmostBundleID(),
                 eventID: eventID
             )
+            guard isStarted, !isClosed, lifecycleGeneration == lifecycle else {
+                pendingManualInputs.removeValue(forKey: eventID)?.cancelRemaining()
+                triggerTargets.removeValue(forKey: eventID)
+                throw CancellationError()
+            }
             if admission.activations.isEmpty,
                let lease = pendingManualInputs.removeValue(forKey: eventID) {
                 lease.cancelRemaining()
+            }
+            if admission.activations.isEmpty {
+                triggerTargets.removeValue(forKey: eventID)
             }
             emitAdmission(admission)
             return admission
@@ -433,6 +472,7 @@ public final class NativeWorkflowAutomationController {
             if let lease = pendingManualInputs.removeValue(forKey: eventID) {
                 lease.cancelRemaining()
             }
+            triggerTargets.removeValue(forKey: eventID)
             report(error)
             throw error
         }
@@ -447,19 +487,35 @@ public final class NativeWorkflowAutomationController {
     ) async throws -> WorkflowAutomationAdmission {
         guard isStarted else { throw NativeWorkflowAutomationError.notStarted }
         guard !isClosed else { throw NativeWorkflowAutomationError.closed }
-        let descriptor = try currentClipboardSnapshot().input
+        let lifecycle = lifecycleGeneration
+        let triggerTarget = hooks.capturePasteTarget()
+        let snapshot = try await currentClipboardSnapshot(allowOwnPublication: false)
+        guard isStarted, !isClosed, lifecycleGeneration == lifecycle else {
+            throw CancellationError()
+        }
+        let eventID = UUID()
+        triggerTargets[eventID] = TriggerTarget(target: triggerTarget, generation: snapshot.generation)
         do {
             let admission = try await engine.submitRemote(
                 peerID: peerID,
                 sessionID: sessionID,
                 grantGeneration: grantGeneration,
                 ruleIDs: ruleIDs,
-                input: descriptor,
-                frontmostBundleID: hooks.frontmostBundleID()
+                input: snapshot.input,
+                frontmostBundleID: triggerTarget?.bundleIdentifier ?? hooks.frontmostBundleID(),
+                eventID: eventID
             )
+            guard isStarted, !isClosed, lifecycleGeneration == lifecycle else {
+                triggerTargets.removeValue(forKey: eventID)
+                throw CancellationError()
+            }
+            if admission.activations.isEmpty {
+                triggerTargets.removeValue(forKey: eventID)
+            }
             emitAdmission(admission)
             return admission
         } catch {
+            triggerTargets.removeValue(forKey: eventID)
             report(error)
             throw error
         }
@@ -524,6 +580,7 @@ public final class NativeWorkflowAutomationController {
             return
         }
         performing = true
+        defer { finishTrigger(activation) }
         var actionIndex: Int?
         var outcome: WorkflowAutomationRunOutcome = .failed(
             actionIndex: nil,
@@ -531,6 +588,9 @@ public final class NativeWorkflowAutomationController {
         )
         do {
             let (prepared, lease) = try await materializeInput(for: activation)
+            guard epoch == runEpoch, isStarted, !Task.isCancelled else {
+                throw CancellationError()
+            }
             defer {
                 if let lease {
                     lease.end()
@@ -540,6 +600,9 @@ public final class NativeWorkflowAutomationController {
             }
 
             let definitions = try await hooks.definitions()
+            guard epoch == runEpoch, isStarted, !Task.isCancelled else {
+                throw CancellationError()
+            }
             var byID: [String: WorkflowDefinition] = [:]
             for definition in definitions {
                 byID[definition.id] = definition
@@ -572,6 +635,9 @@ public final class NativeWorkflowAutomationController {
                 )
                 do {
                     try Task.checkCancellation()
+                    guard epoch == runEpoch, isStarted else {
+                        throw CancellationError()
+                    }
                     try await engine.validateExecution(runID: activation.runID)
                     let publication = try await hooks.publish(
                         result,
@@ -582,7 +648,8 @@ public final class NativeWorkflowAutomationController {
                             actionIndex: index,
                             origin: activation.origin,
                             depth: activation.depth,
-                            frontmostBundleID: activation.frontmostBundleID
+                            frontmostBundleID: activation.frontmostBundleID,
+                            pasteTarget: prepared.pasteTarget
                         )
                     )
                     result.lease?.close()
@@ -652,41 +719,88 @@ public final class NativeWorkflowAutomationController {
     // MARK: - Clipboard and hot keys
 
     private func handleClipboard(_ snapshot: NativeWorkflowClipboardObserver.Snapshot) {
-        guard isStarted else { return }
+        guard isStarted, !isClosed else { return }
+        let lifecycle = lifecycleGeneration
+        let eventID = UUID()
+        triggerTargets[eventID] = TriggerTarget(target: snapshot.pasteTarget, generation: snapshot.generation)
         Task { @MainActor [weak self] in
-            guard let self, self.isStarted else { return }
+            guard let self else { return }
+            guard self.isStarted, !self.isClosed,
+                  self.lifecycleGeneration == lifecycle else {
+                self.triggerTargets.removeValue(forKey: eventID)
+                return
+            }
             let causation = await self.engine.causation(
                 forClipboardGeneration: snapshot.generation
             )
+            guard self.isStarted, !self.isClosed,
+                  self.lifecycleGeneration == lifecycle else {
+                self.triggerTargets.removeValue(forKey: eventID)
+                return
+            }
             do {
                 let admission = try await self.engine.submitClipboard(
                     generation: snapshot.generation,
                     input: snapshot.input,
                     frontmostBundleID: snapshot.frontmostBundleID,
+                    eventID: eventID,
                     causedByRunID: causation?.runID,
                     depth: causation.map { $0.depth + 1 } ?? 0
                 )
+                guard self.isStarted, !self.isClosed,
+                      self.lifecycleGeneration == lifecycle else {
+                    self.triggerTargets.removeValue(forKey: eventID)
+                    return
+                }
+                if admission.activations.isEmpty {
+                    self.triggerTargets.removeValue(forKey: eventID)
+                }
                 self.emitAdmission(admission)
             } catch {
+                self.triggerTargets.removeValue(forKey: eventID)
                 self.report(error)
             }
         }
     }
 
     private func handleHotKey(_ bindingID: String) {
-        guard isStarted else { return }
+        guard isStarted, !isClosed else { return }
+        let lifecycle = lifecycleGeneration
+        let triggerTarget = hooks.capturePasteTarget()
+        let frontmost = triggerTarget?.bundleIdentifier ?? hooks.frontmostBundleID()
         Task { @MainActor [weak self] in
-            guard let self, self.isStarted else { return }
+            guard let self, self.isStarted, !self.isClosed,
+                  self.lifecycleGeneration == lifecycle else {
+                return
+            }
+            let eventID = UUID()
             do {
-                let snapshot = try self.currentClipboardSnapshot()
+                let snapshot = try await self.currentClipboardSnapshot(allowOwnPublication: true)
+                guard self.isStarted, !self.isClosed,
+                      self.lifecycleGeneration == lifecycle else {
+                    return
+                }
+                self.triggerTargets[eventID] = TriggerTarget(target: triggerTarget, generation: snapshot.generation)
                 let admission = try await self.engine.submitHotKey(
                     bindingID: bindingID,
                     input: snapshot.input,
-                    frontmostBundleID: snapshot.frontmostBundleID
+                    frontmostBundleID: frontmost,
+                    eventID: eventID
                 )
+                guard self.isStarted, !self.isClosed,
+                      self.lifecycleGeneration == lifecycle else {
+                    self.triggerTargets.removeValue(forKey: eventID)
+                    return
+                }
+                if admission.activations.isEmpty {
+                    self.triggerTargets.removeValue(forKey: eventID)
+                }
                 self.emitAdmission(admission)
             } catch {
-                self.report(error)
+                self.triggerTargets.removeValue(forKey: eventID)
+                if !(error is CancellationError) {
+                    self.report(error)
+                }
             }
         }
     }
@@ -828,9 +942,15 @@ public final class NativeWorkflowAutomationController {
         }
     }
 
-    private func currentClipboardSnapshot() throws -> NativeWorkflowClipboardObserver.Snapshot {
-        guard let snapshot = clipboardObserver.snapshotNow() else {
-            throw NativeWorkflowAutomationError.emptyClipboard
+    private func currentClipboardSnapshot(
+        allowOwnPublication: Bool
+    ) async throws -> NativeWorkflowClipboardObserver.Snapshot {
+        let lifecycle = lifecycleGeneration
+        let snapshot = try await clipboardObserver.snapshotNow(
+            allowOwnPublication: allowOwnPublication
+        )
+        guard isStarted, !isClosed, lifecycleGeneration == lifecycle else {
+            throw CancellationError()
         }
         return snapshot
     }
@@ -841,7 +961,16 @@ public final class NativeWorkflowAutomationController {
         if let lease = pendingManualInputs.removeValue(forKey: activation.eventID) {
             return (lease.begin(), lease)
         }
-        return (try await hooks.prepareInput(activation), nil)
+        let trigger = triggerTargets[activation.eventID]
+        if let generation = trigger?.generation, !clipboardObserver.isCurrentGeneration(generation) {
+            throw ClipboardCaptureError.changedDuringRead
+        }
+        let prepared = try await hooks.prepareInput(activation, trigger?.target)
+        if let generation = trigger?.generation, !clipboardObserver.isCurrentGeneration(generation) {
+            prepared.cleanup()
+            throw ClipboardCaptureError.changedDuringRead
+        }
+        return (prepared, nil)
     }
 
     private func emit(_ activity: WorkflowAutomationActivity) {
@@ -851,13 +980,28 @@ public final class NativeWorkflowAutomationController {
     }
 
     private func emitAdmission(_ admission: WorkflowAutomationAdmission) {
+        if var trigger = triggerTargets[admission.eventID] {
+            let runs = Set(admission.activations.map(\.runID))
+            trigger.admittedRuns = runs
+            if runs.isSubset(of: trigger.finishedRuns) { triggerTargets.removeValue(forKey: admission.eventID) }
+            else { triggerTargets[admission.eventID] = trigger }
+        }
         for skip in admission.skips {
             emit(.skipped(skip))
         }
     }
 
+    private func finishTrigger(_ activation: WorkflowAutomationActivation) {
+        guard var trigger = triggerTargets[activation.eventID] else { return }
+        trigger.finishedRuns.insert(activation.runID)
+        if let runs = trigger.admittedRuns, runs.isSubset(of: trigger.finishedRuns) {
+            triggerTargets.removeValue(forKey: activation.eventID)
+        } else { triggerTargets[activation.eventID] = trigger }
+    }
+
     private func cancelBeforeStart(_ activation: WorkflowAutomationActivation) async {
         performing = false
+        finishTrigger(activation)
         if let lease = pendingManualInputs.removeValue(forKey: activation.eventID) {
             lease.cancelRemaining()
         }
@@ -910,6 +1054,9 @@ public final class NativeWorkflowAutomationController {
     }
 
     private static func describe(_ error: any Error) -> String {
+        if error is ClipboardCaptureError || error is ClipboardCaptureWorkerError {
+            return HistoryPresentation.recovery(error)
+        }
         if let error = error as? NativeWorkflowAutomationError {
             switch error {
             case .notStarted: return "自动规则控制器尚未启动。"
@@ -950,6 +1097,23 @@ public final class NativeWorkflowAutomationController {
             case .conflict: return "全局快捷键已被占用。"
             case .invalidKey: return "全局快捷键无效。"
             case .failed(let status): return "全局快捷键注册失败（OSStatus \(status)）。"
+            }
+        }
+        if let error = error as? ClipboardCaptureError {
+            switch error {
+            case .timeout: return "读取剪贴板超过 500 毫秒，已终止采集。"
+            case .tooLarge: return "剪贴板内容超过工作流输入上限，未读取。"
+            case .changedDuringRead: return "读取期间剪贴板已变化，本次没有使用不完整的内容。"
+            case .empty, .unsupported, .sensitive, .ownPublication, .multipleItems,
+                 .fileTransferRequired:
+                return "当前剪贴板没有可用的文字、文件或图片。"
+            }
+        }
+        if let error = error as? ClipboardCaptureWorkerError {
+            switch error {
+            case .unavailable: return "剪贴板采集组件不可用，未回退到 App 进程内读取。"
+            case .busy: return "上一项剪贴板采集尚未结束，请稍后重试。"
+            case .invalidReply, .workerFailed: return "剪贴板采集组件没有返回完整结果，本次未读取内容。"
             }
         }
         if let error = error as? WorkflowError {

@@ -39,9 +39,9 @@ private struct DeskFuseClipboardWorker {
                 try write(reply)
                 status = 0
             } catch let failure as Failure {
-                try? write(.failure(failure.code))
+                try? write(.failure(failure.code, mode: request.mode))
             } catch {
-                try? write(.failure(.workerFailed))
+                try? write(.failure(.workerFailed, mode: request.mode))
             }
         } catch let failure as Failure {
             try? write(.failure(failure.code))
@@ -71,7 +71,10 @@ private struct DeskFuseClipboardWorker {
               request.deadlineMilliseconds <= ClipboardCaptureWire.maximumDeadlineMilliseconds,
               request.temporaryDirectory.hasPrefix("/"),
               request.temporaryDirectory.utf8.count <= ClipboardCaptureWire.maximumTemporaryPathBytes,
-              request.expectedChangeCount.map({ $0 >= 0 }) ?? true else { throw Failure(code: .invalidRequest) }
+              request.expectedChangeCount.map({ $0 >= 0 }) ?? true,
+              request.mode == .workflow || !request.allowOwnPublication else {
+            throw Failure(code: .invalidRequest)
+        }
         try validateDirectory(request.temporaryDirectory)
         return request
     }
@@ -85,10 +88,30 @@ private struct DeskFuseClipboardWorker {
         let types = Set((board.types ?? []).map(\.rawValue))
         // Guards run before any provider read and before any payload file exists.
         guard types.isDisjoint(with: ClipboardCaptureWire.sensitiveTypes) else { throw Failure(code: .sensitive) }
-        guard !types.contains(ClipboardCaptureWire.originType) else { throw Failure(code: .ownPublication) }
+        let isOwnPublication = types.contains(ClipboardCaptureWire.originType)
+        guard request.allowOwnPublication || !isOwnPublication else {
+            throw Failure(code: .ownPublication)
+        }
         guard let items = board.pasteboardItems, !items.isEmpty else { throw Failure(code: .empty) }
+        if request.mode == .workflow, !types.isDisjoint(with: ClipboardCaptureWire.fileTypes) {
+            guard let urls = try fileURLs(on: board), !urls.isEmpty else { throw Failure(code: .unsupported) }
+            let list = try writeFileURLs(urls, directory: request.temporaryDirectory)
+            let total = fileByteCount(urls)
+            guard board.changeCount == generation else { throw Failure(code: .changedDuringRead) }
+            return .init(
+                mode: request.mode,
+                changeCount: generation,
+                error: nil,
+                formats: [],
+                fileURLs: list,
+                fileByteCount: total,
+                isOwnPublication: isOwnPublication
+            )
+        }
         guard items.count == 1 else { throw Failure(code: .multipleItems) }
-        guard types.isDisjoint(with: ClipboardCaptureWire.fileTypes) else { throw Failure(code: .fileTransferRequired) }
+        guard request.mode == .workflow || types.isDisjoint(with: ClipboardCaptureWire.fileTypes) else {
+            throw Failure(code: .fileTransferRequired)
+        }
 
         var formats: [ClipboardCaptureWire.Format] = []
         var total = 0
@@ -107,7 +130,101 @@ private struct DeskFuseClipboardWorker {
         }
         guard board.changeCount == generation else { throw Failure(code: .changedDuringRead) }
         guard !formats.isEmpty else { throw Failure(code: .unsupported) }
-        return .init(changeCount: generation, error: nil, formats: formats)
+        return .init(
+            mode: request.mode,
+            changeCount: generation,
+            error: nil,
+            formats: formats,
+            isOwnPublication: isOwnPublication
+        )
+    }
+
+    private static func fileURLs(on board: NSPasteboard) throws -> [URL]? {
+        guard let urls = board.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty else {
+            return nil
+        }
+        guard urls.count <= ClipboardCaptureWire.maximumFileURLEntries else {
+            throw Failure(code: .tooLarge)
+        }
+        return urls
+    }
+
+    private static func writeFileURLs(
+        _ urls: [URL],
+        directory: String
+    ) throws -> ClipboardCaptureWire.FileList {
+        var values: [String] = []
+        values.reserveCapacity(urls.count)
+        var total = 0
+        for url in urls {
+            let value = url.absoluteString
+            guard url.isFileURL, !value.contains("\0"),
+                  value.utf8.count <= ClipboardCaptureWire.maximumFileURLBytes else {
+                throw Failure(code: .unsupported)
+            }
+            total += value.utf8.count + 1
+            guard total <= ClipboardCaptureWire.maximumFileURLListBytes else {
+                throw Failure(code: .tooLarge)
+            }
+            values.append(value)
+        }
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(values)
+        } catch {
+            throw Failure(code: .ioFailed)
+        }
+        guard data.count <= ClipboardCaptureWire.maximumFileURLListBytes else {
+            throw Failure(code: .tooLarge)
+        }
+        let name = ClipboardCaptureWire.fileListName
+        try writePayload(data, name: name, directory: directory)
+        return .init(
+            count: values.count,
+            byteCount: data.count,
+            sha256: ClipboardCaptureWire.hex(Data(SHA256.hash(data: data))),
+            file: name
+        )
+    }
+
+    /// Metadata only: this walks resource values to preserve the existing
+    /// descriptor byte budget. It never opens or reads a selected file.
+    private static func fileByteCount(_ urls: [URL]) -> Int {
+        var total = 0
+        var entries = 0
+        let limit = Int(WorkflowLimits.maximumFileTotalBytes)
+        for url in urls {
+            if entries >= WorkflowLimits.maximumFileEntries { break }
+            entries += 1
+            let values = try? url.resourceValues(forKeys: [
+                .fileSizeKey,
+                .isDirectoryKey,
+                .isSymbolicLinkKey,
+            ])
+            guard values?.isSymbolicLink != true else { continue }
+            if values?.isDirectory == true {
+                let enumerator = FileManager.default.enumerator(
+                    at: url,
+                    includingPropertiesForKeys: [.fileSizeKey, .isSymbolicLinkKey],
+                    options: [.skipsPackageDescendants]
+                )
+                while let child = enumerator?.nextObject() as? URL,
+                      entries < WorkflowLimits.maximumFileEntries {
+                    entries += 1
+                    let childValues = try? child.resourceValues(forKeys: [.fileSizeKey, .isSymbolicLinkKey])
+                    guard childValues?.isSymbolicLink != true else { continue }
+                    total += childValues?.fileSize ?? 0
+                    if total >= limit { return limit }
+                }
+            } else {
+                total += values?.fileSize ?? 0
+            }
+            if total >= limit { return limit }
+        }
+        return total
     }
 
     private static func validateDirectory(_ path: String) throws {
