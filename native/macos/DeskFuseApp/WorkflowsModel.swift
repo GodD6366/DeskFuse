@@ -1,0 +1,624 @@
+import AppKit
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+import SwiftUI
+
+enum WorkflowInputMode: String, CaseIterable, Identifiable {
+    case clipboard
+    case files
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .clipboard: "当前剪贴板"
+        case .files: "文件或文件夹"
+        }
+    }
+}
+
+@MainActor
+final class WorkflowsModel: ObservableObject {
+    @Published private(set) var definitions: [WorkflowDefinition] = []
+    @Published private(set) var bindings: [WorkflowShortcutBinding] = []
+    @Published private(set) var conflicts: [WorkflowConflict] = []
+    @Published var selection: String?
+    @Published var draft: WorkflowDefinition?
+    @Published var loading = false
+    @Published var saving = false
+    @Published var running = false
+    @Published var error: String?
+    @Published var notice: String?
+    @Published var inputMode: WorkflowInputMode = .clipboard
+    @Published var inputFiles: [URL] = []
+    @Published var shortcutOptions: [WorkflowShortcutDescriptor] = []
+    @Published var lastResultText = ""
+    @Published var lastResultTextTruncated = false
+    @Published var lastResultFiles: [URL] = []
+    @Published var lastResultSummary: String?
+
+    private let runtime: AppRuntime
+    private var runTask: Task<Void, Never>?
+    private var released = false
+
+    init(runtime: AppRuntime) {
+        self.runtime = runtime
+    }
+
+    var savedDefinition: WorkflowDefinition? {
+        guard let selection else { return nil }
+        return definitions.first { $0.id == selection }
+    }
+
+    var isDirty: Bool {
+        guard let draft, let savedDefinition else { return draft != nil }
+        return draft != savedDefinition
+    }
+
+    var canRun: Bool {
+        runtime.workflowReady
+            && !running
+            && !isDirty
+            && savedDefinition?.enabled == true
+            && savedDefinition?.steps.last?.kind != .paste
+            && (inputMode == .clipboard || !inputFiles.isEmpty)
+    }
+
+    func load(preserveDraft: Bool = false) async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            guard let session = runtime.workflows else {
+                error = runtime.workflowError ?? "工作流会话尚未打开。"
+                return
+            }
+            let snapshot = try await session.snapshot()
+            let previous = preserveDraft ? draft : nil
+            definitions = snapshot.definitions
+            bindings = snapshot.bindings
+            conflicts = snapshot.conflicts
+            if let previous {
+                selection = previous.id
+                draft = previous
+            } else if let selection, definitions.contains(where: { $0.id == selection }) {
+                draft = definitions.first { $0.id == selection }
+            } else {
+                selection = definitions.first?.id
+                draft = definitions.first
+            }
+            error = snapshot.bindingError
+            if let bindingError = snapshot.bindingError {
+                notice = bindingError
+            }
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func select(_ id: String) async {
+        guard id != selection else { return }
+        if isDirty {
+            await save()
+            guard !isDirty else { return }
+        }
+        selection = id
+        draft = definitions.first { $0.id == id }
+        error = nil
+    }
+
+    func mutateDraft(_ body: (inout WorkflowDefinition) -> Void) {
+        guard !running, var value = draft else { return }
+        body(&value)
+        draft = value
+    }
+
+    func stepBinding(index: Int) -> Binding<WorkflowStep> {
+        Binding(
+            get: {
+                guard let draft = self.draft, draft.steps.indices.contains(index) else {
+                    return WorkflowStep(kind: .copy)
+                }
+                return draft.steps[index]
+            },
+            set: { next in
+                guard !self.running, var draft = self.draft,
+                      draft.steps.indices.contains(index) else { return }
+                draft.steps[index] = next
+                self.draft = draft
+            }
+        )
+    }
+
+    func save() async {
+        guard !saving, !running, let draft, draft != savedDefinition else { return }
+        guard let session = runtime.workflows else {
+            error = runtime.workflowError ?? "工作流会话尚未打开。"
+            return
+        }
+        saving = true
+        defer { saving = false }
+        do {
+            try await session.save(draft)
+            selection = draft.id
+            await load(preserveDraft: true)
+            notice = "已保存"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func revert() {
+        guard !running else { return }
+        draft = savedDefinition
+        error = nil
+    }
+
+    func createWorkflow() async {
+        guard !running, let session = runtime.workflows else { return }
+        if isDirty {
+            await save()
+            guard !isDirty else { return }
+        }
+        let definition = WorkflowDefinition(
+            id: UUID().uuidString.lowercased(),
+            name: "新建工作流",
+            enabled: false,
+            inputType: .any,
+            steps: [WorkflowStep(kind: .copy)]
+        )
+        do {
+            try await session.save(definition)
+            await load()
+            selection = definition.id
+            draft = definitions.first { $0.id == definition.id } ?? definition
+            notice = "已新建；保存后可从“启用”打开"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func duplicateSelected() async {
+        guard !running, let session = runtime.workflows else { return }
+        if isDirty {
+            await save()
+            guard !isDirty else { return }
+        }
+        guard let source = savedDefinition else { return }
+        let copy = WorkflowDefinition(
+            id: UUID().uuidString.lowercased(),
+            name: WorkflowPresentation.copyName(source.name),
+            enabled: false,
+            inputType: source.inputType,
+            steps: source.steps
+        )
+        do {
+            try await session.save(copy)
+            await load()
+            selection = copy.id
+            draft = definitions.first { $0.id == copy.id } ?? copy
+            notice = "已复制"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func deleteSelected() async {
+        guard !running, let selection, let session = runtime.workflows else { return }
+        do {
+            try await session.delete(workflowID: selection)
+            self.selection = nil
+            draft = nil
+            await load()
+            notice = "已删除"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func addStep(_ kind: WorkflowStepKind) async {
+        guard !running, var definition = draft, definition.steps.last?.kind == .copy || definition.steps.last?.kind == .paste else {
+            return
+        }
+        let output = definition.steps.removeLast()
+        definition.steps.append(WorkflowPresentation.defaultStep(kind))
+        definition.steps.append(output)
+        draft = definition
+        await save()
+    }
+
+    func removeStep(at index: Int) async {
+        guard !running, var definition = draft,
+              definition.steps.indices.contains(index),
+              index < definition.steps.count - 1 else { return }
+        definition.steps.remove(at: index)
+        draft = definition
+        await save()
+    }
+
+    func moveStep(at index: Int, by delta: Int) async {
+        guard !running, var definition = draft,
+              definition.steps.indices.contains(index),
+              index < definition.steps.count - 1 else { return }
+        let target = index + delta
+        guard target >= 0, target < definition.steps.count - 1 else { return }
+        definition.steps.swapAt(index, target)
+        draft = definition
+        await save()
+    }
+
+    func binding(for logicalID: String) -> WorkflowShortcutBinding? {
+        bindings.first { $0.logicalID == logicalID }
+    }
+
+    func loadShortcuts() async {
+        guard let session = runtime.workflows else { return }
+        do {
+            shortcutOptions = try await session.listShortcuts()
+            if shortcutOptions.isEmpty {
+                notice = "本机没有可用的快捷指令"
+            }
+            error = nil
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func bindShortcut(stepIndex: Int, descriptor: WorkflowShortcutDescriptor) async {
+        guard !running, var definition = draft,
+              definition.steps.indices.contains(stepIndex),
+              definition.steps[stepIndex].kind == .systemShortcut,
+              let session = runtime.workflows else { return }
+        if definition.steps[stepIndex].shortcutID.isEmpty {
+            definition.steps[stepIndex].shortcutID = UUID().uuidString.lowercased()
+        }
+        let logicalID = definition.steps[stepIndex].shortcutID
+        do {
+            _ = try await session.bindShortcut(
+                logicalID: logicalID,
+                identifier: descriptor.identifier,
+                name: descriptor.name
+            )
+            definition.steps[stepIndex].shortcutName = descriptor.name
+            draft = definition
+            bindings = try await session.snapshot().bindings
+            await save()
+            notice = "已绑定 \(descriptor.name)"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func removeShortcutBinding(logicalID: String) async {
+        guard let session = runtime.workflows else { return }
+        do {
+            try await session.removeShortcutBinding(logicalID: logicalID)
+            bindings = try await session.snapshot().bindings
+            notice = "已解除本机绑定"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func restoreConflict(_ conflict: WorkflowConflict) async {
+        guard let session = runtime.workflows else { return }
+        do {
+            try await session.restoreConflict(id: conflict.id)
+            await load()
+            notice = "已恢复并发版本"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    func conflictWorkflowName(_ conflict: WorkflowConflict) -> String {
+        guard let id = try? WorkflowRecord.workflowID(fromKey: conflict.record.key) else {
+            return conflict.record.key
+        }
+        return definitions.first { $0.id == id }?.name ?? id
+    }
+
+    func startRun() {
+        guard runTask == nil else { return }
+        runTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performRun()
+            self.runTask = nil
+        }
+    }
+
+    func cancelRun() {
+        runTask?.cancel()
+        guard let session = runtime.workflows else { return }
+        Task { await session.cancelActive() }
+        notice = "正在取消…"
+    }
+
+    func releaseViews() {
+        released = true
+        if running { cancelRun() }
+    }
+
+    private func performRun() async {
+        guard !running, !isDirty, let definition = savedDefinition else {
+            error = isDirty ? "请先保存当前修改，再运行。" : "请选择一个工作流。"
+            return
+        }
+        guard definition.enabled else {
+            error = "这个工作流已停用。启用并保存后再运行。"
+            return
+        }
+        guard definition.steps.last?.kind != .paste else {
+            error = WorkflowPresentation.pasteUnavailable
+            return
+        }
+        guard let session = runtime.workflows else {
+            error = runtime.workflowError ?? "工作流会话尚未打开。"
+            return
+        }
+
+        running = true
+        error = nil
+        notice = nil
+        lastResultSummary = nil
+        lastResultFiles = []
+        lastResultText = ""
+        lastResultTextTruncated = false
+
+        var temporaryInput: NativeWorkflowTemporaryInput?
+        var result: WorkflowExecutionResult?
+        defer {
+            temporaryInput?.remove()
+            result?.lease?.close()
+            running = false
+        }
+
+        do {
+            let prepared = try await prepareInput()
+            temporaryInput = prepared.temporary
+            try Task.checkCancellation()
+            result = try await session.run(
+                NativeWorkflowRunRequest(workflowID: definition.id, input: prepared.input)
+            )
+            try Task.checkCancellation()
+            guard let result else { throw NativeWorkflowError.invalidResult }
+            let publication = try await runtime.publishWorkflowResult(
+                result,
+                expectedGeneration: prepared.generation
+            )
+            lastResultText = String(result.text.prefix(4_000))
+            lastResultTextTruncated = result.text.count > 4_000
+            lastResultFiles = publication.files
+            if publication.copied {
+                if !result.text.isEmpty {
+                    lastResultSummary = "已复制文字（\(result.text.count) 个字符）"
+                } else if let image = publication.files.first, publication.files.count == 1,
+                          WorkflowPresentation.isImage(image) {
+                    lastResultSummary = "已复制图片 \(image.lastPathComponent)"
+                } else {
+                    lastResultSummary = "已复制 \(publication.files.count) 个文件或文件夹"
+                }
+            } else {
+                lastResultSummary = "已生成结果"
+            }
+            if !released {
+                notice = lastResultSummary
+            }
+        } catch is CancellationError {
+            if !released { notice = "已取消" }
+        } catch WorkflowError.cancelled {
+            if !released { notice = "已取消" }
+        } catch NativeWorkflowError.clipboardChanged {
+            self.error = "执行期间剪贴板已变化，结果没有覆盖当前内容。"
+        } catch {
+            self.error = WorkflowPresentation.message(error)
+        }
+    }
+
+    private func prepareInput() async throws -> (
+        input: WorkflowInput,
+        generation: Int,
+        temporary: NativeWorkflowTemporaryInput?
+    ) {
+        switch inputMode {
+        case .files:
+            guard !inputFiles.isEmpty else { throw NativeWorkflowError.noInput }
+            return (.files(inputFiles), runtime.board.changeCount, nil)
+        case .clipboard:
+            return try await prepareClipboardInput()
+        }
+    }
+
+    private func prepareClipboardInput() async throws -> (
+        input: WorkflowInput,
+        generation: Int,
+        temporary: NativeWorkflowTemporaryInput?
+    ) {
+        let board = runtime.board
+        let generation = board.changeCount
+        if let urls = board.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            return (.files(urls), generation, nil)
+        }
+        if let text = board.string(forType: .string) {
+            guard board.changeCount == generation else {
+                throw NativeWorkflowError.clipboardChanged
+            }
+            guard !text.isEmpty else { throw NativeWorkflowError.emptyClipboard }
+            return (.text(text), generation, nil)
+        }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = board.data(forType: type) {
+                guard board.changeCount == generation else {
+                    throw NativeWorkflowError.clipboardChanged
+                }
+                let temporary = try await NativeWorkflowClipboardInput.materializeImage(
+                    data,
+                    type: type.rawValue,
+                    baseDirectory: runtime.directory.appendingPathComponent("WorkflowInputs", isDirectory: true)
+                )
+                return (.files([temporary.url]), generation, temporary)
+            }
+        }
+        throw NativeWorkflowError.emptyClipboard
+    }
+
+}
+
+enum WorkflowPresentation {
+    static let pasteUnavailable = "末尾“粘贴”尚未接入目标前台 PID、辅助功能权限和 DeskFuse 窗口排除校验，因此没有执行，也没有假装复制成功。请把末尾步骤改为“复制”。"
+
+    static func stepKind(_ kind: WorkflowStepKind) -> String {
+        switch kind {
+        case .compress: "图片压缩"
+        case .resize: "调整尺寸"
+        case .convert: "格式转换"
+        case .systemShortcut: "系统快捷指令"
+        case .textReplace: "文字替换"
+        case .textTrim: "首尾清理"
+        case .rename: "批量重命名"
+        case .zip: "ZIP 打包"
+        case .copy: "复制"
+        case .paste: "粘贴"
+        }
+    }
+
+    static func contentType(_ type: WorkflowContentType) -> String {
+        switch type {
+        case .any: "任意"
+        case .text: "文字"
+        case .image: "图片"
+        case .files: "文件"
+        }
+    }
+
+    static func imageFormat(_ format: WorkflowImageFormat) -> String {
+        switch format {
+        case .png: "PNG"
+        case .jpeg: "JPEG"
+        case .webp: "WebP"
+        case .heic: "HEIC"
+        }
+    }
+
+    static func outputShape(_ shape: WorkflowImageOutputShape) -> String {
+        switch shape {
+        case .followSource: "跟随输入"
+        case .image: "图片"
+        case .file: "文件"
+        }
+    }
+
+    static func copyName(_ name: String) -> String {
+        let suffix = " 副本"
+        let maximum = WorkflowLimits.maximumNameCharacters - suffix.count
+        return String(name.prefix(maximum)) + suffix
+    }
+
+    static func defaultStep(_ kind: WorkflowStepKind) -> WorkflowStep {
+        switch kind {
+        case .compress:
+            WorkflowStep(kind: .compress, quality: 85)
+        case .resize:
+            WorkflowStep(kind: .resize, maxEdge: 2048)
+        case .convert:
+            WorkflowStep(kind: .convert, format: .jpeg)
+        case .systemShortcut:
+            WorkflowStep(kind: .systemShortcut, shortcutID: UUID().uuidString.lowercased())
+        case .textReplace:
+            WorkflowStep(kind: .textReplace, find: "查找内容", replacement: "查找内容")
+        case .textTrim:
+            WorkflowStep(kind: .textTrim)
+        case .rename:
+            WorkflowStep(kind: .rename)
+        case .zip:
+            WorkflowStep(kind: .zip)
+        case .copy:
+            WorkflowStep(kind: .copy)
+        case .paste:
+            WorkflowStep(kind: .paste)
+        }
+    }
+
+    static func retarget(_ step: WorkflowStep, to kind: WorkflowStepKind) -> WorkflowStep {
+        var next = step
+        next.kind = kind
+        switch kind {
+        case .resize:
+            if next.maxEdge == nil, next.scalePercent == nil { next.maxEdge = 2048 }
+        case .textReplace:
+            if next.find.isEmpty { next.find = "查找内容" }
+        case .systemShortcut:
+            if next.shortcutID.isEmpty { next.shortcutID = UUID().uuidString.lowercased() }
+        case .compress, .convert:
+            if next.quality == 0 { next.quality = 85 }
+        case .textTrim, .rename, .zip, .copy, .paste:
+            break
+        }
+        return next
+    }
+
+    static func isImage(_ url: URL) -> Bool {
+        switch url.pathExtension.lowercased() {
+        case "png", "jpg", "jpeg", "webp", "heic", "heif", "tif", "tiff", "gif", "bmp":
+            true
+        default:
+            false
+        }
+    }
+
+    static func message(_ error: any Error) -> String {
+        if let error = error as? NativeWorkflowError {
+            switch error {
+            case .closed: return "工作流会话已关闭。重新打开工作流窗口后再试。"
+            case .pasteUnavailable: return pasteUnavailable
+            case .clipboardChanged: return "执行期间剪贴板已变化，结果没有覆盖当前内容。"
+            case .emptyClipboard: return "当前剪贴板没有可用的文字、文件或图片。"
+            case .noInput: return "还没有选择输入文件或文件夹。"
+            case .invalidResult: return "工作流结果未通过私有目录校验，未发布。"
+            case .publicationFailed: return "结果未能写入剪贴板。请检查剪贴板状态后重试。"
+            }
+        }
+        if let error = error as? WorkflowError {
+            switch error {
+            case .invalidName: return "名称不能为空，且不能超过 80 个字符。"
+            case .invalidStepCount: return "工作流需要 1–32 个步骤，并且最后一个步骤必须是复制或粘贴。"
+            case .invalidOutput: return "最后一个步骤必须且只能是“复制”或“粘贴”。"
+            case .workflowDisabled: return "这个工作流已停用。"
+            case .workflowNotFound: return "工作流不存在，可能已被删除。"
+            case .emptyFind: return "文字替换的“查找内容”不能为空。"
+            case .invalidRename: return "重命名参数不能包含斜杠或空字符。"
+            case .invalidImageParameters: return "图片参数超出允许范围，或“最长边/比例”只能选择一种。"
+            case .textStepTypeMismatch(let index): return "第 \(index + 1) 步需要文字输入，但前面的步骤产出了其他类型。"
+            case .fileStepTypeMismatch(let index): return "第 \(index + 1) 步需要文件输入，但前面的步骤产出了其他类型。"
+            case .imageStepTypeMismatch(let index): return "第 \(index + 1) 步需要图片或文件输入。"
+            case .unsupportedStep(let index, let kind): return "第 \(index + 1) 步“\(stepKind(kind))”与当前输入或前面的输出不兼容。"
+            case .invalidShortcut(let index): return "第 \(index + 1) 步缺少有效的快捷指令逻辑 ID。"
+            case .shortcutNotBound: return "这台 Mac 还没有绑定该快捷指令。请在步骤里选择本机快捷指令。"
+            case .shortcutNotFound: return "绑定的快捷指令已不存在，请重新绑定。"
+            case .shortcutFailed, .shortcutTimedOut: return "系统快捷指令没有完成。检查快捷指令本身后重试。"
+            case .shortcutOutputMismatch: return "系统快捷指令返回的类型与步骤声明不一致。"
+            case .unsupportedInputType: return "当前输入类型不符合工作流要求。"
+            case .cancelled: return "已取消。"
+            case .recursiveExecution: return "检测到工作流递归调用，已阻止。"
+            case .textTooLarge: return "文字结果超过本机处理上限。"
+            case .invalidSource, .sourceChanged: return "输入文件在运行期间发生变化，已停止且未发布结果。"
+            case .fileTooLarge, .capacityExceeded: return "输入或结果超过允许的大小/数量上限。"
+            case .imageDecodeFailed, .imageEncodeFailed: return "图片无法解码或编码。"
+            case .imageEncodingUnsupported(let format): return "当前系统不支持编码 \(imageFormat(format))。"
+            case .imageTooLarge, .imageTargetUnreachable: return "图片超过大小上限，或无法压到目标体积。"
+            case .corruptStore: return "工作流目录文件损坏，未覆盖原文件。请保留目录并反馈问题。"
+            default: return String(describing: error)
+            }
+        }
+        if let error = error as? WorkflowShortcutBindingError {
+            switch error {
+            case .corrupt: return "本机快捷指令绑定文件损坏。"
+            }
+        }
+        return String(describing: error)
+    }
+}

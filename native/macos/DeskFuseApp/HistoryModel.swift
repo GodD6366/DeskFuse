@@ -16,6 +16,8 @@ final class AppRuntime: ObservableObject {
     @Published private(set) var preferencesError: String?
     @Published private(set) var preferencesLoaded = false
     @Published private(set) var preferencesSaving = false
+    @Published private(set) var workflowReady = false
+    @Published private(set) var workflowError: String?
     private let preferencesStore: NativePreferencesStore
     private var preferencesWriter: Task<Void, Never>?
     private var preferencesDirty = false
@@ -45,6 +47,9 @@ final class AppRuntime: ObservableObject {
     private var generationMonitor: Task<Void, Never>?
     private var diagnosticError: String?
     private var devices: DevicesModel?
+    private(set) var workflows: NativeWorkflowSession?
+    private var localWorkflowFingerprint: String?
+    private var workflowOpening = false
 
     init(directory: URL, board: NSPasteboard, ephemeral: Bool) {
         self.directory = directory
@@ -64,21 +69,25 @@ final class AppRuntime: ObservableObject {
                 let limits = try HistoryLimits(entries: loaded.historyEntries, bytes: loaded.historyPayloadBytes)
                 let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral, limits: limits)
                 session = opened
+                let source = await opened.source
                 let library = try await TransferLibrary.open(directory: directory.appendingPathComponent("Transfers"), quotaBytes: preferences.transferPayloadBytes)
                 transfers = library
+                localWorkflowFingerprint = source.fingerprint
                 let reference = board.data(forType: Self.fileMarker).flatMap { try? JSONDecoder().decode(FileReference.self, from: $0) }
                 let keep = try await library.receiver.reconcileMaterializations(transferID: reference?.transferID, protection: reference?.token)
                 if keep { fileReference = reference; fileGeneration = board.changeCount }
                 let marker = board.data(forType: NativeClipboardPublication.originType).flatMap { String(data: $0, encoding: .utf8) }?.split(separator: ":") ?? []
-                let source = await opened.source
                 let currentOffer = marker.count == 4 && marker[0] == "v2" && marker[1] == source.fingerprint ? UUID(uuidString: String(marker[2])) : nil
                 currentProtection = try await opened.reconcileCurrent(offerID: currentOffer)
                 ownedGeneration = currentProtection == nil ? nil : board.changeCount
                 isReady = true
                 if !stopping { monitorOwnership() }
+                await openWorkflows(deviceID: source.fingerprint)
             } catch {
                 try? await session?.close()
                 await transfers?.close(); transfers = nil
+                await workflows?.close(); workflows = nil
+                workflowReady = false
                 session = nil
                 recordFailure(error)
                 startupError = HistoryPresentation.recovery(error)
@@ -91,6 +100,35 @@ final class AppRuntime: ObservableObject {
         let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral, runtime: self)
         devices = model
         return model
+    }
+    func retryWorkflows() {
+        guard !stopping, workflows == nil, !workflowOpening,
+              let fingerprint = localWorkflowFingerprint else { return }
+        workflowReady = false
+        workflowError = nil
+        Task { await openWorkflows(deviceID: fingerprint) }
+    }
+    private func openWorkflows(deviceID: String) async {
+        guard workflows == nil, !workflowOpening, !stopping else { return }
+        workflowOpening = true
+        defer { workflowOpening = false }
+        do {
+            let opened = try await NativeWorkflowSession.open(
+                directory: directory.appendingPathComponent("Workflows", isDirectory: true),
+                localDeviceID: deviceID
+            )
+            guard !stopping else {
+                await opened.close()
+                return
+            }
+            workflows = opened
+            workflowReady = true
+            workflowError = nil
+        } catch {
+            workflowReady = false
+            workflowError = "工作流目录未能打开：\(String(describing: error))。历史与设备功能不受影响。"
+            recordFailure(error)
+        }
     }
     func setAutomaticHistory(_ enabled: Bool) {
         guard preferencesLoaded, !stopping else { return }
@@ -208,6 +246,61 @@ final class AppRuntime: ObservableObject {
         board.clearContents()
         guard board.setString(text, forType: .string) else { throw ClipboardError.publicationFailed }
     }
+    @MainActor
+    func publishWorkflowResult(
+        _ result: WorkflowExecutionResult,
+        expectedGeneration: Int
+    ) async throws -> NativeWorkflowPublication {
+        guard !stopping else { throw NativeWorkflowError.closed }
+        guard result.output != .paste else { throw NativeWorkflowError.pasteUnavailable }
+        guard !preparingPublication else { throw NativeWorkflowError.publicationFailed }
+        guard board.changeCount == expectedGeneration else { throw NativeWorkflowError.clipboardChanged }
+        preparingPublication = true
+        defer { preparingPublication = false }
+
+        let staged = try await NativeWorkflowResultMaterializer.stage(
+            result,
+            baseDirectory: directory.appendingPathComponent("WorkflowResults", isDirectory: true)
+        )
+        do {
+            guard !stopping else { throw NativeWorkflowError.closed }
+            guard board.changeCount == expectedGeneration else {
+                throw NativeWorkflowError.clipboardChanged
+            }
+            if result.output == .returnResult {
+                return NativeWorkflowPublication(files: staged.files.map(\.url), copied: false)
+            }
+            guard result.output == .copy else { throw NativeWorkflowError.publicationFailed }
+            if staged.files.isEmpty {
+                board.clearContents()
+                guard board.setString(result.text, forType: .string) else {
+                    throw NativeWorkflowError.publicationFailed
+                }
+            } else {
+                var items: [NSPasteboardItem] = []
+                for file in staged.files {
+                    let item = NSPasteboardItem()
+                    if let type = file.imageType, let data = file.imageData {
+                        guard item.setData(data, forType: NSPasteboard.PasteboardType(type)) else {
+                            throw NativeWorkflowError.publicationFailed
+                        }
+                    }
+                    guard item.setString(file.url.absoluteString, forType: .fileURL) else {
+                        throw NativeWorkflowError.publicationFailed
+                    }
+                    items.append(item)
+                }
+                board.clearContents()
+                guard board.writeObjects(items) else {
+                    throw NativeWorkflowError.publicationFailed
+                }
+            }
+            return NativeWorkflowPublication(files: staged.files.map(\.url), copied: true)
+        } catch {
+            staged.remove()
+            throw error
+        }
+    }
     func close() async throws {
         stopping = true
         // Quit can arrive before Keychain/SQLite opening has returned. Settle
@@ -232,6 +325,8 @@ final class AppRuntime: ObservableObject {
             // durable protection is reconciled on the next app startup.
             await transfers?.close(); transfers = nil
             await preferencesStore.close()
+            await workflows?.close(); workflows = nil
+            workflowReady = false
             session = nil
             isReady = false
         } catch {
