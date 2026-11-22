@@ -6,6 +6,7 @@ public enum PairingEffect: Sendable {
     case startPinnedListener(peer: DeviceID, contextID: Data)
     case connectPinned(peer: DeviceID, contextID: Data, port: UInt16)
     case completed(TrustedPeer)
+    case connectMain(peer: DeviceID, port: UInt16)
     case stop(String)
 }
 public struct PairingSnapshot: Equatable, Sendable {
@@ -36,6 +37,8 @@ public actor PairingSession {
     private let approval: PairingApproval
     private let localName: String
     private var peerName: String?
+    private var pendingMainPort: UInt16?
+    private var mainEndpointUsed = false
     private let now: @Sendable () -> UInt64
     private let deadline: UInt64
     private var initialConnection: UUID?
@@ -142,6 +145,12 @@ public actor PairingSession {
                 guard connection == pinnedConnection else { throw PairingError.wrongConnection }
                 try coordinator.receiveComplete(contextID: context, authenticatedPeer: peer, connectionID: connection, now: now())
                 return try commitIfReady()
+            case let .mainEndpoint(context, port):
+                guard approval == .receiverConfirmation, role == .initiator, connection == pinnedConnection,
+                      context == coordinator.context?.id, pendingMainPort == nil, !mainEndpointUsed, port > 0 else { throw PairingWireError.unexpectedMessage }
+                pendingMainPort = port
+                if committed != nil { mainEndpointUsed = true; return [.connectMain(peer: peer, port: port)] }
+                return []
             case let .cancel(context):
                 // Cancel is not a remote unpair command after durable commit.
                 guard committed == nil else { return [] }
@@ -178,6 +187,15 @@ public actor PairingSession {
             if coordinator.localVerified { return [] }
             try coordinator.approveLocally(contextID: contextID, now: now())
             return [.send(connection: connection, message: .confirm(contextID))] + requestListenerIfReady()
+        }
+    }
+    public func mainListenerReady(port: UInt16) -> PairingUpdate {
+        perform {
+            try live()
+            guard approval == .receiverConfirmation, role == .acceptor, committed != nil,
+                  !mainEndpointUsed, let context = coordinator.context, let connection = pinnedConnection, port > 0 else { throw PairingError.invalidState }
+            mainEndpointUsed = true
+            return [.send(connection: connection, message: .mainEndpoint(contextID: context.id, port: port))]
         }
     }
     public func pinnedListenerReady(port: UInt16) -> PairingUpdate {
@@ -251,7 +269,9 @@ public actor PairingSession {
         try coordinator.commitTrust(to: &store, now: now(), displayName: peerName)
         guard let peer = coordinator.pendingPeerPin, let record = store.trusted(peer) else { throw PairingError.incomplete }
         committed = record
-        return [.completed(record)]
+        var effects: [PairingEffect] = [.completed(record)]
+        if let port = pendingMainPort, !mainEndpointUsed { mainEndpointUsed = true; effects.append(.connectMain(peer: peer, port: port)) }
+        return effects
     }
     private func perform(_ action: () throws -> [PairingEffect]) -> PairingUpdate {
         do { return update(try action()) }

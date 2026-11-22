@@ -16,6 +16,10 @@ struct PairingRequest: Identifiable {
 final class DevicesModel: ObservableObject {
     @Published private(set) var localFingerprint = ""
     @Published private(set) var peers: [TrustedPeer] = []
+    @Published private(set) var discoveredDevices: [DiscoveredDevice] = []
+    @Published private(set) var discovering = false
+    @Published private(set) var discoveryError: String?
+    private var discovery: NativeDiscovery?
     @Published private(set) var snapshot: PairingSnapshot?
     @Published private(set) var port: UInt16?
     @Published private(set) var busy = false
@@ -130,17 +134,50 @@ final class DevicesModel: ObservableObject {
         await loading?.value
         loading = nil
     }
+    func startDiscovery() async {
+        await start()
+        guard !stopping, let identity, discovery?.isRunning != true else { return }
+        discovery?.stop(); discovery = nil
+        let browser = NativeDiscovery(local: identity.deviceID); discovery = browser
+        browser.onDevices = { [weak self, weak browser] devices in
+            guard let self, self.discovery === browser else { return }; self.discoveredDevices = devices
+        }
+        browser.onFailure = { [weak self, weak browser] error in
+            guard let self, self.discovery === browser else { return }
+            self.diagnosticError = error
+            self.discoveryError = "局域网发现暂不可用，请检查本地网络权限；也可以手动输入地址连接。"
+            self.discovering = browser?.isRunning ?? false
+        }
+        discoveryError = nil; discovering = true; browser.start()
+    }
+    func stopDiscovery() {
+        discovery?.stop(); discovery = nil; discovering = false; discoveredDevices = []
+    }
+    func connectDiscovered(_ device: DiscoveredDevice) async {
+        guard !busy, !hasAttempt, !hasMainAttempt,
+              let current = discoveredDevices.first(where: { $0.id == device.id }),
+              current.advertisedIdentity == device.advertisedIdentity, current.purpose == device.purpose else { return }
+        switch current.purpose {
+        case .pairing:
+            await begin(role: .initiator, bindHost: nil, duration: 120_000, endpoint: current.endpoint)
+        case .main:
+            guard let peer = peers.first(where: { $0.deviceID == current.advertisedIdentity }) else {
+                discoveryError = "这台设备尚未配对，请先在对端开启配对。"; return
+            }
+            await beginMain(for: peer, accepting: false, bindHost: nil, endpoint: current.endpoint)
+        }
+    }
     func beginAccepting(bindHost: NWEndpoint.Host? = nil, duration: UInt64 = 120_000) async {
         await begin(role: .acceptor, bindHost: bindHost, duration: duration)
     }
     func beginConnecting() async {
         await begin(role: .initiator, bindHost: nil, duration: 120_000)
     }
-    private func begin(role: PairingRole, bindHost: NWEndpoint.Host?, duration: UInt64) async {
+    private func begin(role: PairingRole, bindHost: NWEndpoint.Host?, duration: UInt64, endpoint: NWEndpoint? = nil) async {
         guard !busy, !stopping, node == nil, !hasMainAttempt, let identity else { return }
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetPort = UInt16(remotePort.trimmingCharacters(in: .whitespacesAndNewlines))
-        if role == .initiator {
+        if role == .initiator, endpoint == nil {
             guard !address.isEmpty, address.utf8.count <= 253, !address.contains(where: { $0.isWhitespace || $0.isNewline || "/\\?#@".contains($0) }),
                   let targetPort, targetPort > 0 else { error = "请输入对端的主机地址和 1–65535 端口，不包含网址前缀。"; return }
         }
@@ -181,14 +218,29 @@ final class DevicesModel: ObservableObject {
             opened.onLocalTrustCommitted = { [weak self, weak opened] record in
                 guard let self, self.node === opened else { return }
                 if !self.peers.contains(where: { $0.deviceID == record.deviceID }) { self.peers.append(record) }
+                if role == .acceptor {
+                    Task { [weak self, weak opened] in
+                        guard let self, self.node === opened, let opened, !opened.isStopped else { return }
+                        await self.beginMain(for: record, accepting: true, bindHost: bindHost, keepPairing: true)
+                        guard self.node === opened, let port = self.mainSnapshot?.listeningPort else { return }
+                        opened.announceMainListener(port: port)
+                    }
+                }
+            }
+            opened.onMainEndpoint = { [weak self, weak opened] host, port in
+                guard let self, self.node === opened, let peer = self.peers.first(where: { $0.deviceID == opened?.snapshot.peer }) else { return }
+                Task { [weak self, weak opened] in
+                    guard let self, self.node === opened else { return }
+                    await self.beginMain(for: peer, accepting: false, bindHost: nil, endpoint: .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!), keepPairing: true)
+                }
             }
             if role == .acceptor {
                 let listeningPort = try await opened.startAccepting()
                 guard operation == generation, !stopping else { await opened.close(); return }
                 port = listeningPort; status = "等待对端连接，配对窗口最多开放 2 分钟"
-            } else {
-                try opened.connect(host: NWEndpoint.Host(address), port: targetPort!)
-            }
+            } else if let endpoint { try opened.connect(endpoint: endpoint) }
+            else if let targetPort { try opened.connect(host: NWEndpoint.Host(address), port: targetPort) }
+            else { throw PairingError.invalidState }
         } catch {
             if operation == generation { record(error); node?.stop(); node = nil; port = nil }
         }
@@ -222,6 +274,7 @@ final class DevicesModel: ObservableObject {
         if node === old { node = nil; snapshot = nil; port = nil; status = ""; pairingRequest = nil; pairingRole = nil; decidedPairingContext = nil; error = nil }
     }
     func cancelFromWindow() {
+        stopDiscovery()
         generation += 1; node?.stop(reason: "local-window-closed")
         if !mainActive { disconnectMain(reason: "waiting-window-closed") }
         Task { await stopPairing() }
@@ -232,11 +285,11 @@ final class DevicesModel: ObservableObject {
     func beginMainConnecting(to peer: TrustedPeer) async {
         await beginMain(for: peer, accepting: false, bindHost: nil)
     }
-    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?) async {
+    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false) async {
         guard !busy, !stopping, !hasMainAttempt, let identity else { return }
         let address = mainHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(mainRemotePort.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !accepting {
+        if !accepting, endpoint == nil {
             guard !address.isEmpty, address.utf8.count <= 253, !address.contains(where: { $0.isWhitespace || $0.isNewline || "/\\?#@".contains($0) }),
                   let port, port > 0 else { mainError = "请输入对端的主机地址和等待连接端口，不包含网址前缀。"; return }
         }
@@ -244,7 +297,7 @@ final class DevicesModel: ObservableObject {
         mainGeneration += 1
         let operation = mainGeneration
         defer { busy = false; mainPreparing = nil }
-        await stopPairing()
+        if !keepPairing { await stopPairing() }
         await automaticSender?.value; await automaticReceiver?.value
         automaticSender = nil; automaticReceiver = nil
         await clipboardCleanup?.value
@@ -265,6 +318,7 @@ final class DevicesModel: ObservableObject {
                 guard let self, self.main === opened else { return }
                 self.mainSnapshot = snapshot
                 if snapshot.phase == .closed { self.stopInput(); self.stopClipboard() }
+                if snapshot.phase == .active, self.node != nil { Task { [weak self] in await self?.stopPairing() } }
                 if snapshot.phase == .active, self.runtime != nil, let opened {
                     do { try self.attachInput(to: opened) } catch { self.recordInput(error); opened.close(reason: "input-setup-failed:\(error)") }
                 }
@@ -273,6 +327,7 @@ final class DevicesModel: ObservableObject {
                 }
             }
             if accepting { _ = try await opened.startAccepting(bindHost: bindHost) }
+            else if let endpoint { try opened.connect(endpoint: endpoint) }
             else if let port { try opened.connect(host: NWEndpoint.Host(address), port: port) }
             guard operation == mainGeneration, !stopping else { opened.close(); return }
         } catch {
@@ -294,12 +349,15 @@ final class DevicesModel: ObservableObject {
         catch { record(error) }
     }
     func close() async {
+        stopDiscovery()
         stopping = true; generation += 1; node?.stop()
         disconnectMain(reason: "app-exit")
         await loading?.value
         if let preparing, let opened = try? await preparing.value { await opened.close() }
         if let mainPreparing, let opened = try? await mainPreparing.value { opened.close(reason: "app-exit") }
         await stopPairing()
+        await automaticSender?.value; await automaticReceiver?.value
+        automaticSender = nil; automaticReceiver = nil
         await clipboardCleanup?.value
         await transferCleanup?.value
         await inputCleanup?.value

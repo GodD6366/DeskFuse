@@ -7,6 +7,7 @@ private enum PairingNodeEvent: Sendable {
     case written(UUID, PairingMessage)
     case closed(UUID, String)
     case pinnedListening(UInt16)
+    case mainListening(UInt16)
     case verify(String)
     case approve(Data)
     case cancel
@@ -41,6 +42,7 @@ private final class PairingAdmissionGate: @unchecked Sendable {
 public final class NativePairingNode {
     public var onSnapshot: @MainActor (PairingSnapshot) -> Void = { _ in }
     public var onLocalTrustCommitted: @MainActor (TrustedPeer) -> Void = { _ in }
+    public var onMainEndpoint: @MainActor (NWEndpoint.Host, UInt16) -> Void = { _, _ in }
     public var onChannelClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: PairingSnapshot
     public private(set) var isStopped = false
@@ -53,6 +55,7 @@ public final class NativePairingNode {
     public private(set) var initialPort: UInt16?
     private let identity: NativeIdentity
     private let role: PairingRole
+    private let localName: String
     private let session: PairingSession
     private let bindHost: NWEndpoint.Host?
     private let events: AsyncStream<PairingNodeEvent>
@@ -73,8 +76,8 @@ public final class NativePairingNode {
     private let initialAdmission = PairingAdmissionGate(limit: 3)
     private let pinnedAdmission = PairingAdmissionGate(limit: 6)
 
-    private init(identity: NativeIdentity, role: PairingRole, session: PairingSession, snapshot: PairingSnapshot, bindHost: NWEndpoint.Host?) {
-        self.identity = identity; self.role = role; self.session = session; self.snapshot = snapshot; self.bindHost = bindHost
+    private init(identity: NativeIdentity, role: PairingRole, session: PairingSession, snapshot: PairingSnapshot, bindHost: NWEndpoint.Host?, localName: String) {
+        self.identity = identity; self.role = role; self.session = session; self.snapshot = snapshot; self.bindHost = bindHost; self.localName = localName
         (events, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(64))
         processor = Task { [weak self, events] in
             for await event in events {
@@ -91,6 +94,7 @@ public final class NativePairingNode {
                     if self.pinnedChannel == id { self.pinnedChannel = nil }
                     update = await self.session.connectionClosed(id, reason: reason)
                     if self.role == .initiator, self.initialAuthentications == 0 { self.stop(reason: reason); return }
+                case let .mainListening(port): update = await self.session.mainListenerReady(port: port)
                 case let .pinnedListening(port): update = await self.session.pinnedListenerReady(port: port)
                 case let .verify(fingerprint): update = await self.session.verifyLocally(fullFingerprint: fingerprint)
                 case let .approve(context): update = await self.session.approveLocally(contextID: context)
@@ -106,7 +110,7 @@ public final class NativePairingNode {
                             duration: UInt64 = PairingCoordinator.windowMilliseconds, approval: PairingApproval = .receiverConfirmation,
                             localName: String = "Mac") async throws -> NativePairingNode {
         let session = try await PairingSession.open(local: identity.deviceID, role: role, directory: directory, duration: duration, approval: approval, localName: localName)
-        return NativePairingNode(identity: identity, role: role, session: session, snapshot: await session.snapshot(), bindHost: bindHost)
+        return NativePairingNode(identity: identity, role: role, session: session, snapshot: await session.snapshot(), bindHost: bindHost, localName: localName)
     }
 
     public func startAccepting() async throws -> UInt16 {
@@ -121,6 +125,7 @@ public final class NativePairingNode {
                                                           peer: .pairingWindow(deadline: continuousDeadline()))
                 if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: .any) }
                 let listener = try NWListener(using: parameters)
+                if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: localName, purpose: .pairing) }
                 initialListener = listener
                 let admission = initialAdmission
                 listener.newConnectionHandler = { [weak self, admission] connection in
@@ -145,19 +150,25 @@ public final class NativePairingNode {
         }
     }
     public func connect(host: NWEndpoint.Host, port: UInt16) throws {
-        guard role == .initiator, !started, !isStopped, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw PairingError.invalidState }
+        guard let port = NWEndpoint.Port(rawValue: port), port.rawValue > 0 else { throw PairingError.invalidState }
+        try connect(endpoint: .hostPort(host: host, port: port))
+    }
+    public func connect(endpoint: NWEndpoint) throws {
+        guard role == .initiator, !started, !isStopped else { throw PairingError.invalidState }
         guard NativePairingClock.milliseconds < snapshot.deadlineMilliseconds else { throw PairingError.expired }
-        started = true; remoteHost = host
+        started = true
+        if case let .hostPort(host, _) = endpoint { remoteHost = host }
         startTimer()
         let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .pairing, identity: identity,
                                                   peer: .pairingWindow(deadline: continuousDeadline()))
-        attach(NWConnection(host: host, port: endpointPort, using: parameters), pinned: nil, role: .client)
+        attach(NWConnection(to: endpoint, using: parameters), pinned: nil, role: .client)
     }
     /// LOCAL UI/OOB action. There is no corresponding wire command.
     public func verifyLocally(fullFingerprint: String) {
         guard fullFingerprint.utf8.count <= 256 else { submit(.verify("")); return }
         submit(.verify(fullFingerprint))
     }
+    public func announceMainListener(port: UInt16) { submit(.mainListening(port)) }
     public func approveLocally(contextID: Data) { submit(.approve(contextID)) }
     public func cancelLocally() { submit(.cancel) }
     public func trustedPeers() async -> [TrustedPeer] { await session.trustedPeers() }
@@ -226,6 +237,7 @@ public final class NativePairingNode {
         channel.onAuthenticated = { [weak self] peer in
             guard let self else { return }
             if pinned == nil {
+                if self.role == .initiator, case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint { self.remoteHost = host }
                 self.initialAuthentications += 1
                 self.initialAdmission.close()
                 self.initialListener?.cancel(); self.initialListener = nil
@@ -261,6 +273,9 @@ public final class NativePairingNode {
                     guard let remoteHost, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw PairingError.invalidState }
                     let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .pairing, identity: identity, peer: .pinned(peer))
                     attach(NWConnection(host: remoteHost, port: endpointPort, using: parameters), pinned: peer, role: .client)
+                case let .connectMain(_, port):
+                    guard let remoteHost else { throw PairingError.invalidState }
+                    onMainEndpoint(remoteHost, port)
                 case let .completed(record):
                     // Do not cancel the peer's still-processing Complete write.
                     // Keep pairing resources until the owner establishes mutual

@@ -91,6 +91,7 @@ public final class NativeMainNode {
                 let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
                 if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: .any) }
                 let listener = try NWListener(using: parameters)
+                if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: Host.current().localizedName ?? "Mac", purpose: .main, intendedPeer: trust.deviceID) }
                 self.listener = listener
                 let admission = admission
                 listener.newConnectionHandler = { [weak self, admission] connection in
@@ -115,12 +116,14 @@ public final class NativeMainNode {
         }
     }
     public func connect(host: NWEndpoint.Host, port: UInt16) throws {
-        guard !started, !isStopped, port > 0, let port = NWEndpoint.Port(rawValue: port) else { throw ControlProtocolError.unexpectedMessage }
-        started = true
-        publish(.connecting)
+        guard let port = NWEndpoint.Port(rawValue: port), port.rawValue > 0 else { throw ControlProtocolError.unexpectedMessage }
+        try connect(endpoint: .hostPort(host: host, port: port))
+    }
+    public func connect(endpoint: NWEndpoint) throws {
+        guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
+        started = true; publish(.connecting)
         let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
-        attach(NWConnection(host: host, port: port, using: parameters), role: .client)
-        startTimer()
+        attach(NWConnection(to: endpoint, using: parameters), role: .client); startTimer()
     }
     /// Probe capability is opt-in for tests; the default product owner advertises
     /// heartbeat only. Each explicit send rechecks trust after suspension.

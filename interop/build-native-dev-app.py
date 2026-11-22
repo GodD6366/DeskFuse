@@ -49,6 +49,8 @@ def main() -> None:
             "CFBundlePackageType": "APPL", "CFBundleVersion": "0", "CFBundleShortVersionString": "0.0.0",
             "LSMinimumSystemVersion": "15.0", "LSUIElement": True,
             "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
+            "NSLocalNetworkUsageDescription": "在局域网发现和连接你允许配对的设备，以共享键鼠、剪贴板和文件。",
+            "NSBonjourServices": ["_deskfuse2._tcp"],
         }
         with (contents / "Info.plist").open("wb") as target:
             plistlib.dump(plist, target)

@@ -228,17 +228,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             if let evidenceDirectory { try snapshotWindow(secondWindow, at: evidenceDirectory.appendingPathComponent("pairing-request.png")) }
             guard let request = second.pairingRequest else { throw AppActionError.sessionUnavailable }
             second.approvePairing(request)
-            try await waitForPairing { first.localTrustCommitted && second.localTrustCommitted && first.peers.count == 1 && second.peers.count == 1 }
+            try await waitForPairing { first.peers.count == 1 && second.peers.count == 1 }
             report["bothSaved"] = first.peers[0].pairingContextID == second.peers[0].pairingContextID
             if let evidenceDirectory { try await Task.sleep(for: .milliseconds(150)); try snapshotWindow(firstWindow, at: evidenceDirectory.appendingPathComponent("pairing-saved.png")) }
+            try await waitForPairing { first.mainActive && second.mainActive }
             await first.stopPairing(); await second.stopPairing()
             let reloaded = try await PeerTrustAdministration.list(directory: first.directory)
             report["trustReloaded"] = reloaded.count == 1
-            guard let secondPeer = second.peers.first, let firstPeer = first.peers.first else { throw AppActionError.sessionUnavailable }
-            await second.beginMainWaiting(for: secondPeer, bindHost: .ipv4(.loopback))
-            guard let mainPort = second.mainSnapshot?.listeningPort else { throw AppActionError.sessionUnavailable }
-            first.mainHost = "127.0.0.1"; first.mainRemotePort = String(mainPort)
-            await first.beginMainConnecting(to: firstPeer)
             try await waitForPairing { first.mainActive && second.mainActive }
             report["mutualMainReadyInApp"] = first.mainSnapshot?.binding != nil && first.mainSnapshot?.binding == second.mainSnapshot?.binding
             try await waitForPairing { first.inputAvailable && second.inputAvailable && !first.inputRemoteDisplays.isEmpty && !second.inputRemoteDisplays.isEmpty }
