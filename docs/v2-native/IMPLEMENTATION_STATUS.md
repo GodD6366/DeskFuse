@@ -2,9 +2,31 @@
 
 更新：2026-11-22。已进入 **Phase 0A**；当前交付输入模型、P-256 身份/配对状态、TCP/QUIC 单机 mTLS PoC，以及可运行的隔离原生历史 App。协议未冻结，尚不能替换现用 macOS 客户端；v1 源码、安装、数据及发行入口保留。目标继续推进到 macOS 一期可替换当前版本，各阶段本地提交，期间不发布。
 
-## 本批交付
+## 最新功能批次（2026-11-22，仅编译）
 
-- `native/macos/Package.swift`：最低 macOS 15，Swift 6 语言模式，无第三方包或 Rust/Go/WebView 链接。
+以下为当前阶段状态，早期 PoC 条目的测试数量仅是当时证据，不能自动用于此后改动。按用户要求，功能优先、集中测试随后进行；不发布、不推送、不替换安装、不读取真实迁移数据。
+
+| 已提交批次 | 实际功能 | 仍未覆盖 |
+|---|---|---|
+| `1c284e5` / `cd3e226` | 工作流编辑、执行、取消、冲突恢复，以及可信 main 上定义/墓碑的摘要确认与持久分页同步 | 跨设备运行验收、自动规则/全局快捷键接入、共享结果业务 |
+| `8f4004c` | 图片/文件输出形态、文字 result.txt、原目标/焦点/权限/generation 校验后发送粘贴、显式结果清理 | 目标应用是否插入、多项格式消费、权限与焦点真实矩阵 |
+| `0cc517e` | HID++ 能力发现及 DPI/SmartShift/HiRes 参数读写回读、最小功能入口 | Divert/软件通知目标保持关闭，实机/官方驱动冲突及恢复证据缺失 |
+| `59aeaef` / `89f9302` | 受保护备份、暂存、排他发布、日志恢复/撤回，以及离线只读 v1 历史转换、内容与 Blob 校验报告 | 安装/首次启动接入；命名列表/title 当前仍是 sidecar；真实数据/断电验证 |
+| `c39201b` / `f045eb8` | 音频授权/会话/jitter/PLC/drift/DSP，静态 vendored Opus，显式 CoreAudio 采集 | 真实编解码和采集、硬件/音质/延迟验收 |
+| `81caceb` / `5158c42` | 独立采集/渲染管线、过期发送门禁、协商/断流关闭，以及显式环境失效观察器 | 网络与 App 最终接线、虚拟麦克风 broker/安装、睡眠/热插拔实测 |
+
+完整隔离快照的 `swift build --package-path <snapshot>/native/macos` 通过。Opus vendored 树 `shasum -a 256 -c SHA256SUMS` 通过；保留上游源码末尾空行，第三方目录单独用 `core.whitespace=-blank-at-eof` 检查，其余提交 `git diff --cached --check` 通过。未运行测试、PoC、App、系统剪贴板、事件注入、麦克风、IOKit 或驱动。
+
+当前并行实现尚未提交：音频主会话/媒体边界修复、虚拟麦克风共享内存/权限与并发边界、工作流自动规则/热键、历史命名列表/title。未经审查提交的代码不能计为已交付。
+
+一期尚不能替换现用版本。剩余功能和接线包含：音频端到端与驱动生命周期；工作流触发/共享；迁移全部配置/布局/鼠标/工作流与本地替换回退；HID++ 恢复路径；多设备任意布局/输入语义和安全路径切换；独立快照流/并发文件块；历史 Quick Look/拖出和物理磁盘预算。之后还需集中双 Mac、macOS 15/Intel、故障/权限/资源与最小跨栈互操作验收。之前 RSS 候选门禁未通过的结论不变。
+
+详细入口：[工作流同步](WORKFLOW_SYNC_IMPLEMENTATION.md)、[结果发布](WORKFLOW_PUBLICATION.md)、[历史迁移](LEGACY_HISTORY_MIGRATION.md)、[音频实现](AUDIO_IMPLEMENTATION.md)、[执行管线](AUDIO_PIPELINE_IMPLEMENTATION.md)。
+
+## 历史阶段交付记录
+
+
+- `native/macos/Package.swift`：最低 macOS 15，Swift 6 语言模式；现静态编译固定版本 libopus，无 Rust/Go/WebView 运行时链接。
 - `DeskFuseCore/Input/`：单 Target 的租约、session/generation/身份/display/topology 检查；累计四维运动；可靠屏障、快照和撤权释放批次。
 - `Tests/`：确定性边界测试与可运行故障 PoC。独立接收器积分核对 1,000 个固定种子、8,000 个 epoch、256,000 个源样本，包含每 epoch 最后 Datagram 丢失、乱序、重复和未来 Motion 先到。
 - `interop/run-native-input-poc.sh`：一条命令运行测试与 release 模式 PoC，保存环境、源码 SHA-256、原始日志与 JSON 报告；结束时重新校验源码哈希。
