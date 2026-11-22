@@ -1490,17 +1490,14 @@ public actor ClipboardHistoryStore {
         invalidateDiskUsage()
     }
 
-    /// Enable incremental auto-vacuum for new databases, and migrate an existing
-    /// database once so deleted pages can be reclaimed without a runtime VACUUM.
-    /// If the one-time migration cannot complete, the budget still rejects new
-    /// writes when the physical ceiling is reached.
+    /// Enable incremental auto-vacuum for an empty database. Existing stores
+    /// retain their mode: a full VACUUM can need another database-sized file
+    /// and must not silently run before disk admission during ordinary open.
     private static func prepareDiskReclamation(_ db: HistorySQLite) throws {
         let mode = try db.scalar("PRAGMA auto_vacuum")
         guard mode != 2 else { return }
-        try? db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-        if try db.scalar("PRAGMA page_count") > 0 {
-            try? db.execute("VACUUM")
-        }
+        guard try db.scalar("PRAGMA page_count") == 0 else { return }
+        try db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     }
 
     private static func fileExistsNoFollow(_ url: URL) -> Bool {
