@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>D3 · Mac 配对核验 sheet</title>
+<link rel="stylesheet" href="../glass.css" />
+<style>
+  .msheet .fp8 { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; }
+  .msheet .cell {
+    height: 28px; border-radius: 8px; display: flex; align-items: center; justify-content: center;
+    font-family: "SF Mono", monospace; font-size: 11px; letter-spacing: .2px;
+    background: rgba(255,255,255,.44); box-shadow: inset 0 0 0 .5px rgba(255,255,255,.65);
+  }
+  .msheet .cell.net { color: var(--ink-2); background: rgba(255,255,255,.3); }
+  .msheet .cell.match { background: rgba(31,157,85,.15); color: #14713c; box-shadow: inset 0 0 0 .5px rgba(31,157,85,.26); font-weight: 600; }
+  .msheet .cell.diff { background: rgba(214,124,0,.18); color: #8a5000; box-shadow: inset 0 0 0 .5px rgba(214,124,0,.3); font-weight: 700; }
+  .msheet .cell.pending { color: var(--ink-3); background: transparent; box-shadow: inset 0 0 0 1px rgba(18,20,26,.14); }
+  .msheet .cell.caret { box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 0 3px rgba(10,124,255,.16); }
+  .cmp { border-radius: 14px; background: rgba(255,255,255,.34); box-shadow: inset 0 0 0 .5px rgba(255,255,255,.6); padding: 8px 10px 10px; }
+  .idxrow { display: grid; grid-template-columns: 66px repeat(8, 1fr); gap: 5px; font-size: 9px; color: var(--ink-3); text-align: center; }
+  .cmprow { display: grid; grid-template-columns: 66px repeat(8, 1fr); gap: 5px; align-items: center; margin-top: 5px; }
+  .cmprow .side { font-size: 11px; color: var(--ink-2); }
+  .cmprow .side.strong { color: var(--ink); font-weight: 600; }
+</style>
+</head>
+<body class="shot">
+<div class="desktop">
+  <img class="wall" src="../assets/wall-mac.png" alt="" />
+
+  <div class="menubar">
+    <span class="app">DeskFuse</span>
+    <span>文件</span><span>编辑</span><span>显示</span><span>窗口</span><span>帮助</span>
+    <span class="grow"></span>
+    <span class="icons">
+      <svg width="17" height="13" viewBox="0 0 17 13" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="1" y="1.6" width="6.6" height="4.6" rx="1.2"/><rect x="9.4" y="1.6" width="6.6" height="4.6" rx="1.2"/><rect x="4.2" y="7.8" width="6.6" height="4.6" rx="1.2"/></svg>
+      <span>9:41</span>
+    </span>
+  </div>
+
+  <div class="window">
+    <div class="traffic"><i></i><i></i><i></i></div>
+    <aside class="msidebar">
+      <div class="brand"><span class="mark"></span><span>DeskFuse</span></div>
+      <div class="mnav on"><span class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.4" y="2.4" width="9.6" height="6.6" rx="1.6"/><path d="M4.6 11.8h3.2" stroke-linecap="round"/><rect x="10.4" y="7" width="4.2" height="6.6" rx="1.4"/></svg></span><span>设备</span></div>
+      <div class="mnav"><span class="ic"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.6" y="2.2" width="10.8" height="12" rx="2.6"/><rect x="5.6" y="1.2" width="4.8" height="2.6" rx="1.3" fill="currentColor" stroke="none"/><path d="M5.2 7.2h5.6M5.2 10h3.6" stroke-linecap="round"/></svg></span><span>剪贴板</span><span class="count">6</span></div>
+      <div class="mside-group"><span>已配对设备</span><span>1</span></div>
+      <div class="mdev"><span class="dot ok"></span><svg width="17" height="14" viewBox="0 0 17 14" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1" y="1.6" width="11.4" height="7.4" rx="1.6"/><path d="M4.2 12.2h5" stroke-linecap="round"/></svg><span class="name">MacBook Pro</span><span class="meta">已连接</span></div>
+      <div class="mside-foot">
+        <div class="mfoot"><span class="ic"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="7" cy="7" r="5.6"/><path d="M7 4.4v3.4M7 9.6v.1" stroke-linecap="round"/></svg></span><span>反馈问题</span></div>
+        <div class="mfoot"><span class="ic"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="4.2" y="1.6" width="8.2" height="9.4" rx="2"/><path d="M9.8 11.2v.6a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4V4.6a1.4 1.4 0 0 1 1.4-1.4h.6"/></svg></span><span>复制诊断</span></div>
+      </div>
+    </aside>
+    <main class="mcontent">
+      <div class="mtoolbar">
+        <span class="title">设备</span><span class="crumb">MacBook Pro</span><span class="grow"></span>
+        <span class="mstatus"><span class="dot ok"></span><b>已连接</b><span style="color:var(--ink-3)">TCP · 12 ms</span></span>
+      </div>
+      <div class="mpage">
+        <div class="mhero">
+          <span class="glyph"><svg width="24" height="20" viewBox="0 0 24 20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.2" y="2" width="16" height="10.4" rx="2"/><path d="M6 17h7" stroke-linecap="round"/><rect x="18.4" y="9" width="4.4" height="9" rx="1.6"/></svg></span>
+          <div><h1>MacBook Pro</h1><div class="sub">隔离开发连接 · 本次会话</div></div>
+        </div>
+        <section class="msection glass">
+          <div class="head"><span class="name">键鼠共享</span><span class="state"><span class="dot"></span>未启用</span></div>
+          <div class="body"><div class="mrow"><span class="label">允许这台设备控制本机</span><span class="grow"></span><span class="mswitch"><i></i></span></div></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="msheet-scrim"></div>
+
+  <div class="msheet glass strong">
+    <div style="display:flex;align-items:flex-start;gap:12px">
+      <div style="flex:1">
+        <h2 style="margin:0;font-size:16px;font-weight:700;letter-spacing:-.2px">配对 MacBook Pro</h2>
+        <div style="font-size:12px;color:var(--ink-2);margin-top:3px">先在两台 Mac 上各看一眼本机指纹，再在这台机器上输入对端屏幕显示的完整指纹。</div>
+        <div class="steps" style="margin-top:10px">
+          <span class="s done"><span class="n">✓</span>连接方式</span><span class="line"></span>
+          <span class="s now"><span class="n">2</span>核对指纹</span><span class="line"></span>
+          <span class="s"><span class="n">3</span>完成</span>
+        </div>
+      </div>
+    </div>
+
+    <div style="display:flex;align-items:baseline;gap:8px;margin:16px 0 6px">
+      <span style="font-size:12px;font-weight:600">本机指纹</span>
+      <span style="font-size:11.5px;color:var(--ink-3)">请对端操作者核对这些字符</span>
+      <span style="flex:1"></span>
+      <span class="mbtn sm">复制</span>
+    </div>
+    <div class="fp8">
+      <span class="cell">9FC638AF</span><span class="cell">1AA1D783</span><span class="cell">D7765888</span><span class="cell">532CF7F1</span>
+      <span class="cell">ADAE7658</span><span class="cell">21D12682</span><span class="cell">D9E40710</span><span class="cell">A03ACD99</span>
+    </div>
+
+    <div style="display:flex;align-items:baseline;gap:8px;margin:16px 0 6px">
+      <span style="font-size:12px;font-weight:600">核对对端指纹</span>
+      <span style="font-size:11.5px;color:var(--ink-3)">逐组输入，与本次连接报告一致时变绿</span>
+      <span style="flex:1"></span>
+      <span class="tag ok">5 / 8 组一致</span>
+    </div>
+
+    <div class="cmp">
+      <div class="idxrow"><span></span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8</span></div>
+      <div class="cmprow">
+        <span class="side">本次连接</span>
+        <span class="cell net">E681F745</span><span class="cell net">17F770B3</span><span class="cell net">CD09F842</span><span class="cell net">9C5E9BC4</span>
+        <span class="cell net">445DD8E6</span><span class="cell net">42C7D73E</span><span class="cell net">9584EA09</span><span class="cell net">D9EA5ECC</span>
+      </div>
+      <div class="cmprow">
+        <span class="side strong">对端屏幕</span>
+        <span class="cell match">E681F745</span><span class="cell match">17F770B3</span><span class="cell match">CD09F842</span><span class="cell match">9C5E9BC4</span>
+        <span class="cell match">445DD8E6</span><span class="cell diff">42C7D93E</span><span class="cell pending">· · · ·</span><span class="cell pending caret"></span>
+      </div>
+    </div>
+
+    <div class="footnote" style="padding-left:0;margin-top:8px">第 6 组与本次连接不同：再看一眼对端屏幕，是 <b class="mono">42C7D73E</b> 还是 <b class="mono">42C7D93E</b>。全部一致后才能保存。</div>
+
+    <div style="display:flex;align-items:center;gap:8px;margin-top:14px">
+      <span class="mbtn">取消配对</span>
+      <span style="flex:1"></span>
+      <span class="mbtn">重新连接</span>
+      <span class="mbtn primary off">已核对完整指纹</span>
+    </div>
+  </div>
+</div>
+</body>
+</html>

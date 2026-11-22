@@ -1,23 +1,34 @@
-# ui-v2 素材
+# 稿件素材
 
-## empty-devices.png
+壁纸只用于稿子背景，让玻璃材质有东西可以折射；不打包进 App，实际运行使用系统壁纸。
 
-- 用途：设备页在没有已配对设备时的空状态插图（`06-empty.html`）。
-- 生成方式：Atelier `images generate`，模型 `gpt-image-2.5-flare`，尺寸 1536×1024，quality high。
-- 版本页：https://tools.godd.site:6443/studio/37a7d567-366f-4149-88e2-914ce46537e7?generation=490de672-4d85-4363-a280-50878b055e7f
-- 提示词：
+## wall-mac.png / wall-ios.png
+
+- 生成方式：Atelier `images generate`，模型 `gpt-image-2.5-flare`，quality high。
+- 处理：`sips -Z 1400` / `sips -Z 900` 下采样，只保留渲染需要的尺寸。
+- 重新生成时保持三条：高调（亮）、低饱和粉彩、无文字无物体；否则玻璃上的墨色对比度会掉。
+
+### 桌面（16:10）
+
+版本页：https://tools.godd.site:6443/studio/885b1f2d-a315-4972-8295-bbb48f4f0234?generation=64ade76e-540e-4950-9337-ee508a8b9c5c
 
 ```
-Minimal flat vector illustration for a macOS app empty state, 3:2 landscape.
-Two laptops side by side, slight three-quarter top-down angle, thin 1.5px
-graphite (#33353B) outlines, warm off-white background #F4F4F2. Left laptop
-lid open with screen filled in signal orange (#F2582A) flat color; right
-laptop screen warm white. Between them a short dashed hairline path in orange
-with a small orange cursor arrow at its end, suggesting a pointer and
-clipboard travelling between two computers. Very simple geometric shapes,
-rounded corners, large negative space, no text, no letters, no UI chrome, no
-gradients, no glow, one very soft contact shadow only. Calm, precise,
-technical, Apple-like product illustration.
+Abstract desktop wallpaper in the style of macOS Tahoe Liquid Glass: soft
+translucent ribbons of light flowing diagonally, high-key pastel palette
+(pale sky blue, lavender, warm peach, mint), gentle depth of field, glassy
+refraction and light caustics, very subtle film grain, bright and airy so
+dark text stays readable on top, no text, no logos, no objects, no UI,
+16:10 landscape.
 ```
 
-重新生成时保持「无文字、单一橙色、暖白背景」三条，否则会与 `app.css` 的浅色背景和品牌色不一致。
+### iPhone（9:19.5）
+
+版本页：https://tools.godd.site:6443/studio/20f6a680-6e40-4d5d-bb84-484ca6160a73?generation=0608d5d4-6aef-4f00-8ae3-01f6b8be2f83
+
+```
+Abstract iPhone wallpaper in the style of iOS 26 Liquid Glass: soft
+translucent ribbons of light flowing vertically, high-key pastel palette
+(pale sky blue, lavender, warm peach, mint), glassy refraction, gentle
+bokeh, very subtle grain, bright and airy so dark text stays readable,
+no text, no logos, no objects, no UI, 9:19.5 portrait.
+```
