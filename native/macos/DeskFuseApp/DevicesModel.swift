@@ -517,6 +517,7 @@ final class DevicesModel: ObservableObject {
     }
     private func recordFile(_ error: any Error) {
         diagnosticError = String(String(describing: error).prefix(1024))
+        if error as? TransferError == .insufficientDiskSpace { transferError = TransferConnection.recovery(error); return }
         transferError = (error as? AppActionError).map { if case .clipboardChanged = $0 { true } else { false } } == true ? "准备文件时剪贴板已改变，请重新复制。" : "文件未能准备完成。请重试；仍失败时复制诊断并反馈。"
     }
     func setAutomaticClipboardSync(_ enabled: Bool) async {

@@ -62,6 +62,13 @@ public actor TransferReceiveStore {
         guard jobs.count < Self.maximumJobs else { throw TransferError.tooLarge }
         let used = jobs.values.reduce(UInt64(0)) { $0 + $1.storageBytes }
         guard manifest.totalBytes <= quotaBytes - used else { throw TransferError.tooLarge }
+        // Existing sparse/incomplete jobs have promised capacity too. Include
+        // missing payload and receipt records before admitting another job.
+        let pending = jobs.values.reduce(UInt64(0)) { $0 + $1.remainingDiskBytes }
+        let chunks = manifest.entries.filter { $0.kind == .file }.reduce(UInt64(0)) {
+            $0 + ($1.byteCount == 0 ? 1 : ($1.byteCount - 1) / UInt64(TransferManifest.chunkBytes) + 1)
+        }
+        try root.requireAvailable(pending + manifest.totalBytes + chunks * 44 + UInt64(manifest.entries.count) * 8192 + UInt64(TransferManifest.maximumEncodedBytes))
         let staging = ".\(manifest.transferID).admitting", directory = try root.child(staging, create: true)
         var renamed = false
         do {
@@ -123,6 +130,7 @@ public actor TransferReceiveStore {
                       try Self.chunkHash(job.directory, manifest: job.manifest, fileIndex: fileIndex, chunkIndex: chunkIndex) == hash else { throw TransferError.integrityFailure }
                 return job.status // An exact durable retransmission is idempotent.
             }
+            try root.requireAvailable(UInt64(bytes.count) + 8192)
             let handle = try job.directory.openMutableFile("\(fileIndex).part")
             do {
                 let before = try TransferFileSignature(handle.fileDescriptor)
@@ -172,6 +180,8 @@ public actor TransferReceiveStore {
         if !job.materialized {
             let used = jobs.values.reduce(UInt64(0)) { $0 + $1.storageBytes }
             guard job.manifest.totalBytes <= quotaBytes - used else { throw TransferError.tooLarge }
+            let pending = jobs.values.reduce(UInt64(0)) { $0 + $1.remainingDiskBytes }
+            try root.requireAvailable(pending + job.manifest.totalBytes + UInt64(job.manifest.entries.count) * 8192)
             let temporary = ".\(UUID()).materializing", output = try job.directory.child(temporary, create: true)
             var renamed = false
             do {
@@ -461,6 +471,11 @@ private final class ReceiveJob {
         guard source == self.source, hash == manifest.sha256 else { throw TransferError.bindingMismatch }
     }
     var storageBytes: UInt64 { manifest.totalBytes * (materialized ? 2 : 1) }
+    var remainingDiskBytes: UInt64 {
+        let bytes = progress.values.reduce(UInt64(0)) { $0 + $1.bytes }
+        let chunks = progress.values.reduce(0) { $0 + $1.count - $1.received }
+        return manifest.totalBytes - bytes + UInt64(chunks) * 44
+    }
     var status: TransferReceiveStatus {
         TransferReceiveStatus(transferID: manifest.transferID, source: source, manifestHash: manifest.sha256,
                               phase: blocked ? .failed : progress.values.allSatisfy(\.verified) ? .verified : .receiving,
