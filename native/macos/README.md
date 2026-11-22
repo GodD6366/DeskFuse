@@ -140,3 +140,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 自动历史记录与每连接自动剪贴板同步已加入显式开关，默认关闭；开启后250ms观察新复制，敏感/自身origin跳过，接收下载按generation/同步epoch防止覆盖本机新复制。默认手动模式不变，文件仍显式操作。仅编译检查，未运行实际监听或测试；见 [AUTOMATIC_CLIPBOARD_POC.md](AUTOMATIC_CLIPBOARD_POC.md)。
 
 局域网发现已接NWBrowser和用户主动等待时的DNS-SD广告，列表可直接请求配对/连接；配对保存后自动经context绑定端口建立main，双Ready后停止pair资源。手动地址保留，发现名称不授予信任。仅编译未启动或测试；见 [DISCOVERY_POC.md](DISCOVERY_POC.md)。
+
+输入现公告最多16个本机接收显示器，仍只有一个活跃lease；新增显式方向/屏幕选择的自动跨屏，边缘比例映射、按住不切换、返回等远端释放确认再复位。仅全部产品编译，未运行全局tap或光标操作；见 [SCREEN_CROSSING_POC.md](SCREEN_CROSSING_POC.md)。
