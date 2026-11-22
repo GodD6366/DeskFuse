@@ -24,6 +24,9 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var networkInterfaces: [NativeNetworkInterface] = []
     @Published private(set) var selectedNetworkInterface = ""
     private let interfaceInventory = NativeNetworkInterfaces()
+    private var connectionEnvironment: NativeConnectionEnvironmentObserver?
+    private var environmentCleanup: Task<Void, Never>?
+    private var connectionBlocks: Set<NativeConnectionEnvironmentObserver.Block> = []
     @Published private(set) var snapshot: PairingSnapshot?
     @Published private(set) var port: UInt16?
     @Published private(set) var busy = false
@@ -139,7 +142,7 @@ final class DevicesModel: ObservableObject {
     var localTrustCommitted: Bool { snapshot?.localTrustCommitted == true }
     var mainActive: Bool { main?.isActive == true }
     var hasMainAttempt: Bool { main != nil && main?.isStopped == false }
-    var canReconnect: Bool { reconnectPlan != nil && !hasMainAttempt && !busy && !reconnecting }
+    var canReconnect: Bool { connectionBlocks.isEmpty && reconnectPlan != nil && !hasMainAttempt && !busy && !reconnecting }
     var mainStatus: String {
         if reconnecting, !mainActive { return "正在恢复连接（\(reconnectAttempts)/3）…" }
         return switch mainSnapshot?.phase {
@@ -164,6 +167,8 @@ final class DevicesModel: ObservableObject {
         try ephemeral ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
     }
     func start() async {
+        guard !stopping else { return }
+        observeConnectionEnvironment()
         interfaceInventory.onInterfaces = { [weak self] in self?.networkInterfaces = $0 }
         interfaceInventory.start()
         if let loading { await loading.value; return }
@@ -183,6 +188,47 @@ final class DevicesModel: ObservableObject {
         }
         await loading?.value
         loading = nil
+    }
+    private func observeConnectionEnvironment() {
+        guard connectionEnvironment == nil else { return }
+        let observer = NativeConnectionEnvironmentObserver { [weak self] blocks in
+            self?.connectionEnvironmentChanged(blocks)
+        }
+        connectionEnvironment = observer
+        observer.start()
+    }
+    private func connectionEnvironmentChanged(_ blocks: Set<NativeConnectionEnvironmentObserver.Block>) {
+        guard !stopping else { return }
+        let wasBlocked = !connectionBlocks.isEmpty
+        connectionBlocks = blocks
+        if !blocks.isEmpty {
+            cancelReconnect()
+            generation += 1
+            mainGeneration += 1
+            // Retire business owners before closing the transport. Input stop
+            // releases locally held keys; all new owners start without grants.
+            stopInput()
+            stopClipboard()
+            let pairing = node
+            pairing?.stop(reason: "environment:suspended")
+            let previous = environmentCleanup
+            environmentCleanup = Task { [weak self] in
+                await previous?.value
+                await pairing?.close()
+                guard let self, self.node === pairing else { return }
+                self.node = nil; self.snapshot = nil; self.port = nil
+                self.pairingRequest = nil; self.pairingRole = nil
+                self.decidedPairingContext = nil
+            }
+            main?.close(reason: "environment:suspended")
+            recoveryMessage = "睡眠、锁屏或用户切换已关闭连接与控制。恢复后会建立新会话。"
+        } else if wasBlocked {
+            reconnectAttempts = 0
+            recoveryMessage = automaticReconnect && reconnectArmed
+                ? "环境已恢复，正在重新验证连接；接收和控制需要重新开启。"
+                : "环境已恢复。请重新连接，并重新开启需要的接收或控制。"
+            scheduleReconnect(reason: "transport:environment-resumed")
+        }
     }
     func startDiscovery() async {
         await start()
@@ -234,6 +280,8 @@ final class DevicesModel: ObservableObject {
         await begin(role: .initiator, bindHost: nil, duration: 120_000)
     }
     private func begin(role: PairingRole, bindHost: NWEndpoint.Host?, duration: UInt64, endpoint: NWEndpoint? = nil) async {
+        await environmentCleanup?.value
+        guard connectionBlocks.isEmpty else { error = "请解锁并恢复当前用户会话后再配对。"; return }
         guard !busy, !stopping, node == nil, !hasMainAttempt, let identity else { return }
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetPort = UInt16(remotePort.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -352,6 +400,8 @@ final class DevicesModel: ObservableObject {
         await beginMain(for: peer, accepting: false, bindHost: nil)
     }
     private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, mode: MainTransportMode? = nil, listenPort: UInt16? = nil, isRecovery: Bool = false, interfaceBinding: NativeInterfaceBinding? = nil) async {
+        await environmentCleanup?.value
+        guard connectionBlocks.isEmpty else { mainError = "请解锁并恢复当前用户会话后再连接。"; return }
         guard !busy, !stopping, !hasMainAttempt, let identity else { return }
         let address = mainHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(mainRemotePort.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -413,7 +463,7 @@ final class DevicesModel: ObservableObject {
                         self.attachAudio(to: opened)
                     } catch { self.recordInput(error); opened.close(reason: "business-setup-failed:\(error)") }
                 }
-                if let reason = snapshot.reason, snapshot.phase == .closed, !["local-disconnected", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
+                if let reason = snapshot.reason, snapshot.phase == .closed, !reason.hasPrefix("environment:"), !["local-disconnected", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
                     self.recordMain(reason)
                 }
             }
@@ -460,7 +510,7 @@ final class DevicesModel: ObservableObject {
         }
     }
     private func scheduleReconnect(reason: String) {
-        guard automaticReconnect, reconnectArmed, !stopping, reconnectTask == nil, let plan = reconnectPlan,
+        guard connectionBlocks.isEmpty, automaticReconnect, reconnectArmed, !stopping, reconnectTask == nil, let plan = reconnectPlan,
               reason.hasPrefix("transport:"), !["malformed", "binding", "protocol", "identity", "unexpected", "unsupported", "trust"].contains(where: { reason.localizedCaseInsensitiveContains($0) }) else { return }
         guard reconnectAttempts < 3 else { recoveryMessage = "自动恢复已尝试三次。请检查网络和对端，再点击重新连接。"; return }
         reconnectAttempts += 1; reconnecting = true; reconnectGeneration += 1
@@ -497,6 +547,8 @@ final class DevicesModel: ObservableObject {
         catch { record(error) }
     }
     func close() async {
+        connectionEnvironment?.stop(); connectionEnvironment = nil
+        connectionBlocks.removeAll()
         mouseHardware.stop()
         stopDiscovery()
         interfaceInventory.stop()
@@ -513,6 +565,8 @@ final class DevicesModel: ObservableObject {
         await inputCleanup?.value
         await audioCleanup?.value
         await reconnectCleanup?.value
+        await environmentCleanup?.value
+        environmentCleanup = nil
     }
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
         let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
