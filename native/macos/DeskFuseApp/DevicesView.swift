@@ -36,6 +36,10 @@ struct DevicesView: View {
                             .foregroundStyle(.orange).textSelection(.enabled)
                     }
                     savedDevices
+                    if let message = model.connectionPreferencesError {
+                        Label(message, systemImage: "externaldrive.badge.exclamationmark")
+                            .foregroundStyle(.orange)
+                    }
                     inputSection
                     if let error = model.inputError {
                         Label(error, systemImage: "exclamationmark.triangle")
@@ -148,7 +152,7 @@ struct DevicesView: View {
             Text("\(model.sessions.count)/\(NativePeerSessionPool.maximumSessions) 已管理")
                 .font(.caption).foregroundStyle(.secondary)
         }
-        Picker("手动连接传输", selection: $model.mainTransport) {
+        Picker("手动连接传输", selection: Binding(get: { model.mainTransport }, set: { model.setMainTransport($0) })) {
             Text("自动（优先 QUIC）").tag(MainTransportMode.automatic)
             Text("TCP").tag(MainTransportMode.tcp)
             Text("QUIC").tag(MainTransportMode.quic)
@@ -248,6 +252,9 @@ private struct UnmanagedPeerRow: View {
             HStack(spacing: 8) {
                 TextField("对端 IP 或主机名", text: $host).textFieldStyle(.roundedBorder)
                 TextField("等待连接端口", text: $port).textFieldStyle(.roundedBorder).frame(width: 140)
+                if model.hasRememberedConnection(peer) {
+                    Button("使用上次连接") { Task { await model.reconnectRemembered(peer) } }
+                }
                 Button("等待这台设备连接") { Task { await model.waitForConnection(to: peer) } }
                 Button("连接这台设备") { Task { await model.connect(peer, host: host, port: port) } }
             }.disabled(model.busy || model.sessions.count >= NativePeerSessionPool.maximumSessions)
@@ -267,6 +274,18 @@ private struct PeerSessionCard: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if !session.mainActive { manualConnect }
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("网络中断后自动恢复", isOn: Binding(
+                    get: { session.automaticReconnect },
+                    set: { session.setAutomaticReconnect($0) }
+                ))
+                Toggle("启动时恢复这台设备的连接", isOn: Binding(
+                    get: { session.restoreOnLaunch },
+                    set: { session.setRestoreOnLaunch($0) }
+                )).disabled(!session.canRememberConnection)
+                Text("只恢复已配对设备的网络连接。键鼠、音频、剪贴板和文件接收仍需重新开启。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let error = session.mainError {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).textSelection(.enabled)
@@ -338,10 +357,6 @@ private struct PeerSessionCard: View {
             HStack {
                 Button("等待这台设备连接") { Task { await model.waitForConnection(to: session.peer) } }
                 Button("连接这台设备") { Task { await model.connect(session.peer, host: host, port: port) } }
-                Toggle("网络中断后自动恢复", isOn: Binding(
-                    get: { session.automaticReconnect },
-                    set: { session.setAutomaticReconnect($0) }
-                ))
             }
             if let value = session.port {
                 Text("等待连接端口：\(String(value))").textSelection(.enabled)

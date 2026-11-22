@@ -90,6 +90,9 @@ final class DevicesModel: ObservableObject {
     var inputStackOwner: InputStackOwner?
     var inputStackLease: NativeInputStackLease?
     weak var runtime: AppRuntime?
+    private var restoredConnections = false
+    private var connectionPreferencesObserver: AnyCancellable?
+    var connectionPreferencesError: String? { runtime?.preferencesError }
     var clipboardObserverInstalled = false
     private struct AutomaticClipboardCapture {
         let generation: Int
@@ -153,6 +156,11 @@ final class DevicesModel: ObservableObject {
         mouseProfilesModel = MouseProfilesModel(directory: directory.appendingPathComponent("MouseProfiles", isDirectory: true))
         self.directory = directory; self.ephemeral = ephemeral; self.runtime = runtime
         selectedNetworkInterface = runtime?.preferences.networkInterfaceName ?? ""
+        automaticReconnect = runtime?.preferences.automaticPeerReconnect ?? false
+        mainTransport = runtime?.preferences.defaultMainTransport ?? .automatic
+        connectionPreferencesObserver = runtime?.$preferencesError.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         mouseHardware.acknowledgedProfile = { [weak self] in
             guard let self,
                   let session = (self.mouseProfileSession?.mainActive == true ? self.mouseProfileSession : nil)
@@ -201,6 +209,37 @@ final class DevicesModel: ObservableObject {
         }
         await loading?.value
         loading = nil
+        await restoreRememberedConnections()
+    }
+
+    private func restoreRememberedConnections() async {
+        guard !restoredConnections, !stopping, connectionBlocks.isEmpty,
+              identity != nil, let runtime else { return }
+        restoredConnections = true
+        let bookmarks = runtime.preferences.peerConnections
+        let ordered = peers.sorted {
+            let left = bookmarks[$0.deviceID.fingerprint]?.restoreOnLaunch == true
+            let right = bookmarks[$1.deviceID.fingerprint]?.restoreOnLaunch == true
+            if left != right { return left }
+            return $0.deviceID.fingerprint < $1.deviceID.fingerprint
+        }
+        for peer in ordered where bookmarks[peer.deviceID.fingerprint]?.restoreOnLaunch == true {
+            guard !stopping else { return }
+            guard let session = pool.session(for: peer.deviceID) ?? createSession(peer) else { continue }
+            if session.restoreOnLaunch { await session.reconnect() }
+        }
+    }
+
+    func hasRememberedConnection(_ peer: TrustedPeer) -> Bool {
+        runtime?.preferences.peerConnections[peer.deviceID.fingerprint] != nil
+    }
+
+    func reconnectRemembered(_ peer: TrustedPeer) async {
+        await start()
+        guard !stopping, hasRememberedConnection(peer),
+              peers.contains(where: { $0.deviceID == peer.deviceID }),
+              let session = pool.session(for: peer.deviceID) ?? createSession(peer) else { return }
+        await session.reconnect()
     }
 
     func installClipboardObserver() {
@@ -273,6 +312,7 @@ final class DevicesModel: ObservableObject {
                 self.decidedPairingContext = nil
             }
         } else if wasBlocked {
+            if !restoredConnections { Task { await restoreRememberedConnections() } }
             for session in sessions {
                 session.environmentResumed()
                 session.resumeReconnectIfArmed()
@@ -514,7 +554,8 @@ final class DevicesModel: ObservableObject {
             identity: identity,
             directory: directory,
             runtime: runtime,
-            automaticReconnect: automaticReconnect
+            automaticReconnect: automaticReconnect,
+            savedConnection: runtime?.preferences.peerConnections[peer.deviceID.fingerprint]
         )
         session.coordinator = self
         guard pool.insert(session) else {
@@ -620,6 +661,18 @@ final class DevicesModel: ObservableObject {
 
     func setAutomaticReconnect(_ enabled: Bool) {
         automaticReconnect = enabled
+        if let runtime {
+            var next = runtime.preferences; next.automaticPeerReconnect = enabled
+            runtime.updatePreferences(next)
+        }
+    }
+
+    func setMainTransport(_ mode: MainTransportMode) {
+        mainTransport = mode
+        if let runtime {
+            var next = runtime.preferences; next.defaultMainTransport = mode
+            runtime.updatePreferences(next)
+        }
     }
 
     func reconnectMain() async {
@@ -637,7 +690,14 @@ final class DevicesModel: ObservableObject {
             refreshSessions()
         }
         await stopPairing()
-        do { peers = try await PeerTrustAdministration.forgetLocally(peer.deviceID, directory: directory) }
+        do {
+            peers = try await PeerTrustAdministration.forgetLocally(peer.deviceID, directory: directory)
+            if let runtime {
+                var next = runtime.preferences
+                next.peerConnections.removeValue(forKey: peer.deviceID.fingerprint)
+                runtime.updatePreferences(next)
+            }
+        }
         catch { record(error) }
         loadScreenLayout()
     }

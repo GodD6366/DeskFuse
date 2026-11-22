@@ -24,12 +24,15 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var historyPayloadBytes = 1_073_741_824
     public var transferPayloadBytes: UInt64 = 1_073_741_824
     public var screenLayouts: [String: PeerScreenLayout] = [:]
+    public var automaticPeerReconnect = false
+    public var defaultMainTransport: MainTransportMode = .automatic
+    public var peerConnections: [String: NativePeerConnectionPreference] = [:]
     public var networkInterfaceName: String?
     public init() {}
     private enum CodingKeys: String, CodingKey {
         case schema, automaticHistory, historyPanelHotKeyEnabled, historyPanelHotKey
         case historyRetentionDays, historyExcludedBundleIDs
-        case historyEntries, historyPayloadBytes, transferPayloadBytes, screenLayouts, networkInterfaceName
+        case historyEntries, historyPayloadBytes, transferPayloadBytes, screenLayouts, networkInterfaceName, peerConnections, automaticPeerReconnect, defaultMainTransport
     }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -43,6 +46,9 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         historyPayloadBytes = try values.decode(Int.self, forKey: .historyPayloadBytes)
         transferPayloadBytes = try values.decode(UInt64.self, forKey: .transferPayloadBytes)
         screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
+        automaticPeerReconnect = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerReconnect) ?? false
+        defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
+        peerConnections = try values.decodeIfPresent([String: NativePeerConnectionPreference].self, forKey: .peerConnections) ?? [:]
         networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
         self = try validated()
     }
@@ -62,6 +68,12 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             throw HistoryError.invalidData
         }
         try historyPanelHotKey?.validate()
+        guard peerConnections.count <= 256,
+              peerConnections.values.filter(\.restoreOnLaunch).count <= 8 else { throw HistoryError.invalidData }
+        for (id, connection) in peerConnections {
+            _ = try DeviceID(fullFingerprint: id)
+            try connection.validate()
+        }
         if let name = networkInterfaceName {
             guard !name.isEmpty, name.utf8.count <= 31, name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }) else { throw HistoryError.invalidData }
         }

@@ -18,6 +18,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     @Published private(set) var busy = false
     @Published private(set) var mainError: String?
     @Published private(set) var recoveryMessage: String?
+    @Published private(set) var restoreOnLaunch = false
     @Published private(set) var automaticReconnect: Bool
     @Published private(set) var reconnecting = false
     @Published private(set) var port: UInt16?
@@ -124,14 +125,35 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var inputCleanup: Task<Void, Never>?
     private var restoringScreenLayout = false
 
-    init(peer: TrustedPeer, identity: NativeIdentity, directory: URL, runtime: AppRuntime?, automaticReconnect: Bool) {
+    init(peer: TrustedPeer, identity: NativeIdentity, directory: URL, runtime: AppRuntime?, automaticReconnect: Bool, savedConnection: NativePeerConnectionPreference? = nil) {
         self.id = peer.deviceID
         self.peer = peer
         self.identity = identity
         self.directory = directory
         self.runtime = runtime
-        self.automaticReconnect = automaticReconnect
-        self.reconnectArmed = automaticReconnect
+        self.automaticReconnect = savedConnection?.automaticReconnect ?? automaticReconnect
+        self.reconnectArmed = self.automaticReconnect
+        if let savedConnection {
+            self.restoreOnLaunch = savedConnection.restoreOnLaunch
+            let accepting: Bool
+            let bindHost: NWEndpoint.Host?
+            let endpoint: NWEndpoint?
+            let port: UInt16?
+            switch savedConnection.endpoint {
+            case let .listener(host, value):
+                accepting = true; bindHost = host.map { NWEndpoint.Host($0) }; endpoint = nil; port = value
+            case let .hostPort(host, value):
+                accepting = false; bindHost = nil
+                endpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: value)!)
+                port = nil
+            case let .bonjour(name, domain):
+                accepting = false; bindHost = nil
+                endpoint = .service(name: name, type: NativeDiscovery.serviceType, domain: domain, interface: nil)
+                port = nil
+            }
+            self.reconnectPlan = ReconnectPlan(peer: peer, accepting: accepting, bindHost: bindHost,
+                endpoint: endpoint, mode: savedConnection.transport, interfaceBinding: nil, port: port)
+        }
     }
 
     func update(peer: TrustedPeer) {
@@ -190,7 +212,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 guard let self, let opened, self.main === opened else { return }
                 self.mainSnapshot = snapshot
                 self.stateChanged()
-                if let port = snapshot.listeningPort { self.reconnectPlan?.port = port; self.port = port }
+                if let port = snapshot.listeningPort { self.reconnectPlan?.port = port; self.port = port; self.persistConnection() }
                 if snapshot.phase == .closed {
                     if let ready = self.mainReadyAt, NativePairingClock.milliseconds - ready >= 30_000 {
                         self.reconnectAttempts = 0
@@ -202,6 +224,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.scheduleReconnect(reason: snapshot.reason ?? "")
                 }
                 if snapshot.phase == .active {
+                    self.persistConnection()
                     self.mainReadyAt = NativePairingClock.milliseconds
                     if isRecovery {
                         self.recoveryMessage = "连接已恢复。请重新开启需要的接收或控制；文件可从保存进度继续。"
@@ -228,7 +251,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             if accepting {
                 let value = try await opened.startAccepting(bindHost: bindHost, port: listenPort)
-                if operation == mainGeneration { reconnectPlan?.port = value; port = value }
+                if operation == mainGeneration { reconnectPlan?.port = value; port = value; persistConnection() }
             } else if let endpoint {
                 try opened.connect(endpoint: endpoint)
             } else {
@@ -258,9 +281,48 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func setAutomaticReconnect(_ enabled: Bool) {
         automaticReconnect = enabled; reconnectArmed = enabled
+        persistConnection()
         stateChanged()
         if !enabled { cancelReconnect() }
         else if main?.isStopped == true { scheduleReconnect(reason: mainSnapshot?.reason ?? "") }
+    }
+
+    var canRememberConnection: Bool { connectionPreference() != nil }
+
+    func setRestoreOnLaunch(_ enabled: Bool) {
+        guard !enabled || canRememberConnection else { return }
+        restoreOnLaunch = enabled
+        persistConnection()
+        stateChanged()
+    }
+
+    private func connectionPreference() -> NativePeerConnectionPreference? {
+        guard let plan = reconnectPlan else { return nil }
+        let endpoint: NativePeerConnectionPreference.Endpoint
+        if plan.accepting {
+            guard let port = plan.port, port > 0 else { return nil }
+            endpoint = .listener(host: plan.bindHost.map { String(describing: $0) }, port: port)
+        } else {
+            switch plan.endpoint {
+            case let .hostPort(host, port): endpoint = .hostPort(host: String(describing: host), port: port.rawValue)
+            case let .service(name, type, domain, _):
+                guard type == NativeDiscovery.serviceType else { return nil }
+                endpoint = .bonjour(name: name, domain: domain)
+            default: return nil
+            }
+        }
+        let value = NativePeerConnectionPreference(endpoint: endpoint, transport: plan.mode,
+            automaticReconnect: automaticReconnect, restoreOnLaunch: restoreOnLaunch)
+        guard (try? value.validate()) != nil else { return nil }
+        return value
+    }
+
+    private func persistConnection() {
+        guard !stopping, let runtime, let value = connectionPreference() else { return }
+        var next = runtime.preferences
+        guard next.peerConnections[id.fingerprint] != value else { return }
+        next.peerConnections[id.fingerprint] = value
+        runtime.updatePreferences(next)
     }
 
     func reconnect() async {
