@@ -70,6 +70,8 @@ public actor ClipboardHistoryStore {
     private let clock: @Sendable () -> HistoryClock
     private var deadlines: [UUID: UInt64] = [:]
     private var streamWriters: [UUID: HistoryBlobWriter] = [:]
+    private var streamReaders: [UUID: HistoryBlobReader] = [:]
+    public static let maximumStreamReaders = 4
     public static let maximumStreamWriters = 4
     public static let maximumStreamChunkBytes = 64 * 1024
     public static let streamWriterIdleMilliseconds: UInt64 = 10_000
@@ -291,6 +293,7 @@ public actor ClipboardHistoryStore {
         return try bytes(offerID, type: type)
     }
     public func endRead(_ token: UUID) throws {
+        streamReaders.removeValue(forKey: token)?.close()
         try db.execute("DELETE FROM protections WHERE token=? AND kind='read'", [.text(token.uuidString)])
         readers.removeValue(forKey: token)
     }
@@ -301,6 +304,7 @@ public actor ClipboardHistoryStore {
                 try db.execute("DELETE FROM protections WHERE token=?", [.text(token.uuidString)])
             }
         }
+        for token in streamReaders.filter({ readers[$0.key] == offerID }).map(\.key) { streamReaders.removeValue(forKey: token)?.close() }
         readers = readers.filter { $0.value != offerID }
         for token in streamWriters.filter({ $0.value.offerID == offerID }).map(\.key) { try cancelBlobWrite(token) }
         deadlines.removeValue(forKey: offerID)
@@ -338,6 +342,7 @@ public actor ClipboardHistoryStore {
     public func collect() throws {
         let now = try instant()
         try expireBlobWrites(now: now.uptimeMilliseconds)
+        try expireBlobReads(now: now.uptimeMilliseconds)
         try db.transaction {
             try pruneExpiredAliases(now: now.uptimeMilliseconds)
             try dropOrphanBlobs()
@@ -362,6 +367,7 @@ public actor ClipboardHistoryStore {
     public func close() throws {
         guard !db.isClosed else { return }
         for token in Array(streamWriters.keys) { try cancelBlobWrite(token) }
+        for token in Array(streamReaders.keys) { try endRead(token) }
         defer { db.close(); directoryLease.release(); readers.removeAll(); deadlines.removeAll() }
         try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
         try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -378,6 +384,84 @@ public actor ClipboardHistoryStore {
         }
         return try ClipboardOffer(entryID: id, source: DeviceID(spkiSHA256: Array(source)), representations: representations,
                                   retentionMilliseconds: UInt64(retention))
+    }
+
+    /// Authorize via the owning announced Offer before calling this method.
+    /// It performs bounded-memory complete hash verification BEFORE exposing a
+    /// read token. The opened inode is retained, never reopened by remote path.
+    public func beginBlobRead(offerID: UUID, type: String) throws -> HistoryBlobRead {
+        let now = try instant()
+        try expireBlobReads(now: now.uptimeMilliseconds)
+        guard streamReaders.count < Self.maximumStreamReaders else { throw HistoryError.readerLimit }
+        let token = try beginOfferRead(offerID)
+        do {
+            try Task.checkCancellation()
+            let offer = try loadOffer(offerID)
+            guard let metadata = offer.representations.first(where: { $0.type == type }),
+                  let row = try db.rows("SELECT size,inline_data FROM blobs WHERE hash=?", [.text(metadata.sha256.hex)]).first,
+                  row["size"]?.int == Int64(metadata.byteCount) else { throw HistoryError.missingBlob }
+            let reader: HistoryBlobReader
+            if let inline = row["inline_data"]?.bytes {
+                guard inline.count <= Self.inlineLimit, inline.count == metadata.byteCount,
+                      Data(SHA256.hash(data: inline)) == metadata.sha256 else { throw HistoryError.integrityFailure }
+                reader = HistoryBlobReader(metadata: metadata, inline: inline, lastActivity: now.uptimeMilliseconds)
+            } else {
+                let path = blobDirectory.appendingPathComponent(metadata.sha256.hex)
+                let descriptor = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+                guard descriptor >= 0 else { throw HistoryError.missingBlob }
+                let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                do {
+                    let signature = try BlobFileSignature(descriptor)
+                    guard signature.size == metadata.byteCount else { throw HistoryError.integrityFailure }
+                    var hasher = SHA256(), size = 0
+                    while let chunk = try handle.read(upToCount: Self.maximumStreamChunkBytes), !chunk.isEmpty {
+                        try Task.checkCancellation()
+                        guard chunk.count <= metadata.byteCount - size else { throw HistoryError.integrityFailure }
+                        hasher.update(data: chunk); size += chunk.count
+                    }
+                    guard size == metadata.byteCount, Data(hasher.finalize()) == metadata.sha256,
+                          try BlobFileSignature(descriptor) == signature else { throw HistoryError.integrityFailure }
+                    try handle.seek(toOffset: 0)
+                    reader = HistoryBlobReader(metadata: metadata, handle: handle, signature: signature, lastActivity: now.uptimeMilliseconds)
+                } catch { try? handle.close(); throw error }
+            }
+            streamReaders[token] = reader
+            return HistoryBlobRead(token: token, byteCount: metadata.byteCount, sha256: metadata.sha256)
+        } catch {
+            try? endRead(token)
+            if [.integrityFailure, .missingBlob].contains(error as? HistoryError ?? .cancelled),
+               let metadata = try? loadOffer(offerID).representations.first(where: { $0.type == type }) {
+                try? db.execute("DELETE FROM blobs WHERE hash=?", [.text(metadata.sha256.hex)])
+            }
+            throw error
+        }
+    }
+    public func readBlobChunk(_ token: UUID, offset: Int, maximum: Int = 64 * 1024) throws -> Data {
+        guard let reader = streamReaders[token], readers[token] != nil else { throw HistoryError.cancelled }
+        do {
+            let now = try instant()
+            try Task.checkCancellation()
+            guard now.uptimeMilliseconds - reader.lastActivity < Self.streamWriterIdleMilliseconds else { throw HistoryError.expired }
+            guard offset == reader.offset, (1...Self.maximumStreamChunkBytes).contains(maximum) else { throw HistoryError.invalidOffset }
+            let count = min(maximum, reader.metadata.byteCount - reader.offset)
+            let bytes: Data
+            if let handle = reader.handle, let signature = reader.signature {
+                guard try BlobFileSignature(handle.fileDescriptor) == signature else { throw HistoryError.integrityFailure }
+                bytes = try handle.read(upToCount: count) ?? Data()
+                guard bytes.count == count, try BlobFileSignature(handle.fileDescriptor) == signature else { throw HistoryError.integrityFailure }
+            } else if let inline = reader.inline { bytes = inline.subdata(in: offset..<(offset + count)) }
+            else { throw HistoryError.cancelled }
+            reader.offset += bytes.count; reader.lastActivity = now.uptimeMilliseconds
+            return bytes
+        } catch {
+            try? endRead(token)
+            if error as? HistoryError == .integrityFailure { try? db.execute("DELETE FROM blobs WHERE hash=?", [.text(reader.metadata.sha256.hex)]) }
+            throw error
+        }
+    }
+    public func expireBlobReads() throws { try expireBlobReads(now: instant().uptimeMilliseconds) }
+    private func expireBlobReads(now: UInt64) throws {
+        for token in streamReaders.filter({ now - $0.value.lastActivity >= Self.streamWriterIdleMilliseconds }).map(\.key) { try endRead(token) }
     }
 
     /// Disk-backed receive admission for an already stored immutable Offer.
@@ -678,4 +762,43 @@ private final class HistoryBlobWriter {
     }
     func discard() { try? handle.close(); try? FileManager.default.removeItem(at: temporary) }
     deinit { discard() }
+}
+
+public struct HistoryBlobRead: Sendable {
+    public let token: UUID
+    public let byteCount: Int
+    public let sha256: Data
+}
+private struct BlobFileSignature: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: Int
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int
+    let changedNanoseconds: Int
+    init(_ descriptor: Int32) throws {
+        var metadata = stat()
+        guard fstat(descriptor, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
+              metadata.st_size >= 0, metadata.st_size <= 1_073_741_824 else { throw HistoryError.integrityFailure }
+        device = metadata.st_dev; inode = metadata.st_ino; size = Int(metadata.st_size)
+        modifiedSeconds = metadata.st_mtimespec.tv_sec; modifiedNanoseconds = metadata.st_mtimespec.tv_nsec
+        changedSeconds = metadata.st_ctimespec.tv_sec; changedNanoseconds = metadata.st_ctimespec.tv_nsec
+    }
+}
+private final class HistoryBlobReader {
+    let metadata: ClipboardRepresentation
+    let inline: Data?
+    let handle: FileHandle?
+    let signature: BlobFileSignature?
+    var offset = 0
+    var lastActivity: UInt64
+    init(metadata: ClipboardRepresentation, inline: Data, lastActivity: UInt64) {
+        self.metadata = metadata; self.inline = inline; self.lastActivity = lastActivity; handle = nil; signature = nil
+    }
+    init(metadata: ClipboardRepresentation, handle: FileHandle, signature: BlobFileSignature, lastActivity: UInt64) {
+        self.metadata = metadata; self.handle = handle; self.signature = signature; self.lastActivity = lastActivity; inline = nil
+    }
+    func close() { try? handle?.close() }
+    deinit { close() }
 }

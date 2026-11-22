@@ -1,0 +1,24 @@
+2026-11-22T00:57:42.088364+00:00
+$ sw_vers
+ProductName:		macOS
+ProductVersion:		27.3
+BuildVersion:		26C5035r
+$ uname -m
+arm64
+$ xcode-select -p
+/Applications/Xcode.app/Contents/Developer
+$ xcodebuild -version
+Xcode 27.2
+Build version 27B52
+$ xcrun --sdk macosx --show-sdk-version
+27.2
+$ swift --version
+swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
+Target: arm64-apple-macosx27.3.0
+$ git rev-parse HEAD
+304aece6db98ab7e2e5d59dc62ecbae1a7553609
+$ git status --short -- native interop docs/v2-native
+ M interop/run-native-auth-poc.py
+ M native/macos/DeskFuseCore/Clipboard/ClipboardHistoryStore.swift
+ M native/macos/Tests/DeskFuseCoreTests/StreamingHistoryTests.swift
+?? docs/v2-native/evidence/2026-11-22-streaming-blob-read/

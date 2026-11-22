@@ -156,4 +156,93 @@ struct StreamingHistoryTests {
         try await reopened.close()
     }
 
+    @Test func boundedReadHandlesVerifyFirstStreamSequentiallyAndReleaseProtection() async throws {
+        let f = StreamingFixture(); defer { f.remove() }
+        let store = try ClipboardHistoryStore(directory: f.directory)
+        for size in [0, 10, 65_536, 100_000] {
+            let bytes = Data((0..<size).map { UInt8($0 % 251) }), offer = try f.offer(bytes: bytes)
+            _ = try await store.store(PreparedClipboard(offer: offer, downloaded: ["public.png": bytes]))
+            let read = try await store.beginBlobRead(offerID: offer.entryID, type: "public.png")
+            #expect(read.byteCount == bytes.count && read.sha256 == Data(SHA256.hash(data: bytes)))
+            var offset = 0, actual = SHA256()
+            while offset < bytes.count {
+                let chunk = try await store.readBlobChunk(read.token, offset: offset, maximum: 7_000)
+                #expect(chunk.count <= 7_000)
+                actual.update(data: chunk); offset += chunk.count
+            }
+            #expect(try await store.readBlobChunk(read.token, offset: offset).isEmpty)
+            #expect(Data(actual.finalize()) == read.sha256)
+            try await store.endRead(read.token)
+            #expect(try await store.statistics().protectedReferences == 0)
+        }
+        try await store.close()
+    }
+    @Test func largeStreamCanBeReadWithoutPreparedCacheOrExpiredNewAdmission() async throws {
+        let f = StreamingFixture(); defer { f.remove() }
+        let clock = Mutex<UInt64>(100)
+        let store = try ClipboardHistoryStore(directory: f.directory, clock: { .init(wallMilliseconds: 1_000, uptimeMilliseconds: clock.withLock { $0 }) })
+        let chunk = Data(repeating: 19, count: 65_536), count = 160
+        var expected = SHA256(); for _ in 0..<count { expected.update(data: chunk) }
+        let offer = try ClipboardOffer(entryID: UUID(), source: f.source, representations: [.init(type: "public.png", blobID: UUID(), byteCount: chunk.count * count, sha256: Data(expected.finalize()))], retentionMilliseconds: 100)
+        _ = try await store.store(PreparedClipboard(offer: offer))
+        let writer = try await store.beginBlobWrite(offerID: offer.entryID, type: "public.png")
+        for index in 0..<count { try await store.appendBlobWrite(writer, offset: index * chunk.count, bytes: chunk) }
+        try await store.finishBlobWrite(writer)
+        let read = try await store.beginBlobRead(offerID: offer.entryID, type: "public.png")
+        clock.withLock { $0 = 201 }
+        await #expect(throws: HistoryError.expired) { try await store.beginBlobRead(offerID: offer.entryID, type: "public.png") }
+        var actual = SHA256()
+        for index in 0..<count { actual.update(data: try await store.readBlobChunk(read.token, offset: index * chunk.count)) }
+        #expect(Data(actual.finalize()) == read.sha256)
+        try await store.endRead(read.token)
+        try await store.close()
+    }
+    @Test func corruptionSymlinkAndInPlaceMutationNeverContinueServingAsVerified() async throws {
+        for fault in ["before", "during", "symlink"] {
+            let f = StreamingFixture(); defer { f.remove() }
+            let store = try ClipboardHistoryStore(directory: f.directory)
+            let bytes = Data(repeating: 7, count: 100_000), offer = try f.offer(bytes: bytes)
+            _ = try await store.store(PreparedClipboard(offer: offer, downloaded: ["public.png": bytes]))
+            let path = f.directory.appendingPathComponent("blobs").appendingPathComponent(offer.representations[0].sha256.map { String(format: "%02x", $0) }.joined())
+            if fault == "during" {
+                let read = try await store.beginBlobRead(offerID: offer.entryID, type: "public.png")
+                let writer = try FileHandle(forWritingTo: path)
+                try writer.write(contentsOf: Data([8])); try writer.synchronize(); try writer.close()
+                await #expect(throws: HistoryError.integrityFailure) { try await store.readBlobChunk(read.token, offset: 0) }
+            } else if fault == "before" {
+                try Data(repeating: 8, count: bytes.count).write(to: path)
+                await #expect(throws: HistoryError.integrityFailure) { try await store.beginBlobRead(offerID: offer.entryID, type: "public.png") }
+            } else {
+                let other = f.directory.appendingPathComponent("untrusted-file")
+                try bytes.write(to: other); try FileManager.default.removeItem(at: path)
+                try FileManager.default.createSymbolicLink(at: path, withDestinationURL: other)
+                await #expect(throws: HistoryError.missingBlob) { try await store.beginBlobRead(offerID: offer.entryID, type: "public.png") }
+            }
+            #expect(try await store.statistics().protectedReferences == 0)
+            try await store.close()
+        }
+    }
+    @Test func readTokenCapsBadOffsetsWithdrawCloseAndIdleTimeoutDoNotLeakHandles() async throws {
+        let f = StreamingFixture(); defer { f.remove() }
+        let clock = Mutex<UInt64>(100)
+        let store = try ClipboardHistoryStore(directory: f.directory, clock: { .init(wallMilliseconds: 1_000, uptimeMilliseconds: clock.withLock { $0 }) })
+        let bytes = Data(repeating: 9, count: 100_000), offer = try f.offer(bytes: bytes, retention: 600_000)
+        _ = try await store.store(PreparedClipboard(offer: offer, downloaded: ["public.png": bytes]))
+        var tokens: [UUID] = []
+        for _ in 0..<ClipboardHistoryStore.maximumStreamReaders { tokens.append(try await store.beginBlobRead(offerID: offer.entryID, type: "public.png").token) }
+        await #expect(throws: HistoryError.readerLimit) { try await store.beginBlobRead(offerID: offer.entryID, type: "public.png") }
+        let first = try #require(tokens.first)
+        await #expect(throws: HistoryError.invalidOffset) { try await store.readBlobChunk(first, offset: 1) }
+        #expect(try await store.statistics().protectedReferences == 3)
+        clock.withLock { $0 = 10_101 }; try await store.expireBlobReads()
+        #expect(try await store.statistics().protectedReferences == 0)
+        let withdrawn = try await store.beginBlobRead(offerID: offer.entryID, type: "public.png")
+        try await store.withdraw(offer.entryID)
+        await #expect(throws: HistoryError.cancelled) { try await store.readBlobChunk(withdrawn.token, offset: 0) }
+        try await store.close()
+        let reopened = try ClipboardHistoryStore(directory: f.directory)
+        #expect(try await reopened.statistics().protectedReferences == 0)
+        try await reopened.close()
+    }
+
 }
