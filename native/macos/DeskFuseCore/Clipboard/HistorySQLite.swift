@@ -34,6 +34,9 @@ final class HistorySQLite {
             try execute("PRAGMA journal_mode=WAL")
             try execute("PRAGMA synchronous=FULL")
             try execute("PRAGMA foreign_keys=ON")
+            // Keep the WAL bounded even if a caller never runs maintenance.
+            try execute("PRAGMA journal_size_limit=16777216")
+            try execute("PRAGMA wal_autocheckpoint=256")
         } catch { close(); throw error }
     }
     deinit { close() }
@@ -103,6 +106,8 @@ final class HistorySQLite {
 
     private func failure() -> HistoryError {
         guard let handle else { return .cancelled }
-        return .sqlite(sqlite3_errcode(handle), String(cString: sqlite3_errmsg(handle)))
+        let code = sqlite3_errcode(handle)
+        if code == SQLITE_FULL { return .protectedCapacity }
+        return .sqlite(code, String(cString: sqlite3_errmsg(handle)))
     }
 }

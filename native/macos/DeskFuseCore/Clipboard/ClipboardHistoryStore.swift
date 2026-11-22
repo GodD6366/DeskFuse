@@ -16,17 +16,26 @@ public struct HistoryClock: Sendable {
 
 public struct HistoryLimits: Sendable {
     public let entries: Int
+    /// Logical Blob payload ceiling. NativePreferences keeps writing this value
+    /// as `historyPayloadBytes`, so existing explicit configuration is unchanged.
     public let bytes: Int
+    /// Physical ceiling for this history directory, including SQLite/WAL/FTS,
+    /// OCR/catalog metadata and staging files.
+    public let disk: HistoryDiskBudget
     public let collections: HistoryCollectionLimits
     public init(
         entries: Int = 5000,
-        bytes: Int = 1_073_741_824,
-        collections: HistoryCollectionLimits = .standard
+        bytes: Int = HistoryDiskBudget.defaultPayloadBytes,
+        collections: HistoryCollectionLimits = .standard,
+        disk: HistoryDiskBudget? = nil
     ) throws {
         guard entries > 0, entries <= 100_000, bytes > 0, bytes <= 16 * 1_073_741_824 else { throw HistoryError.invalidData }
+        let resolved = try disk ?? HistoryDiskBudget(payloadBytes: bytes)
+        guard resolved.payloadBytes == bytes else { throw HistoryError.invalidData }
         self.entries = entries
         self.bytes = bytes
         self.collections = collections
+        self.disk = resolved
     }
 }
 
@@ -47,8 +56,51 @@ public struct HistoryStatistics: Codable, Sendable {
     public let entries: Int
     public let offers: Int
     public let blobs: Int
+    /// Logical Blob payload, kept for existing diagnostics.
     public let localBytes: Int
     public let protectedReferences: Int
+    /// Physical bytes of SQLite, WAL/SHM/journal, Blobs and staging files.
+    public let physicalBytes: Int
+    public let walBytes: Int
+    public let stagingBytes: Int
+    public let diskBudgetBytes: Int
+    private enum CodingKeys: String, CodingKey {
+        case entries, offers, blobs, localBytes, protectedReferences
+        case physicalBytes, walBytes, stagingBytes, diskBudgetBytes
+    }
+    public init(
+        entries: Int,
+        offers: Int,
+        blobs: Int,
+        localBytes: Int,
+        protectedReferences: Int,
+        physicalBytes: Int = 0,
+        walBytes: Int = 0,
+        stagingBytes: Int = 0,
+        diskBudgetBytes: Int = 0
+    ) {
+        self.entries = entries
+        self.offers = offers
+        self.blobs = blobs
+        self.localBytes = localBytes
+        self.protectedReferences = protectedReferences
+        self.physicalBytes = physicalBytes
+        self.walBytes = walBytes
+        self.stagingBytes = stagingBytes
+        self.diskBudgetBytes = diskBudgetBytes
+    }
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        entries = try values.decode(Int.self, forKey: .entries)
+        offers = try values.decode(Int.self, forKey: .offers)
+        blobs = try values.decode(Int.self, forKey: .blobs)
+        localBytes = try values.decode(Int.self, forKey: .localBytes)
+        protectedReferences = try values.decode(Int.self, forKey: .protectedReferences)
+        physicalBytes = try values.decodeIfPresent(Int.self, forKey: .physicalBytes) ?? 0
+        walBytes = try values.decodeIfPresent(Int.self, forKey: .walBytes) ?? 0
+        stagingBytes = try values.decodeIfPresent(Int.self, forKey: .stagingBytes) ?? 0
+        diskBudgetBytes = try values.decodeIfPresent(Int.self, forKey: .diskBudgetBytes) ?? 0
+    }
 }
 public struct HistoryRecognizedText: Equatable, Sendable {
     public static let maximumUTF8Bytes = 64 * 1024
@@ -71,6 +123,8 @@ public struct HistoryDiagnostics: Codable, Sendable {
 /// general pasteboard access occurs here. Heavy disk/hash work stays off MainActor.
 public actor ClipboardHistoryStore {
     private let directoryLease: HistoryDirectoryLease
+    private let rootDirectory: URL
+    private let databaseURL: URL
     private let db: HistorySQLite
     private let blobDirectory: URL
     private let limits: HistoryLimits
@@ -84,18 +138,20 @@ public actor ClipboardHistoryStore {
     public static let streamWriterIdleMilliseconds: UInt64 = 10_000
     private var readers: [UUID: UUID] = [:] // token -> immutable offer ID
     private var lastUptime: UInt64
+    private var cachedDiskUsage: HistoryDiskUsage?
     public private(set) var maintenanceFailure: String?
     public static let inlineLimit = 64 * 1024
 
     public init(directory: URL, limits: HistoryLimits = try! HistoryLimits(), clock: @escaping @Sendable () -> HistoryClock = { .now }) throws {
         try Self.privateDirectory(directory)
         directoryLease = try HistoryDirectoryLease(directory: directory)
+        rootDirectory = directory
         blobDirectory = directory.appendingPathComponent("blobs", isDirectory: true)
         try Self.privateDirectory(blobDirectory)
         let database = directory.appendingPathComponent("history.sqlite")
-        if FileManager.default.fileExists(atPath: database.path) {
-            let attributes = try FileManager.default.attributesOfItem(atPath: database.path)
-            guard attributes[.type] as? FileAttributeType == .typeRegular else { throw HistoryError.unsafeDirectory }
+        databaseURL = database
+        if Self.fileExistsNoFollow(database) {
+            guard Self.isRegularFileNoFollow(database) else { throw HistoryError.unsafeDirectory }
         }
         db = try HistorySQLite(database.path)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: database.path)
@@ -103,6 +159,7 @@ public actor ClipboardHistoryStore {
         self.clock = clock
         let now = clock()
         lastUptime = now.uptimeMilliseconds
+        try Self.prepareDiskReclamation(db)
         try Self.schema(db)
         // No old process can still own a live read token in this single-owner
         // store. Current-clipboard/favorite protections intentionally survive.
@@ -116,6 +173,7 @@ public actor ClipboardHistoryStore {
         }
         guard try db.rows("PRAGMA quick_check").first?.values.first?.text == "ok" else { throw HistoryError.integrityFailure }
         try Self.sweepFiles(db: db, directory: blobDirectory)
+        cachedDiskUsage = try? HistoryDiskAccounting.measure(directory: rootDirectory, databaseURL: databaseURL, blobDirectory: blobDirectory)
     }
 
     /// Atomically admit metadata/cache and trim only unprotected history. On
@@ -145,6 +203,45 @@ public actor ClipboardHistoryStore {
         deadlines[offer.entryID] = oldDeadline ?? (now.uptimeMilliseconds + offer.retentionMilliseconds)
         var requiresReconcile = false
         do {
+            // Validate immutable identity conflicts before preflight may trim
+            // unprotected history. The transaction repeats these checks so a
+            // concurrent writer can never bypass them, but ordinary admission
+            // failures no longer discard data that was only evicted for space.
+            for representation in offer.representations {
+                let old = try db.rows(
+                    "SELECT type,hash,size FROM representations WHERE blob_id=? LIMIT 1",
+                    [.text(representation.blobID.uuidString)]
+                ).first
+                if let old {
+                    guard old["type"]?.text == representation.type,
+                          old["hash"]?.text == representation.sha256.hex,
+                          old["size"]?.int == Int64(representation.byteCount) else {
+                        throw HistoryError.immutableConflict
+                    }
+                }
+            }
+            let alreadyOffered = try db.scalar(
+                "SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]
+            ) > 0
+            if !alreadyOffered, try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
+                try pruneExpiredAliases(now: now.uptimeMilliseconds)
+                try dropOrphanBlobs()
+                guard try db.scalar("SELECT COUNT(*) FROM offers") < Int64(limits.entries * 4) else {
+                    throw HistoryError.protectedCapacity
+                }
+            }
+            let existingHistoryID = try db.rows(
+                "SELECT id FROM history WHERE content_hash=?", [.text(offer.contentHash.hex)]
+            ).first?["id"]?.text
+            let growth = try estimateAdmissionGrowth(
+                offer: offer, cachedBytes: cachedBytes, existingHistoryID: existingHistoryID
+            )
+            requiresReconcile = try ensurePhysicalHeadroom(
+                additionalExternalBytes: growth.external,
+                additionalDatabaseBytes: growth.database,
+                excluding: existingHistoryID,
+                now: now.uptimeMilliseconds
+            ) || requiresReconcile
             let historyID = try db.transaction {
                 let hash = offer.contentHash.hex
                 let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text
@@ -198,6 +295,7 @@ public actor ClipboardHistoryStore {
                     try reconcileDeadlines()
                     try sweepFiles()
                 }
+                try finishWriteMaintenance(excluding: historyID.uuidString, now: now.uptimeMilliseconds)
                 maintenanceFailure = nil
             } catch { maintenanceFailure = String(describing: error) }
             return historyID
@@ -251,11 +349,22 @@ public actor ClipboardHistoryStore {
     public func setTitle(_ id: UUID, title: String?) throws {
         try requireHistory(id)
         let value = try HistoryCollectionValidation.title(title, limits: limits.collections)
+        let now = try instant()
+        let old = try db.rows("SELECT title FROM history WHERE id=?", [.text(id.uuidString)]).first?["title"]?.text ?? ""
+        let growth = HistoryDiskEstimate.titleGrowth(oldByteCount: old.utf8.count, newByteCount: value.utf8.count)
+        if value.utf8.count > old.utf8.count {
+            _ = try ensurePhysicalHeadroom(
+                additionalDatabaseBytes: growth, excluding: id.uuidString, now: now.uptimeMilliseconds
+            )
+        } else {
+            try refreshDatabasePageLimit()
+        }
         try db.transaction {
             try db.execute("UPDATE history SET title=? WHERE id=?", [.text(value), .text(id.uuidString)])
             try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id.uuidString)])
             try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(id.uuidString), .text(value)])
         }
+        bestEffortPostWriteMaintenance(excluding: id.uuidString, now: now.uptimeMilliseconds)
     }
 
     public func title(_ id: UUID) throws -> String? {
@@ -297,7 +406,11 @@ public actor ClipboardHistoryStore {
     public func createList(name: String, position requested: Int64? = nil) throws -> HistoryList {
         let name = try HistoryCollectionValidation.listName(name, limits: limits.collections)
         let now = try instant()
-        return try db.transaction {
+        _ = try ensurePhysicalHeadroom(
+            additionalDatabaseBytes: HistoryDiskEstimate.listGrowth(nameByteCount: name.utf8.count, members: 0),
+            excluding: nil, now: now.uptimeMilliseconds
+        )
+        let result = try db.transaction {
             let count = try db.scalar("SELECT COUNT(*) FROM history_lists")
             guard count < Int64(limits.collections.lists) else {
                 throw HistoryError.protectedCapacity
@@ -328,6 +441,8 @@ public actor ClipboardHistoryStore {
                 memberCount: 0
             )
         }
+        bestEffortPostWriteMaintenance(excluding: nil, now: now.uptimeMilliseconds)
+        return result
     }
 
     public func renameList(_ id: String, to name: String) throws {
@@ -335,24 +450,38 @@ public actor ClipboardHistoryStore {
         let name = try HistoryCollectionValidation.listName(name, limits: limits.collections)
         let now = try instant()
         try requireList(listID)
+        let old = try db.rows("SELECT name FROM history_lists WHERE id=?", [.text(listID)]).first?["name"]?.text ?? ""
+        if name.utf8.count > old.utf8.count {
+            let delta = name.utf8.count - old.utf8.count
+            _ = try ensurePhysicalHeadroom(
+                additionalDatabaseBytes: HistoryDiskEstimate.listGrowth(nameByteCount: delta, members: 0),
+                excluding: nil, now: now.uptimeMilliseconds
+            )
+        } else {
+            try refreshDatabasePageLimit()
+        }
         try db.execute(
             "UPDATE history_lists SET name=?,updated_at=? WHERE id=?",
             [.text(name), .integer(now.wallMilliseconds), .text(listID)]
         )
+        bestEffortPostWriteMaintenance(excluding: nil, now: now.uptimeMilliseconds)
     }
 
     public func deleteList(_ id: String) throws {
         let listID = try HistoryCollectionValidation.listID(id, limits: limits.collections)
         try requireList(listID)
+        let now = try instant()
         try db.transaction {
             try db.execute("DELETE FROM history_list_members WHERE list_id=?", [.text(listID)])
             try db.execute("DELETE FROM history_lists WHERE id=?", [.text(listID)])
         }
+        bestEffortPostWriteMaintenance(excluding: nil, now: now.uptimeMilliseconds)
     }
 
     public func reorderLists(_ ids: [String]) throws {
         let listIDs = try ids.map { try HistoryCollectionValidation.listID($0, limits: limits.collections) }
         guard Set(listIDs).count == listIDs.count else { throw HistoryError.invalidData }
+        let now = try instant()
         try db.transaction {
             let existing = Set(try db.rows("SELECT id FROM history_lists").compactMap { $0["id"]?.text })
             guard existing == Set(listIDs) else { throw HistoryError.missingEntry }
@@ -360,6 +489,7 @@ public actor ClipboardHistoryStore {
                 try db.execute("UPDATE history_lists SET position=? WHERE id=?", [.integer(Int64(position)), .text(id)])
             }
         }
+        bestEffortPostWriteMaintenance(excluding: nil, now: now.uptimeMilliseconds)
     }
 
     public func addListMember(_ historyID: UUID, to listID: String, at requested: Int64? = nil) throws {
@@ -367,6 +497,10 @@ public actor ClipboardHistoryStore {
         try requireHistory(historyID)
         try requireList(listID)
         let now = try instant()
+        _ = try ensurePhysicalHeadroom(
+            additionalDatabaseBytes: HistoryDiskEstimate.listGrowth(nameByteCount: 0, members: 1),
+            excluding: historyID.uuidString, now: now.uptimeMilliseconds
+        )
         try db.transaction {
             guard try db.scalar("SELECT COUNT(*) FROM history_list_members") < Int64(limits.collections.members),
                   try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE list_id=?", [.text(listID)]) < Int64(limits.collections.members) else {
@@ -389,6 +523,7 @@ public actor ClipboardHistoryStore {
             )
             try db.execute("UPDATE history_lists SET updated_at=? WHERE id=?", [.integer(now.wallMilliseconds), .text(listID)])
         }
+        bestEffortPostWriteMaintenance(excluding: historyID.uuidString, now: now.uptimeMilliseconds)
     }
 
     public func removeListMember(_ historyID: UUID, from listID: String) throws {
@@ -412,6 +547,7 @@ public actor ClipboardHistoryStore {
             }
             try db.execute("UPDATE history_lists SET updated_at=? WHERE id=?", [.integer(now.wallMilliseconds), .text(listID)])
         }
+        bestEffortPostWriteMaintenance(excluding: historyID.uuidString, now: now.uptimeMilliseconds)
     }
 
     /// Replaces every member position in one transaction. The caller must pass
@@ -421,6 +557,7 @@ public actor ClipboardHistoryStore {
         try requireList(listID)
         let values = historyIDs.map(\.uuidString)
         guard Set(values).count == values.count else { throw HistoryError.invalidData }
+        let now = try instant()
         try db.transaction {
             let existing = Set(try db.rows(
                 "SELECT history_id FROM history_list_members WHERE list_id=?", [.text(listID)]
@@ -433,6 +570,7 @@ public actor ClipboardHistoryStore {
                 )
             }
         }
+        bestEffortPostWriteMaintenance(excluding: nil, now: now.uptimeMilliseconds)
     }
 
     public func recognizedText(_ id: UUID) throws -> HistoryRecognizedText? {
@@ -448,12 +586,24 @@ public actor ClipboardHistoryStore {
         try requireHistory(id)
         guard result.imageSHA256.count == 32, result.text.utf8.count <= HistoryRecognizedText.maximumUTF8Bytes else { throw HistoryError.invalidData }
         guard try db.scalar("SELECT COUNT(*) FROM representations r JOIN offers o ON o.id=r.offer_id JOIN blobs b ON b.hash=r.hash WHERE o.history_id=? AND r.hash=? AND r.type IN ('public.png','public.tiff')", [.text(id.uuidString), .text(result.imageSHA256.hex)]) > 0 else { throw HistoryError.referenceOnly }
+        let now = try instant()
+        let oldTextBytes = try db.rows("SELECT text FROM history_ocr WHERE history_id=?", [.text(id.uuidString)])
+            .first?["text"]?.text?.utf8.count ?? 0
+        let growth = HistoryDiskEstimate.ocrGrowth(oldByteCount: oldTextBytes, newByteCount: result.text.utf8.count)
+        if result.text.utf8.count > oldTextBytes {
+            _ = try ensurePhysicalHeadroom(
+                additionalDatabaseBytes: growth, excluding: id.uuidString, now: now.uptimeMilliseconds
+            )
+        } else {
+            try refreshDatabasePageLimit()
+        }
         try db.transaction {
             try db.execute("INSERT INTO history_ocr(history_id,image_hash,text,truncated) VALUES(?,?,?,?) ON CONFLICT(history_id) DO UPDATE SET image_hash=excluded.image_hash,text=excluded.text,truncated=excluded.truncated", [.text(id.uuidString), .blob(result.imageSHA256), .text(result.text), .integer(result.truncated ? 1 : 0)])
             guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
             try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id.uuidString)])
             try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [.text(id.uuidString), .text(result.text)])
         }
+        bestEffortPostWriteMaintenance(excluding: id.uuidString, now: now.uptimeMilliseconds)
     }
 
     public func favorite(_ id: UUID, mode: HistoryFavorite) throws {
@@ -462,6 +612,7 @@ public actor ClipboardHistoryStore {
             guard try availability(id.uuidString) == .local else { throw HistoryError.referenceOnly }
             _ = try prepare(id) // Verify actual bytes, not just cached metadata.
         }
+        try refreshDatabasePageLimit()
         try db.execute("UPDATE history SET favorite=?,offline_favorite=? WHERE id=?", [
             .integer(mode == .none ? 0 : 1), .integer(mode == .offline ? 1 : 0), .text(id.uuidString),
         ])
@@ -472,6 +623,7 @@ public actor ClipboardHistoryStore {
     public func protectCurrent(_ id: UUID) throws -> UUID {
         try requireHistory(id)
         guard try db.scalar("SELECT COUNT(*) FROM protections WHERE kind='current'") < 32 else { throw HistoryError.readerLimit }
+        try refreshDatabasePageLimit()
         let token = UUID()
         try db.execute("INSERT INTO protections(token,history_id,kind) VALUES(?,?,'current')", [.text(token.uuidString), .text(id.uuidString)])
         return token
@@ -485,6 +637,7 @@ public actor ClipboardHistoryStore {
         if let offerID {
             historyID = try db.rows("SELECT history_id FROM offers WHERE id=?", [.text(offerID.uuidString)]).first?["history_id"]?.text
         } else { historyID = nil }
+        try refreshDatabasePageLimit()
         return try db.transaction {
             var keep: UUID?
             for row in try db.rows("SELECT token,history_id FROM protections WHERE kind='current' ORDER BY token") {
@@ -499,6 +652,7 @@ public actor ClipboardHistoryStore {
     public func beginOfferRead(_ offerID: UUID) throws -> UUID {
         let now = try instant()
         guard readers.count < 128 else { throw HistoryError.readerLimit }
+        try refreshDatabasePageLimit()
         guard let row = try db.rows("SELECT history_id,withdrawn FROM offers WHERE id=?", [.text(offerID.uuidString)]).first,
               let historyID = row["history_id"]?.text else { throw HistoryError.missingEntry }
         guard row["withdrawn"]?.int == 0 else { throw HistoryError.cancelled }
@@ -518,6 +672,7 @@ public actor ClipboardHistoryStore {
         readers.removeValue(forKey: token)
     }
     public func withdraw(_ offerID: UUID) throws {
+        try refreshDatabasePageLimit()
         try db.transaction {
             try db.execute("UPDATE offers SET withdrawn=1 WHERE id=?", [.text(offerID.uuidString)])
             for token in readers.filter({ $0.value == offerID }).map(\.key) {
@@ -589,6 +744,9 @@ public actor ClipboardHistoryStore {
         guard try !isProtected(historyID.uuidString, now: now.uptimeMilliseconds) else { throw HistoryError.protectedEntry }
         try db.transaction { try delete(historyID.uuidString); try dropOrphanBlobs() }
         try sweepFiles()
+        try checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 2048)
+        invalidateDiskUsage()
     }
     /// Bounded age-based maintenance; favorites, named lists, readers/writers,
     /// the current clipboard and unexpired offers always take precedence.
@@ -613,26 +771,47 @@ public actor ClipboardHistoryStore {
         }
         try sweepFiles()
         try reconcileDeadlines()
+        try checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 2048)
+        invalidateDiskUsage()
         return removed
     }
 
-    public func collect() throws {
+    public func collect(maximumEntries: Int = 512) throws {
+        guard (1...10_000).contains(maximumEntries) else { throw HistoryError.invalidData }
         let now = try instant()
         try expireBlobWrites(now: now.uptimeMilliseconds)
         try expireBlobReads(now: now.uptimeMilliseconds)
         try db.transaction {
             try pruneExpiredAliases(now: now.uptimeMilliseconds)
             try dropOrphanBlobs()
-            _ = try trim(excluding: nil, now: now.uptimeMilliseconds)
+            _ = try trim(
+                excluding: nil, now: now.uptimeMilliseconds,
+                maximumDeletes: maximumEntries, requireUnderLimit: false
+            )
             try dropOrphanBlobs()
         }
         try sweepFiles()
         try reconcileDeadlines()
+        try checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 4096)
+        invalidateDiskUsage()
     }
     public func statistics() throws -> HistoryStatistics {
-        HistoryStatistics(entries: Int(try db.scalar("SELECT COUNT(*) FROM history")), offers: Int(try db.scalar("SELECT COUNT(*) FROM offers")),
-                          blobs: Int(try db.scalar("SELECT COUNT(*) FROM blobs")), localBytes: Int(try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")),
-                          protectedReferences: Int(try db.scalar("SELECT COUNT(*) FROM protections")))
+        // Statistics must remain readable when the Blob directory was removed
+        // or replaced; the mutation paths still reject such a directory.
+        let usage = (try? diskUsage(force: true)) ?? HistoryDiskUsage()
+        return HistoryStatistics(
+            entries: Int(try db.scalar("SELECT COUNT(*) FROM history")),
+            offers: Int(try db.scalar("SELECT COUNT(*) FROM offers")),
+            blobs: Int(try db.scalar("SELECT COUNT(*) FROM blobs")),
+            localBytes: Int(try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")),
+            protectedReferences: Int(try db.scalar("SELECT COUNT(*) FROM protections")),
+            physicalBytes: usage.totalBytes,
+            walBytes: usage.walBytes,
+            stagingBytes: usage.stagingBytes,
+            diskBudgetBytes: limits.disk.totalBytes
+        )
     }
     public func diagnostics() throws -> HistoryDiagnostics {
         HistoryDiagnostics(sqliteVersion: try db.rows("SELECT sqlite_version() AS version").first?["version"]?.text ?? "unknown",
@@ -647,7 +826,8 @@ public actor ClipboardHistoryStore {
         for token in Array(streamReaders.keys) { try endRead(token) }
         defer { db.close(); directoryLease.release(); readers.removeAll(); deadlines.removeAll() }
         try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
-        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        try checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 512)
     }
 
     private func loadOffer(_ id: UUID) throws -> ClipboardOffer {
@@ -753,16 +933,29 @@ public actor ClipboardHistoryStore {
               row["withdrawn"]?.int == 0, let historyID = row["history_id"]?.text else { throw HistoryError.cancelled }
         let offer = try loadOffer(offerID)
         guard let metadata = offer.representations.first(where: { $0.type == type }) else { throw HistoryError.missingBlob }
-        let reserved = streamWriters.values.reduce(0) { $0 + $1.metadata.byteCount }
+        let reserved = streamWriters.values.reduce(0) { HistoryDiskMath.add($0, $1.remainingPayloadReservation) }
         guard metadata.byteCount <= limits.bytes, reserved <= limits.bytes - metadata.byteCount else { throw HistoryError.protectedCapacity }
         guard !streamWriters.values.contains(where: { $0.offerID == offerID && $0.metadata.type == type }) else { throw HistoryError.writerLimit }
+        let derived = metadata.type == "public.utf8-plain-text"
+            ? HistoryDiskEstimate.indexBytes(forUTF8Count: metadata.byteCount)
+            : 0
+        _ = try ensurePhysicalHeadroom(
+            additionalExternalBytes: metadata.byteCount,
+            additionalDatabaseBytes: derived,
+            excluding: historyID,
+            now: now.uptimeMilliseconds
+        )
         let token = UUID(), temporary = blobDirectory.appendingPathComponent(".\(UUID()).stream")
         let fd = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        let writer = HistoryBlobWriter(offerID: offerID, metadata: metadata, temporary: temporary, descriptor: fd, lastActivity: now.uptimeMilliseconds)
+        let writer = HistoryBlobWriter(
+            offerID: offerID, metadata: metadata, temporary: temporary, descriptor: fd,
+            lastActivity: now.uptimeMilliseconds, payloadReservation: metadata.byteCount
+        )
         do {
             try db.execute("INSERT INTO protections(token,history_id,kind) VALUES(?,?,'write')", [.text(token.uuidString), .text(historyID)])
             streamWriters[token] = writer
+            invalidateDiskUsage()
         } catch { writer.discard(); throw error }
         return token
     }
@@ -778,6 +971,8 @@ public actor ClipboardHistoryStore {
             guard !bytes.isEmpty, bytes.count <= Self.maximumStreamChunkBytes, bytes.count <= writer.metadata.byteCount - writer.received else { throw HistoryError.invalidData }
             try writer.handle.write(contentsOf: bytes)
             writer.hasher.update(data: bytes); writer.received += bytes.count; writer.lastActivity = now.uptimeMilliseconds
+            writer.remainingPayloadReservation = max(0, writer.remainingPayloadReservation - bytes.count)
+            invalidateDiskUsage()
             if writer.metadata.type == "public.utf8-plain-text", writer.textPrefix.count < 1_048_576 {
                 writer.textPrefix.append(bytes.prefix(1_048_576 - writer.textPrefix.count))
             }
@@ -795,6 +990,15 @@ public actor ClipboardHistoryStore {
             guard now.uptimeMilliseconds - writer.lastActivity < Self.streamWriterIdleMilliseconds else { throw HistoryError.expired }
             guard let row = try db.rows("SELECT history_id,withdrawn FROM offers WHERE id=?", [.text(writer.offerID.uuidString)]).first,
                   row["withdrawn"]?.int == 0, let historyID = row["history_id"]?.text else { throw HistoryError.cancelled }
+            var databaseGrowth = writer.metadata.type == "public.utf8-plain-text"
+                ? HistoryDiskEstimate.indexBytes(forUTF8Count: writer.textPrefix.count)
+                : 0
+            if writer.received <= Self.inlineLimit {
+                databaseGrowth = HistoryDiskMath.add(databaseGrowth, HistoryDiskEstimate.inlineBytes(writer.received))
+            }
+            _ = try ensurePhysicalHeadroom(
+                additionalDatabaseBytes: databaseGrowth, excluding: historyID, now: now.uptimeMilliseconds
+            )
             try writer.handle.synchronize(); try writer.handle.close()
             var inline: Data?
             if writer.received <= Self.inlineLimit { inline = try Data(contentsOf: writer.temporary) }
@@ -821,8 +1025,13 @@ public actor ClipboardHistoryStore {
                 try db.execute("DELETE FROM protections WHERE token=? AND kind='write'", [.text(token.uuidString)])
             }
             streamWriters.removeValue(forKey: token); writer.discard()
+            invalidateDiskUsage()
             // A committed Blob stays committed if optional GC fails later.
-            do { try reconcileDeadlines(); try sweepFiles(); maintenanceFailure = nil }
+            do {
+                try reconcileDeadlines(); try sweepFiles()
+                try finishWriteMaintenance(excluding: historyID, now: now.uptimeMilliseconds)
+                maintenanceFailure = nil
+            }
             catch { maintenanceFailure = String(describing: error) }
         } catch {
             try? cancelBlobWrite(token)
@@ -837,7 +1046,9 @@ public actor ClipboardHistoryStore {
     public func cancelBlobWrite(_ token: UUID) throws {
         guard let writer = streamWriters.removeValue(forKey: token) else { return }
         writer.discard()
+        invalidateDiskUsage()
         try db.execute("DELETE FROM protections WHERE token=? AND kind='write'", [.text(token.uuidString)])
+        try? sweepFiles()
     }
 
     private func bytes(_ offerID: UUID, type: String, maximum: Int = PreparedClipboard.maximumCacheBytes) throws -> Data {
@@ -906,6 +1117,7 @@ public actor ClipboardHistoryStore {
         try db.execute("INSERT INTO blobs(hash,size,inline_data) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET size=excluded.size,inline_data=excluded.inline_data", [
             .text(hash), .integer(Int64(bytes.count)), bytes.count <= Self.inlineLimit ? .blob(bytes) : .null,
         ])
+        invalidateDiskUsage()
     }
 
     private func availability(_ historyID: String) throws -> HistoryAvailability {
@@ -923,19 +1135,64 @@ public actor ClipboardHistoryStore {
             return (deadlines[offer] ?? UInt64.max) > now
         }
     }
-    private func trim(excluding incoming: String?, now: UInt64) throws -> Bool {
+    /// Delete only unprotected history, oldest first. Protected IDs are
+    /// collected once, so trimming one victim does not rescan every row and
+    /// run three protection queries per candidate.
+    private func trim(
+        excluding incoming: String?,
+        now: UInt64,
+        maximumDeletes: Int = .max,
+        requireUnderLimit: Bool = true
+    ) throws -> Bool {
+        var entries = try db.scalar("SELECT COUNT(*) FROM history")
+        var payload = try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
+        guard entries > limits.entries || payload > limits.bytes else { return false }
+        let candidates = try trimCandidates(excluding: incoming, now: now)
         var changed = false
-        while try db.scalar("SELECT COUNT(*) FROM history") > limits.entries || db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs") > limits.bytes {
-            var victim: String?
-            for row in try db.rows("SELECT id FROM history ORDER BY last_used,id") {
-                if let id = row["id"]?.text, id != incoming, try !isProtected(id, now: now) { victim = id; break }
+        var deleted = 0
+        var index = 0
+        while (entries > limits.entries || payload > limits.bytes), index < candidates.count, deleted < maximumDeletes {
+            let batch = min(16, min(candidates.count - index, maximumDeletes - deleted))
+            guard batch > 0 else { break }
+            for id in candidates[index..<(index + batch)] {
+                try delete(id)
+                changed = true
+                deleted += 1
             }
-            guard let victim else { throw HistoryError.protectedCapacity }
-            try delete(victim)
-            changed = true
+            index += batch
             try dropOrphanBlobs()
+            entries = try db.scalar("SELECT COUNT(*) FROM history")
+            payload = try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
+        }
+        if requireUnderLimit, entries > limits.entries || payload > limits.bytes {
+            throw HistoryError.protectedCapacity
         }
         return changed
+    }
+
+    private func trimCandidates(excluding incoming: String?, now: UInt64) throws -> [String] {
+        var protected = Set<String>()
+        for row in try db.rows("SELECT id FROM history WHERE favorite=1") {
+            if let id = row["id"]?.text { protected.insert(id) }
+        }
+        for row in try db.rows("SELECT DISTINCT history_id FROM protections") {
+            if let id = row["history_id"]?.text { protected.insert(id) }
+        }
+        for row in try db.rows("SELECT DISTINCT history_id FROM history_list_members") {
+            if let id = row["history_id"]?.text { protected.insert(id) }
+        }
+        for row in try db.rows("SELECT id,history_id FROM offers WHERE withdrawn=0") {
+            guard let historyID = row["history_id"]?.text else { continue }
+            guard let offerID = row["id"]?.text.flatMap(UUID.init(uuidString:)) else {
+                protected.insert(historyID)
+                continue
+            }
+            if (deadlines[offerID] ?? UInt64.max) > now { protected.insert(historyID) }
+        }
+        return try db.rows("SELECT id FROM history ORDER BY last_used,id").compactMap { row in
+            guard let id = row["id"]?.text, id != incoming, !protected.contains(id) else { return nil }
+            return id
+        }
     }
     private func pruneExpiredAliases(now: UInt64) throws {
         let histories = try db.rows("SELECT history_id,COUNT(*) AS count FROM offers GROUP BY history_id HAVING COUNT(*)>1")
@@ -986,19 +1243,307 @@ public actor ClipboardHistoryStore {
         return now
     }
 
+    private var reservedDiskBytes: Int {
+        streamWriters.values.reduce(0) {
+            HistoryDiskMath.add($0, $1.remainingPayloadReservation)
+        }
+    }
+
+    private func invalidateDiskUsage() { cachedDiskUsage = nil }
+
+    private func diskUsage(force: Bool = false) throws -> HistoryDiskUsage {
+        if !force, let cachedDiskUsage { return cachedDiskUsage }
+        let usage = force || maintenanceFailure != nil
+            ? try fullDiskUsage()
+            : try quickDiskUsage()
+        cachedDiskUsage = usage
+        return usage
+    }
+
+    /// Full single-directory verification used at open, after over-budget
+    /// maintenance, and for diagnostics. It catches orphan/staging files that
+    /// are not represented by a Blob row.
+    private func fullDiskUsage() throws -> HistoryDiskUsage {
+        try HistoryDiskAccounting.measure(
+            directory: rootDirectory, databaseURL: databaseURL, blobDirectory: blobDirectory
+        )
+    }
+
+    /// Admission path: no per-file directory walk. External Blob bytes come from
+    /// immutable Blob rows, staging comes from writer progress, and SQLite
+    /// sidecars use lstat. Orphans are removed by sweep, which invalidates this
+    /// cache; a failed maintenance falls back to the full check.
+    private func quickDiskUsage() throws -> HistoryDiskUsage {
+        var usage = HistoryDiskUsage()
+        usage.databaseBytes = HistoryDiskAccounting.regularFileSize(databaseURL)
+        usage.walBytes = HistoryDiskAccounting.regularFileSize(URL(fileURLWithPath: databaseURL.path + "-wal"))
+        usage.sharedMemoryBytes = HistoryDiskAccounting.regularFileSize(URL(fileURLWithPath: databaseURL.path + "-shm"))
+        usage.journalBytes = HistoryDiskAccounting.regularFileSize(URL(fileURLWithPath: databaseURL.path + "-journal"))
+        usage.blobBytes = max(0, Int(try db.scalar(
+            "SELECT COALESCE(SUM(size),0) FROM blobs WHERE inline_data IS NULL"
+        )))
+        usage.stagingBytes = streamWriters.values.reduce(0) {
+            HistoryDiskMath.add($0, $1.received)
+        }
+        usage.blobBytes = HistoryDiskMath.add(usage.blobBytes, usage.stagingBytes)
+        return usage
+    }
+
+    private func estimateAdmissionGrowth(
+        offer: ClipboardOffer,
+        cachedBytes: [String: Data],
+        existingHistoryID: String?
+    ) throws -> (external: Int, database: Int) {
+        var external = 0
+        var database = HistoryDiskEstimate.entryOverheadBytes
+        database = HistoryDiskMath.add(database, HistoryDiskEstimate.offerOverheadBytes)
+        database = HistoryDiskMath.add(
+            database,
+            HistoryDiskMath.multiply(
+                offer.representations.count,
+                HistoryDiskEstimate.representationOverheadBytes
+            )
+        )
+        database = HistoryDiskMath.add(database, HistoryDiskEstimate.admissionSlackBytes)
+        let existingTextBytes = existingHistoryID.map {
+            Int((try? db.scalar(
+                "SELECT COALESCE(LENGTH(CAST(text AS BLOB)),0) FROM history_fts WHERE id=?",
+                [.text($0)]
+            )) ?? 0)
+        } ?? 0
+        for representation in offer.representations {
+            guard let bytes = cachedBytes[representation.type],
+                  bytes.count == representation.byteCount else { continue }
+            if let existingHistoryID,
+               try db.scalar(
+                   "SELECT COUNT(*) FROM blobs b JOIN representations r ON r.hash=b.hash JOIN offers o ON o.id=r.offer_id WHERE o.history_id=? AND r.hash=? AND b.size=?",
+                   [.text(existingHistoryID), .text(representation.sha256.hex), .integer(Int64(bytes.count))]
+               ) > 0 {
+                // The existing history is excluded from preflight eviction, so
+                // its Blob cannot disappear underneath this admission.
+                continue
+            }
+            // Always treat the incoming bytes as growth. A preflight trim can
+            // remove the only unprotected history that owned an otherwise
+            // deduplicated Blob; counting it again is conservative and avoids
+            // re-adding bytes that the preflight believed already existed.
+            if bytes.count > Self.inlineLimit {
+                external = HistoryDiskMath.add(external, bytes.count)
+            } else {
+                database = HistoryDiskMath.add(database, HistoryDiskEstimate.inlineBytes(bytes.count))
+            }
+            if representation.type == "public.utf8-plain-text",
+               bytes.count > existingTextBytes {
+                database = HistoryDiskMath.add(
+                    database,
+                    HistoryDiskEstimate.indexBytes(forUTF8Count: bytes.count - existingTextBytes)
+                )
+            }
+        }
+        return (external, database)
+    }
+
+    /// Preflight is intentionally not a filesystem reservation. It measures the
+    /// bounded directory, trims only unprotected history, checkpoints WAL and
+    /// reclaims free pages. A later write can still fail (ENOSPC/SQLITE_FULL),
+    /// and that failure is surfaced and rolled back by the caller.
+    @discardableResult
+    private func ensurePhysicalHeadroom(
+        additionalExternalBytes: Int = 0,
+        additionalDatabaseBytes: Int = 0,
+        excluding: String?,
+        now: UInt64
+    ) throws -> Bool {
+        guard additionalExternalBytes >= 0, additionalDatabaseBytes >= 0 else {
+            throw HistoryError.invalidData
+        }
+        let required = HistoryDiskMath.add(additionalExternalBytes, additionalDatabaseBytes)
+        let total = limits.disk.totalBytes
+        var usage = try diskUsage()
+        var used = HistoryDiskMath.add(
+            HistoryDiskMath.add(usage.totalBytes, reservedDiskBytes),
+            required
+        )
+        var available = total - used
+        if available >= 0 {
+            try applyDatabasePageLimit(additionalExternalBytes: additionalExternalBytes, usage: usage)
+            return false
+        }
+        let changed = try reclaimPhysicalSpace(
+            needed: required, excluding: excluding, now: now
+        )
+        usage = try diskUsage(force: true)
+        used = HistoryDiskMath.add(
+            HistoryDiskMath.add(usage.totalBytes, reservedDiskBytes),
+            required
+        )
+        available = total - used
+        guard available >= 0 else { throw HistoryError.protectedCapacity }
+        try applyDatabasePageLimit(additionalExternalBytes: additionalExternalBytes, usage: usage)
+        return changed
+    }
+
+    private func applyDatabasePageLimit(additionalExternalBytes: Int, usage: HistoryDiskUsage) throws {
+        let pageSize = max(512, Int(try db.scalar("PRAGMA page_size")))
+        let nonDatabaseBytes = HistoryDiskMath.add(
+            usage.blobBytes,
+            HistoryDiskMath.add(reservedDiskBytes, additionalExternalBytes)
+        )
+        let allowance = max(0, limits.disk.totalBytes - nonDatabaseBytes)
+        let pages = max(1, allowance / pageSize)
+        _ = try db.scalar("PRAGMA max_page_count = \(pages)")
+    }
+
+    private func refreshDatabasePageLimit() throws {
+        let usage = try diskUsage()
+        try applyDatabasePageLimit(additionalExternalBytes: 0, usage: usage)
+    }
+
+    private func reclaimPhysicalSpace(needed: Int, excluding: String?, now: UInt64) throws -> Bool {
+        guard needed >= 0 else { throw HistoryError.invalidData }
+        var changed = false
+        _ = try? checkpointDatabase(.passive)
+        invalidateDiskUsage()
+        let candidates = try trimCandidates(excluding: excluding, now: now)
+        var index = 0
+        while index < candidates.count {
+            let usage = try diskUsage(force: true)
+            if budgetAvailable(usage: usage, needed: needed) { break }
+            let batch = min(16, candidates.count - index)
+            try db.transaction {
+                for id in candidates[index..<(index + batch)] {
+                    try delete(id)
+                    changed = true
+                }
+                try dropOrphanBlobs()
+            }
+            index += batch
+            try sweepFiles()
+            _ = try? checkpointDatabase(.passive)
+            try reclaimPages(maximumPages: 2048)
+            invalidateDiskUsage()
+        }
+        _ = try? checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 2048)
+        invalidateDiskUsage()
+        return changed
+    }
+
+    private func budgetAvailable(usage: HistoryDiskUsage, needed: Int) -> Bool {
+        let used = HistoryDiskMath.add(
+            HistoryDiskMath.add(usage.totalBytes, reservedDiskBytes),
+            needed
+        )
+        return used <= limits.disk.totalBytes
+    }
+
+    private func finishWriteMaintenance(excluding: String?, now: UInt64) throws {
+        _ = try? checkpointDatabase(.passive)
+        invalidateDiskUsage()
+        var usage = try diskUsage()
+        guard !budgetAvailable(usage: usage, needed: 0) else { return }
+        try db.transaction {
+            _ = try trim(
+                excluding: excluding, now: now,
+                maximumDeletes: 256, requireUnderLimit: false
+            )
+            try dropOrphanBlobs()
+        }
+        try sweepFiles()
+        _ = try? checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 2048)
+        invalidateDiskUsage()
+        usage = try diskUsage()
+        if !budgetAvailable(usage: usage, needed: 0) {
+            throw HistoryError.protectedCapacity
+        }
+    }
+
+    private func bestEffortPostWriteMaintenance(excluding: String?, now: UInt64) {
+        do {
+            try finishWriteMaintenance(excluding: excluding, now: now)
+            maintenanceFailure = nil
+        } catch {
+            maintenanceFailure = String(describing: error)
+        }
+    }
+
+    private func checkpointDatabase(_ mode: HistoryCheckpointMode) throws {
+        try db.execute("PRAGMA wal_checkpoint(\(mode.rawValue))")
+        invalidateDiskUsage()
+    }
+
+    private func reclaimPages(maximumPages: Int) throws {
+        guard maximumPages > 0 else { return }
+        guard try db.scalar("PRAGMA auto_vacuum") == 2 else { return }
+        var remaining = maximumPages
+        while remaining > 0 {
+            let free = try db.scalar("PRAGMA freelist_count")
+            guard free > 0 else { break }
+            let pages = min(remaining, Int(min(free, Int64(Int32.max))))
+            guard pages > 0 else { break }
+            try db.execute("PRAGMA incremental_vacuum(\(pages))")
+            remaining -= pages
+            let after = try db.scalar("PRAGMA freelist_count")
+            if after >= free { break }
+        }
+        invalidateDiskUsage()
+    }
+
+    /// Enable incremental auto-vacuum for new databases, and migrate an existing
+    /// database once so deleted pages can be reclaimed without a runtime VACUUM.
+    /// If the one-time migration cannot complete, the budget still rejects new
+    /// writes when the physical ceiling is reached.
+    private static func prepareDiskReclamation(_ db: HistorySQLite) throws {
+        let mode = try db.scalar("PRAGMA auto_vacuum")
+        guard mode != 2 else { return }
+        try? db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        if try db.scalar("PRAGMA page_count") > 0 {
+            try? db.execute("VACUUM")
+        }
+    }
+
+    private static func fileExistsNoFollow(_ url: URL) -> Bool {
+        var metadata = stat()
+        return lstat(url.path, &metadata) == 0
+    }
+
+    private static func isRegularFileNoFollow(_ url: URL) -> Bool {
+        var metadata = stat()
+        return lstat(url.path, &metadata) == 0 && metadata.st_mode & S_IFMT == S_IFREG
+    }
+
     private static func privateDirectory(_ directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
-        guard attributes[.type] as? FileAttributeType == .typeDirectory,
-              ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else { throw HistoryError.unsafeDirectory }
+        var metadata = stat()
+        guard lstat(directory.path, &metadata) == 0,
+              metadata.st_mode & S_IFMT == S_IFDIR,
+              (metadata.st_mode & 0o077) == 0 else { throw HistoryError.unsafeDirectory }
     }
     private func sweepFiles() throws {
         try Self.sweepFiles(db: db, directory: blobDirectory, preserving: Set(streamWriters.values.map { $0.temporary.lastPathComponent }))
+        invalidateDiskUsage()
     }
     private static func sweepFiles(db: HistorySQLite, directory: URL, preserving: Set<String> = []) throws {
+        guard HistoryDiskAccounting.isDirectoryNoFollow(directory) else { throw HistoryError.unsafeDirectory }
         let hashes = Set(try db.rows("SELECT hash FROM blobs WHERE inline_data IS NULL").compactMap { $0["hash"]?.text })
-        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            if !hashes.contains(file.lastPathComponent), !preserving.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
+        for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+            let path = directory.appendingPathComponent(name).path
+            var metadata = stat()
+            guard lstat(path, &metadata) == 0 else { continue }
+            switch metadata.st_mode & S_IFMT {
+            case S_IFREG:
+                if !hashes.contains(name), !preserving.contains(name) { try FileManager.default.removeItem(atPath: path) }
+            case S_IFLNK:
+                // Remove the link itself; never follow it into another owner's
+                // tree. A legitimate Blob is always a regular file.
+                if !preserving.contains(name) { try FileManager.default.removeItem(atPath: path) }
+            case S_IFDIR:
+                // Blobs are flat. Never recurse into an unexpected directory.
+                throw HistoryError.unsafeDirectory
+            default:
+                if !preserving.contains(name) { try FileManager.default.removeItem(atPath: path) }
+            }
         }
     }
     static func schema(_ db: HistorySQLite) throws {
@@ -1085,8 +1630,10 @@ private final class HistoryBlobWriter {
     var received = 0
     var textPrefix = Data()
     var lastActivity: UInt64
-    init(offerID: UUID, metadata: ClipboardRepresentation, temporary: URL, descriptor: Int32, lastActivity: UInt64) {
+    var remainingPayloadReservation: Int
+    init(offerID: UUID, metadata: ClipboardRepresentation, temporary: URL, descriptor: Int32, lastActivity: UInt64, payloadReservation: Int) {
         self.offerID = offerID; self.metadata = metadata; self.temporary = temporary; self.lastActivity = lastActivity
+        remainingPayloadReservation = payloadReservation
         handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
     func discard() { try? handle.close(); try? FileManager.default.removeItem(at: temporary) }
@@ -1097,6 +1644,10 @@ public struct HistoryBlobRead: Sendable {
     public let token: UUID
     public let byteCount: Int
     public let sha256: Data
+}
+private enum HistoryCheckpointMode: String {
+    case passive = "PASSIVE"
+    case truncate = "TRUNCATE"
 }
 private struct BlobFileSignature: Equatable {
     let device: dev_t
