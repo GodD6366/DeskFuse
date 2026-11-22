@@ -83,3 +83,12 @@ swift build --package-path native/macos --scratch-path /tmp/deskfuse-final-intel
 ```
 
 最终日志保留在 `artifacts/v2-native/acceptance-evidence/`，分别为 `arm64-build-tests.log`、`x86_64-build-tests.log`、`app-package.log`。临时 scratch 目录在完成后删除；需要复现时命令会重新创建。代码提交为 `88db937`（多 peer）、`f049430`（迁移激活）、`d279723`（AppIntents/构建）、`6d94d04`（历史磁盘预算收尾）。
+
+
+## 后续功能补齐
+
+验收包继续更新到后续本地提交：`cc9a1df`、`d1c0481`、`246b921`、`c935bd4`、`45c1a74`。新增入口：设备页“使用上次连接”与“启动时恢复这台设备的连接”、设置“权限与输入状态”、历史行右键/详情菜单“删除记录…”。启动恢复默认关闭，连接恢复后仍需逐项启用业务。
+
+离线迁移 settings 可使用 `{ "database": "state.sqlite3" }`，无需手工 sqlite3 导出。数据库必须停止并完成 checkpoint；不能同时指定 export。与 history 使用相同数据库时只备份一次；计划仍输出审核文档，不会自动执行迁入规则。
+
+本批源码的 arm64、Intel 全包及测试目标编译均通过。更新开发包已成功构建，真实 AppIntents metadata 提取、plist lint 和 ad-hoc 签名校验通过；日志为 `artifacts/v2-native/acceptance-evidence/continuation-*.log`。未运行测试、App、helper、权限或业务。
