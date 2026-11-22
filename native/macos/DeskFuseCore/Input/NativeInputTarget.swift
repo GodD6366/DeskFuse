@@ -31,6 +31,7 @@ public final class NativeInputTarget {
     private var acknowledgedSequence: UInt64 = 0
     private var receiptAt: UInt64 = 0
     private var receiptTask: Task<Void, Never>?
+    private var locallyClosedGate = false
 
     public convenience init(main: NativeMainNode, local: DeviceID, displayID: String, topologyGeneration: UInt64,
                             makeSink: @escaping InputSinkFactory) throws {
@@ -74,8 +75,26 @@ public final class NativeInputTarget {
     /// Local active lease and permission checked before payload decode. The
     /// bounded thread queue performs model validation and every release batch.
     public func receive(_ envelope: InputWireEnvelope) throws {
-        guard !isStopped, allowed, main.isActive, let lease, let executor, Self.now < deadline else {
+        if locallyClosedGate { return }
+        guard !isStopped, allowed, main.isActive else {
             fail(InputTargetError.protocolViolation); throw InputTargetError.protocolViolation
+        }
+        guard let lease, let executor else {
+            // A local permission/secure-input/leave revocation already closed
+            // the gate. Packets that were in flight before the controller saw
+            // Revoked must not turn into a second main-close fault.
+            if locallyClosedGate { return }
+            fail(InputTargetError.protocolViolation); throw InputTargetError.protocolViolation
+        }
+        guard Self.now < deadline else {
+            fail(InputTargetError.protocolViolation); throw InputTargetError.protocolViolation
+        }
+        guard MacInputEnvironment.current().canPost else {
+            // Accessibility withdrawal and Secure Event Input both close the
+            // injection gate immediately. Do not enqueue a payload that the
+            // sink would only reject after the thread had already taken it.
+            revokeLocally(.permissionRevoked)
+            return
         }
         do {
             let packet = try envelope.decode(authorized: lease)
@@ -93,7 +112,7 @@ public final class NativeInputTarget {
     }
     public func stop() {
         guard !isStopped else { return }
-        isStopped = true; allowed = false; generation += 1; lease = nil; deadline = 0
+        isStopped = true; allowed = false; generation += 1; lease = nil; deadline = 0; locallyClosedGate = true
         timer?.cancel(); timer = nil; processing?.cancel(); pending.removeAll()
         receiptTask?.cancel()
         retireExecutor(); onChanged()
@@ -122,6 +141,9 @@ public final class NativeInputTarget {
                     guard requestIDs.count < 1_024, requestIDs.insert(request).inserted else { throw InputTargetError.protocolViolation }
                     if !allowed { try await main.sendInputLease(.denied(requestID: request, reason: .permissionDenied)); continue }
                     if lease != nil { try await main.sendInputLease(.denied(requestID: request, reason: .busy)); continue }
+                    if !MacInputEnvironment.current().canPost {
+                        try await main.sendInputLease(.denied(requestID: request, reason: .permissionDenied)); continue
+                    }
                     guard let makeSink = displaySinks[display], topology == topologyGeneration else {
                         try await main.sendInputLease(.denied(requestID: request, reason: .wrongTarget)); continue
                     }
@@ -142,6 +164,7 @@ public final class NativeInputTarget {
                     guard let granted = await executor.execute(.grant(fresh, ttl: ttl)), granted.failure == nil, granted.result.disposition == .accepted else { throw InputTargetError.threadRejected }
                     try check(operation)
                     lease = fresh; deadline = granted.uptimeMilliseconds + ttl
+                    locallyClosedGate = false
                     appliedSequence = 0; acknowledgedSequence = 0
                     guard Self.now < deadline else { revokeLocally(.expired); continue }
                     // Recheck local authorization AFTER main trust IO and before
@@ -152,6 +175,7 @@ public final class NativeInputTarget {
                     if operation == generation, !isStopped { onChanged() }
                 case let .renew(id, ttl):
                     guard allowed, let lease, lease.id == id, Self.now < deadline, let executor else { throw InputTargetError.protocolViolation }
+                    guard MacInputEnvironment.current().canPost else { revokeLocally(.permissionRevoked); continue }
                     guard let renewed = await executor.execute(.renew(lease, ttl: ttl)), renewed.failure == nil, renewed.result.disposition == .accepted else { throw InputTargetError.threadRejected }
                     try check(operation)
                     guard self.lease == lease else { throw InputTargetError.protocolViolation }
@@ -181,6 +205,10 @@ public final class NativeInputTarget {
         }
         retired.removeAll { $0.isStopped }
         guard main.isActive else { stop(); return }
+        if lease != nil, !MacInputEnvironment.current().canPost {
+            revokeLocally(.permissionRevoked)
+            return
+        }
         guard let executor else { return }
         let observations = executor.drainObservations()
         if let error = executor.terminalFailure { fail(InputTargetError.threadRejected, detail: error); return }
@@ -220,6 +248,7 @@ public final class NativeInputTarget {
     private func revokeLocally(_ reason: InputRevocation) {
         let previous = lease
         lease = nil; deadline = 0; generation += 1
+        locallyClosedGate = true
         receiptTask?.cancel(); appliedSequence = 0; acknowledgedSequence = 0
         retireExecutor()
         onChanged()
