@@ -1,6 +1,6 @@
 # v2 开发状态与下一门禁
 
-更新：2026-11-22。已进入 **Phase 0A**；当前交付输入模型、P-256 身份/配对状态、TCP/QUIC 单机 mTLS PoC，以及可运行的隔离原生历史 App。协议未冻结，尚不能替换现用 macOS 客户端；v1 源码、安装、数据及发行入口保留。目标继续推进到 macOS 一期可替换当前版本，各阶段本地提交，期间不发布。
+更新：2026-11-22。macOS 一期代码集成收尾已完成：原生 App、输入、剪贴板/历史、文件、音频与工作流均有生产代码入口；当前交付是供人工验收的独立开发版本，尚未公开发行或替换已安装版本。按用户最新要求，Agent 完成实现、静态编译和阶段提交，实机验收由用户执行。v1 源码、安装、数据及发行入口保留。
 
 ## 最新功能批次（2026-11-22，仅编译）
 
@@ -37,9 +37,36 @@
 
 完整隔离快照的 `swift build --package-path <snapshot>/native/macos` 通过。Opus vendored 树 `shasum -a 256 -c SHA256SUMS` 通过；保留上游源码末尾空行，第三方目录单独用 `core.whitespace=-blank-at-eof` 检查，其余提交 `git diff --cached --check` 通过。未运行测试、PoC、App、系统剪贴板、事件注入、麦克风、IOKit 或驱动。
 
-当前并行实现尚未提交：授权远端工作流/结果、离线迁移 CLI、输入语义/恢复、HID++ 通知与恢复 helper、任意屏幕布局、音频安装工具审查修复、文件多通道并发/独立快照。完成后需集成复核并构建。
+本轮集成收尾已完成的本地提交：
 
-一期尚不能替换现用版本。剩余功能和接线包含：音频端到端与驱动生命周期；工作流远端触发/AppIntents/共享；迁移全部配置/布局/鼠标/工作流与本地替换回退；HID++ 恢复路径；多设备任意布局/输入语义和安全路径切换；独立快照流/并发文件块；历史物理磁盘总预算、清理/排除实机确认。之后还需集中双 Mac、macOS 15/Intel、故障/权限/资源与最小跨栈互操作验收。之前 RSS 候选门禁未通过的结论不变。
+| 提交 | 代码交付 |
+|---|---|
+| `0e61296` | ISO/JIS/CapsLock/修饰键、滚动位置/双击，权限与 Secure Input 撤权 |
+| `65c11f8` | 启动 marker、发布恢复、结果清理引用检查统一进入 disposable helper |
+| `35cb387` | 双文件各 4 块窗口、状态优先、剪贴板/文件公平发送 |
+| `fa07780` / `a8ee646` | 离线迁移 CLI、固定计划 bundle、大历史/Blob 流式保存加载与恢复发布 |
+| `2166b91` | HID++ REPROG_V4 通知/状态 manifest、独立恢复 helper |
+| `75fa564` | 音频安装/修复/卸载/回退/recover 的 receipt/journal 事务工具 |
+| `a6c196e` | 非激活 NSPanel + NSCollectionView 历史浮窗与默认关闭的全局快捷键 |
+| `ece296c` | SQLite/WAL/FTS/Blob/staging 总磁盘预算与保护引用回收 |
+| `bfdf63d` | 当前 main 授权远端规则、run 级取消、有界结果与 TCP/QUIC 独立文件 Data 流 |
+| `a43e4cd` | 多显示器任意二维矩形、边段路由、缩放、持久化与最小编辑器 |
+
+最后集成批次已本地提交：
+
+| 提交 | 代码交付 |
+|---|---|
+| `eac6f1e` | 多屏、远端工作流与 HID helper 的 App 组合入口 |
+| `88db937` | 最多 8 个 peer 独立业务会话、单输入仲裁及释放屏障、自动剪贴板一次采集后分发 |
+| `f049430` | 迁移审核后激活到真实 v2 stores、冲突策略与 journal 回滚 |
+| `d279723` | 本机工作流 AppIntents、真实 SDK metadata 与隔离验收包构建 |
+| `6d94d04` | 历史库打开前不自动执行可能放大磁盘占用的 full VACUUM |
+
+最后补齐：最多 8 个可信 peer 各自持有业务会话，单输入仲裁器跨 peer 先释放旧租约、排空输入线程与 HID helper 再切换；迁移新增 activate-review/rollback-review 写入真实 Settings、Workflows/Catalog、Workflows/Automation、Peers/MouseProfiles；AppIntents 实体/perform 和 SDK Metadata.appintents 已进入开发包构建。
+
+代码交付仍有明确边界：HID++ 默认门禁关闭，仅提供显式开发验收，未生成硬件 recovery evidence；开发 App ID 与生产音频 broker 固定 requirement 不同，音频验收需指定 Team 签名的隔离 App 构建；迁移仍是显式离线工具，不自动覆盖生产目录；v2 Windows 尚未交付。
+
+这些代码批次没有运行测试、App、helper、网络、剪贴板、输入注入或真实数据迁移。AppIntents 构建脚本已实际提取 metadata 并 ad-hoc 签名隔离开发包，没有启动 App。用户实机验收入口、构建证据和边界见 [macOS 验收交接](MACOS_ACCEPTANCE_HANDOFF.md)。历史 RSS/性能候选门禁未通过的旧结论不会被编译结果覆盖。
 
 详细入口：[工作流同步](WORKFLOW_SYNC_IMPLEMENTATION.md)、[结果发布](WORKFLOW_PUBLICATION.md)、[历史迁移](LEGACY_HISTORY_MIGRATION.md)、[音频实现](AUDIO_IMPLEMENTATION.md)、[执行管线](AUDIO_PIPELINE_IMPLEMENTATION.md)。
 
