@@ -6,7 +6,7 @@ public enum HistoryError: Error, Equatable, Sendable {
     case invalidData, missingEntry, missingBlob, immutableConflict, integrityFailure
     case protectedCapacity, protectedEntry, referenceOnly, cancelled, expired, readerLimit, unsafeDirectory
     case alreadyOpen
-    case derivedTextCapacity
+    case derivedTextCapacity, writerLimit, invalidOffset
 }
 
 enum SQLiteValue {

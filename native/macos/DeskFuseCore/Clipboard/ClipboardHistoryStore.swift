@@ -69,6 +69,10 @@ public actor ClipboardHistoryStore {
     private let limits: HistoryLimits
     private let clock: @Sendable () -> HistoryClock
     private var deadlines: [UUID: UInt64] = [:]
+    private var streamWriters: [UUID: HistoryBlobWriter] = [:]
+    public static let maximumStreamWriters = 4
+    public static let maximumStreamChunkBytes = 64 * 1024
+    public static let streamWriterIdleMilliseconds: UInt64 = 10_000
     private var readers: [UUID: UUID] = [:] // token -> immutable offer ID
     private var lastUptime: UInt64
     public private(set) var maintenanceFailure: String?
@@ -93,7 +97,7 @@ public actor ClipboardHistoryStore {
         try Self.schema(db)
         // No old process can still own a live read token in this single-owner
         // store. Current-clipboard/favorite protections intentionally survive.
-        try db.execute("DELETE FROM protections WHERE kind='read'")
+        try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
         for row in try db.rows("SELECT id,retention FROM offers WHERE withdrawn=0") {
             guard let id = row["id"]?.text.flatMap(UUID.init(uuidString:)), let retention = row["retention"]?.int,
                   retention > 0, retention <= 600_000, now.uptimeMilliseconds <= UInt64.max - UInt64(retention) else { throw HistoryError.invalidData }
@@ -175,14 +179,14 @@ public actor ClipboardHistoryStore {
             do {
                 if requiresReconcile {
                     try reconcileDeadlines()
-                    try Self.sweepFiles(db: db, directory: blobDirectory)
+                    try sweepFiles()
                 }
                 maintenanceFailure = nil
             } catch { maintenanceFailure = String(describing: error) }
             return historyID
         } catch {
             deadlines[offer.entryID] = oldDeadline
-            try? Self.sweepFiles(db: db, directory: blobDirectory)
+            try? sweepFiles()
             throw error
         }
     }
@@ -298,6 +302,7 @@ public actor ClipboardHistoryStore {
             }
         }
         readers = readers.filter { $0.value != offerID }
+        for token in streamWriters.filter({ $0.value.offerID == offerID }).map(\.key) { try cancelBlobWrite(token) }
         deadlines.removeValue(forKey: offerID)
     }
 
@@ -328,17 +333,18 @@ public actor ClipboardHistoryStore {
         let now = try instant()
         guard try !isProtected(historyID.uuidString, now: now.uptimeMilliseconds) else { throw HistoryError.protectedEntry }
         try db.transaction { try delete(historyID.uuidString); try dropOrphanBlobs() }
-        try Self.sweepFiles(db: db, directory: blobDirectory)
+        try sweepFiles()
     }
     public func collect() throws {
         let now = try instant()
+        try expireBlobWrites(now: now.uptimeMilliseconds)
         try db.transaction {
             try pruneExpiredAliases(now: now.uptimeMilliseconds)
             try dropOrphanBlobs()
             _ = try trim(excluding: nil, now: now.uptimeMilliseconds)
             try dropOrphanBlobs()
         }
-        try Self.sweepFiles(db: db, directory: blobDirectory)
+        try sweepFiles()
         try reconcileDeadlines()
     }
     public func statistics() throws -> HistoryStatistics {
@@ -355,8 +361,9 @@ public actor ClipboardHistoryStore {
 
     public func close() throws {
         guard !db.isClosed else { return }
+        for token in Array(streamWriters.keys) { try cancelBlobWrite(token) }
         defer { db.close(); directoryLease.release(); readers.removeAll(); deadlines.removeAll() }
-        try db.execute("DELETE FROM protections WHERE kind='read'")
+        try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
         try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
@@ -371,6 +378,105 @@ public actor ClipboardHistoryStore {
         }
         return try ClipboardOffer(entryID: id, source: DeviceID(spkiSHA256: Array(source)), representations: representations,
                                   retentionMilliseconds: UInt64(retention))
+    }
+
+    /// Disk-backed receive admission for an already stored immutable Offer.
+    /// The network owner must separately authorize its session/peer/object. This
+    /// token is local-only and never obtained by knowing a wire Blob UUID.
+    public func beginBlobWrite(offerID: UUID, type: String) throws -> UUID {
+        let now = try instant()
+        try expireBlobWrites(now: now.uptimeMilliseconds)
+        try Task.checkCancellation()
+        guard streamWriters.count < Self.maximumStreamWriters else { throw HistoryError.writerLimit }
+        guard let row = try db.rows("SELECT o.history_id,o.withdrawn FROM offers o WHERE o.id=?", [.text(offerID.uuidString)]).first,
+              row["withdrawn"]?.int == 0, let historyID = row["history_id"]?.text else { throw HistoryError.cancelled }
+        let offer = try loadOffer(offerID)
+        guard let metadata = offer.representations.first(where: { $0.type == type }) else { throw HistoryError.missingBlob }
+        let reserved = streamWriters.values.reduce(0) { $0 + $1.metadata.byteCount }
+        guard metadata.byteCount <= limits.bytes, reserved <= limits.bytes - metadata.byteCount else { throw HistoryError.protectedCapacity }
+        guard !streamWriters.values.contains(where: { $0.offerID == offerID && $0.metadata.type == type }) else { throw HistoryError.writerLimit }
+        let token = UUID(), temporary = blobDirectory.appendingPathComponent(".\(UUID()).stream")
+        let fd = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let writer = HistoryBlobWriter(offerID: offerID, metadata: metadata, temporary: temporary, descriptor: fd, lastActivity: now.uptimeMilliseconds)
+        do {
+            try db.execute("INSERT INTO protections(token,history_id,kind) VALUES(?,?,'write')", [.text(token.uuidString), .text(historyID)])
+            streamWriters[token] = writer
+        } catch { writer.discard(); throw error }
+        return token
+    }
+    /// Every chunk is copied/written/hashed before returning. Never buffers a
+    /// complete representation; contiguous offset, <=64KiB per invocation.
+    public func appendBlobWrite(_ token: UUID, offset: Int, bytes: Data) throws {
+        guard let writer = streamWriters[token] else { throw HistoryError.cancelled }
+        do {
+            let now = try instant()
+            guard now.uptimeMilliseconds - writer.lastActivity < Self.streamWriterIdleMilliseconds else { throw HistoryError.expired }
+            try Task.checkCancellation()
+            guard offset == writer.received else { throw HistoryError.invalidOffset }
+            guard !bytes.isEmpty, bytes.count <= Self.maximumStreamChunkBytes, bytes.count <= writer.metadata.byteCount - writer.received else { throw HistoryError.invalidData }
+            try writer.handle.write(contentsOf: bytes)
+            writer.hasher.update(data: bytes); writer.received += bytes.count; writer.lastActivity = now.uptimeMilliseconds
+            if writer.metadata.type == "public.utf8-plain-text", writer.textPrefix.count < 1_048_576 {
+                writer.textPrefix.append(bytes.prefix(1_048_576 - writer.textPrefix.count))
+            }
+        } catch { try? cancelBlobWrite(token); throw error }
+    }
+    /// Full length/hash, fsync file, atomic rename, fsync directory, then DB
+    /// availability commit. A failed or incomplete download is never published.
+    public func finishBlobWrite(_ token: UUID) throws {
+        guard let writer = streamWriters[token] else { throw HistoryError.cancelled }
+        do {
+            try Task.checkCancellation()
+            guard writer.received == writer.metadata.byteCount,
+                  Data(writer.hasher.finalize()) == writer.metadata.sha256 else { throw HistoryError.integrityFailure }
+            let now = try instant()
+            guard now.uptimeMilliseconds - writer.lastActivity < Self.streamWriterIdleMilliseconds else { throw HistoryError.expired }
+            guard let row = try db.rows("SELECT history_id,withdrawn FROM offers WHERE id=?", [.text(writer.offerID.uuidString)]).first,
+                  row["withdrawn"]?.int == 0, let historyID = row["history_id"]?.text else { throw HistoryError.cancelled }
+            try writer.handle.synchronize(); try writer.handle.close()
+            var inline: Data?
+            if writer.received <= Self.inlineLimit { inline = try Data(contentsOf: writer.temporary) }
+            else {
+                let target = blobDirectory.appendingPathComponent(writer.metadata.sha256.hex)
+                guard rename(writer.temporary.path, target.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                let fd = open(blobDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard fd >= 0 else { throw HistoryError.unsafeDirectory }
+                defer { Darwin.close(fd) }
+                guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
+            try db.transaction {
+                try db.execute("INSERT INTO blobs(hash,size,inline_data) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET size=excluded.size,inline_data=excluded.inline_data", [
+                    .text(writer.metadata.sha256.hex), .integer(Int64(writer.received)), inline.map(SQLiteValue.blob) ?? .null,
+                ])
+                if writer.metadata.type == "public.utf8-plain-text" {
+                    // Bounded derived index. Invalid/truncated UTF-8 is rendered
+                    // with replacement here; original Blob bytes stay unchanged.
+                    let text = String(decoding: writer.textPrefix, as: UTF8.self)
+                    try db.execute("UPDATE history SET preview=? WHERE id=?", [.text(String(text.prefix(16_384))), .text(historyID)])
+                    try db.execute("UPDATE history_fts SET text=? WHERE id=?", [.text(text), .text(historyID)])
+                }
+                _ = try trim(excluding: historyID, now: now.uptimeMilliseconds)
+                try db.execute("DELETE FROM protections WHERE token=? AND kind='write'", [.text(token.uuidString)])
+            }
+            streamWriters.removeValue(forKey: token); writer.discard()
+            // A committed Blob stays committed if optional GC fails later.
+            do { try reconcileDeadlines(); try sweepFiles(); maintenanceFailure = nil }
+            catch { maintenanceFailure = String(describing: error) }
+        } catch {
+            try? cancelBlobWrite(token)
+            try? sweepFiles()
+            throw error
+        }
+    }
+    public func expireBlobWrites() throws { try expireBlobWrites(now: instant().uptimeMilliseconds) }
+    private func expireBlobWrites(now: UInt64) throws {
+        for token in streamWriters.filter({ now - $0.value.lastActivity >= Self.streamWriterIdleMilliseconds }).map(\.key) { try cancelBlobWrite(token) }
+    }
+    public func cancelBlobWrite(_ token: UUID) throws {
+        guard let writer = streamWriters.removeValue(forKey: token) else { return }
+        writer.discard()
+        try db.execute("DELETE FROM protections WHERE token=? AND kind='write'", [.text(token.uuidString)])
     }
 
     private func bytes(_ offerID: UUID, type: String) throws -> Data {
@@ -459,7 +565,7 @@ public actor ClipboardHistoryStore {
             guard let id = history["history_id"]?.text, var count = history["count"]?.int else { throw HistoryError.invalidData }
             for row in try db.rows("SELECT id,withdrawn FROM offers WHERE history_id=? ORDER BY id", [.text(id)]) {
                 guard count > 1, let text = row["id"]?.text, let offerID = UUID(uuidString: text),
-                      !readers.values.contains(offerID), row["withdrawn"]?.int == 1 || (deadlines[offerID] ?? UInt64.max) <= now else { continue }
+                      !readers.values.contains(offerID), !streamWriters.values.contains(where: { $0.offerID == offerID }), row["withdrawn"]?.int == 1 || (deadlines[offerID] ?? UInt64.max) <= now else { continue }
                 try db.execute("DELETE FROM offers WHERE id=?", [.text(text)])
                 count -= 1
             }
@@ -492,10 +598,13 @@ public actor ClipboardHistoryStore {
         guard attributes[.type] as? FileAttributeType == .typeDirectory,
               ((attributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o777) & 0o077 == 0 else { throw HistoryError.unsafeDirectory }
     }
-    private static func sweepFiles(db: HistorySQLite, directory: URL) throws {
+    private func sweepFiles() throws {
+        try Self.sweepFiles(db: db, directory: blobDirectory, preserving: Set(streamWriters.values.map { $0.temporary.lastPathComponent }))
+    }
+    private static func sweepFiles(db: HistorySQLite, directory: URL, preserving: Set<String> = []) throws {
         let hashes = Set(try db.rows("SELECT hash FROM blobs WHERE inline_data IS NULL").compactMap { $0["hash"]?.text })
         for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
-            if !hashes.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
+            if !hashes.contains(file.lastPathComponent), !preserving.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
         }
     }
     private static func schema(_ db: HistorySQLite) throws {
@@ -551,4 +660,22 @@ private extension Data {
         }
         self.init(bytes)
     }
+}
+
+/// Actor-confined IO state; no handle crosses into a provider or network callback.
+private final class HistoryBlobWriter {
+    let offerID: UUID
+    let metadata: ClipboardRepresentation
+    let temporary: URL
+    let handle: FileHandle
+    var hasher = SHA256()
+    var received = 0
+    var textPrefix = Data()
+    var lastActivity: UInt64
+    init(offerID: UUID, metadata: ClipboardRepresentation, temporary: URL, descriptor: Int32, lastActivity: UInt64) {
+        self.offerID = offerID; self.metadata = metadata; self.temporary = temporary; self.lastActivity = lastActivity
+        handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+    func discard() { try? handle.close(); try? FileManager.default.removeItem(at: temporary) }
+    deinit { discard() }
 }

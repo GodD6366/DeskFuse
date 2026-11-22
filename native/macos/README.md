@@ -93,6 +93,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 设备窗口的显式接收/开始/返回、本机所选显示器公告和权限入口见 [INPUT_CONTROLS_POC.md](INPUT_CONTROLS_POC.md)。启动/连接不自动捕获；自动自检只验证默认拒绝和界面，不开启global tap/HID，真实双Mac及应用矩阵仍缺。
 
+流式Blob接收存储见 [STREAMING_BLOB_POC.md](STREAMING_BLOB_POC.md)：已有Offer按64KiB分块写盘/hash/完整后原子登记，4个writer/超时/保护/回滚恢复。网络Bulk尚未接入，App下载1MiB和provider准备8MiB限制仍保留。
+
 ## 调用责任
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。
