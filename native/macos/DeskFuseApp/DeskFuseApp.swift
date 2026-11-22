@@ -36,6 +36,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var controller: HistoryWindowController?
     private var devicesController: DevicesWindowController?
     private var settingsController: SettingsWindowController?
+    private var workflowsController: WorkflowsWindowController?
     private var runtime: AppRuntime!
     private var selfChecking = false
 
@@ -72,6 +73,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let devices = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "2")
         devices.target = self
         appMenu.addItem(devices)
+        let workflows = NSMenuItem(title: "工作流…", action: #selector(showWorkflows), keyEquivalent: "3")
+        workflows.target = self
+        appMenu.addItem(workflows)
         let settings = NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self; appMenu.addItem(settings)
         appMenu.addItem(withTitle: "隐藏 DeskFuse Native Dev", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -96,6 +100,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let devicesMenu = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "")
         devicesMenu.target = self
         menu.addItem(devicesMenu)
+        let workflowsMenu = NSMenuItem(title: "工作流…", action: #selector(showWorkflows), keyEquivalent: "")
+        workflowsMenu.target = self
+        menu.addItem(workflowsMenu)
         let capture = NSMenuItem(title: "记录当前剪贴板", action: #selector(captureCurrent), keyEquivalent: "")
         capture.target = self
         menu.addItem(capture)
@@ -133,6 +140,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             devicesController = next
         }
         devicesController?.present()
+    }
+    @objc private func showWorkflows() {
+        if workflowsController == nil {
+            let next = WorkflowsWindowController(runtime: runtime)
+            next.didClose = { [weak self] in self?.workflowsController = nil }
+            workflowsController = next
+        }
+        workflowsController?.present()
     }
     @objc private func feedback() { HistoryView.feedback() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

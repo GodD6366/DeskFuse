@@ -127,6 +127,17 @@ public final class WorkflowWorkspace: @unchecked Sendable {
         runURL.appendingPathComponent("stage", isDirectory: true)
     }
 
+    /// Transfers the verified result tree into a durable sibling. Closing this
+    /// workspace then removes only the now-empty run, never the detached tree.
+    public func detachResults() throws -> URL {
+        try ensureOpen()
+        let name = "result-\(runID.uuidString)"
+        try stage.synchronize()
+        try run.moveExclusive("stage", to: root, name: name)
+        try run.synchronize(); try root.synchronize()
+        return runURL.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+    }
+
     func ensureOpen() throws {
         if isClosed { throw WorkflowError.workspaceClosed }
     }
