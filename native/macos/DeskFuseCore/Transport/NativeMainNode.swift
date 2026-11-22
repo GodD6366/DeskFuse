@@ -48,6 +48,7 @@ public final class NativeMainNode {
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: MainConnectionSnapshot
     public var localDeviceID: DeviceID { identity.deviceID }
+    public var boundInterfaceName: String? { interfaceBinding?.name }
     public private(set) var transport: NativeTransport
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }
@@ -71,6 +72,7 @@ public final class NativeMainNode {
     public private(set) var authenticatedSockets = 0
     private var connectedHost: NWEndpoint.Host?
     private let tcpFallback: Bool
+    private let interfaceBinding: NativeInterfaceBinding?
     private var acceptingPort: UInt16?
     private var fallbackEndpoint: NWEndpoint?
     private var attemptedTCPFallback = false
@@ -94,18 +96,20 @@ public final class NativeMainNode {
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
-    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions, transport: NativeTransport, tcpFallback: Bool) {
+    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions, transport: NativeTransport, tcpFallback: Bool, interfaceBinding: NativeInterfaceBinding?) {
         self.identity = identity; self.trust = trust; self.directory = directory; self.options = options
         self.transport = transport; self.tcpFallback = tcpFallback && transport == .quic
+        self.interfaceBinding = interfaceBinding
         snapshot = MainConnectionSnapshot(transport: transport, phase: .prepared, peer: trust.deviceID, listeningPort: nil, binding: nil, reason: nil)
     }
     /// A stale device list cannot authorize opening a socket. Read the current
     /// committed record, including context, before constructing the owner.
     public static func open(identity: NativeIdentity, peer: DeviceID, directory: URL,
-                            options: ControlSessionOptions = .init(capabilities: [.heartbeat]), transport: NativeTransport = .tcp, tcpFallback: Bool = false) async throws -> NativeMainNode {
+                            options: ControlSessionOptions = .init(capabilities: [.heartbeat]), transport: NativeTransport = .tcp, tcpFallback: Bool = false, interfaceBinding: NativeInterfaceBinding? = nil) async throws -> NativeMainNode {
         guard identity.deviceID != peer,
               let record = try await PeerTrustAdministration.list(directory: directory).first(where: { $0.deviceID == peer }) else { throw PairingError.incomplete }
-        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport, tcpFallback: tcpFallback)
+        try interfaceBinding?.validate()
+        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport, tcpFallback: tcpFallback, interfaceBinding: interfaceBinding)
     }
     public func startAccepting(bindHost: NWEndpoint.Host? = nil, port: UInt16? = nil) async throws -> UInt16 {
         guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
@@ -132,6 +136,7 @@ public final class NativeMainNode {
             listening = waiter
             do {
                 let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+                try interfaceBinding?.apply(to: parameters)
                 let localPort = port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any
                 if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: localPort) }
                 let listener = try NWListener(using: parameters, on: localPort)
@@ -179,6 +184,7 @@ public final class NativeMainNode {
         if transport == .quic {
             guard case let .hostPort(host, port) = endpoint else { throw ControlProtocolError.incompatible }
             let parameters = try NativeTLS.quicParameters(purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+            try interfaceBinding?.apply(to: parameters)
             let remote = nw_endpoint_create_host(String(describing: host), String(port.rawValue))
             let group = nw_connection_group_create(nw_group_descriptor_create_multiplex(remote), parameters)
             if tcpFallback { fallbackEndpoint = endpoint }
@@ -187,6 +193,7 @@ public final class NativeMainNode {
         }
         started = true; publish(.connecting)
         let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+        try interfaceBinding?.apply(to: parameters)
         attach(NWConnection(to: endpoint, using: parameters), role: .client); startTimer()
     }
     /// Probe capability is opt-in for tests; the default product owner advertises
@@ -213,7 +220,9 @@ public final class NativeMainNode {
     public func bulkParameters() throws -> NWParameters {
         guard isActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
         try socket.validateBulk(binding)
-        return try NativeTLS.parameters(transport: transport, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
+        let parameters = try NativeTLS.parameters(transport: transport, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
+        try interfaceBinding?.apply(to: parameters)
+        return parameters
     }
     public func sendTransfer(_ message: TransferControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
@@ -379,6 +388,7 @@ public final class NativeMainNode {
             attemptedTCPFallback = true; transport = .tcp; publish(.connecting)
             do {
                 let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+                try interfaceBinding?.apply(to: parameters)
                 // A new ControlSession creates a new random binding. No Ready,
                 // pending deliveries, input lease or Bulk crosses this boundary.
                 attach(NWConnection(to: endpoint, using: parameters), role: .client)
@@ -390,6 +400,7 @@ public final class NativeMainNode {
             listening = waiter
             do {
                 let parameters = try NativeTLS.quicParameters(purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+                try interfaceBinding?.apply(to: parameters)
                 if let bindHost { nw_parameters_set_local_endpoint(parameters, nw_endpoint_create_host(String(describing: bindHost), String(port))) }
                 let opened = port > 0 ? nw_listener_create_with_port(String(port), parameters) : nw_listener_create(parameters)
                 guard let listener = opened else { throw IdentityError.invalidSessionParameters }

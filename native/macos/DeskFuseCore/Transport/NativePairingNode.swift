@@ -58,6 +58,7 @@ public final class NativePairingNode {
     private let localName: String
     private let session: PairingSession
     private let bindHost: NWEndpoint.Host?
+    private let interfaceBinding: NativeInterfaceBinding?
     private let events: AsyncStream<PairingNodeEvent>
     private let continuation: AsyncStream<PairingNodeEvent>.Continuation
     private var processor: Task<Void, Never>?
@@ -76,8 +77,9 @@ public final class NativePairingNode {
     private let initialAdmission = PairingAdmissionGate(limit: 3)
     private let pinnedAdmission = PairingAdmissionGate(limit: 6)
 
-    private init(identity: NativeIdentity, role: PairingRole, session: PairingSession, snapshot: PairingSnapshot, bindHost: NWEndpoint.Host?, localName: String) {
+    private init(identity: NativeIdentity, role: PairingRole, session: PairingSession, snapshot: PairingSnapshot, bindHost: NWEndpoint.Host?, localName: String, interfaceBinding: NativeInterfaceBinding?) {
         self.identity = identity; self.role = role; self.session = session; self.snapshot = snapshot; self.bindHost = bindHost; self.localName = localName
+        self.interfaceBinding = interfaceBinding
         (events, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(64))
         processor = Task { [weak self, events] in
             for await event in events {
@@ -108,9 +110,10 @@ public final class NativePairingNode {
     }
     public static func open(identity: NativeIdentity, role: PairingRole, directory: URL, bindHost: NWEndpoint.Host? = nil,
                             duration: UInt64 = PairingCoordinator.windowMilliseconds, approval: PairingApproval = .receiverConfirmation,
-                            localName: String = "Mac") async throws -> NativePairingNode {
+                            localName: String = "Mac", interfaceBinding: NativeInterfaceBinding? = nil) async throws -> NativePairingNode {
+        try interfaceBinding?.validate()
         let session = try await PairingSession.open(local: identity.deviceID, role: role, directory: directory, duration: duration, approval: approval, localName: localName)
-        return NativePairingNode(identity: identity, role: role, session: session, snapshot: await session.snapshot(), bindHost: bindHost, localName: localName)
+        return NativePairingNode(identity: identity, role: role, session: session, snapshot: await session.snapshot(), bindHost: bindHost, localName: localName, interfaceBinding: interfaceBinding)
     }
 
     public func startAccepting() async throws -> UInt16 {
@@ -123,6 +126,7 @@ public final class NativePairingNode {
             do {
                 let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .pairing, identity: identity,
                                                           peer: .pairingWindow(deadline: continuousDeadline()))
+                try interfaceBinding?.apply(to: parameters)
                 if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: .any) }
                 let listener = try NWListener(using: parameters)
                 if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: localName, purpose: .pairing) }
@@ -161,6 +165,7 @@ public final class NativePairingNode {
         startTimer()
         let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .pairing, identity: identity,
                                                   peer: .pairingWindow(deadline: continuousDeadline()))
+        try interfaceBinding?.apply(to: parameters)
         attach(NWConnection(to: endpoint, using: parameters), pinned: nil, role: .client)
     }
     /// LOCAL UI/OOB action. There is no corresponding wire command.
@@ -272,6 +277,7 @@ public final class NativePairingNode {
                 case let .connectPinned(peer, _, port):
                     guard let remoteHost, let endpointPort = NWEndpoint.Port(rawValue: port) else { throw PairingError.invalidState }
                     let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .pairing, identity: identity, peer: .pinned(peer))
+                    try interfaceBinding?.apply(to: parameters)
                     attach(NWConnection(host: remoteHost, port: endpointPort, using: parameters), pinned: peer, role: .client)
                 case let .connectMain(_, port):
                     guard let remoteHost else { throw PairingError.invalidState }
@@ -290,6 +296,7 @@ public final class NativePairingNode {
         guard pinnedListener == nil else { throw PairingError.invalidState }
         guard NativePairingClock.milliseconds < snapshot.deadlineMilliseconds else { throw PairingError.expired }
         let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .pairing, identity: identity, peer: .pinned(peer))
+        try interfaceBinding?.apply(to: parameters)
         if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: .any) }
         let listener = try NWListener(using: parameters)
         pinnedListener = listener
