@@ -220,4 +220,71 @@ struct NativeInputTargetTests {
         #expect(server.isStopped)
     }
 
+    @Test func sourceControllerSequencesMotionBarriersRenewsAndWaitsForReleaseAck() async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(); defer { client.close(); server.close() }
+        let log = TargetSinkLog(), target = try f.target(server, log: log)
+        let source = try NativeInputController(main: client)
+        var events: [InputWirePacket] = []
+        server.onInputEnvelope = { envelope in
+            if let lease = target.lease { events.append(try envelope.decode(authorized: lease)) }
+            try target.receive(envelope)
+        }
+        client.onInputLease = { try source.receive($0) }
+        client.onClosed = { _ in source.stop() }
+        try target.setAllowed(true)
+        try await source.request(displayID: "test-display", topologyGeneration: 1, ttl: 200)
+        try await f.wait { source.phase == .granted && client.inputChannelsReady && server.inputChannelsReady }
+        try source.begin(anchor: .init(x: 10, y: 10))
+        try source.move(dx: 4, dy: -2, scrollY: 0.5)
+        try source.send(.press(.key(page: 7, usage: 4)))
+        try source.move(dx: 3)
+        try source.send(.release(.key(page: 7, usage: 4)))
+        try await f.wait { log.value.withLock { $0.presses == 1 && $0.releases == 1 } && events.count == 5 }
+        // Allow more than one original lease TTL. Renewed deadlines are derived
+        // from request send time, never receipt time; no manual test renewal.
+        let renewDeadline = ContinuousClock.now.advanced(by: .milliseconds(450))
+        while ContinuousClock.now < renewDeadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(source.canCapture && target.lease != nil)
+        let reliable = events.compactMap { packet -> (ReliableInput, UInt64)? in if case let .reliable(event, sequence) = packet.payload { (event, sequence) } else { nil } }
+        #expect(reliable.map { $0.1 } == [1, 2, 3])
+        #expect(reliable.contains { if case let .transition(final, nextEpoch, anchor, .press) = $0.0 { final.sequence == 1 && final.totals == .init(dx: 4, dy: -2, scrollY: 0.5) && nextEpoch == 2 && anchor == .init(x: 14, y: 8) } else { false } })
+        #expect(reliable.contains { if case let .transition(final, nextEpoch, anchor, .release) = $0.0 { final.sequence == 2 && final.totals == .init(dx: 3) && nextEpoch == 3 && anchor == .init(x: 17, y: 8) } else { false } })
+        source.release()
+        #expect(!source.canCapture && source.phase == .releasing)
+        try await f.wait { source.phase == .idle && target.lease == nil }
+        #expect(client.isActive && source.failure == nil)
+        await target.close(); source.stop()
+    }
+    @Test func sourceDenialIsRecoverableAndForgedGrantClosesInsteadOfCapturing() async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(); defer { client.close(); server.close() }
+        let target = try f.target(server, log: TargetSinkLog()), source = try NativeInputController(main: client)
+        client.onInputLease = { try source.receive($0) }; client.onClosed = { _ in source.stop() }
+        try await source.request(displayID: "test-display", topologyGeneration: 1)
+        try await f.wait { source.phase == .idle && source.denial == .permissionDenied }
+        #expect(!source.canCapture && client.isActive)
+        #expect(throws: InputControllerError.unavailable) { try source.begin(anchor: .init(x: 0, y: 0)) }
+        #expect(throws: InputControllerError.invalidReply) {
+            try source.receive(.grant(requestID: UUID(), leaseID: UUID(), displayID: "test-display", topologyGeneration: 1, ttl: 1_000))
+        }
+        #expect(source.isStopped && !client.isActive)
+        await target.close()
+    }
+    @Test func sourceInvalidLocalSequenceClosesAndTargetReleasesHeldKeys() async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(); defer { client.close(); server.close() }
+        let log = TargetSinkLog(), target = try f.target(server, log: log), source = try NativeInputController(main: client)
+        client.onInputLease = { try source.receive($0) }; client.onClosed = { _ in source.stop() }
+        try target.setAllowed(true); try await source.request(displayID: "test-display", topologyGeneration: 1)
+        try await f.wait { source.phase == .granted && client.inputChannelsReady && server.inputChannelsReady }
+        try source.begin(anchor: .init(x: 0, y: 0), held: [.key(page: 7, usage: 4)])
+        try await f.wait { log.value.withLock { $0.presses == 1 } }
+        #expect(throws: InputControllerError.invalidState) { try source.send(.press(.key(page: 7, usage: 4))) }
+        #expect(!source.canCapture && source.isStopped)
+        try await f.wait { target.isStopped }
+        await target.close()
+        #expect(log.value.withLock { $0.held.isEmpty && $0.releases == 1 })
+    }
+
 }

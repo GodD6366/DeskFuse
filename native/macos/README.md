@@ -87,6 +87,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 本机授权Target和线程受理回执见 [INPUT_TARGET_POC.md](INPUT_TARGET_POC.md)。统一脚本`--app --network-input`只启用pinned loopback到同一App进程的标记键盘投递，验证默认拒绝、线程Grant、断连/TTL/本地撤回释放；普通App仍没有input能力或全局捕获/投递入口。
 
+源端租约与可靠屏障见 [INPUT_CONTROLLER_POC.md](INPUT_CONTROLLER_POC.md)：显式Request、保守本地TTL/自动续约、累计Motion与可靠Transition、释放确认；`--network-input`同时验证真实源端owner到自有App队列。普通App输入UI与系统捕获仍待接入。
+
 ## 调用责任
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。
