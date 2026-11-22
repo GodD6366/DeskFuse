@@ -745,7 +745,7 @@ public actor ClipboardHistoryStore {
             if !hashes.contains(file.lastPathComponent), !preserving.contains(file.lastPathComponent) { try FileManager.default.removeItem(at: file) }
         }
     }
-    private static func schema(_ db: HistorySQLite) throws {
+    static func schema(_ db: HistorySQLite) throws {
         let version = try db.scalar("PRAGMA user_version")
         guard (0...2).contains(version) else { throw HistoryError.invalidData }
         try db.transaction {
@@ -855,4 +855,274 @@ private final class HistoryBlobReader {
     }
     func close() { try? handle?.close() }
     deinit { close() }
+}
+
+// MARK: - Offline v1 history import
+
+extension ClipboardHistoryStore {
+    /// Writes a complete v2 history directory that is not owned by an actor and
+    /// is never the active library.  The caller supplies a private, empty
+    /// directory; publication and crash recovery remain the migration
+    /// transaction's responsibility.
+    ///
+    /// The importer keeps the same invariants as the live store: content hashes
+    /// bind sorted formats/lengths/hashes, Blob rows are immutable, external
+    /// bytes are length/hash checked before publication, and nothing is exposed
+    /// through an Offer until its metadata transaction commits.
+    static func importMigration(
+        at directory: URL,
+        entries: [HistoryMigrationEntry],
+        source: DeviceID
+    ) throws -> HistoryMigrationImportResult {
+        guard entries.count <= 200_000 else { throw HistoryError.invalidData }
+        try Self.privateDirectory(directory)
+        guard try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty else {
+            throw HistoryError.alreadyOpen
+        }
+        let blobDirectory = directory.appendingPathComponent("blobs", isDirectory: true)
+        try Self.privateDirectory(blobDirectory)
+        let databaseURL = directory.appendingPathComponent("history.sqlite")
+        if FileManager.default.fileExists(atPath: databaseURL.path) {
+            let attributes = try FileManager.default.attributesOfItem(atPath: databaseURL.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw HistoryError.unsafeDirectory
+            }
+        }
+        let db = try HistorySQLite(databaseURL.path)
+        defer { db.close() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseURL.path)
+        try Self.schema(db)
+        guard try db.rows("PRAGMA quick_check").first?.values.first?.text == "ok" else {
+            throw HistoryError.integrityFailure
+        }
+
+        var counts = Counts()
+        try db.transaction {
+            for entry in entries {
+                try importMigrationEntry(
+                    entry, db: db, blobDirectory: blobDirectory, source: source, counts: &counts
+                )
+            }
+        }
+        try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.close()
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = databaseURL.path + suffix
+            if FileManager.default.fileExists(atPath: sidecar) {
+                try FileManager.default.removeItem(atPath: sidecar)
+            }
+        }
+        return HistoryMigrationImportResult(
+            entries: counts.entries,
+            offers: counts.offers,
+            representations: counts.representations,
+            blobs: counts.blobs,
+            inlineBlobs: counts.inlineBlobs,
+            externalBlobs: counts.externalBlobs,
+            byteCount: counts.byteCount,
+            referenceEntries: counts.referenceEntries
+        )
+    }
+
+    private struct Counts {
+        var entries = 0
+        var offers = 0
+        var representations = 0
+        var blobs = 0
+        var inlineBlobs = 0
+        var externalBlobs = 0
+        var byteCount = 0
+        var referenceEntries = 0
+    }
+
+    private static func importMigrationEntry(
+        _ entry: HistoryMigrationEntry,
+        db: HistorySQLite,
+        blobDirectory: URL,
+        source: DeviceID,
+        counts: inout Counts
+    ) throws {
+        guard entry.lastUsedMilliseconds >= 0,
+              entry.preview.utf8.count <= 16 * 1024,
+              entry.searchText.utf8.count <= 1_048_576 else {
+            throw HistoryError.invalidData
+        }
+        let preview = String(entry.preview.prefix(16_384))
+        let searchText = String(entry.searchText.prefix(1_048_576))
+        let historyID = entry.historyID.uuidString
+
+        if let referenceKey = entry.referenceKey, entry.representations.isEmpty {
+            guard referenceKey.hasPrefix("v1ref:"),
+                  referenceKey.utf8.count == 6 + 64,
+                  referenceKey.dropFirst(6).allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+                throw HistoryError.invalidData
+            }
+            guard try db.scalar("SELECT COUNT(*) FROM history WHERE content_hash=?", [.text(referenceKey)]) == 0 else {
+                throw HistoryError.immutableConflict
+            }
+            try db.execute(
+                "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite) VALUES(?,?,?,?,?,0)",
+                [.text(historyID), .text(referenceKey), .integer(entry.lastUsedMilliseconds), .text(preview), .integer(entry.favorite ? 1 : 0)]
+            )
+            try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [
+                .text(historyID), .text(searchText.isEmpty ? preview : searchText),
+            ])
+            counts.entries += 1
+            counts.referenceEntries += 1
+            return
+        }
+
+        guard entry.referenceKey == nil, !entry.representations.isEmpty else {
+            throw HistoryError.invalidData
+        }
+        let representations = try entry.representations.map { item in
+            guard item.byteCount == item.source.byteCount else { throw HistoryError.invalidData }
+            return try ClipboardRepresentation(
+                type: item.type, blobID: item.blobID, byteCount: item.byteCount, sha256: item.sha256
+            )
+        }
+        guard let offerID = entry.offerID else { throw HistoryError.invalidData }
+        let offer = try ClipboardOffer(
+            entryID: offerID, source: source, representations: representations,
+            retentionMilliseconds: 600_000
+        )
+        if let expected = entry.contentHash, expected != offer.contentHash {
+            throw HistoryError.immutableConflict
+        }
+        let contentHash = offer.contentHash.hex
+        guard try db.scalar("SELECT COUNT(*) FROM history WHERE content_hash=?", [.text(contentHash)]) == 0 else {
+            throw HistoryError.immutableConflict
+        }
+        try db.execute(
+            "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite) VALUES(?,?,?,?,?,?)",
+            [
+                .text(historyID), .text(contentHash), .integer(entry.lastUsedMilliseconds), .text(preview),
+                .integer(entry.favorite ? 1 : 0), .integer(entry.offlineFavorite ? 1 : 0),
+            ]
+        )
+        try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [
+            .text(historyID), .text(searchText.isEmpty ? preview : searchText),
+        ])
+        try db.execute(
+            "INSERT INTO offers(id,history_id,source,retention,withdrawn) VALUES(?,?,?,?,0)",
+            [
+                .text(offer.entryID.uuidString), .text(historyID), .blob(Data(offer.source.spkiSHA256)),
+                .integer(Int64(offer.retentionMilliseconds)),
+            ]
+        )
+        counts.offers += 1
+
+        let sources = Dictionary(uniqueKeysWithValues: entry.representations.map { ($0.type, $0.source) })
+        for metadata in offer.representations {
+            guard let source = sources[metadata.type] else { throw HistoryError.invalidData }
+            let importedBlob = try importMigrationBlob(db: db, blobDirectory: blobDirectory, metadata: metadata, source: source)
+            try db.execute(
+                "INSERT INTO representations(offer_id,type,blob_id,hash,size,inline_offer) VALUES(?,?,?,?,?,NULL)",
+                [
+                    .text(offer.entryID.uuidString), .text(metadata.type), .text(metadata.blobID.uuidString),
+                    .text(metadata.sha256.hex), .integer(Int64(metadata.byteCount)),
+                ]
+            )
+            counts.representations += 1
+            counts.byteCount += metadata.byteCount
+            if importedBlob.inline { counts.inlineBlobs += 1 } else { counts.externalBlobs += 1 }
+            if importedBlob.inserted { counts.blobs += 1 }
+        }
+        if let ocr = entry.ocr {
+            guard ocr.imageSHA256.count == 32, ocr.text.utf8.count <= HistoryRecognizedText.maximumUTF8Bytes,
+                  offer.representations.contains(where: {
+                      (["public.png", "public.tiff"].contains($0.type))
+                          && $0.sha256 == ocr.imageSHA256
+                  }) else {
+                throw HistoryError.invalidData
+            }
+            try db.execute(
+                "INSERT INTO history_ocr(history_id,image_hash,text,truncated) VALUES(?,?,?,?)",
+                [
+                    .text(historyID), .blob(ocr.imageSHA256), .text(ocr.text),
+                    .integer(ocr.truncated ? 1 : 0),
+                ]
+            )
+            try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [
+                .text(historyID), .text(ocr.text),
+            ])
+        }
+        counts.entries += 1
+    }
+
+    /// Reports whether the Blob was stored inline and whether this call created
+    /// a new immutable Blob identity.
+    private static func importMigrationBlob(
+        db: HistorySQLite,
+        blobDirectory: URL,
+        metadata: ClipboardRepresentation,
+        source: HistoryMigrationBlobSource
+    ) throws -> (inline: Bool, inserted: Bool) {
+        guard source.byteCount == metadata.byteCount else { throw HistoryError.invalidData }
+        let hash = metadata.sha256.hex
+        if let row = try db.rows("SELECT size,inline_data FROM blobs WHERE hash=?", [.text(hash)]).first {
+            guard row["size"]?.int == Int64(metadata.byteCount) else { throw HistoryError.immutableConflict }
+            return (row["inline_data"]?.bytes != nil, false)
+        }
+
+        if metadata.byteCount <= Self.inlineLimit {
+            let bytes = try source.read(offset: 0, length: metadata.byteCount)
+            guard bytes.count == metadata.byteCount,
+                  Data(SHA256.hash(data: bytes)) == metadata.sha256 else {
+                throw HistoryError.integrityFailure
+            }
+            try db.execute(
+                "INSERT INTO blobs(hash,size,inline_data) VALUES(?,?,?)",
+                [.text(hash), .integer(Int64(bytes.count)), .blob(bytes)]
+            )
+            return (true, true)
+        }
+
+        let temporary = blobDirectory.appendingPathComponent(".\(UUID().uuidString).stream")
+        let descriptor = open(temporary.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var hasher = SHA256()
+        var received = 0
+        do {
+            while received < metadata.byteCount {
+                try Task.checkCancellation()
+                let count = min(Self.maximumStreamChunkBytes, metadata.byteCount - received)
+                let chunk = try source.read(offset: received, length: count)
+                guard chunk.count == count else { throw HistoryError.invalidData }
+                try handle.write(contentsOf: chunk)
+                hasher.update(data: chunk)
+                received += count
+            }
+            guard received == metadata.byteCount,
+                  Data(hasher.finalize()) == metadata.sha256 else {
+                throw HistoryError.integrityFailure
+            }
+            try handle.synchronize()
+            try handle.close()
+            let target = blobDirectory.appendingPathComponent(hash)
+            guard rename(temporary.path, target.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let directoryFD = open(blobDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard directoryFD >= 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            defer { Darwin.close(directoryFD) }
+            guard fsync(directoryFD) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try db.execute(
+                "INSERT INTO blobs(hash,size,inline_data) VALUES(?,?,NULL)",
+                [.text(hash), .integer(Int64(received))]
+            )
+            return (false, true)
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
+    }
 }
