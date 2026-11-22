@@ -14,7 +14,11 @@ struct DevicesView: View {
             VStack(alignment: .leading, spacing: 20) {
                 Text("设备与配对").font(.title2.weight(.semibold))
                 HStack(alignment: .top, spacing: 16) {
-                    MouseHardwareView(model: model.mouseHardware)
+                    MouseHardwareView(
+                        model: model.mouseHardware,
+                        profiles: model.mouseProfilesModel,
+                        inputReady: model.inputCanDeliverMouseIntent
+                    )
                     MouseProfilesEntry(model: model.mouseProfilesModel, showing: $showingMouseProfiles)
                         .frame(width: 280)
                 }
@@ -91,6 +95,7 @@ struct DevicesView: View {
                         }
                         Text(model.peers.first(where: { $0.deviceID == connection.peer })?.name ?? "Mac").font(.callout)
                         if !model.workflowSyncStatus.isEmpty { Text(model.workflowSyncStatus).font(.callout).foregroundStyle(.secondary) }
+                        RemoteWorkflowSection(model: model)
                         if let port = connection.listeningPort {
                             Text("等待连接端口：\(String(port))").textSelection(.enabled)
                             Text("在对端发现设备并连接，也可手动输入本机局域网 IP 和这个端口。")
@@ -119,8 +124,13 @@ struct DevicesView: View {
                                     Picker("对端在本机的", selection: $model.remoteScreenSide) {
                                         Text("左侧").tag(ScreenSide.left); Text("右侧").tag(ScreenSide.right)
                                         Text("上方").tag(ScreenSide.above); Text("下方").tag(ScreenSide.below)
-                                    }.disabled(model.inputControlling)
+                                    }.disabled(model.inputControlling || model.usesArbitraryScreenLayout)
                                     Toggle("自动跨屏", isOn: Binding(get: { model.screenCrossing }, set: { model.setScreenCrossing($0) })).disabled(model.inputReceiving)
+                                    Button("排列显示器…") { model.showScreenLayout() }
+                                        .disabled(model.inputControlling || model.inputReceiving)
+                                }
+                                if model.usesArbitraryScreenLayout {
+                                    Text("自动跨屏使用已保存的显示器排列。").font(.caption).foregroundStyle(.secondary)
                                 }
                                 HStack {
                                     if model.inputControlling { Button("返回本机") { model.endInputControl() } }
@@ -304,6 +314,95 @@ struct DevicesView: View {
         case .draining: "正在停止"
         case .closed: "已停止"
         }
+    }
+}
+
+private struct RemoteWorkflowSection: View {
+    @ObservedObject var model: DevicesModel
+
+    var body: some View {
+        if model.remoteWorkflowAvailable {
+            GroupBox("远端工作流") { content }
+        }
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("允许这台设备触发本机工作流", isOn: Binding(
+                get: { model.remoteWorkflowEnabled },
+                set: { enabled in Task { await model.setRemoteWorkflowEnabled(enabled) } }
+            )).disabled(model.remoteWorkflowBusy)
+            hint("远端请求使用本机当前剪贴板作为输入；本机需先在工作流自动化里启用自动规则。")
+            if model.remoteWorkflowEnabled {
+                hint("已授权本机 \(model.remoteWorkflowLocalRules.count) 条“远端授权”规则，仅限当前连接；断开后自动撤销。")
+            }
+            if !model.remoteWorkflowLocalResultFiles.isEmpty {
+                HStack {
+                    Button("把本机结果文件发给对端") {
+                        Task { await model.shareRemoteWorkflowResultFiles() }
+                    }
+                    Text("不会自动上传。").font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            if model.remoteWorkflowRules.isEmpty {
+                hint("对端尚未授权任何规则。需要先在对端打开同类开关，再由本机触发。")
+            } else {
+                HStack {
+                    Picker("对端规则", selection: $model.remoteWorkflowRuleID) {
+                        ForEach(model.remoteWorkflowRules, id: \.id) { rule in
+                            Text(rule.name).tag(rule.id)
+                        }
+                    }
+                    Button("触发") { Task { await model.triggerRemoteWorkflow() } }
+                        .disabled(model.remoteWorkflowBusy || model.remoteWorkflowRuleID.isEmpty)
+                    Button("取消") { model.cancelRemoteWorkflow() }
+                }
+            }
+            if let result = model.remoteWorkflowResult {
+                Text(Self.describe(result))
+                    .font(.callout).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if result.files.contains(where: { $0.availableLocally }) {
+                    hint("结果文件仍在对端，没有自动传输；可在对端用文件传输发送。")
+                }
+            }
+            if !model.remoteWorkflowStatus.isEmpty {
+                hint(model.remoteWorkflowStatus)
+            }
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func hint(_ value: String) -> some View {
+        Text(value)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private static func describe(_ result: WorkflowRemoteResult) -> String {
+        let outcome: String
+        switch result.outcome {
+        case let .completed(count):
+            outcome = "已完成 \(count) 个动作"
+        case let .cancelled(index):
+            outcome = index.map { "已取消（第 \($0 + 1) 个动作）" } ?? "已取消"
+        case let .failed(index, message):
+            outcome = (index.map { "第 \($0 + 1) 个动作失败" } ?? "执行失败") + "：\(message)"
+        }
+        var lines = ["远端结果：\(outcome)"]
+        if let text = result.text, !text.isEmpty {
+            lines.append(String(text.prefix(2_000)))
+            if result.truncated {
+                lines.append("（文字已截断：完整 \(result.textByteCount) 字节，摘要 \(result.textDigest ?? "-")）")
+            }
+        } else if result.textByteCount > 0 {
+            lines.append("文字未随回包发送：\(result.textByteCount) 字节，摘要 \(result.textDigest ?? "-")。")
+        }
+        if !result.files.isEmpty {
+            let bytes = result.files.reduce(UInt64(0)) { $0 + $1.byteCount }
+            lines.append("结果文件 \(result.files.count) 个，共 \(bytes) 字节。")
+        }
+        return lines.joined(separator: "\n")
     }
 }
 

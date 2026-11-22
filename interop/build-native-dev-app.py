@@ -32,6 +32,7 @@ def main() -> None:
     subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseNativeApp"], cwd=ROOT, check=True)
     subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseOCRWorker"], cwd=ROOT, check=True)
     subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseClipboardWorker"], cwd=ROOT, check=True)
+    subprocess.run(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--product", "DeskFuseHIDRecoveryHelper"], cwd=ROOT, check=True)
     bin_path = Path(subprocess.check_output(["swift", "build", "--package-path", "native/macos", "--configuration", "release", "--show-bin-path"], cwd=ROOT, text=True).strip())
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".deskfuse-native-dev-", suffix=".app", dir=output.parent))
@@ -47,6 +48,10 @@ def main() -> None:
         clipboardWorker = contents / "Helpers/DeskFuseClipboardWorker"
         shutil.copy2(bin_path / "DeskFuseClipboardWorker", clipboardWorker)
         subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(clipboardWorker)], check=True)
+        hidHelper = contents / "Helpers/DeskFuseHIDRecoveryHelper"
+        shutil.copy2(bin_path / "DeskFuseHIDRecoveryHelper", hidHelper)
+        os.chmod(hidHelper, 0o755)
+        subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(hidHelper)], check=True)
         plist = {
             "CFBundleIdentifier": BUNDLE_ID, "CFBundleExecutable": "DeskFuseNativeApp",
             "CFBundleName": "DeskFuse Native Dev", "CFBundleDisplayName": "DeskFuse Native Dev",

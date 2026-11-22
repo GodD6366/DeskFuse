@@ -12,6 +12,7 @@ final class MouseProfilesModel: ObservableObject {
     @Published private(set) var loaded = false
     @Published private(set) var error: String?
     @Published private(set) var status = ""
+    @Published private(set) var selectionAcknowledged = false
     @Published var selection: UUID? { didSet { updateAcknowledgement() } }
     private let store: MouseProfileStore
     private weak var connection: MouseProfileConnection?
@@ -122,9 +123,18 @@ final class MouseProfilesModel: ObservableObject {
     }
 
     private func updateAcknowledgement() {
-        guard let connection, !connection.isStopped else { status = "尚未连接支持鼠标配置的对端"; return }
-        if let selected, connection.isAcknowledged(selected) { status = "对端已确认当前版本" }
-        else { status = "当前版本尚未由对端确认" }
+        guard let connection, !connection.isStopped else {
+            selectionAcknowledged = false
+            status = "尚未连接支持鼠标配置的对端"
+            return
+        }
+        if let selected, connection.isAcknowledged(selected) {
+            selectionAcknowledged = true
+            status = "对端已确认当前版本"
+        } else {
+            selectionAcknowledged = false
+            status = "当前版本尚未由对端确认"
+        }
     }
 
     private func report(_ failure: any Error) {
