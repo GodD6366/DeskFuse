@@ -15,7 +15,7 @@
 | `c39201b` / `f045eb8` | 音频授权/会话/jitter/PLC/drift/DSP，静态 vendored Opus，显式 CoreAudio 采集 | 真实编解码和采集、硬件/音质/延迟验收 |
 | `81caceb` / `5158c42` | 独立采集/渲染管线、过期发送门禁、协商/断流关闭，以及显式环境失效观察器 | 驱动安装/升级/回退、睡眠/热插拔与端到端实测 |
 | `ddb7ed8` / `c83cd7b` | schema v3 标题、命名列表与有序成员，v1 元数据迁移；HistorySession API 和列表分页搜索 | 历史集合 App 操作入口正在集成；真实库验收未做 |
-| `52af216` / `c83cd7b` | 本机规则、Carbon 热键、冷却/去重/防回环、App 编辑/导入导出/活动日志；关闭总开关也可加载编辑；按执行者取消 | 外部 clipboard provider 读取尚未全部隔离；远端触发和 AppIntents 未接 |
+| `52af216` / `c83cd7b` | 本机规则、Carbon 热键、冷却/去重/防回环、App 编辑/导入导出/活动日志；关闭总开关也可加载编辑；按执行者取消 | 主要工作流输入读取已隔离；发布恢复/结果清理的旧同步读取仍待处理；远端触发和 AppIntents 未接 |
 | `b595565` / `b2f167d` | 主会话绑定的音频 request/state/stop、隔离 QUIC/TCP 媒体通道、双向独立同意和设备/静音功能入口 | 网络、真实 Opus/设备及端到端验收 |
 | `74aa483` / `86e875b` | broker fd passing、私有匿名共享内存、HAL 虚拟麦克风；修正原始 Float32 buffer/sample-frame 时间戳及 reader 所有权 | broker 默认签名 requirement 未配置时拒绝服务；未安装/加载/签名；驱动生命周期和系统接线仍待完成 |
 
@@ -29,11 +29,15 @@
 - `8e679f2`：严格 v1 工作流/目录/规则、布局和鼠标映射转换为 v2 待审核模型，保留 tombstone/clock/conflict、默认禁用触发与授权；大整数精确解析。未接安装器与首次迁移入口，不能完整表达的值明确 blocked/partial 并保留备份。
 - `eb38ff2`：本机鼠标配置 actor 库、精确版本编辑/删除、受限导入导出与认证 main 的显式发布/Ack 状态。表单仍在接入；Divert/硬件通知与本机工作流授权不由配置库自动开启。
 
+- `50b3742`：工作流手动/自动/热键/远端准备输入通过一次性 helper；支持 Finder 多文件 URL，最多一个在执行和一个等待采集；原 generation/目标在执行前后复核。
+- `25570b4`：历史 Quick Look 与原格式 NSItemProvider 拖出，异步准备、私有预览文件、可取消请求与 5 秒空闲缓存清理。未执行实际 Quick Look 或拖拽。
+- `8929cf3`：鼠标配置真实表单、保存/复制/删除/导入导出/显式发布，保护未保存草稿；硬件截获仍保持关闭。
+
 完整隔离快照的 `swift build --package-path <snapshot>/native/macos` 通过。Opus vendored 树 `shasum -a 256 -c SHA256SUMS` 通过；保留上游源码末尾空行，第三方目录单独用 `core.whitespace=-blank-at-eof` 检查，其余提交 `git diff --cached --check` 通过。未运行测试、PoC、App、系统剪贴板、事件注入、麦克风、IOKit 或驱动。
 
-当前并行实现尚未提交：工作流与自动触发的 provider 读取隔离、鼠标配置表单、音频组件安装/升级/回退工具、历史 Quick Look/原生拖出。未经审查提交的代码不能计为已交付。
+当前并行实现尚未提交：音频组件安装/升级/回退工具，正在独立审查事务与回退边界。未经审查提交的代码不能计为已交付。
 
-一期尚不能替换现用版本。剩余功能和接线包含：音频端到端与驱动生命周期；工作流远端触发/AppIntents/共享；迁移全部配置/布局/鼠标/工作流与本地替换回退；HID++ 恢复路径；多设备任意布局/输入语义和安全路径切换；独立快照流/并发文件块；历史 Quick Look/拖出和物理磁盘预算。之后还需集中双 Mac、macOS 15/Intel、故障/权限/资源与最小跨栈互操作验收。之前 RSS 候选门禁未通过的结论不变。
+一期尚不能替换现用版本。剩余功能和接线包含：音频端到端与驱动生命周期；工作流远端触发/AppIntents/共享；迁移全部配置/布局/鼠标/工作流与本地替换回退；HID++ 恢复路径；多设备任意布局/输入语义和安全路径切换；独立快照流/并发文件块；历史设置迁移、保留天数/排除应用和物理磁盘预算。之后还需集中双 Mac、macOS 15/Intel、故障/权限/资源与最小跨栈互操作验收。之前 RSS 候选门禁未通过的结论不变。
 
 详细入口：[工作流同步](WORKFLOW_SYNC_IMPLEMENTATION.md)、[结果发布](WORKFLOW_PUBLICATION.md)、[历史迁移](LEGACY_HISTORY_MIGRATION.md)、[音频实现](AUDIO_IMPLEMENTATION.md)、[执行管线](AUDIO_PIPELINE_IMPLEMENTATION.md)。
 
