@@ -46,6 +46,7 @@ final class DevicesModel: ObservableObject {
     private var startingInput = false
     private weak var runtime: AppRuntime?
     private var clipboard: ClipboardConnection?
+    private var clipboardBulk: ClipboardBulkTransport?
     private var clipboardCleanup: Task<Void, Never>?
     let directory: URL
     private let ephemeral: Bool
@@ -205,13 +206,13 @@ final class DevicesModel: ObservableObject {
         do {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input])
+            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk])
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options) }
             mainPreparing = preparation
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
             main = opened; mainSnapshot = opened.snapshot
-            if let exchange { attachClipboard(exchange, to: opened) }
+            if let exchange { attachClipboard(exchange, to: opened, bindHost: bindHost) }
             opened.onSnapshot = { [weak self, weak opened] snapshot in
                 guard let self, self.main === opened else { return }
                 self.mainSnapshot = snapshot
@@ -254,10 +255,28 @@ final class DevicesModel: ObservableObject {
         await clipboardCleanup?.value
         await inputCleanup?.value
     }
-    private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode) {
-        let bridge = ClipboardConnection(exchange: exchange) { [weak opened] message in
+    private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
+        let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
+        clipboardBulk = bulk
+        let bridge = ClipboardConnection(exchange: exchange, sendBulk: { [weak bulk] message in
+            guard let bulk else { throw BulkProtocolError.closed }
+            try await bulk.send(message)
+        }) { [weak opened] message in
             guard let opened else { throw ControlProtocolError.notReady }
             try await opened.sendClipboard(message)
+        }
+        bulk.onPayload = { [weak bridge] message in
+            guard let bridge else { throw ClipboardWireError.notAllowed }
+            try bridge.receiveBulk(message)
+        }
+        bulk.onClosed = { [weak bridge] in
+            guard let bridge, !bridge.isStopped else { return }
+            try? bridge.bulkClosed()
+        }
+        bridge.onBulkFailure = { [weak self, weak bridge] failure in
+            guard let self, self.clipboard === bridge else { return }
+            self.diagnosticError = String(String(describing: failure).prefix(1024))
+            self.clipboardError = "大对象传输中断，未完成的内容没有标为可用。请重新下载；主连接与键鼠控制仍可使用。"
         }
         clipboard = bridge; receiveClipboard = false; clipboardItems = []; clipboardStatus = ""; clipboardError = nil
         opened.onClipboard = { [weak bridge] message in
@@ -279,12 +298,13 @@ final class DevicesModel: ObservableObject {
                 case let .receipt(_, status):
                     self.clipboardStatus = status == .accepted ? "对端已接收内容引用" : "对端未接收：\(Self.clipboardRecovery(status))"
                 case let .failed(_, status): self.clipboardError = Self.clipboardRecovery(status)
-                case .send: break
+                case .send, .sendBulk: break
                 }
             }
         }
     }
     private func stopClipboard() {
+        clipboardBulk?.stop(); clipboardBulk = nil
         guard let bridge = clipboard else { return }
         clipboard = nil; bridge.stop(); receiveClipboard = false; clipboardItems = []
         let previous = clipboardCleanup
@@ -311,7 +331,14 @@ final class DevicesModel: ObservableObject {
         guard !clipboardBusy, clipboardAvailable, let bridge = clipboard else { return }
         clipboardBusy = true; clipboardError = nil
         defer { clipboardBusy = false }
-        do { try await bridge.prepare(item.offerID) }
+        do {
+            if item.requiresBulk {
+                guard let bulk = clipboardBulk else { throw ClipboardWireError.requiresBulk }
+                try await bulk.ensureActive()
+                guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+                try await bridge.prepare(item.offerID, usingBulk: true)
+            } else { try await bridge.prepare(item.offerID) }
+        }
         catch { recordClipboard(error) }
     }
     func copyClipboard(_ item: IncomingClipboardItem) async {
@@ -339,7 +366,7 @@ final class DevicesModel: ObservableObject {
         switch status {
         case .accepted: "已接收引用"
         case .permissionDenied: "请在对端开启剪贴板接收，再重新发送。"
-        case .requiresBulk: "内容超过当前主连接 1MiB 下载上限。大对象通道尚未接通，请缩小内容后重新发送。"
+        case .requiresBulk: "本次连接未能使用大对象通道。请确认两端版本支持后重连，再重新发送。"
         case .expired: "对端保留期已到，请让对端重新发送。"
         case .unavailable, .failed: "对端内容不可用或下载超时。请让对端重新发送；仍失败时复制诊断并反馈。"
         }

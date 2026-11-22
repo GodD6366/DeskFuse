@@ -47,6 +47,12 @@
 
 “释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
+## 最新功能推进：剪贴板 Bulk
+
+- 已将独立 pinned Bulk 接入原生 App 现有下载操作，>1MiB 内容不再走 main 小对象路径；不做 UI 美化。按需 ticket/端口协商、实际 main host、同时建连仲裁与失败后新 ticket 重连均已实现。
+- 同一 main-peer owner 校验已公告 Offer/Blob；16KiB stop-and-wait，源端受保护读 token 与接收端流式 writer，完整 hash/fsync/事务后才发 Committed。撤权/超时/断连清理，持久 ACK 丢失仍保留本地完整内容；Bulk 故障不连带撤掉主连接与输入。
+- 229项测试/22个suite及统一回归通过；真实 App 2,210,000字节文本下载/显式复制/新复制隔离/重分享通过，10MiB磁盘对象分块重分享/下载通过。普通捕获/provider仍限8MiB；文件/文件夹、断点续传、磁盘完整预算与双机验收仍未完成。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |
@@ -54,7 +60,7 @@
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流与控制消息重组/双 Ready 已验证；跨栈未完成** | 冻结后的业务 schema、QUIC 业务/双连接、双 Mac + 最小 Windows MsQuic 端、各类业务流授权与路由、接口/Link-Local/Bulk 负载 |
 | 配对 | **模型/事务、原生核验/记录UI与App pinned主会话/双Ready已验证** | 人工带外核验、各业务授权、双机中断/断电和重启不对称恢复、持久Keychain/SecureEnclave/续证、Bulk/租约等后续关联撤销 |
 | 输入 | **模型、专用线程/队列、CGEvent与自有App键盘投递已验证** | 全局捕获/HID投递、其他应用、权限矩阵、强杀/热切、双Target仲裁、两机故障与延迟/吞吐 |
-| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已有通过结果** | OCR间歇未完成/冷初始化稳定性未排除；App已接真实TCP小对象下载/本地合并；仍缺跨机与断线重试、流式大对象及整库预算、general pasteboard矩阵、强杀/断电、Windows窗口壳、准确率/资源、文件物化 |
+| 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已有通过结果** | OCR间歇未完成/冷初始化稳定性未排除；App已接真实TCP小对象下载/本地合并；仍缺跨机、大对象系统provider与整库预算、general pasteboard矩阵、强杀/断电、Windows窗口壳、准确率/资源、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |
 | 原生资源基线 | **已有原位/按需 OCR helper 对照；候选预算未通过** | helper回收后主Appfootprint约51–56MiB，空闲30s RSS仍123.9MiB。继续窗口/框架冷启、CPU/能耗/音频/文件负载、活跃worker峰值/同时总成本 |
 | 音频系统边界 | 未开始 | HAL 回环/共享内存重启/安装卸载与 VAD 最小安装评估 |
@@ -108,13 +114,15 @@ TCP配对阶段已提交`dfc7ff3`；最新147项统一回归、原生核验/错�
 
 流式接收阶段已提交`304aece`；最新210项回归和源端有界读取见 [流式读取证据](evidence/2026-11-22-streaming-blob-read/README.md)。Bulk会话授权/绑定和网络下载仍是下一阶段。
 
-流式读取阶段已提交`176b436`；最新217项回归和独立Bulk会话绑定见 [Bulk基础证据](evidence/2026-11-22-main-bound-bulk/README.md)。身份/绑定不等于任意Blob访问，业务授权继续独立接入。
+流式读取阶段已提交`176b436`；217项回归和独立Bulk会话绑定见 [Bulk基础证据](evidence/2026-11-22-main-bound-bulk/README.md)。身份/绑定不等于任意Blob访问，业务授权继续独立接入。
+
+Bulk基础阶段已提交`76528a0`；最新229项回归和App大对象下载/复制/流式业务见 [剪贴板Bulk证据](evidence/2026-11-22-clipboard-bulk/README.md)。>1MiB路径已可用；>8MiB系统provider、文件/文件夹与其它一期门禁继续推进。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
 ## 下一开发批次
 
-1. 原生网络最小端：已有App可信main/双Ready，剪贴板小对象、输入能力/本地授权/源端租约及显式UI已接入，继续输入真实平台/故障矩阵、Bulk/流式大对象，再接QUIC业务/双连接；建立最小Windows C++23/MsQuic互操作端，不把connected当具体业务已交付。
+1. 原生网络最小端：已有App可信main/双Ready，剪贴板小对象、输入能力/本地授权/源端租约及显式UI已接入，已接Bulk/流式剪贴板，继续文件/文件夹物化与续传、输入真实平台/故障矩阵，再接QUIC业务/双连接；建立最小Windows C++23/MsQuic互操作端，不把connected当具体业务已交付。
 2. 在已有自有App键盘投递基础上接全局捕获/受控HID与网络授权路由；权限撤回、其他应用、强杀、热切和两机故障继续独立留证。
 3. 并行于上述开发逐项加入剪贴板、HID++、资源及音频/Windows 系统边界 PoC；“未开始”必须保留到有可运行程序和原始结果。
 4. 单独诊断OCR冷初始化/模型装载与30s watchdog间歇失败，保留直接错误和耗时；CPU/automatic独立对照尚不支持改变产品策略，不以重跑通过代替稳定性验收。

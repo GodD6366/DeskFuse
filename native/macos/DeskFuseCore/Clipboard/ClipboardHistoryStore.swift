@@ -326,10 +326,26 @@ public actor ClipboardHistoryStore {
     /// including when the selected history originally came from another peer.
     /// The returned ID is not whichever old alias prepare(historyID) selected.
     public func makeLocalShare(_ historyID: UUID, source: DeviceID) throws -> ClipboardOffer {
-        let prepared = try prepare(historyID)
-        let snapshot = try LocalClipboardSnapshot(source: source, bytes: prepared.cachedBytes)
-        _ = try store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes))
-        return snapshot.offer
+        try requireHistory(historyID)
+        guard try availability(historyID.uuidString) == .local,
+              let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
+              let originalID = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.referenceOnly }
+        let original = try loadOffer(originalID)
+        let representations = try original.representations.map {
+            try ClipboardRepresentation(type: $0.type, blobID: UUID(), byteCount: $0.byteCount, sha256: $0.sha256, inlineBytes: $0.inlineBytes)
+        }
+        let offer = try ClipboardOffer(entryID: UUID(), source: source, representations: representations, retentionMilliseconds: 600_000)
+        _ = try store(PreparedClipboard(offer: offer))
+        do {
+            // A new local Offer grants a new retention window, but only after
+            // every stored representation has passed bounded full verification.
+            // No complete payload or provider cache is allocated for re-sharing.
+            for representation in offer.representations {
+                let read = try beginBlobRead(offerID: offer.entryID, type: representation.type)
+                try endRead(read.token)
+            }
+        } catch { try? withdraw(offer.entryID); throw error }
+        return offer
     }
 
     public func remove(_ historyID: UUID) throws {

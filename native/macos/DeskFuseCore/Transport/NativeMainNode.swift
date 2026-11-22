@@ -45,7 +45,11 @@ public final class NativeMainNode {
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }
     public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
+    /// Bulk connects only to the already authenticated main endpoint's host.
+    /// The peer supplies a port, never a redirect hostname or URL.
+    public var bulkConnectHost: NWEndpoint.Host? { isActive ? connectedHost : nil }
     public private(set) var authenticatedSockets = 0
+    private var connectedHost: NWEndpoint.Host?
     private let identity: NativeIdentity
     private let trust: TrustedPeer
     private let directory: URL
@@ -201,6 +205,7 @@ public final class NativeMainNode {
                     do {
                         try await self.validateTrust()
                         guard !Task.isCancelled, !self.isStopped, self.socket === peer, peer?.isActive == true else { return }
+                        if case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint { self.connectedHost = host }
                         self.publish(.active, binding: peer?.binding)
                         let queued = self.pendingDeliveries
                         self.pendingDeliveries.removeAll(); self.pendingDeliveryBytes = 0
