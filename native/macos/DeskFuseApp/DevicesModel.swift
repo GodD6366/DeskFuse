@@ -100,6 +100,14 @@ final class DevicesModel: ObservableObject {
     private var mouseForeground: MouseForegroundObserver?
     private var workflowSync: WorkflowSyncConnection?
     @Published private(set) var workflowSyncStatus = ""
+    private var audio: NativeAudioConnection?
+    private var audioOpening: Task<Void, Never>?
+    private var audioCleanup: Task<Void, Never>?
+    @Published private(set) var audioSnapshot: NativeAudioConnectionSnapshot?
+    @Published private(set) var audioError: String?
+    @Published private(set) var audioDevices: [NativeAudioInputDevice] = []
+    @Published var audioDeviceUID = ""
+    var audioAvailable: Bool { main?.audioAvailable == true }
     private var inputSource: NativeInputController?
     private var inputCapture: MacInputCapture?
     private var inputCleanup: Task<Void, Never>?
@@ -362,6 +370,7 @@ final class DevicesModel: ObservableObject {
         await clipboardCleanup?.value
         await transferCleanup?.value
         await inputCleanup?.value
+        await audioCleanup?.value
         guard operation == mainGeneration, !stopping else { return }
         do {
             let binding = try isRecovery ? interfaceBinding : interfaceInventory.binding(named: selectedNetworkInterface)
@@ -370,6 +379,7 @@ final class DevicesModel: ObservableObject {
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts, .mouseProfiles]
             if runtime?.workflows != nil { capabilities.insert(.workflows) }
+            capabilities.insert(.audio)
             let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let selectedMode = mode ?? mainTransport
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic, interfaceBinding: binding) }
@@ -400,6 +410,7 @@ final class DevicesModel: ObservableObject {
                     do {
                         try self.attachInput(to: opened)
                         try self.attachWorkflowSync(to: opened)
+                        self.attachAudio(to: opened)
                     } catch { self.recordInput(error); opened.close(reason: "business-setup-failed:\(error)") }
                 }
                 if let reason = snapshot.reason, snapshot.phase == .closed, !["local-disconnected", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
@@ -480,7 +491,7 @@ final class DevicesModel: ObservableObject {
         busy = true
         defer { busy = false }
         if reconnectPlan?.peer.deviceID == peer.deviceID { reconnectPlan = nil }
-        if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired"); await clipboardCleanup?.value; await inputCleanup?.value }
+        if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired"); await clipboardCleanup?.value; await inputCleanup?.value; await audioCleanup?.value }
         await stopPairing()
         do { peers = try await PeerTrustAdministration.forgetLocally(peer.deviceID, directory: directory) }
         catch { record(error) }
@@ -500,6 +511,7 @@ final class DevicesModel: ObservableObject {
         await clipboardCleanup?.value
         await transferCleanup?.value
         await inputCleanup?.value
+        await audioCleanup?.value
         await reconnectCleanup?.value
     }
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
@@ -835,6 +847,61 @@ final class DevicesModel: ObservableObject {
             }
         }
     }
+    private func attachAudio(to opened: NativeMainNode) {
+        guard audio == nil, audioOpening == nil, opened.audioAvailable else { return }
+        audioOpening = Task { [weak self, weak opened] in
+            guard let self, let opened else { return }
+            defer { self.audioOpening = nil }
+            do {
+                let publisher = NativeVirtualMicrophonePublisher()
+                let device = NativeAudioPlaybackDevice(open: { grant in
+                    let endpoint = try NativeVirtualMicrophoneEndpoint(peer: grant.peer,
+                        mainSessionID: grant.mainSession.mainSessionID, mainGeneration: grant.mainSession.generation,
+                        audioSessionID: grant.audioSessionID)
+                    try publisher.open(endpoint: endpoint, configuration: .init(channelCount: grant.parameters.channels))
+                    return try NativeVirtualMicrophoneRenderSink(publisher: publisher, binding: endpoint,
+                                                                 codecAvailability: OpusCodec.linkedAvailability)
+                }, close: { publisher.close() })
+                let connection = try await NativeAudioConnection.open(main: opened, playbackDevice: device,
+                    inputDeviceUID: self.audioDeviceUID.isEmpty ? nil : self.audioDeviceUID)
+                guard !Task.isCancelled, !self.stopping, self.main === opened, opened.isActive else {
+                    await connection.close(); return
+                }
+                self.audio = connection; self.audioSnapshot = connection.snapshot; self.audioError = nil
+                connection.onChanged = { [weak self, weak connection] state in
+                    guard let self, self.audio === connection else { return }
+                    self.audioSnapshot = state
+                }
+            } catch {
+                if !Task.isCancelled, self.main === opened { self.audioError = "音频初始化失败：\(error)" }
+            }
+        }
+    }
+    func setAudioCaptureAllowed(_ value: Bool) { audio?.setCaptureAllowed(value) }
+    func setAudioReceivingAllowed(_ value: Bool) { audio?.setReceivingAllowed(value) }
+    func refreshAudioDevices() { audioDevices = NativeAudioCapture.inputDevices() }
+    func selectAudioInput() { audio?.selectInputDevice(audioDeviceUID.isEmpty ? nil : audioDeviceUID) }
+    func requestMicrophonePermission() async {
+        _ = await NativeAudioCapture.requestMicrophonePermission()
+        audioError = NativeAudioCapture.microphonePermission == .authorized ? nil : "麦克风权限未授予，请在系统设置中检查。"
+    }
+    func requestAudio(_ direction: AudioDirection) async {
+        guard let audio else { audioError = "音频尚未就绪，请重新连接。"; return }
+        do { try await audio.request(direction); audioError = nil }
+        catch { audioError = "音频未启动：\(error)" }
+    }
+    func stopAudio(_ direction: AudioDirection) { audio?.stop(direction) }
+    func setAudioMuted(_ value: Bool) async { await audio?.setMuted(value) }
+    private func stopAudioConnection() {
+        let opening = audioOpening; opening?.cancel()
+        let owner = audio; audio = nil; audioSnapshot = nil; audioError = nil
+        let prior = audioCleanup
+        audioCleanup = Task {
+            await prior?.value
+            await opening?.value
+            await owner?.close()
+        }
+    }
     private func attachInput(to opened: NativeMainNode) throws {
         guard inputTarget == nil, opened.isActive else { return }
         if opened.mouseProfilesAvailable {
@@ -1065,6 +1132,7 @@ final class DevicesModel: ObservableObject {
         } catch { capture.stop(); source.stop(); recordInput(error) }
     }
     private func stopInput() {
+        stopAudioConnection()
         workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
         mouseForeground?.close(); mouseForeground = nil
         mouseProfiles?.close(); mouseProfiles = nil
