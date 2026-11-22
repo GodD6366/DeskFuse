@@ -23,6 +23,7 @@ def main() -> int:
     parser.add_argument("--pairing-ui", action="store_true", help="with --app, verify native pairing, trusted main, explicit clipboard receive/download/copy and local unpair over loopback")
     parser.add_argument("--input-platform", action="store_true", help="also construct real CGEvents on the dedicated input thread; no posting or capture")
     parser.add_argument("--input-delivery", action="store_true", help="with --app, post marked keyboard events ONLY to the same test App process and observe its local queue")
+    parser.add_argument("--network-input", action="store_true", help="with --app, verify explicit local input authorization and pinned network-to-own-process keyboard delivery/release")
     parser.add_argument("--clipboard", action="store_true", help="also verify provider callbacks using isolated named pasteboards and child readers")
     parser.add_argument("--history", action="store_true", help="also verify WAL/FTS, 10000 history rows, 2000 PNGs, reopen and provider integration")
     parser.add_argument("--app", action="store_true", help="also build an isolated native development .app and verify its real UI/runtime")
@@ -32,6 +33,8 @@ def main() -> int:
         parser.error("--resources requires --app")
     if args.input_delivery and not args.app:
         parser.error("--input-delivery requires --app")
+    if args.network_input and not args.app:
+        parser.error("--network-input requires --app")
     if args.pairing_ui and not args.app:
         parser.error("--pairing-ui requires --app")
     stamp = datetime.now(timezone.utc)
@@ -199,6 +202,19 @@ def main() -> int:
                     assert all(trial[key] for key in ["passed", "keyDownObserved", "keyUpObserved", "modifierDownObserved", "modifierUpObserved",
                                                       "orderedPressAndRelease", "revocationObserved", "executorStopped"])
                     assert trial["targetScope"] == "current-process-keyboard-only" and trial["terminalFailure"] == "none"
+            if args.network_input:
+                run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--network-input-check"], "network-input-report.json", "network-input-runtime.log")
+                network_input = json.loads((output / "network-input-report.json").read_text())
+                assert all(network_input[key] is True for key in ["passed", "osEventsPosted", "networkStarted"])
+                assert all(network_input[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "globalHIDPostingPerformed",
+                                                                   "globalInputCaptured", "cursorEventsPosted", "permissionPrompted", "physicalHardwareReleaseVerified"])
+                assert {trial["scenario"] for trial in network_input["trials"]} == {"disconnected", "idleExpiry", "permissionWithdrawal"}
+                for trial in network_input["trials"]:
+                    assert all(trial[key] for key in ["passed", "defaultDenyWithoutLeaseOrPost", "orderedPressAndRelease", "keyDownObserved", "keyUpObserved",
+                                                      "modifierDownObserved", "modifierUpObserved", "targetGateClosed", "executorDrained", "pinnedMainMutualReady"])
+                    assert trial["targetFailure"] == "none" and trial["targetScope"] == "current-process-keyboard-only"
+                    if trial["scenario"] != "disconnected":
+                        assert trial["revokedControlObserved"]
             if args.resources:
                 run([str(app / "Contents/MacOS/DeskFuseNativeApp"), "--resource-check"], "resource-report.json", "resource-runtime.log", timeout=780)
                 resources = json.loads((output / "resource-report.json").read_text())
@@ -215,7 +231,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 177 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 188 if args.network_input else 177 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -226,7 +242,8 @@ def main() -> int:
             "input_scenarios": 6, "network_trials": len(network),
             "protocol_frozen": False,
             "native_typed_input_stream_routing_tested": True,
-            "network_input_authorization_in_app": False, "keychain_persistence_exercised": False,
+            "network_input_authorization_self_check": args.network_input,
+            "network_input_enabled_in_normal_app": False, "keychain_persistence_exercised": False,
             "os_input_injection_performed": args.input_delivery, "quic_datagram_exercised": args.quic_channels,
             "native_input_thread_and_CGEvent_construction_exercised": args.input_platform,
             "own_process_keyboard_delivery_exercised": args.input_delivery,

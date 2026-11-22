@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public enum InputExecutionCommand: Sendable {
     case bind(InputSession)
@@ -63,8 +64,12 @@ public final class InputExecutionThread: @unchecked Sendable {
                     catch { state.observe(result, submitted: 0, failure: "revoke: \(error)") }
                     return
                 }
-                for command in batch.commands {
+                // Every acknowledged command settles even if stop, overflow
+                // or a prior sink failure abandons the remainder of this batch.
+                defer { for pending in batch.commands { pending.complete(nil) } }
+                for pending in batch.commands {
                     if state.isStopping { break }
+                    let command = pending.command
                     let now = Self.now
                     let result: InputResult
                     switch command {
@@ -82,12 +87,14 @@ public final class InputExecutionThread: @unchecked Sendable {
                         }
                         try sink.apply(result.injections)
                         if case .revoked = result.disposition { sink.fenceMotion() }
-                        state.observe(result, submitted: result.injections.count, failure: nil)
+                        let receipt = state.observe(result, submitted: result.injections.count, failure: nil, at: now)
+                        pending.complete(receipt)
                     }
                     catch {
                         let revoked = receiver.revoke(.emergency)
                         let emergency = sink.emergencyRelease()
-                        state.observe(revoked, submitted: 0, failure: ["sink failure: \(error)", emergency].compactMap { $0 }.joined(separator: "; "))
+                        let receipt = state.observe(revoked, submitted: 0, failure: ["sink failure: \(error)", emergency].compactMap { $0 }.joined(separator: "; "), at: now)
+                        pending.complete(receipt)
                         state.stop(.emergency)
                         return
                     }
@@ -109,7 +116,17 @@ public final class InputExecutionThread: @unchecked Sendable {
         thread.start()
     }
     deinit { state.stop(.agentDied) }
-    @discardableResult public func submit(_ command: InputExecutionCommand) -> Bool { state.submit(command) }
+    @discardableResult public func submit(_ command: InputExecutionCommand) -> Bool { state.submit(QueuedInputCommand(command)) }
+    /// An internal thread/sink receipt, NOT an OS delivery acknowledgement.
+    /// nil means setup/stop/overflow discarded the command. Cancellation does
+    /// not undo a potentially executed grant; its owner must revoke/stop it.
+    public func execute(_ command: InputExecutionCommand) async -> InputExecutionObservation? {
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { completion in
+            let pending = QueuedInputCommand(command) { completion.resume(returning: $0) }
+            _ = state.submit(pending)
+        }
+    }
     public func stop() { state.stop(.agentDied) }
     public var isStopped: Bool { state.finished }
     public var terminalFailure: String? { state.terminalFailure }
@@ -122,10 +139,22 @@ public final class InputExecutionThread: @unchecked Sendable {
     private static var now: UInt64 { DispatchTime.now().uptimeNanoseconds / 1_000_000 }
 }
 
+private final class QueuedInputCommand: Sendable {
+    let command: InputExecutionCommand
+    private let completion: Mutex<(@Sendable (InputExecutionObservation?) -> Void)?>
+    init(_ command: InputExecutionCommand, completion: (@Sendable (InputExecutionObservation?) -> Void)? = nil) {
+        self.command = command; self.completion = Mutex(completion)
+    }
+    func complete(_ receipt: InputExecutionObservation?) {
+        let callback = completion.withLock { value in let held = value; value = nil; return held }
+        callback?(receipt)
+    }
+}
+
 private final class ExecutionQueue: @unchecked Sendable {
     let wake = DispatchSemaphore(value: 0)
     private let lock = NSLock()
-    private var commands: [InputExecutionCommand] = []
+    private var commands: [QueuedInputCommand] = []
     private var observations: [InputExecutionObservation] = []
     private var stopping: InputRevocation?
     private var done = false
@@ -138,21 +167,26 @@ private final class ExecutionQueue: @unchecked Sendable {
     var terminalFailure: String? { lock.withLock { failure } }
     var peak: Int { lock.withLock { highWater } }
     var dropped: Int { lock.withLock { lost } }
-    func submit(_ command: InputExecutionCommand) -> Bool {
-        lock.withLock {
+    func submit(_ pending: QueuedInputCommand) -> Bool {
+        var abandoned: [QueuedInputCommand] = []
+        let accepted = lock.withLock {
             guard !done, stopping == nil else { return false }
             guard commands.count < InputExecutionThread.maximumQueuedCommands else {
-                commands.removeAll(); stopping = .queueOverflow; failure = "input command queue overflow"
+                abandoned = commands; commands.removeAll(); stopping = .queueOverflow; failure = "input command queue overflow"
                 signal()
                 return false
             }
-            commands.append(command)
+            commands.append(pending)
             highWater = max(highWater, commands.count)
             signal()
             return true
         }
+        // Continuations/callbacks never run under the execution queue's lock.
+        for pending in abandoned { pending.complete(nil) }
+        if !accepted { pending.complete(nil) }
+        return accepted
     }
-    func take() -> (commands: [InputExecutionCommand], stop: InputRevocation?) {
+    func take() -> (commands: [QueuedInputCommand], stop: InputRevocation?) {
         lock.withLock {
             let pending = commands
             commands = []
@@ -161,23 +195,32 @@ private final class ExecutionQueue: @unchecked Sendable {
         }
     }
     func stop(_ reason: InputRevocation) {
-        lock.withLock {
-            guard !done else { return }
+        let abandoned: [QueuedInputCommand] = lock.withLock {
+            guard !done else { return [] }
             stopping = stopping ?? reason
-            commands.removeAll()
+            let pending = commands; commands.removeAll()
             signal()
+            return pending
         }
+        for pending in abandoned { pending.complete(nil) }
     }
     func finish(failure: String?) {
-        lock.withLock { done = true; commands.removeAll(); self.failure = failure ?? self.failure }
+        let abandoned = lock.withLock {
+            done = true
+            let pending = commands; commands.removeAll(); self.failure = failure ?? self.failure
+            return pending
+        }
+        for pending in abandoned { pending.complete(nil) }
     }
-    func observe(_ result: InputResult, submitted: Int, failure: String?) {
+    @discardableResult func observe(_ result: InputResult, submitted: Int, failure: String?, at instant: UInt64? = nil) -> InputExecutionObservation {
+        let observation = InputExecutionObservation(result: result, sinkAcceptedInjections: submitted, failure: failure,
+                                                    uptimeMilliseconds: instant ?? DispatchTime.now().uptimeNanoseconds / 1_000_000)
         lock.withLock {
             if observations.count == 128 { observations.removeFirst(); lost += 1 }
-            observations.append(InputExecutionObservation(result: result, sinkAcceptedInjections: submitted, failure: failure,
-                                                          uptimeMilliseconds: DispatchTime.now().uptimeNanoseconds / 1_000_000))
+            observations.append(observation)
             if let failure { self.failure = failure }
         }
+        return observation
     }
     func drain() -> [InputExecutionObservation] { lock.withLock { let result = observations; observations.removeAll(); return result } }
     private func signal() { if !signalled { signalled = true; wake.signal() } }

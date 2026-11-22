@@ -170,4 +170,55 @@ struct NativeInputExecutionTests {
         executor.stop()
         await executor.waitUntilStopped()
     }
+    @Test func executionReceiptWaitsForSinkCompletionAndDiscardedCommandsSettle() async throws {
+        let log = SinkLog(blockOnPress: true), fixture = ExecutionFixture()
+        let executor = InputExecutionThread(localTarget: executionTarget) { LoggedSink(log) }
+        #expect(await executor.execute(.bind(fixture.session))?.result.disposition == .accepted)
+        _ = await executor.execute(.permission(true))
+        #expect(await executor.execute(.grant(fixture.lease, ttl: 1_000))?.result.disposition == .accepted)
+        let completed = Mutex(false)
+        let applying = Task {
+            let receipt = await executor.execute(.reliable(.enter(epoch: 1, anchor: .init(x: 0, y: 0), held: [executionKey]), sequence: 1, fixture.lease))
+            completed.withLock { $0 = true }
+            return receipt
+        }
+        try await until { log.storage.withLock { $0.reachedPress } }
+        #expect(!completed.withLock { $0 })
+        let abandoned = Task { await executor.execute(.renew(fixture.lease, ttl: 1_000)) }
+        await Task.yield()
+        executor.stop()
+        log.blocked.signal()
+        #expect(await applying.value?.result.disposition == .accepted)
+        #expect(await abandoned.value == nil)
+        await executor.waitUntilStopped()
+        #expect(log.storage.withLock { $0.held.isEmpty })
+        #expect(await executor.execute(.permission(true)) == nil)
+    }
+    @Test func sinkFailureAndSetupFailureNeverProduceSuccessfulReceipt() async throws {
+        let log = SinkLog(failOnPress: true), fixture = ExecutionFixture()
+        let executor = InputExecutionThread(localTarget: executionTarget) { LoggedSink(log) }
+        _ = await executor.execute(.bind(fixture.session)); _ = await executor.execute(.permission(true))
+        _ = await executor.execute(.grant(fixture.lease, ttl: 1_000))
+        let receipt = await executor.execute(.reliable(.enter(epoch: 1, anchor: .init(x: 0, y: 0), held: [executionKey]), sequence: 1, fixture.lease))
+        #expect(receipt?.failure?.contains("sink failure") == true)
+        #expect(receipt?.result.disposition == .revoked(.emergency))
+        await executor.waitUntilStopped()
+        let unavailable = InputExecutionThread(localTarget: executionTarget) { throw FakeSinkError.failedAfterPress }
+        #expect(await unavailable.execute(.bind(fixture.session)) == nil)
+        await unavailable.waitUntilStopped()
+    }
+    @Test func overflowCompletesAcknowledgedQueueInsteadOfStrandingContinuations() async throws {
+        let log = SinkLog(blockOnPress: true), fixture = ExecutionFixture()
+        let executor = InputExecutionThread(localTarget: executionTarget) { LoggedSink(log) }
+        fixture.begin(executor, ttl: 1_000)
+        try await until { log.storage.withLock { $0.reachedPress } }
+        let receiptTask = Task { await executor.execute(.renew(fixture.lease, ttl: 1_000)) }
+        await Task.yield()
+        for _ in 0...InputExecutionThread.maximumQueuedCommands { _ = executor.submit(.renew(fixture.lease, ttl: 1_000)) }
+        #expect(await receiptTask.value == nil)
+        log.blocked.signal(); await executor.waitUntilStopped()
+        #expect(executor.terminalFailure?.contains("overflow") == true)
+        #expect(log.storage.withLock { $0.held.isEmpty })
+    }
+
 }

@@ -40,6 +40,7 @@ public final class NativeMainNode {
     public var inputChannelsReady: Bool { isActive && socket?.inputChannelsReady == true }
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: MainConnectionSnapshot
+    public var localDeviceID: DeviceID { identity.deviceID }
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }
     public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
@@ -128,10 +129,11 @@ public final class NativeMainNode {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendClipboard(message)
     }
-    public func sendInputLease(_ message: InputLeaseWireMessage) async throws {
+    public func sendInputLease(_ message: InputLeaseWireMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
         guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard admitted() else { throw ControlProtocolError.notReady }
         try socket.sendInputLease(message)
     }
     /// High-rate input never waits on trust-file IO. The application must bind

@@ -85,6 +85,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 输入租约消息与独立可靠/Motion通道路由见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。只有显式协商input的开发owner可用；App尚不协商该能力，路由fixture不授予本机控制或OS输入权限。
 
+本机授权Target和线程受理回执见 [INPUT_TARGET_POC.md](INPUT_TARGET_POC.md)。统一脚本`--app --network-input`只启用pinned loopback到同一App进程的标记键盘投递，验证默认拒绝、线程Grant、断连/TTL/本地撤回释放；普通App仍没有input能力或全局捕获/投递入口。
+
 ## 调用责任
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。

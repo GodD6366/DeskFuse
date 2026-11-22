@@ -24,4 +24,4 @@ Phase 0A 探索实现，不是冻结协议。该阶段只连接真实pinned主�
 
 真实`NativeMainNode`测试在pinned loopback上交换类型化Request/fixture Grant，确认独立可靠与motion流正确收发、发送端旧binding拒绝和关闭后拒绝。另以主连接接受者作为控制端验证流角色与控制方向独立。无真实业务handler的连接收到租约消息立即关闭。fixture Grant只供路由验证，没有调用输入线程或OS。
 
-尚缺本机授权owner、真实lease授予/续约/撤回回执、跨网络输入到专用线程、EventTap捕获、全局HID与其他应用、跨屏坐标/布局、多Target仲裁、QUIC输入业务、双机故障/权限撤回与并发Bulk性能。当前App仍只接剪贴板业务，不能显示已可跨屏控制。
+后续本机授权owner与真实lease授予/续约/撤回、网络到专用线程/自有App队列闭环见 [INPUT_TARGET_POC.md](INPUT_TARGET_POC.md)。普通App尚未启用；仍缺EventTap捕获、全局HID与其他应用、跨屏坐标/布局、多Target仲裁、QUIC输入业务、双机故障/权限撤回与并发Bulk性能。当前App仍只接剪贴板业务，不能显示已可跨屏控制。

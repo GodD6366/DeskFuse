@@ -31,6 +31,8 @@
 
 - 输入类型化路由阶段：独立input能力、租约Control消息、有界session/lease事件envelope、专用InputControl/Motion双向逻辑流与Ready后建流屏障；177项测试/统一回归通过。真实pinned连接两种控制方向均有收发，旧binding/无handler拒绝；fixture Grant仅验证路由，尚无App本机授权owner或网络到OS输入投递。
 
+- 网络输入Target阶段：本机默认拒绝/显示拓扑/单controller、实际输入线程Grant/续约执行回执、撤回/到期/断连先关gate再释放、禁止晚到Grant、紧急释放失败不报成功。188项测试和真实App pinned网络→InputControl→专用线程→OS→自有AppKit队列三条释放路径通过；普通App仍不协商input，无全局捕获/HID/其他应用验收。
+
 “释放”分别保留模型输出、CGEvent构造和当前进程AppKit回执三种证据；全局HID/真实硬件状态仍未验证。“路径切换”和“进程重启”是状态输入模拟，未拔线、未强杀远端。当前 `spec/` 不存在，PoC 类型、临时边界和日志格式均不构成冻结合同。
 
 ## Phase 0A 门禁
@@ -81,6 +83,8 @@ TCP配对阶段已提交`dfc7ff3`；最新147项统一回归、原生核验/错�
 主会话阶段已提交`0162f4a`；最新169项测试、真实App默认拒收/开启后引用与文本/PNG下载复制/本地去重重分享/关闭撤销见 [剪贴板业务证据](evidence/2026-11-22-app-clipboard-exchange/README.md)。这只覆盖命名pasteboard、临时库和loopback，未把单机回归当作双Mac替换验收。
 
 剪贴板业务阶段已提交`7668fe3`；最新177项测试与输入租约消息/独立事件流路由见 [输入路由证据](evidence/2026-11-22-input-wire-routing/README.md)。typed能力和路由不等于获授lease；App仍不协商input，未开始全局捕获或网络输入注入。
+
+输入路由阶段已提交`f84a9fe`；最新188项测试和真实网络授权/线程受理/当前进程OS键盘回执见 [输入Target证据](evidence/2026-11-22-network-input-target/README.md)。释放失败可见，仍不能据此声称物理按键或双机HID已验证。
 
 当前未修改 Rust 工作区、release descriptor 或生产配置，未启动旧客户端、未替换安装、未发布或推送。输入阶段已提交 `fda55eb`，身份/mTLS 阶段已提交 `823fad3`；后续阶段以 Git 历史及各批源码哈希追踪。检查范围为新 Swift 包、PoC 执行入口、仓库检查与变更空白检查。
 
