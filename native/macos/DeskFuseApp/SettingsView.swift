@@ -2,9 +2,13 @@ import AppKit
 import DeskFuseCore
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @ObservedObject var runtime: AppRuntime
+    @State private var retentionEnabled = false
+    @State private var retentionDays: UInt32 = 30
+    @State private var excludedApps = ""
     @State private var entries = 5000
     @State private var historyMiB = 1024
     @State private var transferMiB = 1024
@@ -16,6 +20,35 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Toggle("自动记录剪贴板历史", isOn: Binding(get: { runtime.automaticHistory }, set: { runtime.setAutomaticHistory($0) })).disabled(!runtime.preferencesLoaded)
+            Section("历史记录策略") {
+                Toggle("按天清理未受保护历史", isOn: $retentionEnabled)
+                if retentionEnabled { TextField("保留天数", value: $retentionDays, format: .number) }
+                Text("只清理超过保留期的普通历史，收藏、列表成员、当前剪贴板和传输读取中的内容仍保留。保存后后台分批执行；关闭不会恢复已清理条目。")
+                    .font(.callout).foregroundStyle(.secondary)
+                TextField("排除应用 bundle ID（每行一个）", text: $excludedApps, axis: .vertical)
+                    .lineLimit(3...6).textFieldStyle(.roundedBorder)
+                Button("选择要排除的应用…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.applicationBundle]
+                    panel.allowsMultipleSelection = true
+                    panel.canChooseDirectories = false
+                    guard panel.runModal() == .OK else { return }
+                    var values = exclusionValues
+                    for url in panel.urls {
+                        if let id = Bundle(url: url)?.bundleIdentifier, !values.contains(id) { values.append(id) }
+                    }
+                    excludedApps = values.joined(separator: "\n")
+                }
+                Text("来源按复制变化被观察时的前台应用识别；排除只控制本机历史采集，不是系统级防泄漏。")
+                    .font(.callout).foregroundStyle(.secondary)
+                Button("保存历史策略") {
+                    var next = runtime.preferences
+                    next.historyRetentionDays = retentionEnabled ? retentionDays : nil
+                    next.historyExcludedBundleIDs = exclusionValues
+                    do { runtime.updatePreferences(try next.validated()); validationMessage = nil }
+                    catch { validationMessage = "保留天数必须大于零；排除列表最多 256 个合法 bundle ID，每个不超过 255 字节。" }
+                }
+            }.disabled(!runtime.preferencesLoaded)
             Section("存储") {
                 TextField("历史条数", value: $entries, format: .number)
                 TextField("历史内容上限（MiB）", value: $historyMiB, format: .number)
@@ -56,7 +89,16 @@ struct SettingsView: View {
         }
         .onChange(of: runtime.preferencesLoaded) { _, loaded in if loaded { loadFields() } }
     }
+    private var exclusionValues: [String] {
+        var seen = Set<String>()
+        return excludedApps.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
     private func loadFields() {
+        retentionEnabled = runtime.preferences.historyRetentionDays != nil
+        retentionDays = runtime.preferences.historyRetentionDays ?? 30
+        excludedApps = runtime.preferences.historyExcludedBundleIDs.joined(separator: "\n")
         entries = runtime.preferences.historyEntries
         historyMiB = runtime.preferences.historyPayloadBytes / 1024 / 1024
         transferMiB = Int(runtime.preferences.transferPayloadBytes / 1024 / 1024)
