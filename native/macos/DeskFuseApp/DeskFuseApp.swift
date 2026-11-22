@@ -37,6 +37,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var controller: HistoryWindowController?
     private var devicesController: DevicesWindowController?
     private var settingsController: SettingsWindowController?
+    private var audioComponentsController: AudioComponentsWindowController?
+    private var maintenanceActive = false
     private var workflowsController: WorkflowsWindowController?
     private var historyPanelController: HistoryPanelController?
     private var preferencesObserver: AnyCancellable?
@@ -119,6 +121,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let capture = NSMenuItem(title: "记录当前剪贴板", action: #selector(captureCurrent), keyEquivalent: "")
         capture.target = self
         menu.addItem(capture)
+        let componentsMenu = NSMenuItem(title: "虚拟麦克风组件…", action: #selector(showAudioComponents), keyEquivalent: "")
+        componentsMenu.target = self; menu.addItem(componentsMenu)
         menu.addItem(.separator())
         let feedback = NSMenuItem(title: "反馈问题…", action: #selector(feedback), keyEquivalent: "")
         feedback.target = self
@@ -129,6 +133,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showHistory() {
+        guard !maintenanceActive else { return }
         if controller == nil {
             let next = HistoryWindowController(runtime: runtime)
             next.didClose = { [weak self] in self?.controller = nil }
@@ -138,6 +143,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func showHistoryPanel() { presentHistoryPanel() }
     private func presentHistoryPanel() {
+        guard !maintenanceActive else { return }
         if historyPanelController == nil {
             let next = HistoryPanelController(runtime: runtime)
             next.didClose = { [weak self] in self?.historyPanelController = nil }
@@ -154,6 +160,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     }
     @objc private func captureCurrent() { showHistory(); Task { await controller?.model.capture() } }
     @objc private func showSettings() {
+        guard !maintenanceActive else { return }
         if settingsController == nil {
             let opened = SettingsWindowController(runtime: runtime)
             opened.didClose = { [weak self] in self?.settingsController = nil }
@@ -162,6 +169,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         settingsController?.present()
     }
     @objc private func showDevices() {
+        guard !maintenanceActive else { return }
         guard runtime.isReady else { showHistory(); return }
         if devicesController == nil {
             let next = DevicesWindowController(model: runtime.devicesModel())
@@ -171,6 +179,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         devicesController?.present()
     }
     @objc private func showWorkflows() {
+        guard !maintenanceActive else { return }
         if workflowsController == nil {
             let next = WorkflowsWindowController(runtime: runtime)
             next.didClose = { [weak self] in self?.workflowsController = nil }
@@ -178,6 +187,42 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         }
         workflowsController?.present()
     }
+    @objc private func showAudioComponents() {
+        guard !maintenanceActive else { return }
+        if audioComponentsController == nil {
+            let next = AudioComponentsWindowController(begin: { [weak self] in
+                guard let self else { throw CocoaError(.userCancelled) }
+                try await self.beginLocalMaintenance()
+            }, end: { [weak self] in self?.endLocalMaintenance() })
+            next.didClose = { [weak self] in self?.audioComponentsController = nil }
+            audioComponentsController = next
+        }
+        audioComponentsController?.present()
+    }
+
+    private func beginLocalMaintenance() async throws {
+        guard !maintenanceActive else { throw CocoaError(.fileLocking) }
+        maintenanceActive = true
+        do { try await runtime.close() }
+        catch { maintenanceActive = false; throw error }
+        teardownHistoryPanel()
+        controller?.close(); controller = nil
+        devicesController?.close(); devicesController = nil
+        settingsController?.close(); settingsController = nil
+        workflowsController?.close(); workflowsController = nil
+    }
+
+    private func endLocalMaintenance() {
+        guard maintenanceActive else { return }
+        let directory = runtime.directory, board = runtime.board
+        runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
+        WorkflowIntentBridge.shared.attach(runtime)
+        maintenanceActive = false
+        runtime.start()
+        observeHistoryPanelPreferences()
+        HistoryPanelTargetTracker.shared.start()
+    }
+
     @objc private func feedback() { HistoryView.feedback() }
     private func observeHistoryPanelPreferences() {
         preferencesObserver = runtime.$preferences
@@ -217,6 +262,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if selfChecking { return .terminateNow }
+        if maintenanceActive || audioComponentsController?.model.busy == true { return .terminateCancel }
         Task {
             do {
                 try await runtime.close()

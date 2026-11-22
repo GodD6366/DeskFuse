@@ -220,6 +220,13 @@ def main() -> None:
         contents = staging / "Contents"
         (contents / "MacOS").mkdir(parents=True)
         (contents / "Resources").mkdir()
+        audio_tools = contents / "Resources/AudioTools"
+        (audio_tools / "scripts").mkdir(parents=True)
+        (audio_tools / "native/macos/AudioBroker").mkdir(parents=True)
+        shutil.copy2(ROOT / "scripts/v2-audio.py", audio_tools / "scripts/v2-audio.py")
+        shutil.copy2(ROOT / "native/macos/AudioBroker/com.deskfuse.v2.audio.broker.plist",
+                     audio_tools / "native/macos/AudioBroker/com.deskfuse.v2.audio.broker.plist")
+        shutil.copy2(ROOT / "docs/v2-native/AUDIO_INSTALL_LIFECYCLE.md", audio_tools / "AUDIO_INSTALL_LIFECYCLE.md")
         shutil.copy2(bin_path / "DeskFuseNativeApp", contents / "MacOS/DeskFuseNativeApp")
         (contents / "Helpers").mkdir()
         worker = contents / "Helpers/DeskFuseOCRWorker"
