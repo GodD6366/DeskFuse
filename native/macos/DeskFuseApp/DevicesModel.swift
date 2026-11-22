@@ -54,13 +54,14 @@ final class DevicesModel: ObservableObject {
     private var automaticReceiver: Task<Void, Never>?
     @Published private(set) var clipboardStatus = ""
     @Published private(set) var clipboardError: String?
-    @Published var inputLocalDisplayID = ""
-    @Published var inputRemoteDisplayID = ""
+    @Published var inputLocalDisplayID = "" { didSet { persistScreenLayout() } }
+    @Published var inputRemoteDisplayID = "" { didSet { persistScreenLayout() } }
     @Published private(set) var inputLocalDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputReceiving = false
     @Published private(set) var screenCrossing = false
-    @Published var remoteScreenSide = ScreenSide.right
+    @Published var remoteScreenSide = ScreenSide.right { didSet { persistScreenLayout() } }
+    private var restoringScreenLayout = false
     private var boundaryMonitor: Task<Void, Never>?
     private var boundaryPoint: InputAnchor?
     private var activeBoundary: ScreenBoundary?
@@ -696,7 +697,13 @@ final class DevicesModel: ObservableObject {
                 guard generation > self.inputRemoteTopology else { throw InputTargetError.protocolViolation }
                 guard !self.inputControlling else { throw InputTargetError.protocolViolation }
                 self.inputRemoteTopology = generation; self.inputRemoteDisplays = displays
-                self.inputRemoteDisplayID = displays.first?.id ?? ""
+                self.restoringScreenLayout = true
+                if let peer = self.mainSnapshot?.peer, let saved = self.runtime?.preferences.screenLayouts[peer.fingerprint] {
+                    if self.inputLocalDisplays.contains(where: { $0.id == saved.localDisplayID }) { self.inputLocalDisplayID = saved.localDisplayID }
+                    self.remoteScreenSide = saved.side
+                    self.inputRemoteDisplayID = displays.contains(where: { $0.id == saved.remoteDisplayID }) ? saved.remoteDisplayID : displays.first?.id ?? ""
+                } else { self.inputRemoteDisplayID = displays.first?.id ?? "" }
+                self.restoringScreenLayout = false
             case .request:
                 // Receiving permission is mutually exclusive with source mode.
                 // A simultaneous peer request is denied by the bounded target
@@ -756,6 +763,10 @@ final class DevicesModel: ObservableObject {
                 }
             }
         }
+    }
+    private func persistScreenLayout() {
+        guard !restoringScreenLayout, let peer = mainSnapshot?.peer, !inputLocalDisplayID.isEmpty, !inputRemoteDisplayID.isEmpty else { return }
+        runtime?.saveScreenLayout(peer: peer, layout: PeerScreenLayout(localDisplayID: inputLocalDisplayID, remoteDisplayID: inputRemoteDisplayID, side: remoteScreenSide))
     }
     func setScreenCrossing(_ enabled: Bool) {
         if enabled {
