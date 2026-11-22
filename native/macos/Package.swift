@@ -20,7 +20,26 @@ let package = Package(
     ],
     targets: [
         .systemLibrary(name: "CSQLite", path: "CSQLite", pkgConfig: "sqlite3"),
-        .target(name: "DeskFuseCore", dependencies: ["CSQLite"], path: "DeskFuseCore"),
+        .target(
+            name: "COpus",
+            path: "COpus",
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("OPUS_BUILD"),
+                .define("FLOAT"),
+                .define("VAR_ARRAYS"),
+                .define("PACKAGE_VERSION", to: "\"1.5.2\""),
+                .define("HAVE_LRINT"),
+                .define("HAVE_LRINTF"),
+                .define("HAVE_ALLOCA_H"),
+                .headerSearchPath("vendor/include"),
+                .headerSearchPath("vendor"),
+                .headerSearchPath("vendor/celt"),
+                .headerSearchPath("vendor/silk"),
+                .headerSearchPath("vendor/silk/float"),
+            ]
+        ),
+        .target(name: "DeskFuseCore", dependencies: ["CSQLite", "COpus"], path: "DeskFuseCore"),
         .target(name: "DeskFuseAppSupport", dependencies: ["DeskFuseCore"], path: "DeskFuseAppSupport"),
         .target(name: "DeskFuseOCR", dependencies: ["DeskFuseCore"], path: "DeskFuseOCR"),
         .executableTarget(name: "DeskFuseOCRWorker", dependencies: ["DeskFuseCore", "DeskFuseOCR"], path: "DeskFuseOCRWorker"),

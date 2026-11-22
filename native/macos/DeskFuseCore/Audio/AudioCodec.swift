@@ -23,13 +23,10 @@ public enum AudioCodecAvailability: Equatable, Sendable {
     }
 }
 
-/// Injected Opus boundary. The audio core never links libopus itself and never
-/// fabricates a codec: `AudioCodecUnavailable` is the default and every call
-/// fails with `codecUnavailable` until a real implementation is injected.
-///
-/// A production implementation is expected to be a small wrapper over
-/// `opus_encoder_create`/`opus_decode` with fixed 48 kHz, 5/10/20 ms frames and
-/// bounded packet sizes. This Phase 1 module does not include that wrapper.
+/// Injected Opus boundary. Session code never calls libopus directly;
+/// `OpusCodec` is the shipped wrapper over the vendored libopus build.
+/// `AudioCodecUnavailable` remains the default so an un-injected coordinator
+/// fails honestly instead of fabricating packets.
 public protocol AudioOpusCoding: Sendable {
     var identifier: String { get }
     var availability: AudioCodecAvailability { get }
@@ -147,8 +144,9 @@ public struct AudioIntegrationStatus: Equatable, Sendable {
     }
 }
 
-/// Hardware boundaries are protocols so the core can be wired later without
-/// importing CoreAudio here. No implementation is shipped in this phase.
+/// Hardware boundaries are protocols so the core can be wired without importing
+/// CoreAudio here. `NativeAudioCapture` implements capture in
+/// `DeskFuseAppSupport`; the render sink remains unimplemented.
 public protocol AudioCaptureSource: Sendable {
     var integration: AudioIntegrationStatus { get }
     func read(nowNanos: UInt64) throws -> AudioPCMFrame?
