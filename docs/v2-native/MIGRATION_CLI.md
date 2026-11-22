@@ -8,7 +8,7 @@
 
 `deskfuse-migration` 现在是可调用的离线迁移工具：
 
-- `plan` 读取显式配置，真实执行 v1 settings JSON 转换和 v1 历史库/Blob 读取转换，输出固定指纹的计划；默认不写 target，不访问默认用户路径。
+- `plan` 读取显式配置，真实执行 v1 settings JSON 或 SQLite settings 表转换和 v1 历史库/Blob 读取转换，输出固定指纹的计划；默认不写 target，不访问默认用户路径。
 - `status` 只读计划 bundle 和事务 journal；它不加载转换对象，也不要求 v1 source 仍然存在。
 - `run` 不带 `--apply` 只做只读预检；带 `--apply --v1-stopped` 才修改隔离 target。
 - `resume` 从持久计划 bundle 加载已转换字节，不会重新读取或重新转换可能变化的 v1 源。
@@ -154,8 +154,24 @@ deskfuse-migration rollback-review --plan /absolute/migration-plan \
 
 ## 4. settings 输入
 
+现在可直接读取停止并完成 checkpoint 的旧数据库，无需手工执行 sqlite3 导出：
+
+```json
+"settings": {
+  "database": "state.sqlite3"
+}
+```
+
+`database` 与 `export` 必须且只能提供一个。路径仍位于显式 `roots.source` 下，工具持有 v1 实例锁，以 `mode=ro&immutable=1` 打开；发现 `-wal`、`-shm` 或 `-journal` 时拒绝，不替用户 checkpoint 或修改源库。读前后复核文件身份、大小、SHA-256，值读取前检查长度，单项最多 16 MiB、合计 32 MiB。默认只转换当前源码实际使用的支持项，其余行保留在完整数据库备份，并在计划中说明。
+
+可用 `keys` 显式选择支持的 settings key。默认同时存在多个旧工作流行时，沿用 v1 的 `workflows_v2` → `image_workflows_v1` → `workflows_v1` 优先级；显式选择多个工作流 key 仍拒绝，要求用户决定。当前实际库 key 包括 `mouse_settings_v1`（鼠标）、`session_policy_v1`（会话策略）、`workflow_catalog_v2`（工作流目录）、`input_sharing_v1`（输入设置）和 `input_sharing_scenes_v1`（输入场景），以 `crates/deskfuse-store/src/lib.rs` 的读取实现为准。
+
+`settings.database` 可与 `history.database` 指向同一个 `state.sqlite3`。计划核对两次转换绑定的数据库摘要一致后，只登记和备份一次源对象，合并历史输出与待审核 settings 输出；若源在两次转换间改变则拒绝。settings 仍只发布到 `migration/**`，由已有 `activate-review` 明确激活，不在读取时直接启用规则。
+
+原有 JSON 导出输入继续可用：
+
 `settings.export` 是相对 `roots.source` 的路径，或位于该根下的绝对路径。它不会访问默认用户目录。
-它必须是独立文件；工具不会把 SQLite 设置行写回 v1 source，也不会把 `state.sqlite3` 同时当作 settings 导出和历史库。
+JSON 导出必须是独立文件；工具不会把 SQLite 设置行写回 v1 source。SQLite 直接读取模式可复用历史源数据库。
 
 支持三种形态：
 
