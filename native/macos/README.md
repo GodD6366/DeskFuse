@@ -130,3 +130,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 下一步及设备门禁见 [开发状态](../../docs/v2-native/IMPLEMENTATION_STATUS.md)。
 
 剪贴板 >1MiB 内容已接按需独立 Bulk 下载：当前 main 确认 ticket 后，按已公告 Offer/Blob 授权，16KiB stop-and-wait 流式写入；完整 hash/fsync/事务后才发完成回执，显式复制前不覆盖本机剪贴板。撤权、超时、Bulk EOF 与退出清理临时写入；Bulk 故障保留 main/输入，并可显式重新下载。存储对象可分块重新分享，普通捕获/provider 的 8MiB 上限仍保留。详情见 [CLIPBOARD_BULK_POC.md](CLIPBOARD_BULK_POC.md)。
+
+文件/文件夹发送端已加入不可变相对清单与私有完整快照、固定块读取、配额/目录独占/读取保护，包含12MiB分块验证。尚未接App/网络或目标端物化，不把它当成已能跨设备传文件；见 [TRANSFER_SOURCE_POC.md](TRANSFER_SOURCE_POC.md)。
