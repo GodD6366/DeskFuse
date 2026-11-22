@@ -98,6 +98,8 @@ final class DevicesModel: ObservableObject {
     private var inputTarget: NativeInputTarget?
     private var mouseProfiles: MouseProfileConnection?
     private var mouseForeground: MouseForegroundObserver?
+    private var workflowSync: WorkflowSyncConnection?
+    @Published private(set) var workflowSyncStatus = ""
     private var inputSource: NativeInputController?
     private var inputCapture: MacInputCapture?
     private var inputCleanup: Task<Void, Never>?
@@ -366,7 +368,9 @@ final class DevicesModel: ObservableObject {
             try binding?.validate()
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts, .mouseProfiles], receiveMaximum: 2 * 1024 * 1024)
+            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts, .mouseProfiles]
+            if runtime?.workflows != nil { capabilities.insert(.workflows) }
+            let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let selectedMode = mode ?? mainTransport
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic, interfaceBinding: binding) }
             mainPreparing = preparation
@@ -393,7 +397,10 @@ final class DevicesModel: ObservableObject {
                 }
                 if snapshot.phase == .active, self.node != nil { Task { [weak self] in await self?.stopPairing() } }
                 if snapshot.phase == .active, self.runtime != nil, let opened {
-                    do { try self.attachInput(to: opened) } catch { self.recordInput(error); opened.close(reason: "input-setup-failed:\(error)") }
+                    do {
+                        try self.attachInput(to: opened)
+                        try self.attachWorkflowSync(to: opened)
+                    } catch { self.recordInput(error); opened.close(reason: "business-setup-failed:\(error)") }
                 }
                 if let reason = snapshot.reason, snapshot.phase == .closed, !["local-disconnected", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
                     self.recordMain(reason)
@@ -809,6 +816,25 @@ final class DevicesModel: ObservableObject {
             return try InputDisplayDescriptor(id: String(id), name: name, bounds: .init(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height))
         }
     }
+    private func attachWorkflowSync(to opened: NativeMainNode) throws {
+        guard workflowSync == nil, opened.workflowsAvailable, let session = runtime?.workflows else { return }
+        let connection = try WorkflowSyncConnection(main: opened, export: { try await session.syncCatalog() }, merge: { try await session.mergeRemoteRecords($0) })
+        workflowSync = connection
+        workflowSyncStatus = "工作流：正在核对"
+        connection.onChanged = { [weak self, weak connection] state in
+            guard let self, self.workflowSync === connection else { return }
+            switch state {
+            case .checking: self.workflowSyncStatus = "工作流：正在核对"
+            case .synchronizing: self.workflowSyncStatus = "工作流：正在同步"
+            case .synchronized: self.workflowSyncStatus = "工作流：两端目录已确认一致"
+            case .unavailable: self.workflowSyncStatus = "工作流：暂不可用，稍后重试"
+            case let .failed(reason):
+                self.workflowSyncStatus = "工作流同步未完成，请重连后重试"
+                self.diagnosticError = reason
+            case .closed: self.workflowSyncStatus = ""
+            }
+        }
+    }
     private func attachInput(to opened: NativeMainNode) throws {
         guard inputTarget == nil, opened.isActive else { return }
         if opened.mouseProfilesAvailable {
@@ -1039,6 +1065,7 @@ final class DevicesModel: ObservableObject {
         } catch { capture.stop(); source.stop(); recordInput(error) }
     }
     private func stopInput() {
+        workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
         mouseForeground?.close(); mouseForeground = nil
         mouseProfiles?.close(); mouseProfiles = nil
         inputGeneration += 1; inputMonitor?.cancel(); inputMonitor = nil

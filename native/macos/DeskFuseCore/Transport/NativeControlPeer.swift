@@ -14,6 +14,7 @@ public final class NativeControlPeer {
     public var onBulk: @MainActor (BulkControlMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onMouseProfile: @MainActor (MouseProfileWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onWorkflow: @MainActor (WorkflowSyncMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var inputChannelsReady: Bool { isActive && inputControlID != nil && motionID != nil }
     /// Exactly once for local revoke/close, remote EOF, timeout or parse/callback
@@ -26,6 +27,7 @@ public final class NativeControlPeer {
     public var roundTripMilliseconds: UInt64? { session?.lastRoundTripMilliseconds }
     public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public var mouseProfilesAvailable: Bool { isActive && session?.negotiated.contains([.input, .mouseProfiles]) == true }
+    public var workflowsAvailable: Bool { isActive && session?.negotiated.contains(.workflows) == true }
     public private(set) var isStopped = false
     public private(set) var authenticatedPeer: DeviceID?
     public private(set) var peakReassemblyBytes = 0
@@ -118,6 +120,11 @@ public final class NativeControlPeer {
     public func sendMouseProfile(_ message: MouseProfileWireMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         try enqueue(session.mouseProfile(message))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+    public func sendWorkflow(_ message: WorkflowSyncMessage) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueue(session.workflow(message))
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
     public func sendBulk(_ message: BulkControlMessage) throws {
@@ -213,6 +220,7 @@ public final class NativeControlPeer {
         if let message = effects.clipboard { try onClipboard(message) }
         if let message = effects.transfer { try onTransfer(message) }
         if let message = effects.mouseProfile { try onMouseProfile(message) }
+        if let message = effects.workflow { try onWorkflow(message) }
         if let message = effects.bulk { try onBulk(message) }
         if let message = effects.inputLease {
             // Receiving a lease Control record proves the peer has processed

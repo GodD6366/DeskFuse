@@ -85,6 +85,7 @@ struct DevicesView: View {
                             else if model.canReconnect { Button("重新连接") { Task { await model.reconnectMain() } } }
                         }
                         Text(model.peers.first(where: { $0.deviceID == connection.peer })?.name ?? "Mac").font(.callout)
+                        if !model.workflowSyncStatus.isEmpty { Text(model.workflowSyncStatus).font(.callout).foregroundStyle(.secondary) }
                         if let port = connection.listeningPort {
                             Text("等待连接端口：\(String(port))").textSelection(.enabled)
                             Text("在对端发现设备并连接，也可手动输入本机局域网 IP 和这个端口。")

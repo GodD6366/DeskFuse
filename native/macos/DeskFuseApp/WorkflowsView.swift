@@ -39,7 +39,12 @@ struct WorkflowsView: View {
         .frame(minWidth: 860, minHeight: 620)
         .background(Color(nsColor: .windowBackgroundColor))
         .task(id: runtime.workflowReady) {
-            if runtime.workflowReady { await model.load() }
+            guard runtime.workflowReady else { return }
+            await model.load(preserveDraft: true)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                if !model.saving, !model.running { await model.load(preserveDraft: true) }
+            }
         }
         .onDisappear { model.releaseViews() }
         .confirmationDialog(
