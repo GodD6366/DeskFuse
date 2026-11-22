@@ -120,6 +120,7 @@ public final class MacInputEventBuilder {
                 case let .release(value): control = value; down = false; repeating = false
                 case let .keyRepeat(value): control = value; down = true; repeating = true
                 case .discreteScroll: continue
+                case .mouseIntent: throw MouseProfileError.invalidEvent // Must be expanded by MouseIntentBatchSink.
                 }
                 if down { controls.insert(control) } else { controls.remove(control) }
                 switch control {

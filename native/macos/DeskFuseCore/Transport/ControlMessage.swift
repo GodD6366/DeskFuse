@@ -17,6 +17,7 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let bulk = Self(rawValue: 16)
     public static let transfer = Self(rawValue: 32)
     public static let inputReceipts = Self(rawValue: 64)
+    public static let mouseProfiles = Self(rawValue: 128)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -60,6 +61,7 @@ public enum ControlMessage: Equatable, Sendable {
     case inputLease(ControlBinding, InputLeaseWireMessage)
     case bulk(ControlBinding, BulkControlMessage)
     case transfer(ControlBinding, TransferControlMessage)
+    case mouseProfile(ControlBinding, MouseProfileWireMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -82,6 +84,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .inputLease(binding, message): body = Data([7]) + binding.encoded + (try message.encoded())
         case let .transfer(binding, message): body = Data([9]) + binding.encoded + (try message.encoded())
         case let .bulk(binding, message): body = Data([8]) + binding.encoded + (try message.encoded())
+        case let .mouseProfile(binding, message): body = Data([10]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -117,6 +120,7 @@ public enum ControlMessage: Equatable, Sendable {
             return .inputLease(binding, try InputLeaseWireMessage.decode(Data(data.dropFirst(25))))
         case 9: return .transfer(binding, try TransferControlMessage.decode(Data(data.dropFirst(25))))
         case 8: return .bulk(binding, try BulkControlMessage.decode(Data(data.dropFirst(25))))
+        case 10: return .mouseProfile(binding, try MouseProfileWireMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }

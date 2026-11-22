@@ -17,6 +17,7 @@ public struct InputReceiver: Sendable {
     public private(set) var controlSequence: UInt64 = 0
     public private(set) var appliedTotals = MotionTotals.zero
     public private(set) var held: Set<InputControl> = []
+    private var mouseIntents = MouseIntentState()
     public private(set) var motionGateOpen = false
     public var bufferedEpochCount: Int { future.count }
 
@@ -200,6 +201,7 @@ public struct InputReceiver: Sendable {
     public mutating func revoke(_ reason: InputRevocation) -> InputResult {
         if reason == .permissionRevoked { permissionGranted = false }
         let releases = held.sorted { $0.sortKey < $1.sortKey }.map { InputInjection.semantic(.release($0)) }
+            + mouseIntents.cancelAll().map { InputInjection.semantic(.mouseIntent($0)) }
         held.removeAll(keepingCapacity: true)
         future.removeAll(keepingCapacity: true)
         lease = nil
@@ -230,6 +232,9 @@ public struct InputReceiver: Sendable {
             case let .press(control): if held.contains(control) { return .invalidState }
             case let .release(control), let .keyRepeat(control): if !held.contains(control) { return .invalidState }
             case .discreteScroll: break
+            case let .mouseIntent(event):
+                var next = mouseIntents
+                do { try next.apply(event) } catch { return .invalidState }
             }
         case let .snapshot(sample):
             guard motionGateOpen, sample.epoch == epoch else { return .invalidState }
@@ -270,6 +275,7 @@ public struct InputReceiver: Sendable {
         case let .press(control): held.insert(control)
         case let .release(control): held.remove(control)
         case .keyRepeat, .discreteScroll: break
+        case let .mouseIntent(event): try? mouseIntents.apply(event) // Entire transition was validated before mutation.
         }
     }
 

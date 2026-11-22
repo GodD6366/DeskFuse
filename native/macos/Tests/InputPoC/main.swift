@@ -90,6 +90,7 @@ private struct Sink {
             case let .semantic(.release(control)):
                 try require(held.remove(control) != nil, "release of non-held control")
             case .anchor, .semantic(.keyRepeat), .semantic(.discreteScroll): break
+            case .semantic(.mouseIntent): try require(false, "raw mouse intent requires the target-side resolver")
             }
         }
     }

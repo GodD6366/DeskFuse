@@ -95,6 +95,8 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var inputStatus = ""
     @Published private(set) var inputError: String?
     private var inputTarget: NativeInputTarget?
+    private var mouseProfiles: MouseProfileConnection?
+    private var mouseForeground: MouseForegroundObserver?
     private var inputSource: NativeInputController?
     private var inputCapture: MacInputCapture?
     private var inputCleanup: Task<Void, Never>?
@@ -362,7 +364,7 @@ final class DevicesModel: ObservableObject {
             try binding?.validate()
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts], receiveMaximum: 2 * 1024 * 1024)
+            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts, .mouseProfiles], receiveMaximum: 2 * 1024 * 1024)
             let selectedMode = mode ?? mainTransport
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic, interfaceBinding: binding) }
             mainPreparing = preparation
@@ -806,20 +808,38 @@ final class DevicesModel: ObservableObject {
     }
     private func attachInput(to opened: NativeMainNode) throws {
         guard inputTarget == nil, opened.isActive else { return }
+        if opened.mouseProfilesAvailable {
+            let profiles = try MouseProfileConnection(main: opened)
+            profiles.onFailure = { [weak opened] _ in opened?.close(reason: "mouse-profile-sync-failed") }
+            mouseProfiles = profiles
+            mouseForeground = MouseForegroundObserver(context: profiles.context)
+        }
         let displays = try Self.localInputDisplays()
         guard let display = displays.first(where: { $0.id == inputLocalDisplayID }) ?? displays.first else { throw InputTargetError.unavailable }
         inputLocalDisplays = displays; inputLocalDisplayID = display.id
         inputTopology += 1
         guard displays.count <= 16 else { throw InputTargetError.capacity }
         var sinks: [String: InputSinkFactory] = [:]
+        let mouseContext = mouseProfiles?.context
         for display in displays {
             let bounds = display.bounds
             sinks[display.id] = {
-                try MacCGEventSink(bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height), initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y))
+                let sink = try MacCGEventSink(bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height), initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y))
+                if let mouseContext { return MouseIntentBatchSink(sink: sink, context: mouseContext) }
+                return sink
             }
         }
         let target = try NativeInputTarget(main: opened, local: opened.localDeviceID, displaySinks: sinks, topologyGeneration: inputTopology)
         let source = try NativeInputController(main: opened)
+        let profiles = mouseProfiles
+        source.admitMouseIntent = { [weak profiles] event in
+            guard let profiles else { throw MouseProfileError.notAcknowledged }
+            try profiles.admitOutgoing(event)
+        }
+        target.onMouseIntent = { [weak profiles] event in
+            guard let profiles else { throw ControlProtocolError.unsupportedCapability }
+            if event.phase == .down, profiles.context.snapshot(for: event).profile == nil { try profiles.requestVersion(for: event) }
+        }
         inputTarget = target; inputSource = source; inputReceiving = false; inputPhase = .idle; inputError = nil
         opened.onInputLease = { [weak self, weak target, weak source, weak opened] message in
             guard let self, self.main === opened, target === self.inputTarget, source === self.inputSource else { throw InputTargetError.unavailable }
@@ -1016,6 +1036,8 @@ final class DevicesModel: ObservableObject {
         } catch { capture.stop(); source.stop(); recordInput(error) }
     }
     private func stopInput() {
+        mouseForeground?.close(); mouseForeground = nil
+        mouseProfiles?.close(); mouseProfiles = nil
         inputGeneration += 1; inputMonitor?.cancel(); inputMonitor = nil
         boundaryMonitor?.cancel(); boundaryMonitor = nil; screenCrossing = false
         activeBoundary = nil; boundaryReturn = nil; boundaryPoint = nil
