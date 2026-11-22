@@ -22,6 +22,7 @@ public final class NativeTCPPeer {
     public private(set) var framesSent = 0
     public private(set) var framesReceived = 0
     public var activeStreamCount: Int { mux.activeStreamCount }
+    public private(set) var connectionRoute: NativeConnectionRoute?
 
     let connection: NWConnection
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.tcp-peer")
@@ -43,6 +44,21 @@ public final class NativeTCPPeer {
     public func start() {
         guard !started, !isStopped else { return }
         started = true
+        if !pairingOnly {
+            connection.pathUpdateHandler = { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.isReady, !self.isStopped else { return }
+                    do { try self.observeRoute() } catch { self.fail(error) }
+                }
+            }
+            connection.viabilityUpdateHandler = { [weak self] viable in
+                guard !viable else { return }
+                Task { @MainActor in
+                    guard let self, self.isReady, !self.isStopped else { return }
+                    self.fail(NativePathFailure.unavailable)
+                }
+            }
+        }
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 guard let self, !self.isStopped else { return }
@@ -56,6 +72,7 @@ public final class NativeTCPPeer {
                             throw TCPMuxError.invalidState
                         }
                         self.isReady = true
+                        if !self.pairingOnly { try self.observeRoute() }
                         try self.onTransportReady()
                         self.read()
                         self.pump()
@@ -117,7 +134,17 @@ public final class NativeTCPPeer {
         decoder.close()
         mux.close()
         connection.stateUpdateHandler = nil
+        connection.pathUpdateHandler = nil; connection.viabilityUpdateHandler = nil
         connection.cancel()
+    }
+    private func observeRoute() throws {
+        // Re-read the current route rather than retaining a potentially stale
+        // path from an earlier callback's actor hop.
+        guard let path = connection.currentPath else { return }
+        guard path.status == .satisfied else { throw NativePathFailure.unavailable }
+        guard let route = NativeConnectionRoute.read(path) else { return }
+        if let connectionRoute, connectionRoute != route { throw NativePathFailure.changed }
+        connectionRoute = route
     }
 
     private static var now: UInt64 { DispatchTime.now().uptimeNanoseconds / 1_000_000 }

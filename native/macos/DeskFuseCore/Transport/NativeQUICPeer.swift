@@ -15,6 +15,7 @@ final class NativeQUICPeer: MainBusinessTransport {
     var onFailure: @MainActor (String) -> Void = { _ in }
     let usesDatagrams = true
     private(set) var remoteHost: NWEndpoint.Host?
+    private(set) var connectionRoute: NativeConnectionRoute?
     private(set) var isReady = false
     private(set) var isStopped = false
     private let group: nw_connection_group_t
@@ -119,6 +120,8 @@ final class NativeQUICPeer: MainBusinessTransport {
         nw_connection_group_set_state_changed_handler(group, nil)
         for flow in flows.values {
             nw_connection_set_state_changed_handler(flow.connection, nil)
+            nw_connection_set_path_changed_handler(flow.connection, nil)
+            nw_connection_set_viability_changed_handler(flow.connection, nil)
             nw_connection_cancel(flow.connection)
         }
         flows.removeAll(); channels.removeAll(); nw_connection_group_cancel(group)
@@ -145,6 +148,19 @@ final class NativeQUICPeer: MainBusinessTransport {
         }
         flows[key] = flow
         nw_connection_set_queue(connection, queue)
+        nw_connection_set_path_changed_handler(connection) { @Sendable [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isStopped, let flow = self.flows[key], flow.ready else { return }
+                do { try self.observeRoute(flow) } catch { self.fail(error) }
+            }
+        }
+        nw_connection_set_viability_changed_handler(connection) { @Sendable [weak self] viable in
+            guard !viable else { return }
+            Task { @MainActor in
+                guard let self, !self.isStopped, self.flows[key]?.ready == true else { return }
+                self.fail(NativePathFailure.unavailable)
+            }
+        }
         nw_connection_set_state_changed_handler(connection) { @Sendable [weak self] state, error in
             let failure = error.map { String(describing: $0) }
             Task { @MainActor in
@@ -171,6 +187,7 @@ final class NativeQUICPeer: MainBusinessTransport {
             guard flow.maximumDatagram >= 256 else { throw ControlProtocolError.incompatible }
         } else { guard flow.channel != .motion else { throw InputWireError.wrongChannel } }
         peer = pin; flow.ready = true
+        try observeRoute(flow)
         if let path = nw_connection_copy_current_path(flow.connection), let endpoint = nw_path_copy_effective_remote_endpoint(path),
            nw_endpoint_get_type(endpoint) == nw_endpoint_type_host {
             remoteHost = NWEndpoint.Host(String(cString: nw_endpoint_get_hostname(endpoint)))
@@ -182,6 +199,13 @@ final class NativeQUICPeer: MainBusinessTransport {
         if datagram, flow.channel == nil { try identify(key, flow: flow, channel: .motion) }
         if datagram { readDatagram(key) } else { readStream(key) }
         pump(key)
+    }
+    private func observeRoute(_ flow: Flow) throws {
+        guard let path = nw_connection_copy_current_path(flow.connection) else { return }
+        guard nw_path_get_status(path) == nw_path_status_satisfied else { throw NativePathFailure.unavailable }
+        guard let route = NativeConnectionRoute.read(path) else { return }
+        if let connectionRoute, connectionRoute != route { throw NativePathFailure.changed }
+        connectionRoute = route
     }
     private func identify(_ key: UUID, flow: Flow, channel: TCPChannel) throws {
         guard !initiator, [.control, .inputControl, .motion].contains(channel), channels[UInt32(channel.rawValue)] == nil else { throw ControlProtocolError.unexpectedStream }

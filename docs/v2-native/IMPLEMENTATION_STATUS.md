@@ -147,6 +147,12 @@ Bulk节流阶段已提交`7d7eed7`。本批全部Swift产品构建通过，未�
 
 上一轮连接恢复已提交`f6c623a`。本批全部Swift产品构建通过，未运行测试或网络操作；路径变化主动撤权、IPv6/双机/真实拔插仍待后续实现与集中验证。见 [网络接口说明](../../native/macos/NETWORK_ROUTES_POC.md)。
 
+## 路径变化的输入撤权边界
+
+TCP main与QUIC main各flow新增实际path/viability观察。TLS ready保存实际端点、使用类型和源IP对应接口；重读当前path后识别路径变化/不可用，停止旧peer/group，并沿现有main关闭路径同步关输入捕获/gate与Bulk。重连等待旧输入线程释放，每次新binding/Ready且默认不恢复控制/接收授权；诊断区分所选约束与实际连接端点/接口，用户错误说明旧会话及控制已停止。
+
+网卡选择阶段已提交`c4b357f`。本批全部Swift产品仅构建通过，未运行路径监听/网络/输入测试；OS回调前在途事件、QUIC迁移、两机保持按键/强杀与主动切换仲裁仍需实现或集中验证，未宣称安全切换验收完成。见 [网络路径说明](../../native/macos/NETWORK_ROUTES_POC.md)。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |

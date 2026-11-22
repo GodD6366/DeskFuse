@@ -11,6 +11,7 @@ protocol MainBusinessTransport: AnyObject {
     var onFailure: @MainActor (String) -> Void { get set }
     var usesDatagrams: Bool { get }
     var remoteHost: NWEndpoint.Host? { get }
+    var connectionRoute: NativeConnectionRoute? { get }
     func authenticatedPeer(expected: DeviceID) throws -> DeviceID
     func start()
     func open(_ channel: TCPChannel, header: Data) throws -> UInt32
