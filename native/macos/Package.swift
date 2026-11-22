@@ -39,8 +39,10 @@ let package = Package(
                 .headerSearchPath("vendor/silk/float"),
             ]
         ),
+        .target(name: "CAudioRing", path: "CAudioRing", publicHeadersPath: "include",
+                cSettings: [.unsafeFlags(["-std=c11", "-fblocks"]) ]),
         .target(name: "DeskFuseCore", dependencies: ["CSQLite", "COpus"], path: "DeskFuseCore"),
-        .target(name: "DeskFuseAppSupport", dependencies: ["DeskFuseCore"], path: "DeskFuseAppSupport"),
+        .target(name: "DeskFuseAppSupport", dependencies: ["DeskFuseCore", "CAudioRing"], path: "DeskFuseAppSupport"),
         .target(name: "DeskFuseOCR", dependencies: ["DeskFuseCore"], path: "DeskFuseOCR"),
         .executableTarget(name: "DeskFuseOCRWorker", dependencies: ["DeskFuseCore", "DeskFuseOCR"], path: "DeskFuseOCRWorker"),
         .executableTarget(name: "DeskFuseApp", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "DeskFuseApp", exclude: ["DESIGN.md", "DEVICES_DESIGN.md"]),
