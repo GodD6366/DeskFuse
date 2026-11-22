@@ -183,6 +183,15 @@ final class WorkflowAutomationBridge {
                 "粘贴未执行：\(WorkflowPresentation.pasteFailure(failure))"
             )
         }
+        // The remote receiver reads this bounded snapshot only while a peer
+        // request for this run is outstanding. It never re-runs or re-publishes.
+        NativeWorkflowRemoteResultLedger.shared.record(
+            runID: context.runID,
+            text: result.text,
+            files: result.files,
+            publishedFiles: publication.files,
+            copied: publication.copied
+        )
         guard publication.copied else {
             return NativeWorkflowAutomationPublication(
                 files: publication.files,

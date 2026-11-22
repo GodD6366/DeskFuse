@@ -15,6 +15,13 @@ public final class NativeControlPeer {
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onMouseProfile: @MainActor (MouseProfileWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onWorkflow: @MainActor (WorkflowSyncMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    /// Advisory business traffic: an unhandled remote-workflow message is
+    /// dropped instead of closing the authenticated session. A dropped request
+    /// surfaces as an explicit admission timeout on the requester.
+    public var onWorkflowRemote: @MainActor (WorkflowRemoteMessage) throws -> Void = { _ in }
+    /// Independent bounded main `.data` stream events. A stream failure is
+    /// reported here and never closes Control, Input or the authenticated main.
+    public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
     /// Audio negotiation is advisory to this owner. Errors are dropped rather
     /// than closing the authenticated main session, so a hostile media request
     /// cannot disturb input.
@@ -34,6 +41,13 @@ public final class NativeControlPeer {
     public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public var mouseProfilesAvailable: Bool { isActive && session?.negotiated.contains([.input, .mouseProfiles]) == true }
     public var workflowsAvailable: Bool { isActive && session?.negotiated.contains(.workflows) == true }
+    public var workflowRemoteAvailable: Bool { isActive && session?.negotiated.contains(.workflowRemote) == true }
+    public var dataStreamsAvailable: Bool {
+        isActive && socket.supportsDataStreams && session?.negotiated.contains([.transfer, .dataStreams]) == true
+    }
+    /// QUIC/TCP stream creation is pinned to the connection initiator. The
+    /// file layer uses this to choose which role opens a per-file stream.
+    public var isMainInitiator: Bool { initiator }
     public var audioAvailable: Bool { isActive && session?.negotiated.contains(.audio) == true }
     public var audioTransportKind: AudioTransportKind? {
         audioAvailable ? (socket.usesDatagrams ? .quic : .tcp) : nil
@@ -96,6 +110,10 @@ public final class NativeControlPeer {
     private var audioQueueBytes = 0
     private var audioFramer = AudioStreamFramer()
     private var audioStatus = AudioMediaStatus()
+    private var dataStreamIDs: Set<UInt32> = []
+    private var retiredDataStreamIDs: Set<UInt32> = []
+    private var retiredDataOrder: [UInt32] = []
+    private static let maximumDataStreams = 8
     private var timer: Task<Void, Never>?
     private var started = false
 
@@ -212,6 +230,11 @@ public final class NativeControlPeer {
         try enqueue(session.workflow(message))
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
+    public func sendWorkflowRemote(_ message: WorkflowRemoteMessage) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueue(session.workflowRemote(message))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
     public func sendBulk(_ message: BulkControlMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         try enqueue(session.bulk(message))
@@ -220,6 +243,32 @@ public final class NativeControlPeer {
     public func validateBulk(_ binding: ControlBinding) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         try session.validateBulkBinding(binding)
+    }
+    /// The initiator opens one bounded stream per file. The header is checked
+    /// against this exact authenticated binding before any socket work.
+    public func openDataStream(_ header: MainDataStreamHeader) throws -> UInt32 {
+        guard !isStopped, let session, isActive else { throw ControlProtocolError.notReady }
+        guard initiator, session.negotiated.contains([.transfer, .dataStreams]), socket.supportsDataStreams else {
+            throw ControlProtocolError.unsupportedCapability
+        }
+        guard dataStreamIDs.count < Self.maximumDataStreams else { throw TCPMuxError.resourceLimit }
+        try session.validateDataStreamBinding(header.binding)
+        let id = try socket.openDataStream(header: try header.encoded())
+        dataStreamIDs.insert(id)
+        return id
+    }
+    public func sendDataStream(_ bytes: Data, on id: UInt32) throws {
+        guard !isStopped, isActive, dataStreamIDs.contains(id) else { throw ControlProtocolError.notReady }
+        try socket.enqueueDataStream(bytes, on: id)
+    }
+    public func consumeDataStream(_ id: UInt32, maximum: Int = TCPFrame.maximumPayload) throws -> Data {
+        guard !isStopped, isActive, dataStreamIDs.contains(id) else { throw ControlProtocolError.notReady }
+        return try socket.consumeDataStream(id, maximum: maximum)
+    }
+    public func closeDataStream(_ id: UInt32) {
+        guard dataStreamIDs.remove(id) != nil else { return }
+        retireDataStream(id)
+        try? socket.closeDataStream(id)
     }
     public func sendInputLease(_ message: InputLeaseWireMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
@@ -385,6 +434,9 @@ public final class NativeControlPeer {
         decoder.close(); inputDecoder.close(); motionDecoder.close()
         inputPending.removeAll(); motionPending.removeAll(); inputPendingBytes = 0
         pending.removeAll()
+        dataStreamIDs.removeAll()
+        retiredDataStreamIDs.removeAll()
+        retiredDataOrder.removeAll()
         pendingBytes = 0
         audioID = nil
         audioOpenedNanos = nil
@@ -421,11 +473,36 @@ public final class NativeControlPeer {
         guard !isStopped else { return }
         switch event {
         case let .opened(id, channel, header):
-            guard !initiator, header.isEmpty else { throw ControlProtocolError.unexpectedStream }
-            if channel == .control {
+            if channel == .data {
+                // Only the main initiator creates file streams. A peer-opened
+                // data stream is isolated here; the main session and input
+                // stay up even if the peer violates that rule.
+                guard !initiator, let session, session.binding != nil,
+                      session.negotiated.contains([.transfer, .dataStreams]),
+                      socket.supportsDataStreams,
+                      dataStreamIDs.count < Self.maximumDataStreams,
+                      !dataStreamIDs.contains(id) else {
+                    retireDataStream(id)
+                    try? socket.closeDataStream(id)
+                    return
+                }
+                let parsed: MainDataStreamHeader
+                do { parsed = try MainDataStreamHeader.decode(header) }
+                catch { retireDataStream(id); try? socket.closeDataStream(id); return }
+                do {
+                    try session.validateDataStreamHeader(parsed.binding)
+                    dataStreamIDs.insert(id)
+                    try onDataStream(.opened(id: id, header: parsed))
+                } catch {
+                    retireDataStream(id)
+                    try? socket.closeDataStream(id)
+                }
+            } else if channel == .control {
+                guard !initiator, header.isEmpty else { throw ControlProtocolError.unexpectedStream }
                 guard controlID == nil else { throw ControlProtocolError.unexpectedStream }
                 controlID = id
             } else if channel == .audio {
+                guard !initiator, header.isEmpty else { throw ControlProtocolError.unexpectedStream }
                 // Media is optional. A stray or premature OPEN closes only that
                 // logical channel, never the authenticated main session.
                 guard session?.negotiated.contains(.audio) == true, audioID == nil else {
@@ -437,6 +514,7 @@ public final class NativeControlPeer {
                 audioFramer.reset()
                 audioStatus.channelOpen = true
             } else {
+                guard !initiator, header.isEmpty else { throw ControlProtocolError.unexpectedStream }
                 guard options.capabilities.contains(.input), channel == .inputControl || channel == .motion else { throw ControlProtocolError.unexpectedStream }
                 guard let session, let binding = session.binding else { throw ControlProtocolError.notReady }
                 try session.validateInputBinding(binding)
@@ -449,6 +527,15 @@ public final class NativeControlPeer {
         case let .readable(id):
             if id == inputControlID || id == motionID { try receiveInput(on: id); return }
             if id == audioID { receiveAudio(); return }
+            if dataStreamIDs.contains(id) {
+                do { try onDataStream(.readable(id: id)) }
+                catch {
+                    retireDataStream(id)
+                    try? socket.closeDataStream(id)
+                }
+                return
+            }
+            if retiredDataStreamIDs.contains(id) { return }
             guard id == controlID else { throw ControlProtocolError.unexpectedStream }
             let bytes = try socket.consume(id, maximum: TCPFrame.maximumPayload)
             let bodies = try decoder.append(bytes, now: Self.now)
@@ -466,6 +553,19 @@ public final class NativeControlPeer {
                 audioChannelFailed("audio-channel-remote-closed")
                 return
             }
+            if dataStreamIDs.remove(id) != nil {
+                retireDataStream(id)
+                let reason: MainDataStreamCloseReason = {
+                    switch event {
+                    case .reset: return .reset
+                    default: return .remote
+                    }
+                }()
+                try? onDataStream(.closed(id: id, reason: reason))
+                try? socket.closeDataStream(id)
+                return
+            }
+            if retiredDataStreamIDs.contains(id) { return }
             // A cancelled/closed audio stream can emit a delayed tombstone
             // after audioID was cleared. Unknown IDs are not Control/Input and
             // must not be able to tear down the authenticated session.
@@ -482,6 +582,7 @@ public final class NativeControlPeer {
         if let message = effects.transfer { try onTransfer(message) }
         if let message = effects.mouseProfile { try onMouseProfile(message) }
         if let message = effects.workflow { try onWorkflow(message) }
+        if let message = effects.workflowRemote { try onWorkflowRemote(message) }
         if let message = effects.audio {
             synchronizeAudioBinding()
             let now = Self.nowNanos
@@ -526,6 +627,15 @@ public final class NativeControlPeer {
         peakOutboundBytes = max(peakOutboundBytes, pendingBytes)
     }
     private var actualAudioTransport: AudioTransportKind { socket.usesDatagrams ? .quic : .tcp }
+
+    private func retireDataStream(_ id: UInt32) {
+        dataStreamIDs.remove(id)
+        guard retiredDataStreamIDs.insert(id).inserted else { return }
+        retiredDataOrder.append(id)
+        if retiredDataOrder.count > 128 {
+            retiredDataStreamIDs.remove(retiredDataOrder.removeFirst())
+        }
+    }
 
     private func synchronizeAudioBinding() {
         guard let control = session?.binding else { return }

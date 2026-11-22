@@ -22,6 +22,13 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     /// Audio Control negotiation only. Media never travels on this stream, and
     /// enabling the capability does not grant any local audio access.
     public static let audio = Self(rawValue: 512)
+    /// Remote workflow trigger/result. Negotiation only: running anything still
+    /// requires an explicit, session-bound local grant on the receiver.
+    public static let workflowRemote = Self(rawValue: 1024)
+    /// Independent, bounded main `.data` streams for file bodies. This is a
+    /// transport capability, never file authorization: every stream header is
+    /// still bound to the authenticated main binding and one transfer request.
+    public static let dataStreams = Self(rawValue: 2048)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -68,6 +75,7 @@ public enum ControlMessage: Equatable, Sendable {
     case mouseProfile(ControlBinding, MouseProfileWireMessage)
     case workflow(ControlBinding, WorkflowSyncMessage)
     case audio(ControlBinding, AudioControlMessage)
+    case workflowRemote(ControlBinding, WorkflowRemoteMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -93,6 +101,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .mouseProfile(binding, message): body = Data([10]) + binding.encoded + (try message.encoded())
         case let .workflow(binding, message): body = Data([11]) + binding.encoded + (try message.encoded())
         case let .audio(binding, message): body = Data([12]) + binding.encoded + (try message.encoded())
+        case let .workflowRemote(binding, message): body = Data([13]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -133,6 +142,9 @@ public enum ControlMessage: Equatable, Sendable {
         case 12:
             guard data.count == 25 + AudioControlMessage.encodedBytes else { throw ControlProtocolError.malformed }
             return .audio(binding, try AudioControlMessage.decode(Data(data.dropFirst(25))))
+        case 13:
+            guard data.count <= 25 + WorkflowRemoteLimits.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
+            return .workflowRemote(binding, try WorkflowRemoteMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }

@@ -45,6 +45,12 @@ public final class NativeMainNode {
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onMouseProfile: @MainActor (MouseProfileWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onWorkflow: @MainActor (WorkflowSyncMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    /// Advisory business traffic: dropping an early message cannot damage the
+    /// authenticated session, and the requester then reports a timeout.
+    public var onWorkflowRemote: @MainActor (WorkflowRemoteMessage) throws -> Void = { _ in }
+    /// Independent bounded file streams on the authenticated main. A stream
+    /// failure is delivered here and never closes Control/Input by itself.
+    public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
     public var onAudioControl: @MainActor (AudioControlMessage) -> Void = { _ in }
     public var onAudioPacket: @MainActor (Data, UInt64) -> Void = { _, _ in }
     public var onAudioMediaClosed: @MainActor (AudioClosureReason) -> Void = { _ in }
@@ -65,6 +71,9 @@ public final class NativeMainNode {
     public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     public var mouseProfilesAvailable: Bool { isActive && socket?.mouseProfilesAvailable == true }
     public var workflowsAvailable: Bool { isActive && socket?.workflowsAvailable == true }
+    public var workflowRemoteAvailable: Bool { isActive && socket?.workflowRemoteAvailable == true }
+    public var dataStreamsAvailable: Bool { isActive && socket?.dataStreamsAvailable == true }
+    public var isMainInitiator: Bool { socket?.isMainInitiator == true }
     public var audioAvailable: Bool { isActive && socket?.audioAvailable == true }
     public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
     public var audioMediaStatus: AudioMediaStatus { socket?.audioMediaStatus ?? AudioMediaStatus() }
@@ -103,9 +112,13 @@ public final class NativeMainNode {
     private var finalPongs = 0
     private var started = false
     private var closeObservers: [UUID: @MainActor (String) -> Void] = [:]
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), audio(AudioControlMessage) }
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), workflowRemote(WorkflowRemoteMessage), audio(AudioControlMessage) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
+    /// A peer can open its first file stream immediately after Ready while
+    /// this owner is still committing trust. Keep those events ordered until
+    /// the main publishes active; a failed OPEN closes only that stream.
+    private var pendingDataStreamEvents: [MainDataStreamEvent] = []
 
     private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions, transport: NativeTransport, tcpFallback: Bool, interfaceBinding: NativeInterfaceBinding?) {
         self.identity = identity; self.trust = trust; self.directory = directory; self.options = options
@@ -120,7 +133,17 @@ public final class NativeMainNode {
         guard identity.deviceID != peer,
               let record = try await PeerTrustAdministration.list(directory: directory).first(where: { $0.deviceID == peer }) else { throw PairingError.incomplete }
         try interfaceBinding?.validate()
-        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport, tcpFallback: tcpFallback, interfaceBinding: interfaceBinding)
+        // File transfer already requires .transfer/.bulk. Bounded main data
+        // streams are advertised automatically for that peer so older callers
+        // do not need a separate option while a peer that never negotiated the
+        // bit still falls back to the Bulk socket.
+        var normalized = options
+        if normalized.capabilities.contains([.transfer, .bulk]) {
+            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union(.dataStreams),
+                                               required: normalized.required,
+                                               receiveMaximum: normalized.receiveMaximum)
+        }
+        return NativeMainNode(identity: identity, trust: record, directory: directory, options: normalized, transport: transport, tcpFallback: tcpFallback, interfaceBinding: interfaceBinding)
     }
     public func startAccepting(bindHost: NWEndpoint.Host? = nil, port: UInt16? = nil) async throws -> UInt16 {
         guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
@@ -167,6 +190,7 @@ public final class NativeMainNode {
                             guard self.tcpFallback, self.transport == .quic, !self.sessionCommitted, !old.isActive else { connection.cancel(); return }
                             self.socket = nil; old.close(reason: "tcp-fallback")
                             self.pendingDeliveries.removeAll(); self.pendingDeliveryBytes = 0
+                            self.pendingDataStreamEvents.removeAll()
                         }
                         self.attach(connection, role: .server)
                     }
@@ -253,6 +277,12 @@ public final class NativeMainNode {
         guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
         try socket.sendWorkflow(message)
     }
+    public func sendWorkflowRemote(_ message: WorkflowRemoteMessage, admitted: @MainActor () -> Bool = { true }) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
+        try socket.sendWorkflowRemote(message)
+    }
     /// Audio Control is carried on the same authenticated Control stream. The
     /// caller still owns the local `AudioAuthorization` grant; sending a
     /// request does not enable media by itself.
@@ -282,6 +312,28 @@ public final class NativeMainNode {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         guard admitted() else { throw ControlProtocolError.notReady }
         try socket.sendBulk(message)
+    }
+    /// Header construction is pinned to this main's current Ready binding.
+    public func dataStreamHeader(transferID: UUID, manifestHash: Data, requestID: UUID,
+                                 fileIndex: UInt32, role: MainDataStreamRole) throws -> MainDataStreamHeader {
+        guard isActive, let binding = snapshot.binding else { throw ControlProtocolError.notReady }
+        return MainDataStreamHeader(binding: binding, transferID: transferID, manifestHash: manifestHash,
+                                    requestID: requestID, fileIndex: fileIndex, role: role)
+    }
+    public func openDataStream(_ header: MainDataStreamHeader) throws -> UInt32 {
+        guard isActive, let socket, socket.dataStreamsAvailable else { throw ControlProtocolError.notReady }
+        return try socket.openDataStream(header)
+    }
+    public func sendDataStream(_ bytes: Data, on id: UInt32) throws {
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendDataStream(bytes, on: id)
+    }
+    public func consumeDataStream(_ id: UInt32, maximum: Int = TCPFrame.maximumPayload) throws -> Data {
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        return try socket.consumeDataStream(id, maximum: maximum)
+    }
+    public func closeDataStream(_ id: UInt32) {
+        socket?.closeDataStream(id)
     }
     public func sendInputLease(_ message: InputLeaseWireMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
@@ -313,6 +365,7 @@ public final class NativeMainNode {
         if let quicListener { nw_listener_cancel(quicListener); self.quicListener = nil }
         let peer = socket
         pendingDeliveries.removeAll(); pendingDeliveryBytes = 0
+        pendingDataStreamEvents.removeAll()
         finalPongs = peer?.receivedPongs ?? finalPongs
         publish(.closed, reason: reason)
         peer?.close(reason: reason)
@@ -337,6 +390,7 @@ public final class NativeMainNode {
     }
     private func attach(_ peer: NativeControlPeer) {
         socket = peer
+        pendingDataStreamEvents.removeAll()
         peer.onActive = { [weak self, weak peer] in
             guard let self, !self.isStopped, self.socket === peer else { return }
             self.sessionCommitted = true
@@ -367,7 +421,19 @@ public final class NativeMainNode {
                         case let .bulk(message): try self.onBulk(message)
                         case let .mouseProfile(message): try self.onMouseProfile(message)
                         case let .workflow(message): try self.onWorkflow(message)
+                        case let .workflowRemote(message): try self.onWorkflowRemote(message)
                         case let .audio(message): self.onAudioControl(message)
+                        }
+                    }
+                    let streamEvents = self.pendingDataStreamEvents
+                    self.pendingDataStreamEvents.removeAll()
+                    for event in streamEvents {
+                        guard self.isActive else { return }
+                        do { try self.onDataStream(event) }
+                        catch {
+                            // A file-stream bind failure is isolated; it must
+                            // not invalidate the authenticated main/trust.
+                            self.socket?.closeDataStream(event.streamID)
                         }
                     }
                 } catch {
@@ -411,6 +477,21 @@ public final class NativeMainNode {
             if self.snapshot.phase == .checkingTrust { try self.queue(.workflow(message), bytes: message.encoded().count); return }
             guard self.isActive else { throw ControlProtocolError.notReady }
             try self.onWorkflow(message)
+        }
+        peer.onWorkflowRemote = { [weak self] message in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.snapshot.phase == .checkingTrust { try self.queue(.workflowRemote(message), bytes: message.encoded().count); return }
+            guard self.isActive else { throw ControlProtocolError.notReady }
+            try self.onWorkflowRemote(message)
+        }
+        peer.onDataStream = { [weak self] event in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.isActive {
+                try self.onDataStream(event)
+                return
+            }
+            guard self.pendingDataStreamEvents.count < 64 else { throw ControlProtocolError.backpressure }
+            self.pendingDataStreamEvents.append(event)
         }
         peer.onAudio = { [weak self] message in
             guard let self, !self.isStopped else { return }
@@ -459,7 +540,8 @@ public final class NativeMainNode {
         // all leases. Only an unauthorised handshake may try another transport.
         guard tcpFallback, !sessionCommitted else { close(reason: "transport:\(reason)"); return }
         checking?.cancel(); checking = nil
-        pendingDeliveries.removeAll(); pendingDeliveryBytes = 0; socket = nil
+        pendingDeliveries.removeAll(); pendingDeliveryBytes = 0
+        pendingDataStreamEvents.removeAll(); socket = nil
         if let port = acceptingPort, listener != nil {
             admission.release(); publish(.waiting, port: port)
         } else if let endpoint = fallbackEndpoint, !attemptedTCPFallback, transport == .quic {

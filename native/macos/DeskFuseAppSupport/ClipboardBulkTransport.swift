@@ -2,8 +2,12 @@ import DeskFuseCore
 import Foundation
 import Network
 
-/// Per-main, on-demand Bulk socket owner. A listener/connector is never an
-/// object authorization; the clipboard FIFO checks every Offer and Blob itself.
+/// Per-main, on-demand Bulk socket owner. It carries clipboard objects, file
+/// relay state (Done/Cancel/Unavailable), and the legacy file-body fallback
+/// when the peer never negotiated main `.data` streams. Independent file
+/// bodies travel on `NativeMainNode` data streams instead. A listener/connector
+/// is never an object authorization; the clipboard FIFO checks every Offer and
+/// Blob itself.
 @MainActor
 public final class ClipboardBulkTransport {
     public var onPayload: @MainActor (ClipboardBulkMessage) throws -> Void = { _ in throw ClipboardWireError.notAllowed }
@@ -123,8 +127,10 @@ public final class ClipboardBulkTransport {
     }
     /// One bounded FIFO per lane. Completion/cancel/error records cannot sit
     /// behind a large clipboard or file stream, and clipboard/file data take
-    /// alternating turns when both are active. `NativeBulkNode` still owns the
-    /// single authenticated socket and its own four-slot write queue.
+    /// alternating turns when both are active. File Pull/Chunk use this lane
+    /// only as the compatibility fallback; negotiated file bodies use one main
+    /// `.data` stream per file. `NativeBulkNode` still owns the single
+    /// authenticated Bulk socket and its own four-slot write queue.
     private func enqueue(_ bytes: Data, lane: Lane) async throws {
         try Task.checkCancellation()
         guard isActive, node != nil else { throw BulkProtocolError.notReady }

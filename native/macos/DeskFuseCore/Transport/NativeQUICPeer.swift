@@ -14,6 +14,7 @@ final class NativeQUICPeer: MainBusinessTransport {
     var onWriteProgress: @MainActor () throws -> Void = {}
     var onFailure: @MainActor (String) -> Void = { _ in }
     let usesDatagrams = true
+    var supportsDataStreams: Bool { true }
     private(set) var remoteHost: NWEndpoint.Host?
     private(set) var connectionRoute: NativeConnectionRoute?
     private(set) var isReady = false
@@ -25,6 +26,7 @@ final class NativeQUICPeer: MainBusinessTransport {
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.quic-main")
     private var flows: [UUID: Flow] = [:]
     private var channels: [UInt32: UUID] = [:]
+    private var nextDataStreamID: UInt32 = 256
     private var peer: DeviceID?
     private var started = false
     private var startedAt: UInt64 = 0
@@ -34,6 +36,9 @@ final class NativeQUICPeer: MainBusinessTransport {
     private static let datagramLimit = AudioControlMessage.quicMaximumDatagramBytes
     private static let audioQueuePackets = 8
     private static let audioQueueBytes = 16 * 1024
+    private static let maximumDataStreams = 8
+    private static let maximumFlows = 4 + maximumDataStreams + 4
+    private static let dataReceiveLimit = 256 * 1024
     private let streamContext = nw_content_context_create("deskfuse-main-stream")
     private let datagramContext = nw_content_context_create("deskfuse-main-motion")
 
@@ -55,6 +60,9 @@ final class NativeQUICPeer: MainBusinessTransport {
         var writing = false
         var received = Data()
         var preface = Data()
+        var header = Data()
+        var streamID: UInt32?
+        var paused = false
         var maximumDatagram = NativeQUICPeer.datagramLimit
         init(_ connection: nw_connection_t, channel: TCPChannel?) { self.connection = connection; self.channel = channel }
     }
@@ -76,7 +84,12 @@ final class NativeQUICPeer: MainBusinessTransport {
                 do {
                     guard !self.initiator else { throw ControlProtocolError.unexpectedStream }
                     try self.install(connection, channel: nil)
-                } catch { nw_connection_cancel(connection); self.fail(error) }
+                } catch {
+                    // An unexpected or over-limit inbound stream is isolated to
+                    // that stream. It is never proof that the authenticated
+                    // Control/Input group failed.
+                    nw_connection_cancel(connection)
+                }
             }
         }
         nw_connection_group_set_state_changed_handler(group) { @Sendable [weak self] state, error in
@@ -100,7 +113,7 @@ final class NativeQUICPeer: MainBusinessTransport {
                     self.fail(ControlProtocolError.handshakeTimeout)
                     return
                 }
-                self.pruneUnidentifiedDatagrams(now: now)
+                self.pruneUnidentifiedFlows(now: now)
             }
         }
     }
@@ -113,6 +126,55 @@ final class NativeQUICPeer: MainBusinessTransport {
         if channel == .control, channels[id] != nil { return id }
         guard channels[id] == nil else { throw TCPMuxError.invalidState }
         return try extract(channel)
+    }
+    func openDataStream(header: Data) throws -> UInt32 {
+        guard isReady, !isStopped, initiator, header.count == MainDataStreamHeader.encodedBytes else {
+            throw TCPMuxError.invalidState
+        }
+        guard dataStreamCount < Self.maximumDataStreams else { throw TCPMuxError.resourceLimit }
+        guard nextDataStreamID < .max else { throw TCPMuxError.identifierExhausted }
+        let id = nextDataStreamID
+        nextDataStreamID += 1
+        let options = nw_quic_create_options()
+        nw_quic_set_stream_is_unidirectional(options, false)
+        guard let connection = nw_connection_group_extract_connection(group, nil, options) else {
+            throw TCPMuxError.invalidState
+        }
+        try install(connection, channel: .data, streamID: id, initial: Self.magic + Data([TCPChannel.data.rawValue]) + header)
+        return id
+    }
+    func enqueueDataStream(_ bytes: Data, on id: UInt32) throws {
+        guard let key = channels[id], let flow = flows[key], flow.channel == .data else { throw TCPMuxError.closed }
+        guard bytes.count > 0, bytes.count <= TCPFrame.maximumPayload else { throw TCPMuxError.frameTooLarge }
+        guard flow.pending.count < 64, bytes.count <= Self.queueLimit - flow.pendingBytes else {
+            throw TCPMuxError.backpressure
+        }
+        flow.pending.append(QueuedWrite(bytes: bytes, expiresAtNanos: nil))
+        flow.pendingBytes += bytes.count
+        pump(key)
+    }
+    func consumeDataStream(_ id: UInt32, maximum: Int) throws -> Data {
+        guard !isStopped, let key = channels[id], let flow = flows[key],
+              flow.channel == .data, maximum > 0 else { throw TCPMuxError.invalidStream }
+        let count = min(maximum, flow.received.count)
+        let bytes = Data(flow.received.prefix(count))
+        flow.received.removeFirst(count)
+        if flow.paused, flow.received.count < Self.dataReceiveLimit / 2 {
+            flow.paused = false
+            readStream(key)
+        }
+        return bytes
+    }
+    func closeDataStream(_ id: UInt32) throws {
+        guard let key = channels[id], let flow = flows[key], flow.channel == .data else { return }
+        dropFlow(key, reason: "data-local-close")
+    }
+    func containsDataStream(_ id: UInt32) -> Bool {
+        guard let key = channels[id], let flow = flows[key] else { return false }
+        return flow.channel == .data && !isStopped
+    }
+    private var dataStreamCount: Int {
+        flows.values.filter { $0.channel == .data }.count
     }
     func enqueue(_ bytes: Data, on id: UInt32) throws {
         guard isReady, !isStopped, let key = channels[id], let flow = flows[key] else { throw TCPMuxError.closed }
@@ -185,18 +247,20 @@ final class NativeQUICPeer: MainBusinessTransport {
         if channel == .motion || channel == .audio { nw_quic_set_stream_is_datagram(options, true) }
         else { nw_quic_set_stream_is_unidirectional(options, false) }
         guard let connection = nw_connection_group_extract_connection(group, nil, options) else { throw ControlProtocolError.unexpectedStream }
-        try install(connection, channel: channel)
+        try install(connection, channel: channel, streamID: UInt32(channel.rawValue))
         return UInt32(channel.rawValue)
     }
-    private func install(_ connection: nw_connection_t, channel: TCPChannel?) throws {
-        guard !isStopped, flows.count < 4 else { throw ControlProtocolError.unexpectedStream }
+    private func install(_ connection: nw_connection_t, channel: TCPChannel?, streamID: UInt32? = nil,
+                         initial: Data? = nil) throws {
+        guard !isStopped, flows.count < Self.maximumFlows else { throw ControlProtocolError.unexpectedStream }
         let key = UUID(), flow = Flow(connection, channel: channel)
         if let channel {
-            let id = UInt32(channel.rawValue)
+            let id = streamID ?? UInt32(channel.rawValue)
             guard channels[id] == nil else { throw ControlProtocolError.unexpectedStream }
             channels[id] = key
+            flow.streamID = id
             if channel != .motion {
-                let preface = Self.magic + Data([channel.rawValue])
+                let preface = initial ?? Self.magic + Data([channel.rawValue])
                 flow.pending = [QueuedWrite(bytes: preface, expiresAtNanos: nil)]
                 flow.pendingBytes = preface.count
             }
@@ -208,7 +272,7 @@ final class NativeQUICPeer: MainBusinessTransport {
                 guard let self, !self.isStopped, let flow = self.flows[key], flow.ready else { return }
                 do { try self.observeRoute(flow) }
                 catch {
-                    if flow.channel == .audio { self.dropFlow(key, reason: "audio-route", notify: true) }
+                    if flow.channel == .audio || flow.channel == .data { self.dropFlow(key, reason: "media-route", notify: true) }
                     else { self.fail(error) }
                 }
             }
@@ -217,8 +281,8 @@ final class NativeQUICPeer: MainBusinessTransport {
             guard !viable else { return }
             Task { @MainActor in
                 guard let self, !self.isStopped, self.flows[key]?.ready == true else { return }
-                if self.flows[key]?.channel == .audio {
-                    self.dropFlow(key, reason: "audio-unavailable", notify: true)
+                if self.flows[key]?.channel == .audio || self.flows[key]?.channel == .data {
+                    self.dropFlow(key, reason: "media-unavailable", notify: true)
                     return
                 }
                 self.fail(NativePathFailure.unavailable)
@@ -231,15 +295,21 @@ final class NativeQUICPeer: MainBusinessTransport {
                 do {
                     if state == nw_connection_state_ready { try self.ready(key, flow: flow) }
                     else if state == nw_connection_state_failed {
-                        if flow.channel == .audio { self.dropFlow(key, reason: "audio-flow", notify: true) }
+                        if flow.channel == nil || flow.channel == .audio || flow.channel == .data {
+                            self.dropFlow(key, reason: "stream-flow", notify: flow.channel != nil)
+                        }
                         else { self.failText("quic-flow:\(failure ?? "unknown")") }
                     }
                     else if state == nw_connection_state_cancelled {
-                        if flow.channel == .audio { self.dropFlow(key, reason: "audio-cancelled", notify: true) }
+                        if flow.channel == nil || flow.channel == .audio || flow.channel == .data {
+                            self.dropFlow(key, reason: "stream-cancelled", notify: flow.channel != nil)
+                        }
                         else { throw ControlProtocolError.closed }
                     }
                 } catch {
-                    if flow.channel == .audio { self.dropFlow(key, reason: "audio-ready", notify: true) }
+                    if flow.channel == nil || flow.channel == .audio || flow.channel == .data {
+                        self.dropFlow(key, reason: "stream-ready", notify: flow.channel != nil)
+                    }
                     else { self.fail(error) }
                 }
             }
@@ -283,11 +353,38 @@ final class NativeQUICPeer: MainBusinessTransport {
     private func identify(_ key: UUID, flow: Flow, channel: TCPChannel) throws {
         guard !initiator, [.control, .inputControl, .motion, .audio].contains(channel), channels[UInt32(channel.rawValue)] == nil else { throw ControlProtocolError.unexpectedStream }
         flow.channel = channel; channels[UInt32(channel.rawValue)] = key
+        flow.streamID = UInt32(channel.rawValue)
         try onEvent(.opened(UInt32(channel.rawValue), channel, Data()))
+    }
+    /// The initiator is the only side allowed to create file streams. A data
+    /// stream arriving at the initiator is therefore a protocol violation and
+    /// is dropped without touching Control or Input.
+    private func identifyData(_ key: UUID, flow: Flow, header: Data) throws {
+        guard !initiator, header.count == MainDataStreamHeader.encodedBytes else {
+            throw ControlProtocolError.unexpectedStream
+        }
+        guard dataStreamCount < Self.maximumDataStreams, nextDataStreamID < .max else {
+            throw TCPMuxError.resourceLimit
+        }
+        let id = nextDataStreamID
+        nextDataStreamID += 1
+        flow.channel = .data
+        flow.streamID = id
+        flow.header = header
+        channels[id] = key
+        try onEvent(.opened(id, .data, header))
     }
     private func readStream(_ key: UUID) {
         guard !isStopped, let flow = flows[key] else { return }
-        let maximum = flow.channel == nil ? 9 - flow.preface.count : TCPFrame.maximumPayload
+        guard !flow.paused else { return }
+        let maximum: Int
+        if flow.channel == nil {
+            maximum = 9 - flow.preface.count
+        } else if flow.channel == .data, flow.streamID == nil {
+            maximum = MainDataStreamHeader.encodedBytes - flow.header.count
+        } else {
+            maximum = TCPFrame.maximumPayload
+        }
         nw_connection_receive(flow.connection, 1, UInt32(maximum)) { @Sendable [weak self] data, context, complete, error in
             let bytes = data.map { Data($0 as DispatchData) }
             let failure = error.map { String(describing: $0) }
@@ -296,7 +393,7 @@ final class NativeQUICPeer: MainBusinessTransport {
                 guard let self, !self.isStopped, let flow = self.flows[key] else { return }
                 do {
                     if let failure {
-                        if flow.channel == .audio { self.dropFlow(key, reason: "audio-read", notify: true) }
+                        if flow.channel == .audio || flow.channel == .data { self.dropFlow(key, reason: "media-read", notify: true) }
                         else { self.failText("quic-read:\(failure)") }
                         return
                     }
@@ -305,18 +402,33 @@ final class NativeQUICPeer: MainBusinessTransport {
                             flow.preface.append(bytes)
                             if flow.preface.count == 9 {
                                 guard flow.preface.prefix(8) == Self.magic,
-                                      let channel = TCPChannel(rawValue: flow.preface[8]),
-                                      channel != .motion, channel != .audio else {
+                                      let channel = TCPChannel(rawValue: flow.preface[8]) else {
                                     throw ControlProtocolError.unexpectedStream
                                 }
-                                try self.identify(key, flow: flow, channel: channel); flow.preface.removeAll()
+                                flow.preface.removeAll()
+                                if channel == .data {
+                                    flow.channel = .data
+                                } else {
+                                    guard channel != .motion, channel != .audio else {
+                                        throw ControlProtocolError.unexpectedStream
+                                    }
+                                    try self.identify(key, flow: flow, channel: channel)
+                                }
                             }
-                        } else { try self.deliver(bytes, flow: flow) }
+                        } else if flow.channel == .data, flow.streamID == nil {
+                            flow.header.append(bytes)
+                            if flow.header.count == MainDataStreamHeader.encodedBytes {
+                                try self.identifyData(key, flow: flow, header: flow.header)
+                            }
+                        } else {
+                            try self.deliver(bytes, flow: flow)
+                        }
                     }
                     if complete && final { throw ControlProtocolError.closed }
                     self.readStream(key)
                 } catch {
-                    if flow.channel == .audio { self.dropFlow(key, reason: "audio-stream", notify: true) }
+                    if flow.channel == .audio || flow.channel == .data { self.dropFlow(key, reason: "media-stream", notify: true) }
+                    else if flow.channel == nil { self.dropFlow(key, reason: "quic-stream-unidentified") }
                     else { self.fail(error) }
                 }
             }
@@ -405,9 +517,10 @@ final class NativeQUICPeer: MainBusinessTransport {
             return false
         }
     }
-    private func pruneUnidentifiedDatagrams(now: UInt64) {
+    private func pruneUnidentifiedFlows(now: UInt64) {
         let expired = flows.compactMap { key, flow in
-            flow.channel == nil && flow.ready && now - flow.createdAt >= 5_000_000_000 ? key : nil
+            let unidentified = flow.channel == nil || (flow.channel == .data && flow.streamID == nil)
+            return unidentified && flow.ready && now - flow.createdAt >= 5_000_000_000 ? key : nil
         }
         for key in expired {
             guard let flow = flows.removeValue(forKey: key) else { continue }
@@ -419,7 +532,7 @@ final class NativeQUICPeer: MainBusinessTransport {
     }
     private func dropFlow(_ key: UUID, reason: String, notify: Bool = false) {
         guard let flow = flows.removeValue(forKey: key) else { return }
-        let id = flow.channel.map { UInt32($0.rawValue) }
+        let id = flow.streamID ?? flow.channel.map { UInt32($0.rawValue) }
         if let id { channels.removeValue(forKey: id) }
         nw_connection_set_state_changed_handler(flow.connection, nil)
         nw_connection_set_path_changed_handler(flow.connection, nil)
@@ -436,6 +549,16 @@ final class NativeQUICPeer: MainBusinessTransport {
             flow.received = bytes
             try onEvent(.readable(UInt32(channel.rawValue)))
             if !flow.received.isEmpty { flow.received = Data() }
+            return
+        }
+        if channel == .data {
+            guard flow.received.count + bytes.count <= Self.dataReceiveLimit else {
+                throw TCPMuxError.backpressure
+            }
+            flow.received.append(bytes)
+            guard let id = flow.streamID else { throw ControlProtocolError.unexpectedStream }
+            try onEvent(.readable(id))
+            if flow.received.count >= Self.dataReceiveLimit { flow.paused = true }
             return
         }
         guard flow.received.isEmpty else { throw ControlProtocolError.backpressure }
@@ -461,8 +584,8 @@ final class NativeQUICPeer: MainBusinessTransport {
                 guard let self, !self.isStopped, let flow = self.flows[key] else { return }
                 flow.writing = false
                 if let failure {
-                    if flow.channel == .audio {
-                        self.dropFlow(key, reason: "audio-write", notify: true)
+                    if flow.channel == .audio || flow.channel == .data {
+                        self.dropFlow(key, reason: "media-write", notify: true)
                     } else {
                         self.failText("quic-write:\(failure)")
                     }
