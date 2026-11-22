@@ -95,11 +95,22 @@ public struct MacCaptureReducer {
     public enum Event: Sendable {
         case key(virtualKey: UInt16, down: Bool, repeating: Bool)
         case modifier(virtualKey: UInt16, down: Bool)
+        case capsLock(on: Bool)
         case button(UInt8, down: Bool)
         case motion(MotionTotals)
     }
-    private static let reverseKeys = Dictionary(uniqueKeysWithValues: MacHIDKeyMap.usageToVirtualKey.map { ($0.value, $0.key) })
+    private static let reverseKeys: [CGKeyCode: UInt16] = {
+        var result: [CGKeyCode: UInt16] = [:]
+        for (usage, key) in MacHIDKeyMap.usageToVirtualKey.sorted(by: { $0.key < $1.key }) where result[key] == nil {
+            result[key] = usage
+        }
+        // macOS Help and PC Insert share keycode 114. Prefer the HID Help usage
+        // so a physical Help key is not mislabeled as Insert on the wire.
+        result[CGKeyCode(kVK_Help)] = 0x75
+        return result
+    }()
     private var held: Set<InputControl> = []
+    private var capsLockOn = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
     public init() {}
     public mutating func append(_ event: Event, synthetic: Bool, emergency: Bool, to buffer: MacCaptureBuffer, now: UInt64) -> Bool {
         if synthetic { return false } // Never consume/rebroadcast our own injected event.
@@ -128,6 +139,19 @@ public struct MacCaptureReducer {
             if down == held.contains(control) { return true }
             if down { held.insert(control) } else { held.remove(control) }
             action = .semantic(down ? .press(control) : .release(control))
+        case let .capsLock(on):
+            // Caps Lock is a latching modifier, not a held key. A flagsChanged
+            // can arrive for both key-down and key-up without changing the
+            // toggle, so only forward a real edge. One physical toggle is
+            // represented as a complete press/release pair; the target sink
+            // turns the press into one flagsChanged toggle and ignores the
+            // release. This keeps the reliable held set empty between toggles.
+            guard on != capsLockOn else { return true }
+            capsLockOn = on
+            let control = MacHIDKeyMap.capsLockControl
+            let pressed = buffer.append(.semantic(.press(control)), now: now)
+            let released = buffer.append(.semantic(.release(control)), now: now)
+            return pressed && released
         case let .button(index, down):
             let control = InputControl.button(index)
             guard control.isValid, down ? held.insert(control).inserted : held.remove(control) != nil else { buffer.stop(.unsupported); return false }
@@ -156,8 +180,15 @@ private final class MacTapContext {
                          repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         case .flagsChanged:
             let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
-            input = .modifier(virtualKey: key, down: CGEventSource.keyState(.hidSystemState, key: key))
+            if key == MacHIDKeyMap.capsLockVirtualKey {
+                input = .capsLock(on: event.flags.contains(.maskAlphaShift))
+            } else {
+                input = .modifier(virtualKey: key, down: Self.modifierDown(event, key: key))
+            }
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            // The receiver integrates logical deltas and posts an absolute
+            // position. It does not run these deltas through another hardware
+            // acceleration curve, so preserve the source pointer movement.
             input = .motion(.init(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY)))
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
             let button = UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber))
@@ -180,6 +211,22 @@ private final class MacTapContext {
         return consumed ? nil : Unmanaged.passUnretained(event)
     }
     static var now: UInt64 { DispatchTime.now().uptimeNanoseconds / 1_000_000 }
+    private static func modifierDown(_ event: CGEvent, key: UInt16) -> Bool {
+        let mask: CGEventFlags?
+        switch key {
+        case 56, 60: mask = .maskShift
+        case 59, 62: mask = .maskControl
+        case 58, 61: mask = .maskAlternate
+        case 54, 55: mask = .maskCommand
+        case 63: mask = .maskSecondaryFn
+        default: mask = nil
+        }
+        // The aggregate flag can remain set by the other side. Use it to reject
+        // a stale "down" read, then use the physical side's key state to tell
+        // left from right.
+        if let mask, !event.flags.contains(mask) { return false }
+        return CGEventSource.keyState(.hidSystemState, key: CGKeyCode(key))
+    }
 }
 
 /// Explicitly started global session event tap. Construction performs no capture
@@ -201,10 +248,15 @@ public final class MacInputCapture: Sendable {
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             let thread = Thread {
                 defer { buffer.stop(); lifetime.state.withLock { $0.finished = true } }
-                guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else { completion.resume(throwing: MacCaptureError.permissionDenied); return }
-                guard !IsSecureEventInputEnabled() else { completion.resume(throwing: MacCaptureError.secureInput); return }
+                if let blocker = MacInputEnvironment.current().captureBlocker {
+                    completion.resume(throwing: blocker); return
+                }
                 guard buffer.check(now: MacTapContext.now) else { completion.resume(throwing: MacCaptureError.expired); return }
-                let keysHeld = MacHIDKeyMap.usageToVirtualKey.values.contains { CGEventSource.keyState(.hidSystemState, key: $0) }
+                let keysHeld = MacHIDKeyMap.usageToVirtualKey.values.contains { key in
+                    // Caps Lock is a latch, not a held key. A latched state must
+                    // not block starting control.
+                    key != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: key)
+                }
                 let buttonsHeld = (0..<32).contains { index in
                     guard let button = CGMouseButton(rawValue: UInt32(index)) else { return false }
                     return CGEventSource.buttonState(.hidSystemState, button: button)
@@ -223,8 +275,9 @@ public final class MacInputCapture: Sendable {
                 let loop = CFRunLoopGetCurrent()
                 CFRunLoopAddSource(loop, source, .commonModes)
                 let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
-                    if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() { buffer.stop(.permissionRevoked) }
-                    if IsSecureEventInputEnabled() { buffer.stop(.secureInput) }
+                    if let blocker = MacInputEnvironment.current().captureBlocker {
+                        buffer.stop(blocker == .secureInput ? .secureInput : .permissionRevoked)
+                    }
                     if !buffer.check(now: MacTapContext.now) { CFRunLoopStop(CFRunLoopGetCurrent()) }
                 }
                 RunLoop.current.add(timer, forMode: .common)
