@@ -53,6 +53,12 @@
 - 同一 main-peer owner 校验已公告 Offer/Blob；16KiB stop-and-wait，源端受保护读 token 与接收端流式 writer，完整 hash/fsync/事务后才发 Committed。撤权/超时/断连清理，持久 ACK 丢失仍保留本地完整内容；Bulk 故障不连带撤掉主连接与输入。
 - 229项测试/22个suite及统一回归通过；真实 App 2,210,000字节文本下载/显式复制/新复制隔离/重分享通过，10MiB磁盘对象分块重分享/下载通过。普通捕获/provider仍限8MiB；文件/文件夹、断点续传、磁盘完整预算与双机验收仍未完成。
 
+## 文件发送端快照基础
+
+新增不可变 TransferManifest、相对路径/名称冲突检查、0700/0600 私有源快照及固定块读取；目录/空文件保留，形成过程中检测源变化，完成后原文件变更/删除不影响快照。读 token 完整 hash 后才开放，受4 reader/8 job/payload配额与目录独占保护。239项包回归及10项文件专项通过，含12MiB只分块生成/复制/重读。
+
+这是文件功能的发送端基础；尚未连接App、main/Bulk文件公告、接收物化或续传。详细边界见 [文件快照PoC](../../native/macos/TRANSFER_SOURCE_POC.md) 与 [原始证据](evidence/2026-11-22-transfer-source/README.md)。UI开发按用户要求暂停；一期替换门禁保持未完成。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |
