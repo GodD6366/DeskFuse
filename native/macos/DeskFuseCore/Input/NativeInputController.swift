@@ -35,6 +35,7 @@ public final class NativeInputController {
     private var totals = MotionTotals.zero
     private var anchor = InputAnchor(x: 0, y: 0)
     private var held: Set<InputControl> = []
+    private var bounds: InputDisplayBounds?
     private var requests = 0
     private var lastSnapshotAt: UInt64 = 0
     private var lastSnapshotMotion: UInt64 = 0
@@ -51,12 +52,13 @@ public final class NativeInputController {
             }
         }
     }
-    public func request(displayID: String, topologyGeneration: UInt64, ttl: UInt64 = 1_000) async throws {
+    public func request(displayID: String, topologyGeneration: UInt64, ttl: UInt64 = 1_000, bounds: InputDisplayBounds? = nil) async throws {
         guard phase == .idle, main.isActive else { throw InputControllerError.invalidState }
         guard requests < 1_024 else { throw InputControllerError.capacity }
         let id = try ControlBinding.fresh().sessionID
         let message = InputLeaseWireMessage.request(requestID: id, displayID: displayID, topologyGeneration: topologyGeneration, ttl: ttl)
         _ = try message.encoded()
+        self.bounds = bounds
         requests += 1; requestID = id; self.displayID = displayID; topology = topologyGeneration; self.ttl = ttl
         requestAt = Self.now; deadline = requestAt + ttl; denial = nil; phase = .requesting; onChanged()
         do {
@@ -96,6 +98,7 @@ public final class NativeInputController {
     public func begin(anchor: InputAnchor, held: Set<InputControl> = []) throws {
         guard phase == .granted, main.inputChannelsReady, let lease, Self.now < deadline else { throw InputControllerError.unavailable }
         guard anchor.isValid, held.count <= 256, held.allSatisfy(\.isValid) else { throw InputWireError.invalidPayload }
+        let anchor = bounds?.clamped(anchor) ?? anchor
         let packet = InputWirePacket(lease: lease, payload: .reliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1))
         do { try main.sendInput(packet) } catch { fail(error); throw error }
         self.anchor = anchor; self.held = held; epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
@@ -105,8 +108,10 @@ public final class NativeInputController {
     public func move(dx: Double = 0, dy: Double = 0, scrollX: Double = 0, scrollY: Double = 0) throws {
         guard canCapture, let lease else { throw InputControllerError.unavailable }
         do {
-            let next = MotionTotals(dx: totals.dx + dx, dy: totals.dy + dy, scrollX: totals.scrollX + scrollX, scrollY: totals.scrollY + scrollY)
-            let point = InputAnchor(x: anchor.x + dx, y: anchor.y + dy)
+            guard [dx, dy, scrollX, scrollY].allSatisfy(\.isFinite) else { throw InputWireError.invalidPayload }
+            let rawPoint = InputAnchor(x: anchor.x + dx, y: anchor.y + dy)
+            let point = bounds?.clamped(rawPoint) ?? rawPoint
+            let next = MotionTotals(dx: totals.dx + point.x - anchor.x, dy: totals.dy + point.y - anchor.y, scrollX: totals.scrollX + scrollX, scrollY: totals.scrollY + scrollY)
             guard next.isValid, point.isValid, motionSequence < UInt64.max - 1 else { throw InputWireError.invalidPayload }
             let sample = MotionSample(epoch: epoch, sequence: motionSequence + 1, totals: next)
             try main.sendInput(.init(lease: lease, payload: .motion(sample)))

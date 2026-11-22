@@ -1,6 +1,6 @@
 # 输入源端租约与有序屏障
 
-Phase 0A。`NativeInputController`仅管理一条已pinned/双方Ready主连接上的单Target，不启动系统捕获，不自行获授本机或对端权限。普通App尚未暴露输入控制入口。
+Phase 0A。`NativeInputController`仅管理一条已pinned/双方Ready主连接上的单Target，不启动系统捕获，不自行获授本机或对端权限。普通App已接显式设备窗口控制入口，见 [INPUT_CONTROLS_POC.md](INPUT_CONTROLS_POC.md)；真实global capture/HID尚未验收。
 
 ## 源端状态
 
@@ -22,6 +22,6 @@ release同步关canCapture再发Release，只有目标等实际线程释放后�
 
 App `--network-input-check`另加入真实源端owner：250ms租约实际保持600ms以上，期间自动续约；Shift+A经独立可靠流和目标专用线程进入当前AppKit队列，再由源端release等待回执，收到完整按序Up。它依然固定postToPid(getpid())，不捕获全局输入、不操作其他App或光标。此前Target断连/自然TTL/本机撤回三项故障自检保持。
 
-尚缺普通App控制UI、目标显示布局协商、系统EventTap、紧急返回/独立deadline、全局HID与其他应用、QUIC输入、跨Mac强杀/睡眠/权限及性能。API本身不做跨main的多Target仲裁，后续App runtime必须保证只选一个Target，且旧Target释放确认或保守到期后才切换。
+已有普通App基础控制UI、单目标屏幕描述及EventTap/紧急返回/独立deadline代码；尚缺这些路径的真实平台验收、完整显示布局与全局HID/其他应用、QUIC输入、跨Mac强杀/睡眠/权限及性能。API本身不做跨main的多Target仲裁，后续App runtime必须保证只选一个Target，且旧Target释放确认或保守到期后才切换。
 
-显式系统tap基础、有界捕获队列和未验收平台边界见 [INPUT_CAPTURE_POC.md](INPUT_CAPTURE_POC.md)。当前只有合成模型测试，普通App未启用tap。
+显式系统tap基础、有界捕获队列和未验收平台边界见 [INPUT_CAPTURE_POC.md](INPUT_CAPTURE_POC.md)。当前只有合成模型测试，普通App仅在明确点击开始后启用tap，自动自检未启动tap。

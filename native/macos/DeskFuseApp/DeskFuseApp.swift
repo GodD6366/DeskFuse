@@ -256,6 +256,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             await first.beginMainConnecting(to: firstPeer)
             try await waitForPairing { first.mainActive && second.mainActive }
             report["mutualMainReadyInApp"] = first.mainSnapshot?.binding != nil && first.mainSnapshot?.binding == second.mainSnapshot?.binding
+            try await waitForPairing { first.inputAvailable && second.inputAvailable && !first.inputRemoteDisplays.isEmpty && !second.inputRemoteDisplays.isEmpty }
+            report["inputPermissionDefaultsOff"] = !first.inputReceiving && !second.inputReceiving && first.inputPhase == .idle && second.inputPhase == .idle
+            report["inputDisplayAdvertised"] = first.inputRemoteDisplays.first?.id == second.inputLocalDisplayID && second.inputRemoteDisplays.first?.id == first.inputLocalDisplayID
+            report["inputDefaultDeniedWithoutCapture"] = try await first.checkInputDeniedWithoutCapture()
             report["clipboardPermissionDefaultsOff"] = !first.receiveClipboard && !second.receiveClipboard && first.clipboardAvailable && second.clipboardAvailable
             let inline = "跨设备剪贴板 · 明确接收后保存在历史"
             secondRuntime.board.clearContents(); secondRuntime.board.setString("本机已有内容", forType: .string)
@@ -338,7 +342,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["closedWindowStopsPairing"] = !first.hasAttempt && first.port == nil
             let diagnostic = first.diagnostics()
             report["diagnosticsOmitIdentity"] = !diagnostic.contains(first.localFingerprint) && !diagnostic.contains(second.localFingerprint)
-            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard"]
+            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
         } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
         await first.close(); await second.close(); await earlyClose.close()

@@ -22,7 +22,7 @@ Phase0A，使用当前探索性TCP Control，不是冻结合同。配对保存�
 
 单机程序化自检在真实配对后，由第二个原生model等待main、第一个连接，确认两端同binding和active；验证关窗仍活跃、本地unpair关闭main、远端收到EOF关闭，并渲染connected状态。人工交互、Keychain持久路径和双机/Windows不由此证明。
 
-输入独立能力和类型化租约/事件流路由另见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。默认和App仍不协商input；`NativeMainNode.sendInput`是高频同步入口，只有已active且当前binding才可排队，不进行每事件信任文件IO。实际lease、本地权限和线程撤权仍必须由应用业务owner负责。
+输入独立能力和类型化租约/事件流路由另见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。基础默认不协商input；App具备真实handler时另协商input，但默认本机接收仍关闭。`NativeMainNode.sendInput`是高频同步入口，只有已active且当前binding才可排队，不进行每事件信任文件IO。实际lease、本地权限和线程撤权仍必须由应用业务owner负责。
 
 ## 未完成
 

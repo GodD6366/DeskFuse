@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Combine
 import DeskFuseAppSupport
 import DeskFuseCore
@@ -26,6 +27,23 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var clipboardBusy = false
     @Published private(set) var clipboardStatus = ""
     @Published private(set) var clipboardError: String?
+    @Published var inputLocalDisplayID = ""
+    @Published var inputRemoteDisplayID = ""
+    @Published private(set) var inputLocalDisplays: [InputDisplayDescriptor] = []
+    @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
+    @Published private(set) var inputReceiving = false
+    @Published private(set) var inputPhase: InputControllerPhase = .idle
+    @Published private(set) var inputStatus = ""
+    @Published private(set) var inputError: String?
+    private var inputTarget: NativeInputTarget?
+    private var inputSource: NativeInputController?
+    private var inputCapture: MacInputCapture?
+    private var inputCleanup: Task<Void, Never>?
+    private var inputMonitor: Task<Void, Never>?
+    private var inputTopology: UInt64 = 1
+    private var inputRemoteTopology: UInt64 = 0
+    private var inputGeneration = 0
+    private var startingInput = false
     private weak var runtime: AppRuntime?
     private var clipboard: ClipboardConnection?
     private var clipboardCleanup: Task<Void, Never>?
@@ -62,6 +80,8 @@ final class DevicesModel: ObservableObject {
     init(directory: URL, ephemeral: Bool, runtime: AppRuntime? = nil) {
         self.directory = directory; self.ephemeral = ephemeral; self.runtime = runtime
     }
+    var inputAvailable: Bool { mainActive && inputTarget != nil && inputSource?.isStopped == false }
+    var inputControlling: Bool { inputPhase == .controlling || inputPhase == .requesting || inputPhase == .granted || inputPhase == .releasing }
     var clipboardAvailable: Bool { mainActive && clipboard?.isStopped == false }
     @concurrent private static func loadIdentity(ephemeral: Bool) async throws -> sending NativeIdentity {
         try ephemeral ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
@@ -78,6 +98,8 @@ final class DevicesModel: ObservableObject {
                 identity = loaded
                 localFingerprint = loaded.deviceID.displayFingerprint
                 peers = try await PeerTrustAdministration.list(directory: directory)
+                inputLocalDisplays = try Self.localInputDisplays()
+                if inputLocalDisplayID.isEmpty { inputLocalDisplayID = inputLocalDisplays.first?.id ?? "" }
             } catch { record(error) }
         }
         await loading?.value
@@ -178,11 +200,12 @@ final class DevicesModel: ObservableObject {
         defer { busy = false; mainPreparing = nil }
         await stopPairing()
         await clipboardCleanup?.value
+        await inputCleanup?.value
         guard operation == mainGeneration, !stopping else { return }
         do {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard])
+            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input])
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options) }
             mainPreparing = preparation
             let opened = try await preparation.value
@@ -192,7 +215,10 @@ final class DevicesModel: ObservableObject {
             opened.onSnapshot = { [weak self, weak opened] snapshot in
                 guard let self, self.main === opened else { return }
                 self.mainSnapshot = snapshot
-                if snapshot.phase == .closed { self.stopClipboard() }
+                if snapshot.phase == .closed { self.stopInput(); self.stopClipboard() }
+                if snapshot.phase == .active, self.runtime != nil, let opened {
+                    do { try self.attachInput(to: opened) } catch { self.recordInput(error); opened.close(reason: "input-setup-failed:\(error)") }
+                }
                 if let reason = snapshot.reason, snapshot.phase == .closed, !["local-disconnected", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
                     self.recordMain(reason)
                 }
@@ -207,13 +233,13 @@ final class DevicesModel: ObservableObject {
     func disconnectMain(reason: String = "local-disconnected") {
         mainGeneration += 1
         main?.close(reason: reason)
-        stopClipboard()
+        stopInput(); stopClipboard()
     }
     func forget(_ peer: TrustedPeer) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired"); await clipboardCleanup?.value }
+        if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired"); await clipboardCleanup?.value; await inputCleanup?.value }
         await stopPairing()
         do { peers = try await PeerTrustAdministration.forgetLocally(peer.deviceID, directory: directory) }
         catch { record(error) }
@@ -226,6 +252,7 @@ final class DevicesModel: ObservableObject {
         if let mainPreparing, let opened = try? await mainPreparing.value { opened.close(reason: "app-exit") }
         await stopPairing()
         await clipboardCleanup?.value
+        await inputCleanup?.value
     }
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode) {
         let bridge = ClipboardConnection(exchange: exchange) { [weak opened] message in
@@ -316,6 +343,176 @@ final class DevicesModel: ObservableObject {
         case .expired: "对端保留期已到，请让对端重新发送。"
         case .unavailable, .failed: "对端内容不可用或下载超时。请让对端重新发送；仍失败时复制诊断并反馈。"
         }
+    }
+    private static func localInputDisplays() throws -> [InputDisplayDescriptor] {
+        try NSScreen.screens.compactMap { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            let id = CGDirectDisplayID(number.uint32Value), bounds = CGDisplayBounds(id)
+            var name = screen.localizedName.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.map(String.init).joined()
+            while name.utf8.count > 128 { name.removeLast() }
+            if name.isEmpty { name = "显示器" }
+            return try InputDisplayDescriptor(id: String(id), name: name, bounds: .init(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height))
+        }
+    }
+    private func attachInput(to opened: NativeMainNode) throws {
+        guard inputTarget == nil, opened.isActive else { return }
+        let displays = try Self.localInputDisplays()
+        guard let display = displays.first(where: { $0.id == inputLocalDisplayID }) ?? displays.first else { throw InputTargetError.unavailable }
+        inputLocalDisplays = displays; inputLocalDisplayID = display.id
+        inputTopology += 1
+        let bounds = display.bounds
+        let target = try NativeInputTarget(main: opened, local: opened.localDeviceID, displayID: display.id, topologyGeneration: inputTopology) {
+            try MacCGEventSink(bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height), initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y))
+        }
+        let source = try NativeInputController(main: opened)
+        inputTarget = target; inputSource = source; inputReceiving = false; inputPhase = .idle; inputError = nil
+        opened.onInputLease = { [weak self, weak target, weak source, weak opened] message in
+            guard let self, self.main === opened, target === self.inputTarget, source === self.inputSource else { throw InputTargetError.unavailable }
+            switch message {
+            case let .targets(generation, displays):
+                guard generation > self.inputRemoteTopology else { throw InputTargetError.protocolViolation }
+                guard !self.inputControlling else { throw InputTargetError.protocolViolation }
+                self.inputRemoteTopology = generation; self.inputRemoteDisplays = displays
+                self.inputRemoteDisplayID = displays.first?.id ?? ""
+            case .request, .renew, .release:
+                guard !self.inputControlling else { throw InputTargetError.protocolViolation }
+                try target?.receiveLease(message)
+            default: try source?.receive(message)
+            }
+        }
+        opened.onInputEnvelope = { [weak target] in guard let target else { throw InputTargetError.unavailable }; try target.receive($0) }
+        source.onChanged = { [weak self, weak source] in
+            guard let self, self.inputSource === source, let source else { return }
+            self.inputPhase = source.phase
+            switch source.phase {
+            case .requesting: self.inputStatus = "正在请求对端允许控制…"
+            case .granted: self.inputStatus = "对端已授予控制，正在准备本机捕获…"
+            case .releasing: self.inputStatus = "已停止捕获，正在等待对端释放确认"
+            case .idle: if source.denial == nil { self.inputStatus = "已返回本机" }
+            case .closed: self.inputStatus = "控制已停止"
+            case .controlling: break
+            }
+            if let deadline = source.captureDeadline { self.inputCapture?.buffer.updateDeadline(deadline, now: NativePairingClock.milliseconds) }
+            else { self.inputCapture?.stop() }
+            if let failure = source.failure { self.diagnosticError = failure; self.inputError = "键鼠控制已停止。请检查连接和对端授权，再重新连接；仍失败时复制诊断并反馈。" }
+            else if let denied = source.denial {
+                self.inputError = denied == .permissionDenied ? "对端尚未允许控制。请先在对端开启接收，再重试。" : "对端当前无法授予控制。确认显示器仍可用，且没有其它控制会话后重试。"
+            }
+        }
+        target.onChanged = { [weak self, weak target] in
+            guard let self, self.inputTarget === target, let target else { return }
+            self.inputReceiving = target.allowed
+            if let failure = target.failure { self.diagnosticError = failure; self.inputError = "本机输入执行未能完成，连接已关闭。请检查辅助功能权限；仍失败时复制诊断并反馈。" }
+        }
+        let topology = inputTopology
+        Task { [weak self, weak opened] in
+            guard let self, let opened, self.main === opened else { return }
+            do { try await opened.sendInputLease(.targets(topologyGeneration: topology, displays: [display])) }
+            catch { if self.main === opened, opened.isActive { self.recordInput(error); opened.close(reason: "input-topology-failed") } }
+        }
+        inputMonitor = Task { [weak self, weak opened] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self, self.main === opened, opened?.isActive == true else { return }
+                if (try? Self.localInputDisplays()) != displays {
+                    self.inputError = "显示器布局发生变化，已停止控制。请确认布局后重新连接。"
+                    self.disconnectMain(reason: "input-display-changed"); return
+                }
+                if self.inputReceiving, !CGPreflightPostEventAccess() {
+                    try? self.inputTarget?.setAllowed(false)
+                    self.inputError = "本机辅助功能权限不可用，已停止接收键鼠。请在系统设置恢复权限后重新开启。"
+                }
+            }
+        }
+    }
+    func setInputReceiving(_ allowed: Bool) {
+        guard inputAvailable, !inputControlling, let target = inputTarget else { return }
+        inputError = nil
+        if allowed, !CGPreflightPostEventAccess() { inputError = "请在系统设置的辅助功能中允许 DeskFuse Native Dev，再开启接收。"; return }
+        do { try target.setAllowed(allowed) } catch { recordInput(error) }
+    }
+    func beginInputControl() async {
+        guard !startingInput, inputAvailable, !inputReceiving, !inputControlling, let source = inputSource,
+              let display = inputRemoteDisplays.first(where: { $0.id == inputRemoteDisplayID }) else { return }
+        startingInput = true; inputError = nil
+        inputGeneration += 1; let operation = inputGeneration
+        defer { startingInput = false }
+        do {
+            guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else { throw MacCaptureError.permissionDenied }
+            try await source.request(displayID: display.id, topologyGeneration: inputRemoteTopology, bounds: display.bounds)
+            let timeout = ContinuousClock.now.advanced(by: .seconds(2))
+            while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout { try await Task.sleep(for: .milliseconds(5)) }
+            guard operation == inputGeneration, inputSource === source, source.phase == .granted else { return }
+            try source.begin(anchor: display.bounds.center)
+            guard let deadline = source.captureDeadline else { throw InputControllerError.expired }
+            let capture = MacInputCapture(deadline: deadline) { [weak self] in
+                Task { @MainActor in self?.drainInputCapture() }
+            }
+            if let old = inputCapture { old.stop(); await old.close() }
+            inputCapture = capture
+            try await capture.start()
+            guard operation == inputGeneration, inputSource === source, source.canCapture else { await capture.close(); return }
+            inputStatus = "正在控制对端 · 按 Control+Option+Command+Esc 返回本机"
+        } catch {
+            inputCapture?.stop(); source.release(); recordInput(error)
+        }
+    }
+    func endInputControl() {
+        inputGeneration += 1; inputCapture?.stop()
+        if inputSource?.phase == .requesting { inputSource?.stop() } else { inputSource?.release() }
+        inputStatus = "已停止捕获，正在等待对端释放确认"
+    }
+    private func drainInputCapture() {
+        guard let capture = inputCapture, let source = inputSource else { return }
+        let batch = capture.buffer.drain()
+        if let reason = batch.stopped {
+            if source.canCapture { source.release() }
+            inputStatus = reason == .emergency ? "已返回本机" : "捕获已停止"
+            if ![.localStop, .emergency].contains(reason) { inputError = "系统输入捕获已中断，已停止远端控制。检查输入监控、辅助功能或安全输入状态后重试。" }
+            return
+        }
+        guard source.canCapture else { capture.stop(); return }
+        do {
+            for event in batch.events {
+                switch event {
+                case let .motion(totals): try source.move(dx: totals.dx, dy: totals.dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
+                case let .semantic(event): try source.send(event)
+                }
+            }
+        } catch { capture.stop(); source.stop(); recordInput(error) }
+    }
+    private func stopInput() {
+        inputGeneration += 1; inputMonitor?.cancel(); inputMonitor = nil
+        let capture = inputCapture, target = inputTarget, source = inputSource
+        inputCapture = nil; inputTarget = nil; inputSource = nil
+        capture?.stop(); target?.stop()
+        source?.stop()
+        inputReceiving = false; inputPhase = .idle; inputRemoteDisplays = []; inputRemoteTopology = 0
+        let previous = inputCleanup
+        inputCleanup = Task { await previous?.value; await capture?.close(); await target?.close() }
+    }
+    func checkInputDeniedWithoutCapture() async throws -> Bool {
+        guard CommandLine.arguments.contains("--pairing-ui-check"), let source = inputSource,
+              let display = inputRemoteDisplays.first else { throw InputControllerError.unavailable }
+        try await source.request(displayID: display.id, topologyGeneration: inputRemoteTopology, bounds: display.bounds)
+        let timeout = ContinuousClock.now.advanced(by: .seconds(2))
+        while source.phase == .requesting, ContinuousClock.now < timeout { try await Task.sleep(for: .milliseconds(5)) }
+        return source.phase == .idle && source.denial == .permissionDenied && inputCapture == nil
+    }
+    private func recordInput(_ error: any Error) {
+        diagnosticError = String(String(describing: error).prefix(1_024))
+        if let capture = error as? MacCaptureError {
+            switch capture {
+            case .permissionDenied: inputError = "请在系统设置允许 DeskFuse Native Dev 的辅助功能和输入监控权限，再开始控制。"
+            case .keysHeld: inputError = "请先松开本机所有按键和鼠标按钮，再重新开始控制。"
+            case .secureInput: inputError = "系统正在使用安全输入，暂时无法开始控制。结束安全输入后重试。"
+            default: inputError = "系统输入捕获无法开启，已停止控制。检查权限后重试；仍失败时复制诊断并反馈。"
+            }
+        } else { inputError = "键鼠操作未完成。检查对端允许控制、连接和显示器仍可用；仍失败时复制诊断并反馈。" }
+    }
+    static func openInputPermissions(monitoring: Bool = false) {
+        let pane = monitoring ? "Privacy_ListenEvent" : "Privacy_Accessibility"
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
     func diagnostics() -> String {
         "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
