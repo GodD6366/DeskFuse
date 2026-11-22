@@ -148,3 +148,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 QUIC业务与独立Bulk的当前入口和限制见 [QUIC_BUSINESS_POC.md](QUIC_BUSINESS_POC.md)；全部产品仅构建通过，旧通道echo不代表当前业务已验收。
 
 输入执行回执的协商、采样和测量边界见 [INPUT_RECEIPTS_POC.md](INPUT_RECEIPTS_POC.md)。
+
+同一进程已知端点的有界重连与授权边界见 [RECONNECT_POC.md](RECONNECT_POC.md)。

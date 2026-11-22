@@ -107,13 +107,14 @@ public final class NativeMainNode {
               let record = try await PeerTrustAdministration.list(directory: directory).first(where: { $0.deviceID == peer }) else { throw PairingError.incomplete }
         return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport, tcpFallback: tcpFallback)
     }
-    public func startAccepting(bindHost: NWEndpoint.Host? = nil) async throws -> UInt16 {
+    public func startAccepting(bindHost: NWEndpoint.Host? = nil, port: UInt16? = nil) async throws -> UInt16 {
         guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
+        if port == 0 { throw ControlProtocolError.unexpectedMessage }
         started = true
         publish(.waiting)
         startTimer()
-        if transport == .quic, !tcpFallback { return try await acceptQUIC(bindHost: bindHost) }
-        let port = try await acceptTCP(bindHost: bindHost)
+        if transport == .quic, !tcpFallback { return try await acceptQUIC(bindHost: bindHost, port: port ?? 0) }
+        let port = try await acceptTCP(bindHost: bindHost, port: port)
         guard !isStopped else { throw ControlProtocolError.closed }
         acceptingPort = port
         if tcpFallback, !isStopped, snapshot.phase != .active {
@@ -126,13 +127,14 @@ public final class NativeMainNode {
         guard !isStopped else { throw ControlProtocolError.closed }
         return port
     }
-    private func acceptTCP(bindHost: NWEndpoint.Host?) async throws -> UInt16 {
+    private func acceptTCP(bindHost: NWEndpoint.Host?, port: UInt16?) async throws -> UInt16 {
         return try await withCheckedThrowingContinuation { waiter in
             listening = waiter
             do {
                 let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
-                if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: .any) }
-                let listener = try NWListener(using: parameters)
+                let localPort = port.flatMap(NWEndpoint.Port.init(rawValue:)) ?? .any
+                if let bindHost { parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: localPort) }
+                let listener = try NWListener(using: parameters, on: localPort)
                 if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: Host.current().localizedName ?? "Mac", purpose: .main, intendedPeer: trust.deviceID) }
                 self.listener = listener
                 let admission = admission
