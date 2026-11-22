@@ -46,7 +46,13 @@ case "$ARCH" in
   *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 
-if [[ -z "$OUTPUT" || "$OUTPUT" == "/" ]]; then
+[[ -n "$OUTPUT" ]] || { echo "Empty --out" >&2; exit 2; }
+case "$OUTPUT" in
+  /*) ;;
+  *) OUTPUT="$ROOT/$OUTPUT" ;;
+esac
+OUTPUT="$(/usr/bin/python3 -c 'import os,sys; print(os.path.normpath(os.path.abspath(sys.argv[1])))' "$OUTPUT")"
+if [[ "$OUTPUT" == "/" || -L "$OUTPUT" ]]; then
   echo "Refusing unsafe --out: $OUTPUT" >&2
   exit 2
 fi
@@ -80,9 +86,9 @@ CORE_SOURCES=(
 )
 HELPER_SOURCES=("$ROOT"/native/macos/DeskFuseHIDRecoveryHelper/*.swift)
 
-STAGE="$OUTPUT/.stage"
-rm -rf "$STAGE"
-mkdir -p "$STAGE"
+mkdir -p "$OUTPUT"
+STAGE="$(mktemp -d "$OUTPUT/.stage.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
 
 build_arch() {
   local arch="$1"
@@ -139,12 +145,8 @@ else
 fi
 
 chmod 755 "$STAGE/DeskFuseHIDRecoveryHelper"
-mkdir -p "$OUTPUT"
-/bin/mv "$STAGE/DeskFuseHIDRecoveryHelper" \
-  "$OUTPUT/DeskFuseHIDRecoveryHelper"
-
 built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-cat > "$OUTPUT/DeskFuseHIDRecoveryHelper.build.json" <<EOF
+cat > "$STAGE/DeskFuseHIDRecoveryHelper.build.json" <<EOF
 {
   "architecture": "$ARCH",
   "builtAt": "$built_at",
@@ -154,6 +156,9 @@ cat > "$OUTPUT/DeskFuseHIDRecoveryHelper.build.json" <<EOF
   "packageSwiftUpdated": false
 }
 EOF
+
+/bin/mv "$STAGE/DeskFuseHIDRecoveryHelper" "$OUTPUT/DeskFuseHIDRecoveryHelper"
+/bin/mv "$STAGE/DeskFuseHIDRecoveryHelper.build.json" "$OUTPUT/DeskFuseHIDRecoveryHelper.build.json"
 
 echo "Built: $OUTPUT/DeskFuseHIDRecoveryHelper"
 "$FILE" "$OUTPUT/DeskFuseHIDRecoveryHelper"

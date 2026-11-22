@@ -57,6 +57,75 @@ Divert 写入门禁默认关闭。生产路径没有自动打开门禁的入口�
 - `scripts/build-v2-hid-helper.sh`
   - 只编译，不签名、不安装、不启动、不探测硬件。
   - 独立编译 Core 快照 + helper；输出 `target/v2-hid-helper/`。
+- `native/macos/DeskFuseAppSupport/NativeHIDDivertHelperClient.swift`
+  - App 侧唯一 helper IPC 客户端；只使用既有命令和 JSON 事件，不另造格式。
+  - 有界 stdout 行帧（16 KiB/行、1024 行缓冲）和单一有序 consumer；intent 事件按 wire 顺序交给 MainActor。
+  - 启动时传 `--parent-pid <App pid>`；按 `leaseTimeout / 3` 发送 heartbeat。
+  - `stop()` 只发送 `stop` 并关闭 stdin，等待进程退出和 restore receipt；超时也不先 `terminate`。
+
+## App 接线（2026-11-22）
+
+### 文件与职责
+
+- `DeskFuseApp/MouseHardwareModel.swift`
+  - `readControlTable`：只读读取 `REPROG_CONTROLS_V4`，逐控件读取 reporting；读取失败或状态不干净的控件不可选。
+  - `prepareHelper`：先等待生产 Divert 恢复，再停止 in-process `HIDPPManager`，最后以 `--dev-apply` 启动 helper；只到 `waiting-for-arm`，不写设备。
+  - `armHelper`：单独的显式写入动作；要求 helper 已准备、远端控制仍可送达、profile 与准备时完全一致。
+  - `stopHelper` / `stopAndWait` / `stopInputDiversion`：发送 `stop`、关闭 stdin、等待 helper 退出和 receipt。
+  - `requestRecovery`：先停止 in-process manager，再对残留 manifest 执行一次性 `--recover` 并显示 receipt。
+  - `armManagedDivert(evidence:device:)`：真正可调用的生产 evidence 接入点。参数不是 optional；内部用 `HIDPPDivertWriteGate(evidence:)`，不允许 development gate。
+  - helper intent 只调用 `deliverIntent` 闭包，不直接注入 CGEvent。
+- `DeskFuseApp/MouseHardwareView.swift`
+  - 展示只读控件表、当前 profile/Ack、远端控制就绪状态、helper phase、restore receipt。
+  - 明确标注“按键接管（开发验收）”和显式动作：启动 helper（只读准备）、arm、查询状态、停止并等待恢复；恢复未验证时另有“按 manifest 恢复”。
+  - 生产 evidence 只显示 API 名称和“当前没有已验证证据，因此不提供 UI 按钮”；不伪造入口。
+- `DeskFuseApp/DevicesModel.swift`
+  - `acknowledgedProfile`：只有 `MouseProfileConnection.isAcknowledged(selected)` 为真时才返回 profile。
+  - `deliverIntent`：`NativeInputController.send(.mouseIntent(event))`。该路径内部仍走 `admitMouseIntent`、profile Ack、lease 和可靠序号。
+  - `canDeliverIntents`：`inputSource.canCapture` 为真，即正在 controlling 且 lease 有效。
+  - `source.onChanged` 的 `releasing` / `idle` / `closed`、`endInputControl()`、`stopInput()`、`close()` 都停止 helper；`close()` 显式等待 `stopAndWait()`。
+- `interop/build-native-dev-app.py`
+  - 构建 `DeskFuseHIDRecoveryHelper`，复制到 `Contents/Helpers/`，设置 0755，单独 ad-hoc 签名。
+  - 只构建、复制、签名，不执行 helper。
+
+### 默认状态与独占
+
+- App 初始化只构造 `HIDPPManager` 和 `NativeHIDDivertHelperClient`，不启动 IOKit、不启动 helper、不探测硬件。
+- 只有用户点击“启用设备访问”“读取控件表”“启动 helper（只读准备）”才启动 IO。
+- helper 需要独占设备访问，因此 `prepareHelper` 先停止 manager；如果存在生产 Divert 会话或未验证的生产 manifest，必须先 `restoreDivert` / `--recover` 并回读成功，否则拒绝启动 helper。
+- 开发路径只对应 helper 的 `--dev-apply`，不是 recovery evidence；生产路径只接受真实 `HIDPPRecoveryEvidence`，没有自动构造或默认值。
+
+### 从物理按键到现有可靠输入流
+
+```text
+REPROG_CONTROLS_V4 notification (helper, software ID 0)
+  -> helper stdout {"event":"intent", ...}
+  -> NativeHIDDivertHelperClient (bounded, ordered MainActor consumer)
+  -> MouseIntentEvent
+  -> MouseHardwareModel.deliverIntent
+  -> DevicesModel.deliverMouseIntent
+  -> guard inputSource.canCapture
+  -> NativeInputController.send(.mouseIntent(event))
+  -> admitMouseIntent -> MouseProfileConnection.admitOutgoing (exact Ack)
+  -> sendReliable(sequence, lease)
+```
+
+失败处理：delivery 抛错时记录具体错误并请求 helper `stop`，不继续把后续按键当作已送达；helper 恢复完成前不声称成功。
+
+### 生命周期触发
+
+| 触发 | App 行为 |
+| --- | --- |
+| 用户显式 `stop` | 写 `stop`、关闭 stdin、等待进程退出；只接受 receipt 的 `restored == true` 为恢复成功 |
+| 输入释放 / 失权 / 返回本机 | `source.onChanged(.releasing/.idle/.closed)` 或 `endInputControl()` 调用 `stopInputDiversion()` |
+| 断连 | `stopInput()` 调用 `stopInputDiversion()`，然后关闭输入 owner |
+| 睡眠 / 锁屏 / 会话失活 | `connectionEnvironmentChanged` 调用 `stopInput()`；helper 自己的 `willSleepNotification` 也会优先恢复 |
+| App 退出 | `DevicesModel.close()` 先 `await mouseHardware.stopAndWait()`，再拆 transport |
+| arm 失败 | 客户端从 stderr 识别 `arm failed:`，结束等待并请求 stop；不在同一 helper 上重试 |
+| stop 超时 | 不 `terminate`；保留 helper 进程、lease 和 manifest，返回 `unresponsive`，提示用 `--recover` |
+| helper 被强杀 | lease 留盘；下一次 `--recover` 处理 |
+
+“不能先 kill helper”是客户端的硬约束：所有 stop 路径先发送 `stop`/EOF 并等待退出；客户端在所有模式下都不调用 `terminate`，inspect 超时也只发送 stop/EOF，不靠强杀收尾。
 
 ## 协议字段与证据
 
@@ -197,30 +266,25 @@ target/v2-hid-helper/DeskFuseHIDRecoveryHelper \
 
 这些命令会写设备，必须由用户自己执行；本轮没有运行 helper、IOKit、硬件或权限流程。
 
-## Package.swift 交接
+### App UI 验收步骤（本轮未执行）
 
-本轮没有修改 `native/macos/Package.swift`。父 agent 需要添加：
+1. 打开“设备与配对”窗口，点击“启用设备访问”，读取直连接收器或槽位设备。默认没有任何 IO。
+2. 点击该设备的“读取控件表”，确认只显示 read-only 控件和 reporting；不可接管项不应可勾选。
+3. 在现有鼠标配置中发布当前 profile，等待“对端已确认当前版本”。
+4. 开启并保持远端键鼠控制；底部应显示“远端控制：已就绪”。
+5. 勾选干净的临时 divert 控件，点击“启动 helper（只读准备）”。此时 manager 已停止，helper 只到 `waiting-for-arm`，没有写设备。
+6. 确认后点击“arm（写入 Divert）”。这是本轮唯一的开发写入入口。
+7. 按物理按键，确认事件进入现有可靠输入流；如果 delivery 失败，界面应显示错误并请求恢复。
+8. 点击“停止并等待恢复”，确认 receipt 的 `restored == true` 且逐控件结果可见。
+9. 重新启用设备访问，确认 manager 可以重新读取；退出 App，确认退出等待 restore，不留 helper 子进程。
 
-```swift
-products: [
-    // ...
-    .executable(
-        name: "DeskFuseHIDRecoveryHelper",
-        targets: ["DeskFuseHIDRecoveryHelper"]
-    ),
-]
+## Package.swift 与打包
 
-targets: [
-    // ...
-    .executableTarget(
-        name: "DeskFuseHIDRecoveryHelper",
-        dependencies: ["DeskFuseCore"],
-        path: "DeskFuseHIDRecoveryHelper"
-    ),
-]
-```
+`native/macos/Package.swift` 已由父 agent 添加 `DeskFuseHIDRecoveryHelper` product/target；本轮没有修改该文件。新增 Core/HIDPP 文件会自动进入 `DeskFuseCore`，`NativeHIDDivertHelperClient.swift` 自动进入 `DeskFuseAppSupport`。不需要新增测试 target。
 
-新增 Core/HIDPP 文件会自动进入 `DeskFuseCore`；`HIDPPManager.swift` 的改动自动进入 `DeskFuseAppSupport`。不需要新增测试 target。
+`interop/build-native-dev-app.py` 只构建、复制、签名 helper 到 `Contents/Helpers/DeskFuseHIDRecoveryHelper`，不执行它。
+
+开发时可用 `DESKFUSE_HID_HELPER_PATH=/absolute/path/to/DeskFuseHIDRecoveryHelper` 指向已构建的二进制；打包后的 Dev App 默认使用 `Contents/Helpers/`。
 
 ## 编译证据
 
@@ -246,11 +310,24 @@ scripts/build-v2-hid-helper.sh universal --out /tmp/deskfuse-hid-helper-universa
 
 结果：Core typecheck 通过；AppSupport typecheck 通过；helper 的 arm64 和 universal（x86_64 + arm64）构建均成功，`DeskFuseHIDRecoveryHelper.build.json` 记录 `signed=false`、`installed=false`、`executed=false`、`packageSwiftUpdated=false`。
 
+App 接线后的静态构建：
+
+```sh
+swift build --package-path native/macos --configuration debug \
+  --product DeskFuseNativeApp
+swift build --package-path native/macos --configuration release \
+  --product DeskFuseHIDRecoveryHelper
+swift build --package-path native/macos --configuration debug
+swift build --package-path native/macos --configuration release
+```
+
+结果：Debug/Release 的 App、helper 和全包构建均通过。本轮只做静态编译和 diff 检查，没有运行 App、helper、权限请求或硬件流程。
+
 ## 未验证
 
 - 没有真实设备上的 `getCount`/`getCidInfo`/`getCidReporting` 布局、feature version、通知时序或 rawXY。
 - 没有正常退出、SIGKILL、接收器断连、休眠唤醒、官方驱动冲突下的硬件恢复证据。
-- 没有验证 helper 的 stdin 控制流、lease 竞争、休眠 observer、父进程 PID 检测。
-- 没有 App/UI 集成、权限请求、安装或实机双设备验收。
+- 没有运行 App/UI，因此没有验证 helper stdin 控制流、lease 竞争、休眠 observer、父进程 PID 检测的真实时序。
+- 没有权限请求、安装、签名分发或实机双设备验收。
 - 没有生产 `HIDPPRecoveryEvidence`；生产 gate 仍保持关闭。
 - 没有 gesture delta 注入、persistent divert、raw XY 写入或 remap。

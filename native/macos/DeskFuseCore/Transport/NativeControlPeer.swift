@@ -536,7 +536,10 @@ public final class NativeControlPeer {
                 return
             }
             if retiredDataStreamIDs.contains(id) { return }
-            guard id == controlID else { throw ControlProtocolError.unexpectedStream }
+            // A transport callback can outlive a retired optional stream and
+            // its bounded tombstone cache. Only known live Control/Input IDs
+            // may affect the main session; an unknown readable is stale.
+            guard id == controlID else { return }
             let bytes = try socket.consume(id, maximum: TCPFrame.maximumPayload)
             let bodies = try decoder.append(bytes, now: Self.now)
             peakReassemblyBytes = max(peakReassemblyBytes, decoder.bufferedBytes, bodies.map(\.count).max() ?? 0)

@@ -88,6 +88,7 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputReceiving = false
     @Published private(set) var screenCrossing = false
+    @Published private(set) var usesArbitraryScreenLayout = false
     @Published var remoteScreenSide = ScreenSide.right { didSet { persistScreenLayout() } }
     private var restoringScreenLayout = false
     private var boundaryMonitor: Task<Void, Never>?
@@ -96,6 +97,11 @@ final class DevicesModel: ObservableObject {
     private var boundaryReturn: InputAnchor?
     private var boundaryCooldown: UInt64 = 0
     private var boundaryEnteredAt: UInt64 = 0
+    private var routingLayout: ScreenLayout?
+    private var activeLayoutDisplay: ScreenLayoutDisplayKey?
+    private var layoutCaptureScale = InputAnchor(x: 1, y: 1)
+    private var layoutController: ScreenLayoutWindowController?
+    private var layoutLoad: Task<Void, Never>?
     @Published private(set) var inputPhase: InputControllerPhase = .idle
     @Published private(set) var inputStatus = ""
     @Published private(set) var inputError: String?
@@ -105,6 +111,11 @@ final class DevicesModel: ObservableObject {
     private var mouseForeground: MouseForegroundObserver?
     private var workflowSync: WorkflowSyncConnection?
     @Published private(set) var workflowSyncStatus = ""
+    private var remoteWorkflows: NativeWorkflowRemoteConnection?
+    @Published private(set) var remoteWorkflowSnapshot: NativeWorkflowRemoteConnection.Snapshot?
+    @Published var remoteWorkflowRuleID = ""
+    @Published private(set) var remoteWorkflowBusy = false
+    @Published private(set) var remoteWorkflowStatus = ""
     private var audio: NativeAudioConnection?
     private var audioOpening: Task<Void, Never>?
     private var audioCleanup: Task<Void, Never>?
@@ -162,8 +173,27 @@ final class DevicesModel: ObservableObject {
         mouseProfilesModel = MouseProfilesModel(directory: directory.appendingPathComponent("MouseProfiles", isDirectory: true))
         self.directory = directory; self.ephemeral = ephemeral; self.runtime = runtime
         selectedNetworkInterface = runtime?.preferences.networkInterfaceName ?? ""
+        mouseHardware.acknowledgedProfile = { [weak self] in
+            guard let self,
+                  let connection = self.mouseProfiles,
+                  !connection.isStopped,
+                  let selected = self.mouseProfilesModel.selected,
+                  connection.isAcknowledged(selected)
+            else { return nil }
+            return selected
+        }
+        mouseHardware.deliverIntent = { [weak self] event in
+            guard let self else { throw InputControllerError.unavailable }
+            try self.deliverMouseIntent(event)
+        }
+        mouseHardware.canDeliverIntents = { [weak self] in
+            self?.inputCanDeliverMouseIntent == true
+        }
     }
     var inputAvailable: Bool { mainActive && inputTarget != nil && inputSource?.isStopped == false }
+    var inputCanDeliverMouseIntent: Bool {
+        mainActive && inputTarget != nil && inputSource?.canCapture == true
+    }
     var inputControlling: Bool { inputPhase == .controlling || inputPhase == .requesting || inputPhase == .granted || inputPhase == .releasing }
     var clipboardAvailable: Bool { mainActive && clipboard?.isStopped == false }
     @concurrent private static func loadIdentity(ephemeral: Bool) async throws -> sending NativeIdentity {
@@ -431,7 +461,7 @@ final class DevicesModel: ObservableObject {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts, .mouseProfiles]
-            if runtime?.workflows != nil { capabilities.insert(.workflows) }
+            if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)
             let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let selectedMode = mode ?? mainTransport
@@ -463,6 +493,7 @@ final class DevicesModel: ObservableObject {
                     do {
                         try self.attachInput(to: opened)
                         try self.attachWorkflowSync(to: opened)
+                        self.attachRemoteWorkflows(to: opened)
                         self.attachAudio(to: opened)
                     } catch { self.recordInput(error); opened.close(reason: "business-setup-failed:\(error)") }
                 }
@@ -552,7 +583,7 @@ final class DevicesModel: ObservableObject {
     func close() async {
         connectionEnvironment?.stop(); connectionEnvironment = nil
         connectionBlocks.removeAll()
-        mouseHardware.stop()
+        await mouseHardware.stopAndWait()
         stopDiscovery()
         interfaceInventory.stop()
         stopping = true; generation += 1; node?.stop()
@@ -905,6 +936,147 @@ final class DevicesModel: ObservableObject {
             }
         }
     }
+    /// Remote workflow trigger stays off until a person allows it for this
+    /// connection. The grant is bound to the authenticated peer, session and
+    /// generation, and is revoked when the connection closes.
+    private func attachRemoteWorkflows(to opened: NativeMainNode) {
+        guard remoteWorkflows == nil, opened.workflowRemoteAvailable else { return }
+        guard let runtime else { return }
+        do {
+            let connection = try NativeWorkflowRemoteConnection(
+                main: opened,
+                resultsDirectory: runtime.directory.appendingPathComponent(
+                    "Workflows/RemoteResults",
+                    isDirectory: true
+                ),
+                controller: { [weak self] in self?.runtime?.automationController },
+                manualRunActive: { [weak self] in
+                    self?.runtime?.manualWorkflowRunActive ?? false
+                }
+            )
+            remoteWorkflows = connection
+            remoteWorkflowSnapshot = connection.snapshot
+            remoteWorkflowStatus = ""
+            connection.onSnapshot = { [weak self, weak connection] snapshot in
+                guard let self, self.remoteWorkflows === connection else { return }
+                self.remoteWorkflowSnapshot = snapshot
+                if let error = snapshot.error, !error.isEmpty {
+                    self.remoteWorkflowStatus = error
+                } else if let status = Self.remoteWorkflowSenderStatus(snapshot.sender) {
+                    self.remoteWorkflowStatus = status
+                }
+                if !snapshot.remoteRules.contains(where: { $0.id == self.remoteWorkflowRuleID }) {
+                    self.remoteWorkflowRuleID = snapshot.remoteRules.first?.id ?? ""
+                }
+            }
+            Task { [weak connection] in
+                guard let connection else { return }
+                await connection.start()
+            }
+        } catch {
+            remoteWorkflowStatus = "远端工作流不可用：\(String(describing: error))"
+        }
+    }
+
+    var remoteWorkflowAvailable: Bool { main?.workflowRemoteAvailable == true }
+    var remoteWorkflowEnabled: Bool { remoteWorkflowSnapshot?.receivingEnabled == true }
+    var remoteWorkflowRules: [WorkflowRemoteRuleDescriptor] {
+        remoteWorkflowSnapshot?.remoteRules ?? []
+    }
+    var remoteWorkflowLocalRules: [WorkflowRemoteRuleDescriptor] {
+        remoteWorkflowSnapshot?.localGrantedRules ?? []
+    }
+    var remoteWorkflowLocalResultFiles: [URL] {
+        remoteWorkflowSnapshot?.localResultFiles ?? []
+    }
+    var remoteWorkflowResult: WorkflowRemoteResult? { remoteWorkflowSnapshot?.lastResult }
+
+    private static func remoteWorkflowSenderStatus(
+        _ state: NativeWorkflowRemoteSender.State
+    ) -> String? {
+        switch state {
+        case .idle:
+            return nil
+        case .sending:
+            return "已发送触发请求，等待对端确认。"
+        case let .unknown(_, detail):
+            return "对端未在 3 秒内确认准入：\(detail)。结果未知，不会自动重试。"
+        case .accepted:
+            return "对端已接受，正在执行。"
+        case .cancelling:
+            return "已请求取消，等待对端确认。"
+        case .result:
+            return "已收到对端结果。"
+        case .cancelled:
+            return "对端已取消这次运行。"
+        case let .failed(_, code, detail):
+            return "对端未执行：\(detail)（\(String(describing: code))）"
+        case let .unavailable(message):
+            return message
+        }
+    }
+
+    func setRemoteWorkflowEnabled(_ enabled: Bool) async {
+        guard let connection = remoteWorkflows, !remoteWorkflowBusy else { return }
+        remoteWorkflowBusy = true
+        defer { remoteWorkflowBusy = false }
+        do {
+            try await connection.setReceivingEnabled(enabled)
+            remoteWorkflowStatus = enabled
+                ? "已允许这台设备触发本机 \(connection.snapshot.localGrantedRules.count) 条规则；断开后自动撤销。"
+                : "已撤销这台设备的远端触发授权。"
+        } catch NativeWorkflowRemoteAuthorization.AuthorizationError.noEnabledRules {
+            remoteWorkflowStatus = "本机没有已启用的“远端授权”规则。请先在工作流自动化里创建并启用。"
+        } catch {
+            remoteWorkflowStatus = "远端授权未生效：\(String(describing: error))"
+        }
+    }
+
+    func triggerRemoteWorkflow() async {
+        guard let connection = remoteWorkflows, !remoteWorkflowBusy, !remoteWorkflowRuleID.isEmpty else {
+            return
+        }
+        guard connection.trigger(ruleID: remoteWorkflowRuleID) else {
+            remoteWorkflowStatus = "已有请求在等待结果，或当前连接不支持远端工作流。"
+            return
+        }
+        remoteWorkflowStatus = "已发送触发请求，等待对端确认。"
+    }
+
+    func cancelRemoteWorkflow() {
+        remoteWorkflows?.cancelOutgoing()
+        remoteWorkflowStatus = "已请求取消；等待对端确认。"
+    }
+
+    /// Sends the durable result files produced by a remote-triggered run on
+    /// this Mac. This is an explicit transfer action; nothing is uploaded
+    /// implicitly.
+    func shareRemoteWorkflowResultFiles() async {
+        guard let files = remoteWorkflows?.shareableResultFiles(), !files.isEmpty else {
+            remoteWorkflowStatus = "本机没有可发送的结果文件。"
+            return
+        }
+        guard let transfer, !transfer.isStopped else {
+            remoteWorkflowStatus = "文件传输通道尚未就绪，请重连后再发送。"
+            return
+        }
+        do {
+            try await transfer.share(files)
+            remoteWorkflowStatus = "已把结果文件加入文件传输，等待对端下载。"
+        } catch {
+            remoteWorkflowStatus = "结果文件未能发送：\(String(describing: error))"
+        }
+    }
+
+    private func stopRemoteWorkflows() {
+        remoteWorkflows?.close()
+        remoteWorkflows = nil
+        remoteWorkflowSnapshot = nil
+        remoteWorkflowRuleID = ""
+        remoteWorkflowStatus = ""
+        remoteWorkflowBusy = false
+    }
+
     private func attachAudio(to opened: NativeMainNode) {
         guard audio == nil, audioOpening == nil, opened.audioAvailable else { return }
         audioOpening = Task { [weak self, weak opened] in
@@ -1010,6 +1182,7 @@ final class DevicesModel: ObservableObject {
                     self.inputRemoteDisplayID = displays.contains(where: { $0.id == saved.remoteDisplayID }) ? saved.remoteDisplayID : displays.first?.id ?? ""
                 } else { self.inputRemoteDisplayID = displays.first?.id ?? "" }
                 self.restoringScreenLayout = false
+                self.loadScreenLayout()
             case .request:
                 // Receiving permission is mutually exclusive with source mode.
                 // A simultaneous peer request is denied by the bounded target
@@ -1024,6 +1197,12 @@ final class DevicesModel: ObservableObject {
         source.onChanged = { [weak self, weak source] in
             guard let self, self.inputSource === source, let source else { return }
             self.inputPhase = source.phase
+            switch source.phase {
+            case .releasing, .idle, .closed:
+                self.mouseHardware.stopInputDiversion()
+            case .requesting, .granted, .controlling:
+                break
+            }
             switch source.phase {
             case .requesting: self.inputStatus = "正在请求对端允许控制…"
             case .granted: self.inputStatus = "对端已授予控制，正在准备本机捕获…"
@@ -1073,6 +1252,59 @@ final class DevicesModel: ObservableObject {
     private func persistScreenLayout() {
         guard !restoringScreenLayout, let peer = mainSnapshot?.peer, !inputLocalDisplayID.isEmpty, !inputRemoteDisplayID.isEmpty else { return }
         runtime?.saveScreenLayout(peer: peer, layout: PeerScreenLayout(localDisplayID: inputLocalDisplayID, remoteDisplayID: inputRemoteDisplayID, side: remoteScreenSide))
+        if !inputControlling, !startingInput, activeLayoutDisplay == nil, activeBoundary == nil {
+            loadScreenLayout()
+        }
+    }
+    private var arbitraryLayoutStore: ScreenLayoutStore {
+        NativeScreenLayout.store(directory: directory.appendingPathComponent("ScreenLayouts", isDirectory: true))
+    }
+    private func loadScreenLayout(present: Bool = false) {
+        layoutLoad?.cancel()
+        guard let opened = main, opened.isActive, let peer = mainSnapshot?.peer else { return }
+        let topology = inputRemoteTopology
+        let store = arbitraryLayoutStore
+        layoutLoad = Task { [weak self, weak opened] in
+            do {
+                let saved = try await store.load()
+                guard !Task.isCancelled, let self, let opened, self.main === opened,
+                      self.inputRemoteTopology == topology else { return }
+                let layout = try NativeScreenLayout.compose(
+                    localDevice: opened.localDeviceID, localDisplays: self.inputLocalDisplays,
+                    peerDevice: peer, peerDisplays: self.inputRemoteDisplays,
+                    saved: saved, legacy: self.runtime?.preferences.screenLayouts[peer.fingerprint]
+                )
+                self.routingLayout = layout
+                self.usesArbitraryScreenLayout = saved != nil
+                if present {
+                    self.setScreenCrossing(false)
+                    let controller = ScreenLayoutWindowController(store: store, layout: layout)
+                    controller.model.didSave = { [weak self, weak opened] saved in
+                        guard let self, self.main === opened,
+                              self.inputRemoteTopology == topology else { return }
+                        self.routingLayout = saved
+                        self.usesArbitraryScreenLayout = true
+                        self.activeLayoutDisplay = nil
+                        self.boundaryPoint = nil
+                    }
+                    self.layoutController?.close()
+                    self.layoutController = controller
+                    controller.present()
+                }
+            } catch {
+                guard !Task.isCancelled, let self, self.main === opened else { return }
+                self.routingLayout = nil
+                self.setScreenCrossing(false)
+                self.inputError = NativeScreenLayout.message(for: error)
+            }
+        }
+    }
+    func showScreenLayout() { loadScreenLayout(present: true) }
+    private func unavailableLayoutDisplays(_ layout: ScreenLayout) -> Set<ScreenLayoutDisplayKey> {
+        let available = Set(inputRemoteDisplays.map(\.id))
+        return Set(layout.remoteDisplays.filter {
+            $0.deviceFingerprint != mainSnapshot?.peer.fingerprint || !available.contains($0.key.displayID)
+        }.map(\.key))
     }
     func setScreenCrossing(_ enabled: Bool) {
         if enabled {
@@ -1085,7 +1317,7 @@ final class DevicesModel: ObservableObject {
             do { try reserveInputStack() } catch { recordInput(error); return }
         }
         screenCrossing = enabled; boundaryPoint = nil
-        if !enabled, activeBoundary != nil { endInputControl() }
+        if !enabled, activeBoundary != nil || activeLayoutDisplay != nil { endInputControl() }
     }
     private func startBoundaryMonitor() {
         boundaryMonitor?.cancel()
@@ -1103,12 +1335,29 @@ final class DevicesModel: ObservableObject {
                       let remote = self.inputRemoteDisplays.first(where: { $0.id == self.inputRemoteDisplayID }) else { continue }
                 let current = InputAnchor(x: location.x, y: location.y), previous = self.boundaryPoint
                 self.boundaryPoint = current
+                if let layout = self.routingLayout {
+                    guard let previous, let localDisplay = layout.localDisplay(containing: current),
+                          case let .cross(crossing) = layout.decision(
+                            active: localDisplay.key, previous: previous, current: current,
+                            pointerIsClamped: true, unavailable: self.unavailableLayoutDisplays(layout)
+                          ), crossing.intent == .enterRemote,
+                          crossing.target.deviceFingerprint == self.mainSnapshot?.peer.fingerprint,
+                          !MacHIDKeyMap.usageToVirtualKey.values.contains(where: { $0 != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: $0) }),
+                          !(0..<32).contains(where: { CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!) }) else { continue }
+                    self.activeLayoutDisplay = crossing.target.key
+                    self.layoutCaptureScale = InputAnchor(x: localDisplay.scaleX, y: localDisplay.scaleY)
+                    self.inputRemoteDisplayID = crossing.target.key.displayID
+                    self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
+                    await self.beginInputControl(entry: crossing.entry)
+                    if !self.inputControlling { self.activeLayoutDisplay = nil }
+                    continue
+                }
                 let boundary = ScreenBoundary(local: local.bounds, remote: remote.bounds, side: self.remoteScreenSide)
                 let others = self.inputLocalDisplays.filter { $0.id != local.id }.map(\.bounds)
                 guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others) else { continue }
                 // Initial crossing while a physical key/button is down would
                 // split its release across machines. Wait for a clean entry.
-                guard !MacHIDKeyMap.usageToVirtualKey.values.contains(where: { CGEventSource.keyState(.hidSystemState, key: $0) }),
+                guard !MacHIDKeyMap.usageToVirtualKey.values.contains(where: { $0 != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: $0) }),
                       !(0..<32).contains(where: { CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!) }) else { continue }
                 self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
                 await self.beginInputControl(entry: boundary.remoteEntry(from: current), boundary: boundary)
@@ -1117,6 +1366,7 @@ final class DevicesModel: ObservableObject {
     }
     private func completeBoundaryReturn() {
         activeBoundary = nil
+        activeLayoutDisplay = nil
         guard let point = boundaryReturn else { return }
         boundaryReturn = nil
         let operation = inputGeneration, capture = inputCapture
@@ -1167,6 +1417,7 @@ final class DevicesModel: ObservableObject {
         }
     }
     func endInputControl() {
+        mouseHardware.stopInputDiversion()
         inputGeneration += 1; inputCapture?.stop()
         if inputSource?.phase == .requesting { inputSource?.stop() } else { inputSource?.release() }
         inputStatus = "已停止捕获，正在等待对端释放确认"
@@ -1185,13 +1436,33 @@ final class DevicesModel: ObservableObject {
             for event in batch.events {
                 switch event {
                 case let .motion(totals):
+                    let activeDisplay = activeLayoutDisplay.flatMap { routingLayout?.display($0) }
+                    let dx = totals.dx * (activeDisplay.map { layoutCaptureScale.x / $0.scaleX } ?? 1)
+                    let dy = totals.dy * (activeDisplay.map { layoutCaptureScale.y / $0.scaleY } ?? 1)
+                    if let layout = routingLayout, let active = activeLayoutDisplay,
+                       !source.hasHeldControls, NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
+                       case let .cross(crossing) = layout.decision(
+                        active: active, previous: source.currentAnchor,
+                        current: InputAnchor(x: source.currentAnchor.x + dx, y: source.currentAnchor.y + dy),
+                        pointerIsClamped: false, unavailable: unavailableLayoutDisplays(layout)
+                       ) {
+                        if crossing.intent == .returnLocal {
+                            boundaryReturn = crossing.entry
+                            endInputControl(); return
+                        }
+                        if crossing.intent == .switchRemote,
+                           crossing.target.deviceFingerprint == mainSnapshot?.peer.fingerprint {
+                            switchRemoteDisplay(crossing)
+                            return
+                        }
+                    }
                     if let boundary = activeBoundary, !source.hasHeldControls,
                        NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
-                       boundary.shouldReturn(anchor: source.currentAnchor, dx: totals.dx, dy: totals.dy) {
+                       boundary.shouldReturn(anchor: source.currentAnchor, dx: dx, dy: dy) {
                         boundaryReturn = boundary.localReturn(from: source.currentAnchor)
                         endInputControl(); return
                     }
-                    try source.move(dx: totals.dx, dy: totals.dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
+                    try source.move(dx: dx, dy: dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
                 case let .semantic(event): try source.send(event)
                 }
             }
@@ -1200,14 +1471,37 @@ final class DevicesModel: ObservableObject {
     private func reserveInputStack() throws {
         if inputStackLease == nil { inputStackLease = try NativeInputStackLease() }
     }
+    private func switchRemoteDisplay(_ crossing: ScreenLayoutCrossing) {
+        endInputControl()
+        let operation = inputGeneration
+        Task { [weak self] in
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while let self, self.inputGeneration == operation,
+                  self.inputSource?.phase == .releasing, ContinuousClock.now < deadline {
+                do { try await Task.sleep(for: .milliseconds(5)) } catch { return }
+            }
+            guard let self, self.inputGeneration == operation, self.screenCrossing,
+                  self.inputSource?.phase == .idle else { return }
+            self.activeLayoutDisplay = crossing.target.key
+            self.inputRemoteDisplayID = crossing.target.key.displayID
+            await self.beginInputControl(entry: crossing.entry)
+            if !self.inputControlling { self.activeLayoutDisplay = nil }
+        }
+    }
     private func stopInput() {
+        mouseHardware.stopInputDiversion()
         stopAudioConnection()
         workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
+        stopRemoteWorkflows()
         mouseForeground?.close(); mouseForeground = nil
         mouseProfilesModel.attach(nil)
         mouseProfiles?.close(); mouseProfiles = nil
         inputGeneration += 1; inputMonitor?.cancel(); inputMonitor = nil
         boundaryMonitor?.cancel(); boundaryMonitor = nil; screenCrossing = false
+        layoutLoad?.cancel(); layoutLoad = nil
+        layoutController?.close(); layoutController = nil
+        routingLayout = nil; activeLayoutDisplay = nil
+        usesArbitraryScreenLayout = false
         activeBoundary = nil; boundaryReturn = nil; boundaryPoint = nil
         let capture = inputCapture, target = inputTarget, source = inputSource
         let stackLease = inputStackLease; inputStackLease = nil
@@ -1218,8 +1512,21 @@ final class DevicesModel: ObservableObject {
         let previous = inputCleanup
         inputCleanup = Task {
             await previous?.value; await capture?.close(); await target?.close()
+            await mouseHardware.stopAndWait()
+            // A stop timeout is not proof that the hardware owner exited.
+            // Keep the v1 input exclusion lock and reconnect barrier until it
+            // really exits; never allow another input stack into this window.
+            while mouseHardware.helperRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
             stackLease?.close()
         }
+    }
+    private func deliverMouseIntent(_ event: MouseIntentEvent) throws {
+        guard inputCanDeliverMouseIntent, let source = inputSource else {
+            throw InputControllerError.unavailable
+        }
+        try source.send(.mouseIntent(event))
     }
     func checkInputDeniedWithoutCapture() async throws -> Bool {
         guard CommandLine.arguments.contains("--pairing-ui-check"), let source = inputSource,
