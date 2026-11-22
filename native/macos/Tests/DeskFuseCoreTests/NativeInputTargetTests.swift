@@ -5,7 +5,7 @@ import Testing
 @testable import DeskFuseCore
 
 private final class TargetSinkLog: Sendable {
-    struct State { var held: Set<InputControl> = []; var presses = 0; var releases = 0; var emergency = 0 }
+    struct State { var held: Set<InputControl> = []; var presses = 0; var releases = 0; var emergency = 0; var motion = MotionTotals.zero }
     let value = Mutex(State())
     let releaseGate = DispatchSemaphore(value: 0)
     let blockRelease: Bool
@@ -28,6 +28,8 @@ private final class TargetSink: InputBatchSink {
             case let .semantic(.release(control)):
                 if log.blockRelease { _ = log.releaseGate.wait(timeout: .now() + .seconds(2)) }
                 log.value.withLock { $0.held.remove(control); $0.releases += 1 }
+            case let .motion(totals):
+                log.value.withLock { $0.motion.dx += totals.dx; $0.motion.dy += totals.dy; $0.motion.scrollX += totals.scrollX; $0.motion.scrollY += totals.scrollY }
             default: break
             }
         }
@@ -285,6 +287,27 @@ struct NativeInputTargetTests {
         try await f.wait { target.isStopped }
         await target.close()
         #expect(log.value.withLock { $0.held.isEmpty && $0.releases == 1 })
+    }
+
+    @Test func reliableSnapshotSettlesFinalMotionEvenWhenLastMotionDeliveryIsDropped() async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(); defer { client.close(); server.close() }
+        let log = TargetSinkLog(), target = try f.target(server, log: log), source = try NativeInputController(main: client)
+        client.onInputLease = { try source.receive($0) }; client.onClosed = { _ in source.stop() }
+        var snapshots = 0
+        server.onInputEnvelope = { envelope in
+            if envelope.channel == .motion { return } // Simulate complete final Motion loss at application admission.
+            if let lease = target.lease, case .reliable(.snapshot, _) = try envelope.decode(authorized: lease).payload { snapshots += 1 }
+            try target.receive(envelope)
+        }
+        try target.setAllowed(true); try await source.request(displayID: "test-display", topologyGeneration: 1)
+        try await f.wait { source.phase == .granted && client.inputChannelsReady && server.inputChannelsReady }
+        try source.begin(anchor: .init(x: 0, y: 0)); try source.move(dx: 17, dy: -3, scrollX: 0.5, scrollY: 1.25)
+        try await f.wait { snapshots >= 1 && log.value.withLock { $0.motion == .init(dx: 17, dy: -3, scrollX: 0.5, scrollY: 1.25) } }
+        #expect(source.captureDeadline != nil && source.canCapture)
+        source.release(); try await f.wait { source.phase == .idle }
+        #expect(source.captureDeadline == nil)
+        await target.close(); source.stop()
     }
 
 }
