@@ -90,6 +90,7 @@ public actor NativeWorkflowSession {
     private let catalogStore: WorkflowCatalogStore
     private let bindingStore: WorkflowShortcutBindingStore
     private let executor: WorkflowExecutor
+    private let clipboardClient: ClipboardCaptureWorkerClient
     private var catalog: WorkflowCatalog
     private var activeRun: ActiveRun?
     private var runTail: Task<Void, Never>?
@@ -103,17 +104,25 @@ public actor NativeWorkflowSession {
         catalogStore: WorkflowCatalogStore,
         bindingStore: WorkflowShortcutBindingStore,
         executor: WorkflowExecutor,
+        clipboardClient: ClipboardCaptureWorkerClient,
         catalog: WorkflowCatalog
     ) {
         self.directory = directory
         self.catalogStore = catalogStore
         self.bindingStore = bindingStore
         self.executor = executor
+        self.clipboardClient = clipboardClient
         self.catalog = catalog
     }
 
     @concurrent
-    public static func open(directory: URL, localDeviceID: String) async throws -> NativeWorkflowSession {
+    public static func open(
+        directory: URL,
+        localDeviceID: String,
+        clipboardWorkerExecutable: URL = ClipboardCaptureWorkerClient.resolveExecutable(
+            near: OCRWorkerClient.bundledExecutable
+        )
+    ) async throws -> NativeWorkflowSession {
         let catalogStore = try WorkflowCatalogStore(
             directory: directory.appendingPathComponent("Catalog", isDirectory: true),
             localDeviceID: localDeviceID
@@ -131,6 +140,7 @@ public actor NativeWorkflowSession {
             catalogStore: catalogStore,
             bindingStore: bindingStore,
             executor: executor,
+            clipboardClient: ClipboardCaptureWorkerClient(executable: clipboardWorkerExecutable),
             catalog: catalog
         )
     }
@@ -238,11 +248,10 @@ public actor NativeWorkflowSession {
         protecting urls: [URL] = []
     ) async throws -> [NativeWorkflowRetainedResult] {
         try ensureOpen()
-        let boardURLs = await MainActor.run {
-            NativeWorkflowResultRetention.pasteboardFileURLs(
-                from: NSPasteboard.general
-            )
-        }
+        let boardURLs = try await NativeWorkflowResultRetention.pasteboardFileURLs(
+            pasteboardName: NSPasteboard.general.name.rawValue,
+            client: clipboardClient
+        )
         try ensureOpen()
         return try await NativeWorkflowResultRetention.inventory(
             baseDirectory: Self.resultsDirectory(under: directory),
@@ -257,11 +266,10 @@ public actor NativeWorkflowSession {
         protecting urls: [URL] = []
     ) async throws -> NativeWorkflowRetentionReport {
         try ensureOpen()
-        let boardURLs = await MainActor.run {
-            NativeWorkflowResultRetention.pasteboardFileURLs(
-                from: NSPasteboard.general
-            )
-        }
+        let boardURLs = try await NativeWorkflowResultRetention.pasteboardFileURLs(
+            pasteboardName: NSPasteboard.general.name.rawValue,
+            client: clipboardClient
+        )
         try ensureOpen()
         return try await NativeWorkflowResultRetention.remove(
             ids: ids,
@@ -347,6 +355,7 @@ public actor NativeWorkflowSession {
         if let catalogTail { _ = await catalogTail.result }
         await catalogStore.close()
         bindingStore.close()
+        await clipboardClient.close()
     }
 
     private func ensureOpen() throws {

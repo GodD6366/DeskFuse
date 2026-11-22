@@ -51,14 +51,21 @@ public enum NativeWorkflowResultRetention {
         baseDirectory.appendingPathComponent(directoryName, isDirectory: true)
     }
 
-    @MainActor
+    /// Reads the current file URL list through the disposable clipboard
+    /// worker. Failures are propagated: an unread clipboard must never be
+    /// mistaken for "no protected URL" during inventory or removal.
     public static func pasteboardFileURLs(
-        from pasteboard: NSPasteboard
-    ) -> [URL] {
-        (pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL]) ?? []
+        pasteboardName: String,
+        client: ClipboardCaptureWorkerClient
+    ) async throws -> [URL] {
+        let snapshot = try await client.readFileReferences(name: pasteboardName)
+        let generation = await MainActor.run {
+            NSPasteboard(name: .init(pasteboardName)).changeCount
+        }
+        guard snapshot.generation == generation else {
+            throw ClipboardCaptureError.changedDuringRead
+        }
+        return snapshot.fileURLs
     }
 
     @concurrent

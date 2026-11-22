@@ -33,7 +33,7 @@ final class AppRuntime: ObservableObject {
     private var historyMaintenance: Task<Void, Never>?
     private(set) var session: HistorySession?
     private(set) var transfers: TransferLibrary?
-    private static let fileMarker = NSPasteboard.PasteboardType("cc.godd.deskfuse.files")
+    private static let fileMarker = NSPasteboard.PasteboardType(ClipboardCaptureWire.fileReferenceType)
     private struct FileReference: Codable, Hashable { let transferID: UUID; let token: UUID }
     private var fileReference: FileReference?
     private var fileGeneration: Int?
@@ -41,6 +41,7 @@ final class AppRuntime: ObservableObject {
     let directory: URL
     let board: NSPasteboard
     private let ephemeral: Bool
+    private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
     private var startupTask: Task<Void, Never>?
     private var stopping = false
@@ -73,6 +74,11 @@ final class AppRuntime: ObservableObject {
         self.board = board
         self.ephemeral = ephemeral
         preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
+        clipboardReader = ClipboardCaptureWorkerClient(
+            executable: ClipboardCaptureWorkerClient.resolveExecutable(
+                near: OCRWorkerClient.bundledExecutable
+            )
+        )
     }
     func start() {
         guard !opening, !isReady, !stopping else { return }
@@ -90,13 +96,30 @@ final class AppRuntime: ObservableObject {
                 let library = try await TransferLibrary.open(directory: directory.appendingPathComponent("Transfers"), quotaBytes: preferences.transferPayloadBytes)
                 transfers = library
                 localWorkflowFingerprint = source.fingerprint
-                let reference = board.data(forType: Self.fileMarker).flatMap { try? JSONDecoder().decode(FileReference.self, from: $0) }
-                let keep = try await library.receiver.reconcileMaterializations(transferID: reference?.transferID, protection: reference?.token)
-                if keep { fileReference = reference; fileGeneration = board.changeCount }
-                let marker = board.data(forType: NativeClipboardPublication.originType).flatMap { String(data: $0, encoding: .utf8) }?.split(separator: ":") ?? []
-                let currentOffer = marker.count == 4 && marker[0] == "v2" && marker[1] == source.fingerprint ? UUID(uuidString: String(marker[2])) : nil
-                currentProtection = try await opened.reconcileCurrent(offerID: currentOffer)
-                ownedGeneration = currentProtection == nil ? nil : board.changeCount
+                // Marker reads run in the disposable helper. A timeout, an
+                // unknown reply or a generation change skips reconciliation:
+                // no materialization or protection token is released on a
+                // guess, so published files survive until a later startup.
+                let markers: ClipboardMarkerSnapshot?
+                do {
+                    markers = try await clipboardReader.readMarkers(name: board.name.rawValue)
+                } catch {
+                    recordFailure(error)
+                    markers = nil
+                }
+                if let markers, board.changeCount == markers.generation {
+                    let reference = markers.values[Self.fileMarker.rawValue].flatMap { try? JSONDecoder().decode(FileReference.self, from: $0) }
+                    let keep = try await library.receiver.reconcileMaterializations(transferID: reference?.transferID, protection: reference?.token)
+                    if keep { fileReference = reference; fileGeneration = markers.generation }
+                    let marker = markers.values[NativeClipboardPublication.originType.rawValue]
+                        .flatMap { String(data: $0, encoding: .utf8) }?
+                        .split(separator: ":") ?? []
+                    let currentOffer = marker.count == 4 && marker[0] == "v2" && marker[1] == source.fingerprint ? UUID(uuidString: String(marker[2])) : nil
+                    currentProtection = try await opened.reconcileCurrent(offerID: currentOffer)
+                    ownedGeneration = currentProtection == nil ? nil : markers.generation
+                } else if markers != nil {
+                    recordFailure(ClipboardCaptureError.changedDuringRead)
+                }
                 isReady = true
                 if !stopping { monitorOwnership(); startHistoryMaintenance() }
                 await openWorkflows(deviceID: source.fingerprint)
@@ -285,13 +308,31 @@ final class AppRuntime: ObservableObject {
             fileReference = next; fileGeneration = board.changeCount
             publication?.cancel(); publication = nil; publishedHistoryID = nil
         } catch {
+            let publicationError = error
             // A partial AppKit publication can already expose a URL. Retain its
             // token if our marker is present; otherwise release it explicitly.
-            if board.data(forType: Self.fileMarker) == (try? JSONEncoder().encode(next)) {
+            let expected = try? JSONEncoder().encode(next)
+            var observed: Data?
+            do {
+                let snapshot = try await clipboardReader.readMarkers(
+                    name: board.name.rawValue
+                )
+                guard snapshot.generation == board.changeCount else {
+                    throw ClipboardCaptureError.changedDuringRead
+                }
+                observed = snapshot.values[Self.fileMarker.rawValue]
+            } catch {
+                // Publication outcome is unknown. Keep the token instead of
+                // releasing files that may already be visible to another app.
+                if let old = fileReference { retiredFiles.insert(old) }
+                fileReference = next; fileGeneration = board.changeCount
+                throw publicationError
+            }
+            if observed == expected {
                 if let old = fileReference { retiredFiles.insert(old) }
                 fileReference = next; fileGeneration = board.changeCount
             } else { try? await transfers.receiver.releaseMaterialization(transferID: next.transferID, protection: next.token) }
-            throw error
+            throw publicationError
         }
     }
     func copyRecognizedText(_ text: String) throws {
@@ -407,20 +448,25 @@ final class AppRuntime: ObservableObject {
                 textFile: staged.textFile
             )
         } catch {
-            let exposed = (board.readObjects(
-                forClasses: [NSURL.self],
-                options: [.urlReadingFileURLsOnly: true]
-            ) as? [URL]) ?? []
-            let stagedPaths = Set(
-                staged.files.map { $0.url.standardizedFileURL.path.lowercased() }
-            )
-            let referencesStaged = exposed.contains {
-                stagedPaths.contains($0.standardizedFileURL.path.lowercased())
+            let publicationError = error
+            // Only delete staged results when a verified, bounded file URL
+            // read proves nothing on the pasteboard references them. Timeout,
+            // unknown reply or a generation change keeps the directory.
+            if let snapshot = try? await clipboardReader.readFileReferences(
+                name: board.name.rawValue
+            ), snapshot.generation == board.changeCount {
+                let exposed = snapshot.fileURLs
+                let stagedPaths = Set(
+                    staged.files.map { $0.url.standardizedFileURL.path.lowercased() }
+                )
+                let referencesStaged = exposed.contains {
+                    stagedPaths.contains($0.standardizedFileURL.path.lowercased())
+                }
+                if !referencesStaged {
+                    staged.remove()
+                }
             }
-            if !referencesStaged {
-                staged.remove()
-            }
-            throw error
+            throw publicationError
         }
     }
     func close() async throws {
@@ -457,6 +503,7 @@ final class AppRuntime: ObservableObject {
             await transfers?.close(); transfers = nil
             await preferencesStore.close()
             await workflows?.close(); workflows = nil
+            await clipboardReader.close()
             workflowReady = false
             manualWorkflowRunActive = false
             session = nil
@@ -526,36 +573,6 @@ final class AppRuntime: ObservableObject {
     func takeAutomationWarnings() -> [String] {
         defer { automationWarnings.removeAll() }
         return automationWarnings
-    }
-
-    /// Digest of exactly what is on the board now. The automation engine uses
-    /// it only to recognise its own publication echo.
-    func publishedClipboardDigest() -> String? {
-        if let urls = board.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !urls.isEmpty {
-            let data = urls
-                .prefix(WorkflowLimits.maximumFileEntries)
-                .map(\.standardizedFileURL.absoluteString)
-                .joined(separator: "\n")
-                .data(using: .utf8) ?? Data()
-            return WorkflowAutomationDigest.sha256Hex(data)
-        }
-        if let text = board.string(forType: .string), !text.isEmpty {
-            let data = Data(text.utf8)
-            return data.count <= WorkflowAutomationLimits.maximumDigestBytes
-                ? WorkflowAutomationDigest.sha256Hex(data)
-                : nil
-        }
-        for type in [NSPasteboard.PasteboardType.png, .tiff] {
-            if let data = board.data(forType: type) {
-                return data.count <= WorkflowAutomationLimits.maximumDigestBytes
-                    ? WorkflowAutomationDigest.sha256Hex(data)
-                    : nil
-            }
-        }
-        return nil
     }
 
     /// A person-initiated run takes ownership of the single run slot. An

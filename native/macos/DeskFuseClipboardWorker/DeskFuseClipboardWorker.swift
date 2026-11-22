@@ -72,7 +72,7 @@ private struct DeskFuseClipboardWorker {
               request.temporaryDirectory.hasPrefix("/"),
               request.temporaryDirectory.utf8.count <= ClipboardCaptureWire.maximumTemporaryPathBytes,
               request.expectedChangeCount.map({ $0 >= 0 }) ?? true,
-              request.mode == .workflow || !request.allowOwnPublication else {
+              request.mode != .history || !request.allowOwnPublication else {
             throw Failure(code: .invalidRequest)
         }
         try validateDirectory(request.temporaryDirectory)
@@ -86,6 +86,84 @@ private struct DeskFuseClipboardWorker {
             throw Failure(code: .changedDuringRead)
         }
         let types = Set((board.types ?? []).map(\.rawValue))
+        switch request.mode {
+        case .references:
+            return try captureReferences(board, types: types, generation: generation, request: request)
+        case .markers:
+            return try captureMarkers(board, types: types, generation: generation, request: request)
+        case .history, .workflow:
+            return try captureContent(board, types: types, generation: generation, request: request)
+        }
+    }
+
+    /// File URLs only. No text, image or file content is read, and referenced
+    /// files are neither opened nor stat'ed. A file type that exists but
+    /// cannot be decoded into a URL is an error, never an empty list.
+    private static func captureReferences(
+        _ board: NSPasteboard,
+        types: Set<String>,
+        generation: Int,
+        request: ClipboardCaptureWire.Request
+    ) throws -> ClipboardCaptureWire.Reply {
+        var list: ClipboardCaptureWire.FileList?
+        if !types.isDisjoint(with: ClipboardCaptureWire.fileTypes) {
+            guard let urls = try fileURLs(on: board), !urls.isEmpty else {
+                throw Failure(code: .unsupported)
+            }
+            list = try writeFileURLs(urls, directory: request.temporaryDirectory)
+        }
+        guard board.changeCount == generation else { throw Failure(code: .changedDuringRead) }
+        return .init(
+            mode: .references,
+            changeCount: generation,
+            error: nil,
+            formats: [],
+            fileURLs: list,
+            isOwnPublication: types.contains(ClipboardCaptureWire.originType)
+        )
+    }
+
+    /// Reads only DeskFuse's own marker types. Content formats are not touched;
+    /// a marker type that is advertised but returns nil fails closed.
+    private static func captureMarkers(
+        _ board: NSPasteboard,
+        types: Set<String>,
+        generation: Int,
+        request: ClipboardCaptureWire.Request
+    ) throws -> ClipboardCaptureWire.Reply {
+        var markers: [ClipboardCaptureWire.Format] = []
+        var total = 0
+        for type in ClipboardCaptureWire.markerTypes where types.contains(type) {
+            guard let bytes = board.data(forType: NSPasteboard.PasteboardType(type)) else {
+                throw Failure(code: .ioFailed)
+            }
+            guard bytes.count <= ClipboardCaptureWire.maximumMarkerBytes,
+                  bytes.count <= ClipboardCaptureWire.maximumMarkerTotalBytes - total else {
+                throw Failure(code: .tooLarge)
+            }
+            total += bytes.count
+            let name = "payload-\(markers.count).bin"
+            try writePayload(bytes, name: name, directory: request.temporaryDirectory)
+            markers.append(.init(type: type, byteCount: bytes.count,
+                                 sha256: ClipboardCaptureWire.hex(Data(SHA256.hash(data: bytes))), file: name))
+        }
+        guard board.changeCount == generation else { throw Failure(code: .changedDuringRead) }
+        return .init(
+            mode: .markers,
+            changeCount: generation,
+            error: nil,
+            formats: [],
+            markers: markers,
+            isOwnPublication: types.contains(ClipboardCaptureWire.originType)
+        )
+    }
+
+    private static func captureContent(
+        _ board: NSPasteboard,
+        types: Set<String>,
+        generation: Int,
+        request: ClipboardCaptureWire.Request
+    ) throws -> ClipboardCaptureWire.Reply {
         // Guards run before any provider read and before any payload file exists.
         guard types.isDisjoint(with: ClipboardCaptureWire.sensitiveTypes) else { throw Failure(code: .sensitive) }
         let isOwnPublication = types.contains(ClipboardCaptureWire.originType)
