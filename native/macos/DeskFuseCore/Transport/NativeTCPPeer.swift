@@ -28,7 +28,7 @@ public final class NativeTCPPeer {
     let connection: NWConnection
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.tcp-peer")
     private let expectedALPN: String
-    private let pairingOnly: Bool
+    let pairingOnly: Bool
     private var mux: TCPMultiplexer
     private var decoder = TCPFrameDecoder()
     private var writing = false
@@ -94,6 +94,7 @@ public final class NativeTCPPeer {
                 do {
                     if !self.isReady && started.duration(to: .now) >= .seconds(5) { throw TCPMuxError.resetTimeout }
                     try self.mux.tick(now: Self.now)
+                    try self.drainMuxEvents()
                     self.pump()
                 } catch { self.fail(error); return }
             }
@@ -131,6 +132,31 @@ public final class NativeTCPPeer {
         do { try mux.cancel(id, reason: reason, now: Self.now); pump() }
         catch { if mux.isClosed { fail(error) }; throw error }
     }
+
+    func openDataStream(header: Data) throws -> UInt32 {
+        guard isReady, !isStopped, !pairingOnly else { throw TCPMuxError.closed }
+        guard header.count <= 4096 else { throw TCPMuxError.frameTooLarge }
+        let id = try mux.open(.data, header: header)
+        peakQueuedSendBytes = max(peakQueuedSendBytes, mux.queuedSendBytes)
+        pump()
+        return id
+    }
+    func enqueueDataStream(_ bytes: Data, on id: UInt32) throws {
+        guard isReady, !isStopped else { throw TCPMuxError.closed }
+        try mux.enqueue(bytes, on: id, now: Self.now)
+        peakQueuedSendBytes = max(peakQueuedSendBytes, mux.queuedSendBytes)
+        pump()
+    }
+    func consumeDataStream(_ id: UInt32, maximum: Int) throws -> Data {
+        let result = try mux.consume(id, maximum: maximum)
+        pump()
+        return result
+    }
+    func closeDataStream(_ id: UInt32) throws {
+        do { try mux.cancel(id, reason: .cancelled, now: Self.now); pump() }
+        catch TCPMuxError.invalidState { return }
+    }
+    func containsDataStream(_ id: UInt32) -> Bool { mux.contains(id) }
 
     public func stop() {
         guard !isStopped else { return }
@@ -174,6 +200,7 @@ public final class NativeTCPPeer {
                                 if self.isStopped { return }
                                 try self.onEvent(event)
                             }
+                            try self.drainMuxEvents()
                         }
                     }
                     if complete && context?.isFinal == true {
@@ -200,11 +227,23 @@ public final class NativeTCPPeer {
                     self.writing = false
                     if let error { self.fail(error) }
                     else {
-                        do { try self.onFrameWritten(frame); try self.onWriteProgress(); self.pump() } catch { self.fail(error) }
+                        do {
+                            try self.onFrameWritten(frame)
+                            try self.drainMuxEvents()
+                            try self.onWriteProgress()
+                            self.pump()
+                        } catch { self.fail(error) }
                     }
                 }
             })
         } catch { fail(error) }
+    }
+
+    private func drainMuxEvents() throws {
+        for event in mux.drainEvents() {
+            guard !isStopped else { return }
+            try onEvent(event)
+        }
     }
 
     private func fail(_ error: any Error) {

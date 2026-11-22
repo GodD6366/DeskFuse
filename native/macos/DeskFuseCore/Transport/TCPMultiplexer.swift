@@ -76,12 +76,17 @@ public struct TCPMultiplexer: Sendable {
     private var controlCount = 0
     private var scheduleIndex = 0
     private var roundRobin: [TCPChannel: UInt32] = [:]
+    /// Events produced outside `receive` (for example a stream reset timeout)
+    /// are drained by the socket owner after `tick`. They never include a
+    /// Control/Input failure: those still close the whole mux.
+    private var pendingEvents: [TCPMuxEvent] = []
     /// Highest audio stream ID that has ever existed on this mux. Audio is a
     /// singleton channel, so any unknown frame on an older audio ID can only
     /// be a late frame from a retired stream. Keeping one high-water mark is
     /// unbounded in time but O(1) in memory, unlike a 5 s ID set that both
     /// forgets the ID and then tears down the whole mux on the next late frame.
     private var highestAudioStreamID: UInt32 = 0
+    private var highestDataStreamID: UInt32 = 0
     private let schedule: [TCPChannel] = [.inputControl, .audio, .control, .motion, .inputControl, .audio, .data]
     public private(set) var isClosed = false
     public var activeStreamCount: Int { streams.count }
@@ -109,6 +114,7 @@ public struct TCPMultiplexer: Sendable {
                              header: header, receiveCredit: window)
         if channel != .data { singletonChannels.insert(channel) }
         if channel == .audio { highestAudioStreamID = max(highestAudioStreamID, id) }
+        if channel == .data { highestDataStreamID = max(highestDataStreamID, id) }
         return id
     }
 
@@ -176,6 +182,7 @@ public struct TCPMultiplexer: Sendable {
 
     public mutating func receive(_ frame: TCPFrame, now: UInt64) throws -> [TCPMuxEvent] {
         try tick(now: now)
+        var events = drainEvents()
         do {
             if frame.operation != .data {
                 if now - controlPeriod >= 1_000 { controlPeriod = now; controlCount = 0 }
@@ -184,11 +191,17 @@ public struct TCPMultiplexer: Sendable {
             }
             if streams[frame.streamID] == nil, frame.channel == .audio,
                frame.streamID <= highestAudioStreamID {
-                return []
+                return events
             }
-            if frame.operation == .open { return try receiveOpen(frame) }
+            if streams[frame.streamID] == nil, frame.channel == .data,
+               frame.streamID <= highestDataStreamID {
+                return events
+            }
+            if frame.operation == .open {
+                events.append(contentsOf: try receiveOpen(frame))
+                return events
+            }
             guard var stream = streams[frame.streamID], stream.channel == frame.channel else { throw TCPMuxError.invalidStream }
-            var events: [TCPMuxEvent] = []
             switch frame.operation {
             case .data:
                 guard stream.opening == .active, !stream.remoteFIN, stream.remoteReset == nil, !stream.resetAcknowledged,
@@ -233,7 +246,21 @@ public struct TCPMultiplexer: Sendable {
             streams[frame.streamID] = stream
             if reclaim(frame.streamID) { events.append(.closed(frame.streamID)) }
             return events
-        } catch { close(); throw error }
+        } catch {
+            // A bad `.data` frame is isolated to that stream. Control, Input,
+            // Motion and socket decoding failures still close the mux.
+            guard frame.channel == .data else { close(); throw error }
+            isolateDataStream(frame.streamID, at: now)
+            events.append(contentsOf: drainEvents())
+            return events
+        }
+    }
+
+    /// Events from `tick` or an isolated stream, consumed by the socket owner.
+    public mutating func drainEvents() -> [TCPMuxEvent] {
+        let result = pendingEvents
+        pendingEvents.removeAll()
+        return result
     }
 
     /// Returns one serialized frame, preserving per-stream byte/FIN order. Metadata
@@ -314,9 +341,9 @@ public struct TCPMultiplexer: Sendable {
             let openExpired = stream.openingSince.map { now - $0 >= Self.openDeadline } ?? false
             guard resetExpired || openExpired else { continue }
             switch stream.channel {
-            case .control, .inputControl, .motion, .data:
+            case .control, .inputControl, .motion:
                 criticalFailure = resetExpired ? .resetTimeout : .streamOpenTimeout
-            case .audio:
+            case .data, .audio:
                 abandoned.append(id)
             }
         }
@@ -333,8 +360,10 @@ public struct TCPMultiplexer: Sendable {
         isClosed = true
         streams.removeAll()
         rejections.removeAll()
+        pendingEvents.removeAll()
         singletonChannels.removeAll()
         highestAudioStreamID = 0
+        highestDataStreamID = 0
     }
 
     private mutating func receiveOpen(_ frame: TCPFrame) throws -> [TCPMuxEvent] {
@@ -364,6 +393,9 @@ public struct TCPMultiplexer: Sendable {
             streams[frame.streamID] = stream
             if frame.channel == .audio {
                 highestAudioStreamID = max(highestAudioStreamID, frame.streamID)
+            }
+            if frame.channel == .data {
+                highestDataStreamID = max(highestDataStreamID, frame.streamID)
             }
             return [.opened(frame.streamID, frame.channel, Data(frame.payload.dropFirst(5)))]
         }
@@ -418,6 +450,29 @@ public struct TCPMultiplexer: Sendable {
     private mutating func abandon(_ id: UInt32) {
         guard let stream = streams.removeValue(forKey: id) else { return }
         if stream.channel == .audio { singletonChannels.remove(.audio) }
+        if stream.channel == .data {
+            highestDataStreamID = max(highestDataStreamID, id)
+        }
+        pendingEvents.append(.closed(id))
+    }
+
+    /// A stream-scoped fault is answered with a reset and a closed event. The
+    /// mux and every other stream keep running; a stale data ID is ignored.
+    private mutating func isolateDataStream(_ id: UInt32, at now: UInt64) {
+        guard var stream = streams[id], stream.channel == .data else { return }
+        highestDataStreamID = max(highestDataStreamID, id)
+        if stream.opening == .requestPending {
+            streams.removeValue(forKey: id)
+            pendingEvents.append(.closed(id))
+            return
+        }
+        if stream.remoteReset == nil {
+            stream.remoteReset = .protocolViolation
+            stream.resetAt = stream.resetAt ?? now
+            discardBuffers(&stream)
+            streams[id] = stream
+            pendingEvents.append(.reset(id, .protocolViolation))
+        }
     }
 
     /// Drop whole, never-started Audio frames that are already past the TCP

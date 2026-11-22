@@ -20,6 +20,7 @@ public struct ControlEffects: Sendable {
     public var transfer: TransferControlMessage?
     public var mouseProfile: MouseProfileWireMessage?
     public var workflow: WorkflowSyncMessage?
+    public var workflowRemote: WorkflowRemoteMessage?
     public var audio: AudioControlMessage?
 }
 
@@ -144,6 +145,11 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.workflows) else { throw ControlProtocolError.unsupportedCapability }
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(workflow: message)
+            case let .workflowRemote(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains(.workflowRemote) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(workflowRemote: message)
             case let .audio(remote, message):
                 try requireActive(remote)
                 guard negotiated.contains(.audio) else { throw ControlProtocolError.unsupportedCapability }
@@ -203,6 +209,12 @@ public struct ControlSession: Sendable {
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .workflow(binding, message)
     }
+    public func workflowRemote(_ message: WorkflowRemoteMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.workflowRemote) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .workflowRemote(binding, message)
+    }
     public func bulk(_ message: BulkControlMessage) throws -> ControlMessage {
         guard let binding else { throw ControlProtocolError.notReady }
         try validateBulkBinding(binding)
@@ -218,6 +230,25 @@ public struct ControlSession: Sendable {
     public func validateBulkBinding(_ remote: ControlBinding) throws {
         try requireActive(remote)
         guard negotiated.contains(.bulk) else { throw ControlProtocolError.unsupportedCapability }
+    }
+    /// A main `.data` stream is only usable after Ready and only for a peer
+    /// that negotiated bounded file data streams. The header binding must be
+    /// this exact session; the request/manifest checks stay in the file layer.
+    public func validateDataStreamBinding(_ remote: ControlBinding) throws {
+        try requireActive(remote)
+        guard negotiated.contains([.transfer, .dataStreams]) else {
+            throw ControlProtocolError.unsupportedCapability
+        }
+    }
+    /// A peer may open its first `.data` stream immediately after Ready. The
+    /// local ControlSession can still be finishing its own Ready bookkeeping
+    /// for a few turns, so validate the negotiated binding without requiring
+    /// `isActive`; the owner queues the event until the main publishes active.
+    public func validateDataStreamHeader(_ remote: ControlBinding) throws {
+        guard let binding, remote == binding else { throw ControlProtocolError.bindingMismatch }
+        guard negotiated.contains([.transfer, .dataStreams]) else {
+            throw ControlProtocolError.unsupportedCapability
+        }
     }
 
     /// Called without traffic as well. A peer sending data/pings but withholding

@@ -69,6 +69,8 @@ public final class NativeWorkflowAutomationController {
     private var lifecycleGeneration: UInt64 = 0
     private var runEpoch: UInt64 = 0
     private var performing = false
+    private var performingRunID: UUID?
+    private var cancellationsInFlight = 0
 
     public private(set) var isStarted = false
     public private(set) var lastError: String?
@@ -522,21 +524,31 @@ public final class NativeWorkflowAutomationController {
     }
 
     public func cancelActive() async {
-        guard isStarted else { return }
-        let engineActive = await engine.activeActivation()
-        guard performing || engineActive != nil else { return }
+        guard let runID = performingRunID else { return }
+        _ = await cancel(runID: runID)
+    }
+
+    /// Check and close the precise run's gate before the first suspension.
+    /// The scheduler cannot start a replacement while cancellation is draining.
+    @discardableResult
+    public func cancel(runID: UUID) async -> Bool {
+        guard isStarted, performingRunID == runID, let task = runTask else { return false }
+        cancellationsInFlight += 1
+        defer { cancellationsInFlight -= 1 }
         runEpoch &+= 1
-        runTask?.cancel()
+        task.cancel()
         await hooks.cancelActiveRun()
-        if let runTask {
-            _ = await runTask.result
-        }
+        await task.value
+        return true
     }
 
     // MARK: - Scheduler
 
     private func pump() async {
         while !Task.isCancelled && isStarted {
+            while cancellationsInFlight > 0, !Task.isCancelled, isStarted {
+                do { try await Task.sleep(for: .milliseconds(5)) } catch { return }
+            }
             let epoch = runEpoch
             guard let activation = await engine.next() else {
                 await engine.waitForWork()
@@ -560,6 +572,7 @@ public final class NativeWorkflowAutomationController {
             return
         }
         performing = true
+        performingRunID = activation.runID
         emit(.activated(activation))
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -568,6 +581,7 @@ public final class NativeWorkflowAutomationController {
         runTask = task
         await task.value
         performing = false
+        performingRunID = nil
         runTask = nil
     }
 

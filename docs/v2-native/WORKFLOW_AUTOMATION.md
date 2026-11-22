@@ -262,10 +262,10 @@ swift build --package-path "$SNAPSHOT/native/macos" \
 ## 仍未完成
 
 1. 主 App 最小入口：菜单/窗口、规则编辑器、快捷键录制控件、授权列表和活动展示。由主 Agent 随后集成。
-2. 远端传输接线：可信 main 会话上仅发送触发请求，并在本机校验 peer/session/代次；本批只提供本机授权和准入 API。
+2. 远端传输接线：见 `WORKFLOW_REMOTE_IMPLEMENTATION.md`。可信 main 会话上只发送触发请求，接收端按 peer/session/代次和本机授权准入；已接线，未做双机实机验收。
 3. v1 `image_workflow_rules` 迁移：本批不读写旧规则，不自动激活。
 4. 真实 Carbon 验收：组合冲突、按住重复、释放丢失、睡眠唤醒、注册/注销循环。
 5. 真实剪贴板验收：大文本、图片、文件集合、快速连续变化、自身发布回声。
 6. AppIntents 注册路径：见上文缺口。
 
-主 Agent 审查补充：每个动作执行前和结果发布前重新校验活跃 run 与远端授权有效期；取消后不发布结果，墙钟回退到 issuedAt 之前的授权无效。当前仍无网络远端触发接线，不据此宣称已可跨机触发。
+主 Agent 审查补充：每个动作执行前和结果发布前重新校验活跃 run 与远端授权有效期；取消后不发布结果，墙钟回退到 issuedAt 之前的授权无效。网络远端触发接线已在 `WORKFLOW_REMOTE_IMPLEMENTATION.md` 中补齐，但尚未完成双机实机验收，不据此宣称跨机触发已验证。
