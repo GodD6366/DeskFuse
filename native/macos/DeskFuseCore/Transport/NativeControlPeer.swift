@@ -1,7 +1,7 @@
 import Foundation
-import Network
+@preconcurrency import Network
 
-/// Owns one trusted TCP main connection, one Control stream and bounded message
+/// Owns one trusted TCP/QUIC main connection, one Control stream and bounded message
 /// queues, with opt-in clipboard and input capabilities. Input events have their
 /// own logical streams and fixed admission envelope; they cannot grant a lease.
 /// MainActor matches the socket PoC; OS injection stays on its dedicated thread.
@@ -20,6 +20,7 @@ public final class NativeControlPeer {
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public var isActive: Bool { !isStopped && session?.isActive == true }
     public var binding: ControlBinding? { session?.binding }
+    public var remoteHost: NWEndpoint.Host? { socket.remoteHost }
     public private(set) var isStopped = false
     public private(set) var authenticatedPeer: DeviceID?
     public private(set) var peakReassemblyBytes = 0
@@ -28,8 +29,7 @@ public final class NativeControlPeer {
     public private(set) var receivedPongs = 0
     public static let outboundLimit = 8 * 1024 * 1024 + 8
     private struct Pending { let bytes: Data; var offset = 0 }
-    private let connection: NWConnection
-    private let socket: NativeTCPPeer
+    private let socket: any MainBusinessTransport
     private let local: DeviceID
     private let trust: TrustedPeer
     private let initiator: Bool
@@ -53,15 +53,22 @@ public final class NativeControlPeer {
 
     /// Construct connection/listener with NativeTLS's .pinned(trust.deviceID)
     /// policy. The peer pin and main ALPN are checked again on this exact socket.
-    public init(connection: NWConnection, role: TCPMuxRole, local: DeviceID, trust: TrustedPeer,
+    public convenience init(connection: NWConnection, role: TCPMuxRole, local: DeviceID, trust: TrustedPeer,
                 options: ControlSessionOptions = .init()) throws {
+        try self.init(socket: NativeTCPPeer(connection: connection, role: role, localSessionInitiator: role == .client), role: role, local: local, trust: trust, options: options)
+    }
+    convenience init(group: nw_connection_group_t, role: TCPMuxRole, local: DeviceID, trust: TrustedPeer,
+                     options: ControlSessionOptions) throws {
+        try self.init(socket: NativeQUICPeer(group: group, initiator: role == .client, expected: trust.deviceID), role: role, local: local, trust: trust, options: options)
+    }
+    private init(socket: any MainBusinessTransport, role: TCPMuxRole, local: DeviceID, trust: TrustedPeer,
+                 options: ControlSessionOptions) throws {
         guard trust.status == .trusted, local != trust.deviceID else { throw PairingError.incomplete }
-        self.connection = connection; self.local = local; self.trust = trust; self.options = options
+        self.socket = socket; self.local = local; self.trust = trust; self.options = options
         initiator = role == .client
         decoder = try ControlMessageDecoder(maximum: options.receiveMaximum)
         inputDecoder = try ControlMessageDecoder(maximum: InputWireEnvelope.maximumBodyBytes)
         motionDecoder = try ControlMessageDecoder(maximum: InputWireEnvelope.maximumBodyBytes)
-        socket = NativeTCPPeer(connection: connection, role: role, localSessionInitiator: role == .client)
     }
 
     public func start() {
@@ -143,12 +150,12 @@ public final class NativeControlPeer {
 
     private static var now: UInt64 { DispatchTime.now().uptimeNanoseconds / 1_000_000 }
     private func transportReady() throws {
-        let peer = try NativeTLS.authenticatedTCPPeer(connection, expected: trust.deviceID)
+        let peer = try socket.authenticatedPeer(expected: trust.deviceID)
         authenticatedPeer = peer
         var state = try ControlSession(local: local, authenticatedPeer: peer, trust: trust, initiator: initiator, options: options)
         let effects = try state.start(now: Self.now)
         session = state
-        if initiator { controlID = try socket.open(.control) }
+        if initiator { controlID = try socket.open(.control, header: Data()) }
         try apply(effects)
     }
     private func event(_ event: TCPMuxEvent) throws {
@@ -172,7 +179,7 @@ public final class NativeControlPeer {
         case let .readable(id):
             if id == inputControlID || id == motionID { try receiveInput(on: id); return }
             guard id == controlID else { throw ControlProtocolError.unexpectedStream }
-            let bytes = try socket.consume(id)
+            let bytes = try socket.consume(id, maximum: TCPFrame.maximumPayload)
             let bodies = try decoder.append(bytes, now: Self.now)
             peakReassemblyBytes = max(peakReassemblyBytes, decoder.bufferedBytes, bodies.map(\.count).max() ?? 0)
             for body in bodies {
@@ -199,8 +206,8 @@ public final class NativeControlPeer {
             // this side's Ready (same ordered Control stream). Opening earlier
             // could let a mux OPEN overtake the still-queued Ready record.
             if initiator, inputControlID == nil {
-                inputControlID = try socket.open(.inputControl)
-                motionID = try socket.open(.motion)
+                inputControlID = try socket.open(.inputControl, header: Data())
+                motionID = try socket.open(.motion, header: Data())
             }
             try onInputLease(message)
         }
@@ -208,7 +215,7 @@ public final class NativeControlPeer {
     private func receiveInput(on id: UInt32) throws {
         guard let session, let binding = session.binding else { throw ControlProtocolError.notReady }
         try session.validateInputBinding(binding)
-        let bytes = try socket.consume(id)
+        let bytes = try socket.consume(id, maximum: TCPFrame.maximumPayload)
         let channel: TCPChannel = id == inputControlID ? .inputControl : .motion
         let bodies = try channel == .inputControl ? inputDecoder.append(bytes, now: Self.now) : motionDecoder.append(bytes, now: Self.now)
         if Self.now - inputPeriod >= 1_000 { inputPeriod = Self.now; inputReceivedCount = 0 }

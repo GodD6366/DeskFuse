@@ -38,20 +38,38 @@ public enum NativeTLS {
     /// shared verify observer with an accepted connection. TLS parameters must
     /// still require peer authentication; this is the application binding check.
     public static func authenticatedTCPPeer(_ connection: NWConnection, expected: DeviceID?, purpose: ConnectionPurpose = .main) throws -> DeviceID {
+        try authenticatedPeer(connection, transport: .tcp, expected: expected, purpose: purpose)
+    }
+    public static func authenticatedPeer(_ connection: NWConnection, transport: NativeTransport, expected: DeviceID?, purpose: ConnectionPurpose = .main) throws -> DeviceID {
         guard expected != nil || purpose == .pairing else { throw PairingError.invalidState }
-        guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
-              let alpn = sec_protocol_metadata_get_negotiated_protocol(tls.securityProtocolMetadata),
-              String(cString: alpn) == purpose.alpn(for: .tcp),
-              sec_protocol_metadata_get_negotiated_tls_protocol_version(tls.securityProtocolMetadata) == .TLSv13 else {
-            throw ControlProtocolError.incompatible
+        let metadata: sec_protocol_metadata_t
+        switch transport {
+        case .tcp:
+            guard let tls = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { throw ControlProtocolError.incompatible }
+            metadata = tls.securityProtocolMetadata
+        case .quic:
+            guard let quic = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata else { throw ControlProtocolError.incompatible }
+            metadata = quic.securityProtocolMetadata
         }
+        return try authenticatedSecurity(metadata, expected: expected, purpose: purpose, transport: transport)
+    }
+    private static func authenticatedSecurity(_ metadata: sec_protocol_metadata_t, expected: DeviceID?, purpose: ConnectionPurpose, transport: NativeTransport) throws -> DeviceID {
+        guard let alpn = sec_protocol_metadata_get_negotiated_protocol(metadata), String(cString: alpn) == purpose.alpn(for: transport),
+              sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata) == .TLSv13 else { throw ControlProtocolError.incompatible }
         var certificates: [Data] = []
-        let accessible = sec_protocol_metadata_access_peer_certificate_chain(tls.securityProtocolMetadata) { certificate in
+        let accessible = sec_protocol_metadata_access_peer_certificate_chain(metadata) { certificate in
             let native = sec_certificate_copy_ref(certificate).takeRetainedValue()
             certificates.append(SecCertificateCopyData(native) as Data)
         }
         guard accessible, certificates.count == 1, let certificate = certificates.first else { throw IdentityError.invalidCertificate }
         return try CertificatePin.validate(certificate, expected: expected)
+    }
+
+    /// Bind this exact native QUIC flow to the selected peer. A verify callback
+    /// from a listener shared across connections cannot establish this binding.
+    static func authenticatedQUICPeer(_ connection: nw_connection_t, expected: DeviceID, purpose: ConnectionPurpose = .main) throws -> DeviceID {
+        guard let metadata = nw_connection_copy_protocol_metadata(connection, nw_protocol_copy_quic_definition()) else { throw ControlProtocolError.incompatible }
+        return try authenticatedSecurity(nw_quic_copy_sec_protocol_metadata(metadata), expected: expected, purpose: purpose, transport: .quic)
     }
 
     public static func parameters(

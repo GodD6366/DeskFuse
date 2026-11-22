@@ -8,7 +8,7 @@ private final class BulkAdmission: Sendable {
     func reserve() -> Bool { used.withLock { if $0 { return false }; $0 = true; return true } }
 }
 
-/// One on-demand TCP Bulk socket, pinned to the same peer and confirmed through
+/// One on-demand independent TCP/QUIC Bulk connection, pinned to the same peer and confirmed through
 /// the CURRENT main. Authentication alone does not authorize any Blob/file.
 /// Payload delivery stays disabled until both paths confirm the same ticket.
 @MainActor
@@ -150,7 +150,7 @@ public final class NativeBulkNode {
                 do {
                     switch state {
                     case .ready:
-                        self.authenticatedPeer = try NativeTLS.authenticatedTCPPeer(socket, expected: self.main.snapshot.peer, purpose: .bulk)
+                        self.authenticatedPeer = try NativeTLS.authenticatedPeer(socket, transport: self.main.transport, expected: self.main.snapshot.peer, purpose: .bulk)
                         guard self.main.isActive, self.main.snapshot.binding == self.binding else { throw BulkProtocolError.bindingMismatch }
                         if !self.accepting { try self.enqueue(.hello(self.binding, ticket: self.ticket)); if self.mainConfirmed { try self.sendReady() } }
                         self.read(socket)
