@@ -49,6 +49,7 @@ public actor HistorySession {
         try Task.checkCancellation()
         return try await store.search(query, limit: 100, offset: offset, favoritesOnly: favorites, listID: listID)
     }
+    public func remove(_ id: UUID) async throws { try requireOpen(); try await store.remove(id) }
     public func setTitle(_ id: UUID, title: String?) async throws { try requireOpen(); try await store.setTitle(id, title: title) }
     public func lists() async throws -> [HistoryList] { try requireOpen(); return try await store.lists() }
     public func list(_ id: String) async throws -> HistoryListContents { try requireOpen(); return try await store.list(id) }
@@ -205,7 +206,7 @@ public enum HistoryPresentation {
         }
         if let error = error as? HistoryError {
             switch error {
-            case .protectedCapacity, .protectedEntry: return "当前内容受收藏、剪贴板或保留期保护。请释放不再需要的保护后重试。"
+            case .protectedCapacity, .protectedEntry: return "当前内容受收藏、列表、剪贴板、正在读取的任务或未到期分享保护。请取消收藏、移出列表或复制其他内容；活跃任务与分享保留期结束后再试。"
             case .missingBlob, .referenceOnly: return "内容尚未保存在本机。跨设备下载接通后可重新下载；引用仍保留。"
             case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
             case .alreadyOpen: return "这份历史库正由另一个实例使用。退出另一个开发版实例后重试。"
