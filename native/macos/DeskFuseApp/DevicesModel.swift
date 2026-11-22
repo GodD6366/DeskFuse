@@ -99,6 +99,7 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var inputStatus = ""
     @Published private(set) var inputError: String?
     private var inputTarget: NativeInputTarget?
+    private var inputStackLease: NativeInputStackLease?
     private var mouseProfiles: MouseProfileConnection?
     private var mouseForeground: MouseForegroundObserver?
     private var workflowSync: WorkflowSyncConnection?
@@ -1076,6 +1077,9 @@ final class DevicesModel: ObservableObject {
                 inputError = "请先连接、关闭本机接收控制，并允许辅助功能和输入监控，再开启跨屏。"; return
             }
         }
+        if enabled {
+            do { try reserveInputStack() } catch { recordInput(error); return }
+        }
         screenCrossing = enabled; boundaryPoint = nil
         if !enabled, activeBoundary != nil { endInputControl() }
     }
@@ -1125,7 +1129,10 @@ final class DevicesModel: ObservableObject {
         inputError = nil
         if allowed { screenCrossing = false; boundaryPoint = nil }
         if allowed, !CGPreflightPostEventAccess() { inputError = "请在系统设置的辅助功能中允许 DeskFuse Native Dev，再开启接收。"; return }
-        do { try target.setAllowed(allowed) } catch { recordInput(error) }
+        do {
+            if allowed { try reserveInputStack() }
+            try target.setAllowed(allowed)
+        } catch { recordInput(error) }
     }
     func beginInputControl(entry: InputAnchor? = nil, boundary: ScreenBoundary? = nil) async {
         guard !startingInput, inputAvailable, !inputReceiving, !inputControlling, let source = inputSource,
@@ -1135,6 +1142,7 @@ final class DevicesModel: ObservableObject {
         defer { startingInput = false }
         do {
             guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else { throw MacCaptureError.permissionDenied }
+            try reserveInputStack()
             try await source.request(displayID: display.id, topologyGeneration: inputRemoteTopology, bounds: display.bounds)
             let timeout = ContinuousClock.now.advanced(by: .seconds(2))
             while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout { try await Task.sleep(for: .milliseconds(5)) }
@@ -1185,6 +1193,9 @@ final class DevicesModel: ObservableObject {
             }
         } catch { capture.stop(); source.stop(); recordInput(error) }
     }
+    private func reserveInputStack() throws {
+        if inputStackLease == nil { inputStackLease = try NativeInputStackLease() }
+    }
     private func stopInput() {
         stopAudioConnection()
         workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
@@ -1194,12 +1205,16 @@ final class DevicesModel: ObservableObject {
         boundaryMonitor?.cancel(); boundaryMonitor = nil; screenCrossing = false
         activeBoundary = nil; boundaryReturn = nil; boundaryPoint = nil
         let capture = inputCapture, target = inputTarget, source = inputSource
+        let stackLease = inputStackLease; inputStackLease = nil
         inputCapture = nil; inputTarget = nil; inputSource = nil
         capture?.stop(); target?.stop()
         source?.stop()
         inputReceiving = false; inputPhase = .idle; inputRemoteDisplays = []; inputRemoteTopology = 0
         let previous = inputCleanup
-        inputCleanup = Task { await previous?.value; await capture?.close(); await target?.close() }
+        inputCleanup = Task {
+            await previous?.value; await capture?.close(); await target?.close()
+            stackLease?.close()
+        }
     }
     func checkInputDeniedWithoutCapture() async throws -> Bool {
         guard CommandLine.arguments.contains("--pairing-ui-check"), let source = inputSource,
@@ -1211,7 +1226,12 @@ final class DevicesModel: ObservableObject {
     }
     private func recordInput(_ error: any Error) {
         diagnosticError = String(String(describing: error).prefix(1_024))
-        if let capture = error as? MacCaptureError {
+        if let stack = error as? NativeInputStackError {
+            switch stack {
+            case .legacyRunning: inputError = "旧版 DeskFuse 仍在运行。请先退出旧版，再开启原生版键鼠；本次未捕获或注入输入。"
+            case .unsafeLock, .io: inputError = "无法取得键鼠独占锁。请断开连接后重试；仍失败时复制诊断反馈。"
+            }
+        } else if let capture = error as? MacCaptureError {
             switch capture {
             case .permissionDenied: inputError = "请在系统设置允许 DeskFuse Native Dev 的辅助功能和输入监控权限，再开始控制。"
             case .keysHeld: inputError = "请先松开本机所有按键和鼠标按钮，再重新开始控制。"
