@@ -75,7 +75,7 @@ final class WorkflowsModel: ObservableObject {
                 return
             }
             let snapshot = try await session.snapshot()
-            let previous = preserveDraft ? draft : nil
+            let previous = preserveDraft && isDirty ? draft : nil
             definitions = snapshot.definitions
             bindings = snapshot.bindings
             conflicts = snapshot.conflicts

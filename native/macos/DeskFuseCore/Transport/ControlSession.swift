@@ -19,6 +19,7 @@ public struct ControlEffects: Sendable {
     public var bulk: BulkControlMessage?
     public var transfer: TransferControlMessage?
     public var mouseProfile: MouseProfileWireMessage?
+    public var workflow: WorkflowSyncMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -137,6 +138,11 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.mouseProfiles) else { throw ControlProtocolError.unsupportedCapability }
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(mouseProfile: message)
+            case let .workflow(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains(.workflows) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(workflow: message)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -184,6 +190,12 @@ public struct ControlSession: Sendable {
         guard negotiated.contains(.mouseProfiles) else { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .mouseProfile(binding, message)
+    }
+    public func workflow(_ message: WorkflowSyncMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.workflows) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .workflow(binding, message)
     }
     public func bulk(_ message: BulkControlMessage) throws -> ControlMessage {
         guard let binding else { throw ControlProtocolError.notReady }
