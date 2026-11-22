@@ -117,12 +117,18 @@ NativeInputTarget扩展为最多16个display/sink映射，仍保持单lease/执�
 
 文件窗口阶段已提交`7fff3cb7`。本批全部Swift产品构建通过，未运行测试；配对自动主连接和Bonjour仍使用TCP，QUIC自动选择/回退、接口恢复、公平限速、真实输入RTT和Windows互操作仍待完成。详见 [QUIC业务说明](../../native/macos/QUIC_BUSINESS_POC.md)。
 
+## 自动传输选择与握手回退
+
+配对完成后的主连接默认优先QUIC；等待端同端口提供QUIC/TCP，连接端在业务Ready前允许一次新TCP会话回退。旧attempt、绑定和待处理业务不带入新socket；Ready后的故障仍关闭并撤权，不把输入lease迁到回退路径。处理了UDP尚未超时阻挡TCP、取消trust检查迟到、listener ready覆盖active和启动中退出的生命周期边界。纯TCP/QUIC手动入口保留，Bonjour当前仍走TCP。
+
+QUIC业务阶段已提交`4b25bbe`。本批全部产品仅构建通过，未运行测试；自动回退/系统UDP阻断/IPv6、双机与网络重连仍待集中验证和后续开发。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |
 |---|---|---|
 | 原生网络跨栈 | **单机 mTLS/QUIC 通道/TCP 字节流与控制消息重组/双 Ready 已验证；跨栈未完成** | 冻结后的业务 schema、QUIC 业务/双连接、双 Mac + 最小 Windows MsQuic 端、各类业务流授权与路由、接口/Link-Local/Bulk 负载 |
-| 配对 | **模型/事务、原生核验/记录UI与App pinned主会话/双Ready已验证** | 人工带外核验、各业务授权、双机中断/断电和重启不对称恢复、持久Keychain/SecureEnclave/续证、Bulk/租约等后续关联撤销 |
+| 配对 | **模型/事务、原生核验/记录UI与App pinned主会话/双Ready已验证** | 用户要求的对端弹窗确认已实现但尚未集中测试；双机中断/断电和重启不对称恢复、持久Keychain/SecureEnclave/续证及实际授权撤销矩阵 |
 | 输入 | **模型、专用线程/队列、CGEvent与自有App键盘投递已验证** | 全局捕获/HID投递、其他应用、权限矩阵、强杀/热切、双Target仲裁、两机故障与延迟/吞吐 |
 | 剪贴板 | **macOS provider、SQLite 历史/外部 Blob、开发 App 与本地 OCR 已有通过结果** | OCR间歇未完成/冷初始化稳定性未排除；App已接真实TCP小对象下载/本地合并；仍缺跨机、大对象系统provider与整库预算、general pasteboard矩阵、强杀/断电、Windows窗口壳、准确率/资源、文件物化 |
 | HID++ | 未开始 | 在手具体型号/连接方式、Feature/Divert、SIGKILL/接收器恢复、官方驱动冲突 |

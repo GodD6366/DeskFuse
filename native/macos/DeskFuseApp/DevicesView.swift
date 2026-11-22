@@ -60,8 +60,9 @@ struct DevicesView: View {
                     Divider()
                     Text("已保存设备").font(.headline)
                     Picker("手动连接传输", selection: $model.mainTransport) {
-                        Text("TCP").tag(NativeTransport.tcp)
-                        Text("QUIC").tag(NativeTransport.quic)
+                        Text("自动（优先 QUIC）").tag(MainTransportMode.automatic)
+                        Text("TCP").tag(MainTransportMode.tcp)
+                        Text("QUIC").tag(MainTransportMode.quic)
                     }.disabled(model.hasMainAttempt || model.busy)
                     if model.peers.isEmpty { Text("还没有已保存的配对。").foregroundStyle(.secondary) }
                     if let connection = model.mainSnapshot {
