@@ -6,7 +6,8 @@ import Foundation
 /// and the native preferences cap (device keys are bounded), while leaving room
 /// for a small multi-device desktop.
 public enum ScreenLayoutLimits {
-    public static let maximumDevices = 8
+    /// Local device plus the eight simultaneous peer sessions managed by the app.
+    public static let maximumDevices = 9
     public static let maximumDisplays = 32
     public static let maximumDisplaysPerDevice = 16
     public static let maximumCoordinate = 1_000_000.0
