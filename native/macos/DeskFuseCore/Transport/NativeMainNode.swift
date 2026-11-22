@@ -35,6 +35,9 @@ public final class NativeMainNode {
     public var onSnapshot: @MainActor (MainConnectionSnapshot) -> Void = { _ in }
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
     public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var inputChannelsReady: Bool { isActive && socket?.inputChannelsReady == true }
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: MainConnectionSnapshot
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
@@ -53,7 +56,7 @@ public final class NativeMainNode {
     private var listening: CheckedContinuation<UInt16, any Error>?
     private var finalPongs = 0
     private var started = false
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage) }
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
@@ -125,6 +128,18 @@ public final class NativeMainNode {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendClipboard(message)
     }
+    public func sendInputLease(_ message: InputLeaseWireMessage) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendInputLease(message)
+    }
+    /// High-rate input never waits on trust-file IO. The application must bind
+    /// a locally granted lease and stop it synchronously with this main owner.
+    public func sendInput(_ packet: InputWirePacket) throws {
+        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendInput(packet)
+    }
     public func refreshTrust() async {
         guard !isStopped else { return }
         do { try await validateTrust() }
@@ -169,6 +184,7 @@ public final class NativeMainNode {
                             switch delivery {
                             case let .probe(bytes): try self.onDeliveryProbe(bytes)
                             case let .clipboard(message): try self.onClipboard(message)
+                            case let .inputLease(message): try self.onInputLease(message)
                             }
                         }
                     } catch { self.close(reason: "trust-invalidated:\(error)") }
@@ -191,6 +207,18 @@ public final class NativeMainNode {
                 }
                 guard self.isActive else { throw ControlProtocolError.notReady }
                 try self.onClipboard(message)
+            }
+            peer.onInputLease = { [weak self] message in
+                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+                if self.snapshot.phase == .checkingTrust { try self.queue(.inputLease(message), bytes: message.encoded().count); return }
+                guard self.isActive else { throw ControlProtocolError.notReady }
+                try self.onInputLease(message)
+            }
+            peer.onInputEnvelope = { [weak self] envelope in
+                // No valid locally granted lease exists before this owner is
+                // active. Do not retain/decode early event payloads as probes.
+                guard let self, self.isActive else { throw ControlProtocolError.notReady }
+                try self.onInputEnvelope(envelope)
             }
             peer.onClosed = { [weak self] reason in self?.close(reason: "transport:\(reason)") }
             peer.start()

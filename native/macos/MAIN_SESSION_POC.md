@@ -22,6 +22,8 @@ Phase0A，使用当前探索性TCP Control，不是冻结合同。配对保存�
 
 单机程序化自检在真实配对后，由第二个原生model等待main、第一个连接，确认两端同binding和active；验证关窗仍活跃、本地unpair关闭main、远端收到EOF关闭，并渲染connected状态。人工交互、Keychain持久路径和双机/Windows不由此证明。
 
+输入独立能力和类型化租约/事件流路由另见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。默认和App仍不协商input；`NativeMainNode.sendInput`是高频同步入口，只有已active且当前binding才可排队，不进行每事件信任文件IO。实际lease、本地权限和线程撤权仍必须由应用业务owner负责。
+
 ## 未完成
 
 当前为手动host/port+单peer TCP；mDNS、多网卡/接口选择、QUIC业务/双连接、自动重连/仲裁、Bulk绑定、原生输入/文件/音频业务仍待接入；剪贴板当前为手动发送/接收、小于等于1MiB按需下载，详见[业务边界](CLIPBOARD_EXCHANGE_POC.md)。网络owner运行于MainActor，不是实时输入线程；真实sleep/path/permission变化撤权仍需平台验收。内存/冷OCR和完整一期替换门禁保留。

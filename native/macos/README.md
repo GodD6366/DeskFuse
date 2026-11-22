@@ -83,6 +83,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 新增主连接剪贴板支持：设备窗口每连接默认拒收，明确开启后接收历史引用；用户手动发送当前剪贴板、下载 <=1MiB 内容并复制。到达和下载均不自动覆盖general pasteboard，显式重分享新建当前发送者的不可变Offer。绑定/队列/保留期和未完成范围见 [CLIPBOARD_EXCHANGE_POC.md](CLIPBOARD_EXCHANGE_POC.md)。`--pairing-ui`现在同时验证实际App的这一闭环。
 
+输入租约消息与独立可靠/Motion通道路由见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。只有显式协商input的开发owner可用；App尚不协商该能力，路由fixture不授予本机控制或OS输入权限。
+
 ## 调用责任
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。

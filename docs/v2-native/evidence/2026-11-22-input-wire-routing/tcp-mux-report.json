@@ -1,0 +1,20 @@
+{
+  "bulkBytes" : 1048576,
+  "bulkHashMatches" : true,
+  "cancellationAcknowledged" : true,
+  "controlEchoed" : true,
+  "crossMachineInterop" : false,
+  "detail" : "1MiB exact hash, Control/Input echoes, even stream, RESET fence and FIN credit settlement; backpressure hits=55",
+  "framesReceived" : 90,
+  "framesSent" : 90,
+  "inputEchoed" : true,
+  "inputLatencyMeasured" : false,
+  "maximumOutstandingSocketWrites" : 1,
+  "mutualCertificateChecks" : 2,
+  "passed" : true,
+  "peakQueuedSendBytes" : 262189,
+  "peakReceiveBytes" : 32768,
+  "protocolFrozen" : false,
+  "scope" : "single-host-native-tcp-multiplexing",
+  "serverInitiatedStreamEchoed" : true
+}
