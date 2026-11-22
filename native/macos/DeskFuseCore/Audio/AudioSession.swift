@@ -78,6 +78,11 @@ public struct AudioSessionLifecycle: Equatable, Sendable {
             fail(.clockRegressed)
             return false
         }
+        guard nowNanos >= startedAtNanos,
+              nowNanos - startedAtNanos < AudioSessionTimers.negotiationNanos else {
+            fail(nowNanos < startedAtNanos ? .clockRegressed : .negotiationTimeout)
+            return false
+        }
         phase = .active
         negotiatedAtNanos = nowNanos
         lastActivityNanos = nowNanos
@@ -699,9 +704,9 @@ public struct AudioSinkSession {
             channelCount: parameters.channels,
             sampleRate: AudioSessionParameters.sampleRate
         )
-        if let failure = lifecycle.touch(nowNanos: nowNanos) {
-            return .failed(failure)
-        }
+        // Synthetic PLC is not received media activity. Refreshing the receive
+        // timer here would keep a disconnected peer alive indefinitely.
+        _ = nowNanos
         statistics.concealedFrames += 1
         statistics.jitter = jitter.currentStatistics
         guard let frame else { return .silence }
