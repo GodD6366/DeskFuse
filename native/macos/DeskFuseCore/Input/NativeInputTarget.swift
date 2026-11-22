@@ -5,6 +5,8 @@ public enum InputTargetError: String, Error, Sendable { case unavailable, protoc
 /// One main binding, one local display/topology, one controller. This receiver
 /// never treats a network Request or Grant as local permission. App-level UI and
 /// platform permission preflight must explicitly enable it with a suitable sink.
+public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
+
 @MainActor
 public final class NativeInputTarget {
     public var onChanged: @MainActor () -> Void = {}
@@ -14,9 +16,8 @@ public final class NativeInputTarget {
     public private(set) var failure: String?
     private let main: NativeMainNode
     private let session: InputSession
-    private let displayID: String
+    private let displaySinks: [String: InputSinkFactory]
     private let topologyGeneration: UInt64
-    private let makeSink: @Sendable () throws -> any InputBatchSink
     private var executor: InputExecutionThread?
     private var retired: [InputExecutionThread] = []
     private var processing: Task<Void, Never>?
@@ -26,12 +27,15 @@ public final class NativeInputTarget {
     private var generation = 0
     private var deadline: UInt64 = 0
 
-    public init(main: NativeMainNode, local: DeviceID, displayID: String, topologyGeneration: UInt64,
-                makeSink: @escaping @Sendable () throws -> any InputBatchSink) throws {
-        guard main.isActive, let binding = main.snapshot.binding, local == main.localDeviceID, local != main.snapshot.peer else { throw InputTargetError.unavailable }
-        // Reuse the same bounded target validation as the wire boundary.
-        _ = try InputLeaseWireMessage.request(requestID: UUID(), displayID: displayID, topologyGeneration: topologyGeneration, ttl: 1).encoded()
-        self.main = main; self.displayID = displayID; self.topologyGeneration = topologyGeneration; self.makeSink = makeSink
+    public convenience init(main: NativeMainNode, local: DeviceID, displayID: String, topologyGeneration: UInt64,
+                            makeSink: @escaping InputSinkFactory) throws {
+        try self.init(main: main, local: local, displaySinks: [displayID: makeSink], topologyGeneration: topologyGeneration)
+    }
+    public init(main: NativeMainNode, local: DeviceID, displaySinks: [String: InputSinkFactory], topologyGeneration: UInt64) throws {
+        guard main.isActive, let binding = main.snapshot.binding, local == main.localDeviceID, local != main.snapshot.peer,
+              (1...16).contains(displaySinks.count) else { throw InputTargetError.unavailable }
+        for id in displaySinks.keys { _ = try InputLeaseWireMessage.request(requestID: UUID(), displayID: id, topologyGeneration: topologyGeneration, ttl: 1).encoded() }
+        self.main = main; self.displaySinks = displaySinks; self.topologyGeneration = topologyGeneration
         session = InputSession(id: binding.sessionID, generation: binding.generation, controller: main.snapshot.peer, target: local)
         timer = Task { [weak self] in
             while !Task.isCancelled {
@@ -107,7 +111,7 @@ public final class NativeInputTarget {
                     guard requestIDs.count < 1_024, requestIDs.insert(request).inserted else { throw InputTargetError.protocolViolation }
                     if !allowed { try await main.sendInputLease(.denied(requestID: request, reason: .permissionDenied)); continue }
                     if lease != nil { try await main.sendInputLease(.denied(requestID: request, reason: .busy)); continue }
-                    guard display == displayID, topology == topologyGeneration else {
+                    guard let makeSink = displaySinks[display], topology == topologyGeneration else {
                         try await main.sendInputLease(.denied(requestID: request, reason: .wrongTarget)); continue
                     }
                     if executor == nil {
@@ -123,14 +127,14 @@ public final class NativeInputTarget {
                     }
                     try check(operation)
                     guard let executor else { throw InputTargetError.threadRejected }
-                    let fresh = InputLease(id: try ControlBinding.fresh().sessionID, session: session, displayID: displayID, topologyGeneration: topologyGeneration)
+                    let fresh = InputLease(id: try ControlBinding.fresh().sessionID, session: session, displayID: display, topologyGeneration: topologyGeneration)
                     guard let granted = await executor.execute(.grant(fresh, ttl: ttl)), granted.failure == nil, granted.result.disposition == .accepted else { throw InputTargetError.threadRejected }
                     try check(operation)
                     lease = fresh; deadline = granted.uptimeMilliseconds + ttl
                     guard Self.now < deadline else { revokeLocally(.expired); continue }
                     // Recheck local authorization AFTER main trust IO and before
                     // enqueue, so withdrawal cannot send a stale Grant.
-                    try await main.sendInputLease(.grant(requestID: request, leaseID: fresh.id, displayID: displayID, topologyGeneration: topologyGeneration, ttl: ttl)) {
+                    try await main.sendInputLease(.grant(requestID: request, leaseID: fresh.id, displayID: display, topologyGeneration: topologyGeneration, ttl: ttl)) {
                         !self.isStopped && self.allowed && operation == self.generation && self.lease == fresh && Self.now < self.deadline
                     }
                     if operation == generation, !isStopped { onChanged() }

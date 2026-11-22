@@ -78,7 +78,7 @@ struct DevicesView: View {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
                     if !model.inputLocalDisplays.isEmpty {
-                        Picker("本机接收控制的显示器", selection: $model.inputLocalDisplayID) {
+                        Picker("本机跨屏起点显示器", selection: $model.inputLocalDisplayID) {
                             ForEach(model.inputLocalDisplays, id: \.id) { display in Text(display.name).tag(display.id) }
                         }.disabled(model.hasMainAttempt)
                     }
@@ -91,6 +91,13 @@ struct DevicesView: View {
                                     Picker("对端显示器", selection: $model.inputRemoteDisplayID) {
                                         ForEach(model.inputRemoteDisplays, id: \.id) { display in Text(display.name).tag(display.id) }
                                     }.disabled(model.inputControlling)
+                                }
+                                HStack {
+                                    Picker("对端在本机的", selection: $model.remoteScreenSide) {
+                                        Text("左侧").tag(ScreenSide.left); Text("右侧").tag(ScreenSide.right)
+                                        Text("上方").tag(ScreenSide.above); Text("下方").tag(ScreenSide.below)
+                                    }.disabled(model.inputControlling)
+                                    Toggle("自动跨屏", isOn: Binding(get: { model.screenCrossing }, set: { model.setScreenCrossing($0) })).disabled(model.inputReceiving)
                                 }
                                 HStack {
                                     if model.inputControlling { Button("返回本机") { model.endInputControl() } }

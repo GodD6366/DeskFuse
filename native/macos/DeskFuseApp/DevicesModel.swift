@@ -59,6 +59,14 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var inputLocalDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputReceiving = false
+    @Published private(set) var screenCrossing = false
+    @Published var remoteScreenSide = ScreenSide.right
+    private var boundaryMonitor: Task<Void, Never>?
+    private var boundaryPoint: InputAnchor?
+    private var activeBoundary: ScreenBoundary?
+    private var boundaryReturn: InputAnchor?
+    private var boundaryCooldown: UInt64 = 0
+    private var boundaryEnteredAt: UInt64 = 0
     @Published private(set) var inputPhase: InputControllerPhase = .idle
     @Published private(set) var inputStatus = ""
     @Published private(set) var inputError: String?
@@ -670,10 +678,15 @@ final class DevicesModel: ObservableObject {
         guard let display = displays.first(where: { $0.id == inputLocalDisplayID }) ?? displays.first else { throw InputTargetError.unavailable }
         inputLocalDisplays = displays; inputLocalDisplayID = display.id
         inputTopology += 1
-        let bounds = display.bounds
-        let target = try NativeInputTarget(main: opened, local: opened.localDeviceID, displayID: display.id, topologyGeneration: inputTopology) {
-            try MacCGEventSink(bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height), initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y))
+        guard displays.count <= 16 else { throw InputTargetError.capacity }
+        var sinks: [String: InputSinkFactory] = [:]
+        for display in displays {
+            let bounds = display.bounds
+            sinks[display.id] = {
+                try MacCGEventSink(bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height), initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y))
+            }
         }
+        let target = try NativeInputTarget(main: opened, local: opened.localDeviceID, displaySinks: sinks, topologyGeneration: inputTopology)
         let source = try NativeInputController(main: opened)
         inputTarget = target; inputSource = source; inputReceiving = false; inputPhase = .idle; inputError = nil
         opened.onInputLease = { [weak self, weak target, weak source, weak opened] message in
@@ -684,8 +697,12 @@ final class DevicesModel: ObservableObject {
                 guard !self.inputControlling else { throw InputTargetError.protocolViolation }
                 self.inputRemoteTopology = generation; self.inputRemoteDisplays = displays
                 self.inputRemoteDisplayID = displays.first?.id ?? ""
-            case .request, .renew, .release:
-                guard !self.inputControlling else { throw InputTargetError.protocolViolation }
+            case .request:
+                // Receiving permission is mutually exclusive with source mode.
+                // A simultaneous peer request is denied by the bounded target
+                // owner, instead of tearing down an otherwise healthy main.
+                try target?.receiveLease(message)
+            case .renew, .release:
                 try target?.receiveLease(message)
             default: try source?.receive(message)
             }
@@ -698,7 +715,11 @@ final class DevicesModel: ObservableObject {
             case .requesting: self.inputStatus = "正在请求对端允许控制…"
             case .granted: self.inputStatus = "对端已授予控制，正在准备本机捕获…"
             case .releasing: self.inputStatus = "已停止捕获，正在等待对端释放确认"
-            case .idle: if source.denial == nil { self.inputStatus = "已返回本机" }
+            case .idle:
+                if source.denial == nil { self.inputStatus = "已返回本机" }
+                self.completeBoundaryReturn()
+                self.boundaryCooldown = NativePairingClock.milliseconds + 750
+
             case .closed: self.inputStatus = "控制已停止"
             case .controlling: break
             }
@@ -717,9 +738,10 @@ final class DevicesModel: ObservableObject {
         let topology = inputTopology
         Task { [weak self, weak opened] in
             guard let self, let opened, self.main === opened else { return }
-            do { try await opened.sendInputLease(.targets(topologyGeneration: topology, displays: [display])) }
+            do { try await opened.sendInputLease(.targets(topologyGeneration: topology, displays: displays)) }
             catch { if self.main === opened, opened.isActive { self.recordInput(error); opened.close(reason: "input-topology-failed") } }
         }
+        startBoundaryMonitor()
         inputMonitor = Task { [weak self, weak opened] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -735,13 +757,65 @@ final class DevicesModel: ObservableObject {
             }
         }
     }
+    func setScreenCrossing(_ enabled: Bool) {
+        if enabled {
+            guard inputAvailable, !inputReceiving, !inputControlling,
+                  AXIsProcessTrusted(), CGPreflightListenEventAccess(), !inputRemoteDisplays.isEmpty else {
+                inputError = "请先连接、关闭本机接收控制，并允许辅助功能和输入监控，再开启跨屏。"; return
+            }
+        }
+        screenCrossing = enabled; boundaryPoint = nil
+        if !enabled, activeBoundary != nil { endInputControl() }
+    }
+    private func startBoundaryMonitor() {
+        boundaryMonitor?.cancel()
+        boundaryMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                guard let self else { return }
+                guard self.screenCrossing, self.inputAvailable, !self.inputReceiving, !self.inputControlling, !self.startingInput,
+                      NativePairingClock.milliseconds >= self.boundaryCooldown else { self.boundaryPoint = nil; continue }
+                guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else {
+                    self.screenCrossing = false; self.inputError = "输入权限已撤回，已关闭自动跨屏。"; continue
+                }
+                guard let location = CGEvent(source: nil)?.location,
+                      let local = self.inputLocalDisplays.first(where: { $0.id == self.inputLocalDisplayID }),
+                      let remote = self.inputRemoteDisplays.first(where: { $0.id == self.inputRemoteDisplayID }) else { continue }
+                let current = InputAnchor(x: location.x, y: location.y), previous = self.boundaryPoint
+                self.boundaryPoint = current
+                let boundary = ScreenBoundary(local: local.bounds, remote: remote.bounds, side: self.remoteScreenSide)
+                let others = self.inputLocalDisplays.filter { $0.id != local.id }.map(\.bounds)
+                guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others) else { continue }
+                // Initial crossing while a physical key/button is down would
+                // split its release across machines. Wait for a clean entry.
+                guard !MacHIDKeyMap.usageToVirtualKey.values.contains(where: { CGEventSource.keyState(.hidSystemState, key: $0) }),
+                      !(0..<32).contains(where: { CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!) }) else { continue }
+                self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
+                await self.beginInputControl(entry: boundary.remoteEntry(from: current), boundary: boundary)
+            }
+        }
+    }
+    private func completeBoundaryReturn() {
+        activeBoundary = nil
+        guard let point = boundaryReturn else { return }
+        boundaryReturn = nil
+        let operation = inputGeneration, capture = inputCapture
+        Task { [weak self] in
+            await capture?.close()
+            guard let self, self.inputGeneration == operation, self.inputSource?.phase == .idle else { return }
+            if self.inputCapture === capture { self.inputCapture = nil }
+            guard AXIsProcessTrusted() else { return }
+            if CGWarpMouseCursorPosition(CGPoint(x: point.x, y: point.y)) != .success { self.inputError = "已返回本机，但光标复位未完成。" }
+        }
+    }
     func setInputReceiving(_ allowed: Bool) {
         guard inputAvailable, !inputControlling, let target = inputTarget else { return }
         inputError = nil
+        if allowed { screenCrossing = false; boundaryPoint = nil }
         if allowed, !CGPreflightPostEventAccess() { inputError = "请在系统设置的辅助功能中允许 DeskFuse Native Dev，再开启接收。"; return }
         do { try target.setAllowed(allowed) } catch { recordInput(error) }
     }
-    func beginInputControl() async {
+    func beginInputControl(entry: InputAnchor? = nil, boundary: ScreenBoundary? = nil) async {
         guard !startingInput, inputAvailable, !inputReceiving, !inputControlling, let source = inputSource,
               let display = inputRemoteDisplays.first(where: { $0.id == inputRemoteDisplayID }) else { return }
         startingInput = true; inputError = nil
@@ -753,7 +827,8 @@ final class DevicesModel: ObservableObject {
             let timeout = ContinuousClock.now.advanced(by: .seconds(2))
             while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout { try await Task.sleep(for: .milliseconds(5)) }
             guard operation == inputGeneration, inputSource === source, source.phase == .granted else { return }
-            try source.begin(anchor: display.bounds.center)
+            try source.begin(anchor: entry ?? display.bounds.center)
+            activeBoundary = boundary; boundaryEnteredAt = NativePairingClock.milliseconds
             guard let deadline = source.captureDeadline else { throw InputControllerError.expired }
             let capture = MacInputCapture(deadline: deadline) { [weak self] in
                 Task { @MainActor in self?.drainInputCapture() }
@@ -785,7 +860,14 @@ final class DevicesModel: ObservableObject {
         do {
             for event in batch.events {
                 switch event {
-                case let .motion(totals): try source.move(dx: totals.dx, dy: totals.dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
+                case let .motion(totals):
+                    if let boundary = activeBoundary, !source.hasHeldControls,
+                       NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
+                       boundary.shouldReturn(anchor: source.currentAnchor, dx: totals.dx, dy: totals.dy) {
+                        boundaryReturn = boundary.localReturn(from: source.currentAnchor)
+                        endInputControl(); return
+                    }
+                    try source.move(dx: totals.dx, dy: totals.dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
                 case let .semantic(event): try source.send(event)
                 }
             }
@@ -793,6 +875,8 @@ final class DevicesModel: ObservableObject {
     }
     private func stopInput() {
         inputGeneration += 1; inputMonitor?.cancel(); inputMonitor = nil
+        boundaryMonitor?.cancel(); boundaryMonitor = nil; screenCrossing = false
+        activeBoundary = nil; boundaryReturn = nil; boundaryPoint = nil
         let capture = inputCapture, target = inputTarget, source = inputSource
         inputCapture = nil; inputTarget = nil; inputSource = nil
         capture?.stop(); target?.stop()

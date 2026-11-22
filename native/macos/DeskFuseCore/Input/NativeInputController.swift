@@ -13,6 +13,8 @@ public final class NativeInputController {
     public private(set) var lease: InputLease?
     public private(set) var denial: InputLeaseDenial?
     public private(set) var failure: String?
+    public var currentAnchor: InputAnchor { anchor }
+    public var hasHeldControls: Bool { !held.isEmpty }
     public var canCapture: Bool { phase == .controlling && lease != nil && main.isActive && Self.now < deadline }
     public var captureDeadline: UInt64? { canCapture ? deadline : nil }
     public var isStopped: Bool { phase == .closed }
