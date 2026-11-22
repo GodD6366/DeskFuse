@@ -116,6 +116,17 @@ final class TransferDirectory {
         guard renameatx_np(descriptor, name, target.descriptor, destination, UInt32(RENAME_EXCL)) == 0 else { throw TransferError.unsafeFile }
     }
     func synchronize() throws { guard fsync(descriptor) == 0 else { throw TransferError.unsafeFile } }
+    /// A preflight, not an OS reservation: unrelated apps can still consume
+    /// space afterwards. Use the opened volume, not a replaceable URL path.
+    /// Preserve 64MiB for metadata/recovery rather than filling the filesystem.
+    func requireAvailable(_ bytes: UInt64) throws {
+        var info = statfs()
+        guard fstatfs(descriptor, &info) == 0 else { throw TransferError.unsafeFile }
+        guard info.f_bavail > 0, info.f_bsize > 0 else { throw TransferError.insufficientDiskSpace }
+        let (available, overflow) = UInt64(info.f_bavail).multipliedReportingOverflow(by: UInt64(info.f_bsize))
+        let reserve: UInt64 = 64 * 1024 * 1024
+        guard !overflow, available >= reserve, bytes <= available - reserve else { throw TransferError.insufficientDiskSpace }
+    }
     func exists(_ name: String) throws -> Bool {
         try flatName(name)
         var info = stat()

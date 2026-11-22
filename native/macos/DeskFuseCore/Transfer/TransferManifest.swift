@@ -4,7 +4,7 @@ import Foundation
 public enum TransferError: String, Error, Sendable {
     case invalidManifest, invalidPath, nameConflict, missingParent, tooLarge, unsafeFile, sourceChanged
     case missingTransfer, missingFile, bindingMismatch, invalidChunk, readerLimit, inUse, alreadyOpen, closed
-    case integrityFailure, paused
+    case integrityFailure, paused, insufficientDiskSpace
 }
 public enum TransferEntryKind: UInt8, Codable, Sendable { case directory = 1, file = 2 }
 public struct TransferEntry: Equatable, Sendable {

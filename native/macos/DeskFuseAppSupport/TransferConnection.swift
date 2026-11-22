@@ -10,7 +10,8 @@ public struct IncomingTransfer: Sendable, Identifiable {
     public var title: String { manifest.entries.filter { !$0.path.contains("/") }.map(\.path).joined(separator: "、") }
 }
 /// One authorized main peer, one ordered business worker and at most one
-/// incoming file request. Bulk messages never authorize unannounced snapshots.
+/// incoming file job with a bounded pipelined chunk window. Bulk messages never
+/// authorize unannounced snapshots. Disk changes stay on one ordered worker.
 @MainActor
 public final class TransferConnection {
     public var onUpdate: @MainActor ([IncomingTransfer]) -> Void = { _ in }
@@ -32,7 +33,7 @@ public final class TransferConnection {
         let transfer: UUID
         var request: UUID
         var file: Int
-        var chunk: UInt64
+        var inFlight: Set<UInt64> = []
         var lastActivity: UInt64
     }
     private let main: NativeMainNode
@@ -50,6 +51,7 @@ public final class TransferConnection {
     private var epoch: UInt64 = 0
     private var restored = false
     private var closeToken: UUID?
+    public static let chunkWindow = 4
     private static var now: UInt64 { NativePairingClock.milliseconds }
     public init(main: NativeMainNode, bulk: ClipboardBulkTransport, library: TransferLibrary) {
         self.main = main; self.bulk = bulk; self.library = library
@@ -118,8 +120,8 @@ public final class TransferConnection {
             catch {
                 pending.completion?.resume(throwing: error)
                 guard !isStopped else { break }
-                onError(String(String(describing: error).prefix(512)))
-                await pauseDownloads(reason: String(describing: error))
+                onError(Self.recovery(error))
+                await pauseDownloads(reason: Self.recovery(error))
                 // A malformed/unauthorized object request is a protocol fault;
                 // ordinary disk/Bulk failures preserve the independent main.
                 if let error = error as? TransferError, [.bindingMismatch,.invalidChunk,.invalidManifest].contains(error) {
@@ -207,27 +209,38 @@ public final class TransferConnection {
         let restored = try await library.receiver.retry(transferID: id, source: main.snapshot.peer, manifestHash: manifest.sha256)
         try receiveLive(generation); items[index].progress = restored
         try await bulk.ensureActive(); try receiveLive(generation)
-        receiving = Receiving(transfer: id, request: UUID(), file: -1, chunk: 0, lastActivity: Self.now)
+        receiving = Receiving(transfer: id, request: UUID(), file: -1, lastActivity: Self.now)
         items[index].active = true
         try await requestNext(generation: generation)
     }
     private func requestNext(generation: UInt64) async throws {
         guard var job = receiving, let index = items.firstIndex(where: { $0.id == job.transfer }) else { throw TransferError.missingTransfer }
+        try receiveLive(generation)
+        guard job.inFlight.count < Self.chunkWindow else { return }
         let manifest = items[index].manifest
         for (file, entry) in manifest.entries.enumerated() where entry.kind == .file {
-            let missing = try await library.receiver.missingChunks(transferID: job.transfer, source: main.snapshot.peer, manifestHash: manifest.sha256, fileIndex: file, limit: 1)
+            // Never cross a file boundary while any request still refers to the
+            // previous reader. A page includes at most four in-flight indices.
+            if !job.inFlight.isEmpty, file != job.file { continue }
+            let missing = try await library.receiver.missingChunks(transferID: job.transfer, source: main.snapshot.peer, manifestHash: manifest.sha256, fileIndex: file, limit: Self.chunkWindow)
             try receiveLive(generation)
-            if let chunk = missing.first {
+            if !missing.isEmpty {
                 if file != job.file {
                     guard retiredRequests.count < 1024 else { throw TransferError.tooLarge }
                     if job.file >= 0 { retiredRequests.insert(job.request); try await send(.done(requestID: job.request)); try receiveLive(generation) }
                     job.request = UUID(); job.file = file
                 }
-                job.chunk = chunk; job.lastActivity = Self.now; receiving = job
-                try await send(.pull(transferID: job.transfer, manifestHash: manifest.sha256, requestID: job.request, fileIndex: UInt32(file), chunkIndex: chunk))
+                for chunk in missing where !job.inFlight.contains(chunk) {
+                    guard job.inFlight.count < Self.chunkWindow else { break }
+                    job.inFlight.insert(chunk); job.lastActivity = Self.now; receiving = job
+                    try await send(.pull(transferID: job.transfer, manifestHash: manifest.sha256, requestID: job.request, fileIndex: UInt32(file), chunkIndex: chunk))
+                    try receiveLive(generation)
+                }
                 return
             }
+            guard job.inFlight.isEmpty else { return }
         }
+        guard job.inFlight.isEmpty else { return }
         if job.file >= 0 { retiredRequests.insert(job.request); try await send(.done(requestID: job.request)); try receiveLive(generation) }
         let progress = try await library.receiver.status(job.transfer); try receiveLive(generation)
         guard progress.phase == .verified else { throw TransferError.integrityFailure }
@@ -262,13 +275,14 @@ public final class TransferConnection {
         case let .chunk(request, chunk, bytes):
             if retiredRequests.contains(request) || !receiveAllowed { return }
             let generation = epoch
-            guard receiveAllowed, let job = receiving, job.request == request, job.chunk == chunk,
+            guard receiveAllowed, var job = receiving, job.request == request, job.inFlight.contains(chunk),
                   let index = items.firstIndex(where: { $0.id == job.transfer }) else { throw TransferError.invalidChunk }
             let manifest = items[index].manifest
             let status = try await library.receiver.appendChunk(transferID: job.transfer, source: main.snapshot.peer, manifestHash: manifest.sha256, fileIndex: job.file, chunkIndex: chunk, bytes: bytes)
             try receiveLive(generation); items[index].progress = status
-            // The next Pull acknowledges this persisted block. No full file is
-            // buffered and at most one incoming block is outstanding.
+            job.inFlight.remove(chunk); job.lastActivity = Self.now; receiving = job
+            // Replenish a window slot only after this block is durable. An
+            // interrupted window is recovered solely from the persisted bitmap.
             try await requestNext(generation: generation)
         case let .done(request), let .cancel(request):
             if let reader = readers.removeValue(forKey: request) { await library.source.endRead(reader.token) }
@@ -302,4 +316,8 @@ public final class TransferConnection {
     private func live() throws { guard !isStopped, main.isActive else { throw TransferError.closed } }
     private func receiveLive(_ generation: UInt64) throws { try live(); guard receiveAllowed, generation == epoch else { throw TransferError.paused } }
     private func publish() { guard !isStopped else { return }; onUpdate(items) }
+    public static func recovery(_ error: any Error) -> String {
+        if error as? TransferError == .insufficientDiskSpace { return "磁盘可用空间不足。请释放空间后继续，已保存的传输进度会保留。" }
+        return String(String(describing: error).prefix(512))
+    }
 }

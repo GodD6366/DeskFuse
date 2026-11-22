@@ -145,6 +145,7 @@ public actor TransferSourceStore {
         case S_IFREG:
             let size = UInt64(before.size)
             guard size <= remainingQuota - total else { throw TransferError.tooLarge }
+            try root.requireAvailable(size + UInt64(TransferManifest.maximumEncodedBytes))
             let name = UUID().uuidString, output = try job.createFile(name)
             let inputFD = dup(descriptor)
             guard inputFD >= 0 else { try? output.close(); throw TransferError.unsafeFile }
