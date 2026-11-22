@@ -130,6 +130,9 @@ final class AppRuntime: ObservableObject {
                 isReady = true
                 if !stopping { monitorOwnership(); startHistoryMaintenance() }
                 await openWorkflows(deviceID: source.fingerprint)
+                if !stopping, !ephemeral, preferences.peerConnections.values.contains(where: \.restoreOnLaunch) {
+                    await devicesModel().start()
+                }
             } catch {
                 try? await session?.close()
                 await transfers?.close(); transfers = nil
@@ -247,7 +250,7 @@ final class AppRuntime: ObservableObject {
                 defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
                 let id = try await request.task.value
                 try Task.checkCancellation()
-                guard !stopping, board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+                guard !stopping, board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
                 return id
             }
             // A new generation waits for the bounded old helper instead of
@@ -257,7 +260,7 @@ final class AppRuntime: ObservableObject {
         }
         try Task.checkCancellation()
         guard !stopping, let session else { throw AppActionError.sessionUnavailable }
-        guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        guard board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
         if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
             throw AppHistoryPolicyError.excludedApplication
         }
@@ -268,7 +271,7 @@ final class AppRuntime: ObservableObject {
         defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
         let id = try await request.task.value
         try Task.checkCancellation()
-        guard !stopping, board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        guard !stopping, board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
         return id
     }
     private func startHistoryMaintenance() {
