@@ -17,10 +17,16 @@ public struct HistoryClock: Sendable {
 public struct HistoryLimits: Sendable {
     public let entries: Int
     public let bytes: Int
-    public init(entries: Int = 5000, bytes: Int = 1_073_741_824) throws {
+    public let collections: HistoryCollectionLimits
+    public init(
+        entries: Int = 5000,
+        bytes: Int = 1_073_741_824,
+        collections: HistoryCollectionLimits = .standard
+    ) throws {
         guard entries > 0, entries <= 100_000, bytes > 0, bytes <= 16 * 1_073_741_824 else { throw HistoryError.invalidData }
         self.entries = entries
         self.bytes = bytes
+        self.collections = collections
     }
 }
 
@@ -29,6 +35,7 @@ public enum HistoryFavorite: Sendable { case none, reference, offline }
 public struct HistoryEntry: Sendable {
     public let id: UUID
     public let preview: String
+    public let title: String
     public let favorite: Bool
     public let offlineFavorite: Bool
     public let availability: HistoryAvailability
@@ -146,6 +153,7 @@ public actor ClipboardHistoryStore {
                     try db.execute("INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite) VALUES(?,?,?,'',0,0)",
                                    [.text(id), .text(hash), .integer(now.wallMilliseconds)])
                     try db.execute("INSERT INTO history_fts(id,text) VALUES(?,'')", [.text(id)])
+                    try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,'')", [.text(id)])
                 } else { try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(id)]) }
                 let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 if !alreadyOffered {
@@ -207,18 +215,207 @@ public actor ClipboardHistoryStore {
             rows = try db.rows("SELECT * FROM history \(favoritesOnly ? "WHERE favorite=1" : "") ORDER BY last_used DESC,id LIMIT ? OFFSET ?", [.integer(Int64(limit)), .integer(Int64(offset))])
         } else if query.count >= 3 {
             let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-            rows = try db.rows("SELECT h.* FROM history h WHERE h.id IN (SELECT id FROM history_fts WHERE history_fts MATCH ? UNION SELECT id FROM history_ocr_fts WHERE history_ocr_fts MATCH ?) \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text(phrase), .text(phrase), .integer(Int64(limit)), .integer(Int64(offset))])
+            rows = try db.rows("SELECT h.* FROM history h WHERE h.id IN (SELECT id FROM history_fts WHERE history_fts MATCH ? UNION SELECT id FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT id FROM history_ocr_fts WHERE history_ocr_fts MATCH ?) \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text(phrase), .text(phrase), .text(phrase), .integer(Int64(limit)), .integer(Int64(offset))])
         } else {
             let escaped = query.replacingOccurrences(of: "!", with: "!!").replacingOccurrences(of: "%", with: "!%").replacingOccurrences(of: "_", with: "!_")
-            rows = try db.rows("SELECT h.* FROM history h LEFT JOIN history_ocr o ON o.history_id=h.id WHERE (h.preview LIKE ? ESCAPE '!' OR o.text LIKE ? ESCAPE '!') \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text("%" + escaped + "%"), .text("%" + escaped + "%"), .integer(Int64(limit)), .integer(Int64(offset))])
+            rows = try db.rows("SELECT h.* FROM history h LEFT JOIN history_ocr o ON o.history_id=h.id WHERE (h.preview LIKE ? ESCAPE '!' OR h.title LIKE ? ESCAPE '!' OR o.text LIKE ? ESCAPE '!') \(favoritesOnly ? "AND h.favorite=1" : "") ORDER BY h.last_used DESC,h.id LIMIT ? OFFSET ?", [.text("%" + escaped + "%"), .text("%" + escaped + "%"), .text("%" + escaped + "%"), .integer(Int64(limit)), .integer(Int64(offset))])
         }
         return try rows.map { row in
             guard let text = row["id"]?.text, let id = UUID(uuidString: text) else { throw HistoryError.invalidData }
-            return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", favorite: row["favorite"]?.int == 1,
+            return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", title: row["title"]?.text ?? "", favorite: row["favorite"]?.int == 1,
                                 offlineFavorite: row["offline_favorite"]?.int == 1, availability: try availability(text),
                                 lastUsedMilliseconds: row["last_used"]?.int ?? 0,
                                 formats: try db.rows("SELECT DISTINCT r.type FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=? ORDER BY r.type", [.text(text)]).compactMap { $0["type"]?.text },
                                 recognizedPreview: try db.rows("SELECT substr(text,1,120) AS preview FROM history_ocr WHERE history_id=?", [.text(text)]).first?["preview"]?.text)
+        }
+    }
+
+    /// Titles are user metadata, not content: changing one never mutates an
+    /// Offer, Blob, content hash or the original text index.
+    public func setTitle(_ id: UUID, title: String?) throws {
+        try requireHistory(id)
+        let value = try HistoryCollectionValidation.title(title, limits: limits.collections)
+        try db.transaction {
+            try db.execute("UPDATE history SET title=? WHERE id=?", [.text(value), .text(id.uuidString)])
+            try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id.uuidString)])
+            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(id.uuidString), .text(value)])
+        }
+    }
+
+    public func title(_ id: UUID) throws -> String? {
+        try requireHistory(id)
+        guard let title = try db.rows("SELECT title FROM history WHERE id=?", [.text(id.uuidString)]).first?["title"]?.text,
+              !title.isEmpty else { return nil }
+        return title
+    }
+
+    public func lists() throws -> [HistoryList] {
+        try db.rows(
+            "SELECT l.id,l.name,l.position,l.created_at,l.updated_at,(SELECT COUNT(*) FROM history_list_members m WHERE m.list_id=l.id) AS members FROM history_lists l ORDER BY l.position,l.id"
+        ).map(historyList)
+    }
+
+    public func list(_ id: String) throws -> HistoryListContents {
+        let listID = try HistoryCollectionValidation.listID(id, limits: limits.collections)
+        guard let row = try db.rows(
+            "SELECT l.id,l.name,l.position,l.created_at,l.updated_at,(SELECT COUNT(*) FROM history_list_members m WHERE m.list_id=l.id) AS members FROM history_lists l WHERE l.id=?",
+            [.text(listID)]
+        ).first else { throw HistoryError.missingEntry }
+        let members = try db.rows(
+            "SELECT m.history_id,m.position,h.title,h.preview FROM history_list_members m JOIN history h ON h.id=m.history_id WHERE m.list_id=? ORDER BY m.position,m.history_id",
+            [.text(listID)]
+        ).map { row in
+            guard let text = row["history_id"]?.text, let historyID = UUID(uuidString: text) else {
+                throw HistoryError.invalidData
+            }
+            return HistoryListMember(
+                historyID: historyID, position: row["position"]?.int ?? 0,
+                title: row["title"]?.text ?? "", preview: row["preview"]?.text ?? "",
+                availability: try availability(text)
+            )
+        }
+        return HistoryListContents(list: try historyList(row), members: members)
+    }
+
+    @discardableResult
+    public func createList(name: String, position requested: Int64? = nil) throws -> HistoryList {
+        let name = try HistoryCollectionValidation.listName(name, limits: limits.collections)
+        let now = try instant()
+        return try db.transaction {
+            let count = try db.scalar("SELECT COUNT(*) FROM history_lists")
+            guard count < Int64(limits.collections.lists) else {
+                throw HistoryError.protectedCapacity
+            }
+            // Migration preserves v1 positions, which can contain gaps or the
+            // largest Int64. Normalize before an insertion can increment them.
+            let ordered = try db.rows("SELECT id FROM history_lists ORDER BY position,id")
+            for (index, row) in ordered.enumerated() {
+                guard let id = row["id"]?.text else { throw HistoryError.invalidData }
+                try db.execute("UPDATE history_lists SET position=? WHERE id=?", [.integer(Int64(index)), .text(id)])
+            }
+            let position: Int64
+            if let requested {
+                guard requested >= 0, requested <= count else { throw HistoryError.invalidData }
+                position = requested
+                try db.execute("UPDATE history_lists SET position=position+1 WHERE position>=?", [.integer(position)])
+            } else {
+                position = count
+            }
+            let id = UUID().uuidString
+            try db.execute(
+                "INSERT INTO history_lists(id,name,position,created_at,updated_at) VALUES(?,?,?,?,?)",
+                [.text(id), .text(name), .integer(position), .integer(now.wallMilliseconds), .integer(now.wallMilliseconds)]
+            )
+            return HistoryList(
+                id: id, name: name, position: position,
+                createdAtMilliseconds: now.wallMilliseconds, updatedAtMilliseconds: now.wallMilliseconds,
+                memberCount: 0
+            )
+        }
+    }
+
+    public func renameList(_ id: String, to name: String) throws {
+        let listID = try HistoryCollectionValidation.listID(id, limits: limits.collections)
+        let name = try HistoryCollectionValidation.listName(name, limits: limits.collections)
+        let now = try instant()
+        try requireList(listID)
+        try db.execute(
+            "UPDATE history_lists SET name=?,updated_at=? WHERE id=?",
+            [.text(name), .integer(now.wallMilliseconds), .text(listID)]
+        )
+    }
+
+    public func deleteList(_ id: String) throws {
+        let listID = try HistoryCollectionValidation.listID(id, limits: limits.collections)
+        try requireList(listID)
+        try db.transaction {
+            try db.execute("DELETE FROM history_list_members WHERE list_id=?", [.text(listID)])
+            try db.execute("DELETE FROM history_lists WHERE id=?", [.text(listID)])
+        }
+    }
+
+    public func reorderLists(_ ids: [String]) throws {
+        let listIDs = try ids.map { try HistoryCollectionValidation.listID($0, limits: limits.collections) }
+        guard Set(listIDs).count == listIDs.count else { throw HistoryError.invalidData }
+        try db.transaction {
+            let existing = Set(try db.rows("SELECT id FROM history_lists").compactMap { $0["id"]?.text })
+            guard existing == Set(listIDs) else { throw HistoryError.missingEntry }
+            for (position, id) in listIDs.enumerated() {
+                try db.execute("UPDATE history_lists SET position=? WHERE id=?", [.integer(Int64(position)), .text(id)])
+            }
+        }
+    }
+
+    public func addListMember(_ historyID: UUID, to listID: String, at requested: Int64? = nil) throws {
+        let listID = try HistoryCollectionValidation.listID(listID, limits: limits.collections)
+        try requireHistory(historyID)
+        try requireList(listID)
+        let now = try instant()
+        try db.transaction {
+            guard try db.scalar("SELECT COUNT(*) FROM history_list_members") < Int64(limits.collections.members),
+                  try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE list_id=?", [.text(listID)]) < Int64(limits.collections.members) else {
+                throw HistoryError.protectedCapacity
+            }
+            guard try db.scalar(
+                "SELECT COUNT(*) FROM history_list_members WHERE list_id=? AND history_id=?",
+                [.text(listID), .text(historyID.uuidString)]
+            ) == 0 else { throw HistoryError.immutableConflict }
+            let count = try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE list_id=?", [.text(listID)])
+            let position = requested ?? count
+            guard position >= 0, position <= count else { throw HistoryError.invalidData }
+            try db.execute(
+                "UPDATE history_list_members SET position=position+1 WHERE list_id=? AND position>=?",
+                [.text(listID), .integer(position)]
+            )
+            try db.execute(
+                "INSERT INTO history_list_members(list_id,history_id,position,added_at) VALUES(?,?,?,?)",
+                [.text(listID), .text(historyID.uuidString), .integer(position), .integer(now.wallMilliseconds)]
+            )
+            try db.execute("UPDATE history_lists SET updated_at=? WHERE id=?", [.integer(now.wallMilliseconds), .text(listID)])
+        }
+    }
+
+    public func removeListMember(_ historyID: UUID, from listID: String) throws {
+        let listID = try HistoryCollectionValidation.listID(listID, limits: limits.collections)
+        try requireList(listID)
+        guard try db.scalar(
+            "SELECT COUNT(*) FROM history_list_members WHERE list_id=? AND history_id=?",
+            [.text(listID), .text(historyID.uuidString)]
+        ) == 1 else { throw HistoryError.missingEntry }
+        let now = try instant()
+        try db.transaction {
+            try db.execute(
+                "DELETE FROM history_list_members WHERE list_id=? AND history_id=?",
+                [.text(listID), .text(historyID.uuidString)]
+            )
+            let ordered = try db.rows("SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id", [.text(listID)])
+            for (index, row) in ordered.enumerated() {
+                guard let id = row["history_id"]?.text else { throw HistoryError.invalidData }
+                try db.execute("UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
+                               [.integer(Int64(index)), .text(listID), .text(id)])
+            }
+            try db.execute("UPDATE history_lists SET updated_at=? WHERE id=?", [.integer(now.wallMilliseconds), .text(listID)])
+        }
+    }
+
+    /// Replaces every member position in one transaction. The caller must pass
+    /// exactly the current membership set; omissions never silently remove rows.
+    public func reorderListMembers(_ listID: String, historyIDs: [UUID]) throws {
+        let listID = try HistoryCollectionValidation.listID(listID, limits: limits.collections)
+        try requireList(listID)
+        let values = historyIDs.map(\.uuidString)
+        guard Set(values).count == values.count else { throw HistoryError.invalidData }
+        try db.transaction {
+            let existing = Set(try db.rows(
+                "SELECT history_id FROM history_list_members WHERE list_id=?", [.text(listID)]
+            ).compactMap { $0["history_id"]?.text })
+            guard existing == Set(values) else { throw HistoryError.missingEntry }
+            for (position, id) in values.enumerated() {
+                try db.execute(
+                    "UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
+                    [.integer(Int64(position)), .text(listID), .text(id)]
+                )
+            }
         }
     }
 
@@ -678,6 +875,7 @@ public actor ClipboardHistoryStore {
     private func isProtected(_ id: String, now: UInt64) throws -> Bool {
         if try db.scalar("SELECT favorite FROM history WHERE id=?", [.text(id)]) == 1 { return true }
         if try db.scalar("SELECT COUNT(*) FROM protections WHERE history_id=?", [.text(id)]) > 0 { return true }
+        if try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE history_id=?", [.text(id)]) > 0 { return true }
         return try db.rows("SELECT id FROM offers WHERE history_id=? AND withdrawn=0", [.text(id)]).contains { row in
             guard let offer = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { return true }
             return (deadlines[offer] ?? UInt64.max) > now
@@ -712,6 +910,8 @@ public actor ClipboardHistoryStore {
     private func delete(_ id: String) throws {
         try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id)])
         try db.execute("DELETE FROM history_fts WHERE id=?", [.text(id)])
+        try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id)])
+        try db.execute("DELETE FROM history_list_members WHERE history_id=?", [.text(id)])
         try db.execute("DELETE FROM history WHERE id=?", [.text(id)])
     }
     private func dropOrphanBlobs() throws { try db.execute("DELETE FROM blobs WHERE hash NOT IN (SELECT hash FROM representations)") }
@@ -721,6 +921,20 @@ public actor ClipboardHistoryStore {
     }
     private func requireHistory(_ id: UUID) throws {
         guard try db.scalar("SELECT COUNT(*) FROM history WHERE id=?", [.text(id.uuidString)]) == 1 else { throw HistoryError.missingEntry }
+    }
+    private func requireList(_ id: String) throws {
+        guard try db.scalar("SELECT COUNT(*) FROM history_lists WHERE id=?", [.text(id)]) == 1 else { throw HistoryError.missingEntry }
+    }
+    private func historyList(_ row: [String: SQLiteValue]) throws -> HistoryList {
+        guard let id = row["id"]?.text, let name = row["name"]?.text,
+              let position = row["position"]?.int, let created = row["created_at"]?.int,
+              let updated = row["updated_at"]?.int, let members = row["members"]?.int,
+              members >= 0, members <= Int64(Int32.max) else { throw HistoryError.invalidData }
+        return HistoryList(
+            id: id, name: name, position: position,
+            createdAtMilliseconds: created, updatedAtMilliseconds: updated,
+            memberCount: Int(members)
+        )
     }
     private func instant() throws -> HistoryClock {
         guard !db.isClosed else { throw HistoryError.cancelled }
@@ -747,10 +961,20 @@ public actor ClipboardHistoryStore {
     }
     static func schema(_ db: HistorySQLite) throws {
         let version = try db.scalar("PRAGMA user_version")
-        guard (0...2).contains(version) else { throw HistoryError.invalidData }
+        guard (0...3).contains(version) else { throw HistoryError.invalidData }
         try db.transaction {
-            try db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,content_hash TEXT UNIQUE NOT NULL,last_used INTEGER NOT NULL,preview TEXT NOT NULL,favorite INTEGER NOT NULL,offline_favorite INTEGER NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,content_hash TEXT UNIQUE NOT NULL,last_used INTEGER NOT NULL,preview TEXT NOT NULL,favorite INTEGER NOT NULL,offline_favorite INTEGER NOT NULL,title TEXT NOT NULL DEFAULT '')")
+            if version < 3 {
+                let columns = Set(try db.rows("PRAGMA table_info(history)").compactMap { $0["name"]?.text })
+                guard columns.contains("id"), columns.contains("content_hash") else {
+                    throw HistoryError.invalidData
+                }
+                if !columns.contains("title") {
+                    try db.execute("ALTER TABLE history ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+                }
+            }
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
+            try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_title_fts USING fts5(id UNINDEXED,title,tokenize='trigram')")
             try db.execute("CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,source BLOB NOT NULL,retention INTEGER NOT NULL,withdrawn INTEGER NOT NULL)")
             try db.execute("CREATE TABLE IF NOT EXISTS representations(offer_id TEXT NOT NULL REFERENCES offers(id) ON DELETE CASCADE,type TEXT NOT NULL,blob_id TEXT NOT NULL,hash TEXT NOT NULL,size INTEGER NOT NULL,inline_offer BLOB,PRIMARY KEY(offer_id,type))")
             try db.execute("CREATE INDEX IF NOT EXISTS rep_blob ON representations(blob_id)")
@@ -760,7 +984,16 @@ public actor ClipboardHistoryStore {
             try db.execute("CREATE TABLE IF NOT EXISTS protections(token TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,kind TEXT NOT NULL)")
             try db.execute("CREATE TABLE IF NOT EXISTS history_ocr(history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,image_hash BLOB NOT NULL,text TEXT NOT NULL,truncated INTEGER NOT NULL)")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_ocr_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
-            try db.execute("PRAGMA user_version=2")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_lists(id TEXT PRIMARY KEY,name TEXT NOT NULL,position INTEGER NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_list_members(list_id TEXT NOT NULL REFERENCES history_lists(id) ON DELETE CASCADE,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,position INTEGER NOT NULL CHECK(position>=0),added_at INTEGER NOT NULL,PRIMARY KEY(list_id,history_id))")
+            try db.execute("CREATE INDEX IF NOT EXISTS history_lists_order ON history_lists(position,id)")
+            try db.execute("CREATE INDEX IF NOT EXISTS history_list_members_order ON history_list_members(list_id,position,history_id)")
+            try db.execute("CREATE INDEX IF NOT EXISTS history_list_members_history ON history_list_members(history_id)")
+            if version < 3 {
+                try db.execute("DELETE FROM history_title_fts")
+                try db.execute("INSERT INTO history_title_fts(id,title) SELECT id,title FROM history WHERE title<>''")
+            }
+            try db.execute("PRAGMA user_version=3")
         }
     }
 }
@@ -872,9 +1105,21 @@ extension ClipboardHistoryStore {
     static func importMigration(
         at directory: URL,
         entries: [HistoryMigrationEntry],
-        source: DeviceID
+        source: DeviceID,
+        lists: [HistoryMigrationList] = [],
+        collections: HistoryCollectionLimits = .standard
     ) throws -> HistoryMigrationImportResult {
-        guard entries.count <= 200_000 else { throw HistoryError.invalidData }
+        guard entries.count <= 200_000, lists.count <= collections.lists else { throw HistoryError.invalidData }
+        var memberTotal = 0
+        for list in lists {
+            guard list.members.count <= collections.members,
+                  memberTotal <= collections.members - list.members.count else { throw HistoryError.invalidData }
+            memberTotal += list.members.count
+            _ = try HistoryCollectionValidation.listID(list.id, limits: collections)
+            _ = try HistoryCollectionValidation.listName(list.name, limits: collections)
+            guard Set(list.members.map(\.uuidString)).count == list.members.count else { throw HistoryError.invalidData }
+        }
+        guard Set(lists.map(\.id)).count == lists.count else { throw HistoryError.invalidData }
         try Self.privateDirectory(directory)
         guard try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty else {
             throw HistoryError.alreadyOpen
@@ -900,8 +1145,12 @@ extension ClipboardHistoryStore {
         try db.transaction {
             for entry in entries {
                 try importMigrationEntry(
-                    entry, db: db, blobDirectory: blobDirectory, source: source, counts: &counts
+                    entry, db: db, blobDirectory: blobDirectory, source: source,
+                    collections: collections, counts: &counts
                 )
+            }
+            for list in lists {
+                try importMigrationList(list, db: db, collections: collections, counts: &counts)
             }
         }
         try db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -920,7 +1169,10 @@ extension ClipboardHistoryStore {
             inlineBlobs: counts.inlineBlobs,
             externalBlobs: counts.externalBlobs,
             byteCount: counts.byteCount,
-            referenceEntries: counts.referenceEntries
+            referenceEntries: counts.referenceEntries,
+            titles: counts.titles,
+            lists: counts.lists,
+            listMembers: counts.listMembers
         )
     }
 
@@ -933,6 +1185,9 @@ extension ClipboardHistoryStore {
         var externalBlobs = 0
         var byteCount = 0
         var referenceEntries = 0
+        var titles = 0
+        var lists = 0
+        var listMembers = 0
     }
 
     private static func importMigrationEntry(
@@ -940,6 +1195,7 @@ extension ClipboardHistoryStore {
         db: HistorySQLite,
         blobDirectory: URL,
         source: DeviceID,
+        collections: HistoryCollectionLimits,
         counts: inout Counts
     ) throws {
         guard entry.lastUsedMilliseconds >= 0,
@@ -948,6 +1204,7 @@ extension ClipboardHistoryStore {
             throw HistoryError.invalidData
         }
         let preview = String(entry.preview.prefix(16_384))
+        let title = try HistoryCollectionValidation.title(entry.title, limits: collections)
         let searchText = String(entry.searchText.prefix(1_048_576))
         let historyID = entry.historyID.uuidString
 
@@ -961,12 +1218,16 @@ extension ClipboardHistoryStore {
                 throw HistoryError.immutableConflict
             }
             try db.execute(
-                "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite) VALUES(?,?,?,?,?,0)",
-                [.text(historyID), .text(referenceKey), .integer(entry.lastUsedMilliseconds), .text(preview), .integer(entry.favorite ? 1 : 0)]
+                "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,title) VALUES(?,?,?,?,?,0,?)",
+                [.text(historyID), .text(referenceKey), .integer(entry.lastUsedMilliseconds), .text(preview), .integer(entry.favorite ? 1 : 0), .text(title)]
             )
             try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [
                 .text(historyID), .text(searchText.isEmpty ? preview : searchText),
             ])
+            if !title.isEmpty {
+                try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(historyID), .text(title)])
+                counts.titles += 1
+            }
             counts.entries += 1
             counts.referenceEntries += 1
             return
@@ -994,15 +1255,19 @@ extension ClipboardHistoryStore {
             throw HistoryError.immutableConflict
         }
         try db.execute(
-            "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,title) VALUES(?,?,?,?,?,?,?)",
             [
                 .text(historyID), .text(contentHash), .integer(entry.lastUsedMilliseconds), .text(preview),
-                .integer(entry.favorite ? 1 : 0), .integer(entry.offlineFavorite ? 1 : 0),
+                .integer(entry.favorite ? 1 : 0), .integer(entry.offlineFavorite ? 1 : 0), .text(title),
             ]
         )
         try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [
             .text(historyID), .text(searchText.isEmpty ? preview : searchText),
         ])
+        if !title.isEmpty {
+            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(historyID), .text(title)])
+            counts.titles += 1
+        }
         try db.execute(
             "INSERT INTO offers(id,history_id,source,retention,withdrawn) VALUES(?,?,?,?,0)",
             [
@@ -1048,6 +1313,34 @@ extension ClipboardHistoryStore {
             ])
         }
         counts.entries += 1
+    }
+
+    private static func importMigrationList(
+        _ list: HistoryMigrationList,
+        db: HistorySQLite,
+        collections: HistoryCollectionLimits,
+        counts: inout Counts
+    ) throws {
+        let id = try HistoryCollectionValidation.listID(list.id, limits: collections)
+        let name = try HistoryCollectionValidation.listName(list.name, limits: collections)
+        guard try db.scalar("SELECT COUNT(*) FROM history_lists WHERE id=?", [.text(id)]) == 0 else {
+            throw HistoryError.immutableConflict
+        }
+        try db.execute(
+            "INSERT INTO history_lists(id,name,position,created_at,updated_at) VALUES(?,?,?,0,0)",
+            [.text(id), .text(name), .integer(list.position)]
+        )
+        counts.lists += 1
+        for (position, member) in list.members.enumerated() {
+            guard try db.scalar("SELECT COUNT(*) FROM history WHERE id=?", [.text(member.uuidString)]) == 1 else {
+                throw HistoryError.missingEntry
+            }
+            try db.execute(
+                "INSERT INTO history_list_members(list_id,history_id,position,added_at) VALUES(?,?,?,0)",
+                [.text(id), .text(member.uuidString), .integer(Int64(position))]
+            )
+            counts.listMembers += 1
+        }
     }
 
     /// Reports whether the Blob was stored inline and whether this call created
