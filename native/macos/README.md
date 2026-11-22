@@ -95,6 +95,8 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 流式Blob接收存储见 [STREAMING_BLOB_POC.md](STREAMING_BLOB_POC.md)：已有Offer按64KiB分块写盘/hash/完整后原子登记，4个writer/超时/保护/回滚恢复。网络Bulk尚未接入，App下载1MiB和provider准备8MiB限制仍保留。
 
+独立TCP Bulk绑定见 [BULK_SESSION_POC.md](BULK_SESSION_POC.md)：相同peer重新mTLS，绑定当前main session/generation/ticket并经main确认，之后才开放有界载荷；主关闭同步停child。普通App尚不协商bulk，也未接Blob/file业务，1MiB下载限制仍保留。
+
 ## 调用责任
 
 `bindAuthenticatedSession`、`grant` 和 `renew` 是后续认证及本地授权层的调用边界，**没有实现 mTLS、配对、跨 Target 仲裁或来源认证**。不能将网络输入直接映射成这些调用；`DeviceID` 的 32 字节检查也不证明私钥持有。
