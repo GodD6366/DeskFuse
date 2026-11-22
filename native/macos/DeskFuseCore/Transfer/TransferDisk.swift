@@ -72,6 +72,28 @@ final class TransferDirectory {
             return handle
         } catch { try? handle.close(); throw error }
     }
+    func openMutableFile(_ name: String) throws -> FileHandle {
+        try flatName(name)
+        let fd = openat(descriptor, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw TransferError.unsafeFile }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            let signature = try TransferFileSignature(fd)
+            guard signature.kind == S_IFREG, signature.owner == getuid(), signature.mode & 0o077 == 0, signature.links == 1 else { throw TransferError.unsafeFile }
+            return handle
+        } catch { try? handle.close(); throw error }
+    }
+    func atomicWrite(_ name: String, data: Data) throws {
+        let temporary = ".\(UUID()).atomic"
+        do {
+            try write(temporary, data: data)
+            try move(temporary, to: self, name: name); try synchronize()
+        } catch { try? removeFile(temporary); throw error }
+    }
+    func removeFile(_ name: String) throws {
+        try flatName(name)
+        guard unlinkat(descriptor, name, 0) == 0 || errno == ENOENT else { throw TransferError.unsafeFile }
+    }
     func write(_ name: String, data: Data) throws {
         let handle = try createFile(name)
         do { try handle.write(contentsOf: data); try handle.synchronize(); try handle.close() }
