@@ -59,6 +59,10 @@ struct DevicesView: View {
                     if let error = model.discoveryError { Text(error).font(.callout).foregroundStyle(.orange) }
                     Divider()
                     Text("已保存设备").font(.headline)
+                    Picker("手动连接传输", selection: $model.mainTransport) {
+                        Text("TCP").tag(NativeTransport.tcp)
+                        Text("QUIC").tag(NativeTransport.quic)
+                    }.disabled(model.hasMainAttempt || model.busy)
                     if model.peers.isEmpty { Text("还没有已保存的配对。").foregroundStyle(.secondary) }
                     if let connection = model.mainSnapshot {
                         HStack {

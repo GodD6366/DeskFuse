@@ -111,6 +111,12 @@ NativeInputTarget扩展为最多16个display/sink映射，仍保持单lease/执�
 
 设置阶段已提交`74cd20a`。本批仅原生App编译通过，未跑测试/吞吐测量；预检不是操作系统空间预留，其他进程仍可能耗尽磁盘，实际写失败继续走持久恢复。全App统一预算、QUIC并行流、Bulk/input公平调度仍待完成。见 [文件网络实现](../../native/macos/TRANSFER_NETWORK_POC.md)。
 
+## QUIC 业务与独立 Bulk
+
+新增MainBusinessTransport适配：现有ControlSession业务可在真实QUIC main group运行，Control/可靠输入各自独立stream、累计Motion用完整Datagram，所有flow绑定实际TLS证书。输入/剪贴板/文件公告沿用原能力、Ready、trust和lease边界；QUIC main下Bulk为另一条QUIC连接并保留当前main双路径ticket确认。App手动入口可选TCP/QUIC，状态反映实际传输。
+
+文件窗口阶段已提交`7fff3cb7`。本批全部Swift产品构建通过，未运行测试；配对自动主连接和Bonjour仍使用TCP，QUIC自动选择/回退、接口恢复、公平限速、真实输入RTT和Windows互操作仍待完成。详见 [QUIC业务说明](../../native/macos/QUIC_BUSINESS_POC.md)。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |

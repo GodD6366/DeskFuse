@@ -144,3 +144,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 输入现公告最多16个本机接收显示器，仍只有一个活跃lease；新增显式方向/屏幕选择的自动跨屏，边缘比例映射、按住不切换、返回等远端释放确认再复位。仅全部产品编译，未运行全局tap或光标操作；见 [SCREEN_CROSSING_POC.md](SCREEN_CROSSING_POC.md)。
 
 最新设置与登录项入口见 [SETTINGS_POC.md](SETTINGS_POC.md)；自动历史可显式开启并持久保存。上文早期PoC证据仅代表当时版本，后续功能进度以 `docs/v2-native/IMPLEMENTATION_STATUS.md` 为准。
+
+QUIC业务与独立Bulk的当前入口和限制见 [QUIC_BUSINESS_POC.md](QUIC_BUSINESS_POC.md)；全部产品仅构建通过，旧通道echo不代表当前业务已验收。

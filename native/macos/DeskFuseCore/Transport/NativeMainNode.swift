@@ -1,8 +1,9 @@
 import Foundation
-import Network
+@preconcurrency import Network
 
 public enum MainConnectionPhase: String, Sendable { case prepared, waiting, connecting, checkingTrust, active, closed }
 public struct MainConnectionSnapshot: Equatable, Sendable {
+    public let transport: NativeTransport
     public let phase: MainConnectionPhase
     public let peer: DeviceID
     public let listeningPort: UInt16?
@@ -43,6 +44,7 @@ public final class NativeMainNode {
     public var onClosed: @MainActor (String) -> Void = { _ in }
     public private(set) var snapshot: MainConnectionSnapshot
     public var localDeviceID: DeviceID { identity.deviceID }
+    public let transport: NativeTransport
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }
     public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
@@ -57,6 +59,8 @@ public final class NativeMainNode {
     private let options: ControlSessionOptions
     private let admission = MainAdmission()
     private var listener: NWListener?
+    private var quicListener: nw_listener_t?
+    private let quicQueue = DispatchQueue(label: "cc.godd.deskfuse.v2.quic-main-listener")
     private var socket: NativeControlPeer?
     private var timer: Task<Void, Never>?
     private var checking: Task<Void, Never>?
@@ -68,23 +72,25 @@ public final class NativeMainNode {
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
-    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions) {
+    private init(identity: NativeIdentity, trust: TrustedPeer, directory: URL, options: ControlSessionOptions, transport: NativeTransport) {
         self.identity = identity; self.trust = trust; self.directory = directory; self.options = options
-        snapshot = MainConnectionSnapshot(phase: .prepared, peer: trust.deviceID, listeningPort: nil, binding: nil, reason: nil)
+        self.transport = transport
+        snapshot = MainConnectionSnapshot(transport: transport, phase: .prepared, peer: trust.deviceID, listeningPort: nil, binding: nil, reason: nil)
     }
     /// A stale device list cannot authorize opening a socket. Read the current
     /// committed record, including context, before constructing the owner.
     public static func open(identity: NativeIdentity, peer: DeviceID, directory: URL,
-                            options: ControlSessionOptions = .init(capabilities: [.heartbeat])) async throws -> NativeMainNode {
+                            options: ControlSessionOptions = .init(capabilities: [.heartbeat]), transport: NativeTransport = .tcp) async throws -> NativeMainNode {
         guard identity.deviceID != peer,
               let record = try await PeerTrustAdministration.list(directory: directory).first(where: { $0.deviceID == peer }) else { throw PairingError.incomplete }
-        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options)
+        return NativeMainNode(identity: identity, trust: record, directory: directory, options: options, transport: transport)
     }
     public func startAccepting(bindHost: NWEndpoint.Host? = nil) async throws -> UInt16 {
         guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
         started = true
         publish(.waiting)
         startTimer()
+        if transport == .quic { return try await acceptQUIC(bindHost: bindHost) }
         return try await withCheckedThrowingContinuation { waiter in
             listening = waiter
             do {
@@ -121,6 +127,14 @@ public final class NativeMainNode {
     }
     public func connect(endpoint: NWEndpoint) throws {
         guard !started, !isStopped else { throw ControlProtocolError.unexpectedMessage }
+        if transport == .quic {
+            guard case let .hostPort(host, port) = endpoint else { throw ControlProtocolError.incompatible }
+            let parameters = try NativeTLS.quicParameters(purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+            let remote = nw_endpoint_create_host(String(describing: host), String(port.rawValue))
+            let group = nw_connection_group_create(nw_group_descriptor_create_multiplex(remote), parameters)
+            started = true; publish(.connecting)
+            attach(group, role: .client); startTimer(); return
+        }
         started = true; publish(.connecting)
         let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
         attach(NWConnection(to: endpoint, using: parameters), role: .client); startTimer()
@@ -149,7 +163,7 @@ public final class NativeMainNode {
     public func bulkParameters() throws -> NWParameters {
         guard isActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
         try socket.validateBulk(binding)
-        return try NativeTLS.parameters(transport: .tcp, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
+        return try NativeTLS.parameters(transport: transport, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
     }
     public func sendTransfer(_ message: TransferControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
@@ -190,6 +204,7 @@ public final class NativeMainNode {
         timer?.cancel(); timer = nil
         checking?.cancel(); checking = nil
         listener?.cancel(); listener = nil
+        if let quicListener { nw_listener_cancel(quicListener); self.quicListener = nil }
         let peer = socket
         pendingDeliveries.removeAll(); pendingDeliveryBytes = 0
         finalPongs = peer?.receivedPongs ?? finalPongs
@@ -203,80 +218,120 @@ public final class NativeMainNode {
     private func attach(_ connection: NWConnection, role: TCPMuxRole) {
         do {
             let peer = try NativeControlPeer(connection: connection, role: role, local: identity.deviceID, trust: trust, options: options)
-            socket = peer
-            peer.onActive = { [weak self, weak peer] in
-                guard let self, !self.isStopped, self.socket === peer else { return }
-                self.authenticatedSockets += 1
-                self.listener?.cancel(); self.listener = nil
-                self.admission.close()
-                self.publish(.checkingTrust)
-                self.checking = Task { [weak self, weak peer] in
-                    guard let self else { return }
-                    do {
-                        try await self.validateTrust()
-                        guard !Task.isCancelled, !self.isStopped, self.socket === peer, peer?.isActive == true else { return }
-                        if case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint { self.connectedHost = host }
-                        self.publish(.active, binding: peer?.binding)
-                        let queued = self.pendingDeliveries
-                        self.pendingDeliveries.removeAll(); self.pendingDeliveryBytes = 0
-                        for delivery in queued {
-                            guard self.isActive else { return }
-                            switch delivery {
-                            case let .probe(bytes): try self.onDeliveryProbe(bytes)
-                            case let .clipboard(message): try self.onClipboard(message)
-                            case let .inputLease(message): try self.onInputLease(message)
-                            case let .transfer(message): try self.onTransfer(message)
-                            case let .bulk(message): try self.onBulk(message)
-                            }
-                        }
-                    } catch { self.close(reason: "trust-invalidated:\(error)") }
-                }
-            }
-            peer.onDeliveryProbe = { [weak self] bytes in
-                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
-                if self.snapshot.phase == .checkingTrust {
-                    try self.queue(.probe(bytes), bytes: bytes.count)
-                    return
-                }
-                guard self.isActive else { throw ControlProtocolError.notReady }
-                try self.onDeliveryProbe(bytes)
-            }
-            peer.onClipboard = { [weak self] message in
-                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
-                if self.snapshot.phase == .checkingTrust {
-                    try self.queue(.clipboard(message), bytes: message.encoded().count)
-                    return
-                }
-                guard self.isActive else { throw ControlProtocolError.notReady }
-                try self.onClipboard(message)
-            }
-            peer.onTransfer = { [weak self] message in
-                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
-                if self.snapshot.phase == .checkingTrust { try self.queue(.transfer(message), bytes: message.encoded().count); return }
-                guard self.isActive else { throw ControlProtocolError.notReady }
-                try self.onTransfer(message)
-            }
-            peer.onBulk = { [weak self] message in
-                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
-                if self.snapshot.phase == .checkingTrust { try self.queue(.bulk(message), bytes: message.encoded().count); return }
-                guard self.isActive else { throw ControlProtocolError.notReady }
-                try self.onBulk(message)
-            }
-            peer.onInputLease = { [weak self] message in
-                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
-                if self.snapshot.phase == .checkingTrust { try self.queue(.inputLease(message), bytes: message.encoded().count); return }
-                guard self.isActive else { throw ControlProtocolError.notReady }
-                try self.onInputLease(message)
-            }
-            peer.onInputEnvelope = { [weak self] envelope in
-                // No valid locally granted lease exists before this owner is
-                // active. Do not retain/decode early event payloads as probes.
-                guard let self, self.isActive else { throw ControlProtocolError.notReady }
-                try self.onInputEnvelope(envelope)
-            }
-            peer.onClosed = { [weak self] reason in self?.close(reason: "transport:\(reason)") }
-            peer.start()
+            attach(peer)
         } catch { connection.cancel(); close(reason: "attach:\(error)") }
+    }
+    private func attach(_ group: nw_connection_group_t, role: TCPMuxRole) {
+        do { attach(try NativeControlPeer(group: group, role: role, local: identity.deviceID, trust: trust, options: options)) }
+        catch { nw_connection_group_cancel(group); close(reason: "quic-attach:\(error)") }
+    }
+    private func attach(_ peer: NativeControlPeer) {
+        socket = peer
+        peer.onActive = { [weak self, weak peer] in
+            guard let self, !self.isStopped, self.socket === peer else { return }
+            self.authenticatedSockets += 1
+            self.listener?.cancel(); self.listener = nil
+            if let listener = self.quicListener { nw_listener_cancel(listener); self.quicListener = nil }
+            self.admission.close()
+            self.publish(.checkingTrust)
+            self.checking = Task { [weak self, weak peer] in
+                guard let self else { return }
+                do {
+                    try await self.validateTrust()
+                    guard !Task.isCancelled, !self.isStopped, self.socket === peer, peer?.isActive == true else { return }
+                    self.connectedHost = peer?.remoteHost
+                    self.publish(.active, binding: peer?.binding)
+                    let queued = self.pendingDeliveries
+                    self.pendingDeliveries.removeAll(); self.pendingDeliveryBytes = 0
+                    for delivery in queued {
+                        guard self.isActive else { return }
+                        switch delivery {
+                        case let .probe(bytes): try self.onDeliveryProbe(bytes)
+                        case let .clipboard(message): try self.onClipboard(message)
+                        case let .inputLease(message): try self.onInputLease(message)
+                        case let .transfer(message): try self.onTransfer(message)
+                        case let .bulk(message): try self.onBulk(message)
+                        }
+                    }
+                } catch { self.close(reason: "trust-invalidated:\(error)") }
+            }
+        }
+        peer.onDeliveryProbe = { [weak self] bytes in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.snapshot.phase == .checkingTrust {
+                try self.queue(.probe(bytes), bytes: bytes.count)
+                return
+            }
+            guard self.isActive else { throw ControlProtocolError.notReady }
+            try self.onDeliveryProbe(bytes)
+        }
+        peer.onClipboard = { [weak self] message in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.snapshot.phase == .checkingTrust {
+                try self.queue(.clipboard(message), bytes: message.encoded().count)
+                return
+            }
+            guard self.isActive else { throw ControlProtocolError.notReady }
+            try self.onClipboard(message)
+        }
+        peer.onTransfer = { [weak self] message in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.snapshot.phase == .checkingTrust { try self.queue(.transfer(message), bytes: message.encoded().count); return }
+            guard self.isActive else { throw ControlProtocolError.notReady }
+            try self.onTransfer(message)
+        }
+        peer.onBulk = { [weak self] message in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.snapshot.phase == .checkingTrust { try self.queue(.bulk(message), bytes: message.encoded().count); return }
+            guard self.isActive else { throw ControlProtocolError.notReady }
+            try self.onBulk(message)
+        }
+        peer.onInputLease = { [weak self] message in
+            guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            if self.snapshot.phase == .checkingTrust { try self.queue(.inputLease(message), bytes: message.encoded().count); return }
+            guard self.isActive else { throw ControlProtocolError.notReady }
+            try self.onInputLease(message)
+        }
+        peer.onInputEnvelope = { [weak self] envelope in
+            // No valid locally granted lease exists before this owner is
+            // active. Do not retain/decode early event payloads as probes.
+            guard let self, self.isActive else { throw ControlProtocolError.notReady }
+            try self.onInputEnvelope(envelope)
+        }
+        peer.onClosed = { [weak self] reason in self?.close(reason: "transport:\(reason)") }
+        peer.start()
+    }
+    private func acceptQUIC(bindHost: NWEndpoint.Host?) async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { waiter in
+            listening = waiter
+            do {
+                let parameters = try NativeTLS.quicParameters(purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
+                if let bindHost { nw_parameters_set_local_endpoint(parameters, nw_endpoint_create_host(String(describing: bindHost), "0")) }
+                guard let listener = nw_listener_create(parameters) else { throw IdentityError.invalidSessionParameters }
+                quicListener = listener; nw_listener_set_queue(listener, quicQueue)
+                let admission = admission
+                nw_listener_set_new_connection_group_handler(listener) { @Sendable [weak self, admission] group in
+                    guard admission.reserve() else { nw_connection_group_cancel(group); return }
+                    Task { @MainActor in
+                        guard let self, !self.isStopped, self.socket == nil else { nw_connection_group_cancel(group); return }
+                        self.attach(group, role: .server)
+                    }
+                }
+                nw_listener_set_state_changed_handler(listener) { @Sendable [weak self] state, error in
+                    let failure = error.map { String(describing: $0) }
+                    Task { @MainActor in
+                        guard let self, !self.isStopped else { return }
+                        if state == nw_listener_state_ready, let listener = self.quicListener {
+                            let port = nw_listener_get_port(listener)
+                            guard port > 0 else { self.close(reason: "quic-listen-no-port"); return }
+                            self.publish(.waiting, port: port)
+                            let waiter = self.listening; self.listening = nil; waiter?.resume(returning: port)
+                        } else if state == nw_listener_state_failed { self.close(reason: "quic-listen:\(failure ?? "unknown")") }
+                    }
+                }
+                nw_listener_start(listener)
+            } catch { close(reason: "quic-listen:\(error)") }
+        }
     }
     private func validateTrust() async throws {
         let current = try await PeerTrustAdministration.list(directory: directory).first { $0.deviceID == trust.deviceID }
@@ -293,7 +348,7 @@ public final class NativeMainNode {
         }
     }
     private func publish(_ phase: MainConnectionPhase, port: UInt16? = nil, binding: ControlBinding? = nil, reason: String? = nil) {
-        let next = MainConnectionSnapshot(phase: phase, peer: trust.deviceID, listeningPort: port, binding: binding, reason: reason)
+        let next = MainConnectionSnapshot(transport: transport, phase: phase, peer: trust.deviceID, listeningPort: port, binding: binding, reason: reason)
         if next != snapshot { snapshot = next; onSnapshot(next) }
     }
     private func queue(_ delivery: PendingDelivery, bytes: Int) throws {

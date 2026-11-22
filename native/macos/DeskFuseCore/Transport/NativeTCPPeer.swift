@@ -23,7 +23,7 @@ public final class NativeTCPPeer {
     public private(set) var framesReceived = 0
     public var activeStreamCount: Int { mux.activeStreamCount }
 
-    private let connection: NWConnection
+    let connection: NWConnection
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.tcp-peer")
     private let expectedALPN: String
     private let pairingOnly: Bool
