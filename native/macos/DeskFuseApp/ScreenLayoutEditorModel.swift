@@ -12,6 +12,8 @@ final class ScreenLayoutEditorModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var status = ""
     @Published private(set) var error: String?
+    @Published private(set) var unavailable: Set<ScreenLayoutDisplayKey> = []
+    @Published private(set) var deviceNames: [String: String] = [:]
     @Published var selected: ScreenLayoutDisplayKey? {
         didSet {
             guard oldValue != selected else { return }
@@ -23,8 +25,11 @@ final class ScreenLayoutEditorModel: ObservableObject {
     @Published var width = ""
     @Published var height = ""
 
-    init(store: ScreenLayoutStore, layout: ScreenLayout? = nil) {
+    init(store: ScreenLayoutStore, layout: ScreenLayout? = nil,
+         unavailable: Set<ScreenLayoutDisplayKey> = [], deviceNames: [String: String] = [:]) {
         self.store = store
+        self.unavailable = unavailable
+        self.deviceNames = deviceNames
         apply(layout)
     }
 
@@ -45,6 +50,16 @@ final class ScreenLayoutEditorModel: ObservableObject {
     }
 
     var canEdit: Bool { selectedDisplay != nil && !busy }
+
+    func setUnavailable(_ keys: Set<ScreenLayoutDisplayKey>) {
+        unavailable = keys
+    }
+
+    func deviceLabel(for display: ScreenLayoutDisplay) -> String {
+        if display.isLocal { return "本机" }
+        return deviceNames[display.key.deviceFingerprint]
+            ?? String(display.key.deviceFingerprint.prefix(8))
+    }
 
     func apply(_ layout: ScreenLayout?) {
         self.layout = layout

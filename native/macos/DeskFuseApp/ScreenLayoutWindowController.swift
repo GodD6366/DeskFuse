@@ -7,8 +7,14 @@ import SwiftUI
 final class ScreenLayoutWindowController: NSWindowController, NSWindowDelegate {
     let model: ScreenLayoutEditorModel
 
-    init(store: ScreenLayoutStore, layout: ScreenLayout?) {
-        model = ScreenLayoutEditorModel(store: store, layout: layout)
+    init(store: ScreenLayoutStore, layout: ScreenLayout?,
+         unavailable: Set<ScreenLayoutDisplayKey> = [], deviceNames: [String: String] = [:]) {
+        model = ScreenLayoutEditorModel(
+            store: store,
+            layout: layout,
+            unavailable: unavailable,
+            deviceNames: deviceNames
+        )
         let hosting = NSHostingController(rootView: ScreenLayoutEditorView(model: model))
         let window = NSWindow(contentViewController: hosting)
         window.title = "多显示器布局（开发）"

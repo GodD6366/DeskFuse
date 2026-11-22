@@ -65,9 +65,12 @@ struct ScreenLayoutEditorView: View {
                 ForEach(layout.displays, id: \.key) { display in
                     VStack(alignment: .leading, spacing: 1) {
                         Text(display.name)
-                        Text("\(display.isLocal ? "本机" : "对端") · \(display.key.displayID)")
+                        Text("\(model.deviceLabel(for: display)) · \(display.key.deviceFingerprint.prefix(8)) · \(display.key.displayID)")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                        if model.unavailable.contains(display.key) {
+                            Text("未连接").font(.caption2).foregroundStyle(.orange)
+                        }
                     }
                     .tag(display.key)
                 }
@@ -79,8 +82,12 @@ struct ScreenLayoutEditorView: View {
     private func editor(_ layout: ScreenLayout) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if let display = model.selectedDisplay {
-                Text("\(display.name) · \(display.isLocal ? "本机" : "对端")")
+                Text("\(display.name) · \(model.deviceLabel(for: display)) · \(display.key.deviceFingerprint.prefix(8))")
                     .font(.subheadline)
+                if model.unavailable.contains(display.key) {
+                    Text("这台设备当前未连接；布局位置仍会保存，其他设备的边段不会路由到这里。")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
                         Text("X")
@@ -113,11 +120,11 @@ struct ScreenLayoutEditorView: View {
                         }
                     }
                 }
-                ScreenLayoutMiniMap(layout: layout, selected: model.selected)
+                ScreenLayoutMiniMap(layout: layout, selected: model.selected, unavailable: model.unavailable)
             } else {
                 Text("在左侧选择一台显示器，编辑它的布局坐标。")
                     .foregroundStyle(.secondary)
-                ScreenLayoutMiniMap(layout: layout, selected: model.selected)
+                ScreenLayoutMiniMap(layout: layout, selected: model.selected, unavailable: model.unavailable)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

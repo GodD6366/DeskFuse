@@ -4,6 +4,7 @@ import SwiftUI
 struct ScreenLayoutMiniMap: View {
     let layout: ScreenLayout
     let selected: ScreenLayoutDisplayKey?
+    var unavailable: Set<ScreenLayoutDisplayKey> = []
 
     var body: some View {
         GeometryReader { proxy in
@@ -11,14 +12,24 @@ struct ScreenLayoutMiniMap: View {
             ZStack(alignment: .topLeading) {
                 ForEach(layout.displays, id: \.key) { display in
                     let rect = map.rect(display.frame)
+                    let missing = unavailable.contains(display.key)
                     RoundedRectangle(cornerRadius: 3)
-                        .fill(display.isLocal ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12))
+                        .fill(missing
+                            ? Color.orange.opacity(0.08)
+                            : display.isLocal ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.12))
                         .frame(width: max(rect.width, 1), height: max(rect.height, 1))
                         .overlay(
                             RoundedRectangle(cornerRadius: 3)
                                 .stroke(
-                                    selected == display.key ? Color.accentColor : Color.secondary.opacity(0.5),
+                                    selected == display.key
+                                        ? Color.accentColor
+                                        : missing ? Color.orange : Color.secondary.opacity(0.5),
                                     lineWidth: selected == display.key ? 2 : 1
+                                )
+                                .overlay(
+                                    missing
+                                        ? Text("未连接").font(.caption2).foregroundStyle(.orange)
+                                        : nil
                                 )
                         )
                         .overlay(

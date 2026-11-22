@@ -15,6 +15,19 @@ public final class NativeInputTarget {
     public private(set) var lease: InputLease?
     public private(set) var isStopped = false
     public private(set) var failure: String?
+    public var hasPendingRelease: Bool { retired.contains { !$0.isStopped } }
+
+    /// Drains retired execution threads without destroying the target owner.
+    /// Used by the app's cross-peer arbiter before transferring input ownership.
+    public func waitForRelease() async throws {
+        let pending = retired
+        for executor in pending { await executor.waitUntilStopped() }
+        if let error = pending.compactMap(\.terminalFailure).first {
+            fail(InputTargetError.threadRejected, detail: error)
+            throw InputTargetError.threadRejected
+        }
+        retired.removeAll { $0.isStopped }
+    }
     private let main: NativeMainNode
     private let session: InputSession
     private let displaySinks: [String: InputSinkFactory]
