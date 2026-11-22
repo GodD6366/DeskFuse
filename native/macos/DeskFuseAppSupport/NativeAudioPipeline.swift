@@ -83,6 +83,7 @@ public actor NativeAudioPipeline {
     private var lastCaptureNanos: UInt64 = 0
     private var closed = false
     private var lastFailure: String?
+    private var muted = false
     private let transmit: @Sendable (NativeAudioTransmission) async throws -> Void
 
     public init(transmit: @escaping @Sendable (NativeAudioTransmission) async throws -> Void) {
@@ -120,7 +121,7 @@ public actor NativeAudioPipeline {
         do {
             let device = try NativeAudioCapture(configuration: .init(
                 channelCount: parameters.channels, frameDuration: parameters.frameDuration,
-                maximumQueuedFrames: 8, deviceUID: deviceUID))
+                maximumQueuedFrames: 8, deviceUID: deviceUID, muted: muted))
             let result = coordinator.startSource(peer: binding.peer, parameters: parameters,
                 transport: transport, sessionID: sessionID, codec: codec, nowNanos: now())
             switch result {
@@ -196,7 +197,11 @@ public actor NativeAudioPipeline {
         return coordinator.receive(packet, arrivalNanos: arrivalNanos ?? now())
     }
 
-    public func setMuted(_ muted: Bool) { capture?.device.setMuted(muted) }
+    public func setMuted(_ muted: Bool) {
+        self.muted = muted
+        capture?.device.setMuted(muted)
+        if muted { outbound.removeAll(); outboundBytes = 0 }
+    }
 
     public func stop(direction: AudioDirection, fade: Bool = true) {
         if let closure = coordinator.stop(direction: direction, nowNanos: now(), fade: fade) {

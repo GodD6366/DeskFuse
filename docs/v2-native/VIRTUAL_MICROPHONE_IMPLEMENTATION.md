@@ -579,3 +579,9 @@ scripts/build-v2-audio-broker.sh universal \
 - 完整包编译与 driver/broker universal 构建通过，不代表系统插件已安装或音频已验收。
 
 HAL `GetZeroTimeStamp` 改为返回最近 buffer period 边界的 sample/host 对，避免把调用瞬间当零时间戳；只做 universal 构建，未加载 HAL 验证。
+
+后续审查：ring version 3 在保留区新增 reader PID。reader 心跳过期仅用于静音，不再允许抢占仍存活进程；只有 kill(pid,0) 明确 ESRCH 才可接管。避免旧 reader 暂停后恢复与新 reader 同时读取、推进槽游标，间接允许 writer 覆盖仍在复制的槽。没有真实进程故障测试。
+
+### HAL buffer and timestamp correction
+
+`AudioServerPlugIn` 的 `ReadInput` 回调接收的是按流虚拟格式排列的原始 interleaved Float32 缓冲，不能解释成 `AudioBufferList`。本实现按已协商声道与帧数直接清零/写入原始缓冲，拒绝 non-interleaved 格式。`mInputTime.mSampleTime` 的单位是 sample frames，连续性与推进直接使用帧数，不能再次乘/除采样率。依据为本机 macOS SDK 的 `AudioServerPlugIn.h` ReadInput / DoIOOperation 契约。仍未加载 HAL 驱动进行真实回调验收。

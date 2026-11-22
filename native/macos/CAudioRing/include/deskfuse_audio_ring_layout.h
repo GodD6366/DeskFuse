@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define DFAR_VERSION 2u
+#define DFAR_VERSION 3u
 #define DFAR_HEADER_BYTES 384u
 #define DFAR_SLOT_FRAMES 240u
 #define DFAR_SLOT_DESCRIPTOR_BYTES 32u

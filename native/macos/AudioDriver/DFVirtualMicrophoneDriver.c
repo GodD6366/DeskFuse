@@ -1306,7 +1306,7 @@ static OSStatus DFSetPropertyData(
             format->mBytesPerFrame != sizeof(float) * format->mChannelsPerFrame ||
             (format->mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
             (format->mFormatFlags & kAudioFormatFlagIsPacked) == 0 ||
-            (format->mFormatFlags & kAudioFormatFlagIsBigEndian) != 0) {
+            (format->mFormatFlags & (kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsNonInterleaved)) != 0) {
             return kAudioHardwareIllegalOperationError;
         }
         if (atomic_load_explicit(&driver->io_running, memory_order_acquire)) {
@@ -1458,19 +1458,6 @@ static OSStatus DFBeginIOOperation(
         : kAudioHardwareBadObjectError;
 }
 
-static void zero_abl(AudioBufferList *list)
-{
-    if (list == NULL) {
-        return;
-    }
-    for (UInt32 index = 0; index < list->mNumberBuffers; ++index) {
-        if (list->mBuffers[index].mData != NULL) {
-            memset(list->mBuffers[index].mData, 0,
-                list->mBuffers[index].mDataByteSize);
-        }
-    }
-}
-
 static void adapt_scratch_to_output(
     const float *scratch,
     uint32_t ring_channels,
@@ -1520,31 +1507,20 @@ static OSStatus DFDoIOOperation(
     if (in_operation_id != kAudioServerPlugInIOOperationReadInput) {
         return kAudioHardwareNoError;
     }
-    AudioBufferList *list = (AudioBufferList *) io_main_buffer;
-    if (list == NULL || list->mNumberBuffers != 1 ||
-        list->mBuffers[0].mData == NULL) {
-        zero_abl(list);
-        return kAudioHardwareNoError;
+    if (io_main_buffer == NULL || in_io_buffer_frame_size > DF_V2_MAX_BUFFER_FRAMES) {
+        return kAudioHardwareIllegalOperationError;
     }
     uint32_t output_channels = atomic_load_explicit(
         &driver->stream_channels, memory_order_acquire);
     if (output_channels < 1 || output_channels > DF_V2_MAX_CHANNELS) {
-        output_channels = DF_V2_DEFAULT_CHANNELS;
+        return kAudioHardwareIllegalOperationError;
     }
-    size_t required_bytes =
-        (size_t) in_io_buffer_frame_size * output_channels * sizeof(float);
-    if (list->mBuffers[0].mDataByteSize < required_bytes) {
-        zero_abl(list);
-        return kAudioHardwareBadPropertySizeError;
-    }
-    if (in_io_buffer_frame_size == 0) {
-        return kAudioHardwareNoError;
-    }
+    if (in_io_buffer_frame_size == 0) { return kAudioHardwareNoError; }
+    // ReadInput receives one stream's raw native-format sample buffer. It is
+    // not an AudioBufferList (the host already selected the stream).
     uint32_t frames = in_io_buffer_frame_size;
-    if (frames > DF_V2_MAX_BUFFER_FRAMES) {
-        frames = DF_V2_MAX_BUFFER_FRAMES;
-    }
-    float *output = (float *) list->mBuffers[0].mData;
+    float *output = (float *) io_main_buffer;
+    size_t output_bytes = (size_t) frames * output_channels * sizeof(float);
 
     /*
      * DoIOOperation is not assumed to be serialized by the host. A
@@ -1553,7 +1529,7 @@ static OSStatus DFDoIOOperation(
      * blocking side, so they cannot free a reader while a callback uses it.
      */
     if (pthread_mutex_trylock(&driver->io_lock) != 0) {
-        zero_abl(list);
+        memset(output, 0, output_bytes);
         return kAudioHardwareNoError;
     }
     OSStatus status = kAudioHardwareNoError;
@@ -1561,7 +1537,7 @@ static OSStatus DFDoIOOperation(
     if (reader == NULL ||
         !atomic_load_explicit(&driver->io_running, memory_order_acquire) ||
         in_io_cycle_info == NULL) {
-        zero_abl(list);
+        memset(output, 0, output_bytes);
         goto finished;
     }
 
@@ -1580,7 +1556,7 @@ static OSStatus DFDoIOOperation(
 
     double anchor_sample = load_double(&driver->anchor_sample_bits);
     double delta = sample_time - anchor_sample;
-    if (!isfinite(delta) || delta < -0.5 || delta > 3600.0) {
+    if (!isfinite(delta) || delta < -0.5 || delta > 3600.0 * DF_V2_SAMPLE_RATE) {
         atomic_store_explicit(&driver->anchor_write,
             dfar_reader_write_index(reader), memory_order_release);
         store_double(&driver->anchor_sample_bits, sample_time);
@@ -1589,7 +1565,8 @@ static OSStatus DFDoIOOperation(
     }
     uint64_t anchor_write = atomic_load_explicit(
         &driver->anchor_write, memory_order_acquire);
-    int64_t advance = (int64_t) llround(delta * (double) DF_V2_SAMPLE_RATE);
+    // AudioTimeStamp.mSampleTime is measured in sample frames, not seconds.
+    int64_t advance = (int64_t) llround(delta);
     int64_t desired = (int64_t) anchor_write + advance -
         (int64_t) frames - (int64_t) DF_V2_PREFILL_FRAMES;
     if (desired < 0) {
@@ -1597,7 +1574,7 @@ static OSStatus DFDoIOOperation(
     }
     uint32_t ring_channels = dfar_reader_channel_count(reader);
     if (ring_channels < 1 || ring_channels > DF_V2_MAX_CHANNELS) {
-        zero_abl(list);
+        memset(output, 0, output_bytes);
         goto finished;
     }
     dfar_read_result read_result = dfar_reader_read_at(
@@ -1606,7 +1583,7 @@ static OSStatus DFDoIOOperation(
     if (read_result == DFAR_READ_OVERRUN || read_result == DFAR_READ_UNDERRUN) {
         /* Re-anchor so the next request keeps one complete HAL buffer plus the
            safety prefill behind the writer. Underrun must not replay the tail. */
-        double next_sample = sample_time + (double) frames / (double) DF_V2_SAMPLE_RATE;
+        double next_sample = sample_time + (double) frames;
         uint64_t write_index = dfar_reader_write_index(reader);
         uint64_t anchor = write_index > (uint64_t) frames
             ? write_index - (uint64_t) frames

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,11 +88,6 @@ static uint64_t timeout_ticks(void)
 {
     /* 750 ms. The driver mutes after this without a writer heartbeat. */
     return nanoseconds_to_ticks(750ull * 1000ull * 1000ull);
-}
-
-static uint64_t takeover_ticks(void)
-{
-    return timeout_ticks() * DFAR_TAKEOVER_MULTIPLIER;
 }
 
 static uint64_t make_epoch(uint64_t now)
@@ -718,7 +714,6 @@ dfar_status dfar_reader_open(
 
     const uint64_t now = now_ticks();
     const uint64_t epoch = make_epoch(now);
-    const uint64_t stale_after = takeover_ticks();
     int claimed = 0;
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         uint64_t current = atomic_load_explicit(&header->reader_epoch, memory_order_acquire);
@@ -730,17 +725,17 @@ dfar_status dfar_reader_open(
             }
             continue;
         }
-        uint64_t heartbeat = atomic_load_explicit(&header->reader_heartbeat_ticks,
-            memory_order_acquire);
-        if (now >= heartbeat && now - heartbeat >= stale_after) {
+        // A missed heartbeat does not prove another reader has stopped
+        // touching PCM. Only a dead process may lose ownership; a live but
+        // suspended callback must never overlap a replacement reader.
+        uint64_t owner = atomic_load_explicit(&header->reader_owner_pid, memory_order_acquire);
+        if (owner > 0 && owner <= INT32_MAX && kill((pid_t) owner, 0) != 0 && errno == ESRCH) {
             if (atomic_compare_exchange_strong_explicit(&header->reader_epoch, &current, epoch,
                     memory_order_acq_rel, memory_order_acquire)) {
                 claimed = 1;
                 break;
             }
-        } else {
-            break;
-        }
+        } else { break; }
     }
     if (!claimed) {
         set_error(out_error, DFAR_ERR_BUSY, "another live reader owns the ring");
@@ -749,6 +744,7 @@ dfar_status dfar_reader_open(
         return DFAR_ERR_BUSY;
     }
 
+    atomic_store_explicit(&header->reader_owner_pid, (uint64_t) getpid(), memory_order_release);
     dfar_reader *reader = (dfar_reader *) calloc(1, sizeof(dfar_reader));
     if (reader == NULL) {
         atomic_store_explicit(&header->reader_epoch, 0, memory_order_release);
@@ -1018,6 +1014,7 @@ void dfar_reader_close(dfar_reader *reader)
             reader->epoch) {
         atomic_store_explicit(&reader->header->reader_state, DFAR_READER_NONE,
             memory_order_release);
+        atomic_store_explicit(&reader->header->reader_owner_pid, 0, memory_order_release);
         atomic_store_explicit(&reader->header->reader_epoch, 0, memory_order_release);
     }
     if (reader->header != NULL) {
