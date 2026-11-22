@@ -7,6 +7,13 @@ struct HistoryView: View {
     @ObservedObject var runtime: AppRuntime
     @StateObject var model: HistoryModel
     @FocusState private var searchFocused: Bool
+    @State private var listNameDraft = ""
+    @State private var editingList: HistoryList?
+    @State private var showingListEditor = false
+    @State private var pendingListDelete: HistoryList?
+    @State private var titleDraft = ""
+    @State private var editingTitleID: UUID?
+    @State private var showingTitleEditor = false
 
     init(runtime: AppRuntime, model: HistoryModel) {
         self.runtime = runtime
@@ -69,10 +76,53 @@ struct HistoryView: View {
         .task(id: model.selection) { await model.loadDetail() }
         .onAppear { searchFocused = true }
         .onDisappear { model.releaseViews() }
+        .sheet(isPresented: $showingListEditor) { listEditor }
+        .sheet(isPresented: $showingTitleEditor) { titleEditor }
+        .alert("删除列表？", isPresented: deleteListPresented, presenting: pendingListDelete) { list in
+            Button("删除列表", role: .destructive) { Task { await model.deleteList(list.id) } }
+            Button("取消", role: .cancel) {}
+        } message: { list in
+            Text("“\(list.name)”会被删除，列表中的历史内容仍保留在历史库中。")
+        }
     }
 
     private var historyList: some View {
         VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Menu {
+                    Button("全部历史") { Task { await model.selectList(nil) } }
+                    if !model.lists.isEmpty { Divider() }
+                    ForEach(model.lists, id: \.id) { list in
+                        Button {
+                            Task { await model.selectList(list.id) }
+                        } label: {
+                            Text(model.listID == list.id ? "✓ \(list.name)" : list.name)
+                        }
+                    }
+                } label: {
+                    Label(model.currentList?.name ?? "全部历史", systemImage: "folder")
+                        .lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
+                .disabled(model.actionBusy)
+                .help("按列表筛选历史")
+                Spacer(minLength: 4)
+                Button("新建列表", systemImage: "folder.badge.plus") { beginCreateList() }
+                    .labelStyle(.iconOnly)
+                    .help("新建列表")
+                    .disabled(model.actionBusy)
+                if let list = model.currentList {
+                    Menu {
+                        Button("重命名列表…") { beginRenameList(list) }
+                        Button("删除列表…", role: .destructive) { pendingListDelete = list }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("管理列表“\(list.name)”")
+                    .disabled(model.actionBusy)
+                }
+            }
             TextField("搜索历史", text: $model.query)
                 .textFieldStyle(.roundedBorder).focused($searchFocused)
                 .accessibilityLabel("搜索历史")
@@ -86,7 +136,7 @@ struct HistoryView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(alignment: .top) {
                                 if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") { Image(systemName: "photo").foregroundStyle(.secondary).accessibilityLabel("图片") }
-                                Text(HistoryPresentation.title(entry)).font(.system(size: 14)).lineLimit(3)
+                                Text(Self.title(entry)).font(.system(size: 14)).lineLimit(3)
                                 Spacer(minLength: 4)
                                 if entry.favorite { Image(systemName: "star.fill").foregroundStyle(.secondary).accessibilityLabel("已收藏") }
                             }
@@ -97,12 +147,26 @@ struct HistoryView: View {
                     }
                 }.listStyle(.inset).disabled(model.loading)
                 if model.rows.isEmpty && !model.loading {
-                    ContentUnavailableView {
-                        Label(model.query.isEmpty ? (model.favorites ? "还没有收藏" : "还没有历史记录") : "没有找到相关内容", systemImage: "doc.text.magnifyingglass")
-                    } description: {
-                        Text(model.query.isEmpty ? "复制一些文字或图片，再点击“记录当前剪贴板”。" : "试试其他关键词，或清除搜索。")
-                    } actions: {
-                        if !model.query.isEmpty { Button("清除搜索") { model.query = "" } }
+                    if let list = model.currentList {
+                        ContentUnavailableView {
+                            Label(model.query.isEmpty ? "“\(list.name)”还没有内容" : "这个列表里没有匹配内容", systemImage: "folder")
+                        } description: {
+                            Text(model.query.isEmpty ? "在全部历史中选择条目，再用“加入列表”把它放进这里。" : "试试其他关键词，或清除搜索。")
+                        } actions: {
+                            if !model.query.isEmpty {
+                                Button("清除搜索") { model.query = "" }
+                            } else {
+                                Button("查看全部历史") { Task { await model.selectList(nil) } }
+                            }
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label(model.query.isEmpty ? (model.favorites ? "还没有收藏" : "还没有历史记录") : "没有找到相关内容", systemImage: "doc.text.magnifyingglass")
+                        } description: {
+                            Text(model.query.isEmpty ? "复制一些文字或图片，再点击“记录当前剪贴板”。" : "试试其他关键词，或清除搜索。")
+                        } actions: {
+                            if !model.query.isEmpty { Button("清除搜索") { model.query = "" } }
+                        }
                     }
                 }
             }
@@ -131,6 +195,39 @@ struct HistoryView: View {
                         .buttonStyle(.borderedProminent).keyboardShortcut("c", modifiers: [.command, .shift])
                         .disabled(entry.availability != .local)
                 }.disabled(model.actionBusy || model.loading)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(Self.detailTitle(entry)).font(.headline).textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        Button("编辑标题", systemImage: "pencil") { beginTitleEdit(entry) }
+                            .labelStyle(.iconOnly)
+                            .help(entry.title.isEmpty ? "为这条历史添加标题" : "编辑标题")
+                    }
+                    HStack(spacing: 10) {
+                        Menu {
+                            if model.lists.isEmpty {
+                                Button("还没有列表") {}.disabled(true)
+                            } else {
+                                ForEach(model.lists, id: \.id) { list in
+                                    Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
+                                        .disabled(model.listID == list.id)
+                                }
+                                Divider()
+                            }
+                            Button("新建列表…") { beginCreateList() }
+                        } label: {
+                            Label("加入列表", systemImage: "folder.badge.plus")
+                        }
+                        .fixedSize()
+                        .disabled(model.actionBusy || model.loading)
+                        if let list = model.currentList {
+                            Button("从“\(list.name)”移除", systemImage: "folder.badge.minus") {
+                                Task { await model.removeHistory(entry.id, from: list.id) }
+                            }
+                            .disabled(model.actionBusy || model.loading)
+                        }
+                    }
+                }
                 Divider()
                 if (entry.formats.contains("public.png") || entry.formats.contains("public.tiff")), model.detail?.recognized == nil {
                     Button(model.recognizingText ? "正在识别…" : "识别图片文字") { Task { await model.recognizeText() } }
@@ -171,5 +268,107 @@ struct HistoryView: View {
         }
     }
 
+    private var listEditor: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(editingList == nil ? "新建列表" : "重命名列表")
+                .font(.title3.weight(.semibold))
+            TextField("列表名称", text: $listNameDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { saveListName() }
+            Text("列表只改变分组，不会复制或删除历史内容。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { showingListEditor = false }
+                Button("保存") { saveListName() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(trimmedListName.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 360)
+    }
+
+    private var titleEditor: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("编辑标题").font(.title3.weight(.semibold))
+            TextField("标题", text: $titleDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { saveTitle() }
+            Text("留空会恢复显示内容预览。标题只用于识别，不会改变原内容。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { showingTitleEditor = false }
+                Button("保存") { saveTitle() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.actionBusy)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+
+    private var trimmedListName: String {
+        listNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var deleteListPresented: Binding<Bool> {
+        Binding(
+            get: { pendingListDelete != nil },
+            set: { if !$0 { pendingListDelete = nil } }
+        )
+    }
+
+    private func beginCreateList() {
+        editingList = nil
+        listNameDraft = ""
+        showingListEditor = true
+    }
+
+    private func beginRenameList(_ list: HistoryList) {
+        editingList = list
+        listNameDraft = list.name
+        showingListEditor = true
+    }
+
+    private func saveListName() {
+        let name = trimmedListName
+        guard !name.isEmpty else { return }
+        let list = editingList
+        showingListEditor = false
+        Task {
+            if let list {
+                await model.renameList(list.id, to: name)
+            } else if let created = await model.createList(named: name) {
+                await model.selectList(created.id)
+            }
+        }
+    }
+
+    private func beginTitleEdit(_ entry: HistoryEntry) {
+        editingTitleID = entry.id
+        titleDraft = entry.title
+        showingTitleEditor = true
+    }
+
+    private func saveTitle() {
+        guard let id = editingTitleID else { return }
+        let title = titleDraft
+        showingTitleEditor = false
+        Task { await model.setTitle(id, title: title) }
+    }
+
     static func feedback() { if let url = URL(string: "https://github.com/GodD6366/DeskFuse/issues/new") { NSWorkspace.shared.open(url) } }
+
+    static func title(_ entry: HistoryEntry) -> String {
+        let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty { return String(custom.prefix(120)) }
+        return HistoryPresentation.title(entry)
+    }
+
+    static func detailTitle(_ entry: HistoryEntry) -> String {
+        let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? HistoryPresentation.title(entry) : custom
+    }
 }
