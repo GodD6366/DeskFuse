@@ -17,6 +17,7 @@ public enum ClipboardWireMessage: Equatable, Sendable {
     public static let maximumMainBlobBytes = 1024 * 1024
     private static let magic = Data("DF2CLIP1".utf8)
     case offer(ClipboardOffer)
+    case withdraw(offerID: UUID)
     case receipt(offerID: UUID, status: ClipboardWireStatus)
     case pull(offerID: UUID, blobID: UUID, requestID: UUID, offset: UInt32)
     case chunk(requestID: UUID, offset: UInt32, bytes: Data, final: Bool)
@@ -28,6 +29,7 @@ public enum ClipboardWireMessage: Equatable, Sendable {
         case let .offer(offer):
             bytes.append(1)
             bytes.append(try JSONEncoder().encode(OfferDTO(offer)))
+        case let .withdraw(offerID): bytes.append(6); bytes.append(offerID.clipboardBytes)
         case let .receipt(offerID, status): bytes.append(2); bytes.append(offerID.clipboardBytes); bytes.append(status.rawValue)
         case let .pull(offerID, blobID, requestID, offset):
             guard offset <= Self.maximumMainBlobBytes else { throw ClipboardWireError.tooLarge }
@@ -50,6 +52,9 @@ public enum ClipboardWireMessage: Equatable, Sendable {
         case 1:
             guard let dto = try? JSONDecoder().decode(OfferDTO.self, from: bytes.dropFirst(9)) else { throw ClipboardWireError.malformed }
             return .offer(try dto.validated())
+        case 6:
+            guard bytes.count == 25 else { throw ClipboardWireError.malformed }
+            return .withdraw(offerID: uuid(bytes, at: 9))
         case 2, 5:
             guard bytes.count == 26, let status = ClipboardWireStatus(rawValue: bytes[25]) else { throw ClipboardWireError.malformed }
             if bytes[8] == 5 {

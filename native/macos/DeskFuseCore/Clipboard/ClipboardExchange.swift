@@ -76,6 +76,7 @@ public actor ClipboardExchange {
     private var incoming: [UUID: Incoming] = [:]
     private var incomingOrder: [UUID] = []
     private var outgoing: [UUID: Outgoing] = [:]
+    private var outgoingOrder: [UUID] = []
     private var serving: [UUID: Serving] = [:]
     private var usedRequests: Set<UUID> = []
     private var abandonedRequests: Set<UUID> = []
@@ -113,12 +114,17 @@ public actor ClipboardExchange {
     }
     public func share(_ historyID: UUID) async throws -> [ClipboardExchangeEffect] {
         try beginOperation(); defer { operationInProgress = false }; prune()
-        guard outgoing.count < Self.maximumOffers else { throw ClipboardWireError.tooLarge }
         let offer = try await history.makeLocalShare(historyID, source: local)
         try live()
-        guard outgoing.count < Self.maximumOffers else { throw ClipboardWireError.tooLarge }
+        var effects: [ClipboardExchangeEffect] = []
+        if outgoing.count >= Self.maximumOffers {
+            guard let oldest = outgoingOrder.first(where: { id in !serving.values.contains { $0.offerID == id } && !bulkServing.values.contains { $0.offerID == id } }) else { throw ClipboardWireError.tooLarge }
+            outgoing.removeValue(forKey: oldest); outgoingOrder.removeAll { $0 == oldest }
+            effects.append(.send(.withdraw(offerID: oldest)))
+        }
+        outgoingOrder.append(offer.entryID)
         outgoing[offer.entryID] = Outgoing(offer: offer, deadline: deadline(after: offer.retentionMilliseconds))
-        return [.send(.offer(offer))]
+        return effects + [.send(.offer(offer))]
     }
     public func prepareIncoming(_ offerID: UUID) throws -> [ClipboardExchangeEffect] {
         try live()
@@ -139,12 +145,35 @@ public actor ClipboardExchange {
         download = Download(offerID: offerID, cache: prepared.cachedBytes, representation: missing, requestID: request, lastActivity: instant())
         return [.send(.pull(offerID: offerID, blobID: missing.blobID, requestID: request, offset: 0))]
     }
+    public func cancelIncomingDownload() async throws -> [ClipboardExchangeEffect] {
+        try beginOperation(); defer { operationInProgress = false }
+        if let job = download {
+            guard abandonedRequests.count < Self.maximumRequestIDs else { throw ClipboardWireError.tooLarge }
+            abandonedRequests.insert(job.requestID); download = nil
+        }
+        if let job = bulkDownload {
+            try await abandonBulkDownload()
+            return [.sendBulk(.cancel(requestID: job.requestID))]
+        }
+        return []
+    }
     public func receive(_ message: ClipboardWireMessage) async throws -> [ClipboardExchangeEffect] {
         try beginOperation(); defer { operationInProgress = false }; prune()
         switch message {
         case let .offer(offer): return try await accept(offer)
+        case let .withdraw(offerID):
+            // A withdrawal can retire only this peer's previously admitted
+            // reference; it cannot remove local history or another peer's data.
+            if download?.offerID == offerID, let job = download {
+                guard abandonedRequests.count < Self.maximumRequestIDs else { throw ClipboardWireError.tooLarge }
+                abandonedRequests.insert(job.requestID); download = nil
+            }
+            if bulkDownload?.offerID == offerID { try await abandonBulkDownload() }
+            incoming.removeValue(forKey: offerID); incomingOrder.removeAll { $0 == offerID }
+            return []
         case let .receipt(offerID, status):
-            guard outgoing[offerID] != nil else { throw ClipboardWireError.invalidRequest }
+            // Old receipts after rolling-window retirement have no authority.
+            guard outgoing[offerID] != nil else { return [] }
             return [.receipt(offerID: offerID, status: status)]
         case let .pull(offerID, blobID, requestID, offset): return try await serve(offerID: offerID, blobID: blobID, requestID: requestID, offset: Int(offset))
         case let .chunk(requestID, offset, bytes, final): return try await acceptChunk(requestID: requestID, offset: Int(offset), bytes: bytes, final: final)
@@ -183,7 +212,7 @@ public actor ClipboardExchange {
     }
     public func close() async {
         closed = true; receiveAllowed = false; download = nil
-        incoming.removeAll(); incomingOrder.removeAll(); outgoing.removeAll(); serving.removeAll(); usedRequests.removeAll()
+        incoming.removeAll(); incomingOrder.removeAll(); outgoing.removeAll(); outgoingOrder.removeAll(); serving.removeAll(); usedRequests.removeAll()
         await clearBulk()
         pendingBulkCancellations.removeAll(); abandonedRequests.removeAll()
     }
@@ -195,7 +224,10 @@ public actor ClipboardExchange {
             guard existing.offer == offer else { throw ClipboardWireError.immutableConflict }
             return [.send(.receipt(offerID: offer.entryID, status: .accepted))]
         }
-        guard incoming.count < Self.maximumOffers else { return [.send(.receipt(offerID: offer.entryID, status: .unavailable))] }
+        if incoming.count >= Self.maximumOffers {
+            guard let oldest = incomingOrder.first(where: { $0 != download?.offerID && $0 != bulkDownload?.offerID }) else { return [.send(.receipt(offerID: offer.entryID, status: .unavailable))] }
+            incoming.removeValue(forKey: oldest); incomingOrder.removeAll { $0 == oldest }
+        }
         let prepared = try PreparedClipboard(offer: offer)
         // Acceptance is admitted before this store transaction. Revocation stops
         // new work/receipts; it cannot retract bytes already accepted into a DB

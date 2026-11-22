@@ -81,6 +81,12 @@
 
 本批仅`swift build --package-path native/macos --product DeskFuseNativeApp`编译检查，**未运行测试，尚不宣称实际传输/Finder粘贴/双机已验收**。并发块、整库预算/空间预检、输入共存限速、拖出/QuickLook和其它一期功能仍待完成。细节见 [文件网络实现](../../native/macos/TRANSFER_NETWORK_POC.md)。
 
+## 自动剪贴板与历史记录
+
+新增显式开启的自动历史记录与每连接自动文字/图片同步，250ms generation观察、有界最新候选、敏感/自身origin跳过、新复制与同步epoch校验；下载期间本机新复制不回写。公告32项改为滚动退休/Withdraw而非永久耗尽，持久历史不跟随删掉。手动模式与文件显式传输仍独立。
+
+文件网络阶段已提交`0394643`。本批仅编译检查，未运行测试；自动监听、两端并发、回环与大对象/异常矩阵留待集中验证。详见 [自动剪贴板实现](../../native/macos/AUTOMATIC_CLIPBOARD_POC.md)。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |

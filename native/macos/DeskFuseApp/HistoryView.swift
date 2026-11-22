@@ -20,6 +20,7 @@ struct HistoryView: View {
                 Text("剪贴板历史").font(.title2.weight(.semibold))
                 Spacer()
                 if model.actionBusy { ProgressView().controlSize(.small).accessibilityLabel("正在处理") }
+                Toggle("自动记录", isOn: $runtime.automaticHistory).toggleStyle(.checkbox)
                 Button("记录当前剪贴板", systemImage: "plus") { Task { await model.capture() } }
                     .disabled(!runtime.isReady || model.actionBusy)
                     .help("手动保存当前的一份文字、图片或富文本")
