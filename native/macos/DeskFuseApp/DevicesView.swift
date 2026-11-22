@@ -125,12 +125,12 @@ struct DevicesView: View {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(item.title).lineLimit(2)
                                             if !item.locallyAvailable {
-                                                Text(item.expired ? "保留期已到，请对端重新发送" : item.requiresBulk ? "超过当前 1MiB 下载上限" : "尚未下载")
+                                                Text(item.expired ? "保留期已到，请对端重新发送" : item.requiresBulk ? "通过大对象通道下载" : "尚未下载")
                                                     .font(.caption).foregroundStyle(.secondary)
                                             }
                                         }.frame(maxWidth: .infinity, alignment: .leading)
                                         if item.locallyAvailable { Button("复制") { Task { await model.copyClipboard(item) } }.disabled(model.clipboardBusy) }
-                                        else { Button("下载") { Task { await model.prepareClipboard(item) } }.disabled(model.clipboardBusy || !model.receiveClipboard || item.expired || item.requiresBulk) }
+                                        else { Button("下载") { Task { await model.prepareClipboard(item) } }.disabled(model.clipboardBusy || !model.receiveClipboard || item.expired) }
                                     }
                                 }
                                 if !model.clipboardStatus.isEmpty { Text(model.clipboardStatus).font(.callout).foregroundStyle(.secondary) }

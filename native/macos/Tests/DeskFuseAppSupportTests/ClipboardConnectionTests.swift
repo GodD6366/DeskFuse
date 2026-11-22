@@ -70,6 +70,38 @@ struct ClipboardConnectionTests {
         try await history.close()
         let reopened = try ClipboardHistoryStore(directory: directory); try await reopened.close()
     }
+    @Test func lostDurableAcknowledgementPreservesLocalPublicationAndMainBridge() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-clipboard-bulk-ack-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = try ClipboardHistoryStore(directory: directory)
+        let exchange = ClipboardExchange(local: local, peer: peer, history: history)
+        var request: UUID?, committed = 0, failures = 0, localPublications = 0
+        let bridge = ClipboardConnection(exchange: exchange, sendBulk: { message in
+            switch message {
+            case let .pull(_, _, id, _): request = id
+            case .committed: throw BulkProtocolError.closed
+            default: break
+            }
+        }, send: { _ in })
+        bridge.onBulkFailure = { _ in committed += 1 }
+        bridge.onFailure = { _ in failures += 1 }
+        bridge.onUpdate = { _, effects in
+            for effect in effects {
+                if case .received(_, _, true) = effect { localPublications += 1 }
+            }
+        }
+        try await bridge.setReceiveAllowed(true)
+        let snapshot = try LocalClipboardSnapshot(source: peer, bytes: ["public.png": Data([3,4,5])])
+        try bridge.receive(.offer(snapshot.offer))
+        // prepare is in the same FIFO and therefore follows Offer persistence.
+        try await bridge.prepare(snapshot.offer.entryID, usingBulk: true)
+        try bridge.receiveBulk(.chunk(requestID: try #require(request), offset: 0, bytes: Data([3,4,5]), final: true))
+        try await waitUntil { committed == 1 }
+        #expect(!bridge.isStopped && failures == 0 && localPublications == 1)
+        #expect(try await history.statistics().protectedReferences == 0)
+        #expect(await exchange.items().first?.locallyAvailable == true)
+        await bridge.close(); try await history.close()
+    }
     @Test func protocolFaultClosesBridgeButUnavailableLocalActionCanRecover() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-clipboard-fault-\(UUID())")
         defer { try? FileManager.default.removeItem(at: directory) }

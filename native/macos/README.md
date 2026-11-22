@@ -33,7 +33,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 此入口只构建独立 bundle `cc.godd.deskfuse.v2.development`，ad-hoc 签名，版本 `0.0.0`，不安装或发布。输出路径禁止 `/Applications`，既有 App 必须标识匹配且未运行才替换。普通启动使用 `~/Library/Application Support/DeskFuse-v2-Development` 和专用 Keychain tag `cc.godd.deskfuse.v2.development.identity`；不读取 v1 数据。真实持久 Keychain 路径仍待交互验收。
 
-菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录或输入控制；网络只在用户明确配对/连接时开启。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
+菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录；输入控制只在显式授权/开始后开启，网络只在用户明确配对/连接时开启。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
 
 本机图片详情提供“识别图片文字”。只在显式点击时，按需派生同 bundle 的 `DeskFuseOCRWorker`，经匿名管道处理已校验的 PNG/TIFF；主 App 不链接 Vision，worker单次结果后退出/reap，30s超时或取消杀死并回收。图片头限制 <=40MP、每维 <=32768，识别解码最长边缩至 2560。结果最多 1024 行/64KiB UTF-8，文字总存储 <=32MiB；达到上限明确拒绝，不删除原始内容。派生文字与原剪贴板 Offer/Blob 分开，进入独立 FTS/短词搜索，原图与原文字复制语义不变；“复制文字”显式发布识别结果。未识别、无文字、失败与部分结果有各自状态，无法保证任意图片/语言识别准确率。
 
@@ -49,9 +49,9 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 `Cmd-2`或菜单栏“设备与配对”打开原生窗口，首次读取同一开发Keychain身份，不在开窗时启动网络。点击等待才开最多120s TCP pair窗口，在对端手动输入本机LAN IP/该端口；也可本机输入对端地址/端口连接。双方在各自屏幕完整核对256位指纹后独立确认，才经新pinned连接Complete保存信任；窗口显示“本机已保存”，不会把它当在线或业务Ready。
 
-已保存设备可单独等待/连接主会话，需使用对端主连接等待端口；真实pinned mTLS、双Ready及当前信任重读通过才显示“已连接·TCP”。当前product主owner只开放heartbeat，剪贴板/输入等业务尚待各自能力与本地授权接入。关窗保留active main，但停止未建立的等待/连接；解除配对先关目标关联main/pairing再移除本机记录，远端EOF关闭。详情及信任变更轮询边界见 [MAIN_SESSION_POC.md](MAIN_SESSION_POC.md)。
+已保存设备可单独等待/连接主会话，需使用对端主连接等待端口；真实pinned mTLS、双Ready及当前信任重读通过才显示“已连接·TCP”。当前主owner已协商heartbeat/clipboard/input/bulk；剪贴板接收和本机受控仍需各自本地授权，连接成功不等于获准执行。关窗保留active main，但停止未建立的等待/连接；解除配对先关目标关联main/pairing再移除本机记录，远端EOF关闭。详情及信任变更轮询边界见 [MAIN_SESSION_POC.md](MAIN_SESSION_POC.md)。
 
-关设备窗口立即stop配对监听/连接，等待已开始的身份/会话准备收尾，防止关窗后才开始监听；App退出也等待清理。已保存信任位于独立开发目录的`Peers/trusted-peers.json`，只有显式“解除配对”确认后本地移除；它不删除对端记录。当前App的main/pairing解除前均关闭；未来Bulk/输入接入后须扩展同一撤销路径。身份Keychain持久读取和真实人工OOB仍待验收。
+关设备窗口立即stop配对监听/连接，等待已开始的身份/会话准备收尾，防止关窗后才开始监听；App退出也等待清理。已保存信任位于独立开发目录的`Peers/trusted-peers.json`，只有显式“解除配对”确认后本地移除；它不删除对端记录。当前App的main/pairing解除前均关闭；Bulk/输入已接入同一撤销与收尾路径。身份Keychain持久读取和真实人工OOB仍待验收。
 
 `--pairing-ui`另启动`--pairing-ui-check`，使用两套内存身份/临时私有目录和loopback，通过实际DevicesModel/窗口走完整核验动作，验证错误提示跨timer保持、单端Confirm不配对、双端保存/重读、本地forget与远端记录分离、关窗及准备中关闭回收，并生成浅色核验/深色窄窗错误/保存状态PNG。fixture自动提供已知指纹，不是人工带外核验或鼠标/键盘/VoiceOver验收；不点击写general pasteboard的诊断复制按钮。
 
@@ -128,3 +128,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - 可靠流回放、非法屏障和互相矛盾的最终累计值按故障撤权；旧/重复 Motion 丢弃，绑定不符不改变当前控制者状态。
 
 下一步及设备门禁见 [开发状态](../../docs/v2-native/IMPLEMENTATION_STATUS.md)。
+
+剪贴板 >1MiB 内容已接按需独立 Bulk 下载：当前 main 确认 ticket 后，按已公告 Offer/Blob 授权，16KiB stop-and-wait 流式写入；完整 hash/fsync/事务后才发完成回执，显式复制前不覆盖本机剪贴板。撤权、超时、Bulk EOF 与退出清理临时写入；Bulk 故障保留 main/输入，并可显式重新下载。存储对象可分块重新分享，普通捕获/provider 的 8MiB 上限仍保留。详情见 [CLIPBOARD_BULK_POC.md](CLIPBOARD_BULK_POC.md)。

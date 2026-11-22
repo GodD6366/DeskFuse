@@ -307,6 +307,28 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["clipboardExplicitReshareMergesLocally"] = first.clipboardError == nil && second.clipboardError == nil && first.clipboardItems.count == 1
             report["clipboardHistoryRefreshPublished"] = secondRuntime.historyRevision >= 5
             report["clipboardBytes"] = longText.utf8.count
+            // Exercise the actual App model with a >1MiB named pasteboard,
+            // independent main-confirmed Bulk socket and explicit final copy.
+            let bulkText = String(repeating: "Bulk clipboard 0123456789\n", count: 85_000)
+            firstRuntime.board.clearContents(); firstRuntime.board.setString(bulkText, forType: .string)
+            await first.sendCurrentClipboard()
+            try await waitForPairing { second.clipboardItems.count == 4 }
+            guard let bulkReference = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            report["clipboardBulkReferenceNotLocal"] = bulkReference.requiresBulk && !bulkReference.locallyAvailable
+            firstRuntime.board.clearContents(); firstRuntime.board.setString("source changed after Bulk offer", forType: .string)
+            secondRuntime.board.clearContents(); secondRuntime.board.setString("local copy during Bulk download", forType: .string)
+            let bulkGeneration = secondRuntime.board.changeCount
+            await second.prepareClipboard(bulkReference)
+            try await waitForPairing { second.clipboardItems.first?.locallyAvailable == true }
+            guard let bulkItem = second.clipboardItems.first else { throw AppActionError.sessionUnavailable }
+            report["clipboardBulkDownloadDoesNotOverwriteLocalCopy"] = secondRuntime.board.changeCount == bulkGeneration && secondRuntime.board.string(forType: .string) == "local copy during Bulk download"
+            await second.copyClipboard(bulkItem)
+            report["clipboardBulkDownloadedCopiedExactly"] = secondRuntime.board.string(forType: .string) == bulkText && second.clipboardError == nil
+            report["clipboardBulkKeptMainAndInput"] = first.mainActive && second.mainActive && first.inputAvailable && second.inputAvailable
+            await second.sendCurrentClipboard()
+            try await waitForPairing { first.clipboardItems.count == 2 }
+            report["clipboardBulkExplicitReshareMergesLocally"] = first.clipboardItems.first?.locallyAvailable == true && first.clipboardError == nil && second.clipboardError == nil
+            report["clipboardBulkBytes"] = bulkText.utf8.count
             if let evidenceDirectory {
                 secondWindow.window?.setContentSize(NSSize(width: 720, height: 900))
                 try await Task.sleep(for: .milliseconds(150))
@@ -342,7 +364,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             report["closedWindowStopsPairing"] = !first.hasAttempt && first.port == nil
             let diagnostic = first.diagnostics()
             report["diagnosticsOmitIdentity"] = !diagnostic.contains(first.localFingerprint) && !diagnostic.contains(second.localFingerprint)
-            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture"]
+            let checks = ["preparationSettledOnClose", "mismatchVisibleAndNoTrust", "mismatchSurvivesTimer", "oneLocalConfirmationDoesNotPairPeer", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy", "clipboardBulkDownloadedCopiedExactly", "clipboardBulkKeptMainAndInput", "clipboardBulkExplicitReshareMergesLocally"]
             report["passed"] = checks.allSatisfy { report[$0] as? Bool == true }
         } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
         await first.close(); await second.close(); await earlyClose.close()
