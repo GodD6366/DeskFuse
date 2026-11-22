@@ -35,6 +35,24 @@ final class DevicesModel: ObservableObject {
     @Published var mainRemotePort = ""
     @Published var mainTransport: MainTransportMode = .automatic
     @Published private(set) var mainError: String?
+    @Published private(set) var automaticReconnect = false
+    @Published private(set) var reconnecting = false
+    @Published private(set) var recoveryMessage: String?
+    private struct ReconnectPlan {
+        let peer: TrustedPeer
+        let accepting: Bool
+        let bindHost: NWEndpoint.Host?
+        let endpoint: NWEndpoint?
+        let mode: MainTransportMode
+        var port: UInt16?
+    }
+    private var reconnectPlan: ReconnectPlan?
+    private var reconnectArmed = false
+    private var reconnectAttempts = 0
+    private var reconnectGeneration = 0
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectCleanup: Task<Void, Never>?
+    private var mainReadyAt: UInt64?
     @Published private(set) var receiveClipboard = false
     @Published private(set) var transferItems: [IncomingTransfer] = []
     @Published private(set) var outgoingFiles: [TransferManifest] = []
@@ -104,8 +122,10 @@ final class DevicesModel: ObservableObject {
     var localTrustCommitted: Bool { snapshot?.localTrustCommitted == true }
     var mainActive: Bool { main?.isActive == true }
     var hasMainAttempt: Bool { main != nil && main?.isStopped == false }
+    var canReconnect: Bool { reconnectPlan != nil && !hasMainAttempt && !busy && !reconnecting }
     var mainStatus: String {
-        switch mainSnapshot?.phase {
+        if reconnecting, !mainActive { return "正在恢复连接（\(reconnectAttempts)/3）…" }
+        return switch mainSnapshot?.phase {
         case .prepared: "正在准备连接…"
         case .waiting: "等待已配对设备连接"
         case .connecting: "正在连接已配对设备…"
@@ -295,7 +315,7 @@ final class DevicesModel: ObservableObject {
     func beginMainConnecting(to peer: TrustedPeer) async {
         await beginMain(for: peer, accepting: false, bindHost: nil)
     }
-    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, mode: MainTransportMode? = nil) async {
+    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, mode: MainTransportMode? = nil, listenPort: UInt16? = nil, isRecovery: Bool = false) async {
         guard !busy, !stopping, !hasMainAttempt, let identity else { return }
         let address = mainHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(mainRemotePort.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -303,6 +323,7 @@ final class DevicesModel: ObservableObject {
             guard !address.isEmpty, address.utf8.count <= 253, !address.contains(where: { $0.isWhitespace || $0.isNewline || "/\\?#@".contains($0) }),
                   let port, port > 0 else { mainError = "请输入对端的主机地址和等待连接端口，不包含网址前缀。"; return }
         }
+        if !isRecovery { cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect; recoveryMessage = nil }
         busy = true; mainError = nil
         mainGeneration += 1
         let operation = mainGeneration
@@ -324,11 +345,24 @@ final class DevicesModel: ObservableObject {
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
             main = opened; mainSnapshot = opened.snapshot
+            let destination = endpoint ?? port.flatMap { NWEndpoint.Port(rawValue: $0) }.map { NWEndpoint.hostPort(host: NWEndpoint.Host(address), port: $0) }
+            reconnectPlan = ReconnectPlan(peer: peer, accepting: accepting, bindHost: bindHost, endpoint: accepting ? nil : destination, mode: selectedMode, port: listenPort)
+            mainReadyAt = nil
             if let exchange { attachClipboard(exchange, to: opened, bindHost: bindHost) }
             opened.onSnapshot = { [weak self, weak opened] snapshot in
                 guard let self, self.main === opened else { return }
                 self.mainSnapshot = snapshot
-                if snapshot.phase == .closed { self.stopInput(); self.stopClipboard() }
+                if let port = snapshot.listeningPort { self.reconnectPlan?.port = port }
+                if snapshot.phase == .closed {
+                    if let ready = self.mainReadyAt, NativePairingClock.milliseconds - ready >= 30_000 { self.reconnectAttempts = 0 }
+                    self.mainReadyAt = nil
+                    self.stopInput(); self.stopClipboard()
+                    self.scheduleReconnect(reason: snapshot.reason ?? "")
+                }
+                if snapshot.phase == .active {
+                    self.mainReadyAt = NativePairingClock.milliseconds
+                    if isRecovery { self.recoveryMessage = "连接已恢复。请重新开启需要的接收或控制；文件可从保存进度继续。" }
+                }
                 if snapshot.phase == .active, self.node != nil { Task { [weak self] in await self?.stopPairing() } }
                 if snapshot.phase == .active, self.runtime != nil, let opened {
                     do { try self.attachInput(to: opened) } catch { self.recordInput(error); opened.close(reason: "input-setup-failed:\(error)") }
@@ -337,23 +371,76 @@ final class DevicesModel: ObservableObject {
                     self.recordMain(reason)
                 }
             }
-            if accepting { _ = try await opened.startAccepting(bindHost: bindHost) }
+            if accepting {
+                let port = try await opened.startAccepting(bindHost: bindHost, port: listenPort)
+                if operation == mainGeneration { reconnectPlan?.port = port }
+            }
             else if let endpoint { try opened.connect(endpoint: endpoint) }
             else if let port { try opened.connect(host: NWEndpoint.Host(address), port: port) }
             guard operation == mainGeneration, !stopping else { opened.close(); return }
         } catch {
-            if operation == mainGeneration { main?.close(); recordMain(String(describing: error)) }
+            if operation == mainGeneration {
+                if error as? PairingError == .incomplete { reconnectArmed = false }
+                main?.close(); recordMain(String(describing: error))
+            }
         }
     }
     func disconnectMain(reason: String = "local-disconnected") {
+        reconnectArmed = false; recoveryMessage = nil; cancelReconnect()
         mainGeneration += 1
         main?.close(reason: reason)
         stopInput(); stopClipboard()
+    }
+    func setAutomaticReconnect(_ enabled: Bool) {
+        automaticReconnect = enabled; reconnectArmed = enabled
+        if !enabled { cancelReconnect() }
+        else if main?.isStopped == true { scheduleReconnect(reason: mainSnapshot?.reason ?? "") }
+    }
+    func reconnectMain() async {
+        guard canReconnect, let plan = reconnectPlan else { return }
+        cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect
+        await beginMain(for: plan.peer, accepting: plan.accepting, bindHost: plan.bindHost, endpoint: plan.endpoint, mode: plan.mode, listenPort: plan.port, isRecovery: true)
+    }
+    private func cancelReconnect() {
+        reconnectGeneration += 1; reconnecting = false
+        if let task = reconnectTask {
+            reconnectTask = nil; task.cancel()
+            let previous = reconnectCleanup
+            reconnectCleanup = Task { await previous?.value; await task.value }
+        }
+    }
+    private func scheduleReconnect(reason: String) {
+        guard automaticReconnect, reconnectArmed, !stopping, reconnectTask == nil, let plan = reconnectPlan,
+              reason.hasPrefix("transport:"), !["malformed", "binding", "protocol", "identity", "unexpected", "unsupported", "trust"].contains(where: { reason.localizedCaseInsensitiveContains($0) }) else { return }
+        guard reconnectAttempts < 3 else { recoveryMessage = "自动恢复已尝试三次。请检查网络和对端，再点击重新连接。"; return }
+        reconnectAttempts += 1; reconnecting = true; reconnectGeneration += 1
+        let token = reconnectGeneration, delay = 1 << (reconnectAttempts - 1)
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if token == self.reconnectGeneration {
+                    self.reconnectTask = nil; self.reconnecting = false
+                    if self.main?.isStopped == true { self.scheduleReconnect(reason: self.mainSnapshot?.reason ?? "") }
+                }
+            }
+            do {
+                try await Task.sleep(for: .seconds(delay))
+                for _ in 0..<50 {
+                    guard token == self.reconnectGeneration, !self.stopping else { return }
+                    if !self.busy { break }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try Task.checkCancellation()
+                guard token == self.reconnectGeneration, !self.stopping, !self.busy, !self.hasMainAttempt else { return }
+                await self.beginMain(for: plan.peer, accepting: plan.accepting, bindHost: plan.bindHost, endpoint: plan.endpoint, mode: plan.mode, listenPort: plan.port, isRecovery: true)
+            } catch { }
+        }
     }
     func forget(_ peer: TrustedPeer) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        if reconnectPlan?.peer.deviceID == peer.deviceID { reconnectPlan = nil }
         if mainSnapshot?.peer == peer.deviceID { disconnectMain(reason: "local-unpaired"); await clipboardCleanup?.value; await inputCleanup?.value }
         await stopPairing()
         do { peers = try await PeerTrustAdministration.forgetLocally(peer.deviceID, directory: directory) }
@@ -372,6 +459,7 @@ final class DevicesModel: ObservableObject {
         await clipboardCleanup?.value
         await transferCleanup?.value
         await inputCleanup?.value
+        await reconnectCleanup?.value
     }
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
         let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
@@ -387,7 +475,8 @@ final class DevicesModel: ObservableObject {
             }
             files.onError = { [weak self, weak files] error in
                 guard let self, self.transfer === files else { return }
-                self.diagnosticError = error; self.transferError = "文件传输未完成。已保存的进度会保留，请重试；仍失败时复制诊断并反馈。"
+                self.diagnosticError = error
+                self.transferError = error == TransferConnection.recovery(TransferError.insufficientDiskSpace) ? error : "文件传输未完成。已保存的进度会保留，请重试；仍失败时复制诊断并反馈。"
             }
         }
         let bridge = ClipboardConnection(exchange: exchange, sendBulk: { [weak bulk] message in

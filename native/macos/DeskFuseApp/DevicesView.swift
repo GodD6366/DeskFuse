@@ -64,6 +64,8 @@ struct DevicesView: View {
                         Text("TCP").tag(MainTransportMode.tcp)
                         Text("QUIC").tag(MainTransportMode.quic)
                     }.disabled(model.hasMainAttempt || model.busy)
+                    Toggle("网络中断后自动恢复连接", isOn: Binding(get: { model.automaticReconnect }, set: { model.setAutomaticReconnect($0) }))
+                    if let message = model.recoveryMessage { Text(message).font(.callout).foregroundStyle(.secondary) }
                     if model.peers.isEmpty { Text("还没有已保存的配对。").foregroundStyle(.secondary) }
                     if let connection = model.mainSnapshot {
                         HStack {
@@ -71,6 +73,8 @@ struct DevicesView: View {
                                 .font(.headline)
                             Spacer()
                             if model.hasMainAttempt { Button("断开连接") { model.disconnectMain() } }
+                            else if model.reconnecting { Button("停止恢复") { model.disconnectMain() } }
+                            else if model.canReconnect { Button("重新连接") { Task { await model.reconnectMain() } } }
                         }
                         Text(model.peers.first(where: { $0.deviceID == connection.peer })?.name ?? "Mac").font(.callout)
                         if let port = connection.listeningPort {
