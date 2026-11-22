@@ -187,7 +187,7 @@ def main() -> int:
                                                               "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite",
                                                               "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot",
                                                               "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly",
-                                                              "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard"])
+                                                              "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture"])
                 assert all(pairing_ui[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "realOutOfBandUserVerification"])
                 for image in ["pairing-awaiting.png", "pairing-mismatch.png", "pairing-saved.png", "devices-connected.png", "clipboard-received.png", "clipboard-dark-narrow.png"]:
                     assert (output / image).stat().st_size > 1000
@@ -235,7 +235,7 @@ def main() -> int:
         test_runs = re.findall(r"Test run with (\d+) tests in (\d+) suites? passed", (output / "swift-test.log").read_text())
         test_count = sum(int(run[0]) for run in test_runs)
         suite_count = sum(int(run[1]) for run in test_runs)
-        minimum_tests = 198 if args.network_input else 177 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
+        minimum_tests = 200 if args.network_input else 177 if args.pairing_ui else 146 if args.pairing else 135 if args.app else 130 if args.input_delivery else 129 if args.input_platform else 112 if args.control else 94 if args.history else 79 if args.clipboard else 71 if args.tcp_mux else 49
         assert test_count >= minimum_tests
         verification = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest for name, digest in hashes.items()}
         (output / "source-verification.json").write_text(json.dumps(verification, indent=2) + "\n")
@@ -247,7 +247,7 @@ def main() -> int:
             "protocol_frozen": False,
             "native_typed_input_stream_routing_tested": True,
             "network_input_authorization_self_check": args.network_input,
-            "network_input_enabled_in_normal_app": False,
+            "network_input_explicit_controls_in_normal_app": True,
             "capture_gate_model_tested_without_global_input": True,
             "global_capture_tap_started": False, "keychain_persistence_exercised": False,
             "os_input_injection_performed": args.input_delivery, "quic_datagram_exercised": args.quic_channels,

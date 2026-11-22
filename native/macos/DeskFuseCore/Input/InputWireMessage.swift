@@ -3,12 +3,38 @@ import Foundation
 public enum InputWireError: String, Error, Sendable {
     case malformed, tooLarge, wrongChannel, bindingMismatch, leaseMismatch, invalidPayload
 }
+public struct InputDisplayBounds: Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+    public init(x: Double, y: Double, width: Double, height: Double) throws {
+        guard [x, y, width, height].allSatisfy({ $0.isFinite && abs($0) <= 1_000_000 }), width >= 1, height >= 1,
+              abs(x + width) <= 1_000_000, abs(y + height) <= 1_000_000 else { throw InputWireError.invalidPayload }
+        self.x = x; self.y = y; self.width = width; self.height = height
+    }
+    public var center: InputAnchor { .init(x: x + width / 2, y: y + height / 2) }
+    public func clamped(_ anchor: InputAnchor) -> InputAnchor {
+        .init(x: min(max(anchor.x, x), x + width - 1), y: min(max(anchor.y, y), y + height - 1))
+    }
+}
+public struct InputDisplayDescriptor: Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let bounds: InputDisplayBounds
+    public init(id: String, name: String, bounds: InputDisplayBounds) throws {
+        guard !id.isEmpty, !name.isEmpty, id.utf8.count <= 128, name.utf8.count <= 128,
+              !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw InputWireError.invalidPayload }
+        self.id = id; self.name = name; self.bounds = bounds
+    }
+}
 public enum InputLeaseDenial: UInt8, Sendable { case permissionDenied = 1, busy, wrongTarget, unavailable }
 
 /// Control-only lease negotiation. Device identities come from the authenticated
 /// main owner, never from fields supplied by a requesting peer.
 public enum InputLeaseWireMessage: Equatable, Sendable {
-    public static let maximumBodyBytes = 512
+    public static let maximumBodyBytes = 8 * 1024
     private static let magic = Data("DF2LEAS1".utf8)
     case request(requestID: UUID, displayID: String, topologyGeneration: UInt64, ttl: UInt64)
     case grant(requestID: UUID, leaseID: UUID, displayID: String, topologyGeneration: UInt64, ttl: UInt64)
@@ -17,6 +43,7 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
     case release(leaseID: UUID)
     case revoked(leaseID: UUID, reason: InputRevocation)
     case denied(requestID: UUID, reason: InputLeaseDenial)
+    case targets(topologyGeneration: UInt64, displays: [InputDisplayDescriptor])
 
     public func encoded() throws -> Data {
         var writer = InputWriter(bytes: Self.magic)
@@ -30,6 +57,13 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
         case let .release(lease): writer.byte(5); writer.uuid(lease)
         case let .revoked(lease, reason): writer.byte(6); writer.uuid(lease); writer.byte(try revocationByte(reason))
         case let .denied(request, reason): writer.byte(7); writer.uuid(request); writer.byte(reason.rawValue)
+        case let .targets(generation, displays):
+            guard (1...16).contains(displays.count), Set(displays.map(\.id)).count == displays.count else { throw InputWireError.invalidPayload }
+            writer.byte(8); try writer.sequence(generation); writer.byte(UInt8(displays.count))
+            for display in displays {
+                try writer.text(display.id); try writer.text(display.name)
+                writer.number(display.bounds.x); writer.number(display.bounds.y); writer.number(display.bounds.width); writer.number(display.bounds.height)
+            }
         }
         guard writer.bytes.count <= Self.maximumBodyBytes else { throw InputWireError.tooLarge }
         return writer.bytes
@@ -38,7 +72,21 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
         guard bytes.count <= maximumBodyBytes else { throw InputWireError.tooLarge }
         var reader = InputReader(bytes)
         guard try reader.data(8) == magic else { throw InputWireError.malformed }
-        let tag = try reader.byte(), id = try reader.uuid()
+        let tag = try reader.byte()
+        if tag == 8 {
+            let generation = try reader.sequence(), count = try reader.byte()
+            guard (1...16).contains(count) else { throw InputWireError.invalidPayload }
+            var displays: [InputDisplayDescriptor] = []
+            for _ in 0..<count {
+                let id = try reader.text(), name = try reader.text()
+                let bounds = try InputDisplayBounds(x: reader.number(), y: reader.number(), width: reader.number(), height: reader.number())
+                displays.append(try InputDisplayDescriptor(id: id, name: name, bounds: bounds))
+            }
+            guard Set(displays.map(\.id)).count == displays.count else { throw InputWireError.invalidPayload }
+            try reader.end()
+            return .targets(topologyGeneration: generation, displays: displays)
+        }
+        let id = try reader.uuid()
         let message: Self
         switch tag {
         case 1:
@@ -163,6 +211,10 @@ private struct InputWriter {
         guard !display.isEmpty, display.utf8.count <= 128, !display.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw InputWireError.invalidPayload }
         try sequence(topology); try self.ttl(ttl); u16(UInt16(display.utf8.count)); bytes.append(Data(display.utf8))
     }
+    mutating func text(_ value: String) throws {
+        guard !value.isEmpty, value.utf8.count <= 128, !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw InputWireError.invalidPayload }
+        u16(UInt16(value.utf8.count)); bytes.append(Data(value.utf8))
+    }
     mutating func number(_ value: Double) { u64(value.bitPattern) }
     mutating func anchor(_ anchor: InputAnchor) throws {
         guard anchor.isValid else { throw InputWireError.invalidPayload }; number(anchor.x); number(anchor.y)
@@ -208,6 +260,12 @@ private struct InputReader {
         guard (1...128).contains(count), let display = String(data: try data(Int(count)), encoding: .utf8),
               !display.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw InputWireError.invalidPayload }
         return (display, topology, ttl)
+    }
+    mutating func text() throws -> String {
+        let count = try u16()
+        guard (1...128).contains(count), let value = String(data: try data(Int(count)), encoding: .utf8),
+              !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw InputWireError.invalidPayload }
+        return value
     }
     mutating func number() throws -> Double { Double(bitPattern: try u64()) }
     mutating func anchor() throws -> InputAnchor {

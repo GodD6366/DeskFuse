@@ -310,4 +310,23 @@ struct NativeInputTargetTests {
         await target.close(); source.stop()
     }
 
+    @Test func sourceClampsBeforeAccumulatingSoBarriersCannotDriftBeyondTarget() async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(); defer { client.close(); server.close() }
+        let log = TargetSinkLog(), target = try f.target(server, log: log), source = try NativeInputController(main: client)
+        client.onInputLease = { try source.receive($0) }; client.onClosed = { _ in source.stop() }
+        try target.setAllowed(true)
+        try await source.request(displayID: "test-display", topologyGeneration: 1, bounds: .init(x: 0, y: 0, width: 100, height: 100))
+        try await f.wait { source.phase == .granted && client.inputChannelsReady && server.inputChannelsReady }
+        try source.begin(anchor: .init(x: 50, y: 50))
+        try source.move(dx: 1_000, dy: -1_000)
+        try source.send(.press(.key(page: 7, usage: 4)))
+        try source.move(dx: -1)
+        try source.send(.release(.key(page: 7, usage: 4)))
+        try await f.wait { log.value.withLock { $0.releases == 1 } }
+        #expect(log.value.withLock { $0.motion.dx == 48 && $0.motion.dy == -50 })
+        source.release(); try await f.wait { source.phase == .idle }
+        await target.close(); source.stop()
+    }
+
 }

@@ -22,8 +22,8 @@ Only mutual Ready plus a current trust-file check shows Connected; preparation,
 waiting, TLS/application verification and closed are separate states. Closing a
 window stops unestablished main attempts but preserves an active runtime session.
 Explicit disconnect and local unpair stop it first. Clipboard uses its own
-negotiated capability and an actual ordered handler; keyboard and file-transfer
-capabilities remain absent.
+negotiated capability and an actual ordered handler; input now has explicit local receive/start/return controls; file-transfer
+capability remains absent.
 
 Each connection's clipboard receive toggle starts off. An explicit Send captures
 the current supported content, including verified owned publications when the
@@ -52,3 +52,13 @@ in bounded diagnostic text. Diagnostics omit full identities, entered
 fingerprints, context nonces and clipboard content. Programmatic self-checks
 may exercise local actions with known fixture identities; those are not human
 out-of-band verification, pointer/keyboard or VoiceOver acceptance.
+
+Input defaults off for each main session. Before connecting, a native Picker
+selects the local receiving display; the peer sees its bounded advertised name
+and geometry. Local receiving and source control are mutually exclusive. Source
+start requests a lease before opening capture; Return and the displayed emergency
+chord stop local suppression first, then wait for remote release. Accessibility
+and Input Monitoring have distinct Settings links and actionable errors. Display
+changes stop the session and require reconnect, without silently resuming a drag.
+Automated UI checks verify default denial without starting a global tap; real
+TCC/hardware/other-application and two-Mac acceptance remain outstanding.

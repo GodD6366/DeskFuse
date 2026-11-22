@@ -83,13 +83,15 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 新增主连接剪贴板支持：设备窗口每连接默认拒收，明确开启后接收历史引用；用户手动发送当前剪贴板、下载 <=1MiB 内容并复制。到达和下载均不自动覆盖general pasteboard，显式重分享新建当前发送者的不可变Offer。绑定/队列/保留期和未完成范围见 [CLIPBOARD_EXCHANGE_POC.md](CLIPBOARD_EXCHANGE_POC.md)。`--pairing-ui`现在同时验证实际App的这一闭环。
 
-输入租约消息与独立可靠/Motion通道路由见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。只有显式协商input的开发owner可用；App尚不协商该能力，路由fixture不授予本机控制或OS输入权限。
+输入租约消息与独立可靠/Motion通道路由见 [INPUT_WIRE_POC.md](INPUT_WIRE_POC.md)。只有显式协商input的开发owner可用；App设备窗口已接显式授权入口；路由fixture本身不授予本机控制或OS输入权限。
 
-本机授权Target和线程受理回执见 [INPUT_TARGET_POC.md](INPUT_TARGET_POC.md)。统一脚本`--app --network-input`只启用pinned loopback到同一App进程的标记键盘投递，验证默认拒绝、线程Grant、断连/TTL/本地撤回释放；普通App仍没有input能力或全局捕获/投递入口。
+本机授权Target和线程受理回执见 [INPUT_TARGET_POC.md](INPUT_TARGET_POC.md)。统一脚本`--app --network-input`只启用pinned loopback到同一App进程的标记键盘投递，验证默认拒绝、线程Grant、断连/TTL/本地撤回释放；普通App已有显式input入口，但自动自检没有全局捕获/投递。
 
-源端租约与可靠屏障见 [INPUT_CONTROLLER_POC.md](INPUT_CONTROLLER_POC.md)：显式Request、保守本地TTL/自动续约、累计Motion与可靠Transition、释放确认；`--network-input`同时验证真实源端owner到自有App队列。普通App输入UI与系统捕获仍待接入。
+源端租约与可靠屏障见 [INPUT_CONTROLLER_POC.md](INPUT_CONTROLLER_POC.md)：显式Request、保守本地TTL/自动续约、累计Motion与可靠Transition、释放确认；`--network-input`同时验证真实源端owner到自有App队列。普通App输入UI与捕获入口已接入，平台行为仍待实机验收。
 
-系统捕获基础见 [INPUT_CAPTURE_POC.md](INPUT_CAPTURE_POC.md)：独立截止门禁、有界队列/相邻Motion合并、物理事件转换与紧急返回。当前仅构建和合成测试，不自动启动tap；普通App控制UI/TCC/真实捕获尚待接入验收。源端增加50ms可靠快照，模拟丢弃最终Motion可补齐累计位移。
+系统捕获基础见 [INPUT_CAPTURE_POC.md](INPUT_CAPTURE_POC.md)：独立截止门禁、有界队列/相邻Motion合并、物理事件转换与紧急返回。当前仅构建和合成测试，不自动启动tap；普通App控制UI已接入，TCC/真实捕获仍待验收。源端增加50ms可靠快照，模拟丢弃最终Motion可补齐累计位移。
+
+设备窗口的显式接收/开始/返回、本机所选显示器公告和权限入口见 [INPUT_CONTROLS_POC.md](INPUT_CONTROLS_POC.md)。启动/连接不自动捕获；自动自检只验证默认拒绝和界面，不开启global tap/HID，真实双Mac及应用矩阵仍缺。
 
 ## 调用责任
 

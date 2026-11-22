@@ -6,7 +6,7 @@ Phase 0A 探索实现，不是冻结协议。该阶段只连接真实pinned主�
 
 新增独立`input`能力，默认主owner和App均不协商它。租约Request/Grant/Renew/Renewed/Release/Revoked/Denied通过现有有界Control传输，外层固定当前session/generation。请求不携带可信controller/target身份，它们必须由实际main身份在业务owner中构造。本机授权、可用显示器/拓扑、单控制者、随机lease与TTL计时仍由后续业务层与已有专用输入线程执行，不能把解码出的Grant直接当作本机授权。
 
-租约消息域`DF2LEAS1`、最多512字节，显示标识1–128 UTF-8字节且拒绝控制字符，拓扑/序号拒绝0及保留的最大值，TTL为1–2000ms。未知tag、reason、尾随/截断字段、非法目标和时长拒绝。
+租约/显示消息域`DF2LEAS1`，整体最多8KiB；Request/Grant等固定租约记录仍在512字节内，显示标识1–128 UTF-8字节且拒绝控制字符，拓扑/序号拒绝0及保留的最大值，TTL为1–2000ms。未知tag、reason、尾随/截断字段、非法目标和时长拒绝。
 
 输入事件不放进Control或通用probe。主连接发起者创建唯一`inputControl`和`motion`双向逻辑流；接受者也能成为键鼠控制端，通过同一对双向流反向发送。两侧流量仍受TCP复用窗口、队列、调度与单笔socket write约束。
 

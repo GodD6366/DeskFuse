@@ -115,4 +115,19 @@ struct InputWireTests {
             }
         }
     }
+    @Test func displayAdvertisementIsBoundedUniqueAndRejectsInvalidGeometry() throws {
+        let display = try InputDisplayDescriptor(id: "screen-1", name: "主显示器", bounds: .init(x: -100, y: 20, width: 200, height: 100))
+        let message = InputLeaseWireMessage.targets(topologyGeneration: 2, displays: [display])
+        let bytes = try message.encoded()
+        #expect(try InputLeaseWireMessage.decode(bytes) == message)
+        #expect(throws: InputWireError.invalidPayload) { try InputLeaseWireMessage.targets(topologyGeneration: 1, displays: [display, display]).encoded() }
+        #expect(throws: InputWireError.invalidPayload) { try InputLeaseWireMessage.targets(topologyGeneration: 1, displays: []).encoded() }
+        #expect(throws: InputWireError.invalidPayload) { try InputDisplayBounds(x: 0, y: 0, width: .nan, height: 100) }
+        #expect(throws: InputWireError.invalidPayload) { try InputDisplayBounds(x: 0, y: 0, width: 0, height: 100) }
+        #expect(throws: InputWireError.invalidPayload) { try InputDisplayDescriptor(id: "screen\n1", name: "screen", bounds: display.bounds) }
+        #expect(display.bounds.clamped(.init(x: 500, y: -1)) == .init(x: 99, y: 20))
+        for count in 0..<bytes.count { #expect(throws: (any Error).self) { try InputLeaseWireMessage.decode(Data(bytes.prefix(count))) } }
+        #expect(throws: InputWireError.malformed) { try InputLeaseWireMessage.decode(bytes + Data([0])) }
+    }
+
 }

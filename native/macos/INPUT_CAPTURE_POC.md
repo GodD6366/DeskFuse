@@ -1,6 +1,6 @@
 # 系统输入捕获基础与独立截止门禁
 
-Phase 0A。已实现显式启动的macOS session EventTap、纯事件转换和有界callback buffer；**当前没有接普通App，也没有在此轮自检启动真实全局tap**。Swift构建和合成模型测试不等于硬件/TCC验收。
+Phase 0A。已实现显式启动的macOS session EventTap、纯事件转换和有界callback buffer；**已在普通App接入显式开始/返回入口，但没有在自动自检启动真实全局tap**。Swift构建和合成模型测试不等于硬件/TCC验收。
 
 ## 线程与本地返回
 
@@ -16,7 +16,7 @@ buffer有自己的单调deadline，在每次callback和独立10ms RunLoop timer�
 
 ## 应用集成要求
 
-上层只能在Source当前获Grant并begin后调用start，将`captureDeadline`同步给buffer；Source onChanged在续约时更新deadline，在release/stop/断连时同步stop。drain有终态时先停止捕获并release/close source，不再发送旧批次；只有source仍canCapture且同owner才发送事件。退出必须await tap close与目标线程close。当前这些责任还没有在普通App连接，tap不能独立开启并永远抑制用户输入。
+上层只能在Source当前获Grant并begin后调用start，将`captureDeadline`同步给buffer；Source onChanged在续约时更新deadline，在release/stop/断连时同步stop。drain有终态时先停止捕获并release/close source，不再发送旧批次；只有source仍canCapture且同owner才发送事件。退出必须await tap close与目标线程close。当前这些责任在DevicesModel显式控制入口连接，见 [INPUT_CONTROLS_POC.md](INPUT_CONTROLS_POC.md)；tap不能独立开启并永远抑制用户输入。
 
 本轮另给Source加50ms可靠快照：只有本epochMotion水位变化才发，可靠Transition已经结算的水位不重复发。新测试在真实pinned TCP应用入口故意丢弃全部Motion，确认最后累计位移/滚动仍由可靠Snapshot补齐。此为应用丢包模拟，未测QUIC无线丢包或实际延迟预算。
 
@@ -24,4 +24,4 @@ buffer有自己的单调deadline，在每次callback和独立10ms RunLoop timer�
 
 6项纯测试覆盖：千次motion只占一个队列项且不跨barrier、通知合并、旧deadline不能晚续、队列溢出关gate、左右modifier/Down/Repeat/Up/button顺序、合成marker不回环、紧急返回清队列、未知/不一致输入pass-through，以及构造/未启动close不读全局输入。还包含上述真实网络可靠快照测试。
 
-真实tap start/stop、CGEventSource物理状态时序、TCC拒绝/撤回、Secure Event Input变化、系统tap timeout、紧急键、其他输入工具冲突、真正键鼠抑制与本地恢复均未操作/验收。普通App没有输入入口，没有全局注入；既有真实自有App键盘回执继续独立保留。实际资源/CPU/能耗、物理硬件、多显示器和双Mac门禁仍缺。
+真实tap start/stop、CGEventSource物理状态时序、TCC拒绝/撤回、Secure Event Input变化、系统tap timeout、紧急键、其他输入工具冲突、真正键鼠抑制与本地恢复均未操作/验收。普通App仅有显式输入入口，自动自检没有全局注入；既有真实自有App键盘回执继续独立保留。实际资源/CPU/能耗、物理硬件、多显示器和双Mac门禁仍缺。

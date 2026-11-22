@@ -80,6 +80,36 @@ struct DevicesView: View {
                     if let error = model.mainError {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
+                    if !model.inputLocalDisplays.isEmpty {
+                        Picker("本机接收控制的显示器", selection: $model.inputLocalDisplayID) {
+                            ForEach(model.inputLocalDisplays, id: \.id) { display in Text(display.name).tag(display.id) }
+                        }.disabled(model.hasMainAttempt)
+                    }
+                    if model.inputAvailable {
+                        GroupBox("键鼠控制") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle("允许这次连接控制本机", isOn: Binding(get: { model.inputReceiving }, set: { model.setInputReceiving($0) }))
+                                    .disabled(model.inputControlling)
+                                if !model.inputRemoteDisplays.isEmpty {
+                                    Picker("对端显示器", selection: $model.inputRemoteDisplayID) {
+                                        ForEach(model.inputRemoteDisplays, id: \.id) { display in Text(display.name).tag(display.id) }
+                                    }.disabled(model.inputControlling)
+                                }
+                                HStack {
+                                    if model.inputControlling { Button("返回本机") { model.endInputControl() } }
+                                    else { Button("开始控制对端") { Task { await model.beginInputControl() } }.disabled(model.inputReceiving || model.inputRemoteDisplays.isEmpty) }
+                                    Button("辅助功能权限") { DevicesModel.openInputPermissions() }
+                                    Button("输入监控权限") { DevicesModel.openInputPermissions(monitoring: true) }
+                                }
+                                Text("先在对端开启“允许这次连接控制本机”，再在本机开始控制。按 Control+Option+Command+Esc 返回本机。")
+                                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                if !model.inputStatus.isEmpty { Text(model.inputStatus).font(.callout).foregroundStyle(.secondary) }
+                            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    if let error = model.inputError {
+                        Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    }
                     if model.clipboardAvailable {
                         GroupBox("剪贴板") {
                             VStack(alignment: .leading, spacing: 12) {
