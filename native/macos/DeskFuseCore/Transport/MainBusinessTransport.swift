@@ -10,6 +10,7 @@ protocol MainBusinessTransport: AnyObject {
     var onWriteProgress: @MainActor () throws -> Void { get set }
     var onFailure: @MainActor (String) -> Void { get set }
     var usesDatagrams: Bool { get }
+    var isInitiator: Bool { get }
     var remoteHost: NWEndpoint.Host? { get }
     var connectionRoute: NativeConnectionRoute? { get }
     func authenticatedPeer(expected: DeviceID) throws -> DeviceID
@@ -17,11 +18,16 @@ protocol MainBusinessTransport: AnyObject {
     func open(_ channel: TCPChannel, header: Data) throws -> UInt32
     func enqueue(_ bytes: Data, on id: UInt32) throws
     func consume(_ id: UInt32, maximum: Int) throws -> Data
+    func containsChannel(_ id: UInt32) -> Bool
+    /// Closes exactly one non-critical logical channel. Audio uses this so a
+    /// stalled or failed media channel never tears down Control or Input.
+    func closeChannel(_ id: UInt32) throws
     func stop()
 }
 
 extension NativeTCPPeer: MainBusinessTransport {
     var usesDatagrams: Bool { false }
+    var isInitiator: Bool { isSessionInitiator }
     var remoteHost: NWEndpoint.Host? {
         if case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint { return host }
         return nil

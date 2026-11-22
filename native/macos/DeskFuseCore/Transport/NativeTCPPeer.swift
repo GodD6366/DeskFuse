@@ -23,6 +23,7 @@ public final class NativeTCPPeer {
     public private(set) var framesReceived = 0
     public var activeStreamCount: Int { mux.activeStreamCount }
     public private(set) var connectionRoute: NativeConnectionRoute?
+    let isSessionInitiator: Bool
 
     let connection: NWConnection
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.tcp-peer")
@@ -36,6 +37,7 @@ public final class NativeTCPPeer {
 
     public init(connection: NWConnection, role: TCPMuxRole, localSessionInitiator: Bool, purpose: ConnectionPurpose = .main) {
         self.connection = connection
+        isSessionInitiator = localSessionInitiator
         expectedALPN = purpose.alpn(for: .tcp)
         pairingOnly = purpose == .pairing
         mux = TCPMultiplexer(role: role, localSessionInitiator: localSessionInitiator)
@@ -108,7 +110,7 @@ public final class NativeTCPPeer {
 
     public func enqueue(_ bytes: Data, on id: UInt32) throws {
         guard isReady, !isStopped else { throw TCPMuxError.closed }
-        try mux.enqueue(bytes, on: id)
+        try mux.enqueue(bytes, on: id, now: Self.now)
         peakQueuedSendBytes = max(peakQueuedSendBytes, mux.queuedSendBytes)
         pump()
     }
@@ -120,6 +122,11 @@ public final class NativeTCPPeer {
     }
 
     public func finish(_ id: UInt32) throws { try mux.finish(id); pump() }
+    public func containsChannel(_ id: UInt32) -> Bool { mux.contains(id) }
+    public func closeChannel(_ id: UInt32) throws {
+        do { try mux.cancel(id, reason: .cancelled, now: Self.now); pump() }
+        catch TCPMuxError.invalidState { return }
+    }
     public func cancel(_ id: UInt32, reason: TCPResetReason = .cancelled) throws {
         do { try mux.cancel(id, reason: reason, now: Self.now); pump() }
         catch { if mux.isClosed { fail(error) }; throw error }

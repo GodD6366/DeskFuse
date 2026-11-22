@@ -27,6 +27,17 @@ public struct TCPMultiplexer: Sendable {
     public static let maximumQueuedFrames = 1024
 
     private enum Opening: Sendable { case requestPending, awaitingAccept, acceptPending, active }
+    private struct QueuedWrite: Sendable {
+        var data: Data
+        let enqueuedAt: UInt64
+        var partiallySent: Bool
+
+        init(_ data: Data, at now: UInt64) {
+            self.data = data
+            enqueuedAt = now
+            partiallySent = false
+        }
+    }
     private struct Stream: Sendable {
         let channel: TCPChannel
         let receiveWindow: Int
@@ -39,7 +50,7 @@ public struct TCPMultiplexer: Sendable {
         var receiveCredit: Int
         var received = Data()
         var consumedCredit = 0
-        var queue: [Data] = []
+        var queue: [QueuedWrite] = []
         var queuedBytes = 0
         var localFINRequested = false
         var localFINSent = false
@@ -65,9 +76,16 @@ public struct TCPMultiplexer: Sendable {
     private var controlCount = 0
     private var scheduleIndex = 0
     private var roundRobin: [TCPChannel: UInt32] = [:]
+    /// Highest audio stream ID that has ever existed on this mux. Audio is a
+    /// singleton channel, so any unknown frame on an older audio ID can only
+    /// be a late frame from a retired stream. Keeping one high-water mark is
+    /// unbounded in time but O(1) in memory, unlike a 5 s ID set that both
+    /// forgets the ID and then tears down the whole mux on the next late frame.
+    private var highestAudioStreamID: UInt32 = 0
     private let schedule: [TCPChannel] = [.inputControl, .audio, .control, .motion, .inputControl, .audio, .data]
     public private(set) var isClosed = false
     public var activeStreamCount: Int { streams.count }
+    public func contains(_ id: UInt32) -> Bool { streams[id] != nil }
     public var reservedReceiveBytes: Int { streams.values.reduce(0) { $0 + $1.receiveWindow } }
     public var queuedSendBytes: Int { streams.values.reduce(0) { $0 + $1.queuedBytes } }
     public var receivedBytes: Int { streams.values.reduce(0) { $0 + $1.received.count } }
@@ -90,12 +108,20 @@ public struct TCPMultiplexer: Sendable {
         streams[id] = Stream(channel: channel, receiveWindow: window, opening: .requestPending,
                              header: header, receiveCredit: window)
         if channel != .data { singletonChannels.insert(channel) }
+        if channel == .audio { highestAudioStreamID = max(highestAudioStreamID, id) }
         return id
     }
 
     /// Bounded enqueue. Caller chunks large objects and waits on returned credit;
     /// a backpressure error is retryable and does not discard existing queued data.
     public mutating func enqueue(_ data: Data, on id: UInt32) throws {
+        try enqueue(data, on: id, now: lastNow)
+    }
+
+    /// `now` uses the same millisecond clock as `tick`/`nextFrame`. Audio
+    /// frames carry this timestamp so the scheduler can drop stale speech at
+    /// the moment a frame would actually enter the socket.
+    public mutating func enqueue(_ data: Data, on id: UInt32, now: UInt64) throws {
         try requireOpen()
         guard var stream = streams[id], !stream.cancelling, !stream.localFINRequested else { throw TCPMuxError.invalidState }
         guard data.count > 0, data.count <= TCPFrame.maximumPayload else { throw TCPMuxError.frameTooLarge }
@@ -109,7 +135,7 @@ public struct TCPMultiplexer: Sendable {
                 throw TCPMuxError.backpressure
             }
         }
-        stream.queue.append(data)
+        stream.queue.append(QueuedWrite(data, at: now))
         stream.queuedBytes += data.count
         streams[id] = stream
     }
@@ -126,7 +152,11 @@ public struct TCPMultiplexer: Sendable {
         guard var stream = streams[id], !stream.cancelling else { throw TCPMuxError.invalidState }
         if stream.channel == .control || stream.channel == .inputControl { close(); throw TCPMuxError.criticalStreamClosed }
         // A request not yet submitted can be reclaimed locally; its ID stays spent.
-        if stream.opening == .requestPending { streams.removeValue(forKey: id); return }
+        if stream.opening == .requestPending {
+            if stream.channel == .audio { singletonChannels.remove(.audio) }
+            streams.removeValue(forKey: id)
+            return
+        }
         stream.localReset = reason
         stream.resetAt = now
         discardBuffers(&stream)
@@ -151,6 +181,10 @@ public struct TCPMultiplexer: Sendable {
                 if now - controlPeriod >= 1_000 { controlPeriod = now; controlCount = 0 }
                 controlCount += 1
                 guard controlCount <= 16_384 else { throw TCPMuxError.controlFlood }
+            }
+            if streams[frame.streamID] == nil, frame.channel == .audio,
+               frame.streamID <= highestAudioStreamID {
+                return []
             }
             if frame.operation == .open { return try receiveOpen(frame) }
             guard var stream = streams[frame.streamID], stream.channel == frame.channel else { throw TCPMuxError.invalidStream }
@@ -242,12 +276,17 @@ public struct TCPMultiplexer: Sendable {
             let ordered = ids.filter { $0 > last } + ids.filter { $0 <= last }
             for id in ordered {
                 guard var stream = streams[id], stream.opening == .active, !stream.cancelling else { continue }
+                expireQueuedAudio(&stream, now: now)
                 let frame: TCPFrame?
                 if let first = stream.queue.first, stream.sendCredit > 0 {
-                    let count = min(first.count, stream.sendCredit)
-                    let payload = Data(first.prefix(count))
-                    if count == first.count { stream.queue.removeFirst() }
-                    else { stream.queue[0] = Data(first.dropFirst(count)) }
+                    let count = min(first.data.count, stream.sendCredit)
+                    let payload = Data(first.data.prefix(count))
+                    if count == first.data.count {
+                        stream.queue.removeFirst()
+                    } else {
+                        stream.queue[0].data = Data(first.data.dropFirst(count))
+                        stream.queue[0].partiallySent = true
+                    }
                     stream.queuedBytes -= count
                     stream.sendCredit -= count
                     stream.sentOutstanding += count
@@ -268,11 +307,25 @@ public struct TCPMultiplexer: Sendable {
         try requireOpen()
         guard now >= lastNow else { close(); throw TCPMuxError.clockRegression }
         lastNow = now
-        if streams.values.contains(where: { $0.resetAt.map { now - $0 >= Self.resetDeadline } ?? false }) {
-            close(); throw TCPMuxError.resetTimeout
+        var abandoned: [UInt32] = []
+        var criticalFailure: TCPMuxError?
+        for (id, stream) in streams {
+            let resetExpired = stream.resetAt.map { now - $0 >= Self.resetDeadline } ?? false
+            let openExpired = stream.openingSince.map { now - $0 >= Self.openDeadline } ?? false
+            guard resetExpired || openExpired else { continue }
+            switch stream.channel {
+            case .control, .inputControl, .motion, .data:
+                criticalFailure = resetExpired ? .resetTimeout : .streamOpenTimeout
+            case .audio:
+                abandoned.append(id)
+            }
         }
-        if streams.values.contains(where: { $0.openingSince.map { now - $0 >= Self.openDeadline } ?? false }) {
-            close(); throw TCPMuxError.streamOpenTimeout
+        if let criticalFailure {
+            close()
+            throw criticalFailure
+        }
+        for id in abandoned {
+            abandon(id)
         }
     }
 
@@ -281,6 +334,7 @@ public struct TCPMultiplexer: Sendable {
         streams.removeAll()
         rejections.removeAll()
         singletonChannels.removeAll()
+        highestAudioStreamID = 0
     }
 
     private mutating func receiveOpen(_ frame: TCPFrame) throws -> [TCPMuxEvent] {
@@ -297,6 +351,7 @@ public struct TCPMultiplexer: Sendable {
                 singletonChannels.insert(frame.channel)
             }
             guard canReserve(frame.channel, window: Self.defaultWindow) else {
+                if frame.channel == .audio { singletonChannels.remove(.audio) }
                 guard rejections.count < 128 else { throw TCPMuxError.controlFlood }
                 rejections.append(try TCPFrame(channel: frame.channel, operation: .open, streamID: frame.streamID,
                                                payload: Data([2]) + TCPResetReason.noResources.rawValue.littleEndianData))
@@ -307,12 +362,16 @@ public struct TCPMultiplexer: Sendable {
             stream.sendWindow = value
             stream.sendCredit = value
             streams[frame.streamID] = stream
+            if frame.channel == .audio {
+                highestAudioStreamID = max(highestAudioStreamID, frame.streamID)
+            }
             return [.opened(frame.streamID, frame.channel, Data(frame.payload.dropFirst(5)))]
         }
         guard frame.payload.count == 5, var stream = streams[frame.streamID], stream.channel == frame.channel,
               stream.opening == .awaitingAccept else { throw TCPMuxError.invalidState }
         if kind == 2 {
             guard let reason = TCPResetReason(rawValue: UInt32(value)) else { throw TCPMuxError.malformedFrame }
+            if stream.channel == .audio { singletonChannels.remove(.audio) }
             streams.removeValue(forKey: frame.streamID)
             return [.rejected(frame.streamID, reason)]
         }
@@ -344,8 +403,35 @@ public struct TCPMultiplexer: Sendable {
             complete = stream.localFINSent && stream.remoteFIN && stream.received.isEmpty &&
                 stream.consumedCredit == 0 && stream.sentOutstanding == 0
         }
-        if complete { streams.removeValue(forKey: id) }
+        if complete {
+            // Only Audio is renegotiable on the same main connection. Motion,
+            // Control and Input keep their original singleton lifetime.
+            if stream.channel == .audio { singletonChannels.remove(.audio) }
+            streams.removeValue(forKey: id)
+        }
         return complete
+    }
+
+    /// Audio isolation: release the singleton slot without closing
+    /// Control/Input. `highestAudioStreamID` permanently fences late frames for
+    /// this retired ID, so no per-ID tombstone set is needed.
+    private mutating func abandon(_ id: UInt32) {
+        guard let stream = streams.removeValue(forKey: id) else { return }
+        if stream.channel == .audio { singletonChannels.remove(.audio) }
+    }
+
+    /// Drop whole, never-started Audio frames that are already past the TCP
+    /// media budget. A frame whose first bytes have already entered the socket
+    /// must keep its remainder: truncating it would desynchronise the peer's
+    /// length-prefixed stream. Such a partially sent frame is completed as-is.
+    private func expireQueuedAudio(_ stream: inout Stream, now: UInt64) {
+        guard stream.channel == .audio else { return }
+        let ttl = AudioTransportBudget.tcp.maximumDelayNanos / 1_000_000
+        while let first = stream.queue.first, !first.partiallySent,
+              now >= first.enqueuedAt, now - first.enqueuedAt > ttl {
+            stream.queue.removeFirst()
+            stream.queuedBytes -= first.data.count
+        }
     }
 
     private func discardBuffers(_ stream: inout Stream) {

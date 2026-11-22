@@ -45,6 +45,9 @@ public final class NativeMainNode {
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onMouseProfile: @MainActor (MouseProfileWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onWorkflow: @MainActor (WorkflowSyncMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onAudioControl: @MainActor (AudioControlMessage) -> Void = { _ in }
+    public var onAudioPacket: @MainActor (Data, UInt64) -> Void = { _, _ in }
+    public var onAudioMediaClosed: @MainActor (AudioClosureReason) -> Void = { _ in }
     public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var inputChannelsReady: Bool { isActive && socket?.inputChannelsReady == true }
     public var onClosed: @MainActor (String) -> Void = { _ in }
@@ -62,6 +65,9 @@ public final class NativeMainNode {
     public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     public var mouseProfilesAvailable: Bool { isActive && socket?.mouseProfilesAvailable == true }
     public var workflowsAvailable: Bool { isActive && socket?.workflowsAvailable == true }
+    public var audioAvailable: Bool { isActive && socket?.audioAvailable == true }
+    public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
+    public var audioMediaStatus: AudioMediaStatus { socket?.audioMediaStatus ?? AudioMediaStatus() }
     private var lastInputActivity: UInt64?
     public var inputRecentlyActive: Bool {
         guard let lastInputActivity else { return false }
@@ -97,7 +103,7 @@ public final class NativeMainNode {
     private var finalPongs = 0
     private var started = false
     private var closeObservers: [UUID: @MainActor (String) -> Void] = [:]
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage) }
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), audio(AudioControlMessage) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
@@ -247,6 +253,29 @@ public final class NativeMainNode {
         guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
         try socket.sendWorkflow(message)
     }
+    /// Audio Control is carried on the same authenticated Control stream. The
+    /// caller still owns the local `AudioAuthorization` grant; sending a
+    /// request does not enable media by itself.
+    public func sendAudioControl(_ message: AudioControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket, admitted(), socket.audioAvailable else { throw ControlProtocolError.notReady }
+        try socket.sendAudioControl(message)
+    }
+    /// Arms one direction after both the local grant and the authenticated main
+    /// binding agree. The initiator opens the single `.audio` channel; the
+    /// responder waits for it within a bounded deadline.
+    public func armAudio(_ binding: AudioMediaBinding) throws {
+        guard isActive, let socket else { throw AudioMediaError.notActive }
+        try socket.armAudio(binding)
+    }
+    public func disarmAudio(direction: AudioDirection, reason: AudioClosureReason = .manualStop) {
+        socket?.disarmAudio(direction: direction, reason: reason)
+    }
+    public func sendAudioPacket(_ bytes: Data) throws {
+        guard isActive, let socket else { throw AudioMediaError.channelUnavailable }
+        try socket.sendAudio(bytes)
+    }
     public func sendBulk(_ message: BulkControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
@@ -338,6 +367,7 @@ public final class NativeMainNode {
                         case let .bulk(message): try self.onBulk(message)
                         case let .mouseProfile(message): try self.onMouseProfile(message)
                         case let .workflow(message): try self.onWorkflow(message)
+                        case let .audio(message): self.onAudioControl(message)
                         }
                     }
                 } catch {
@@ -381,6 +411,23 @@ public final class NativeMainNode {
             if self.snapshot.phase == .checkingTrust { try self.queue(.workflow(message), bytes: message.encoded().count); return }
             guard self.isActive else { throw ControlProtocolError.notReady }
             try self.onWorkflow(message)
+        }
+        peer.onAudio = { [weak self] message in
+            guard let self, !self.isStopped else { return }
+            if self.snapshot.phase == .checkingTrust {
+                try? self.queue(.audio(message), bytes: AudioControlMessage.encodedBytes)
+                return
+            }
+            guard self.isActive else { return }
+            self.onAudioControl(message)
+        }
+        peer.onAudioPacket = { [weak self] bytes, arrivalNanos in
+            guard let self, !self.isStopped, self.isActive else { return }
+            self.onAudioPacket(bytes, arrivalNanos)
+        }
+        peer.onAudioMediaClosed = { [weak self] reason in
+            guard let self, !self.isStopped else { return }
+            self.onAudioMediaClosed(reason)
         }
         peer.onBulk = { [weak self] message in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
