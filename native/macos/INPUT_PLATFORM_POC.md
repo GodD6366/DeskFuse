@@ -1,6 +1,6 @@
 # 原生输入执行线程与事件构造
 
-Phase 0A 开发实现。已有单Target输入模型、专用执行线程和CGEvent构造/提交sink；另有显式开启的当前进程键盘投递探针。网络租约、全局捕获、跨屏拓扑/单位及双机投递仍未接通。默认PoC只构造事件，不注入、不读用户输入、不请求辅助功能。
+Phase 0A 开发实现。已有单Target输入模型、专用执行线程和CGEvent构造/提交sink；另有显式开启的当前进程键盘投递探针。已有探索性网络租约本机授权与自有App键盘闭环；普通App全局捕获、跨屏拓扑/单位及双机投递仍未接通。默认PoC只构造事件，不注入、不读用户输入、不请求辅助功能。
 
 ## 执行所有权
 
@@ -37,3 +37,5 @@ AppKit local monitor只记录带本探针marker的事件并返回nil，阻止它
 探针从同一专用线程post Shift下/A下，再分别由主动disconnected、150ms自然TTL、owner停止触发释放。原生App事件队列需按序收到`flagsChanged(56,shift=true)`、`keyDown(0)`、`keyUp(0)`、`flagsChanged(56,shift=false)`，并核对对应模型撤权和线程停止；每场景最多记录32个合成事件。权限只做非提示式preflight，缺少权限明确失败，不提示、不降级为伪造回执。
 
 这证明本机自有App的OS→AppKit队列投递/释放，不证明全局HID、真实硬件状态、其他应用、权限撤回后的释放、远端强杀或双机网络。Release字段构造、当前进程队列回执与物理键释放仍是三个不同结论。
+
+网络授权、线程执行回执与真实pinned输入到自有App队列的闭环见 [INPUT_TARGET_POC.md](INPUT_TARGET_POC.md)。其回执与CGEvent构造、OS队列消费和物理释放保持分项，不推断全局输入已经验收。

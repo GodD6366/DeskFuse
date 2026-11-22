@@ -39,7 +39,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var selfChecking = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check") || CommandLine.arguments.contains("--input-delivery-check") || CommandLine.arguments.contains("--pairing-ui-check")
+        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check") || CommandLine.arguments.contains("--input-delivery-check") || CommandLine.arguments.contains("--pairing-ui-check") || CommandLine.arguments.contains("--network-input-check")
         let directory: URL
         let board: NSPasteboard
         if selfChecking {
@@ -54,7 +54,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         installMenus()
         runtime.start()
         showHistory()
-        if CommandLine.arguments.contains("--pairing-ui-check") { Task { await pairingUICheck() } }
+        if CommandLine.arguments.contains("--network-input-check") { Task { await networkInputCheck() } }
+        else if CommandLine.arguments.contains("--pairing-ui-check") { Task { await pairingUICheck() } }
         else if CommandLine.arguments.contains("--input-delivery-check") { Task { await inputDeliveryCheck() } }
         else if CommandLine.arguments.contains("--resource-check") { Task { await resourceCheck() } }
         else if selfChecking { Task { await selfCheck() } }
@@ -136,6 +137,28 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return .terminateLater
+    }
+
+    private func networkInputCheck() async {
+        var report: [String: Any] = ["scope": "native-network-authorized-own-process-keyboard", "usedGeneralPasteboard": false,
+                                     "usedV1Data": false, "keychainWritten": false, "networkStarted": true,
+                                     "globalHIDPostingPerformed": false, "globalInputCaptured": false, "cursorEventsPosted": false,
+                                     "permissionPrompted": false, "physicalHardwareReleaseVerified": false]
+        do {
+            try await Task.sleep(for: .milliseconds(200))
+            var trials: [[String: Any]] = []
+            for scenario in NetworkInputScenario.allCases { trials.append(try await runNetworkInputTargetCheck(scenario)) }
+            report["trials"] = trials
+            report["passed"] = trials.allSatisfy { $0["passed"] as? Bool == true }
+            report["osEventsPosted"] = true
+        } catch { report["passed"] = false; report["error"] = String(describing: error) }
+        try? await runtime.close()
+        runtime.board.releaseGlobally()
+        try? FileManager.default.removeItem(at: runtime.directory)
+        if let json = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+            FileHandle.standardOutput.write(json); FileHandle.standardOutput.write(Data([10]))
+        }
+        exit(report["passed"] as? Bool == true ? 0 : 1)
     }
 
     private func inputDeliveryCheck() async {
