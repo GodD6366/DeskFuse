@@ -17,6 +17,7 @@ public enum PairingMessage: Equatable, Sendable {
     /// address supplied by the peer; the context and complete pin remain required.
     case pinnedEndpoint(contextID: Data, port: UInt16)
     case complete(Data)
+    case mainEndpoint(contextID: Data, port: UInt16)
 
     public func framed() throws -> Data {
         var body = Self.magic
@@ -36,6 +37,10 @@ public enum PairingMessage: Equatable, Sendable {
             try appendContext(context, tag: 4, to: &body)
             body.append(contentsOf: [UInt8(truncatingIfNeeded: port), UInt8(port >> 8)])
         case let .complete(context): try appendContext(context, tag: 5, to: &body)
+        case let .mainEndpoint(context, port):
+            guard port > 0 else { throw PairingWireError.malformed }
+            try appendContext(context, tag: 7, to: &body)
+            body.append(contentsOf: [UInt8(truncatingIfNeeded: port), UInt8(port >> 8)])
         }
         guard body.count <= Self.maximumBodyBytes else { throw PairingWireError.malformed }
         return UInt32(body.count).littleEndianData + body
@@ -53,15 +58,15 @@ public enum PairingMessage: Equatable, Sendable {
             guard let name = String(data: data.dropFirst(9), encoding: .utf8), validDeviceName(name) else { throw PairingWireError.malformed }
             return .deviceName(name)
         }
-        guard data.count == (tag == 4 ? 43 : 41) else { throw PairingWireError.malformed }
+        guard data.count == ((tag == 4 || tag == 7) ? 43 : 41) else { throw PairingWireError.malformed }
         let context = data.subdata(in: 9..<41)
         switch tag {
         case 2: return .confirm(context)
         case 3: return .cancel(context)
-        case 4:
+        case 4, 7:
             let port = UInt16(data[41]) | UInt16(data[42]) << 8
             guard port > 0 else { throw PairingWireError.malformed }
-            return .pinnedEndpoint(contextID: context, port: port)
+            return tag == 4 ? .pinnedEndpoint(contextID: context, port: port) : .mainEndpoint(contextID: context, port: port)
         case 5: return .complete(context)
         default: throw PairingWireError.malformed
         }

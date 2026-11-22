@@ -27,7 +27,7 @@ struct DevicesView: View {
                         }
                         if let port = model.port {
                             Text("等待端口：\(String(port))").textSelection(.enabled)
-                            Text("在另一台 Mac 输入本机局域网 IP 和这个端口。关闭本窗口会停止等待。")
+                            Text("在另一台 Mac 发现设备并请求配对，也可输入本机局域网 IP 和这个端口。关闭本窗口会停止等待。")
                                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                         if model.localTrustCommitted {
@@ -43,6 +43,20 @@ struct DevicesView: View {
                             Button("连接配对") { Task { await model.beginConnecting() } }.disabled(model.busy || model.hasMainAttempt)
                         }
                     }
+                    HStack {
+                        if model.discovering { Button("停止发现") { model.stopDiscovery() } }
+                        else { Button("发现局域网设备") { Task { await model.startDiscovery() } } }
+                        if model.discovering { ProgressView().controlSize(.small) }
+                    }
+                    ForEach(model.discoveredDevices) { device in
+                        HStack {
+                            Text(device.name)
+                            Spacer()
+                            Button(device.purpose == .pairing ? "请求配对" : "连接") { Task { await model.connectDiscovered(device) } }
+                                .disabled(model.busy || model.hasAttempt || model.hasMainAttempt)
+                        }
+                    }
+                    if let error = model.discoveryError { Text(error).font(.callout).foregroundStyle(.orange) }
                     Divider()
                     Text("已保存设备").font(.headline)
                     if model.peers.isEmpty { Text("还没有已保存的配对。").foregroundStyle(.secondary) }
@@ -56,7 +70,7 @@ struct DevicesView: View {
                         Text(model.peers.first(where: { $0.deviceID == connection.peer })?.name ?? "Mac").font(.callout)
                         if let port = connection.listeningPort {
                             Text("等待连接端口：\(String(port))").textSelection(.enabled)
-                            Text("在对端已保存设备中选择本机，输入本机局域网 IP 和这个端口。")
+                            Text("在对端发现设备并连接，也可手动输入本机局域网 IP 和这个端口。")
                                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
