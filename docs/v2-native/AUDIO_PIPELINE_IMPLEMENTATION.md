@@ -21,3 +21,5 @@
 设备窗口新增麦克风输入选择、显式权限请求、发送/接收/停止/静音及错误状态。接收使用 broker-backed `NativeVirtualMicrophonePublisher`，broker 不存在/签名配置缺失会明确失败；不会安装、启动服务或调整系统音频设置。开发 App 增加麦克风用途说明。
 
 音频授权的 `AudioPeerSession` 已保留完整 Control UUID，64 位派生 ID 仅供兼容索引，跨主绑定 grant 不能因前 8 字节碰撞被复用。当前仅编译，无真实系统权限或端到端结果。
+
+静音边界：NativeAudioCapture 在构造时固定初始静音，start 不覆盖运行前用户选择；切换静音清空旧采集队列，pipeline 清空待发队列。仍无法撤回已进入系统网络队列的包。仅编译。

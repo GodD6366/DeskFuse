@@ -73,7 +73,8 @@ typedef struct dfar_header {
     _Atomic uint64_t overrun_events;
     uint64_t broker_generation;
     uint64_t lease_token;
-    uint8_t reserved[32];
+    _Atomic uint64_t reader_owner_pid;
+    uint8_t reserved[24];
 } __attribute__((aligned(64))) dfar_header;
 
 _Static_assert(sizeof(dfar_header) == DFAR_HEADER_BYTES, "ring header size is frozen");

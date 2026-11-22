@@ -224,7 +224,9 @@ public final class NativeAudioCapture: AudioCaptureSource, @unchecked Sendable {
         self.configuration = configuration
         let samplesPerFrame = configuration.samplesPerFrame
         let capacity = configuration.maximumQueuedFrames * samplesPerFrame
-        state = Mutex(State(capacity: capacity, samplesPerFrame: samplesPerFrame))
+        var initial = State(capacity: capacity, samplesPerFrame: samplesPerFrame)
+        initial.muted = configuration.muted
+        state = Mutex(initial)
     }
 
     deinit {
@@ -300,7 +302,10 @@ public final class NativeAudioCapture: AudioCaptureSource, @unchecked Sendable {
     }
 
     public func setMuted(_ muted: Bool) {
-        state.withLock { $0.muted = muted }
+        state.withLock {
+            if $0.muted != muted { $0.clearQueue() }
+            $0.muted = muted
+        }
     }
 
     public func start() throws {
@@ -348,7 +353,6 @@ public final class NativeAudioCapture: AudioCaptureSource, @unchecked Sendable {
                 state.callbackContext = context
                 state.isRunning = true
                 state.deviceUID = device.uid
-                state.muted = configuration.muted
                 state.clearQueue()
             }
 

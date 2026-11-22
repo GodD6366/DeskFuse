@@ -199,6 +199,7 @@ public final class NativeAudioConnection {
                 throw NativeAudioConnectionError.closed
             }
             runs[direction]?.prepared = true
+            if direction == .capture { await pipeline.setMuted(muted) }
         } catch { throw error }
     }
 
