@@ -205,6 +205,23 @@ public struct MigrationStaging: Sendable {
                         privateOnly: true,
                         limits: limits
                     )
+                case .convertedFile(let file):
+                    kind = .file
+                    objectName = "payload"
+                    let opened = try file.openVerified()
+                    defer { close(opened.fd) }
+                    digest = try MigrationTree.copyVerifiedFile(
+                        descriptor: opened.fd,
+                        signature: opened.signature,
+                        sourcePath: file.url.path,
+                        into: objectDirectory,
+                        name: objectName,
+                        fileMode: 0o400,
+                        limits: limits
+                    )
+                    guard fchmod(objectDirectory.descriptor, 0o700) == 0 else {
+                        throw MigrationError.io(operation: "fchmod staging object", code: errno)
+                    }
                 case .sourceObject(let artifactID):
                     let source = try plan.sourceManifest.entry(artifactID)
                     guard let entry = backup.entries.first(where: { $0.artifactID == artifactID }),

@@ -1198,20 +1198,58 @@ final class LegacyHistoryReader {
             guard chmod(temporary.path, 0o400) == 0 else {
                 throw MigrationError.io(operation: "chmod v1 materialization file", code: errno)
             }
-            let mapped = try Data(contentsOf: temporary, options: .mappedIfSafe)
-            guard mapped.count == bytes.byteCount else {
-                throw MigrationError.sizeMismatch("v1 materialization file changed while mapping")
+            guard let info = try MigrationFS.lstat(temporary),
+                  info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size == Int64(bytes.byteCount) else {
+                throw MigrationError.sizeMismatch("v1 materialization file changed while being written")
             }
             temporaryFiles.append(temporary)
             materializedBytes += bytes.byteCount
             return LegacyMaterializedBlob(
                 sha256: Data(hasher.finalize()), byteCount: bytes.byteCount,
-                source: HistoryMigrationBlobSource(data: mapped), temporaryURL: temporary
+                source: Self.fileBackedSource(url: temporary, byteCount: bytes.byteCount),
+                temporaryURL: temporary
             )
         } catch {
             try? FileManager.default.removeItem(at: temporary)
             throw error
         }
+    }
+
+    /// Reads the materialized snapshot from disk in bounded chunks.  Keeping a
+    /// descriptor open per Blob would exhaust the process limit on large
+    /// histories, so each 64 KiB importer read reopens the private file with
+    /// `O_NOFOLLOW` and uses `pread` for random access.
+    private static func fileBackedSource(
+        url: URL, byteCount: Int
+    ) -> HistoryMigrationBlobSource {
+        HistoryMigrationBlobSource(byteCount: byteCount) { offset, length in
+            try readFileRange(url: url, offset: offset, length: length)
+        }
+    }
+
+    private static func readFileRange(url: URL, offset: Int, length: Int) throws -> Data {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw MigrationError.io(operation: "open v1 materialized blob", code: errno)
+        }
+        defer { _ = close(fd) }
+        var data = Data(count: length)
+        var done = 0
+        while done < length {
+            let count = data.withUnsafeMutableBytes { raw -> Int in
+                pread(fd, raw.baseAddress!.advanced(by: done), length - done, off_t(offset + done))
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw MigrationError.io(operation: "read v1 materialized blob", code: errno)
+            }
+            guard count > 0 else {
+                throw MigrationError.sizeMismatch("v1 materialized blob ended early")
+            }
+            done += count
+        }
+        return data
     }
 
     private static func writeAll(descriptor: Int32, data: Data) throws {

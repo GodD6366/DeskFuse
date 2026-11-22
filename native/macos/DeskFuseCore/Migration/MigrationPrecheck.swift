@@ -166,6 +166,13 @@ public struct MigrationPrecheck: Sendable {
                         throw MigrationError.insufficientSpace(required: UInt64.max, available: 0)
                     }
                     outputBytes = next
+                case .convertedFile(let file):
+                    try file.verify()
+                    let (next, overflow) = outputBytes.addingReportingOverflow(file.byteCount)
+                    guard !overflow else {
+                        throw MigrationError.insufficientSpace(required: UInt64.max, available: 0)
+                    }
+                    outputBytes = next
                 case .sourceObject(let id):
                     guard let bytes = sourceBytesByID[id] else {
                         throw MigrationError.invalidArgument("output references unknown artifact \(id.rawValue)")
@@ -338,7 +345,7 @@ public struct MigrationPrecheck: Sendable {
                 case .sourceObject(let id):
                     let kind = plan.sourceManifest.entries.first(where: { $0.id == id })?.kind
                     if kind == .directory { outputDirectories.insert(key) } else { outputFiles.insert(key) }
-                case .convertedData:
+                case .convertedData, .convertedFile:
                     outputFiles.insert(key)
                 }
             }

@@ -6,7 +6,7 @@
 
 ## 1. 结论
 
-本阶段提供一个真正离线、只读的 v1 SQLite 历史读取器，并把 `cl_items`、`cl_blobs`、`blobs/<hash>.bin`、`clipboard_history_v1`、`cl_records` 中的标题、手动列表和成员关系转换到新的空 v2 历史目录。输出是 v2 schema `user_version=3` 的 `history.sqlite` 与外部 `blobs/<sha256>`，由 `MigrationTransaction` 作为 `convertedData` 输出发布；转换本身不打开活动 v2 库，也不写入目标目录。
+本阶段提供一个真正离线、只读的 v1 SQLite 历史读取器，并把 `cl_items`、`cl_blobs`、`blobs/<hash>.bin`、`clipboard_history_v1`、`cl_records` 中的标题、手动列表和成员关系转换到新的空 v2 历史目录。输出是 v2 schema `user_version=3` 的 `history.sqlite` 与外部 `blobs/<sha256>`，由 `MigrationTransaction` 作为摘要绑定的私有 `convertedFile` 输出发布；转换本身不打开活动 v2 库，也不写入目标目录。
 
 `v2` 现在把“收藏”和“列表”建模为两件事：`history.favorite` 只表示收藏/保留语义；`history_lists` 与 `history_list_members` 表示有名称、有顺序的用户列表。v1 没有独立的收藏字段，因此迁移不会把归档行或列表成员伪造成 `favorite`。
 
@@ -120,7 +120,7 @@ v2 历史行按内容哈希去重，但只有一个 `title`。同一内容对应
 
 转换返回 `sourceEntries` 与 `planItems`，由调用者组合进现有 `MigrationSourceManifest`/`MigrationPlan`，再交给 `MigrationTransaction`。迁移事务负责预检、受保护备份、暂存、`RENAME_EXCL` 发布、日志、恢复和撤回；本实现没有重写事务。
 
-所有输出都是 `convertedData` 单文件输出，路径互不为祖先。`History` 目录由事务发布时创建为私有目录。
+所有输出都是摘要绑定的单文件输出，路径互不为祖先。历史数据库与 Blob 进入 `MigrationOutputContent.convertedFile`：转换器流式计算 byte count 与 SHA-256 后登记，plan bundle、预检、staging 和发布路径只通过 `O_NOFOLLOW` 私有 FD 读取，不整体物化。只有受 16 MiB/128 MiB 上限约束的 settings/report 小对象仍使用 `convertedData`。`History` 目录由事务发布时创建为私有目录。
 
 示意（路径均为调用者显式选择）：
 
@@ -162,7 +162,7 @@ SQLite 数据库文件由同一 SQLite 版本、固定 schema 和固定插入顺
 
 - 默认单条快照上限 1 GiB，单 Blob 上限 1 GiB，数据库 8 GiB，条目/记录/旧行/Blob 文件各 20 万，报告/sidecar 各 64 MiB。
 - 元数据在逐条读取时累计限制为报告预算（默认 64 MiB），避免先把整个巨大历史载入内存后才拒绝。数据库和 Blob 树的实际摘要固定写入 source manifest，后续事务备份必须与转换源完全相符。
-- 单个格式对象 ≤64 KiB（v2 内联上限）时在内存中物化；更大的对象按 64 KiB 分块写入私有临时文件，再用文件映射和流式读取导入 v2 外置 Blob。超过 v2 单 Blob 上限或总物化预算时明确阻断；>128 MiB 走同一流式路径，不整体分配内存。
+- 单个格式对象 ≤64 KiB（v2 内联上限）时在内存中物化；更大的对象按 64 KiB 分块写入私有临时文件，之后每次按块 `open(O_NOFOLLOW)` + `pread` 读取导入 v2 外置 Blob，不保留映射或整份 `Data`。超过 v2 单 Blob 上限或总物化预算时明确阻断；>128 MiB 走同一流式路径，不整体分配内存。
 - 总物化预算按整个转换累计；旧表仅查询 payload 长度并分块读取，不把整份大 BLOB 带进 SELECT 行。
 - 外部 Blob 写入先 `fsync` 临时文件，再 `rename`，再 `fsync` Blob 目录，最后提交 SQLite 元数据；失败只会在私有工作目录留下未发布文件。
 - 报告或 sidecar 超过预算时阻断，不会输出截断的报告冒充完整迁移。

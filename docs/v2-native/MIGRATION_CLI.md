@@ -14,6 +14,7 @@
 - `resume` 从持久计划 bundle 加载已转换字节，不会重新读取或重新转换可能变化的 v1 源。
 - `rollback` 只撤回本事务 journal 记录或可证明由本事务发布的输出。
 - 备份、摘要校验、v1 实例锁由现有 `MigrationTransaction` 贯穿整个提交过程。
+- 计划对象、历史数据库和 Blob 不再整体读入 `Data`：转换输出、bundle 保存/加载、预检、暂存和指纹计算都通过私有 `O_NOFOLLOW` 文件描述符按 1 MiB 缓冲流式读取/复制，内存占用与对象大小无关。
 
 没有默认 `~/Library/Application Support/DeskFuse` 发现，没有生产路径猜测，没有停止 App，没有安装、替换或发布。
 
@@ -227,7 +228,8 @@ sqlite3 -json /absolute/v1/state.sqlite3 \
 ```
 
 - `plan.json` 保存 manifest、每个输出的相对路径/权限/内容摘要，以及事务 ID、四个根目录、v1 lock、预留空间。
-- `objects/` 保存真实转换后的字节；历史数据库和 Blob 也在这里，所以 `resume` 不需要再读 v1 源。
+- `objects/` 保存真实转换后的字节；历史数据库和 Blob 也在这里，所以 `resume` 不需要再读 v1 源。对象按 `<sha256>.bin` 命名，`plan.json` 绑定每个对象的 byte count 与 SHA-256。
+- `load` 逐对象流式重算大小和 SHA-256 后才构造计划；任何对象被替换、截断或改名都会在构造 `MigrationPlan` 前拒绝。构造出的计划只保留私有文件描述符（URL + 摘要 + 大小），不保留对象内容。
 - `report.json` 是人工审核报告，包含每条 artifact 的 disposition、activation、输出摘要和 issues。
 - `configuration.json` 是原始配置副本，用于复算输入指纹。
 
@@ -252,6 +254,8 @@ sqlite3 -json /absolute/v1/state.sqlite3 \
 6. `resume` 从 journal 的持久阶段继续，不重新转换；`rollback` 只删除 journal 记录或可证明匹配备份/计划摘要的输出。
 7. 目录输出撤回先移动到 staging 下的隔离区，避免半删目录留在发布路径。
 8. 工作流规则/热键转换默认非激活；CLI 不会调用任何激活 API。
+9. `convertedData`/`convertedFile` 在计划指纹中都绑定同一 `data:<sha256>` 语义；大对象使用 `convertedFile`，转换器先流式算出摘要再登记，不会为了取摘要而整体物化。
+10. `--config`、settings export 和 plan bundle 的 `configuration.json`/`report.json` 都先按 FD 限长读取（分别为 16 MiB、64 MiB、16 MiB、128 MiB），再解码；不存在 `Data(contentsOf:)` 后再检查上限的路径。
 
 ## 8. 尚未接线
 
