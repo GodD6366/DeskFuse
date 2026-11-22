@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
@@ -37,6 +38,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
     private var devicesController: DevicesWindowController?
     private var settingsController: SettingsWindowController?
     private var workflowsController: WorkflowsWindowController?
+    private var historyPanelController: HistoryPanelController?
+    private var preferencesObserver: AnyCancellable?
+    private let historyPanelHotKey = NativeHistoryPanelHotKey.shared
     private var runtime: AppRuntime!
     private var selfChecking = false
 
@@ -55,6 +59,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
         installMenus()
         runtime.start()
+        observeHistoryPanelPreferences()
+        HistoryPanelTargetTracker.shared.start()
         showHistory()
         if CommandLine.arguments.contains("--network-input-check") { Task { await networkInputCheck() } }
         else if CommandLine.arguments.contains("--pairing-ui-check") { Task { await pairingUICheck() } }
@@ -70,6 +76,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let history = NSMenuItem(title: "剪贴板历史", action: #selector(showHistory), keyEquivalent: "1")
         history.target = self
         appMenu.addItem(history)
+        let historyPanel = NSMenuItem(title: "历史浮窗…", action: #selector(showHistoryPanel), keyEquivalent: "")
+        historyPanel.target = self
+        appMenu.addItem(historyPanel)
         let devices = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "2")
         devices.target = self
         appMenu.addItem(devices)
@@ -97,6 +106,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         let open = NSMenuItem(title: "剪贴板历史…", action: #selector(showHistory), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
+        let openPanel = NSMenuItem(title: "历史浮窗…", action: #selector(showHistoryPanel), keyEquivalent: "")
+        openPanel.target = self
+        menu.addItem(openPanel)
         let devicesMenu = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "")
         devicesMenu.target = self
         menu.addItem(devicesMenu)
@@ -122,6 +134,22 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             controller = next
         }
         controller?.present()
+    }
+    @objc private func showHistoryPanel() { presentHistoryPanel() }
+    private func presentHistoryPanel() {
+        if historyPanelController == nil {
+            let next = HistoryPanelController(runtime: runtime)
+            next.didClose = { [weak self] in self?.historyPanelController = nil }
+            historyPanelController = next
+        }
+        historyPanelController?.present()
+    }
+    private func toggleHistoryPanel() {
+        if let controller = historyPanelController, controller.isPresented {
+            controller.closePanel()
+        } else {
+            presentHistoryPanel()
+        }
     }
     @objc private func captureCurrent() { showHistory(); Task { await controller?.model.capture() } }
     @objc private func showSettings() {
@@ -150,11 +178,50 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
         workflowsController?.present()
     }
     @objc private func feedback() { HistoryView.feedback() }
+    private func observeHistoryPanelPreferences() {
+        preferencesObserver = runtime.$preferences
+            .receive(on: RunLoop.main)
+            .sink { [weak self] preferences in
+                Task { @MainActor [weak self] in
+                    self?.applyHistoryPanelHotKey(preferences)
+                }
+            }
+    }
+    private func applyHistoryPanelHotKey(_ preferences: NativePreferences) {
+        guard preferences.historyPanelHotKeyEnabled else {
+            historyPanelHotKey.unregister()
+            return
+        }
+        let binding = preferences.historyPanelHotKey
+            ?? NativeHistoryPanelHotKeyDefaults.binding
+        do {
+            try historyPanelHotKey.register(binding) { [weak self] in
+                self?.toggleHistoryPanel()
+            }
+        } catch {
+            // The registration failure is published by NativeHistoryPanelHotKey
+            // and shown in Settings; no fallback shortcut is installed.
+        }
+    }
+    private func teardownHistoryPanel() {
+        preferencesObserver?.cancel()
+        preferencesObserver = nil
+        historyPanelHotKey.unregister()
+        HistoryPanelTargetTracker.shared.stop()
+        if let controller = historyPanelController {
+            controller.closePanel()
+            historyPanelController = nil
+        }
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if selfChecking { return .terminateNow }
         Task {
-            do { try await runtime.close(); sender.reply(toApplicationShouldTerminate: true) }
+            do {
+                try await runtime.close()
+                teardownHistoryPanel()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
             catch {
                 devicesController?.close(); devicesController = nil
                 showHistory()
@@ -163,6 +230,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return .terminateLater
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        teardownHistoryPanel()
     }
 
     private func networkInputCheck() async {

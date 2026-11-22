@@ -13,6 +13,10 @@ public struct PeerScreenLayout: Codable, Equatable, Sendable {
 public struct NativePreferences: Codable, Equatable, Sendable {
     public var schema = 1
     public var automaticHistory = false
+    /// The floating history panel stays dormant until both this flag and a
+    /// binding exist. Older preference files decode as disabled.
+    public var historyPanelHotKeyEnabled = false
+    public var historyPanelHotKey: WorkflowHotKey?
     /// nil preserves the existing count/byte-only policy until explicitly set.
     public var historyRetentionDays: UInt32?
     public var historyExcludedBundleIDs: [String] = []
@@ -23,13 +27,16 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var networkInterfaceName: String?
     public init() {}
     private enum CodingKeys: String, CodingKey {
-        case schema, automaticHistory, historyRetentionDays, historyExcludedBundleIDs
+        case schema, automaticHistory, historyPanelHotKeyEnabled, historyPanelHotKey
+        case historyRetentionDays, historyExcludedBundleIDs
         case historyEntries, historyPayloadBytes, transferPayloadBytes, screenLayouts, networkInterfaceName
     }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         schema = try values.decode(Int.self, forKey: .schema)
         automaticHistory = try values.decode(Bool.self, forKey: .automaticHistory)
+        historyPanelHotKeyEnabled = try values.decodeIfPresent(Bool.self, forKey: .historyPanelHotKeyEnabled) ?? false
+        historyPanelHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .historyPanelHotKey)
         historyRetentionDays = try values.decodeIfPresent(UInt32.self, forKey: .historyRetentionDays)
         historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []
         historyEntries = try values.decode(Int.self, forKey: .historyEntries)
@@ -51,6 +58,10 @@ public struct NativePreferences: Codable, Equatable, Sendable {
                   && !$0.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) }) else {
             throw HistoryError.invalidData
         }
+        if historyPanelHotKeyEnabled, historyPanelHotKey == nil {
+            throw HistoryError.invalidData
+        }
+        try historyPanelHotKey?.validate()
         if let name = networkInterfaceName {
             guard !name.isEmpty, name.utf8.count <= 31, name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }) else { throw HistoryError.invalidData }
         }
