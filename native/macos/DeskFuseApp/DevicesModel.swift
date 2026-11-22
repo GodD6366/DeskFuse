@@ -20,6 +20,9 @@ final class DevicesModel: ObservableObject {
     @Published private(set) var discovering = false
     @Published private(set) var discoveryError: String?
     private var discovery: NativeDiscovery?
+    @Published private(set) var networkInterfaces: [NativeNetworkInterface] = []
+    @Published private(set) var selectedNetworkInterface = ""
+    private let interfaceInventory = NativeNetworkInterfaces()
     @Published private(set) var snapshot: PairingSnapshot?
     @Published private(set) var port: UInt16?
     @Published private(set) var busy = false
@@ -44,6 +47,7 @@ final class DevicesModel: ObservableObject {
         let bindHost: NWEndpoint.Host?
         let endpoint: NWEndpoint?
         let mode: MainTransportMode
+        let interfaceBinding: NativeInterfaceBinding?
         var port: UInt16?
     }
     private var reconnectPlan: ReconnectPlan?
@@ -138,6 +142,7 @@ final class DevicesModel: ObservableObject {
 
     init(directory: URL, ephemeral: Bool, runtime: AppRuntime? = nil) {
         self.directory = directory; self.ephemeral = ephemeral; self.runtime = runtime
+        selectedNetworkInterface = runtime?.preferences.networkInterfaceName ?? ""
     }
     var inputAvailable: Bool { mainActive && inputTarget != nil && inputSource?.isStopped == false }
     var inputControlling: Bool { inputPhase == .controlling || inputPhase == .requesting || inputPhase == .granted || inputPhase == .releasing }
@@ -146,6 +151,8 @@ final class DevicesModel: ObservableObject {
         try ephemeral ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
     }
     func start() async {
+        interfaceInventory.onInterfaces = { [weak self] in self?.networkInterfaces = $0 }
+        interfaceInventory.start()
         if let loading { await loading.value; return }
         guard identity == nil, !stopping else { return }
         busy = true
@@ -183,6 +190,16 @@ final class DevicesModel: ObservableObject {
     func stopDiscovery() {
         discovery?.stop(); discovery = nil; discovering = false; discoveredDevices = []
     }
+    func selectNetworkInterface(_ name: String) {
+        guard !busy, !hasAttempt, !hasMainAttempt, name != selectedNetworkInterface else { return }
+        guard name.isEmpty || networkInterfaces.contains(where: { $0.name == name }) else { return }
+        cancelReconnect(); reconnectArmed = false
+        selectedNetworkInterface = name
+        if let runtime {
+            var next = runtime.preferences; next.networkInterfaceName = name.isEmpty ? nil : name
+            runtime.updatePreferences(next)
+        }
+    }
     func connectDiscovered(_ device: DiscoveredDevice) async {
         guard !busy, !hasAttempt, !hasMainAttempt,
               let current = discoveredDevices.first(where: { $0.id == device.id }),
@@ -216,7 +233,8 @@ final class DevicesModel: ObservableObject {
         let operation = generation
         defer { busy = false; preparing = nil }
         do {
-            let preparation = Task { try await NativePairingNode.open(identity: identity, role: role, directory: directory, bindHost: bindHost, duration: duration, localName: Self.localDeviceName()) }
+            let binding = try interfaceInventory.binding(named: selectedNetworkInterface)
+            let preparation = Task { try await NativePairingNode.open(identity: identity, role: role, directory: directory, bindHost: bindHost, duration: duration, localName: Self.localDeviceName(), interfaceBinding: binding) }
             preparing = preparation
             let opened = try await preparation.value
             guard operation == generation, !stopping else { await opened.close(); return }
@@ -272,7 +290,10 @@ final class DevicesModel: ObservableObject {
             else if let targetPort { try opened.connect(host: NWEndpoint.Host(address), port: targetPort) }
             else { throw PairingError.invalidState }
         } catch {
-            if operation == generation { record(error); node?.stop(); node = nil; port = nil }
+            if operation == generation {
+                record(error); node?.stop(); node = nil; port = nil
+                if error is NetworkInterfaceError { self.error = "所选网络接口已不可用。请重新选择网卡或改为自动，再发起配对。" }
+            }
         }
     }
     func approvePairing(_ request: PairingRequest) {
@@ -305,6 +326,7 @@ final class DevicesModel: ObservableObject {
     }
     func cancelFromWindow() {
         stopDiscovery()
+        interfaceInventory.stop()
         generation += 1; node?.stop(reason: "local-window-closed")
         if !mainActive { disconnectMain(reason: "waiting-window-closed") }
         Task { await stopPairing() }
@@ -315,7 +337,7 @@ final class DevicesModel: ObservableObject {
     func beginMainConnecting(to peer: TrustedPeer) async {
         await beginMain(for: peer, accepting: false, bindHost: nil)
     }
-    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, mode: MainTransportMode? = nil, listenPort: UInt16? = nil, isRecovery: Bool = false) async {
+    private func beginMain(for peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint? = nil, keepPairing: Bool = false, mode: MainTransportMode? = nil, listenPort: UInt16? = nil, isRecovery: Bool = false, interfaceBinding: NativeInterfaceBinding? = nil) async {
         guard !busy, !stopping, !hasMainAttempt, let identity else { return }
         let address = mainHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let port = UInt16(mainRemotePort.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -336,17 +358,19 @@ final class DevicesModel: ObservableObject {
         await inputCleanup?.value
         guard operation == mainGeneration, !stopping else { return }
         do {
+            let binding = try isRecovery ? interfaceBinding : interfaceInventory.binding(named: selectedNetworkInterface)
+            try binding?.validate()
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer, .inputReceipts], receiveMaximum: 2 * 1024 * 1024)
             let selectedMode = mode ?? mainTransport
-            let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic) }
+            let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options, transport: selectedMode == .tcp ? .tcp : .quic, tcpFallback: selectedMode == .automatic, interfaceBinding: binding) }
             mainPreparing = preparation
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
             main = opened; mainSnapshot = opened.snapshot
             let destination = endpoint ?? port.flatMap { NWEndpoint.Port(rawValue: $0) }.map { NWEndpoint.hostPort(host: NWEndpoint.Host(address), port: $0) }
-            reconnectPlan = ReconnectPlan(peer: peer, accepting: accepting, bindHost: bindHost, endpoint: accepting ? nil : destination, mode: selectedMode, port: listenPort)
+            reconnectPlan = ReconnectPlan(peer: peer, accepting: accepting, bindHost: bindHost, endpoint: accepting ? nil : destination, mode: selectedMode, interfaceBinding: binding, port: listenPort)
             mainReadyAt = nil
             if let exchange { attachClipboard(exchange, to: opened, bindHost: bindHost) }
             opened.onSnapshot = { [weak self, weak opened] snapshot in
@@ -380,8 +404,9 @@ final class DevicesModel: ObservableObject {
             guard operation == mainGeneration, !stopping else { opened.close(); return }
         } catch {
             if operation == mainGeneration {
-                if error as? PairingError == .incomplete { reconnectArmed = false }
+                if error as? PairingError == .incomplete || error is NetworkInterfaceError { reconnectArmed = false }
                 main?.close(); recordMain(String(describing: error))
+                if error is NetworkInterfaceError { mainError = "所选网络接口已不可用。请重新选择网卡或改为自动，再重新连接。" }
             }
         }
     }
@@ -399,7 +424,10 @@ final class DevicesModel: ObservableObject {
     func reconnectMain() async {
         guard canReconnect, let plan = reconnectPlan else { return }
         cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect
-        await beginMain(for: plan.peer, accepting: plan.accepting, bindHost: plan.bindHost, endpoint: plan.endpoint, mode: plan.mode, listenPort: plan.port, isRecovery: true)
+        do {
+            let binding = try interfaceInventory.binding(named: selectedNetworkInterface)
+            await beginMain(for: plan.peer, accepting: plan.accepting, bindHost: plan.bindHost, endpoint: plan.endpoint, mode: plan.mode, listenPort: plan.port, isRecovery: true, interfaceBinding: binding)
+        } catch { recordMain(String(describing: error)); mainError = "所选网络接口已不可用。请重新选择网卡或改为自动，再重新连接。" }
     }
     private func cancelReconnect() {
         reconnectGeneration += 1; reconnecting = false
@@ -432,7 +460,7 @@ final class DevicesModel: ObservableObject {
                 }
                 try Task.checkCancellation()
                 guard token == self.reconnectGeneration, !self.stopping, !self.busy, !self.hasMainAttempt else { return }
-                await self.beginMain(for: plan.peer, accepting: plan.accepting, bindHost: plan.bindHost, endpoint: plan.endpoint, mode: plan.mode, listenPort: plan.port, isRecovery: true)
+                await self.beginMain(for: plan.peer, accepting: plan.accepting, bindHost: plan.bindHost, endpoint: plan.endpoint, mode: plan.mode, listenPort: plan.port, isRecovery: true, interfaceBinding: plan.interfaceBinding)
             } catch { }
         }
     }
@@ -448,6 +476,7 @@ final class DevicesModel: ObservableObject {
     }
     func close() async {
         stopDiscovery()
+        interfaceInventory.stop()
         stopping = true; generation += 1; node?.stop()
         disconnectMain(reason: "app-exit")
         await loading?.value
@@ -1012,7 +1041,7 @@ final class DevicesModel: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
     func diagnostics() -> String {
-        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\ncontrol_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")\nbulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)\ninput_sink_round_trip_ms=\(inputSource?.inputRoundTripMilliseconds.map { String($0) } ?? "unknown")\ninput_sink_round_trip_max_ms=\(inputSource?.inputRoundTripMaximumMilliseconds ?? 0)\ninput_receipt_samples=\(inputSource?.inputReceiptSamples ?? 0)\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
+        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\nselected_interface=\(selectedNetworkInterface.isEmpty ? "automatic" : selectedNetworkInterface)\nbound_interface=\(main?.boundInterfaceName ?? "automatic")\ncontrol_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")\nbulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)\ninput_sink_round_trip_ms=\(inputSource?.inputRoundTripMilliseconds.map { String($0) } ?? "unknown")\ninput_sink_round_trip_max_ms=\(inputSource?.inputRoundTripMaximumMilliseconds ?? 0)\ninput_receipt_samples=\(inputSource?.inputReceiptSamples ?? 0)\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
     }
     private func recordMain(_ value: String) {
         diagnosticError = String(value.prefix(1024))

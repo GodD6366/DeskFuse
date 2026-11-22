@@ -17,12 +17,16 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var historyPayloadBytes = 1_073_741_824
     public var transferPayloadBytes: UInt64 = 1_073_741_824
     public var screenLayouts: [String: PeerScreenLayout] = [:]
+    public var networkInterfaceName: String?
     public init() {}
     public func validated() throws -> Self {
         guard schema == 1, (100...100_000).contains(historyEntries),
               (8 * 1024 * 1024...16 * 1_073_741_824).contains(historyPayloadBytes),
               (16 * 1024 * 1024...TransferManifest.maximumTotalBytes).contains(transferPayloadBytes),
               screenLayouts.count <= 256 else { throw HistoryError.invalidData }
+        if let name = networkInterfaceName {
+            guard !name.isEmpty, name.utf8.count <= 31, name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }) else { throw HistoryError.invalidData }
+        }
         for (id, layout) in screenLayouts {
             _ = try DeviceID(fullFingerprint: id)
             guard layout.localDisplayID.utf8.count <= 128, layout.remoteDisplayID.utf8.count <= 128,

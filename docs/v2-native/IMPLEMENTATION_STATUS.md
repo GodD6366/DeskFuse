@@ -141,6 +141,12 @@ Bulk节流阶段已提交`7d7eed7`。本批全部Swift产品构建通过，未�
 
 输入回执阶段已提交`9782f6c`。本批全部产品仅构建通过，未运行测试；多网卡/地址变化、安全路径切换、睡眠/重启恢复与真实断网矩阵仍未完成。见 [连接恢复说明](../../native/macos/RECONNECT_POC.md)。
 
+## 精确网卡选择
+
+新增设备窗口按name/index选择具体网卡，Swift/C Network公开接口清单交叉匹配后生成原生binding，分别通过requiredInterface与nw_parameters_require_interface约束配对、pinned Complete、TCP/QUIC main、回退、Bulk和重连。选择可持久保存，接口消失有提示且不静默换网卡；手动重连采用新选择，自动重试保留原约束。窗口关闭停止清单monitor，连接保留不可变句柄。
+
+上一轮连接恢复已提交`f6c623a`。本批全部Swift产品构建通过，未运行测试或网络操作；路径变化主动撤权、IPv6/双机/真实拔插仍待后续实现与集中验证。见 [网络接口说明](../../native/macos/NETWORK_ROUTES_POC.md)。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |

@@ -12,6 +12,13 @@ struct DevicesView: View {
           ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("设备与配对").font(.title2.weight(.semibold))
+                Picker("网络接口", selection: Binding(get: { model.selectedNetworkInterface }, set: { model.selectNetworkInterface($0) })) {
+                    Text("自动选择").tag("")
+                    ForEach(model.networkInterfaces) { interface in Text(interface.title).tag(interface.name) }
+                    if !model.selectedNetworkInterface.isEmpty, !model.networkInterfaces.contains(where: { $0.name == model.selectedNetworkInterface }) {
+                        Text("\(model.selectedNetworkInterface)（当前不可用）").tag(model.selectedNetworkInterface)
+                    }
+                }.disabled(model.busy || model.hasAttempt || model.hasMainAttempt)
                 if !model.identityReady {
                     ProgressView("正在读取本机身份…")
                     if model.error != nil { Button("重新读取身份") { Task { await model.start() } }.disabled(model.busy) }
