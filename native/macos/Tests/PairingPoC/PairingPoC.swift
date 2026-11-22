@@ -54,8 +54,8 @@ private final class Trial {
                 try store.trust(TrustedPeer(deviceID: second.deviceID, pairingContextID: Data(repeating: 7, count: 32), trustedAt: Date()))
             }
             let duration: UInt64 = scenario == .expired ? 700 : 15_000
-            let firstNode = try await NativePairingNode.open(identity: first, role: .initiator, directory: directory.appendingPathComponent("first"), bindHost: .ipv4(.loopback), duration: duration)
-            let secondNode = try await NativePairingNode.open(identity: second, role: .acceptor, directory: directory.appendingPathComponent("second"), bindHost: .ipv4(.loopback), duration: duration)
+            let firstNode = try await NativePairingNode.open(identity: first, role: .initiator, directory: directory.appendingPathComponent("first"), bindHost: .ipv4(.loopback), duration: duration, approval: .fullFingerprint)
+            let secondNode = try await NativePairingNode.open(identity: second, role: .acceptor, directory: directory.appendingPathComponent("second"), bindHost: .ipv4(.loopback), duration: duration, approval: .fullFingerprint)
             self.firstNode = firstNode; self.secondNode = secondNode
             let port = try await secondNode.startAccepting()
             try firstNode.connect(host: .ipv4(.loopback), port: port)

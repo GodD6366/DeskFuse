@@ -8,6 +8,7 @@ private enum PairingNodeEvent: Sendable {
     case closed(UUID, String)
     case pinnedListening(UInt16)
     case verify(String)
+    case approve(Data)
     case cancel
     case tick
 }
@@ -92,6 +93,7 @@ public final class NativePairingNode {
                     if self.role == .initiator, self.initialAuthentications == 0 { self.stop(reason: reason); return }
                 case let .pinnedListening(port): update = await self.session.pinnedListenerReady(port: port)
                 case let .verify(fingerprint): update = await self.session.verifyLocally(fullFingerprint: fingerprint)
+                case let .approve(context): update = await self.session.approveLocally(contextID: context)
                 case .cancel: update = await self.session.cancelLocally()
                 case .tick: self.tickQueued = false; update = await self.session.tick()
                 }
@@ -101,8 +103,9 @@ public final class NativePairingNode {
         }
     }
     public static func open(identity: NativeIdentity, role: PairingRole, directory: URL, bindHost: NWEndpoint.Host? = nil,
-                            duration: UInt64 = PairingCoordinator.windowMilliseconds) async throws -> NativePairingNode {
-        let session = try await PairingSession.open(local: identity.deviceID, role: role, directory: directory, duration: duration)
+                            duration: UInt64 = PairingCoordinator.windowMilliseconds, approval: PairingApproval = .receiverConfirmation,
+                            localName: String = "Mac") async throws -> NativePairingNode {
+        let session = try await PairingSession.open(local: identity.deviceID, role: role, directory: directory, duration: duration, approval: approval, localName: localName)
         return NativePairingNode(identity: identity, role: role, session: session, snapshot: await session.snapshot(), bindHost: bindHost)
     }
 
@@ -155,6 +158,7 @@ public final class NativePairingNode {
         guard fullFingerprint.utf8.count <= 256 else { submit(.verify("")); return }
         submit(.verify(fullFingerprint))
     }
+    public func approveLocally(contextID: Data) { submit(.approve(contextID)) }
     public func cancelLocally() { submit(.cancel) }
     public func trustedPeers() async -> [TrustedPeer] { await session.trustedPeers() }
 
