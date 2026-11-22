@@ -7,6 +7,7 @@ public struct IncomingClipboardItem: Equatable, Sendable {
     public let locallyAvailable: Bool
     public let requiresBulk: Bool
     public let expired: Bool
+    public let byteCount: Int
 }
 public enum ClipboardExchangeEffect: Sendable {
     case send(ClipboardWireMessage)
@@ -109,7 +110,7 @@ public actor ClipboardExchange {
             let title = text.map { String($0.prefix(120)) } ?? (entry.offer.representations.contains { $0.type == "public.png" || $0.type == "public.tiff" } ? "图片" : "剪贴板内容")
             return IncomingClipboardItem(offerID: id, historyID: entry.historyID, title: title, locallyAvailable: entry.available,
                                          requiresBulk: totalBytes(entry.offer) > ClipboardWireMessage.maximumMainBlobBytes,
-                                         expired: !entry.available && instant() >= entry.deadline)
+                                         expired: !entry.available && instant() >= entry.deadline, byteCount: totalBytes(entry.offer))
         }
     }
     public func share(_ historyID: UUID) async throws -> [ClipboardExchangeEffect] {
@@ -145,13 +146,13 @@ public actor ClipboardExchange {
         download = Download(offerID: offerID, cache: prepared.cachedBytes, representation: missing, requestID: request, lastActivity: instant())
         return [.send(.pull(offerID: offerID, blobID: missing.blobID, requestID: request, offset: 0))]
     }
-    public func cancelIncomingDownload() async throws -> [ClipboardExchangeEffect] {
+    public func cancelIncomingDownload(offerID: UUID? = nil) async throws -> [ClipboardExchangeEffect] {
         try beginOperation(); defer { operationInProgress = false }
-        if let job = download {
+        if let job = download, offerID == nil || job.offerID == offerID {
             guard abandonedRequests.count < Self.maximumRequestIDs else { throw ClipboardWireError.tooLarge }
             abandonedRequests.insert(job.requestID); download = nil
         }
-        if let job = bulkDownload {
+        if let job = bulkDownload, offerID == nil || job.offerID == offerID {
             try await abandonBulkDownload()
             return [.sendBulk(.cancel(requestID: job.requestID))]
         }
@@ -220,6 +221,11 @@ public actor ClipboardExchange {
         guard offer.source == peer, peer != local else { throw ClipboardWireError.sourceMismatch }
         guard offer.representations.allSatisfy({ Self.supportedTypes.contains($0.type) }) else { throw ClipboardError.unsupportedFormat }
         guard receiveAllowed else { return [.send(.receipt(offerID: offer.entryID, status: .permissionDenied))] }
+        // A supported wire reference may exceed this client's publication
+        // capacity. Reject the object without invalidating the main session.
+        guard totalBytes(offer) <= MaterializedClipboard.maximumBytes else {
+            return [.send(.receipt(offerID: offer.entryID, status: .unavailable))]
+        }
         if let existing = incoming[offer.entryID] {
             guard existing.offer == offer else { throw ClipboardWireError.immutableConflict }
             return [.send(.receipt(offerID: offer.entryID, status: .accepted))]
@@ -323,6 +329,7 @@ public actor ClipboardExchange {
         try beginOperation(); defer { operationInProgress = false }
         guard receiveAllowed else { throw ClipboardWireError.notAllowed }
         guard let entry = incoming[offerID] else { throw ClipboardWireError.missingOffer }
+        guard totalBytes(entry.offer) <= MaterializedClipboard.maximumBytes else { throw ClipboardWireError.tooLarge }
         if entry.available { return [.received(historyID: entry.historyID, offerID: offerID, locallyAvailable: true)] }
         guard instant() < entry.deadline else { throw ClipboardWireError.expired }
         guard download == nil else { throw ClipboardWireError.invalidRequest }

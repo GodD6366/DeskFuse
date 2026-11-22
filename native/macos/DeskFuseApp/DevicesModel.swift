@@ -699,12 +699,22 @@ final class DevicesModel: ObservableObject {
                             guard self.syncEpoch == candidate.epoch, self.automaticClipboardSync else { continue }
                         }
                         try await bridge.prepare(item.offerID, usingBulk: item.requiresBulk)
-                        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+                        // Allow large objects to complete under the input-aware
+                        // Bulk rate limit, still bounded by the Offer lifetime.
+                        let seconds = min(570, 15 + (item.byteCount + 262_143) / 262_144)
+                        let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
                         while !Task.isCancelled, self.clipboard === bridge, self.automaticClipboardSync,
                               self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
                               self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == false,
                               ContinuousClock.now < deadline {
                             try await Task.sleep(for: .milliseconds(50))
+                        }
+                        if self.clipboard === bridge, self.syncEpoch == candidate.epoch,
+                           self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == false {
+                            try await bridge.cancelDownload(offerID: candidate.offer)
+                            if self.automaticIncoming == nil, ContinuousClock.now >= deadline {
+                                throw ClipboardWireError.expired
+                            }
                         }
                     }
                     guard self.automaticClipboardSync, self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,

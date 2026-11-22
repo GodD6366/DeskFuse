@@ -33,7 +33,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 此入口只构建独立 bundle `cc.godd.deskfuse.v2.development`，ad-hoc 签名，版本 `0.0.0`，不安装或发布。输出路径禁止 `/Applications`，既有 App 必须标识匹配且未运行才替换。普通启动使用 `~/Library/Application Support/DeskFuse-v2-Development` 和专用 Keychain tag `cc.godd.deskfuse.v2.development.identity`；不读取 v1 数据。真实持久 Keychain 路径仍待交互验收。
 
-菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，准备缓存总计不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录；输入控制只在显式授权/开始后开启，网络只在用户明确配对/连接时开启。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
+菜单栏和 AppKit/SwiftUI 历史窗口支持**手动**记录当前 general pasteboard、分页搜索、收藏引用/离线收藏、文字/图片预览、复制及诊断/反馈。当前只接受单个文字、RTF/HTML、PNG/TIFF 项，本机采集总计不超过 128MiB，长期 provider 缓存仍不超过 8MiB；敏感标记、多项目和原始文件路径明确拒绝。未开启自动记录；输入控制只在显式授权/开始后开启，网络只在用户明确配对/连接时开启。外部应用的同步 pasteboard provider 读取发生在独立 actor，AppKit 返回数据后才能检查长度，尚不承诺外部 provider 的硬超时或内存上限。
 
 本机图片详情提供“识别图片文字”。只在显式点击时，按需派生同 bundle 的 `DeskFuseOCRWorker`，经匿名管道处理已校验的 PNG/TIFF；主 App 不链接 Vision，worker单次结果后退出/reap，30s超时或取消杀死并回收。图片头限制 <=40MP、每维 <=32768，识别解码最长边缩至 2560。结果最多 1024 行/64KiB UTF-8，文字总存储 <=32MiB；达到上限明确拒绝，不删除原始内容。派生文字与原剪贴板 Offer/Blob 分开，进入独立 FTS/短词搜索，原图与原文字复制语义不变；“复制文字”显式发布识别结果。未识别、无文字、失败与部分结果有各自状态，无法保证任意图片/语言识别准确率。
 
@@ -63,7 +63,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 - `DeskFuseCore/Pairing/`：双端确认、受限 PendingPin、新 pinned 连接 Complete、本地原子信任文件，以及独立的双端 Ready 门禁。只持久化已提交/撤销 pin，不保存 pending 状态。
 - `PairingSession`/`NativePairingNode`/`NativePairingChannel`：本地窗口、受限消息、当前socket身份绑定、FIFO本地核验/网络事件、独占trust写者、新pinned连接Complete实际写回执、事务化提交、取消/期限/资源回收。DevicesModel/View已接原生核验/信任列表/本地forget；main双Ready仍由独立网络探针验证，见 [PAIRING_POC.md](PAIRING_POC.md)。
 - `DeskFuseCore/Clipboard/`：不可变 Offer/representation/Blob 元数据与内容 hash，<=16KiB UTF-8 内联，下载长度/哈希验证，有界本地内存缓存；真实 `NSPasteboardItemDataProvider` 在同步回调中只读取缓存，miss/过期等通过独立状态记录。后台准备完成后检查完整 Offer 与 pasteboard generation 才回写。
-- `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。当前接收已准备的 <=8MiB 内容，流式大对象与总磁盘预算尚待接入。
+- `ClipboardHistoryStore`：actor 单写 SQLite WAL/FTS5 trigram，系统 `libsqlite3`，无第三方运行时；内容去重的历史与不可变 Offer 映射分离，<=64KiB 内容存库，其余按 SHA-256 存外部文件。保留承诺、当前剪贴板、收藏和活跃读取受保护，容量不足明确拒绝；同目录 flock 防止多实例恢复/GC 冲突。本机完整准备支持 <=128MiB；远端大对象已接流式写盘，整库物理磁盘预算尚未完成。
 - `DeskFuseAppSupport/`：独立于窗口的历史会话、手动剪贴板捕获、后台校验/缩略图、受控OCR worker client、收藏分页和恢复文案；`DeskFuseOCR/`/`DeskFuseOCRWorker/`仅负责单张本地识别；`DeskFuseApp/` 提供实际菜单栏与原生窗口，见 [界面约束](DeskFuseApp/DESIGN.md)。
 - `DeskFuseCore/Transport/`：TCP/QUIC TLS 1.3 参数、双向证书与 pin 校验、配对窗口期限；未知身份不能使用业务 ALPN。
 - TCP 传输提供增量帧解析、OPEN 双向窗口、独立逻辑字节流、FIN/RESET fence、消费返还信用、加权调度和有界队列。`NativeTCPPeer` 持有真实 socket、计时器、read 和单笔 write；上层 `NativeControlPeer` 已接双 Ready，租约及各类业务路由仍待接入。
@@ -93,7 +93,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 设备窗口的显式接收/开始/返回、本机所选显示器公告和权限入口见 [INPUT_CONTROLS_POC.md](INPUT_CONTROLS_POC.md)。启动/连接不自动捕获；自动自检只验证默认拒绝和界面，不开启global tap/HID，真实双Mac及应用矩阵仍缺。
 
-流式Blob接收存储见 [STREAMING_BLOB_POC.md](STREAMING_BLOB_POC.md)：已有Offer按64KiB分块写盘/hash/完整后原子登记，4个writer/超时/保护/回滚恢复。网络Bulk尚未接入，App下载1MiB和provider准备8MiB限制仍保留。
+流式Blob接收存储见 [STREAMING_BLOB_POC.md](STREAMING_BLOB_POC.md)：已有Offer按64KiB分块写盘/hash/完整后原子登记，4个writer/超时/保护/回滚恢复。网络独立 Bulk 已接入；当前 App 完整准备上限128MiB，provider长期缓存8MiB，详见 [LARGE_CLIPBOARD_POC.md](LARGE_CLIPBOARD_POC.md)。
 
 独立TCP Bulk绑定见 [BULK_SESSION_POC.md](BULK_SESSION_POC.md)：相同peer重新mTLS，绑定当前main session/generation/ticket并经main确认，之后才开放有界载荷；主关闭同步停child。普通App尚不协商bulk，也未接Blob/file业务，1MiB下载限制仍保留。
 
@@ -109,7 +109,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 适配层必须使用接收端同一个单调时钟，并在无流量时持续调用 `tick`；仅靠来包检查 TTL 无法保护对端强杀。断连、权限/拓扑变化、代理死亡和队列溢出调用撤权入口；路径更换会释放旧状态，新 lease + Enter 才开放输入。
 
-剪贴板回调不等待网络、MainActor 或磁盘；需要下载的内容由上层提供明确操作，下载完成后重新发布/重试。已 materialize 的缓存不会仅因来源保留期结束而丢失；撤销也不能撤回 AppKit/目标应用已取得的字节。历史从磁盘读取并校验后才进入内存缓存/provider；当前仍限每份 prepared 内容 8MiB，流式 Blob、文件引用尚未实现；OCR 仅处理本地已校验内容。
+剪贴板回调不等待网络、MainActor 或磁盘；需要下载的内容由上层提供明确操作，下载完成后重新发布/重试。已 materialize 的缓存不会仅因来源保留期结束而丢失；撤销也不能撤回 AppKit/目标应用已取得的字节。历史从磁盘读取并校验后才进入内存缓存/provider；每份 PreparedClipboard 缓存仍限8MiB；超过此限、总计<=128MiB的内容完成校验后用非promise的系统数据发布，不保留大provider缓存。流式Blob与文件传输引用已有独立路径，文件尚未并入历史；OCR仅处理本地已校验内容。
 
 历史库使用独立 v2 目录，`close()` 后释放目录锁；已存在的 lock 文件不代表进程在线。`protectCurrent` 的 token 在重启后仍保留，App 必须重新核对 pasteboard generation 并释放过时保护。活跃读取 token 只属于当前进程；重启清理遗留读取 pin，所有未撤回 Offer 保守重新保留完整期限，避免用墙钟跳变提前清理。网络 BlobPull 仍需独立会话授权，再使用有保留期检查的读取 token；`prepare(historyID)` 仅用于本地历史访问。
 
@@ -129,7 +129,7 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 
 下一步及设备门禁见 [开发状态](../../docs/v2-native/IMPLEMENTATION_STATUS.md)。
 
-剪贴板 >1MiB 内容已接按需独立 Bulk 下载：当前 main 确认 ticket 后，按已公告 Offer/Blob 授权，16KiB stop-and-wait 流式写入；完整 hash/fsync/事务后才发完成回执，显式复制前不覆盖本机剪贴板。撤权、超时、Bulk EOF 与退出清理临时写入；Bulk 故障保留 main/输入，并可显式重新下载。存储对象可分块重新分享，普通捕获/provider 的 8MiB 上限仍保留。详情见 [CLIPBOARD_BULK_POC.md](CLIPBOARD_BULK_POC.md)。
+剪贴板 >1MiB 内容已接按需独立 Bulk 下载：当前 main 确认 ticket 后，按已公告 Offer/Blob 授权，16KiB stop-and-wait 流式写入；完整 hash/fsync/事务后才发完成回执，显式复制前不覆盖本机剪贴板。撤权、超时、Bulk EOF 与退出清理临时写入；Bulk 故障保留 main/输入，并可显式重新下载。存储对象可分块重新分享，普通捕获现支持128MiB，provider缓存仍为8MiB；较大内容使用非promise发布，见 [LARGE_CLIPBOARD_POC.md](LARGE_CLIPBOARD_POC.md)。详情见 [CLIPBOARD_BULK_POC.md](CLIPBOARD_BULK_POC.md)。
 
 文件/文件夹发送端已加入不可变相对清单与私有完整快照、固定块读取、配额/目录独占/读取保护，包含12MiB分块验证。尚未接App/网络或目标端物化，不把它当成已能跨设备传文件；见 [TRANSFER_SOURCE_POC.md](TRANSFER_SOURCE_POC.md)。
 

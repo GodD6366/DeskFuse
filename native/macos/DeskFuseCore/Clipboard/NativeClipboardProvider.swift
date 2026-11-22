@@ -79,6 +79,23 @@ public final class NativeClipboardPublication {
     private let offer: ClipboardOffer
     private let deadlineStart: ContinuousClock.Instant
     private var item: NSPasteboardItem?
+    private var eager = false
+
+    public convenience init(materialized: MaterializedClipboard, pasteboard: NSPasteboard) throws {
+        if materialized.fitsProviderCache { try self.init(prepared: materialized.providerCache(), pasteboard: pasteboard) }
+        else { try self.init(eager: materialized, pasteboard: pasteboard) }
+    }
+    private init(eager value: MaterializedClipboard, pasteboard: NSPasteboard) throws {
+        provider = NativeClipboardProvider(prepared: try value.providerCache())
+        entryID = value.offer.entryID; offer = value.offer; board = pasteboard; deadlineStart = .now
+        // Explicitly non-promised writing: AppKit consumes all verified values
+        // during this one writeObjects operation. No large cache/provider is
+        // retained by this publication after the call.
+        let writing = EagerClipboardWriting(bytes: value.bytes, marker: Self.marker(value.offer))
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects([writing]) else { throw ClipboardError.publicationFailed }
+        generation = pasteboard.changeCount; eager = true
+    }
 
     public init(prepared: PreparedClipboard, pasteboard: NSPasteboard, deadlineStart: ContinuousClock.Instant = .now) throws {
         provider = NativeClipboardProvider(prepared: prepared, now: deadlineStart)
@@ -89,8 +106,7 @@ public final class NativeClipboardPublication {
         let item = NSPasteboardItem()
         let types = prepared.offer.representations.map { NSPasteboard.PasteboardType($0.type) }
         guard item.setDataProvider(provider, forTypes: types) else { throw ClipboardError.publicationFailed }
-        let marker = Data(("v2:" + prepared.offer.source.fingerprint + ":" + prepared.offer.entryID.uuidString + ":" +
-                           prepared.offer.contentHash.map { String(format: "%02x", $0) }.joined()).utf8)
+        let marker = Self.marker(prepared.offer)
         guard item.setData(marker, forType: Self.originType) else { throw ClipboardError.publicationFailed }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else { throw ClipboardError.publicationFailed }
@@ -98,10 +114,13 @@ public final class NativeClipboardPublication {
         self.item = item
     }
 
-    public var stillOwnsClipboard: Bool { item != nil && board.changeCount == generation }
+    private static func marker(_ offer: ClipboardOffer) -> Data {
+        Data(("v2:" + offer.source.fingerprint + ":" + offer.entryID.uuidString + ":" + offer.contentHash.map { String(format: "%02x", $0) }.joined()).utf8)
+    }
+    public var stillOwnsClipboard: Bool { (item != nil || eager) && board.changeCount == generation }
 
     public func checkOwnership() -> Bool {
-        guard stillOwnsClipboard else { provider.invalidate(.ownershipChanged); item = nil; return false }
+        guard stillOwnsClipboard else { provider.invalidate(.ownershipChanged); item = nil; eager = false; return false }
         return true
     }
 
@@ -114,7 +133,7 @@ public final class NativeClipboardPublication {
         return try NativeClipboardPublication(prepared: prepared, pasteboard: board, deadlineStart: deadlineStart)
     }
 
-    public func cancel() { provider.invalidate(.cancelled); item = nil }
+    public func cancel() { provider.invalidate(.cancelled); item = nil; eager = false }
 
     /// The application must call this before process exit. Promised cache bytes
     /// otherwise vanish with their provider, even though copying appeared successful.
@@ -124,4 +143,18 @@ public final class NativeClipboardPublication {
             guard item.data(forType: .init(representation.type)) != nil else { throw ClipboardError.publicationFailed }
         }
     }
+}
+
+/// Immutable and non-promised. The system receives actual property-list bytes,
+/// not a callback that later has to read a disk/remote Blob.
+private final class EagerClipboardWriting: NSObject, NSPasteboardWriting {
+    private let values: [String: Data]
+    init(bytes: [String: Data], marker: Data) {
+        var values = bytes; values["cc.godd.deskfuse.origin"] = marker; self.values = values
+    }
+    func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        values.keys.sorted().map { NSPasteboard.PasteboardType($0) }
+    }
+    func writingOptions(forType type: NSPasteboard.PasteboardType, pasteboard: NSPasteboard) -> NSPasteboard.WritingOptions { [] }
+    func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? { values[type.rawValue] }
 }

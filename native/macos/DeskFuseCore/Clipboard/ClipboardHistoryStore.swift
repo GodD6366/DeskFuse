@@ -116,10 +116,16 @@ public actor ClipboardHistoryStore {
     /// orphans collected here or on restart, never a published half-written Blob.
     @discardableResult
     public func store(_ prepared: PreparedClipboard) throws -> UUID {
+        try store(offer: prepared.offer, cachedBytes: prepared.cachedBytes)
+    }
+    @discardableResult
+    public func storeMaterialized(_ snapshot: MaterializedClipboard) throws -> UUID {
+        try store(offer: snapshot.offer, cachedBytes: snapshot.bytes)
+    }
+    private func store(offer: ClipboardOffer, cachedBytes: [String: Data]) throws -> UUID {
         let now = try instant()
-        let offer = prepared.offer
         var uniqueSizes: [Data: Int] = [:]
-        for representation in offer.representations where prepared.cachedBytes[representation.type] != nil {
+        for representation in offer.representations where cachedBytes[representation.type] != nil {
             uniqueSizes[representation.sha256] = representation.byteCount
         }
         guard uniqueSizes.values.reduce(0, +) <= limits.bytes else { throw HistoryError.protectedCapacity }
@@ -165,9 +171,10 @@ public actor ClipboardHistoryStore {
                     }
                 }
                 for representation in offer.representations {
-                    if let bytes = prepared.cachedBytes[representation.type] { try saveBlob(representation, bytes: bytes) }
+                    if let bytes = cachedBytes[representation.type] { try saveBlob(representation, bytes: bytes) }
                 }
-                if let text = prepared.cachedBytes["public.utf8-plain-text"].flatMap({ String(data: $0, encoding: .utf8) }) {
+                if let bytes = cachedBytes["public.utf8-plain-text"] {
+                    let text = String(decoding: bytes.prefix(1_048_576), as: UTF8.self)
                     let preview = String(text.prefix(16_384))
                     try db.execute("UPDATE history SET preview=? WHERE id=?", [.text(preview), .text(id)])
                     try db.execute("UPDATE history_fts SET text=? WHERE id=?", [.text(String(text.prefix(1_048_576))), .text(id)])
@@ -320,6 +327,21 @@ public actor ClipboardHistoryStore {
         var cached: [String: Data] = [:]
         for item in offer.representations { cached[item.type] = try bytes(id, type: item.type) }
         return try PreparedClipboard(offer: offer, downloaded: cached)
+    }
+
+    /// Local history publication may outlive the remote retention promise. It
+    /// fully verifies every representation before returning transient bytes.
+    public func materialize(_ historyID: UUID) throws -> MaterializedClipboard {
+        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
+              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        let offer = try loadOffer(id)
+        guard offer.representations.reduce(0, { $0 + $1.byteCount }) <= MaterializedClipboard.maximumBytes else { throw ClipboardError.cacheLimit }
+        var values: [String: Data] = [:]
+        for item in offer.representations {
+            try Task.checkCancellation()
+            values[item.type] = try bytes(id, type: item.type, maximum: MaterializedClipboard.maximumBytes)
+        }
+        return try MaterializedClipboard(offer: offer, bytes: values)
     }
 
     /// Explicit local re-share creates a NEW immutable Offer/source identity,
@@ -579,11 +601,11 @@ public actor ClipboardHistoryStore {
         try db.execute("DELETE FROM protections WHERE token=? AND kind='write'", [.text(token.uuidString)])
     }
 
-    private func bytes(_ offerID: UUID, type: String) throws -> Data {
+    private func bytes(_ offerID: UUID, type: String, maximum: Int = PreparedClipboard.maximumCacheBytes) throws -> Data {
         guard let row = try db.rows("SELECT r.hash,r.size,b.inline_data FROM representations r LEFT JOIN blobs b ON b.hash=r.hash WHERE r.offer_id=? AND r.type=?",
                                     [.text(offerID.uuidString), .text(type)]).first,
               let hash = row["hash"]?.text, let size = row["size"]?.int else { throw HistoryError.missingEntry }
-        guard size >= 0, size <= PreparedClipboard.maximumCacheBytes else { throw HistoryError.invalidData }
+        guard size >= 0, size <= maximum else { throw HistoryError.invalidData }
         let data: Data
         if let inline = row["inline_data"]?.bytes { data = inline }
         else {
@@ -598,7 +620,20 @@ public actor ClipboardHistoryStore {
                 try db.execute("DELETE FROM blobs WHERE hash=?", [.text(hash)])
                 throw HistoryError.integrityFailure
             }
-            data = try Data(contentsOf: url)
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { throw HistoryError.missingBlob }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            let signature = try BlobFileSignature(fd)
+            guard signature.size == size else { throw HistoryError.integrityFailure }
+            var contents = Data(); contents.reserveCapacity(Int(size))
+            while let chunk = try handle.read(upToCount: Self.maximumStreamChunkBytes), !chunk.isEmpty {
+                try Task.checkCancellation()
+                guard chunk.count <= Int(size) - contents.count else { throw HistoryError.integrityFailure }
+                contents.append(chunk)
+            }
+            guard try BlobFileSignature(fd) == signature else { throw HistoryError.integrityFailure }
+            data = contents
         }
         guard data.count == size, SHA256.hash(data: data).hex == hash else {
             try db.execute("DELETE FROM blobs WHERE hash=?", [.text(hash)])
@@ -616,7 +651,10 @@ public actor ClipboardHistoryStore {
             guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close(); try? FileManager.default.removeItem(at: temporary) }
-            try handle.write(contentsOf: bytes)
+            for offset in stride(from: 0, to: bytes.count, by: Self.maximumStreamChunkBytes) {
+                try Task.checkCancellation()
+                try handle.write(contentsOf: bytes.subdata(in: offset..<min(bytes.count, offset + Self.maximumStreamChunkBytes)))
+            }
             try handle.synchronize()
             try handle.close()
             let target = blobDirectory.appendingPathComponent(hash)
