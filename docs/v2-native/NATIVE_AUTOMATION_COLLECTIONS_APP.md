@@ -41,27 +41,9 @@
 - 导入/导出：导出不包含热键与授权；导入结果全部停用。
 - 远端授权：只展示本机已存授权数量与说明，本期不提供创建/撤销入口，不调用 `submitRemote`，不接受远端任意执行。
 
-## 未完成：历史标题与命名列表
+## 历史标题与命名列表
 
-Core 已有 `ClipboardHistoryStore` 的 title/list API，但 App 无法使用：`HistorySession.store` 是 `private`，`HistorySession` 也没有透传这些方法。单实例 `flock` 禁止 App 另开一个 `ClipboardHistoryStore`。
-
-因此本次没有添加 title 编辑、列表新建/重命名/删除、成员添加/移除或列表筛选 UI，避免做出不能工作的入口。仅把已有 `HistoryEntry.title` 显示到历史列表和详情。
-
-需要 `DeskFuseAppSupport/HistorySession.swift` 增加的最小 API（保持 actor 隔离，不改 Core）：
-
-```swift
-public func setTitle(_ id: UUID, title: String?) async throws
-public func lists() async throws -> [HistoryList]
-public func list(_ id: String) async throws -> HistoryListContents
-public func createList(name: String) async throws -> HistoryList
-public func renameList(_ id: String, to name: String) async throws
-public func deleteList(_ id: String) async throws
-public func addListMember(_ historyID: UUID, to listID: String) async throws
-public func removeListMember(_ historyID: UUID, from listID: String) async throws
-public func rows(query: String, favorites: Bool, listID: String?, offset: Int) async throws -> [HistoryEntry]
-```
-
-列表筛选若 Core 的 `search` 不支持 `listID`，需要 Core 增加对应查询；在该查询到位前，App 不应在内存里把 `favorite` 当成列表筛选。
+HistorySession actor API 和参数化成员顺序分页已接通，App 已加入 title 编辑、列表创建/重命名/删除、成员增删和列表筛选。删除列表只删除分组关系，保留历史内容。见 [历史集合入口](HISTORY_COLLECTIONS_APP.md)。
 
 ## 静态验证
 
