@@ -35,6 +35,7 @@ public final class NativeMainNode {
     public var onSnapshot: @MainActor (MainConnectionSnapshot) -> Void = { _ in }
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
     public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onTransfer: @MainActor (TransferControlMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onBulk: @MainActor (BulkControlMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
@@ -63,7 +64,7 @@ public final class NativeMainNode {
     private var finalPongs = 0
     private var started = false
     private var closeObservers: [UUID: @MainActor (String) -> Void] = [:]
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage) }
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
 
@@ -147,6 +148,12 @@ public final class NativeMainNode {
         try socket.validateBulk(binding)
         return try NativeTLS.parameters(transport: .tcp, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
     }
+    public func sendTransfer(_ message: TransferControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
+        try socket.sendTransfer(message)
+    }
     public func sendBulk(_ message: BulkControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard isActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
@@ -215,6 +222,7 @@ public final class NativeMainNode {
                             case let .probe(bytes): try self.onDeliveryProbe(bytes)
                             case let .clipboard(message): try self.onClipboard(message)
                             case let .inputLease(message): try self.onInputLease(message)
+                            case let .transfer(message): try self.onTransfer(message)
                             case let .bulk(message): try self.onBulk(message)
                             }
                         }
@@ -238,6 +246,12 @@ public final class NativeMainNode {
                 }
                 guard self.isActive else { throw ControlProtocolError.notReady }
                 try self.onClipboard(message)
+            }
+            peer.onTransfer = { [weak self] message in
+                guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+                if self.snapshot.phase == .checkingTrust { try self.queue(.transfer(message), bytes: message.encoded().count); return }
+                guard self.isActive else { throw ControlProtocolError.notReady }
+                try self.onTransfer(message)
             }
             peer.onBulk = { [weak self] message in
                 guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
@@ -280,7 +294,7 @@ public final class NativeMainNode {
         if next != snapshot { snapshot = next; onSnapshot(next) }
     }
     private func queue(_ delivery: PendingDelivery, bytes: Int) throws {
-        guard pendingDeliveries.count < 4, pendingDeliveryBytes + bytes <= 256 * 1024 else { throw ControlProtocolError.backpressure }
+        guard pendingDeliveries.count < 4, pendingDeliveryBytes + bytes <= 2 * 1024 * 1024 else { throw ControlProtocolError.backpressure }
         pendingDeliveries.append(delivery); pendingDeliveryBytes += bytes
     }
 }

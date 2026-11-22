@@ -17,6 +17,7 @@ public struct ControlEffects: Sendable {
     public var clipboard: ClipboardWireMessage?
     public var inputLease: InputLeaseWireMessage?
     public var bulk: BulkControlMessage?
+    public var transfer: TransferControlMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -123,6 +124,10 @@ public struct ControlSession: Sendable {
                 try validateInputBinding(remote)
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(inputLease: message)
+            case let .transfer(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains([.transfer, .bulk]), try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.unsupportedCapability }
+                return ControlEffects(transfer: message)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -154,6 +159,12 @@ public struct ControlSession: Sendable {
         guard negotiated.contains(.input) else { throw ControlProtocolError.unsupportedCapability }
     }
 
+    public func transfer(_ message: TransferControlMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains([.transfer, .bulk]) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .transfer(binding, message)
+    }
     public func bulk(_ message: BulkControlMessage) throws -> ControlMessage {
         guard let binding else { throw ControlProtocolError.notReady }
         try validateBulkBinding(binding)

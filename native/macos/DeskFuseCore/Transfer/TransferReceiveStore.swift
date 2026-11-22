@@ -89,6 +89,9 @@ public actor TransferReceiveStore {
     public func list() throws -> [TransferReceiveStatus] {
         try live(); return jobs.values.map(\.status).sorted { $0.transferID.uuidString < $1.transferID.uuidString }
     }
+    public func manifest(_ transferID: UUID) throws -> TransferManifest {
+        try live(); guard let job = jobs[transferID] else { throw TransferError.missingTransfer }; return job.manifest
+    }
     public func status(_ transferID: UUID) throws -> TransferReceiveStatus {
         try live(); guard let job = jobs[transferID] else { throw TransferError.missingTransfer }; return job.status
     }
@@ -222,6 +225,24 @@ public actor TransferReceiveStore {
         job.protections = next
         let roots = job.manifest.entries.filter { !$0.path.contains("/") }.map { url.appendingPathComponent($0.path, isDirectory: $0.kind == .directory) }
         return TransferMaterialization(transferID: transferID, protection: token, roots: roots)
+    }
+    /// Startup-only reconciliation after reading this app's current file marker.
+    /// Persistent URLs remain protected across quit; stale markers cannot pin
+    /// arbitrary tokens that were never created by materialize.
+    public func reconcileMaterializations(transferID: UUID?, protection: UUID?) throws -> Bool {
+        try live()
+        var kept = false
+        for (id, job) in jobs {
+            let next: Set<UUID>
+            if id == transferID, let protection, job.protections.contains(protection), job.materialized {
+                next = [protection]; kept = true
+            } else { next = [] }
+            if next != job.protections {
+                try job.directory.atomicWrite("references.json", data: JSONEncoder().encode(Array(next)))
+                job.protections = next
+            }
+        }
+        return kept
     }
     public func releaseMaterialization(transferID: UUID, protection: UUID) throws {
         try live(); guard let job = jobs[transferID] else { throw TransferError.missingTransfer }

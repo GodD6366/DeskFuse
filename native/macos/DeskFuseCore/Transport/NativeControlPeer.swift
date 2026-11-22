@@ -10,6 +10,7 @@ public final class NativeControlPeer {
     public var onActive: @MainActor () throws -> Void = {}
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
     public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
+    public var onTransfer: @MainActor (TransferControlMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onBulk: @MainActor (BulkControlMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputLease: @MainActor (InputLeaseWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onInputEnvelope: @MainActor (InputWireEnvelope) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
@@ -97,6 +98,11 @@ public final class NativeControlPeer {
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
 
+    public func sendTransfer(_ message: TransferControlMessage) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueue(session.transfer(message))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
     public func sendBulk(_ message: BulkControlMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         try enqueue(session.bulk(message))
@@ -186,6 +192,7 @@ public final class NativeControlPeer {
         if effects.activated { try onActive() }
         if let bytes = effects.delivered { deliveredMessages += 1; try onDeliveryProbe(bytes) }
         if let message = effects.clipboard { try onClipboard(message) }
+        if let message = effects.transfer { try onTransfer(message) }
         if let message = effects.bulk { try onBulk(message) }
         if let message = effects.inputLease {
             // Receiving a lease Control record proves the peer has processed

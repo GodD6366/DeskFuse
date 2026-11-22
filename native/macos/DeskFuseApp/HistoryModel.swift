@@ -12,6 +12,12 @@ final class AppRuntime: ObservableObject {
     @Published var startupError: String?
     @Published private(set) var historyRevision = 0
     private(set) var session: HistorySession?
+    private(set) var transfers: TransferLibrary?
+    private static let fileMarker = NSPasteboard.PasteboardType("cc.godd.deskfuse.files")
+    private struct FileReference: Codable, Hashable { let transferID: UUID; let token: UUID }
+    private var fileReference: FileReference?
+    private var fileGeneration: Int?
+    private var retiredFiles: Set<FileReference> = []
     let directory: URL
     let board: NSPasteboard
     private let ephemeral: Bool
@@ -41,6 +47,11 @@ final class AppRuntime: ObservableObject {
             do {
                 let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral)
                 session = opened
+                let library = try await TransferLibrary.open(directory: directory.appendingPathComponent("Transfers"))
+                transfers = library
+                let reference = board.data(forType: Self.fileMarker).flatMap { try? JSONDecoder().decode(FileReference.self, from: $0) }
+                let keep = try await library.receiver.reconcileMaterializations(transferID: reference?.transferID, protection: reference?.token)
+                if keep { fileReference = reference; fileGeneration = board.changeCount }
                 let marker = board.data(forType: NativeClipboardPublication.originType).flatMap { String(data: $0, encoding: .utf8) }?.split(separator: ":") ?? []
                 let source = await opened.source
                 let currentOffer = marker.count == 4 && marker[0] == "v2" && marker[1] == source.fingerprint ? UUID(uuidString: String(marker[2])) : nil
@@ -50,6 +61,7 @@ final class AppRuntime: ObservableObject {
                 if !stopping { monitorOwnership() }
             } catch {
                 try? await session?.close()
+                await transfers?.close(); transfers = nil
                 session = nil
                 recordFailure(error)
                 startupError = HistoryPresentation.recovery(error)
@@ -99,6 +111,34 @@ final class AppRuntime: ObservableObject {
             catch { retiredProtections.insert(previousProtection) }
         }
     }
+    func copyFiles(_ manifest: TransferManifest, source: DeviceID) async throws {
+        guard !stopping, let transfers else { throw AppActionError.sessionUnavailable }
+        let generation = board.changeCount
+        let result = try await transfers.receiver.materialize(transferID: manifest.transferID, source: source, manifestHash: manifest.sha256)
+        let next = FileReference(transferID: result.transferID, token: result.protection)
+        do {
+            try Task.checkCancellation()
+            guard !stopping, board.changeCount == generation else { throw AppActionError.clipboardChanged }
+            let marker = try JSONEncoder().encode(next)
+            let items = result.roots.map { url -> NSPasteboardItem in
+                let item = NSPasteboardItem(); item.setString(url.absoluteString, forType: .fileURL)
+                item.setData(marker, forType: Self.fileMarker); return item
+            }
+            board.clearContents()
+            guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
+            if let old = fileReference { retiredFiles.insert(old) }
+            fileReference = next; fileGeneration = board.changeCount
+            publication?.cancel(); publication = nil; publishedHistoryID = nil
+        } catch {
+            // A partial AppKit publication can already expose a URL. Retain its
+            // token if our marker is present; otherwise release it explicitly.
+            if board.data(forType: Self.fileMarker) == (try? JSONEncoder().encode(next)) {
+                if let old = fileReference { retiredFiles.insert(old) }
+                fileReference = next; fileGeneration = board.changeCount
+            } else { try? await transfers.receiver.releaseMaterialization(transferID: next.transferID, protection: next.token) }
+            throw error
+        }
+    }
     func copyRecognizedText(_ text: String) throws {
         guard !stopping, isReady else { throw AppActionError.sessionUnavailable }
         board.clearContents()
@@ -121,6 +161,9 @@ final class AppRuntime: ObservableObject {
             for token in retiredProtections { try await session?.release(token) }
             retiredProtections.removeAll()
             try await session?.close()
+            // File URLs already handed to pasteboard survive quit; their current
+            // durable protection is reconciled on the next app startup.
+            await transfers?.close(); transfers = nil
             session = nil
             isReady = false
         } catch {
@@ -146,6 +189,16 @@ final class AppRuntime: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
                 guard let self else { return }
+                if let generation = self.fileGeneration, self.board.changeCount != generation {
+                    if let reference = self.fileReference { self.retiredFiles.insert(reference) }
+                    self.fileReference = nil; self.fileGeneration = nil
+                }
+                for reference in self.retiredFiles {
+                    do {
+                        try await self.transfers?.receiver.releaseMaterialization(transferID: reference.transferID, protection: reference.token)
+                        self.retiredFiles.remove(reference)
+                    } catch { }
+                }
                 for token in self.retiredProtections {
                     do { try await self.session?.release(token); self.retiredProtections.remove(token) } catch { }
                 }
