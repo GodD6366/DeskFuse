@@ -18,6 +18,12 @@ private struct ParsedArguments {
     let apply: Bool
     let json: Bool
     let v1Stopped: Bool
+    let v2Stopped: Bool
+    let allowPartial: Bool
+    let overwritePreferences: Bool
+    let overwriteDefinitions: Bool
+    let overwriteAutomation: Bool
+    let overwriteMouseProfiles: Bool
 }
 
 private struct RunSummary: Codable {
@@ -50,9 +56,17 @@ commands:
   run       --plan <directory> [--apply] [--v1-stopped] [--json]
   resume    --plan <directory> --apply --v1-stopped [--json]
   rollback  --plan <directory> --apply --v1-stopped [--json]
+  activate-review --plan <directory> [--allow-partial]
+                  [--overwrite-preferences] [--overwrite-definitions]
+                  [--overwrite-automation] [--overwrite-mouse-profiles] [--json]
+                  [--apply --v1-stopped --v2-stopped]
+  rollback-review --plan <directory> [--json]
+                  [--apply --v1-stopped --v2-stopped]
 
 All paths are explicit absolute paths.  plan never writes the target; run,
 resume and rollback only change the isolated target when --apply is present.
+activate-review is read-only until --apply; it then imports the reviewed v2
+models into the real stores through an activation journal and backup.
 --v1-stopped attests that the v1 app is stopped; the tool still requires the
 explicit v1 instance lock file from the plan.
 """
@@ -65,7 +79,10 @@ private func parse(_ arguments: [String]) throws -> ParsedArguments {
         print(usage)
         exit(0)
     }
-    guard ["plan", "status", "run", "resume", "rollback"].contains(command) else {
+    guard [
+        "plan", "status", "run", "resume", "rollback",
+        "activate-review", "rollback-review",
+    ].contains(command) else {
         throw CLIError("unknown command \(command)\n\n\(usage)")
     }
     var config: String?
@@ -74,6 +91,12 @@ private func parse(_ arguments: [String]) throws -> ParsedArguments {
     var apply = false
     var json = false
     var v1Stopped = false
+    var v2Stopped = false
+    var allowPartial = false
+    var overwritePreferences = false
+    var overwriteDefinitions = false
+    var overwriteAutomation = false
+    var overwriteMouseProfiles = false
     var index = 1
     while index < arguments.count {
         let argument = arguments[index]
@@ -104,6 +127,24 @@ private func parse(_ arguments: [String]) throws -> ParsedArguments {
         case "--v1-stopped":
             v1Stopped = true
             index += 1
+        case "--v2-stopped":
+            v2Stopped = true
+            index += 1
+        case "--allow-partial":
+            allowPartial = true
+            index += 1
+        case "--overwrite-preferences":
+            overwritePreferences = true
+            index += 1
+        case "--overwrite-definitions":
+            overwriteDefinitions = true
+            index += 1
+        case "--overwrite-automation":
+            overwriteAutomation = true
+            index += 1
+        case "--overwrite-mouse-profiles":
+            overwriteMouseProfiles = true
+            index += 1
         case "--help", "-h":
             print(usage)
             exit(0)
@@ -118,7 +159,13 @@ private func parse(_ arguments: [String]) throws -> ParsedArguments {
         output: output,
         apply: apply,
         json: json,
-        v1Stopped: v1Stopped
+        v1Stopped: v1Stopped,
+        v2Stopped: v2Stopped,
+        allowPartial: allowPartial,
+        overwritePreferences: overwritePreferences,
+        overwriteDefinitions: overwriteDefinitions,
+        overwriteAutomation: overwriteAutomation,
+        overwriteMouseProfiles: overwriteMouseProfiles
     )
 }
 
@@ -398,6 +445,165 @@ private func rollbackCommand(_ arguments: ParsedArguments) throws {
     print("backup      \(result.backupRoot.path)")
 }
 
+private func reviewOptions(
+    _ arguments: ParsedArguments
+) -> NativeMigrationReviewActivationOptions {
+    NativeMigrationReviewActivationOptions(
+        allowPartial: arguments.allowPartial,
+        overwritePreferences: arguments.overwritePreferences,
+        overwriteDefinitions: arguments.overwriteDefinitions,
+        overwriteAutomation: arguments.overwriteAutomation,
+        overwriteMouseProfiles: arguments.overwriteMouseProfiles
+    )
+}
+
+private func requireV2Stopped(_ arguments: ParsedArguments) throws {
+    guard arguments.v2Stopped else {
+        throw CLIError(
+            "\(arguments.command) needs --v2-stopped to attest that the v2 app is stopped"
+        )
+    }
+}
+
+private func printActivationReport(
+    _ report: NativeMigrationReviewReport,
+    json: Bool
+) throws {
+    if json {
+        try writeJSON(report)
+        return
+    }
+    print("plan      \(report.planFingerprint)")
+    print("input     \(report.inputFingerprint)")
+    print("identity  \(report.identityFingerprint)")
+    print("target    \(report.targetRoot.path)")
+    let partial = report.reviews.filter(\.partial).count
+    print(
+        "reviews   \(report.reviews.count) (\(partial) partial); "
+            + "changes \(report.changes.count); conflicts \(report.conflicts.count)"
+    )
+    for review in report.reviews {
+        print(
+            "  [\(review.kind.rawValue)] \(review.path.rawValue) "
+                + "\(review.sha256.prefix(12)) "
+                + "\(review.partial ? "partial" : "complete"), "
+                + "blocked \(review.blockedCount), issues \(review.issueCount)"
+        )
+    }
+    for change in report.changes.prefix(200) {
+        var line = "  \(change.section) \(change.identifier): \(change.action) — \(change.detail)"
+        if let flag = change.requiredFlag { line += " [\(flag)]" }
+        print(line)
+    }
+    if report.changes.count > 200 {
+        print("  ... \(report.changes.count - 200) more changes; use --json")
+    }
+    if !report.blocked.isEmpty {
+        print("blocked:")
+        for item in report.blocked.prefix(50) {
+            print("  [\(item.severity)] \(item.source): \(item.reason)")
+        }
+        if report.blocked.count > 50 {
+            print("  ... \(report.blocked.count - 50) more; use --json")
+        }
+    }
+    if !report.requiredFlags.isEmpty {
+        print("required  \(report.requiredFlags.joined(separator: " "))")
+    }
+    if report.requiresAllowPartial, !report.requiredFlags.contains("--allow-partial") {
+        print("required  --allow-partial")
+    }
+    if report.journalState == "unchanged" {
+        print("unchanged target stores already match the review; nothing was written")
+        return
+    }
+    if !report.applied, report.journalState == "committed" {
+        print("a committed activation journal exists; run rollback-review to restore")
+        return
+    } else if !report.applied,
+              report.journalState == "applying" || report.journalState == "failed" {
+        print("unfinished previous activation; run rollback-review --apply first")
+        return
+    } else if let state = report.journalState, !report.applied {
+        print("journal   \(state)")
+    }
+    if report.applied {
+        let written = report.changes.filter { $0.action != "skip" && $0.action != "blocked" }
+        print("applied   \(written.count) reviewed changes")
+        print("journal   \(report.journalPath.path)")
+        print("backup    \(report.backupPath.path)")
+    } else if report.canApply {
+        print("ready     no changes applied; pass --apply --v1-stopped --v2-stopped")
+    } else {
+        print("blocked   no changes applied; resolve the conflicts or pass the listed flags")
+    }
+}
+
+private func printRollbackReport(
+    _ report: NativeMigrationReviewRollbackReport,
+    json: Bool
+) throws {
+    if json {
+        try writeJSON(report)
+        return
+    }
+    print("plan      \(report.planFingerprint)")
+    print("input     \(report.inputFingerprint)")
+    print("target    \(report.targetRoot.path)")
+    print("journal   \(report.journalPath.path)")
+    print("backup    \(report.backupPath.path)")
+    print("state     \(report.journalState)")
+    for record in report.records {
+        print("  \(record.targetPath): \(record.action) — \(record.detail)")
+    }
+    if !report.conflicts.isEmpty {
+        print("conflicts:")
+        for conflict in report.conflicts { print("  \(conflict)") }
+    }
+    if report.performed {
+        print("restored  pre-activation stores")
+    } else if report.journalState == "rolledBack" {
+        print("rolledback target stores already match the pre-activation backup")
+    } else if report.restorable {
+        print("ready     pass --apply --v1-stopped --v2-stopped to restore")
+    } else {
+        print("blocked   target files changed after activation; refusing to restore")
+    }
+}
+
+private func activateReviewCommand(_ arguments: ParsedArguments) throws {
+    let loaded = try loadedPlan(arguments)
+    let activator = NativeMigrationReviewActivator()
+    let options = reviewOptions(arguments)
+    guard arguments.apply else {
+        let report = try activator.inspect(loaded: loaded, options: options)
+        try printActivationReport(report, json: arguments.json)
+        if !report.canApply { exit(3) }
+        return
+    }
+    try requireApplyAndAttestation(arguments)
+    try requireV2Stopped(arguments)
+    let report = try activator.apply(loaded: loaded, options: options)
+    try printActivationReport(report, json: arguments.json)
+    if !report.canApply { exit(3) }
+}
+
+private func rollbackReviewCommand(_ arguments: ParsedArguments) throws {
+    let loaded = try loadedPlan(arguments)
+    let activator = NativeMigrationReviewActivator()
+    guard arguments.apply else {
+        let report = try activator.inspectRollback(loaded: loaded)
+        try printRollbackReport(report, json: arguments.json)
+        if !report.restorable { exit(3) }
+        return
+    }
+    try requireApplyAndAttestation(arguments)
+    try requireV2Stopped(arguments)
+    let report = try activator.rollback(loaded: loaded)
+    try printRollbackReport(report, json: arguments.json)
+    if !report.restorable { exit(3) }
+}
+
 do {
     let arguments = try parse(Array(CommandLine.arguments.dropFirst()))
     switch arguments.command {
@@ -406,6 +612,8 @@ do {
     case "run": try runCommand(arguments)
     case "resume": try resumeCommand(arguments)
     case "rollback": try rollbackCommand(arguments)
+    case "activate-review": try activateReviewCommand(arguments)
+    case "rollback-review": try rollbackReviewCommand(arguments)
     default: throw CLIError("unhandled command \(arguments.command)")
     }
 } catch let error as CLIError {
