@@ -15,6 +15,7 @@ struct PairingRequest: Identifiable {
 @MainActor
 final class DevicesModel: ObservableObject {
     let mouseHardware = MouseHardwareModel()
+    let mouseProfilesModel: MouseProfilesModel
     @Published private(set) var localFingerprint = ""
     @Published private(set) var peers: [TrustedPeer] = []
     @Published private(set) var discoveredDevices: [DiscoveredDevice] = []
@@ -158,6 +159,7 @@ final class DevicesModel: ObservableObject {
     }
 
     init(directory: URL, ephemeral: Bool, runtime: AppRuntime? = nil) {
+        mouseProfilesModel = MouseProfilesModel(directory: directory.appendingPathComponent("MouseProfiles", isDirectory: true))
         self.directory = directory; self.ephemeral = ephemeral; self.runtime = runtime
         selectedNetworkInterface = runtime?.preferences.networkInterfaceName ?? ""
     }
@@ -568,6 +570,7 @@ final class DevicesModel: ObservableObject {
         await reconnectCleanup?.value
         await environmentCleanup?.value
         environmentCleanup = nil
+        await mouseProfilesModel.close()
     }
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
         let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
@@ -963,6 +966,7 @@ final class DevicesModel: ObservableObject {
             let profiles = try MouseProfileConnection(main: opened)
             profiles.onFailure = { [weak opened] _ in opened?.close(reason: "mouse-profile-sync-failed") }
             mouseProfiles = profiles
+            mouseProfilesModel.attach(profiles)
             mouseForeground = MouseForegroundObserver(context: profiles.context)
         }
         let displays = try Self.localInputDisplays()
@@ -1200,6 +1204,7 @@ final class DevicesModel: ObservableObject {
         stopAudioConnection()
         workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
         mouseForeground?.close(); mouseForeground = nil
+        mouseProfilesModel.attach(nil)
         mouseProfiles?.close(); mouseProfiles = nil
         inputGeneration += 1; inputMonitor?.cancel(); inputMonitor = nil
         boundaryMonitor?.cancel(); boundaryMonitor = nil; screenCrossing = false

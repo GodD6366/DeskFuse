@@ -37,6 +37,9 @@ public final class MouseProfileConnection {
         let message = try next.announce(profile)
         try enqueue(message); exchange = next
     }
+    public func isAcknowledged(_ profile: MouseProfile) -> Bool {
+        !isStopped && main.isActive && exchange.isAcknowledged(profile)
+    }
     public func admitOutgoing(_ event: MouseIntentEvent) throws {
         guard !isStopped, main.isActive else { throw ControlProtocolError.notReady }
         try exchange.admitOutgoing(event)

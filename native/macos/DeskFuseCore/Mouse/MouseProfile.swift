@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 public enum MouseProfileError: String, Error, Sendable {
-    case invalidProfile, invalidEvent, capacity, versionConflict, missingVersion
+    case invalidProfile, invalidEvent, capacity, versionConflict, missingVersion, closed
     case notAcknowledged, duplicateDown, unmatchedRelease, permissionDenied
 }
 
