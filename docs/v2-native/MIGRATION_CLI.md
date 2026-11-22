@@ -1,7 +1,7 @@
 # DeskFuse v1 → v2 离线迁移 CLI（实现说明）
 
-- **状态**：CLI、计划持久化与真实转换接线已实现；未接入 App、安装器或发布流程（2026-11-22）。
-- **范围**：`native/macos/DeskFuseMigrationTool/**`、`DeskFuseCore/Migration/NativeMigrationConfiguration.swift`、`DeskFuseCore/Migration/NativeMigrationPlanBundle.swift`、`native/macos/Package.swift` 的本工具 product/target，以及本文档。
+- **状态**：CLI、计划持久化、真实转换接线和审核后激活已实现；未接入 App、安装器或发布流程（2026-11-22）。
+- **范围**：`native/macos/DeskFuseMigrationTool/**`、`DeskFuseCore/Migration/NativeMigrationConfiguration.swift`、`DeskFuseCore/Migration/NativeMigrationPlanBundle.swift`、`DeskFuseCore/Migration/NativeMigrationReviewImporter.swift`、`native/macos/Package.swift` 的本工具 product/target，以及本文档和 `MIGRATION_REVIEW_ACTIVATION.md`。
 - **验证**：只执行 Swift 编译。没有运行测试、PoC、App 或 CLI，没有读取迁移生产数据，没有停止服务、修改权限或发布。
 
 ## 1. 结论
@@ -13,6 +13,9 @@
 - `run` 不带 `--apply` 只做只读预检；带 `--apply --v1-stopped` 才修改隔离 target。
 - `resume` 从持久计划 bundle 加载已转换字节，不会重新读取或重新转换可能变化的 v1 源。
 - `rollback` 只撤回本事务 journal 记录或可证明由本事务发布的输出。
+- `activate-review` 默认只读：它读取已提交事务发布到 `migration/**` 的审核模型，逐项显示将写入 v2 真实 store 的差异、partial/blocked 和冲突。
+- `activate-review --apply --v1-stopped --v2-stopped` 才写隔离 v2 target 的 `Settings/preferences.json`、`Workflows/Catalog/workflows.json`、`Workflows/Automation/automation.json` 和 `Peers/MouseProfiles/profiles.json`。
+- `rollback-review` 从激活 journal 和受保护备份恢复激活前的目标 store；目标文件在激活后被改动时拒绝覆盖。
 - 备份、摘要校验、v1 实例锁由现有 `MigrationTransaction` 贯穿整个提交过程。
 - 计划对象、历史数据库和 Blob 不再整体读入 `Data`：转换输出、bundle 保存/加载、预检、暂存和指纹计算都通过私有 `O_NOFOLLOW` 文件描述符按 1 MiB 缓冲流式读取/复制，内存占用与对象大小无关。
 
@@ -47,6 +50,14 @@ deskfuse-migration run --plan /absolute/migration-plan --apply --v1-stopped
 
 deskfuse-migration resume --plan /absolute/migration-plan --apply --v1-stopped
 deskfuse-migration rollback --plan /absolute/migration-plan --apply --v1-stopped
+
+deskfuse-migration activate-review --plan /absolute/migration-plan
+deskfuse-migration activate-review --plan /absolute/migration-plan \
+  --apply --v1-stopped --v2-stopped
+
+deskfuse-migration rollback-review --plan /absolute/migration-plan
+deskfuse-migration rollback-review --plan /absolute/migration-plan \
+  --apply --v1-stopped --v2-stopped
 ```
 
 所有路径参数必须是绝对路径。`--json` 输出机器可读报告。退出码：
@@ -59,7 +70,21 @@ deskfuse-migration rollback --plan /absolute/migration-plan --apply --v1-stopped
 | `1` | 未分类错误 |
 
 `plan` 不接受 `--apply`。`run`/`resume`/`rollback` 的 `--apply` 必须同时带 `--v1-stopped`；工具不会替你判断 App 是否已退出。
+`activate-review` 在只读模式发现冲突、partial 未确认或需要额外 overwrite 开关时也返回 `3`，但不会写目标。
+`activate-review`/`rollback-review` 的 `--apply` 必须同时带 `--v1-stopped --v2-stopped`；工具随后仍会实际持有 v1 实例锁，并对目标 store 目录取 `flock`。
 只有带 `--out` 的 `plan` 会生成可被 `status`/`run`/`resume`/`rollback` 使用的持久 bundle；不带 `--out` 的 `plan` 只打印报告，不会留下计划文件。
+
+审核激活的显式开关：
+
+| 开关 | 作用 |
+|---|---|
+| `--allow-partial` | 确认导入审核文档中标记为 partial 的已携带字段/定义/规则/profile；未提供时不会写目标 |
+| `--overwrite-preferences` | 目标已有不同的历史保留策略或同一 peer 屏幕布局时替换 |
+| `--overwrite-definitions` | 目标已有不同定义或 tombstone 时用审核定义替换 |
+| `--overwrite-automation` | 目标已有不同 rule/hot-key binding 时替换为审核版本（仍强制 disabled） |
+| `--overwrite-mouse-profiles` | 目标同一 profile id 内容不同时以新 version 替换 |
+
+任何 overwrite 都不会删除无关 rule、hot-key、grant、definition、screen layout 或 mouse profile。
 
 ## 3. 配置 JSON
 
@@ -253,21 +278,70 @@ sqlite3 -json /absolute/v1/state.sqlite3 \
 5. 发布使用同卷 `RENAME_EXCL`，不覆盖已有目标；发布前后都校验摘要。
 6. `resume` 从 journal 的持久阶段继续，不重新转换；`rollback` 只删除 journal 记录或可证明匹配备份/计划摘要的输出。
 7. 目录输出撤回先移动到 staging 下的隔离区，避免半删目录留在发布路径。
-8. 工作流规则/热键转换默认非激活；CLI 不会调用任何激活 API。
+8. 转换和 `run` 阶段不会调用激活 API；只有 `activate-review --apply` 会把审核模型写成 disabled 的 v2 定义/规则/热键。
 9. `convertedData`/`convertedFile` 在计划指纹中都绑定同一 `data:<sha256>` 语义；大对象使用 `convertedFile`，转换器先流式算出摘要再登记，不会为了取摘要而整体物化。
 10. `--config`、settings export 和 plan bundle 的 `configuration.json`/`report.json` 都先按 FD 限长读取（分别为 16 MiB、64 MiB、16 MiB、128 MiB），再解码；不存在 `Data(contentsOf:)` 后再检查上限的路径。
 
-## 8. 尚未接线
+## 8. 审核后激活
+
+`activate-review` 只处理计划 bundle 中已发布到 target `migration/**` 的三类审核文档：
+
+| 审核文档 | 目标 store |
+|---|---|
+| `v2-native-preferences.review.json` | `Settings/preferences.json` |
+| `migration/settings/**` 或 `migration/artifacts/**` 下的 `preferences.json`（artifact 输出可能带序号前缀，如 `0-preferences.json`；转换器直接产出的 `NativePreferences`） | `Settings/preferences.json` |
+| `v2-workflow-migration.review.json` | `Workflows/Catalog/workflows.json` + `Workflows/Automation/automation.json` |
+| `v2-mouse-profile.review.json` | `Peers/MouseProfiles/profiles.json` |
+
+默认无 `--apply` 时，工具只读取目标 store 并与审核模型逐项比较，不创建目录、不写文件。差异报告包含：
+
+- 每条 preference 字段变化（历史保留策略、排除列表、每个 peer 的屏幕布局）；
+- 每个 workflow definition 的 add/replace/skip/conflict；
+- 每个 automation rule 和 hot-key binding 的 add/replace/skip/conflict；
+- 每个 mouse profile 的 add/replace/skip/conflict；
+- review 的 partial/blocked 数量、需要的 `--allow-partial` 或 overwrite 开关。
+
+`--apply` 的前置条件：
+
+1. 迁移事务已提交且未回滚；
+2. `migration/**` 审核文件逐字节匹配计划 bundle 中记录的 SHA-256 和字节数；
+3. `report.identity.localDeviceID` 与审核 catalog 的 `localDeviceID`、目标 catalog 的 `localDeviceID` 一致；
+4. 能持有 `v1InstanceLock` 的 `flock`；
+5. 能对目标 `Settings`、`Workflows`、`Workflows/Automation`、`MouseProfiles` 目录取 `flock`；
+6. 调用者显式提供 `--v1-stopped --v2-stopped`。
+
+导入语义：
+
+- 所有 workflow definition 强制 `enabled = false`；已经有相同内容的定义时保留其现有 enabled 状态，不重复写入。
+- 所有 automation rule、hot-key binding 强制 `isEnabled = false`；已有相同内容时保留其现有 enabled 状态。
+- 审核文档中的 remote grant 直接拒绝；目标已有 grant 原样保留，从不新增或启用。
+- 不写 Shortcuts 绑定、v1 pin、TCC、Keychain、登录项或任何权限状态。
+- Preferences 只合并审核文档携带的历史保留策略和 `screenLayouts`，其他现有 preference 字段不变。
+- 转换器直接产出的 `NativePreferences` 只导入 `transferPayloadBytes`（文件传输缓存配额），不会顺带启用历史面板热键、自动历史或其他默认字段。
+- 同一个 workflow/profile id 内容不同、同一 hot-key chord 已被无关规则占用、目标 identity 不一致等冲突默认拒绝；只有对应的 `--overwrite-*` 或 `--allow-partial` 才继续。
+- 不删除无关 definition、rule、hot-key、grant、mouse profile 或 preference。
+
+激活事务位于 `<workspace>/<transactionID>/activation/`：
+
+- `activation.json` 记录 plan/input/source manifest/identity/review manifest 摘要、状态和每个目标文件的 before/after SHA-256；
+- `backup/` 保存激活前目标 store 的原字节（文件 `0400`）；
+- 写入前先完成备份并持久化 `applying` 状态；任何写入或校验失败会尝试自动恢复；
+- `rollback-review --apply` 在确认目标文件仍是激活后的字节时恢复备份；目标文件在激活后被改动则拒绝覆盖并保留现场；
+- 已提交的激活不能重复执行；先 `rollback-review` 再重新评估。
+
+完整设计见 [MIGRATION_REVIEW_ACTIVATION.md](MIGRATION_REVIEW_ACTIVATION.md)。
+
+## 9. 尚未接线
 
 - 没有 App/安装器入口，没有启动时自动迁移，没有“一键替换”.
 - 没有默认用户目录发现，没有读取生产 `~/Library/Application Support/DeskFuse`.
 - 没有停止 v1、停止 helper/HAL/VAD、修改 TCC/Keychain/登录项或恢复顺序。
-- 没有把审核文档自动合并进运行中的 v2 `NativePreferences`，也没有自动激活工作流规则。
+- 没有把审核激活接入 App UI 或安装器；激活只能由 CLI 显式执行。
 - 没有 SQLite settings 表的通用读取器；settings 必须由调用者显式导出成 JSON。历史库仍按现有读取器直接读取。
 - 没有 DMG/发布/Homebrew cask 改动。
 - 没有在真实 APFS 卷上验证强杀后的 `RENAME_EXCL` 恢复、跨进程竞争或断电持久性；这些需要实机验收。
 
-## 9. 编译证据
+## 10. 编译证据
 
 共享工作区中其他 Agent 的未跟踪 `InputLayout/**` 会让整包编译在无关类型上失败。本次用 `HEAD` 快照叠加本批文件验证，不包含并行 Agent 的 `InputLayout/**`、`Transport/ControlMessage.swift` 等未提交改动：
 
@@ -284,3 +358,13 @@ swift build --package-path ... --product deskfuse-migration
 ```
 
 结果：构建成功。没有运行二进制、测试、PoC 或 App。
+
+审核激活版本使用当前工作树单独构建：
+
+```sh
+swift build --package-path native/macos \
+  --product deskfuse-migration \
+  --scratch-path /tmp/deskfuse-review-activation-build1
+```
+
+结果：干净 scratch 下 `Build complete!`；`NativeMigrationReviewImporter.swift` 和 `main.swift` 没有 `error:` 或 `warning:`，只有 `COpus/vendor/src/opus_decoder.c` 既有的未优化构建 pragma warning。没有运行二进制、测试、CLI、真实 store 或 App。
