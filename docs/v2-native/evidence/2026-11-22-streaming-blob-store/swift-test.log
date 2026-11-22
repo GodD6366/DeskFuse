@@ -1,0 +1,549 @@
+Building for debugging...
+[Computing dependencies]
+[1 / 2] DeskFuseCore-product
+[2 / 39] DeskFuseCore
+[4 / 41] DeskFuseCore
+[17 / 56] deskfuse-input-poc-product
+[22 / 59] deskfuse-history-poc-product
+[36 / 67] DeskFuseCore
+[48 / 77] deskfuse-input-platform-poc-product
+[50 / 77] DeskFuseCoreTests-product
+[59 / 79] deskfuse-clipboard-poc-product
+[62 / 81] deskfuse-clipboard-poc-product
+[68 / 89] deskfuse-pairing-poc-product
+[74 / 90] deskfuse-quic-channels-poc-product
+[81 / 93] deskfuse-pairing-poc-product
+[87 / 100]
+[90 / 102] deskfuse-input-poc-product
+[96 / 108] deskfuse-clipboard-poc-product
+[104 / 113] DeskFuseNativeApp-product
+[105 / 115] DeskFuseNativeApp-product
+[105 / 115] DeskFuseAppSupportTests-product
+[108 / 118] DeskFuseNativeApp-product
+[108 / 118] DeskFuseAppSupportTests-product
+[108 / 118] DeskFuseCoreTests-product
+[116 / 122] DeskFuseCoreTests-product
+[120 / 123] DeskFuseCoreTests-product
+[126 / 128] DeskFuseAppSupportTests-product
+Build complete! (5.42秒)
+Test Suite 'All tests' started at 2026-11-22 08:52:48.501.
+Test Suite 'All tests' passed at 2026-11-22 08:52:48.503.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.002) seconds
+Test Suite 'All tests' started at 2026-11-22 08:52:48.614.
+Test Suite 'All tests' passed at 2026-11-22 08:52:48.614.
+	 Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds
+􀟈  Test run started.
+􀄵  Testing Library Version: 2403
+􀄵  Target Platform: arm64e-apple-macos14.0
+􀟈  Suite "TCP candidate framing and multiplexing" started.
+􀟈  Suite "SQLite WAL clipboard history and Blob lifecycle" started.
+􀟈  Suite "Native P-256 identity" started.
+􀟈  Suite "Control framing and mutual readiness" started.
+􀟈  Suite "Trusted main owner and revocation" started.
+􀟈  Suite "Bounded disk-backed Blob receive" started.
+􀟈  Suite "Native event construction and dedicated input execution" started.
+􀟈  Suite "Network input target local permission and thread admission" started.
+􀟈  Suite "Bounded clipboard messages and session capability" started.
+􀟈  Suite "Phase 0A cumulative input correctness" started.
+􀟈  Suite "Immutable clipboard snapshot and cache" started.
+􀟈  Suite "Authorized per-peer clipboard exchange" started.
+􀟈  Suite "Restricted pairing messages and durable session owner" started.
+􀟈  Suite "Typed input envelopes and lease Control messages" started.
+􀟈  Suite "Pairing authorization and durable trust" started.
+􀟈  Suite "Capture callback gate without global input access" started.
+􀟈  Test offlineFavoriteRequiresAllBytesAndReferenceFavoriteStaysHonest() started.
+􀟈  Test expiredDuplicateAliasesDoNotGrowWithoutBound() started.
+􀟈  Test liveDirectoryLockRejectsSecondOwnerAndCloseReleasesIt() started.
+􀟈  Test allApplicationSendBuffersAreBounded() started.
+􀟈  Test lossOfCriticalStreamEndsSession(channel:) started.
+􀟈  Test activeReadersRemainProtectedAfterRetentionUntilEndRead() started.
+􀟈  Test FINWaitsForBytesAndFinalCreditBeforeReclaim() started.
+􀟈  Test senderStopsAtCreditAndResumesOnlyAfterActualConsumption() started.
+􀟈  Test persistenceFTSAndExternalBlobReopen() started.
+􀟈  Test largerWindowsReserveBytesBeforeGrantingCredit() started.
+􀟈  Test certificatePinsTheStandardSPKINotCertificateBytes() started.
+􀟈  Test reusedOfferIdentityCannotChangeItsContentOrSource() started.
+􀟈  Test weightedSchedulingNeverStarvesControlOrData() started.
+􀟈  Test duplicateContentUpdatesHistoryButPreservesOriginalOffers() started.
+􀟈  Test byteQuotaRespectsFavoritesAndRollsBackExternalFiles() started.
+􀟈  Test replayDoesNotExtendRetentionAndWallClockDoesNotExpireIt() started.
+􀟈  Test seededInterleavingTransfersAndClosesWithoutLeakingCredit() started.
+􀟈  Test replacementKeyAndWrongPinAreRejected() started.
+􀟈  Test expiredAndFutureCertificatesFailDespiteTrustedAnchor() started.
+􀟈  Test recognizedImageTextIsDerivedSearchableAndPersistent() started.
+􀟈  Test externalWriteFailureCannotCommitHalfAnOffer() started.
+􀟈  Test promisedObjectsAreNotEvictedAndFailedAdmissionRollsBack() started.
+􀟈  Test damagedBlobFailsIntegrityAndIsNoLongerAdvertisedLocal() started.
+􀟈  Test corruptedSelfSignatureIsRejectedEvenWhenPinned() started.
+􀟈  Test resourceRefusalHasExplicitResponseAndDoesNotKillSession() started.
+􀟈  Test incompleteEndOfStreamIsNeverSuccessful() started.
+􀟈  Test OCRCannotAttachToWrongHashOrUnavailableImageAndIsCollectedWithHistory() started.
+􀟈  Test oppositeIDParityAndBidirectionalOpenCredit() started.
+􀟈  Test allFingerprintBytesAreRequired() started.
+􀟈  Test malformedCertificatesCannotEscapeBounds() started.
+􀟈  Test unsolicitedPongAndDeliveryBeforeReadyAreFatal() started.
+􀟈  Test activeMessagesCannotReuseAnotherBindingAndLatePongCannotRescueTimeout() started.
+􀟈  Test tinyQueuedFramesCannotExhaustHeapMetadata() started.
+􀟈  Test withdrawalCancelsReadersWithoutDeletingLocalHistory() started.
+􀟈  Test dataReservationsLeaveSpaceForAllFourSingletons() started.
+􀟈  Test crashOrphansAndTemporaryFilesAreRecoveredWithoutTouchingLiveBlob() started.
+􀟈  Test schemaOneMigrationPreservesOriginalHistoryAndAddsEmptyOCRIndex() started.
+􀟈  Test currentClipboardProtectionSurvivesRestartAndRequiresRelease() started.
+􀟈  Test cancelBeforeOpenIsSubmittedDoesNotSendUnknownReset() started.
+􀟈  Test simultaneousResetMustCompleteBothAcknowledgements() started.
+􀟈  Test completeControlMessagesAlsoHaveARateLimit() started.
+􀟈  Test invalidLengthPoisonsBeforeRetainingBody(_:) started.
+􀟈  Test incompatibleHelloNeverActivates(_:) started.
+􀟈  Test fabricatedCreditsCannotIncreaseWindow() started.
+􀟈  Test unacknowledgedOpenHasBoundedLifetime() started.
+􀟈  Test tinyMessageFloodAndMalformedBodiesAreRejected() started.
+􀟈  Test messagesSurviveEverySplitAndCoalescing() started.
+􀟈  Test bothReadyRequiredAndReceiveLimitIsDirectional() started.
+􀟈  Test maximumMessageReassemblesAcrossSmallSocketReads() started.
+􀟈  Test arbitraryReadBoundariesAndMultipleFrames() started.
+􀟈  Test missingReadyAndClockRegressionCloseWithoutTraffic() started.
+􀟈  Test resetTimeoutClosesConnectionInsteadOfLeakingTombstones() started.
+􀟈  Test partialProgressDoesNotExtendDeadlineAndEOFIsStrict() started.
+􀟈  Test heartbeatRequiresMatchingPongEvenWhilePeerSendsTraffic() started.
+􀟈  Test inputCapabilityDoesNotProvideAReceiverOrLocallyGrantedLease() started.
+􀟈  Test malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test persistentRemovalClosesActiveConnectionWithoutANewPacket() started.
+􀟈  Test explicitCloseIsImmediateAndRemoteEOFClosesOnce() started.
+􀟈  Test invalidReadyClosesSession(_:) started.
+􀟈  Test samePinWithDifferentPairingContextCannotKeepOldMainActive() started.
+􀟈  Test resetFencesDataAlreadySentInOppositeDirection() started.
+􀟈  Test mainAcceptorCanBeTheInputControllerWithoutOpeningForbiddenStreams() started.
+􀟈  Test oneSidedTrustAndStaleDeviceListCannotOpenOwner() started.
+􀟈  Test quotaRollbackPreservesExistingBlobAndWithdrawCancelsWriters() started.
+􀟈  Test dataAfterFINOrBeyondGrantedCreditFailsClosed() started.
+􀟈  Test concurrencyReservationCloseRecoveryAndSmallTextIndexAreBounded() started.
+􀟈  Test stalledWriterTimesOutAndRestartSweepsUnownedPartialFiles() started.
+􀟈  Test unsupportedOptionalCapabilityDoesNotGrantBusiness() started.
+􀟈  Test inputLeaseControlAndDedicatedStreamsPreserveBindingAndPayloads() started.
+􀟈  Test savedTrustDoesNotMeanActiveAndDefaultOwnerDoesNotGrantBusinessProbe() started.
+􀟈  Test duplicateIDWrongParityAndSingletonOwnerAreRejected() started.
+􀟈  Test writerProtectionAndRuntimeGCDoNotDeleteAnotherPartialFile() started.
+􀟈  Test withdrawalDuringSinkStartupCannotSendLateGrant() started.
+􀟈  Test wrongActualPinNeverReachesActiveOnEitherEndpoint() started.
+􀟈  Test reliableSnapshotSettlesFinalMotionEvenWhenLastMotionDeliveryIsDropped() started.
+􀟈  Test sourceClampsBeforeAccumulatingSoBarriersCannotDriftBeyondTarget() started.
+􀟈  Test idleExpiryActuallyReleasesSinkAndReportsRevokedAfterRelease() started.
+􀟈  Test sourceControllerSequencesMotionBarriersRenewsAndWaitsForReleaseAck() started.
+􀟈  Test largerThanPreparedCacheStreamsToVerifiedExternalBlobWithoutFullDataBuffer() started.
+􀟈  Test typedClipboardMessageTraversesOnlyExplicitlyNegotiatedMainCapability() started.
+􀟈  Test localWithdrawalClosesGateBeforeBlockedReleaseAcknowledgement() started.
+􀟈  Test immutableRepresentationsRequireValidFullHashesAndUniqueTypes() started.
+􀟈  Test mainCloseSynchronouslyStopsLocalInputGateAndReleasesThread() started.
+􀟈  Test renewUsesThreadReceiptAndReleasePermitsOnlyFreshLease() started.
+􀟈  Test pathSwitchReleasesBeforeNewGenerationAndRejectsOldBindings() started.
+􀟈  Test sourceDenialIsRecoverableAndForgedGrantClosesInsteadOfCapturing() started.
+􀟈  Test hashLengthOffsetAndChunkFailuresNeverPublishPartialContent() started.
+􀟈  Test downloadCompletionCannotOverwriteNewLocalClipboard() started.
+􀟈  Test localCacheStillWorksWhenSourceIsOffline() started.
+􀟈  Test sourceInvalidLocalSequenceClosesAndTargetReleasesHeldKeys() started.
+􀟈  Test closeReportsUncertainEmergencyReleaseInsteadOfSuccessfulDrain() started.
+􀟈  Test directProviderInvalidationMissAndExpiryNeverSupplyEmptySuccess() started.
+􀟈  Test futureCacheIsBoundedAndPersistentFaultsRevoke() started.
+􀟈  Test defaultDenyWrongDisplayAndBusyCannotGrantExtraLease() started.
+􀟈  Test partialSinkFailureRunsIndependentEmergencyReleaseAndStops() started.
+􀟈  Test missingLargeContentIsNeverInventedAndDownloadedBytesAreVerified() started.
+􀟈  Test explicitDisconnectReleasesBeforeStopping() started.
+􀟈  Test contentHashIsStableAcrossDictionaryOrderAndEntryIDs() started.
+􀟈  Test invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test leaseHistoryHasAHardResourceLimit() started.
+􀟈  Test everyMessageAndOuterBindingRoundTripAtEverySplit() started.
+􀟈  Test staleLeasePayloadAndSinkFailureCloseMainAndDrainThread() started.
+􀟈  Test chunkLimitsOffsetsStatusesAndUnknownTagsFailBeforeDelivery() started.
+􀟈  Test pendingPinDoesNotSurviveNewProcessSessionAndCancelledWindowCannotCommit() started.
+􀟈  Test pointScrollRemainderPreservesNetMotionAndDoesNotCrossLeaseFence() started.
+􀟈  Test incomingCapacityIsBoundedAndOverflowDoesNotWriteHistory() started.
+􀟈  Test sinkFailureAndSetupFailureNeverProduceSuccessfulReceipt() started.
+􀟈  Test contradictoryTransitionReleasesWithoutPartialMotionOrClick() started.
+􀟈  Test remoteFilePathsAndForgedOriginAreNotPublished(type:) started.
+􀟈  Test ModifierFlagsDragCoordinatesAndFractionalScrollArePreserved() started.
+􀟈  Test retentionCannotBeExtendedByReplayAndMainBoundaryIsExplicit() started.
+􀟈  Test severalFutureEpochsRetainIndependentLatestSamples() started.
+􀟈  Test envelopeRejectsBindingAndChannelBeforePayloadAndLeaseBeforeEventDecode() started.
+􀟈  Test untrustedOfferFieldsAlwaysReenterModelValidation() started.
+􀟈  Test defaultDenyAndSourceValidationDoNotWriteHistory() started.
+􀟈  Test previouslyVerifiedLocalContentMergesWithoutNetworkPull() started.
+􀟈  Test capabilityMutualReadyBindingAndReceiveBudgetAreAllRequired() started.
+􀟈  Test renewalUsesReceiverClockAndCannotResurrectExpiredLease() started.
+􀟈  Test shortWindowExpiresWithoutTrafficAndKnownPinsAreNotOverwritten() started.
+􀟈  Test wrongFingerprintCanBeCorrectedButRemoteConfirmNeverVerifiesLocally() started.
+􀟈  Test explicitPullVerifiesAllChunksBeforePublishingAndReadsOnlyAnnouncedBlobs() started.
+􀟈  Test smallTextInlineAndNewCopiesDoNotMutateEarlierBlob() started.
+􀟈  Test oldConnectionCompleteReceiptCannotCommitAfterReconnect() started.
+􀟈  Test secondControllerCannotStealAnActiveTarget() started.
+􀟈  Test maliciousEventFieldsCannotBecomeNativeInput() started.
+􀟈  Test processRestartCannotAcceptOldSessionPackets() started.
+􀟈  Test everyMessageSurvivesSplitsAndRejectsExtraBytes() started.
+􀟈  Test currentMotionPreservesSnapshotRequestFromExpiredFutureSample() started.
+􀟈  Test queueOverflowStopsOwnerAndReleasesInsteadOfDroppingKeyUp() started.
+􀟈  Test idleTimerExpiresLeaseAndReleasesOnOneWorkerThread() started.
+􀟈  Test malformedRoleVersionDomainAndEndpointAreRejected() started.
+􀟈  Test expiryReleasesAreNotLostOnPacketRejection() started.
+􀟈  Test inlineOfferIsLocalAndResharingBindsNewImmutableSource() started.
+􀟈  Test capabilityAndBothReadyRemainIndependentOfValidLeaseBytes() started.
+􀟈  Test invalidChunksCannotPublishAndWithdrawalDiscardsLateReply() started.
+􀟈  Test displayAdvertisementIsBoundedUniqueAndRejectsInvalidGeometry() started.
+􀟈  Test completeRequiresNewPinnedConnectionAndBothDirections() started.
+􀟈  Test revokedPinsStayRevokedAndRequireExplicitLocalForget() started.
+􀟈  Test persistenceFailureDoesNotPublishTrustOrCompleteSuccess() started.
+􀟈  Test sourcePullSlotsOffsetsReplayAndExpiryAreBounded() started.
+􀟈  Test HIDMappingIsPhysicalAndUnsupportedKeysRejectWholeBatch() started.
+􀟈  Test permissionIsLocalAndRegrantRequiresFreshLeaseAndEnter() started.
+􀟈  Test overflowCompletesAcknowledgedQueueInsteadOfStrandingContinuations() started.
+􀟈  Test malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test trustWaitsForLocalVerificationNewConnectionAndProcessedCompleteWrite() started.
+􀟈  Test trustDirectoryHasOneLiveMutationOwnerAndCloseReleasesItsLease() started.
+􀟈  Test leaseMessagesRejectInvalidTargetsDurationsAndTrailingData() started.
+􀟈  Test everyInputPayloadHasAnExactRoundTripAndBoundedReassembly() started.
+􀟈  Test confirmationForAnotherContextCannotBeReplayed() started.
+􀟈  Test failedPersistenceDoesNotPublishInMemoryTrust() started.
+􀟈  Test cancelTimeoutAndClockRegressionErasePendingPin() started.
+􀟈  Test oneSidedCommitAndPeerRestartDoNotAuthorizeBusiness() started.
+􀟈  Test sameSequenceCannotChangeCumulativeTotals() started.
+􀟈  Test remoteCancellationRequiresContextIdentityAndOwningConnection() started.
+􀟈  Test preEnterMotionIsBufferedAndCannotOpenGate() started.
+􀟈  Test oneSidedCommitCanRecoverInsideSameWindowWithoutRewritingTrust() started.
+􀟈  Test executionReceiptWaitsForSinkCompletionAndDiscardedCommandsSettle() started.
+􀟈  Test everyBindingFieldIsChecked(field:) started.
+􀟈  Test readyCannotCrossSessionGenerationOrIdentity() started.
+􀟈  Test completeOnOriginalConnectionAndWrongAuthenticatedIdentityNeverCommit() started.
+􀟈  Test localKeyboardProbeRejectsPointerOrButtonCommandsBeforePosting() started.
+􀟈  Test durableCommitStillNeedsMutualReadyOnMatchingNewSession() started.
+􀟈  Test resetAndLeaveReleaseAndCannotBeReopenedByEnter() started.
+􀟈  Test contextAndIdentityReplacementClosePairing(field:) started.
+􀟈  Test remoteConfirmNeverReplacesLocalFingerprintVerification() started.
+􀟈  Test fullContextDigestBindsRolesVersionIdentitiesAndNonces() started.
+􀟈  Test commitCanRetryWithinWindowWithoutOverwritingTrust() started.
+􀟈  Test enterPressesModifiersFirstAndRevokeReleasesThemAfterKeys() started.
+􀟈  Test case passing 1 argument channel → .inputControl to lossOfCriticalStreamEndsSession(channel:) started.
+􀟈  Test case passing 1 argument channel → .control to lossOfCriticalStreamEndsSession(channel:) started.
+􀟈  Test lossReorderAndDuplicateConvergeInAllFourDimensions() started.
+􀟈  Test explicitLocalForgetKeepsOtherPeersAndDoesNotChangeRemoteStore() started.
+􀟈  Test reliableReplayFailsClosedAndSequenceExhaustionNeverWraps() started.
+􀟈  Test futureDragWaitsForAtomicSettlementAnchorAndButton() started.
+􀟈  Test unsupportedOrInconsistentPhysicalEventsFailOpenLocallyAndClearRemoteQueue() started.
+􀟈  Test allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test motionCoalescesOnlyBetweenReliableBarriersAndNotificationIsBounded() started.
+􀟈  Test emptyEpochCanTransitionWithoutInventingMotion() started.
+􀟈  Test deadlineCannotBeExtendedAfterExpiryAndOverflowImmediatelyStopsSuppression() started.
+􀟈  Test physicalKeysModifiersRepeatAndButtonsPreserveExactOrder() started.
+􀟈  Test syntheticInputPassesThroughAndEmergencyStopsWithoutQueueingChord() started.
+􀟈  Test motionCannotRenewAndTTLExpiresAtExactDeadlineWithoutTraffic() started.
+􀟈  Test backwardsClockReleasesWithoutUnderflow() started.
+􀟈  Test constructorAndCloseDoNotStartTapOrReadGlobalInput() started.
+􀟈  Test reliableSnapshotRecoversLostFinalDatagramOnce() started.
+􀟈  Test invalidTTLAndOverflowAreRejected() started.
+􀟈  Test idleSnapshotAcceptsTheZeroBaseline() started.
+􀟈  Test identityRequiresTheFullFingerprint() started.
+􀟈  Test replacingFutureSamplesDoesNotExtendBarrierDeadline() started.
+􀟈  Test case passing 1 argument header → 4 bytes to invalidLengthPoisonsBeforeRetainingBody(_:) started.
+􀟈  Test case passing 1 argument header → 4 bytes to invalidLengthPoisonsBeforeRetainingBody(_:) started.
+􀟈  Test case passing 1 argument fault → "identity" to incompatibleHelloNeverActivates(_:) started.
+􀟈  Test case passing 1 argument header → 4 bytes to invalidLengthPoisonsBeforeRetainingBody(_:) started.
+􀟈  Test case passing 1 argument fault → "version" to incompatibleHelloNeverActivates(_:) started.
+􀟈  Test case passing 1 argument fault → "capability" to incompatibleHelloNeverActivates(_:) started.
+􀟈  Test case passing 1 argument fault → "role" to incompatibleHelloNeverActivates(_:) started.
+􀟈  Test case passing 1 argument fault → "binding" to incompatibleHelloNeverActivates(_:) started.
+􀟈  Test case passing 1 argument fault → "limit" to incompatibleHelloNeverActivates(_:) started.
+􀟈  Test case passing 1 argument offset → 0 to malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test case passing 1 argument offset → 1 to malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test case passing 1 argument fault → "early" to invalidReadyClosesSession(_:) started.
+􀟈  Test case passing 1 argument offset → 2 to malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test case passing 1 argument offset → 3 to malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test case passing 1 argument fault → "old-session" to invalidReadyClosesSession(_:) started.
+􀟈  Test case passing 1 argument offset → 4 to malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test case passing 1 argument fault → "old-generation" to invalidReadyClosesSession(_:) started.
+􀟈  Test case passing 1 argument offset → 8 to malformedHeaderFailsBeforePayloadAllocation(offset:) started.
+􀟈  Test case passing 1 argument fault → "not-trusted" to invalidReadyClosesSession(_:) started.
+􀟈  Test case passing 1 argument fault → "duplicate" to invalidReadyClosesSession(_:) started.
+􀟈  Test case passing 1 argument field → 0 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 1 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 2 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 3 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 4 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument field → 5 to invalidReliablePayloadNeverPartiallyExecutes(field:) started.
+􀟈  Test case passing 1 argument type → "public.file-url" to remoteFilePathsAndForgedOriginAreNotPublished(type:) started.
+􀟈  Test case passing 1 argument type → "NSFilenamesPboardType" to remoteFilePathsAndForgedOriginAreNotPublished(type:) started.
+􀟈  Test case passing 1 argument type → "NSFilesPromisePboardType" to remoteFilePathsAndForgedOriginAreNotPublished(type:) started.
+􀟈  Test case passing 1 argument type → "cc.godd.deskfuse.origin" to remoteFilePathsAndForgedOriginAreNotPublished(type:) started.
+􀟈  Test case passing 1 argument value → nan to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument value → inf to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument value → -inf to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument value → 1000000001.0 to malformedMotionCannotPoisonWatermarks(value:) started.
+􀟈  Test case passing 1 argument field → 0 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 1 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 2 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 3 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 4 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 5 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 6 to everyBindingFieldIsChecked(field:) started.
+􀟈  Test case passing 1 argument field → 0 to contextAndIdentityReplacementClosePairing(field:) started.
+􀟈  Test case passing 1 argument field → 1 to contextAndIdentityReplacementClosePairing(field:) started.
+􀟈  Test case passing 1 argument field → 2 to contextAndIdentityReplacementClosePairing(field:) started.
+􁁛  Test lossOfCriticalStreamEndsSession(channel:) with 2 test cases passed after 0.233 seconds.
+􁁛  Test FINWaitsForBytesAndFinalCreditBeforeReclaim() passed after 0.234 seconds.
+􁁛  Test senderStopsAtCreditAndResumesOnlyAfterActualConsumption() passed after 0.234 seconds.
+􀟈  Test case passing 1 argument reason → .disconnected to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .permissionRevoked to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .agentDied to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .emergency to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .pathChanged to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .topologyChanged to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􀟈  Test case passing 1 argument reason → .queueOverflow to allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) started.
+􁁛  Test largerWindowsReserveBytesBeforeGrantingCredit() passed after 0.235 seconds.
+􁁛  Test weightedSchedulingNeverStarvesControlOrData() passed after 0.235 seconds.
+􁁛  Test allApplicationSendBuffersAreBounded() passed after 0.235 seconds.
+􁁛  Test replacementKeyAndWrongPinAreRejected() passed after 0.235 seconds.
+􁁛  Test certificatePinsTheStandardSPKINotCertificateBytes() passed after 0.235 seconds.
+􁁛  Test replayDoesNotExtendRetentionAndWallClockDoesNotExpireIt() passed after 0.235 seconds.
+􁁛  Test reusedOfferIdentityCannotChangeItsContentOrSource() passed after 0.235 seconds.
+􁁛  Test offlineFavoriteRequiresAllBytesAndReferenceFavoriteStaysHonest() passed after 0.235 seconds.
+􁁛  Test activeReadersRemainProtectedAfterRetentionUntilEndRead() passed after 0.235 seconds.
+􁁛  Test liveDirectoryLockRejectsSecondOwnerAndCloseReleasesIt() passed after 0.235 seconds.
+􁁛  Test corruptedSelfSignatureIsRejectedEvenWhenPinned() passed after 0.235 seconds.
+􁁛  Test expiredAndFutureCertificatesFailDespiteTrustedAnchor() passed after 0.235 seconds.
+􁁛  Test incompleteEndOfStreamIsNeverSuccessful() passed after 0.235 seconds.
+􁁛  Test resourceRefusalHasExplicitResponseAndDoesNotKillSession() passed after 0.235 seconds.
+􁁛  Test persistenceFTSAndExternalBlobReopen() passed after 0.235 seconds.
+􁁛  Test oppositeIDParityAndBidirectionalOpenCredit() passed after 0.235 seconds.
+􁁛  Test malformedCertificatesCannotEscapeBounds() passed after 0.235 seconds.
+􁁛  Test unsolicitedPongAndDeliveryBeforeReadyAreFatal() passed after 0.235 seconds.
+􁁛  Test activeMessagesCannotReuseAnotherBindingAndLatePongCannotRescueTimeout() passed after 0.235 seconds.
+􁁛  Test allFingerprintBytesAreRequired() passed after 0.235 seconds.
+􁁛  Test externalWriteFailureCannotCommitHalfAnOffer() passed after 0.235 seconds.
+􁁛  Test tinyQueuedFramesCannotExhaustHeapMetadata() passed after 0.235 seconds.
+􁁛  Test duplicateContentUpdatesHistoryButPreservesOriginalOffers() passed after 0.235 seconds.
+􁁛  Test promisedObjectsAreNotEvictedAndFailedAdmissionRollsBack() passed after 0.235 seconds.
+􁁛  Test dataReservationsLeaveSpaceForAllFourSingletons() passed after 0.235 seconds.
+􁁛  Test byteQuotaRespectsFavoritesAndRollsBackExternalFiles() passed after 0.235 seconds.
+􁁛  Test OCRCannotAttachToWrongHashOrUnavailableImageAndIsCollectedWithHistory() passed after 0.235 seconds.
+􁁛  Test cancelBeforeOpenIsSubmittedDoesNotSendUnknownReset() passed after 0.235 seconds.
+􁁛  Test invalidLengthPoisonsBeforeRetainingBody(_:) with 3 test cases passed after 0.235 seconds.
+􁁛  Test incompatibleHelloNeverActivates(_:) with 6 test cases passed after 0.235 seconds.
+􁁛  Test simultaneousResetMustCompleteBothAcknowledgements() passed after 0.235 seconds.
+􁁛  Test fabricatedCreditsCannotIncreaseWindow() passed after 0.235 seconds.
+􁁛  Test unacknowledgedOpenHasBoundedLifetime() passed after 0.235 seconds.
+􁁛  Test tinyMessageFloodAndMalformedBodiesAreRejected() passed after 0.235 seconds.
+􁁛  Test completeControlMessagesAlsoHaveARateLimit() passed after 0.235 seconds.
+􁁛  Test maximumMessageReassemblesAcrossSmallSocketReads() passed after 0.235 seconds.
+􁁛  Test bothReadyRequiredAndReceiveLimitIsDirectional() passed after 0.235 seconds.
+􁁛  Test messagesSurviveEverySplitAndCoalescing() passed after 0.235 seconds.
+􁁛  Test missingReadyAndClockRegressionCloseWithoutTraffic() passed after 0.235 seconds.
+􁁛  Test partialProgressDoesNotExtendDeadlineAndEOFIsStrict() passed after 0.235 seconds.
+􁁛  Test heartbeatRequiresMatchingPongEvenWhilePeerSendsTraffic() passed after 0.235 seconds.
+􁁛  Test resetTimeoutClosesConnectionInsteadOfLeakingTombstones() passed after 0.235 seconds.
+􁁛  Test malformedHeaderFailsBeforePayloadAllocation(offset:) with 6 test cases passed after 0.235 seconds.
+􁁛  Test invalidReadyClosesSession(_:) with 5 test cases passed after 0.235 seconds.
+􁁛  Test damagedBlobFailsIntegrityAndIsNoLongerAdvertisedLocal() passed after 0.236 seconds.
+􁁛  Test seededInterleavingTransfersAndClosesWithoutLeakingCredit() passed after 0.236 seconds.
+􁁛  Test resetFencesDataAlreadySentInOppositeDirection() passed after 0.235 seconds.
+􁁛  Test dataAfterFINOrBeyondGrantedCreditFailsClosed() passed after 0.235 seconds.
+􁁛  Test duplicateIDWrongParityAndSingletonOwnerAreRejected() passed after 0.235 seconds.
+􁁛  Test expiredDuplicateAliasesDoNotGrowWithoutBound() passed after 0.236 seconds.
+􁁛  Test unsupportedOptionalCapabilityDoesNotGrantBusiness() passed after 0.235 seconds.
+􁁛  Test withdrawalCancelsReadersWithoutDeletingLocalHistory() passed after 0.236 seconds.
+􁁛  Test recognizedImageTextIsDerivedSearchableAndPersistent() passed after 0.236 seconds.
+􁁛  Test immutableRepresentationsRequireValidFullHashesAndUniqueTypes() passed after 0.235 seconds.
+􁁛  Test pathSwitchReleasesBeforeNewGenerationAndRejectsOldBindings() passed after 0.235 seconds.
+􁁛  Test crashOrphansAndTemporaryFilesAreRecoveredWithoutTouchingLiveBlob() passed after 0.236 seconds.
+􁁛  Test arbitraryReadBoundariesAndMultipleFrames() passed after 0.236 seconds.
+􁁛  Test directProviderInvalidationMissAndExpiryNeverSupplyEmptySuccess() passed after 0.235 seconds.
+􁁛  Test missingLargeContentIsNeverInventedAndDownloadedBytesAreVerified() passed after 0.235 seconds.
+􁁛  Test localCacheStillWorksWhenSourceIsOffline() passed after 0.235 seconds.
+􁁛  Test contentHashIsStableAcrossDictionaryOrderAndEntryIDs() passed after 0.235 seconds.
+􁁛  Test futureCacheIsBoundedAndPersistentFaultsRevoke() passed after 0.235 seconds.
+􁁛  Test schemaOneMigrationPreservesOriginalHistoryAndAddsEmptyOCRIndex() passed after 0.236 seconds.
+􁁛  Test chunkLimitsOffsetsStatusesAndUnknownTagsFailBeforeDelivery() passed after 0.235 seconds.
+􁁛  Test quotaRollbackPreservesExistingBlobAndWithdrawCancelsWriters() passed after 0.236 seconds.
+􁁛  Test writerProtectionAndRuntimeGCDoNotDeleteAnotherPartialFile() passed after 0.236 seconds.
+􁁛  Test invalidReliablePayloadNeverPartiallyExecutes(field:) with 6 test cases passed after 0.235 seconds.
+􁁛  Test currentClipboardProtectionSurvivesRestartAndRequiresRelease() passed after 0.236 seconds.
+􁁛  Test contradictoryTransitionReleasesWithoutPartialMotionOrClick() passed after 0.235 seconds.
+􁁛  Test leaseHistoryHasAHardResourceLimit() passed after 0.235 seconds.
+􁁛  Test pendingPinDoesNotSurviveNewProcessSessionAndCancelledWindowCannotCommit() passed after 0.235 seconds.
+􁁛  Test severalFutureEpochsRetainIndependentLatestSamples() passed after 0.235 seconds.
+􁁛  Test remoteFilePathsAndForgedOriginAreNotPublished(type:) with 4 test cases passed after 0.235 seconds.
+􁁛  Test envelopeRejectsBindingAndChannelBeforePayloadAndLeaseBeforeEventDecode() passed after 0.235 seconds.
+􁁛  Test untrustedOfferFieldsAlwaysReenterModelValidation() passed after 0.235 seconds.
+􁁛  Test stalledWriterTimesOutAndRestartSweepsUnownedPartialFiles() passed after 0.236 seconds.
+􁁛  Test capabilityMutualReadyBindingAndReceiveBudgetAreAllRequired() passed after 0.235 seconds.
+􁁛  Test renewalUsesReceiverClockAndCannotResurrectExpiredLease() passed after 0.235 seconds.
+􁁛  Test everyMessageAndOuterBindingRoundTripAtEverySplit() passed after 0.235 seconds.
+􁁛  Test shortWindowExpiresWithoutTrafficAndKnownPinsAreNotOverwritten() passed after 0.235 seconds.
+􁁛  Test wrongFingerprintCanBeCorrectedButRemoteConfirmNeverVerifiesLocally() passed after 0.235 seconds.
+􁁛  Test smallTextInlineAndNewCopiesDoNotMutateEarlierBlob() passed after 0.235 seconds.
+􁁛  Test concurrencyReservationCloseRecoveryAndSmallTextIndexAreBounded() passed after 0.236 seconds.
+􁁛  Test defaultDenyAndSourceValidationDoNotWriteHistory() passed after 0.235 seconds.
+􁁛  Test maliciousEventFieldsCannotBecomeNativeInput() passed after 0.235 seconds.
+􁁛  Test pointScrollRemainderPreservesNetMotionAndDoesNotCrossLeaseFence() passed after 0.236 seconds.
+􁁛  Test processRestartCannotAcceptOldSessionPackets() passed after 0.235 seconds.
+􁁛  Test secondControllerCannotStealAnActiveTarget() passed after 0.235 seconds.
+􁁛  Test currentMotionPreservesSnapshotRequestFromExpiredFutureSample() passed after 0.235 seconds.
+􁁛  Test ModifierFlagsDragCoordinatesAndFractionalScrollArePreserved() passed after 0.236 seconds.
+􁁛  Test expiryReleasesAreNotLostOnPacketRejection() passed after 0.235 seconds.
+􁁛  Test everyMessageSurvivesSplitsAndRejectsExtraBytes() passed after 0.235 seconds.
+􁁛  Test oldConnectionCompleteReceiptCannotCommitAfterReconnect() passed after 0.235 seconds.
+􁁛  Test malformedRoleVersionDomainAndEndpointAreRejected() passed after 0.235 seconds.
+􁁛  Test capabilityAndBothReadyRemainIndependentOfValidLeaseBytes() passed after 0.235 seconds.
+􁁛  Test completeRequiresNewPinnedConnectionAndBothDirections() passed after 0.235 seconds.
+􁁛  Test displayAdvertisementIsBoundedUniqueAndRejectsInvalidGeometry() passed after 0.235 seconds.
+􁁛  Test persistenceFailureDoesNotPublishTrustOrCompleteSuccess() passed after 0.235 seconds.
+􁁛  Test retentionCannotBeExtendedByReplayAndMainBoundaryIsExplicit() passed after 0.236 seconds.
+􁁛  Test HIDMappingIsPhysicalAndUnsupportedKeysRejectWholeBatch() passed after 0.235 seconds.
+􁁛  Test permissionIsLocalAndRegrantRequiresFreshLeaseAndEnter() passed after 0.235 seconds.
+􁁛  Test revokedPinsStayRevokedAndRequireExplicitLocalForget() passed after 0.235 seconds.
+􁁛  Test malformedMotionCannotPoisonWatermarks(value:) with 4 test cases passed after 0.235 seconds.
+􁁛  Test previouslyVerifiedLocalContentMergesWithoutNetworkPull() passed after 0.236 seconds.
+􁁛  Test trustDirectoryHasOneLiveMutationOwnerAndCloseReleasesItsLease() passed after 0.235 seconds.
+􁁛  Test confirmationForAnotherContextCannotBeReplayed() passed after 0.235 seconds.
+􁁛  Test leaseMessagesRejectInvalidTargetsDurationsAndTrailingData() passed after 0.235 seconds.
+􁁛  Test trustWaitsForLocalVerificationNewConnectionAndProcessedCompleteWrite() passed after 0.235 seconds.
+􁁛  Test oneSidedCommitAndPeerRestartDoNotAuthorizeBusiness() passed after 0.235 seconds.
+􁁛  Test cancelTimeoutAndClockRegressionErasePendingPin() passed after 0.235 seconds.
+􁁛  Test sameSequenceCannotChangeCumulativeTotals() passed after 0.235 seconds.
+􁁛  Test remoteCancellationRequiresContextIdentityAndOwningConnection() passed after 0.235 seconds.
+􁁛  Test preEnterMotionIsBufferedAndCannotOpenGate() passed after 0.235 seconds.
+􁁛  Test everyInputPayloadHasAnExactRoundTripAndBoundedReassembly() passed after 0.235 seconds.
+􁁛  Test everyBindingFieldIsChecked(field:) with 7 test cases passed after 0.235 seconds.
+􁁛  Test readyCannotCrossSessionGenerationOrIdentity() passed after 0.235 seconds.
+􁁛  Test failedPersistenceDoesNotPublishInMemoryTrust() passed after 0.236 seconds.
+􁁛  Test oneSidedCommitCanRecoverInsideSameWindowWithoutRewritingTrust() passed after 0.235 seconds.
+􁁛  Test inlineOfferIsLocalAndResharingBindsNewImmutableSource() passed after 0.236 seconds.
+􁁛  Test resetAndLeaveReleaseAndCannotBeReopenedByEnter() passed after 0.235 seconds.
+􁁛  Test fullContextDigestBindsRolesVersionIdentitiesAndNonces() passed after 0.235 seconds.
+􁁛  Test contextAndIdentityReplacementClosePairing(field:) with 3 test cases passed after 0.235 seconds.
+􁁛  Test localKeyboardProbeRejectsPointerOrButtonCommandsBeforePosting() passed after 0.236 seconds.
+􁁛  Test remoteConfirmNeverReplacesLocalFingerprintVerification() passed after 0.235 seconds.
+􁁛  Test largerThanPreparedCacheStreamsToVerifiedExternalBlobWithoutFullDataBuffer() passed after 0.236 seconds.
+􁁛  Test lossReorderAndDuplicateConvergeInAllFourDimensions() passed after 0.235 seconds.
+􁁛  Test enterPressesModifiersFirstAndRevokeReleasesThemAfterKeys() passed after 0.235 seconds.
+􁁛  Test reliableReplayFailsClosedAndSequenceExhaustionNeverWraps() passed after 0.235 seconds.
+􁁛  Test futureDragWaitsForAtomicSettlementAnchorAndButton() passed after 0.235 seconds.
+􁁛  Test unsupportedOrInconsistentPhysicalEventsFailOpenLocallyAndClearRemoteQueue() passed after 0.235 seconds.
+􁁛  Test durableCommitStillNeedsMutualReadyOnMatchingNewSession() passed after 0.236 seconds.
+􁁛  Test allFaultPathsReleaseEveryHeldControlAndFenceLatePackets(reason:) with 7 test cases passed after 0.235 seconds.
+􁁛  Test commitCanRetryWithinWindowWithoutOverwritingTrust() passed after 0.236 seconds.
+􁁛  Test emptyEpochCanTransitionWithoutInventingMotion() passed after 0.235 seconds.
+􁁛  Test physicalKeysModifiersRepeatAndButtonsPreserveExactOrder() passed after 0.235 seconds.
+􁁛  Test syntheticInputPassesThroughAndEmergencyStopsWithoutQueueingChord() passed after 0.235 seconds.
+􁁛  Test motionCannotRenewAndTTLExpiresAtExactDeadlineWithoutTraffic() passed after 0.235 seconds.
+􁁛  Test backwardsClockReleasesWithoutUnderflow() passed after 0.235 seconds.
+􁁛  Test constructorAndCloseDoNotStartTapOrReadGlobalInput() passed after 0.235 seconds.
+􁁛  Test reliableSnapshotRecoversLostFinalDatagramOnce() passed after 0.235 seconds.
+􁁛  Test invalidTTLAndOverflowAreRejected() passed after 0.235 seconds.
+􁁛  Test deadlineCannotBeExtendedAfterExpiryAndOverflowImmediatelyStopsSuppression() passed after 0.235 seconds.
+􁁛  Test idleSnapshotAcceptsTheZeroBaseline() passed after 0.199 seconds.
+􁁛  Test identityRequiresTheFullFingerprint() passed after 0.199 seconds.
+􁁛  Test replacingFutureSamplesDoesNotExtendBarrierDeadline() passed after 0.199 seconds.
+􁁛  Test completeOnOriginalConnectionAndWrongAuthenticatedIdentityNeverCommit() passed after 0.236 seconds.
+􁁛  Suite "Native P-256 identity" passed after 0.237 seconds.
+􁁛  Suite "TCP candidate framing and multiplexing" passed after 0.237 seconds.
+􁁛  Suite "SQLite WAL clipboard history and Blob lifecycle" passed after 0.237 seconds.
+􁁛  Suite "Control framing and mutual readiness" passed after 0.238 seconds.
+􁁛  Suite "Bounded clipboard messages and session capability" passed after 0.238 seconds.
+􁁛  Suite "Typed input envelopes and lease Control messages" passed after 0.237 seconds.
+􁁛  Suite "Phase 0A cumulative input correctness" passed after 0.237 seconds.
+􁁛  Test partialSinkFailureRunsIndependentEmergencyReleaseAndStops() passed after 0.236 seconds.
+􁁛  Suite "Pairing authorization and durable trust" passed after 0.237 seconds.
+􁁛  Test sinkFailureAndSetupFailureNeverProduceSuccessfulReceipt() passed after 0.236 seconds.
+􁁛  Test motionCoalescesOnlyBetweenReliableBarriersAndNotificationIsBounded() passed after 0.236 seconds.
+􁁛  Suite "Capture callback gate without global input access" passed after 0.238 seconds.
+􁁛  Test explicitLocalForgetKeepsOtherPeersAndDoesNotChangeRemoteStore() passed after 0.238 seconds.
+􁁛  Suite "Restricted pairing messages and durable session owner" passed after 0.240 seconds.
+􁁛  Test sourcePullSlotsOffsetsReplayAndExpiryAreBounded() passed after 0.245 seconds.
+􁁛  Test overflowCompletesAcknowledgedQueueInsteadOfStrandingContinuations() passed after 0.247 seconds.
+􁁛  Test queueOverflowStopsOwnerAndReleasesInsteadOfDroppingKeyUp() passed after 0.248 seconds.
+􁁛  Test explicitPullVerifiesAllChunksBeforePublishingAndReadsOnlyAnnouncedBlobs() passed after 0.254 seconds.
+􁁛  Test explicitDisconnectReleasesBeforeStopping() passed after 0.256 seconds.
+􁁛  Test executionReceiptWaitsForSinkCompletionAndDiscardedCommandsSettle() passed after 0.255 seconds.
+􁁛  Test incomingCapacityIsBoundedAndOverflowDoesNotWriteHistory() passed after 0.265 seconds.
+􁁛  Test hashLengthOffsetAndChunkFailuresNeverPublishPartialContent() passed after 0.271 seconds.
+􁁛  Suite "Bounded disk-backed Blob receive" passed after 0.272 seconds.
+􁁛  Test idleTimerExpiresLeaseAndReleasesOnOneWorkerThread() passed after 0.277 seconds.
+􁁛  Suite "Native event construction and dedicated input execution" passed after 0.279 seconds.
+􁁛  Test invalidChunksCannotPublishAndWithdrawalDiscardsLateReply() passed after 0.287 seconds.
+􁁛  Suite "Authorized per-peer clipboard exchange" passed after 0.289 seconds.
+􁁛  Test downloadCompletionCannotOverwriteNewLocalClipboard() passed after 0.355 seconds.
+􁁛  Suite "Immutable clipboard snapshot and cache" passed after 0.356 seconds.
+􁁛  Test oneSidedTrustAndStaleDeviceListCannotOpenOwner() passed after 0.391 seconds.
+􁁛  Test wrongActualPinNeverReachesActiveOnEitherEndpoint() passed after 0.491 seconds.
+􁁛  Test savedTrustDoesNotMeanActiveAndDefaultOwnerDoesNotGrantBusinessProbe() passed after 0.502 seconds.
+􁁛  Test sourceDenialIsRecoverableAndForgedGrantClosesInsteadOfCapturing() passed after 0.504 seconds.
+􁁛  Test withdrawalDuringSinkStartupCannotSendLateGrant() passed after 0.509 seconds.
+􁁛  Test inputCapabilityDoesNotProvideAReceiverOrLocallyGrantedLease() passed after 0.519 seconds.
+􁁛  Test samePinWithDifferentPairingContextCannotKeepOldMainActive() passed after 0.519 seconds.
+􁁛  Test closeReportsUncertainEmergencyReleaseInsteadOfSuccessfulDrain() passed after 0.519 seconds.
+􁁛  Test mainCloseSynchronouslyStopsLocalInputGateAndReleasesThread() passed after 0.520 seconds.
+􁁛  Test sourceInvalidLocalSequenceClosesAndTargetReleasesHeldKeys() passed after 0.520 seconds.
+􁁛  Test localWithdrawalClosesGateBeforeBlockedReleaseAcknowledgement() passed after 0.526 seconds.
+􁁛  Test sourceClampsBeforeAccumulatingSoBarriersCannotDriftBeyondTarget() passed after 0.526 seconds.
+􁁛  Test typedClipboardMessageTraversesOnlyExplicitlyNegotiatedMainCapability() passed after 0.530 seconds.
+􁁛  Test mainAcceptorCanBeTheInputControllerWithoutOpeningForbiddenStreams() passed after 0.541 seconds.
+􁁛  Test inputLeaseControlAndDedicatedStreamsPreserveBindingAndPayloads() passed after 0.541 seconds.
+􁁛  Test explicitCloseIsImmediateAndRemoteEOFClosesOnce() passed after 0.541 seconds.
+􁁛  Test defaultDenyWrongDisplayAndBusyCannotGrantExtraLease() passed after 0.544 seconds.
+􁁛  Test staleLeasePayloadAndSinkFailureCloseMainAndDrainThread() passed after 0.545 seconds.
+􁁛  Test renewUsesThreadReceiptAndReleasePermitsOnlyFreshLease() passed after 0.546 seconds.
+􁁛  Test reliableSnapshotSettlesFinalMotionEvenWhenLastMotionDeliveryIsDropped() passed after 0.573 seconds.
+􁁛  Test idleExpiryActuallyReleasesSinkAndReportsRevokedAfterRelease() passed after 0.668 seconds.
+􁁛  Test sourceControllerSequencesMotionBarriersRenewsAndWaitsForReleaseAck() passed after 0.971 seconds.
+􁁛  Suite "Network input target local permission and thread admission" passed after 0.972 seconds.
+􁁛  Test persistentRemovalClosesActiveConnectionWithoutANewPacket() passed after 1.403 seconds.
+􁁛  Suite "Trusted main owner and revocation" passed after 1.404 seconds.
+􁁛  Test run with 187 tests in 16 suites passed after 1.404 seconds.
+􀟈  Test run started.
+􀄵  Testing Library Version: 2403
+􀄵  Target Platform: arm64e-apple-macos14.0
+􀟈  Suite "Clipboard FIFO and stop boundaries" started.
+􀟈  Suite "Native history session and capture" started.
+􀟈  Suite "Disposable OCR worker lifecycle" started.
+􀟈  Test sensitiveAndOwnPublicationsAreNotRecollected() started.
+􀟈  Test overflowStopsOnceAndCloseDrainsWithoutLatePublication() started.
+􀟈  Test FIFOAcrossDiskAndNetworkSuspensionsAndPermissionWithdrawal() started.
+􀟈  Test invalidImagesAndCancelledRecognitionDoNotReturnText() started.
+􀟈  Test filePathsAreNotMistakenForTransferredFiles() started.
+􀟈  Test closeRejectsNewWorkAndWaitsForActiveProcessReaping() started.
+􀟈  Test realWorkerRejectsInvalidBytesAndMissingComponentIsExplicit() started.
+􀟈  Test currentPinsCanBeReconciledAfterRestart() started.
+􀟈  Test actorSessionCapturesNamedClipboardAndSupportsPagingFavorites() started.
+􀟈  Test childWatchdogExitIsDistinctFromMalformedReplyAndParentWatchdog() started.
+􀟈  Test protocolFaultClosesBridgeButUnavailableLocalActionCanRecover() started.
+􀟈  Test timeoutKillsAndReapsWorker() started.
+􀟈  Test closingHistoryCancelsWorkerBeforeUnlockingDatabaseAndDoesNotSaveLateText() started.
+􀟈  Test cancellationKillsAndReapsActiveWorker() started.
+􀟈  Test frameworkFailureKeepsSafeCodeWithoutMislabelingItAsInvalidImage() started.
+􀟈  Test invalidOutputNeverBecomesText(_:) started.
+􀟈  Test realVisionRecognizesLocalImageAndPersistsDerivedText() started.
+􀟈  Test maximumInputWithEarlyWorkerExitDoesNotDeadlockOrSignalParent() started.
+􀟈  Test cancelledBeforeStartDoesNotLaunch() started.
+􀟈  Test case passing 1 argument kind → "empty" to invalidOutputNeverBecomesText(_:) started.
+􀟈  Test case passing 1 argument kind → "oversized" to invalidOutputNeverBecomesText(_:) started.
+􀟈  Test case passing 1 argument kind → "wrong-version" to invalidOutputNeverBecomesText(_:) started.
+􀟈  Test case passing 1 argument kind → "failure" to invalidOutputNeverBecomesText(_:) started.
+􁁛  Test filePathsAreNotMistakenForTransferredFiles() passed after 0.064 seconds.
+􁁛  Test sensitiveAndOwnPublicationsAreNotRecollected() passed after 0.131 seconds.
+􁁛  Test currentPinsCanBeReconciledAfterRestart() passed after 0.131 seconds.
+􁁛  Test actorSessionCapturesNamedClipboardAndSupportsPagingFavorites() passed after 0.133 seconds.
+􁁛  Test cancelledBeforeStartDoesNotLaunch() passed after 0.135 seconds.
+􁁛  Test invalidImagesAndCancelledRecognitionDoNotReturnText() passed after 0.142 seconds.
+􁁛  Test maximumInputWithEarlyWorkerExitDoesNotDeadlockOrSignalParent() passed after 0.142 seconds.
+􁁛  Test closeRejectsNewWorkAndWaitsForActiveProcessReaping() passed after 0.267 seconds.
+􁁛  Test overflowStopsOnceAndCloseDrainsWithoutLatePublication() passed after 0.273 seconds.
+􁁛  Test protocolFaultClosesBridgeButUnavailableLocalActionCanRecover() passed after 0.274 seconds.
+􁁛  Test FIFOAcrossDiskAndNetworkSuspensionsAndPermissionWithdrawal() passed after 0.280 seconds.
+􁁛  Suite "Clipboard FIFO and stop boundaries" passed after 0.281 seconds.
+􁁛  Test invalidOutputNeverBecomesText(_:) with 4 test cases passed after 0.305 seconds.
+􁁛  Test frameworkFailureKeepsSafeCodeWithoutMislabelingItAsInvalidImage() passed after 0.307 seconds.
+􁁛  Test realWorkerRejectsInvalidBytesAndMissingComponentIsExplicit() passed after 0.310 seconds.
+􁁛  Test childWatchdogExitIsDistinctFromMalformedReplyAndParentWatchdog() passed after 0.322 seconds.
+􁁛  Test cancellationKillsAndReapsActiveWorker() passed after 0.322 seconds.
+􁁛  Test closingHistoryCancelsWorkerBeforeUnlockingDatabaseAndDoesNotSaveLateText() passed after 0.408 seconds.
+􁁛  Test timeoutKillsAndReapsWorker() passed after 1.012 seconds.
+􁁛  Suite "Disposable OCR worker lifecycle" passed after 1.012 seconds.
+􁁛  Test realVisionRecognizesLocalImageAndPersistsDerivedText() passed after 27.482 seconds.
+􁁛  Suite "Native history session and capture" passed after 27.483 seconds.
+􁁛  Test run with 19 tests in 3 suites passed after 27.483 seconds.
