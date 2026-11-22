@@ -124,6 +124,7 @@ public struct ControlSession: Sendable {
                 return ControlEffects(clipboard: message)
             case let .inputLease(remote, message):
                 try validateInputBinding(remote)
+                try validateInputReceipt(message)
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(inputLease: message)
             case let .transfer(remote, message):
@@ -153,12 +154,16 @@ public struct ControlSession: Sendable {
     public func inputLease(_ message: InputLeaseWireMessage) throws -> ControlMessage {
         guard let binding else { throw ControlProtocolError.notReady }
         try validateInputBinding(binding)
+        try validateInputReceipt(message)
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .inputLease(binding, message)
     }
     public func validateInputBinding(_ remote: ControlBinding) throws {
         try requireActive(remote)
         guard negotiated.contains(.input) else { throw ControlProtocolError.unsupportedCapability }
+    }
+    private func validateInputReceipt(_ message: InputLeaseWireMessage) throws {
+        if case .applied = message, !negotiated.contains(.inputReceipts) { throw ControlProtocolError.unsupportedCapability }
     }
 
     public func transfer(_ message: TransferControlMessage) throws -> ControlMessage {

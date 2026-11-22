@@ -44,6 +44,9 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
     case revoked(leaseID: UUID, reason: InputRevocation)
     case denied(requestID: UUID, reason: InputLeaseDenial)
     case targets(topologyGeneration: UInt64, displays: [InputDisplayDescriptor])
+    /// Diagnostic acknowledgement after the execution thread's sink returned.
+    /// It never renews/grants a lease and does not prove application delivery.
+    case applied(leaseID: UUID, sequence: UInt64)
 
     public func encoded() throws -> Data {
         var writer = InputWriter(bytes: Self.magic)
@@ -57,6 +60,7 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
         case let .release(lease): writer.byte(5); writer.uuid(lease)
         case let .revoked(lease, reason): writer.byte(6); writer.uuid(lease); writer.byte(try revocationByte(reason))
         case let .denied(request, reason): writer.byte(7); writer.uuid(request); writer.byte(reason.rawValue)
+        case let .applied(lease, sequence): writer.byte(9); writer.uuid(lease); try writer.sequence(sequence)
         case let .targets(generation, displays):
             guard (1...16).contains(displays.count), Set(displays.map(\.id)).count == displays.count else { throw InputWireError.invalidPayload }
             writer.byte(8); try writer.sequence(generation); writer.byte(UInt8(displays.count))
@@ -102,6 +106,7 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
         case 7:
             guard let reason = InputLeaseDenial(rawValue: try reader.byte()) else { throw InputWireError.malformed }
             message = .denied(requestID: id, reason: reason)
+        case 9: message = .applied(leaseID: id, sequence: try reader.sequence())
         default: throw InputWireError.malformed
         }
         try reader.end()

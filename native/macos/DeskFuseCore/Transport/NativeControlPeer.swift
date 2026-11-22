@@ -22,6 +22,7 @@ public final class NativeControlPeer {
     public var binding: ControlBinding? { session?.binding }
     public var remoteHost: NWEndpoint.Host? { socket.remoteHost }
     public var roundTripMilliseconds: UInt64? { session?.lastRoundTripMilliseconds }
+    public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public private(set) var isStopped = false
     public private(set) var authenticatedPeer: DeviceID?
     public private(set) var peakReassemblyBytes = 0

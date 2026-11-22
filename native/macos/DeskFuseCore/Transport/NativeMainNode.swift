@@ -55,6 +55,7 @@ public final class NativeMainNode {
     /// Authenticated Control ping/pong, including local scheduling/queue delay.
     /// This is not a physical input delivery or one-way latency measurement.
     public var controlRoundTripMilliseconds: UInt64? { socket?.roundTripMilliseconds }
+    public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     private var lastInputActivity: UInt64?
     public var inputRecentlyActive: Bool {
         guard let lastInputActivity else { return false }

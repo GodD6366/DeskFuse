@@ -27,6 +27,8 @@ public struct InputExecutionObservation: Sendable {
     public let sinkAcceptedInjections: Int
     public let failure: String?
     public let uptimeMilliseconds: UInt64
+    public let reliableSequence: UInt64?
+    public let leaseID: UUID?
 }
 
 /// One dedicated Thread owns model AND sink. Producers enqueue only value
@@ -87,7 +89,10 @@ public final class InputExecutionThread: @unchecked Sendable {
                         }
                         try sink.apply(result.injections)
                         if case .revoked = result.disposition { sink.fenceMotion() }
-                        let receipt = state.observe(result, submitted: result.injections.count, failure: nil, at: now)
+                        let reliable: (UInt64, UUID)?
+                        if case let .reliable(_, sequence, lease) = command, result.disposition == .accepted { reliable = (sequence, lease.id) }
+                        else { reliable = nil }
+                        let receipt = state.observe(result, submitted: result.injections.count, failure: nil, at: now, reliable: reliable)
                         pending.complete(receipt)
                     }
                     catch {
@@ -212,9 +217,10 @@ private final class ExecutionQueue: @unchecked Sendable {
         }
         for pending in abandoned { pending.complete(nil) }
     }
-    @discardableResult func observe(_ result: InputResult, submitted: Int, failure: String?, at instant: UInt64? = nil) -> InputExecutionObservation {
+    @discardableResult func observe(_ result: InputResult, submitted: Int, failure: String?, at instant: UInt64? = nil, reliable: (UInt64, UUID)? = nil) -> InputExecutionObservation {
         let observation = InputExecutionObservation(result: result, sinkAcceptedInjections: submitted, failure: failure,
-                                                    uptimeMilliseconds: instant ?? DispatchTime.now().uptimeNanoseconds / 1_000_000)
+                                                    uptimeMilliseconds: instant ?? DispatchTime.now().uptimeNanoseconds / 1_000_000,
+                                                    reliableSequence: reliable?.0, leaseID: reliable?.1)
         lock.withLock {
             if observations.count == 128 { observations.removeFirst(); lost += 1 }
             observations.append(observation)
