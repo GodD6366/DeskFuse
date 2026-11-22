@@ -77,6 +77,7 @@ public actor HIDPPTransactionChannel {
     private var queued: [Pending] = []
     private var cancelledBeforeEnqueue: Set<UInt64> = []
     private var notificationHandler: (@Sendable (HIDPPReport) -> Void)?
+    private var notificationObservers: [(id: UUID, handler: @Sendable (HIDPPReport) -> Void)] = []
     private var closed = false
 
     public private(set) var timeouts = 0
@@ -207,7 +208,7 @@ public actor HIDPPTransactionChannel {
         guard !closed else { return }
         guard let active else {
             if report.isNotification {
-                notificationHandler?(report)
+                deliverNotification(report)
             } else {
                 unmatchedReports += 1
             }
@@ -225,7 +226,7 @@ public actor HIDPPTransactionChannel {
         }
 
         if report.isNotification {
-            notificationHandler?(report)
+            deliverNotification(report)
         } else {
             unmatchedReports += 1
         }
@@ -235,6 +236,30 @@ public actor HIDPPTransactionChannel {
         _ handler: (@Sendable (HIDPPReport) -> Void)?
     ) {
         notificationHandler = handler
+    }
+
+    /// Adds an ordered notification observer. The handler runs on this actor
+    /// before `receive` returns, so observers see notifications in report order
+    /// without an unbounded queue. The handler must be synchronous and must not
+    /// re-enter the channel.
+    @discardableResult
+    public func addNotificationObserver(
+        _ handler: @escaping @Sendable (HIDPPReport) -> Void
+    ) -> UUID {
+        let id = UUID()
+        notificationObservers.append((id, handler))
+        return id
+    }
+
+    public func removeNotificationObserver(_ id: UUID) {
+        notificationObservers.removeAll { $0.id == id }
+    }
+
+    private func deliverNotification(_ report: HIDPPReport) {
+        notificationHandler?(report)
+        for observer in notificationObservers {
+            observer.handler(report)
+        }
     }
 
     /// Fails every queued and active request. It does not send a hardware reset.
@@ -253,6 +278,8 @@ public actor HIDPPTransactionChannel {
             request.continuation.resume(throwing: HIDPPTransactionError.closed)
         }
         cancelledBeforeEnqueue.removeAll(keepingCapacity: false)
+        notificationObservers.removeAll(keepingCapacity: false)
+        notificationHandler = nil
     }
 
     private func enqueue(_ pending: Pending) {

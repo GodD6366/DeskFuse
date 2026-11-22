@@ -93,6 +93,12 @@ public enum HIDPPManagerError: Error, Sendable, Equatable {
     case officialDriverConflict(Set<HIDPPOfficialDriver>)
     case queueFull
     case deviceCapacity, invalidDeviceAddress
+    case divertGateClosed
+    case developmentDivertGateNotAllowed
+    case divertSessionNotFound(UUID)
+    case divertUnavailable
+    case divertManifestWriteFailed(String)
+    case divertOverflow(String)
 }
 
 public enum HIDPPManagerOperationKind: String, Sendable, Equatable {
@@ -101,6 +107,8 @@ public enum HIDPPManagerOperationKind: String, Sendable, Equatable {
     case receiverProbe
     case read
     case write
+    case divertArm
+    case divertRestore
 }
 
 public struct HIDPPManagerOperationRecord: Sendable, Equatable {
@@ -201,6 +209,47 @@ public struct HIDPPManagerReceiverStatus: Sendable, Equatable {
     }
 }
 
+public struct HIDPPManagerDivertStatus: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let endpointID: UUID
+    public let deviceIndex: HIDPPDeviceIndex
+    public let controlIDs: [HIDPPControlID]
+    public let state: HIDPPDivertSessionState
+    public let manifestPath: String?
+    public let developmentOnly: Bool
+    public let lastError: String?
+
+    public init(
+        id: UUID,
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex,
+        controlIDs: [HIDPPControlID],
+        state: HIDPPDivertSessionState,
+        manifestPath: String?,
+        developmentOnly: Bool,
+        lastError: String?
+    ) {
+        self.id = id
+        self.endpointID = endpointID
+        self.deviceIndex = deviceIndex
+        self.controlIDs = controlIDs
+        self.state = state
+        self.manifestPath = manifestPath
+        self.developmentOnly = developmentOnly
+        self.lastError = lastError
+    }
+}
+
+public struct HIDPPManagerDivertReceipt: Sendable, Equatable {
+    public let generation: UInt64
+    public let arm: HIDPPDivertArmReceipt
+
+    public init(generation: UInt64, arm: HIDPPDivertArmReceipt) {
+        self.generation = generation
+        self.arm = arm
+    }
+}
+
 /// App-facing HID++ manager. It owns explicit lifecycle, bounded serial reads
 /// and writes, generation checks, readback reporting, and the official-driver
 /// conflict gate. It does not start IOKit until `start()` is called.
@@ -212,6 +261,7 @@ public final class HIDPPManager {
     public private(set) var endpoints: [HIDPPManagerEndpointStatus] = []
     public private(set) var devices: [HIDPPManagerDeviceStatus] = []
     public private(set) var receivers: [HIDPPManagerReceiverStatus] = []
+    public private(set) var divertStatuses: [HIDPPManagerDivertStatus] = []
     public private(set) var lastOperation: HIDPPManagerOperationRecord?
     public private(set) var lastError: String?
 
@@ -236,6 +286,7 @@ public final class HIDPPManager {
     private var sessions: [DeviceKey: HIDPPDeviceSession] = [:]
     private var capabilitiesByDevice: [DeviceKey: HIDPPCapabilities] = [:]
     private var deviceStatusIDs: [DeviceKey: UUID] = [:]
+    private var divertSessions: [UUID: HIDPPDivertSession<MouseIntentEvent>] = [:]
 
     public init(
         driverDetector: (@MainActor () -> Set<HIDPPOfficialDriver>)? = nil
@@ -296,11 +347,14 @@ public final class HIDPPManager {
 
     /// Invalidates the lifecycle before closing endpoints. A queued or active
     /// operation cannot begin another configuration write after this call.
+    /// Active Divert sessions are abandoned with `.cancel`; this method does not
+    /// await a hardware restore. Call `restoreDivert` first for a graceful exit.
     public func stop() {
         guard state != .stopping else { return }
         guard discovery != nil || state != .stopped else { return }
         generation += 1
         state = .stopping
+        abandonAllDivertSessions()
 
         let currentDiscovery = self.discovery
         self.discovery = nil
@@ -656,6 +710,304 @@ public final class HIDPPManager {
         }
     }
 
+    // MARK: - REPROG_CONTROLS_V4 / Divert
+
+    /// Reads the bounded control table without writing. Arming still requires an
+    /// explicit gate and an exact control list.
+    public func reprogControlTable(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex
+    ) async throws -> [HIDPPReprogControlInfo] {
+        try await perform(
+            kind: .read,
+            target: "reprog.controls endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue)",
+            endpointID: endpointID,
+            deviceIndex: deviceIndex,
+            describe: { (controls: [HIDPPReprogControlInfo]) in
+                "controls=\(controls.count)"
+            }
+        ) {
+            try await self.reprogFeature(
+                endpointID: endpointID,
+                deviceIndex: deviceIndex
+            ).controls()
+        }
+    }
+
+    public func reprogReporting(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex,
+        controlID: HIDPPControlID
+    ) async throws -> HIDPPReprogReportingState {
+        try await perform(
+            kind: .read,
+            target: "reprog.reporting endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue) cid=\(controlID)",
+            endpointID: endpointID,
+            deviceIndex: deviceIndex,
+            describe: { (state: HIDPPReprogReportingState) in
+                "diverted=\(state.isDiverted) flags=\(String(format: "0x%04x", state.flags.rawValue))"
+            }
+        ) {
+            try await self.reprogFeature(
+                endpointID: endpointID,
+                deviceIndex: deviceIndex
+            ).reporting(for: controlID)
+        }
+    }
+
+    /// Arms temporary diversion for one exact endpoint/device/control set.
+    ///
+    /// The gate is closed by default and production code must supply real
+    /// recovery evidence to open it. A development gate is refused unless
+    /// `allowDevelopmentGate` is explicitly true; even then this in-process path
+    /// has no lease and is not a substitute for the independent helper.
+    ///
+    /// `onIntent` and `onRawXY` run on the HID++ transaction actor, in report
+    /// order. They must not block; hop to the main actor before touching UI.
+    /// `onOverflow` is also called from that actor and requests an automatic
+    /// restore.
+    public func armDivert(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex,
+        controlIDs: Set<HIDPPControlID>,
+        profileID: UUID,
+        profileVersion: UInt64,
+        recoveryGate: HIDPPDivertWriteGate = .closed,
+        allowDevelopmentGate: Bool = false,
+        onIntent: @escaping @Sendable (MouseIntentEvent) -> Void,
+        onRawXY: (@Sendable (Int16, Int16) -> Void)? = nil,
+        onOverflow: (@Sendable (String) -> Void)? = nil
+    ) async throws -> HIDPPManagerDivertReceipt {
+        guard recoveryGate.allowsWrites else {
+            throw HIDPPManagerError.divertGateClosed
+        }
+        if recoveryGate.isDevelopmentOnly, !allowDevelopmentGate {
+            throw HIDPPManagerError.developmentDivertGateNotAllowed
+        }
+
+        let expected = generation
+        let arm = try await perform(
+            kind: .divertArm,
+            target: "divert.arm endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue)",
+            endpointID: endpointID,
+            deviceIndex: deviceIndex,
+            requiresWritePermission: true,
+            describe: { (arm: HIDPPDivertArmReceipt) in
+                "controls=\(arm.controls.count) development=\(arm.developmentOnly)"
+            }
+        ) {
+            let manager = self
+            guard self.divertSessions.count < 8 else {
+                throw HIDPPManagerError.deviceCapacity
+            }
+            guard !self.divertStatuses.contains(where: {
+                $0.endpointID == endpointID && $0.deviceIndex == deviceIndex
+            }) else {
+                throw HIDPPManagerError.divertUnavailable
+            }
+
+            let feature = try self.reprogFeature(
+                endpointID: endpointID,
+                deviceIndex: deviceIndex
+            )
+            let endpoint = try self.endpoint(id: endpointID)
+            let request = HIDPPDivertArmRequest(
+                controlIDs: controlIDs,
+                profileID: profileID,
+                profileVersion: profileVersion,
+                gate: recoveryGate,
+                allowDevelopmentGate: allowDevelopmentGate
+            )
+            let divertID = UUID()
+            let session = try HIDPPDivertSession(
+                sessionID: divertID,
+                channel: feature.channel,
+                endpointIdentity: endpoint.identity,
+                deviceIndex: deviceIndex,
+                feature: feature,
+                request: request,
+                eventBuilder: Self.mouseIntentEventBuilder(
+                    profileID: profileID,
+                    profileVersion: profileVersion
+                ),
+                onEvent: onIntent,
+                onRawXY: onRawXY,
+                onOverflow: { [weak manager] message in
+                    onOverflow?(message)
+                    Task { @MainActor in
+                        manager?.handleDivertOverflow(
+                            message,
+                            sessionID: divertID
+                        )
+                    }
+                }
+            )
+            let arm = try await session.arm(
+                beforeManifestWrite: { manifest in
+                    try await self.writeDivertManifest(manifest)
+                },
+                beforeDeviceWrite: {
+                    try await self.ensureRunning(
+                        expected,
+                        requiresWritePermission: true
+                    )
+                }
+            )
+
+            guard self.generation == expected, self.state == .running else {
+                _ = try? await session.restore(reason: .managerStop)
+                throw HIDPPManagerError.staleGeneration(
+                    expected: expected,
+                    actual: self.generation
+                )
+            }
+
+            self.divertSessions[arm.sessionID] = session
+            self.divertStatuses.removeAll { $0.id == arm.sessionID }
+            self.divertStatuses.append(
+                HIDPPManagerDivertStatus(
+                    id: arm.sessionID,
+                    endpointID: endpointID,
+                    deviceIndex: deviceIndex,
+                    controlIDs: arm.controls.map(\.controlID).sorted(),
+                    state: .armed,
+                    manifestPath: arm.manifestPath,
+                    developmentOnly: arm.developmentOnly,
+                    lastError: nil
+                )
+            )
+            return arm
+        }
+        return HIDPPManagerDivertReceipt(generation: expected, arm: arm)
+    }
+
+    /// Clears only the temporary divert bits recorded by an armed session.
+    /// Clearing is recovery, so it is allowed with a closed write gate. A
+    /// partial or unverifiable restore stays visible and is never reported as
+    /// success.
+    public func restoreDivert(
+        sessionID: UUID
+    ) async throws -> HIDPPDivertRestoreReceipt {
+        guard let session = divertSessions[sessionID],
+              let status = divertStatuses.first(where: { $0.id == sessionID })
+        else {
+            throw HIDPPManagerError.divertSessionNotFound(sessionID)
+        }
+        let expected = generation
+        let receipt = try await perform(
+            kind: .divertRestore,
+            target: "divert.restore session=\(sessionID.uuidString)",
+            endpointID: status.endpointID,
+            deviceIndex: status.deviceIndex,
+            describe: { (receipt: HIDPPDivertRestoreReceipt) in
+                "restored=\(receipt.restored) controls=\(receipt.recovery?.results.count ?? 0)"
+            }
+        ) {
+            let receipt = try await session.restore(reason: .explicitStop) {
+                try await self.ensureRunning(
+                    expected,
+                    requiresWritePermission: false
+                )
+            }
+            if receipt.restored {
+                self.divertSessions.removeValue(forKey: sessionID)
+                self.divertStatuses.removeAll { $0.id == sessionID }
+            } else {
+                self.updateDivertStatus(
+                    sessionID: sessionID,
+                    state: .failed("restore pending"),
+                    error: receipt.detail
+                )
+            }
+            return receipt
+        }
+        return receipt
+    }
+
+    public func divertSnapshot(
+        sessionID: UUID
+    ) async throws -> HIDPPDivertSessionSnapshot {
+        guard let session = divertSessions[sessionID] else {
+            throw HIDPPManagerError.divertSessionNotFound(sessionID)
+        }
+        return await session.snapshot
+    }
+
+    nonisolated private static func mouseIntentEventBuilder(
+        profileID: UUID,
+        profileVersion: UInt64
+    ) -> @Sendable (HIDPPControlID, HIDPPDivertPhase) -> MouseIntentEvent? {
+        { control, phase in
+            let mousePhase: MouseIntentPhase
+            switch phase {
+            case .down: mousePhase = .down
+            case .up: mousePhase = .up
+            case .cancel: mousePhase = .cancel
+            }
+            return try? MouseIntentEvent(
+                profileID: profileID,
+                profileVersion: profileVersion,
+                controlID: control.rawValue,
+                phase: mousePhase
+            )
+        }
+    }
+
+    private func writeDivertManifest(
+        _ manifest: HIDPPDivertRecoveryManifest
+    ) throws -> String {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let directory = base
+            .appendingPathComponent("DeskFuse", isDirectory: true)
+            .appendingPathComponent("HIDPPDivert", isDirectory: true)
+        do {
+            return try HIDPPDivertStateStore(directory: directory)
+                .write(manifest).path
+        } catch {
+            throw HIDPPManagerError.divertManifestWriteFailed(
+                String(describing: error)
+            )
+        }
+    }
+
+    private func handleDivertOverflow(_ message: String, sessionID: UUID) {
+        lastError = message
+        updateDivertStatus(
+            sessionID: sessionID,
+            state: .failed(message),
+            error: message
+        )
+        onFailure(HIDPPManagerError.divertOverflow(message))
+        notify()
+        Task { @MainActor [weak self] in
+            _ = try? await self?.restoreDivert(sessionID: sessionID)
+        }
+    }
+
+    private func updateDivertStatus(
+        sessionID: UUID,
+        state: HIDPPDivertSessionState,
+        error: String?
+    ) {
+        guard let index = divertStatuses.firstIndex(where: { $0.id == sessionID }) else {
+            return
+        }
+        let old = divertStatuses[index]
+        divertStatuses[index] = HIDPPManagerDivertStatus(
+            id: old.id,
+            endpointID: old.endpointID,
+            deviceIndex: old.deviceIndex,
+            controlIDs: old.controlIDs,
+            state: state,
+            manifestPath: old.manifestPath,
+            developmentOnly: old.developmentOnly,
+            lastError: error
+        )
+    }
+
     private func perform<T: Sendable>(
         kind: HIDPPManagerOperationKind,
         target: String,
@@ -872,6 +1224,26 @@ public final class HIDPPManager {
         return feature
     }
 
+    private func reprogFeature(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex
+    ) throws -> HIDPPReprogControlsFeature {
+        let (session, capabilities) = try deviceSession(
+            endpointID: endpointID,
+            deviceIndex: deviceIndex
+        )
+        guard let feature = HIDPPReprogControlsFeature(
+            channel: session.channel,
+            deviceIndex: deviceIndex,
+            capabilities: capabilities
+        ) else {
+            throw HIDPPManagerError.featureUnavailable(
+                .reprogrammableControlsV4
+            )
+        }
+        return feature
+    }
+
     private func endpointAdded(_ endpoint: HIDPPHIDEndpoint) {
         guard discovery != nil, state == .running || state == .starting,
               !endpoint.isClosed
@@ -899,6 +1271,7 @@ public final class HIDPPManager {
     }
 
     private func removeEndpoint(id: UUID) {
+        abandonDivertSessions(endpointID: id)
         endpointObjects.removeValue(forKey: id)
         endpointIDs = endpointIDs.filter { $0.value != id }
         sessions = sessions.filter { $0.key.endpointID != id }
@@ -911,6 +1284,8 @@ public final class HIDPPManager {
     }
 
     private func clearRuntimeState() {
+        divertSessions.removeAll(keepingCapacity: false)
+        divertStatuses.removeAll(keepingCapacity: false)
         endpointObjects.removeAll(keepingCapacity: false)
         endpointIDs.removeAll(keepingCapacity: false)
         sessions.removeAll(keepingCapacity: false)
@@ -919,6 +1294,25 @@ public final class HIDPPManager {
         endpoints.removeAll(keepingCapacity: false)
         devices.removeAll(keepingCapacity: false)
         receivers.removeAll(keepingCapacity: false)
+    }
+
+    private func abandonAllDivertSessions() {
+        for session in divertSessions.values {
+            session.abandonSynchronously()
+        }
+        divertSessions.removeAll(keepingCapacity: false)
+        divertStatuses.removeAll(keepingCapacity: false)
+    }
+
+    private func abandonDivertSessions(endpointID: UUID) {
+        let ids = divertStatuses
+            .filter { $0.endpointID == endpointID }
+            .map(\.id)
+        for id in ids {
+            divertSessions[id]?.abandonSynchronously()
+            divertSessions.removeValue(forKey: id)
+        }
+        divertStatuses.removeAll { $0.endpointID == endpointID }
     }
 
     private func notify() {

@@ -19,6 +19,7 @@ let package = Package(
         .executable(name: "deskfuse-clipboard-poc", targets: ["ClipboardPoC"]),
         .executable(name: "deskfuse-history-poc", targets: ["HistoryPoC"]),
         .executable(name: "deskfuse-migration", targets: ["DeskFuseMigrationTool"]),
+        .executable(name: "DeskFuseHIDRecoveryHelper", targets: ["DeskFuseHIDRecoveryHelper"]),
     ],
     targets: [
         .systemLibrary(name: "CSQLite", path: "CSQLite", pkgConfig: "sqlite3"),
@@ -59,6 +60,7 @@ let package = Package(
         .executableTarget(name: "ClipboardPoC", dependencies: ["DeskFuseCore"], path: "Tests/ClipboardPoC"),
         .executableTarget(name: "HistoryPoC", dependencies: ["DeskFuseCore"], path: "Tests/HistoryPoC"),
         .executableTarget(name: "DeskFuseMigrationTool", dependencies: ["DeskFuseCore"], path: "DeskFuseMigrationTool"),
+        .executableTarget(name: "DeskFuseHIDRecoveryHelper", dependencies: ["DeskFuseCore"], path: "DeskFuseHIDRecoveryHelper"),
         .testTarget(name: "DeskFuseCoreTests", dependencies: ["DeskFuseCore"], path: "Tests/DeskFuseCoreTests"),
         .testTarget(name: "DeskFuseAppSupportTests", dependencies: ["DeskFuseCore", "DeskFuseAppSupport", "DeskFuseOCR", "DeskFuseOCRWorker"], path: "Tests/DeskFuseAppSupportTests"),
     ],

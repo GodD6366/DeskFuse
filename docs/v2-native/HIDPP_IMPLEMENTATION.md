@@ -333,9 +333,11 @@ feature 类型只能从 `HIDPPCapabilities` 中存在的 feature index 构造。
 
 ## Divert 写入门禁
 
-`HIDPPDivertWriteGate` 默认 `.closed`。当前没有 `setCidReporting`、Divert、raw XY 或 persistent remap 的编码/发送接口。
+`HIDPPDivertWriteGate` 默认 `.closed`。本阶段新增 REPROG_CONTROLS_V4 控制表、临时 Divert get/set、通知解码和独立恢复 helper；详细范围、协议字段和恢复顺序见 [HIDPP_RECOVERY_IMPLEMENTATION.md](HIDPP_RECOVERY_IMPLEMENTATION.md)。
 
-`HIDPPHIDEndpoint.send` 是通用 report 发送边界，不理解 feature 语义；本阶段不提供 REPROG_CONTROLS_V4 写入编码，调用方不得绕过 gate 自行拼接 Divert 写入。
+`HIDPPReprogControlsFeature.setTemporaryDivert` 只改变临时 divert 位，启用前要求 gate 打开，清除时允许无 gate 恢复；每次写入都校验 echo 和回读。persistent divert、raw XY、analytics、raw wheel 和 remap 仍没有写入接口。
+
+`HIDPPHIDEndpoint.send` 是通用 report 发送边界，不理解 feature 语义；调用方不得绕过 `HIDPPDivertSession` 的 manifest/lease/gate 顺序自行拼接 Divert 写入。
 
 HiRes Wheel 的 `target = software` 同样受该 gate 限制。门禁要求 `HIDPPRecoveryEvidence` 同时覆盖：
 
@@ -377,7 +379,7 @@ xcrun swiftc -typecheck -warnings-as-errors -swift-version 6 \
 - 没有 receiver 实机 slot、名字或固件结果；slot 存在性不代表在线。
 - 没有实现 Bolt/Lightspeed/27MHz 的配对/名字寄存器变体。
 - 没有实现 HID++ 1.0 通知、在线状态或 receiver firmware 寄存器。
-- 没有 Divert 写入、恢复、watchdog helper 或强杀恢复证据。
+- Divert 写入、恢复清单/lease 和独立 helper 已有代码，但没有运行 helper、没有设备写入，也没有强杀/断连/休眠恢复证据。
 - 没有验证正常退出、SIGKILL、接收器断连、休眠唤醒后的 Divert/HiRes-software 恢复；相关 gate 保持关闭。
 - 没有 App/UI 集成、权限请求、前端状态或真实设备验收。
 - 官方驱动冲突检测只实现进程存在性门禁，没有验证与官方驱动的实际独占控制结果。

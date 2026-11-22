@@ -176,6 +176,9 @@ public struct HIDPPDivertWriteGate: Sendable, Equatable {
     public enum State: Sendable, Equatable {
         case closed(Reason)
         case open(HIDPPRecoveryEvidence)
+        /// Explicit development-only entry. This is not recovery evidence and
+        /// must never be constructed by production code.
+        case openForDevelopment(reason: String)
     }
 
     public let state: State
@@ -186,17 +189,40 @@ public struct HIDPPDivertWriteGate: Sendable, Equatable {
         state = evidence.map(State.open) ?? .closed(.missingRecoveryEvidence)
     }
 
+    /// Opens the gate for an explicit development acceptance run. The reason is
+    /// required so a caller cannot silently pass `true`; this still does not
+    /// prove recovery and is never production evidence.
+    public static func development(reason: String) throws -> Self {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw HIDPPGateError.emptyDevelopmentReason }
+        return Self(state: .openForDevelopment(reason: trimmed))
+    }
+
     private init(state: State) {
         self.state = state
     }
 
     public var allowsWrites: Bool {
-        guard case .open = state else { return false }
+        switch state {
+        case .closed:
+            return false
+        case .open, .openForDevelopment:
+            return true
+        }
+    }
+
+    public var isDevelopmentOnly: Bool {
+        guard case .openForDevelopment = state else { return false }
         return true
     }
 
+    public var recoveryEvidence: HIDPPRecoveryEvidence? {
+        guard case let .open(evidence) = state else { return nil }
+        return evidence
+    }
+
     public func requireOpen() throws {
-        guard case .open = state else {
+        guard allowsWrites else {
             throw HIDPPGateError.divertWritesDisabled(.missingRecoveryEvidence)
         }
     }
@@ -204,6 +230,7 @@ public struct HIDPPDivertWriteGate: Sendable, Equatable {
 
 public enum HIDPPGateError: Error, Sendable, Equatable {
     case divertWritesDisabled(HIDPPDivertWriteGate.Reason)
+    case emptyDevelopmentReason
 }
 
 /// Capabilities discovered through IRoot.GetFeature. `nil` means the feature was
