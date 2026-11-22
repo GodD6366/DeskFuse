@@ -14,6 +14,7 @@ struct PairingRequest: Identifiable {
 
 @MainActor
 final class DevicesModel: ObservableObject {
+    let mouseHardware = MouseHardwareModel()
     @Published private(set) var localFingerprint = ""
     @Published private(set) var peers: [TrustedPeer] = []
     @Published private(set) var discoveredDevices: [DiscoveredDevice] = []
@@ -327,6 +328,7 @@ final class DevicesModel: ObservableObject {
         if node === old { node = nil; snapshot = nil; port = nil; status = ""; pairingRequest = nil; pairingRole = nil; decidedPairingContext = nil; error = nil }
     }
     func cancelFromWindow() {
+        mouseHardware.stop()
         stopDiscovery()
         interfaceInventory.stop()
         generation += 1; node?.stop(reason: "local-window-closed")
@@ -477,6 +479,7 @@ final class DevicesModel: ObservableObject {
         catch { record(error) }
     }
     func close() async {
+        mouseHardware.stop()
         stopDiscovery()
         interfaceInventory.stop()
         stopping = true; generation += 1; node?.stop()

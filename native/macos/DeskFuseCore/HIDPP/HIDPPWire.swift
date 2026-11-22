@@ -88,6 +88,23 @@ public struct HIDPPFeatureIndex: Sendable, Hashable {
     public static let root = Self(0x00)
 }
 
+/// HID++ 1.0 register-access sub IDs. This phase exposes reads only; setter
+/// sub IDs deliberately have no public constants.
+public struct HIDPPRegisterSubID: RawRepresentable, Sendable, Hashable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let getShort = Self(rawValue: 0x81)
+    public static let getLong = Self(rawValue: 0x83)
+
+    public var isRead: Bool {
+        self == .getShort || self == .getLong
+    }
+}
+
 public struct HIDPPFunction: Sendable, Hashable {
     public let rawValue: UInt8
 
@@ -301,6 +318,8 @@ public enum HIDPPProtocolError: Error, Sendable, Equatable {
     case invalidSoftwareID(UInt8)
     case malformedRootResponse
     case malformedProtocolVersionResponse
+    case capabilityIDMismatch(expected: HIDPPFeatureID, actual: HIDPPFeatureID)
+    case unsupportedRegisterOperation(UInt8)
     case descriptorTooLarge(Int)
     case malformedDescriptor(offset: Int)
     case numericOverflow

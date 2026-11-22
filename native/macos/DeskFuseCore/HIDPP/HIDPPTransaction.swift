@@ -36,17 +36,20 @@ public actor HIDPPTransactionChannel {
         public var requestTimeout: Duration
         public var maximumQueuedRequests: Int
         public var preferredReportID: HIDPPReportID?
+        public var supportsShortReports: Bool
 
         public init(
             softwareID: HIDPPSoftwareID = .deskFuse,
             requestTimeout: Duration = .milliseconds(600),
             maximumQueuedRequests: Int = 8,
-            preferredReportID: HIDPPReportID? = nil
+            preferredReportID: HIDPPReportID? = nil,
+            supportsShortReports: Bool = true
         ) {
             self.softwareID = softwareID
             self.requestTimeout = requestTimeout
             self.maximumQueuedRequests = maximumQueuedRequests
             self.preferredReportID = preferredReportID
+            self.supportsShortReports = supportsShortReports
         }
     }
 
@@ -126,6 +129,53 @@ public actor HIDPPTransactionChannel {
             header: header,
             parameters: parameters
         )
+        return try await submit(report: report, timeout: timeout)
+    }
+
+    /// HID++ 1.0 register read used by receiver discovery. The address occupies
+    /// the same wire byte that HID++ 2.0 calls the function/software byte; the
+    /// matching and error paths are shared with feature requests. This API is
+    /// intentionally read-only, so it cannot unpair or reconfigure a receiver.
+    public func requestRegister(
+        deviceIndex: HIDPPDeviceIndex,
+        subID: HIDPPRegisterSubID,
+        address: UInt8,
+        parameters: [UInt8] = [],
+        timeout: Duration? = nil
+    ) async throws -> HIDPPReport {
+        guard subID.isRead else {
+            throw HIDPPProtocolError.unsupportedRegisterOperation(subID.rawValue)
+        }
+        guard configuration.supportsShortReports else {
+            throw HIDPPProtocolError.unsupportedRegisterOperation(subID.rawValue)
+        }
+        guard parameters.count <= HIDPPReportID.short.parameterCapacity else {
+            throw HIDPPProtocolError.parameterOverflow(
+                capacity: HIDPPReportID.short.parameterCapacity,
+                actual: parameters.count
+            )
+        }
+        guard let function = try? HIDPPFunction(address >> 4),
+              let softwareID = HIDPPSoftwareID(rawValue: address & 0x0f)
+        else {
+            throw HIDPPProtocolError.unsupportedRegisterOperation(subID.rawValue)
+        }
+        let report = try HIDPPReport(
+            reportID: .short,
+            header: HIDPPHeader(
+                deviceIndex: deviceIndex,
+                featureIndex: HIDPPFeatureIndex(subID.rawValue),
+                function: function,
+                softwareID: softwareID
+            ),
+            parameters: parameters
+        )
+        return try await submit(report: report, timeout: timeout)
+    }
+
+    private func submit(report: HIDPPReport, timeout: Duration?) async throws -> HIDPPReport {
+        guard !closed else { throw HIDPPTransactionError.closed }
+        guard !Task.isCancelled else { throw HIDPPTransactionError.cancelled }
 
         let effectiveTimeout = timeout ?? configuration.requestTimeout
         guard effectiveTimeout >= .milliseconds(1), effectiveTimeout <= .seconds(5) else { throw HIDPPTransactionError.invalidTimeout }

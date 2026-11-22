@@ -147,6 +147,9 @@ public final class HIDPPHIDEndpoint {
         }
 
         var effectiveConfiguration = configuration
+        effectiveConfiguration.supportsShortReports =
+            effectiveConfiguration.supportsShortReports
+            && identity.reportLayout.supportsShortReports
         if effectiveConfiguration.preferredReportID == nil,
            !identity.reportLayout.supportsShortReports
         {

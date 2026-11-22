@@ -12,6 +12,7 @@ struct DevicesView: View {
           ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("设备与配对").font(.title2.weight(.semibold))
+                MouseHardwareView(model: model.mouseHardware)
                 Picker("网络接口", selection: Binding(get: { model.selectedNetworkInterface }, set: { model.selectNetworkInterface($0) })) {
                     Text("自动选择").tag("")
                     ForEach(model.networkInterfaces) { interface in Text(interface.title).tag(interface.name) }
