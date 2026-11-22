@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>03 · 配对核验（第二步）</title>
+<link rel="stylesheet" href="app.css" />
+<style>
+  .sheet { width: 620px; }
+  .block-label {
+    display: flex; align-items: baseline; gap: 8px;
+    font-size: 12px; font-weight: 600; margin-bottom: 6px;
+  }
+  .block-label .note { font-weight: 400; font-size: 11.5px; color: var(--tertiary); }
+  .block-label .spacer { flex: 1; }
+
+  .fp-row { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; }
+  .fp-row .cell {
+    height: 26px; border-radius: 5px; background: var(--hover);
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 11.5px; letter-spacing: 0.1px;
+    display: flex; align-items: center; justify-content: center;
+  }
+
+  .cmp {
+    border: 1px solid var(--card-border);
+    border-radius: 9px;
+    background: var(--card);
+    overflow: hidden;
+  }
+  .cmp-head {
+    padding: 8px 12px; border-bottom: 1px solid var(--hairline);
+    background: var(--chip); font-size: 11.5px; color: var(--secondary);
+    display: flex; align-items: center;
+  }
+  .cmp-grid {
+    display: grid;
+    grid-template-columns: 74px repeat(8, 53px);
+    gap: 5px;
+    padding: 8px 12px 11px;
+    align-items: center;
+  }
+  .cmp-grid .idx { font-size: 9.5px; color: var(--tertiary); text-align: center; }
+  .cmp-grid .side { font-size: 11px; color: var(--secondary); }
+  .cmp-grid .side.strong { color: var(--text); font-weight: 500; }
+  .cmp-grid .cell {
+    height: 24px; border-radius: 5px;
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 11px; letter-spacing: 0.1px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--hover);
+  }
+  .cell.net { color: var(--secondary); }
+  .cell.match { background: rgba(42, 157, 85, 0.13); color: var(--ok); font-weight: 600; }
+  .cell.diff { background: rgba(180, 105, 0, 0.15); color: var(--warn); font-weight: 600; }
+  .cell.pending { color: var(--tertiary); background: transparent; border: 1px dashed var(--field-border); }
+  .cell.caret { border-color: var(--field-focus); box-shadow: 0 0 0 2px var(--accent-soft); }
+</style>
+</head>
+<body class="shot">
+<div class="window" style="width:960px;height:720px">
+
+  <div class="traffic"><i></i><i></i><i></i></div>
+
+  <aside class="sidebar">
+    <div class="brand"><span class="mark"></span><span>DeskFuse</span></div>
+    <div class="nav-row selected">
+      <span class="icon"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.4" y="2.4" width="9.6" height="6.6" rx="1.4"/><path d="M4.6 11.6h3.2"/><rect x="10.4" y="7.2" width="4.2" height="6.4" rx="1.2"/></svg></span>
+      <span>设备</span>
+    </div>
+    <div class="nav-row">
+      <span class="icon"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.6" y="2.2" width="10.8" height="12" rx="2.2"/><rect x="5.6" y="1.2" width="4.8" height="2.6" rx="1.2" fill="currentColor" stroke="none"/><path d="M5.2 7.2h5.6M5.2 10h3.6" stroke-linecap="round"/></svg></span>
+      <span>剪贴板</span>
+      <span class="count">6</span>
+    </div>
+    <div class="side-group"><span>已配对设备</span><span>1</span></div>
+    <div class="dev-row">
+      <span class="dot on"></span>
+      <span class="dev-icon"><svg width="17" height="14" viewBox="0 0 17 14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="1" y="1.6" width="11.4" height="7.4" rx="1.3"/><path d="M4.2 12.2h5"/></svg></span>
+      <span class="name">MacBook Pro</span>
+      <span class="meta">已连接</span>
+    </div>
+    <div class="side-footer">
+      <div class="foot-row"><span class="icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="7" cy="7" r="5.6"/><path d="M7 4.4v3.4M7 9.6v.1" stroke-linecap="round"/></svg></span><span>反馈问题</span></div>
+      <div class="foot-row"><span class="icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4.2" y="1.6" width="8.2" height="9.4" rx="1.6"/><path d="M9.8 11.2v.6a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4V4.6a1.4 1.4 0 0 1 1.4-1.4h.6"/></svg></span><span>复制诊断</span></div>
+      <div class="foot-row"><span>版本</span><span class="trail">0.2 · 开发版</span></div>
+    </div>
+  </aside>
+
+  <main class="content">
+    <div class="topbar">
+      <span class="title">设备</span>
+      <span class="crumb">MacBook Pro</span>
+      <span class="spacer"></span>
+      <span class="status-pill"><span class="dot on"></span><b>已连接</b><span>·</span><span>TCP</span><span>·</span><span>12 ms</span></span>
+      <button class="btn">配对…</button>
+    </div>
+    <div class="scroll">
+      <div class="device-hero">
+        <span class="glyph"><svg width="22" height="18" viewBox="0 0 22 18" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.2" y="2" width="15" height="9.6" rx="1.7"/><path d="M5.4 15.4h6.6" stroke-linecap="round"/><rect x="16.8" y="8" width="4" height="8" rx="1.2"/></svg></span>
+        <div><h1>MacBook Pro</h1><div class="sub"><span>隔离开发连接 · 本次会话</span></div></div>
+        <span style="flex:1"></span>
+        <button class="btn">断开连接</button>
+      </div>
+      <section class="group">
+        <div class="group-head"><span class="name">键鼠共享</span><span class="state"><span class="dot off"></span>未启用</span></div>
+        <div class="group-body"><div class="row"><span class="label">允许这台设备控制本机</span><span class="spacer"></span><span class="toggle"><i></i></span></div></div>
+      </section>
+    </div>
+  </main>
+
+  <div class="scrim"></div>
+
+  <div class="sheet">
+    <div class="sheet-head">
+      <div style="flex:1">
+        <h2>配对 MacBook Pro</h2>
+        <div class="sub">先在两台 Mac 上各看一眼本机指纹，再在这台机器上输入对端屏幕显示的完整指纹。</div>
+        <div class="steps">
+          <span class="step done"><span class="n">✓</span>连接方式</span>
+          <span class="step-line"></span>
+          <span class="step now"><span class="n">2</span>核对指纹</span>
+          <span class="step-line"></span>
+          <span class="step"><span class="n">3</span>完成</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sheet-body">
+      <div>
+        <div class="block-label">
+          <span>本机指纹</span>
+          <span class="note">请对端操作者核对这些字符</span>
+          <span class="spacer"></span>
+          <button class="btn sm quiet">复制</button>
+        </div>
+        <div class="fp-row">
+          <span class="cell" style="color:var(--secondary)">9FC638AF</span>
+          <span class="cell" style="color:var(--secondary)">1AA1D783</span>
+          <span class="cell" style="color:var(--secondary)">D7765888</span>
+          <span class="cell" style="color:var(--secondary)">532CF7F1</span>
+          <span class="cell" style="color:var(--secondary)">ADAE7658</span>
+          <span class="cell" style="color:var(--secondary)">21D12682</span>
+          <span class="cell" style="color:var(--secondary)">D9E40710</span>
+          <span class="cell" style="color:var(--secondary)">A03ACD99</span>
+        </div>
+      </div>
+
+      <div>
+        <div class="block-label">
+          <span>核对对端指纹</span>
+          <span class="note">逐组输入，与本次连接报告一致时变绿</span>
+          <span class="spacer"></span>
+          <span class="chip ok">5 / 8 组一致</span>
+        </div>
+        <div class="cmp">
+          <div class="cmp-head">本次连接报告的对端指纹不能自证身份，只用于发现输入笔误与中间人差异。</div>
+          <div class="cmp-grid">
+            <span></span><span class="idx">1</span><span class="idx">2</span><span class="idx">3</span><span class="idx">4</span><span class="idx">5</span><span class="idx">6</span><span class="idx">7</span><span class="idx">8</span>
+
+            <span class="side">本次连接</span>
+            <span class="cell net">E681F745</span><span class="cell net">17F770B3</span><span class="cell net">CD09F842</span><span class="cell net">9C5E9BC4</span><span class="cell net">445DD8E6</span><span class="cell net">42C7D73E</span><span class="cell net">9584EA09</span><span class="cell net">D9EA5ECC</span>
+
+            <span class="side strong">对端屏幕</span>
+            <span class="cell match">E681F745</span><span class="cell match">17F770B3</span><span class="cell match">CD09F842</span><span class="cell match">9C5E9BC4</span><span class="cell match">445DD8E6</span><span class="cell diff">42C7D93E</span><span class="cell pending">· · · ·</span><span class="cell pending caret"></span>
+          </div>
+        </div>
+        <div class="caption" style="margin-top:7px">第 6 组与本次连接不同：再看一眼对端屏幕，是 <b class="mono">42C7D73E</b> 还是 <b class="mono">42C7D93E</b>。全部一致后才能保存。</div>
+      </div>
+
+      <div class="caption">指纹通过人工带外比对才算核验；单端保存不开放键鼠或数据访问，需对端也完成确认。</div>
+    </div>
+
+    <div class="sheet-foot">
+      <button class="btn">取消配对</button>
+      <span style="flex:1"></span>
+      <button class="btn">重新连接</button>
+      <button class="btn primary disabled">已核对完整指纹</button>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>06 · 空状态（尚未配对）</title>
+<link rel="stylesheet" href="app.css" />
+<style>
+  .empty .art {
+    width: 344px; height: 208px;
+    background: #faf9f7;
+    border-radius: 14px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .empty .art img { width: 118%; height: 118%; object-fit: cover; }
+  .empty h2 { margin-top: 6px; font-size: 21px; }
+  .empty p { max-width: 440px; }
+  .cta-note { font-size: 11.5px; color: var(--tertiary); margin-top: 2px; }
+  .why {
+    margin-top: 10px;
+    max-width: 430px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--secondary);
+    border-top: 1px solid var(--hairline);
+    padding-top: 10px;
+    text-align: left;
+  }
+</style>
+</head>
+<body class="shot">
+<div class="window" style="width:960px;height:720px">
+
+  <div class="traffic"><i></i><i></i><i></i></div>
+
+  <aside class="sidebar">
+    <div class="brand"><span class="mark"></span><span>DeskFuse</span></div>
+    <div class="nav-row selected">
+      <span class="icon"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.4" y="2.4" width="9.6" height="6.6" rx="1.4"/><path d="M4.6 11.6h3.2"/><rect x="10.4" y="7.2" width="4.2" height="6.4" rx="1.2"/></svg></span>
+      <span>设备</span>
+    </div>
+    <div class="nav-row">
+      <span class="icon"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.6" y="2.2" width="10.8" height="12" rx="2.2"/><rect x="5.6" y="1.2" width="4.8" height="2.6" rx="1.2" fill="currentColor" stroke="none"/><path d="M5.2 7.2h5.6M5.2 10h3.6" stroke-linecap="round"/></svg></span>
+      <span>剪贴板</span>
+    </div>
+
+    <div class="side-group"><span>已配对设备</span><span>0</span></div>
+    <div class="side-empty">还没有已配对的 Mac。</div>
+
+    <div class="side-footer">
+      <div class="foot-row"><span class="icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="7" cy="7" r="5.6"/><path d="M7 4.4v3.4M7 9.6v.1" stroke-linecap="round"/></svg></span><span>反馈问题</span></div>
+      <div class="foot-row"><span class="icon"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4.2" y="1.6" width="8.2" height="9.4" rx="1.6"/><path d="M9.8 11.2v.6a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4V4.6a1.4 1.4 0 0 1 1.4-1.4h.6"/></svg></span><span>复制诊断</span></div>
+      <div class="foot-row"><span>版本</span><span class="trail">0.2 · 开发版</span></div>
+    </div>
+  </aside>
+
+  <main class="content">
+    <div class="topbar">
+      <span class="title">设备</span>
+      <span class="spacer"></span>
+      <button class="btn">配对…</button>
+    </div>
+
+    <div class="empty">
+      <div class="art"><img src="assets/empty-devices.png" alt="" /></div>
+      <h2>先配对另一台 Mac</h2>
+      <p>配对是两台 Mac 互相核对指纹的过程：各自看清屏幕上的一串字符，再在对端输入。核对之后，剪贴板和键鼠共享才在两台机器之间可用。</p>
+      <div class="cta">
+        <button class="btn primary" style="height:28px;padding:0 16px">配对新设备…</button>
+      </div>
+      <div class="cta-note">需要两台 Mac 在同一局域网，且都安装了 DeskFuse。</div>
+
+      <div class="why">
+        <b style="color:var(--text)">为什么要核对指纹？</b> 网络本身无法证明对面是谁。只有两台屏幕上显示同一串字符，才说明这条连接没有被中间人替换。
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>

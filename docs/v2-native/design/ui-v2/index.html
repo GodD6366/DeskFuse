@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>DeskFuse v2 原生界面稿 · 索引</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; padding: 48px 32px 80px;
+    font-family: -apple-system, "PingFang SC", sans-serif;
+    background: #faf9f7; color: #1d1d1f;
+    font-size: 14px; line-height: 1.6;
+  }
+  main { max-width: 1040px; margin: 0 auto; }
+  h1 { font-size: 24px; margin: 0 0 6px; letter-spacing: -0.2px; }
+  .lead { color: #6e6e73; margin: 0 0 28px; max-width: 720px; }
+  .note {
+    border: 1px solid rgba(0,0,0,.08); border-radius: 10px;
+    padding: 12px 14px; margin: 0 0 32px; max-width: 720px;
+    background: #fff; font-size: 13px; color: #4b4b4f;
+  }
+  .note b { color: #1d1d1f; }
+  figure { margin: 0 0 36px; }
+  figure img {
+    width: 100%; display: block; border-radius: 12px;
+    box-shadow: 0 8px 28px rgba(0,0,0,.12);
+    border: 1px solid rgba(0,0,0,.08);
+  }
+  figcaption { display: flex; align-items: baseline; gap: 10px; margin-top: 10px; }
+  figcaption .n {
+    font-size: 11px; color: #8e8e93; font-variant-numeric: tabular-nums;
+    border: 1px solid rgba(0,0,0,.1); border-radius: 5px; padding: 1px 6px;
+  }
+  figcaption .t { font-weight: 600; }
+  figcaption .d { color: #6e6e73; font-size: 13px; }
+  figcaption a { margin-left: auto; font-size: 12px; color: #0a84ff; text-decoration: none; }
+  footer { color: #8e8e93; font-size: 12px; border-top: 1px solid rgba(0,0,0,.08); padding-top: 16px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #17171a; color: #f2f2f5; }
+    .lead, figcaption .d { color: #9d9da4; }
+    .note { background: #1f1f22; border-color: rgba(255,255,255,.1); color: #c9c9cf; }
+    .note b { color: #f2f2f5; }
+    figure img { border-color: rgba(255,255,255,.1); box-shadow: 0 8px 28px rgba(0,0,0,.5); }
+    figcaption .n { border-color: rgba(255,255,255,.16); color: #8a8a90; }
+    footer { border-color: rgba(255,255,255,.1); }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>DeskFuse v2 原生界面稿</h1>
+  <p class="lead">六个界面，主窗口 + 配对 sheet + 菜单栏面板。键鼠共享与剪贴板沿用现有交互，只调整信息层次与状态表达。</p>
+
+  <div class="note">
+    <b>稿子不是实现声明。</b>行为契约仍在 <code>native/macos/DeskFuseApp/DESIGN.md</code> 与 <code>DEVICES_DESIGN.md</code>；
+    设计说明见 <code>docs/v2-native/UI_DESIGN.md</code>。HTML 是源文件，PNG 由 <code>render.sh</code> 渲染。
+  </div>
+
+  <figure>
+    <img src="screens/01-devices-light.png" alt="设备页，浅色，已连接" />
+    <figcaption><span class="n">01</span><span class="t">设备页 · 已连接</span><span class="d">键鼠未启用，剪贴板收到 2 条</span><a href="01-devices-light.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/02-devices-dark.png" alt="设备页，深色，正在控制对端" />
+    <figcaption><span class="n">02</span><span class="t">设备页 · 正在控制对端</span><span class="d">含「尚未下载」与「保留期已到」两种条目状态</span><a href="02-devices-dark.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/03-pairing.png" alt="配对 sheet，逐组核对指纹" />
+    <figcaption><span class="n">03</span><span class="t">配对 · 核对指纹</span><span class="d">8 组逐组判定，只有全一致才可保存</span><a href="03-pairing.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/04-clipboard.png" alt="剪贴板页，两栏" />
+    <figcaption><span class="n">04</span><span class="t">剪贴板页</span><span class="d">沿用两栏，补来源筛选与来源标记</span><a href="04-clipboard.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/05-menubar.png" alt="菜单栏面板" />
+    <figcaption><span class="n">05</span><span class="t">菜单栏面板</span><span class="d">状态、键鼠主操作、最近 3 条</span><a href="05-menubar.html">源文件</a></figcaption>
+  </figure>
+
+  <figure>
+    <img src="screens/06-empty.png" alt="空状态，尚未配对" />
+    <figcaption><span class="n">06</span><span class="t">空状态</span><span class="d">插图 + 一个主操作 + 一句前置条件</span><a href="06-empty.html">源文件</a></figcaption>
+  </figure>
+
+  <footer>浅色与深色稿都只用系统语义色；品牌橙仅出现在身份标记与插图中。</footer>
+</main>
+</body>
+</html>
