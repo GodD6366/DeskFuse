@@ -1,7 +1,6 @@
 import AppKit
 import DeskFuseCore
 import Foundation
-import UniformTypeIdentifiers
 
 public enum NativeWorkflowError: Error, Equatable, Sendable {
     case closed
@@ -57,10 +56,19 @@ public struct NativeWorkflowRunRequest: Sendable {
 public struct NativeWorkflowPublication: Sendable {
     public let files: [URL]
     public let copied: Bool
+    public let paste: NativeWorkflowPasteOutcome
+    public let textFile: URL?
 
-    public init(files: [URL], copied: Bool) {
+    public init(
+        files: [URL],
+        copied: Bool,
+        paste: NativeWorkflowPasteOutcome = .notRequested,
+        textFile: URL? = nil
+    ) {
         self.files = files
         self.copied = copied
+        self.paste = paste
+        self.textFile = textFile
     }
 }
 
@@ -216,6 +224,48 @@ public actor NativeWorkflowSession {
         }.value
     }
 
+    public nonisolated static func resultsDirectory(under directory: URL) -> URL {
+        NativeWorkflowResultRetention.directory(under: directory)
+    }
+
+    /// Explicit inventory for detached workflow results. Nothing expires
+    /// automatically: a file URL may outlive our clipboard in another process.
+    public func retainedResults(
+        protecting urls: [URL] = []
+    ) async throws -> [NativeWorkflowRetainedResult] {
+        try ensureOpen()
+        let boardURLs = await MainActor.run {
+            NativeWorkflowResultRetention.pasteboardFileURLs(
+                from: NSPasteboard.general
+            )
+        }
+        try ensureOpen()
+        return try await NativeWorkflowResultRetention.inventory(
+            baseDirectory: Self.resultsDirectory(under: directory),
+            protectedURLs: urls + boardURLs
+        )
+    }
+
+    /// Removes only the result IDs the caller names. Current clipboard URLs,
+    /// explicit protected URLs and still-open staged runs are never removed.
+    public func removeRetainedResults(
+        _ ids: [UUID],
+        protecting urls: [URL] = []
+    ) async throws -> NativeWorkflowRetentionReport {
+        try ensureOpen()
+        let boardURLs = await MainActor.run {
+            NativeWorkflowResultRetention.pasteboardFileURLs(
+                from: NSPasteboard.general
+            )
+        }
+        try ensureOpen()
+        return try await NativeWorkflowResultRetention.remove(
+            ids: ids,
+            baseDirectory: Self.resultsDirectory(under: directory),
+            protectedURLs: urls + boardURLs
+        )
+    }
+
     /// Runs the catalog snapshot taken at call time. A later edit cannot alter
     /// the plan. A new call cancels and waits for the previous run before it
     /// starts, matching the app's single-run clipboard boundary.
@@ -227,7 +277,6 @@ public actor NativeWorkflowSession {
             workflowID: request.workflowID,
             outputMode: request.outputMode
         )
-        guard plan.output != .paste else { throw NativeWorkflowError.pasteUnavailable }
 
         generation &+= 1
         let runGeneration = generation
@@ -381,11 +430,31 @@ public struct NativeWorkflowStagedResult: Sendable {
     public let directory: URL?
     public let files: [NativeWorkflowStagedFile]
     public let text: String
+    public let presentation: WorkflowResultPresentation
+    public let textFile: URL?
 
-    public init(directory: URL?, files: [NativeWorkflowStagedFile], text: String) {
+    public init(
+        directory: URL?,
+        files: [NativeWorkflowStagedFile],
+        text: String,
+        presentation: WorkflowResultPresentation,
+        textFile: URL?
+    ) {
         self.directory = directory
         self.files = files
         self.text = text
+        self.presentation = presentation
+        self.textFile = textFile
+    }
+
+    public init(directory: URL?, files: [NativeWorkflowStagedFile], text: String) {
+        self.init(
+            directory: directory,
+            files: files,
+            text: text,
+            presentation: .text,
+            textFile: nil
+        )
     }
 
     public func remove() {
@@ -400,11 +469,21 @@ public enum NativeWorkflowResultMaterializer {
     @concurrent
     public static func stage(
         _ result: WorkflowExecutionResult,
-        baseDirectory: URL
+        baseDirectory: URL,
+        materializeText: Bool = false
     ) async throws -> NativeWorkflowStagedResult {
         try Task.checkCancellation()
         guard !result.files.isEmpty else {
-            return NativeWorkflowStagedResult(directory: nil, files: [], text: result.text)
+            if materializeText {
+                return try await stageText(result.text, baseDirectory: baseDirectory)
+            }
+            return NativeWorkflowStagedResult(
+                directory: nil,
+                files: [],
+                text: result.text,
+                presentation: .text,
+                textFile: nil
+            )
         }
         guard let lease = result.lease, !lease.isClosed else {
             throw WorkflowError.resultLeaseClosed
@@ -426,21 +505,32 @@ public enum NativeWorkflowResultMaterializer {
             let directory = try workspace.detachResults()
             detachedDirectory = directory
             var staged: [NativeWorkflowStagedFile] = []
-            let inlineSingleImage = result.files.count == 1
-            for file in imported {
+            var inlineTypes: [String: String] = [:]
+            for image in result.presentation.images {
+                inlineTypes[image.relativePath] = image.uniformTypeIdentifier
+            }
+            guard imported.count == result.files.count else {
+                throw NativeWorkflowError.invalidResult
+            }
+            var inlineImageBytes: UInt64 = 0
+            for (index, file) in imported.enumerated() {
                 try Task.checkCancellation()
                 let target = directory.appendingPathComponent(file.name, isDirectory: file.kind == .directory)
 
                 var imageType: String?
                 var imageData: Data?
-                if inlineSingleImage,
-                   file.kind == .file,
-                   file.byteCount <= UInt64(WorkflowLimits.maximumImageBytes),
-                   let type = UTType(filenameExtension: target.pathExtension),
-                   type.conforms(to: .image),
-                   let data = try? Data(contentsOf: target),
-                   data.count <= WorkflowLimits.maximumImageBytes {
-                    imageType = type.identifier
+                if let type = inlineTypes[result.files[index].relativePath] {
+                    guard file.byteCount <= UInt64(WorkflowLimits.maximumImageBytes) - inlineImageBytes else {
+                        throw WorkflowError.imageTooLarge
+                    }
+                    inlineImageBytes += file.byteCount
+                    guard file.kind == .file,
+                          file.byteCount <= UInt64(WorkflowLimits.maximumImageBytes),
+                          let data = try? Data(contentsOf: target, options: .mappedIfSafe),
+                          data.count <= WorkflowLimits.maximumImageBytes else {
+                        throw NativeWorkflowError.invalidResult
+                    }
+                    imageType = type
                     imageData = data
                 }
                 staged.append(
@@ -456,10 +546,50 @@ public enum NativeWorkflowResultMaterializer {
             return NativeWorkflowStagedResult(
                 directory: directory,
                 files: staged,
-                text: result.text
+                text: result.text,
+                presentation: result.presentation,
+                textFile: nil
             )
         } catch {
             if let detachedDirectory { try? fileManager.removeItem(at: detachedDirectory) }
+            throw error
+        }
+    }
+
+    /// Materializes text under `result.txt` without requiring an execution
+    /// lease. The returned directory is durable and can be handed to another
+    /// process as an ordinary file URL.
+    @concurrent
+    public static func stageText(
+        _ text: String,
+        baseDirectory: URL
+    ) async throws -> NativeWorkflowStagedResult {
+        try Task.checkCancellation()
+        let workspace = try WorkflowWorkspace(rootDirectory: baseDirectory)
+        defer { workspace.close() }
+        var detached: URL?
+        do {
+            let materialized = try WorkflowTextResultWriter.write(text, to: workspace)
+            let directory = try workspace.detachResults()
+            detached = directory
+            let url = directory.appendingPathComponent(materialized.fileName)
+            return NativeWorkflowStagedResult(
+                directory: directory,
+                files: [
+                    NativeWorkflowStagedFile(
+                        url: url,
+                        kind: .file,
+                        byteCount: materialized.byteCount,
+                        imageType: nil,
+                        imageData: nil
+                    )
+                ],
+                text: text,
+                presentation: .text,
+                textFile: url
+            )
+        } catch {
+            if let detached { try? FileManager.default.removeItem(at: detached) }
             throw error
         }
     }

@@ -118,6 +118,9 @@ public struct WorkflowResultFile: Equatable, Sendable {
 public struct WorkflowExecutionResult: Equatable, Sendable {
     public let text: String
     public let files: [WorkflowResultFile]
+    /// How the host should publish the result. Image steps can force image
+    /// bytes or a file reference; text runs carry the text kind.
+    public let presentation: WorkflowResultPresentation
     public let output: WorkflowOutputDisposition
     public let executedStepCount: Int
     public let definitionID: String
@@ -315,6 +318,7 @@ public struct WorkflowExecutor: Sendable {
             plan,
             text: text,
             files: [],
+            presentation: .text,
             lease: nil,
             executed: executed
         )
@@ -351,6 +355,8 @@ public struct WorkflowExecutor: Sendable {
         var kind: TransferEntryKind
         var byteCount: UInt64
         var imageFormat: WorkflowImageFormat?
+        var imageType: String?
+        var outputShape: WorkflowImageOutputShape = .followSource
         var imageTargetBytes: UInt64?
         var imageQuality: Int = 85
 
@@ -527,6 +533,7 @@ public struct WorkflowExecutor: Sendable {
                     plan,
                     text: text,
                     files: [],
+                    presentation: .text,
                     lease: nil,
                     executed: executed
                 )
@@ -545,11 +552,13 @@ public struct WorkflowExecutor: Sendable {
                         url: workspace.stageURL.appendingPathComponent($0.name)
                     )
                 }
+                let presentation = try Self.resultPresentation(for: items)
                 let lease = WorkflowResultLease(workspace: workspace)
                 return try Self.finish(
                     plan,
                     text: "",
                     files: files,
+                    presentation: presentation,
                     lease: lease,
                     executed: executed
                 )
@@ -589,6 +598,7 @@ public struct WorkflowExecutor: Sendable {
         _ plan: WorkflowExecutionPlan,
         text: String,
         files: [WorkflowResultFile],
+        presentation: WorkflowResultPresentation,
         lease: WorkflowResultLease?,
         executed: Int
     ) throws -> WorkflowExecutionResult {
@@ -600,6 +610,7 @@ public struct WorkflowExecutor: Sendable {
         return WorkflowExecutionResult(
             text: text,
             files: files,
+            presentation: presentation,
             output: plan.output,
             executedStepCount: executed,
             definitionID: plan.definition.id,
@@ -608,6 +619,44 @@ public struct WorkflowExecutor: Sendable {
             catalogDigest: plan.catalogDigest,
             lease: lease
         )
+    }
+
+    private static func resultPresentation(
+        for items: [RunItem]
+    ) throws -> WorkflowResultPresentation {
+        var images: [WorkflowResultPresentation.Image] = []
+        for item in items {
+            let isImage = item.kind == .file && item.isImage
+            switch item.outputShape {
+            case .file:
+                continue
+            case .image:
+                guard isImage else { throw WorkflowError.unsupportedInputType }
+                guard item.byteCount <= UInt64(WorkflowLimits.maximumImageBytes) else {
+                    throw WorkflowError.imageTooLarge
+                }
+                guard let type = WorkflowResultImageTypes.uniformTypeIdentifier(
+                    forFileName: item.name,
+                    format: item.imageFormat
+                ) else { throw WorkflowError.unsupportedInputType }
+                images.append(
+                    .init(relativePath: item.name, uniformTypeIdentifier: type)
+                )
+            case .followSource:
+                guard items.count == 1, isImage,
+                      item.byteCount <= UInt64(WorkflowLimits.maximumImageBytes),
+                      let type = WorkflowResultImageTypes.uniformTypeIdentifier(
+                          forFileName: item.name,
+                          format: item.imageFormat
+                      ) else {
+                    continue
+                }
+                images.append(
+                    .init(relativePath: item.name, uniformTypeIdentifier: type)
+                )
+            }
+        }
+        return WorkflowResultPresentation(kind: .files, images: images)
     }
 
     // MARK: - Rename / ZIP
@@ -651,7 +700,13 @@ public struct WorkflowExecutor: Sendable {
             try Self.removeStageItem(item, in: workspace.stage)
         }
         try workspace.stage.synchronize()
-        return RunItem(name: name, kind: .file, byteCount: count, imageFormat: nil)
+        return RunItem(
+            name: name,
+            kind: .file,
+            byteCount: count,
+            imageFormat: nil,
+            outputShape: .file
+        )
     }
 
     private static func sanitizedArchiveName(_ value: String) -> String {
@@ -722,6 +777,10 @@ public struct WorkflowExecutor: Sendable {
                 kind: .file,
                 byteCount: UInt64(output.data.count),
                 imageFormat: output.format,
+                imageType: WorkflowResultImageTypes.uniformTypeIdentifier(
+                    for: output.format
+                ),
+                outputShape: step.outputShape,
                 imageTargetBytes: target,
                 imageQuality: quality
             )
@@ -775,6 +834,9 @@ public struct WorkflowExecutor: Sendable {
             }
             items[index].byteCount = UInt64(output.data.count)
             items[index].imageFormat = output.format
+            items[index].imageType = WorkflowResultImageTypes.uniformTypeIdentifier(
+                for: output.format
+            )
         }
         try workspace.stage.synchronize()
     }
@@ -867,6 +929,9 @@ public struct WorkflowExecutor: Sendable {
                         throw WorkflowError.shortcutOutputMismatch
                     }
                     items[itemIndex].imageFormat = format
+                    items[itemIndex].imageType = WorkflowResultImageTypes
+                        .uniformTypeIdentifier(for: format)
+                    items[itemIndex].outputShape = .image
                     let previous = items[itemIndex].name
                     let previousKey = WorkflowNames.collisionKey(previous)
                     taken.remove(previousKey)
@@ -887,6 +952,10 @@ public struct WorkflowExecutor: Sendable {
                         taken.insert(previousKey)
                     }
                 }
+            } else {
+                for itemIndex in items.indices {
+                    items[itemIndex].outputShape = .file
+                }
             }
             if case .files(let previous) = content {
                 for item in previous {
@@ -900,7 +969,9 @@ public struct WorkflowExecutor: Sendable {
                         name: $0.name,
                         kind: $0.kind,
                         byteCount: $0.byteCount,
-                        imageFormat: $0.imageFormat
+                        imageFormat: $0.imageFormat,
+                        imageType: $0.imageType,
+                        outputShape: $0.outputShape
                     )
                 }
             )
