@@ -75,6 +75,12 @@
 
 完整接收后按相对清单构建私有文件/文件夹树，重新完整hash、fsync后排他原子提交，返回本地URL和持久引用保护；再次发布复核本地内容，物化副本计入配额，有引用时禁止清理。中断物化/删除使用有界fd/no-follow树清理。仅编译通过，未运行测试；尚未接网络文件业务与App复制/拖出入口。
 
+## 文件网络与原生操作入口
+
+已接当前main的transfer能力/公告与Bulk文件消息路由、单块持久确认/缺块续传、取消/超时/断连清理；原生App提供文件/文件夹选取、接收开关、下载/继续/取消、完整本地文件复制、源快照重新公告和本地清理。文件marker及持久保护覆盖剪贴板所有权/退出重启，App级store独立于main重连。
+
+本批仅`swift build --package-path native/macos --product DeskFuseNativeApp`编译检查，**未运行测试，尚不宣称实际传输/Finder粘贴/双机已验收**。并发块、整库预算/空间预检、输入共存限速、拖出/QuickLook和其它一期功能仍待完成。细节见 [文件网络实现](../../native/macos/TRANSFER_NETWORK_POC.md)。
+
 ## Phase 0A 门禁
 
 | PoC | 当前状态 | 完成所缺证据 |

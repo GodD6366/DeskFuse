@@ -15,6 +15,7 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let clipboard = Self(rawValue: 4)
     public static let input = Self(rawValue: 8)
     public static let bulk = Self(rawValue: 16)
+    public static let transfer = Self(rawValue: 32)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -57,6 +58,7 @@ public enum ControlMessage: Equatable, Sendable {
     case clipboard(ControlBinding, ClipboardWireMessage)
     case inputLease(ControlBinding, InputLeaseWireMessage)
     case bulk(ControlBinding, BulkControlMessage)
+    case transfer(ControlBinding, TransferControlMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -77,6 +79,7 @@ public enum ControlMessage: Equatable, Sendable {
             body = Data([5]) + binding.encoded + bytes
         case let .clipboard(binding, message): body = Data([6]) + binding.encoded + (try message.encoded())
         case let .inputLease(binding, message): body = Data([7]) + binding.encoded + (try message.encoded())
+        case let .transfer(binding, message): body = Data([9]) + binding.encoded + (try message.encoded())
         case let .bulk(binding, message): body = Data([8]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
@@ -111,6 +114,7 @@ public enum ControlMessage: Equatable, Sendable {
         case 7:
             guard data.count <= 25 + InputLeaseWireMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
             return .inputLease(binding, try InputLeaseWireMessage.decode(Data(data.dropFirst(25))))
+        case 9: return .transfer(binding, try TransferControlMessage.decode(Data(data.dropFirst(25))))
         case 8: return .bulk(binding, try BulkControlMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }

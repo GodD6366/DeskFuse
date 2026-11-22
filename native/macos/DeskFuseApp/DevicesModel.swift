@@ -31,6 +31,14 @@ final class DevicesModel: ObservableObject {
     @Published var mainRemotePort = ""
     @Published private(set) var mainError: String?
     @Published private(set) var receiveClipboard = false
+    @Published private(set) var transferItems: [IncomingTransfer] = []
+    @Published private(set) var outgoingFiles: [TransferManifest] = []
+    @Published private(set) var receiveFiles = false
+    @Published private(set) var transferBusy = false
+    @Published private(set) var transferError: String?
+    @Published private(set) var transferStatus = ""
+    private var transfer: TransferConnection?
+    private var transferCleanup: Task<Void, Never>?
     @Published private(set) var clipboardItems: [IncomingClipboardItem] = []
     @Published private(set) var clipboardBusy = false
     @Published private(set) var clipboardStatus = ""
@@ -231,12 +239,13 @@ final class DevicesModel: ObservableObject {
         defer { busy = false; mainPreparing = nil }
         await stopPairing()
         await clipboardCleanup?.value
+        await transferCleanup?.value
         await inputCleanup?.value
         guard operation == mainGeneration, !stopping else { return }
         do {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk])
+            let options = ControlSessionOptions(capabilities: exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .bulk, .transfer], receiveMaximum: 2 * 1024 * 1024)
             let preparation = Task { try await NativeMainNode.open(identity: identity, peer: peer.deviceID, directory: directory, options: options) }
             mainPreparing = preparation
             let opened = try await preparation.value
@@ -283,11 +292,26 @@ final class DevicesModel: ObservableObject {
         if let mainPreparing, let opened = try? await mainPreparing.value { opened.close(reason: "app-exit") }
         await stopPairing()
         await clipboardCleanup?.value
+        await transferCleanup?.value
         await inputCleanup?.value
     }
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
         let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
         clipboardBulk = bulk
+        if let library = runtime?.transfers {
+            let files = TransferConnection(main: opened, bulk: bulk, library: library)
+            transfer = files; receiveFiles = false; transferItems = []; transferError = nil; transferStatus = ""
+            files.onUpdate = { [weak self, weak files] items in
+                guard let self, self.transfer === files else { return }; self.transferItems = items
+            }
+            files.onOutgoing = { [weak self, weak files] manifests in
+                guard let self, self.transfer === files else { return }; self.outgoingFiles = manifests
+            }
+            files.onError = { [weak self, weak files] error in
+                guard let self, self.transfer === files else { return }
+                self.diagnosticError = error; self.transferError = "文件传输未完成。已保存的进度会保留，请重试；仍失败时复制诊断并反馈。"
+            }
+        }
         let bridge = ClipboardConnection(exchange: exchange, sendBulk: { [weak bulk] message in
             guard let bulk else { throw BulkProtocolError.closed }
             try await bulk.send(message)
@@ -299,9 +323,9 @@ final class DevicesModel: ObservableObject {
             guard let bridge else { throw ClipboardWireError.notAllowed }
             try bridge.receiveBulk(message)
         }
-        bulk.onClosed = { [weak bridge] in
-            guard let bridge, !bridge.isStopped else { return }
-            try? bridge.bulkClosed()
+        bulk.onClosed = { [weak self, weak bridge] in
+            if let bridge, !bridge.isStopped { try? bridge.bulkClosed() }
+            if let files = self?.transfer, !files.isStopped { try? files.bulkClosed() }
         }
         bridge.onBulkFailure = { [weak self, weak bridge] failure in
             guard let self, self.clipboard === bridge else { return }
@@ -334,11 +358,68 @@ final class DevicesModel: ObservableObject {
         }
     }
     private func stopClipboard() {
+        if let files = transfer {
+            transfer = nil; files.stop(); receiveFiles = false; transferItems = []; outgoingFiles = []
+            let previous = transferCleanup
+            transferCleanup = Task { await previous?.value; await files.close() }
+        }
         clipboardBulk?.stop(); clipboardBulk = nil
         guard let bridge = clipboard else { return }
         clipboard = nil; bridge.stop(); receiveClipboard = false; clipboardItems = []
         let previous = clipboardCleanup
         clipboardCleanup = Task { await previous?.value; await bridge.close() }
+    }
+    var filesAvailable: Bool { mainActive && transfer?.isStopped == false }
+    func setFileReceiving(_ allowed: Bool) {
+        do { try transfer?.setReceiveAllowed(allowed); receiveFiles = transfer?.receiveAllowed ?? false }
+        catch { recordFile(error) }
+    }
+    func chooseFiles() async {
+        guard filesAvailable, !transferBusy, let files = transfer else { return }
+        let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true; panel.prompt = "发送"
+        guard await panel.begin() == .OK else { return }
+        transferBusy = true; transferError = nil
+        defer { transferBusy = false }
+        do {
+            guard transfer === files else { throw TransferError.closed }
+            try await files.share(panel.urls)
+            if transfer === files { transferStatus = "文件快照已发送，等待对端下载" }
+        } catch { recordFile(error) }
+    }
+    func announceFiles(_ manifest: TransferManifest) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; transferError = nil; defer { transferBusy = false }
+        do { try await files.announce(manifest.transferID); transferStatus = "已重新发送文件引用，可从已保存进度继续下载" }
+        catch { recordFile(error) }
+    }
+    func removeSourceFiles(_ manifest: TransferManifest) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; defer { transferBusy = false }
+        do { try await files.removeSource(manifest.transferID) } catch { recordFile(error) }
+    }
+    func removeReceivedFiles(_ item: IncomingTransfer) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; defer { transferBusy = false }
+        do { try await files.removeReceived(item.id) } catch { recordFile(error) }
+    }
+    func downloadFiles(_ item: IncomingTransfer) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; transferError = nil
+        defer { transferBusy = false }
+        do { try await files.download(item.id) } catch { recordFile(error) }
+    }
+    func cancelFiles(_ item: IncomingTransfer) { do { try transfer?.cancel(item.id) } catch { recordFile(error) } }
+    func copyFiles(_ item: IncomingTransfer) async {
+        guard !transferBusy, let runtime, let peer = mainSnapshot?.peer else { return }
+        transferBusy = true; transferError = nil
+        defer { transferBusy = false }
+        do { try await runtime.copyFiles(item.manifest, source: peer); transferStatus = "已复制本地文件，可粘贴到 Finder" }
+        catch { recordFile(error) }
+    }
+    private func recordFile(_ error: any Error) {
+        diagnosticError = String(String(describing: error).prefix(1024))
+        transferError = (error as? AppActionError).map { if case .clipboardChanged = $0 { true } else { false } } == true ? "准备文件时剪贴板已改变，请重新复制。" : "文件未能准备完成。请重试；仍失败时复制诊断并反馈。"
     }
     func setClipboardReceiving(_ enabled: Bool) async {
         guard clipboardAvailable, let bridge = clipboard else { return }

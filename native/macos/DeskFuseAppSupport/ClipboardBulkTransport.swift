@@ -7,6 +7,7 @@ import Network
 @MainActor
 public final class ClipboardBulkTransport {
     public var onPayload: @MainActor (ClipboardBulkMessage) throws -> Void = { _ in throw ClipboardWireError.notAllowed }
+    public var onTransfer: @MainActor (TransferBulkMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public var onClosed: @MainActor () -> Void = {}
     public private(set) var isStopped = false
     public var isActive: Bool { node?.isActive == true && !isStopped }
@@ -59,6 +60,11 @@ public final class ClipboardBulkTransport {
         do { try await node.send(message.encoded()) }
         catch { node.close(reason: "bulk-send:\(error)"); throw error }
     }
+    public func sendTransfer(_ message: TransferBulkMessage) async throws {
+        guard let node, isActive else { throw BulkProtocolError.notReady }
+        do { try await node.send(message.encoded()) }
+        catch { node.close(reason: "file-send:\(error)"); throw error }
+    }
     /// Synchronously close socket and waiters; disk cleanup belongs to the FIFO.
     public func stop() {
         guard !isStopped else { return }
@@ -74,7 +80,8 @@ public final class ClipboardBulkTransport {
         attempts += 1
         opened.onPayload = { [weak self, weak opened] bytes in
             guard let self, !self.isStopped, self.node === opened else { throw BulkProtocolError.closed }
-            try self.onPayload(ClipboardBulkMessage.decode(bytes))
+            if TransferBulkMessage.matches(bytes) { try self.onTransfer(TransferBulkMessage.decode(bytes)) }
+            else { try self.onPayload(ClipboardBulkMessage.decode(bytes)) }
         }
         opened.onActive = { [weak self, weak opened] in
             guard let self, !self.isStopped, self.node === opened else { throw BulkProtocolError.closed }

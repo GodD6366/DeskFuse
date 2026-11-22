@@ -1,10 +1,12 @@
 import AppKit
 import DeskFuseCore
+import DeskFuseAppSupport
 import SwiftUI
 
 struct DevicesView: View {
     @ObservedObject var model: DevicesModel
     @State private var forgetting: TrustedPeer?
+    @State private var clearingTransfer: IncomingTransfer?
     var body: some View {
         VStack(spacing: 0) {
           ScrollView {
@@ -91,6 +93,40 @@ struct DevicesView: View {
                     if let error = model.inputError {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     }
+                    if model.filesAvailable {
+                        GroupBox("文件与文件夹") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle("允许这次连接接收文件", isOn: Binding(get: { model.receiveFiles }, set: { model.setFileReceiving($0) }))
+                                Button("发送文件或文件夹…") { Task { await model.chooseFiles() } }.disabled(model.transferBusy)
+                                ForEach(model.outgoingFiles, id: \.transferID) { manifest in
+                                    HStack {
+                                        Text(manifest.entries.filter { !$0.path.contains("/") }.map(\.path).joined(separator: "、")).lineLimit(1)
+                                        Spacer()
+                                        Button("重新发送") { Task { await model.announceFiles(manifest) } }.disabled(model.transferBusy)
+                                        Button("移除快照") { Task { await model.removeSourceFiles(manifest) } }.disabled(model.transferBusy)
+                                    }
+                                }
+                                ForEach(model.transferItems) { item in
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(item.title).lineLimit(2)
+                                        if let progress = item.progress {
+                                            ProgressView(value: Double(progress.receivedBytes), total: max(1, Double(progress.totalBytes)))
+                                            Text("\(ByteCountFormatter.string(fromByteCount: Int64(progress.receivedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(progress.totalBytes), countStyle: .file))").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        HStack {
+                                            if item.active { Button("取消下载") { model.cancelFiles(item) } }
+                                            else if item.progress?.phase == .verified { Button("复制文件") { Task { await model.copyFiles(item) } }.disabled(model.transferBusy) }
+                                            else { Button(item.progress == nil ? "下载" : "继续下载") { Task { await model.downloadFiles(item) } }.disabled(!model.receiveFiles || model.transferBusy) }
+                                        }
+                                        Button("清理下载…") { clearingTransfer = item }.disabled(item.active || model.transferBusy)
+                                        if let failure = item.failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
+                                    }
+                                }
+                                if !model.transferStatus.isEmpty { Text(model.transferStatus).font(.callout).foregroundStyle(.secondary) }
+                                if let error = model.transferError { Text(error).foregroundStyle(.orange) }
+                            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                     if model.clipboardAvailable {
                         GroupBox("剪贴板") {
                             VStack(alignment: .leading, spacing: 12) {
@@ -165,6 +201,10 @@ struct DevicesView: View {
         } message: { request in
             Text("“\(request.name)”请求与这台 Mac 配对。")
         }
+        .confirmationDialog("清理这次下载的本地文件？", isPresented: Binding(get: { clearingTransfer != nil }, set: { if !$0 { clearingTransfer = nil } }), titleVisibility: .visible) {
+            if let item = clearingTransfer { Button("清理下载", role: .destructive) { Task { await model.removeReceivedFiles(item); clearingTransfer = nil } } }
+            Button("取消", role: .cancel) { clearingTransfer = nil }
+        } message: { Text("将删除已下载的文件和下载进度。仍被本机剪贴板引用时无法清理，请先复制其他内容。") }
         .confirmationDialog("解除本机与这台设备的配对？", isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }), titleVisibility: .visible) {
             if let peer = forgetting { Button("解除配对", role: .destructive) { Task { await model.forget(peer); forgetting = nil } } }
             Button("取消", role: .cancel) { forgetting = nil }
