@@ -49,6 +49,7 @@ public final class NativeMainNode {
     public private(set) var snapshot: MainConnectionSnapshot
     public var localDeviceID: DeviceID { identity.deviceID }
     public var boundInterfaceName: String? { interfaceBinding?.name }
+    public var connectionRoute: NativeConnectionRoute? { socket?.connectionRoute }
     public private(set) var transport: NativeTransport
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }

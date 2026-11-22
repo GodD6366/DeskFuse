@@ -1041,11 +1041,37 @@ final class DevicesModel: ObservableObject {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
     }
     func diagnostics() -> String {
-        "DeskFuse Native Development\ncomponent=devices\nphase=\(snapshot?.phase.rawValue ?? "idle")\nmain_phase=\(mainSnapshot?.phase.rawValue ?? "idle")\nmain_transport=\(mainSnapshot?.transport.rawValue ?? "none")\nselected_interface=\(selectedNetworkInterface.isEmpty ? "automatic" : selectedNetworkInterface)\nbound_interface=\(main?.boundInterfaceName ?? "automatic")\ncontrol_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")\nbulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)\ninput_sink_round_trip_ms=\(inputSource?.inputRoundTripMilliseconds.map { String($0) } ?? "unknown")\ninput_sink_round_trip_max_ms=\(inputSource?.inputRoundTripMaximumMilliseconds ?? 0)\ninput_receipt_samples=\(inputSource?.inputReceiptSamples ?? 0)\nlocally_saved=\(localTrustCommitted)\nknown_peers=\(peers.count)\nclipboard_receive=\(receiveClipboard)\nclipboard_items=\(clipboardItems.count)\nerror=\(diagnosticError ?? "none")\n"
+        let route = main?.connectionRoute
+        return """
+        DeskFuse Native Development
+        component=devices
+        phase=\(snapshot?.phase.rawValue ?? "idle")
+        main_phase=\(mainSnapshot?.phase.rawValue ?? "idle")
+        main_transport=\(mainSnapshot?.transport.rawValue ?? "none")
+        selected_interface=\(selectedNetworkInterface.isEmpty ? "automatic" : selectedNetworkInterface)
+        bound_interface=\(main?.boundInterfaceName ?? "automatic")
+        route_local=\(route?.localEndpoint ?? "unknown")
+        route_remote=\(route?.remoteEndpoint ?? "unknown")
+        route_interfaces=\(route?.interfaceNames.joined(separator: ",") ?? "unknown")
+        route_types=\(route?.interfaceTypes.joined(separator: ",") ?? "unknown")
+        control_rtt_ms=\(main?.controlRoundTripMilliseconds.map { String($0) } ?? "unknown")
+        bulk_limit_bytes_per_second=\(main?.bulkBytesPerSecond ?? 0)
+        input_sink_round_trip_ms=\(inputSource?.inputRoundTripMilliseconds.map { String($0) } ?? "unknown")
+        input_sink_round_trip_max_ms=\(inputSource?.inputRoundTripMaximumMilliseconds ?? 0)
+        input_receipt_samples=\(inputSource?.inputReceiptSamples ?? 0)
+        locally_saved=\(localTrustCommitted)
+        known_peers=\(peers.count)
+        clipboard_receive=\(receiveClipboard)
+        clipboard_items=\(clipboardItems.count)
+        error=\(diagnosticError ?? "none")
+
+        """
     }
     private func recordMain(_ value: String) {
         diagnosticError = String(value.prefix(1024))
-        if value.contains("trust") || value.contains("incomplete") {
+        if value.contains("network-path-changed") || value.contains("network-unavailable") {
+            mainError = "网络路径已变化或不可用，旧会话已关闭，控制和传输已停止。"
+        } else if value.contains("trust") || value.contains("incomplete") {
             mainError = "本机配对记录已变化，连接已关闭。请在两端核对记录，需要时重新配对。"
         } else {
             mainError = "连接未能保持。检查对端已配对、正在等待且地址与端口正确，然后重新连接；仍失败时复制诊断并反馈。"
