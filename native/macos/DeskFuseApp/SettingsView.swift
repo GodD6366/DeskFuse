@@ -25,6 +25,7 @@ struct SettingsView: View {
     @State private var validationMessage: String?
     var body: some View {
         Form {
+            PermissionsSettingsSection()
             Toggle("自动记录剪贴板历史", isOn: Binding(get: { runtime.automaticHistory }, set: { runtime.setAutomaticHistory($0) })).disabled(!runtime.preferencesLoaded)
             Section("历史记录策略") {
                 Toggle("按天清理未受保护历史", isOn: $retentionEnabled)
