@@ -12,6 +12,7 @@ struct HistoryView: View {
     @State private var editingList: HistoryList?
     @State private var showingListEditor = false
     @State private var pendingListDelete: HistoryList?
+    @State private var pendingHistoryDelete: HistoryEntry?
     @State private var titleDraft = ""
     @State private var editingTitleID: UUID?
     @State private var showingTitleEditor = false
@@ -80,6 +81,20 @@ struct HistoryView: View {
         .onDisappear { export.suspend(); model.releaseViews() }
         .sheet(isPresented: $showingListEditor) { listEditor }
         .sheet(isPresented: $showingTitleEditor) { titleEditor }
+        .confirmationDialog("删除这条历史记录？", isPresented: Binding(
+            get: { pendingHistoryDelete != nil },
+            set: { if !$0 { pendingHistoryDelete = nil } }
+        ), titleVisibility: .visible) {
+            if let entry = pendingHistoryDelete {
+                Button("删除记录", role: .destructive) {
+                    pendingHistoryDelete = nil
+                    Task { await model.remove(entry.id) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingHistoryDelete = nil }
+        } message: {
+            Text("删除后无法恢复。收藏、列表成员、当前剪贴板、正在读取的内容或未到期分享仍受保护，不能删除。")
+        }
         .alert("删除列表？", isPresented: deleteListPresented, presenting: pendingListDelete) { list in
             Button("删除列表", role: .destructive) { Task { await model.deleteList(list.id) } }
             Button("取消", role: .cancel) {}
@@ -149,6 +164,10 @@ struct HistoryView: View {
                         .padding(.vertical, 6)
                         .tag(entry.id)
                         .onDrag { export.dragProvider(for: entry) ?? NSItemProvider() }
+                        .contextMenu {
+                            Button("删除记录…", role: .destructive) { pendingHistoryDelete = entry }
+                                .disabled(model.actionBusy)
+                        }
                     }
                 }.listStyle(.inset).disabled(model.loading)
                 if model.rows.isEmpty && !model.loading {
@@ -196,6 +215,10 @@ struct HistoryView: View {
                             Button("保存在本机并收藏") { Task { await model.favorite(.offline) } }.disabled(entry.availability != .local)
                         } label: { Label("收藏", systemImage: "star") }
                     }
+                    Menu {
+                        Button("删除记录…", role: .destructive) { pendingHistoryDelete = entry }
+                    } label: { Image(systemName: "ellipsis.circle") }
+                    .help("历史记录操作")
                     quickLookControl(entry)
                     if export.preparing { ProgressView().controlSize(.small).accessibilityLabel("正在准备快速查看") }
                     Button("复制", systemImage: "doc.on.doc") { Task { await model.copy() } }

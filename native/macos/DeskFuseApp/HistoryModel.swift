@@ -799,6 +799,22 @@ final class HistoryModel: ObservableObject {
             self.showNotice("已复制")
         }
     }
+    func remove(_ id: UUID) async {
+        guard let session = runtime.session else { return }
+        await action {
+            try await session.remove(id)
+            if self.selection == id {
+                self.detailGeneration += 1
+                self.detail = nil
+                self.thumbnail = nil
+                self.loadingDetail = false
+                self.selection = nil
+            }
+            self.runtime.historyChanged()
+            await self.refresh()
+            self.showNotice("已删除历史记录")
+        }
+    }
     func favorite(_ mode: HistoryFavorite) async {
         guard let selection, let session = runtime.session else { return }
         await action { try await session.favorite(selection, mode: mode); await self.refresh() }
