@@ -20,6 +20,7 @@ public struct HIDPPFeatureID: RawRepresentable, Sendable, Hashable {
 
     public static let root = Self(0x0000)
     public static let featureSet = Self(0x0001)
+    public static let deviceInformation = Self(0x0003)
     public static let adjustableDPI = Self(0x2201)
     public static let smartShift = Self(0x2110)
     public static let hiResWheel = Self(0x2121)
@@ -209,6 +210,7 @@ public enum HIDPPGateError: Error, Sendable, Equatable {
 /// not found; a feature index of zero is never surfaced as an available
 /// capability.
 public struct HIDPPCapabilities: Sendable, Equatable {
+    public let deviceInformation: HIDPPFeatureInfo?
     public let dpi: HIDPPFeatureInfo?
     public let smartShift: HIDPPFeatureInfo?
     public let hiResWheel: HIDPPFeatureInfo?
@@ -216,17 +218,20 @@ public struct HIDPPCapabilities: Sendable, Equatable {
     public let divertWriteGate: HIDPPDivertWriteGate
 
     public init(
+        deviceInformation: HIDPPFeatureInfo? = nil,
         dpi: HIDPPFeatureInfo? = nil,
         smartShift: HIDPPFeatureInfo? = nil,
         hiResWheel: HIDPPFeatureInfo? = nil,
         reprogrammableControlsV4: HIDPPFeatureInfo? = nil,
         divertWriteGate: HIDPPDivertWriteGate = .closed
     ) throws {
-        try Self.validate(dpi)
-        try Self.validate(smartShift)
-        try Self.validate(hiResWheel)
-        try Self.validate(reprogrammableControlsV4)
+        try Self.validate(deviceInformation, as: .deviceInformation)
+        try Self.validate(dpi, as: .adjustableDPI)
+        try Self.validate(smartShift, as: .smartShift)
+        try Self.validate(hiResWheel, as: .hiResWheel)
+        try Self.validate(reprogrammableControlsV4, as: .reprogrammableControlsV4)
 
+        self.deviceInformation = deviceInformation
         self.dpi = dpi
         self.smartShift = smartShift
         self.hiResWheel = hiResWheel
@@ -238,11 +243,21 @@ public struct HIDPPCapabilities: Sendable, Equatable {
     public var smartShiftAvailable: Bool { smartShift != nil }
     public var hiResWheelAvailable: Bool { hiResWheel != nil }
     public var reprogrammableControlsAvailable: Bool { reprogrammableControlsV4 != nil }
+    public var deviceInformationAvailable: Bool { deviceInformation != nil }
 
-    private static func validate(_ feature: HIDPPFeatureInfo?) throws {
+    private static func validate(
+        _ feature: HIDPPFeatureInfo?,
+        as expected: HIDPPFeatureID
+    ) throws {
         guard let feature else { return }
         guard feature.index.rawValue != 0 else {
             throw HIDPPProtocolError.malformedRootResponse
+        }
+        guard feature.id == expected else {
+            throw HIDPPProtocolError.capabilityIDMismatch(
+                expected: expected,
+                actual: feature.id
+            )
         }
     }
 }
@@ -261,11 +276,13 @@ public struct HIDPPCapabilityDiscovery: Sendable {
     /// Queries features sequentially on the single transaction channel. No
     /// DPI/SmartShift/HiRes write is attempted here.
     public func discover(divertWriteGate: HIDPPDivertWriteGate = .closed) async throws -> HIDPPCapabilities {
+        let deviceInformation = try await available(.deviceInformation)
         let dpi = try await available(.adjustableDPI)
         let smartShift = try await available(.smartShift)
         let hiResWheel = try await available(.hiResWheel)
         let reprogrammable = try await available(.reprogrammableControlsV4)
         return try HIDPPCapabilities(
+            deviceInformation: deviceInformation,
             dpi: dpi,
             smartShift: smartShift,
             hiResWheel: hiResWheel,
