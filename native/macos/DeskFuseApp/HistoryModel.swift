@@ -47,6 +47,8 @@ final class AppRuntime: ObservableObject {
     private var retiredFiles: Set<FileReference> = []
     let directory: URL
     let board: NSPasteboard
+    var canResetPreferences: Bool { locationFailure == nil }
+    private let locationFailure: String?
     private let ephemeral: Bool
     private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
@@ -76,8 +78,9 @@ final class AppRuntime: ObservableObject {
         let pasteTarget: NativeWorkflowPasteTarget?
     }
 
-    init(directory: URL, board: NSPasteboard, ephemeral: Bool) {
+    init(directory: URL, board: NSPasteboard, ephemeral: Bool, locationFailure: String? = nil) {
         self.directory = directory
+        self.locationFailure = locationFailure
         self.board = board
         self.ephemeral = ephemeral
         preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
@@ -88,6 +91,7 @@ final class AppRuntime: ObservableObject {
         )
     }
     func start() {
+        if let locationFailure { startupError = locationFailure; return }
         guard !opening, !isReady, !stopping else { return }
         opening = true
         stopping = false
@@ -215,6 +219,7 @@ final class AppRuntime: ObservableObject {
         }
     }
     func resetPreferencesAndRetry() {
+        guard locationFailure == nil else { return }
         guard !opening, !stopping, !preferencesLoaded else { return }
         opening = true; preferencesSaving = true
         startupTask = Task {

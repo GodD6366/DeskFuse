@@ -35,7 +35,16 @@ public actor HistorySession {
     @concurrent public static func open(directory: URL, ephemeralIdentity: Bool = false, workerExecutable: URL = OCRWorkerClient.bundledExecutable, clipboardWorkerExecutable: URL? = nil, limits: HistoryLimits = try! HistoryLimits()) async throws -> HistorySession {
         let identity = try ephemeralIdentity ? NativeIdentity.ephemeral() : NativeIdentity.loadOrCreate(keychainTag: "cc.godd.deskfuse.v2.development.identity")
         let clipboardWorker = clipboardWorkerExecutable ?? ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable)
-        return try HistorySession(store: ClipboardHistoryStore(directory: directory, limits: limits), source: identity.deviceID,
+        // Offline history conversion publishes History/history.sqlite. Earlier
+        // native development stores live at the root; keep them there and fail
+        // closed on ambiguity instead of silently displaying an empty library.
+        let rootHistory = directory.appendingPathComponent("history.sqlite")
+        let importedHistory = directory.appendingPathComponent("History/history.sqlite")
+        let hasRoot = FileManager.default.fileExists(atPath: rootHistory.path)
+        let hasImported = FileManager.default.fileExists(atPath: importedHistory.path)
+        guard !(hasRoot && hasImported) else { throw HistoryError.immutableConflict }
+        let historyDirectory = hasImported ? importedHistory.deletingLastPathComponent() : directory
+        return try HistorySession(store: ClipboardHistoryStore(directory: historyDirectory, limits: limits), source: identity.deviceID,
                                   workerExecutable: workerExecutable, clipboardWorkerExecutable: clipboardWorker)
     }
 

@@ -4,7 +4,7 @@ import Foundation
 
 /// Errors raised by the offline migration tooling.  Every failure is explicit:
 /// the tool never silently skips an artifact or repairs user data in place.
-public enum MigrationError: Error, Equatable, Sendable, CustomStringConvertible {
+public enum MigrationError: Error, Equatable, Sendable, CustomStringConvertible, LocalizedError {
     case invalidArgument(String)
     case invalidPath(String)
     case symlinkRejected(String)
@@ -26,6 +26,8 @@ public enum MigrationError: Error, Equatable, Sendable, CustomStringConvertible 
     case verificationFailed(String)
     case unsupportedConversion(String)
     case io(operation: String, code: Int32)
+
+    public var errorDescription: String? { description }
 
     public var description: String {
         switch self {
