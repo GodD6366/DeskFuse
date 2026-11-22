@@ -41,6 +41,13 @@ final class DevicesModel: ObservableObject {
     private var transferCleanup: Task<Void, Never>?
     @Published private(set) var clipboardItems: [IncomingClipboardItem] = []
     @Published private(set) var clipboardBusy = false
+    @Published private(set) var automaticClipboardSync = false
+    private var syncEpoch: UInt64 = 0
+    private var automaticSendGeneration: Int?
+    private var automaticSender: Task<Void, Never>?
+    private struct AutomaticIncoming { let offer: UUID; let generation: Int; let epoch: UInt64 }
+    private var automaticIncoming: AutomaticIncoming?
+    private var automaticReceiver: Task<Void, Never>?
     @Published private(set) var clipboardStatus = ""
     @Published private(set) var clipboardError: String?
     @Published var inputLocalDisplayID = ""
@@ -238,6 +245,8 @@ final class DevicesModel: ObservableObject {
         let operation = mainGeneration
         defer { busy = false; mainPreparing = nil }
         await stopPairing()
+        await automaticSender?.value; await automaticReceiver?.value
+        automaticSender = nil; automaticReceiver = nil
         await clipboardCleanup?.value
         await transferCleanup?.value
         await inputCleanup?.value
@@ -343,9 +352,27 @@ final class DevicesModel: ObservableObject {
             self.clipboardError = "剪贴板会话未能保持，连接已关闭。内容没有自动覆盖本机剪贴板；请重连后重试，仍失败时复制诊断并反馈。"
             self.disconnectMain(reason: "clipboard-failed")
         }
+        runtime?.onLocalClipboardChange = { [weak self, weak bridge] generation in
+            guard let self, self.clipboard === bridge, self.automaticClipboardSync else { return }
+            self.syncEpoch += 1; self.automaticIncoming = nil
+            self.automaticSendGeneration = generation
+            self.startAutomaticSender()
+        }
         bridge.onUpdate = { [weak self, weak bridge] items, effects in
             guard let self, self.clipboard === bridge else { return }
             self.clipboardItems = items
+            if self.automaticClipboardSync, self.receiveClipboard, let runtime = self.runtime {
+                // Receipt is emitted only for a newly accepted Offer. A later
+                // download-complete effect must not resurrect an older candidate.
+                for effect in effects {
+                    if case let .send(.receipt(offerID, .accepted)) = effect,
+                       effects.contains(where: { if case let .received(_, receivedID, _) = $0 { return receivedID == offerID }; return false }),
+                       items.contains(where: { $0.offerID == offerID }) {
+                        self.automaticIncoming = AutomaticIncoming(offer: offerID, generation: runtime.board.changeCount, epoch: self.syncEpoch)
+                    }
+                }
+                self.startAutomaticReceiver()
+            }
             for effect in effects {
                 switch effect {
                 case .received: self.runtime?.historyChanged()
@@ -358,6 +385,10 @@ final class DevicesModel: ObservableObject {
         }
     }
     private func stopClipboard() {
+        automaticClipboardSync = false; syncEpoch += 1
+        automaticIncoming = nil; automaticSendGeneration = nil
+        automaticSender?.cancel(); automaticReceiver?.cancel()
+        runtime?.onLocalClipboardChange = nil
         if let files = transfer {
             transfer = nil; files.stop(); receiveFiles = false; transferItems = []; outgoingFiles = []
             let previous = transferCleanup
@@ -421,7 +452,90 @@ final class DevicesModel: ObservableObject {
         diagnosticError = String(String(describing: error).prefix(1024))
         transferError = (error as? AppActionError).map { if case .clipboardChanged = $0 { true } else { false } } == true ? "准备文件时剪贴板已改变，请重新复制。" : "文件未能准备完成。请重试；仍失败时复制诊断并反馈。"
     }
+    func setAutomaticClipboardSync(_ enabled: Bool) async {
+        syncEpoch += 1; automaticClipboardSync = false
+        let operation = syncEpoch
+        automaticIncoming = nil; automaticSendGeneration = nil
+        if enabled {
+            await setClipboardReceiving(true)
+            guard receiveClipboard, clipboardAvailable, syncEpoch == operation else { return }
+            automaticClipboardSync = true
+            clipboardStatus = "自动同步已开启，下一次复制起生效"
+        } else {
+            try? await clipboard?.cancelDownload()
+            clipboardStatus = "自动同步已关闭，仍可手动发送"
+        }
+    }
+    private func startAutomaticSender() {
+        guard automaticSender == nil else { return }
+        automaticSender = Task { [weak self] in
+            guard let self else { return }
+            defer { self.automaticSender = nil }
+            while self.automaticClipboardSync, !Task.isCancelled, let generation = self.automaticSendGeneration,
+                  let runtime = self.runtime, let bridge = self.clipboard, !bridge.isStopped {
+                self.automaticSendGeneration = nil
+                guard runtime.board.changeCount == generation else { continue }
+                do {
+                    let id = try await runtime.capture()
+                    runtime.historyChanged()
+                    guard self.automaticClipboardSync, self.clipboard === bridge,
+                          runtime.board.changeCount == generation, !Task.isCancelled else { continue }
+                    try await bridge.share(id)
+                } catch {
+                    // Unsupported/sensitive content is skipped without turning
+                    // every system copy into an error notification.
+                    if let capture = error as? ClipboardCaptureError,
+                       [.empty,.sensitive,.ownPublication,.multipleItems,.fileTransferRequired,.unsupported,.changedDuringRead].contains(capture) { continue }
+                    guard self.automaticClipboardSync, !Task.isCancelled else { return }
+                    self.recordClipboard(error)
+                }
+            }
+        }
+    }
+    private func startAutomaticReceiver() {
+        guard automaticReceiver == nil, automaticIncoming != nil else { return }
+        automaticReceiver = Task { [weak self] in
+            guard let self else { return }
+            defer { self.automaticReceiver = nil }
+            while self.automaticClipboardSync, !Task.isCancelled, let candidate = self.automaticIncoming,
+                  let runtime = self.runtime, let bridge = self.clipboard, !bridge.isStopped {
+                self.automaticIncoming = nil
+                guard let item = self.clipboardItems.first(where: { $0.offerID == candidate.offer }), !item.expired else { continue }
+                do {
+                    if !item.locallyAvailable {
+                        try await bridge.cancelDownload()
+                        guard self.automaticClipboardSync, self.syncEpoch == candidate.epoch else { continue }
+                        if item.requiresBulk {
+                            guard let bulk = self.clipboardBulk else { throw ClipboardWireError.requiresBulk }
+                            try await bulk.ensureActive()
+                            guard self.syncEpoch == candidate.epoch, self.automaticClipboardSync else { continue }
+                        }
+                        try await bridge.prepare(item.offerID, usingBulk: item.requiresBulk)
+                        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+                        while !Task.isCancelled, self.clipboard === bridge, self.automaticClipboardSync,
+                              self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
+                              self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == false,
+                              ContinuousClock.now < deadline {
+                            try await Task.sleep(for: .milliseconds(50))
+                        }
+                    }
+                    guard self.automaticClipboardSync, self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
+                          self.clipboard === bridge, self.receiveClipboard, !Task.isCancelled,
+                          self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == true else { continue }
+                    try await runtime.copy(item.historyID, expectedGeneration: candidate.generation) {
+                        self.automaticClipboardSync && self.syncEpoch == candidate.epoch && self.automaticIncoming == nil && self.clipboard === bridge && self.receiveClipboard
+                    }
+                    self.clipboardStatus = "已自动同步到本机剪贴板"
+                } catch {
+                    if case AppActionError.clipboardChanged = error { continue }
+                    guard self.automaticClipboardSync, !Task.isCancelled else { return }
+                    self.recordClipboard(error)
+                }
+            }
+        }
+    }
     func setClipboardReceiving(_ enabled: Bool) async {
+        if !enabled { automaticClipboardSync = false; syncEpoch += 1; automaticIncoming = nil; automaticSendGeneration = nil }
         guard clipboardAvailable, let bridge = clipboard else { return }
         do { try await bridge.setReceiveAllowed(enabled); if clipboard === bridge { receiveClipboard = bridge.receiveAllowed } }
         catch { recordClipboard(error) }

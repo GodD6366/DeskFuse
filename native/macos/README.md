@@ -136,3 +136,5 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 2026-11-22 配对流程修订：发起端请求，接受端原生弹窗允许/拒绝；不再显示/输入指纹，名称仅作显示，后台保留证书身份/context/pinned Complete及主会话双Ready。此前文档中的双端指纹交互为历史实现。当前仅编译检查，新弹窗与拒绝/取消/到期等统一留待集中测试，不沿用旧证据作为本次通过结论。
 
 文件网络业务已接入当前main公告/Bulk对象路由和设备窗口的显式发送/下载/续传/取消/复制本地文件/清理入口；配对不等于文件接收授权，开关每次默认关闭。App级存储保留进度跨连接恢复，文件URL只在完整物化后发布。当前仅编译，集中测试未开始，不能据此称实际双机文件功能已验收；见 [TRANSFER_NETWORK_POC.md](TRANSFER_NETWORK_POC.md)。
+
+自动历史记录与每连接自动剪贴板同步已加入显式开关，默认关闭；开启后250ms观察新复制，敏感/自身origin跳过，接收下载按generation/同步epoch防止覆盖本机新复制。默认手动模式不变，文件仍显式操作。仅编译检查，未运行实际监听或测试；见 [AUTOMATIC_CLIPBOARD_POC.md](AUTOMATIC_CLIPBOARD_POC.md)。

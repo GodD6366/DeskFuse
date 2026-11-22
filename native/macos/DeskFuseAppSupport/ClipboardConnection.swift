@@ -12,7 +12,7 @@ public final class ClipboardConnection {
     public private(set) var receiveAllowed = false
     public static let maximumPending = 16
     public static let maximumPendingBytes = 256 * 1024
-    private enum Work { case message(ClipboardWireMessage), bulk(ClipboardBulkMessage), bulkClosed, share(UUID), prepare(UUID), prepareBulk(UUID), tick }
+    private enum Work { case message(ClipboardWireMessage), bulk(ClipboardBulkMessage), bulkClosed, share(UUID), prepare(UUID), prepareBulk(UUID), cancelDownload, tick }
     private struct Pending {
         let work: Work
         let cost: Int
@@ -53,6 +53,7 @@ public final class ClipboardConnection {
     public func prepare(_ offerID: UUID, usingBulk: Bool = false) async throws {
         try await submit(usingBulk ? .prepareBulk(offerID) : .prepare(offerID))
     }
+    public func cancelDownload() async throws { try await submit(.cancelDownload) }
     public func setReceiveAllowed(_ allowed: Bool) async throws {
         guard !isStopped else { throw ClipboardWireError.notAllowed }
         permissionGeneration += 1
@@ -111,6 +112,7 @@ public final class ClipboardConnection {
                 case let .prepareBulk(id): effects = try await exchange.prepareIncomingBulk(id)
                 case let .share(id): effects = try await exchange.share(id)
                 case let .prepare(id): effects = try await exchange.prepareIncoming(id)
+                case .cancelDownload: effects = try await exchange.cancelIncomingDownload()
                 case .tick: effects = try await exchange.tick()
                 }
                 guard !isStopped else { throw ClipboardWireError.notAllowed }

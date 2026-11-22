@@ -131,11 +131,12 @@ struct DevicesView: View {
                         GroupBox("剪贴板") {
                             VStack(alignment: .leading, spacing: 12) {
                                 Toggle("允许这次连接接收剪贴板", isOn: Binding(get: { model.receiveClipboard }, set: { enabled in Task { await model.setClipboardReceiving(enabled) } }))
+                                Toggle("自动同步文字和图片", isOn: Binding(get: { model.automaticClipboardSync }, set: { enabled in Task { await model.setAutomaticClipboardSync(enabled) } }))
                                 HStack {
                                     Button("发送当前剪贴板") { Task { await model.sendCurrentClipboard() } }.disabled(model.clipboardBusy)
                                     if model.clipboardBusy { ProgressView().controlSize(.small) }
                                 }
-                                Text("手动发送文字、图片或富文本。收到后保存在历史中；下载和复制由本机操作，远端不会自动覆盖剪贴板。")
+                                Text("可手动发送文字、图片或富文本。开启自动同步后，新收到的内容会下载并复制；期间本机有新复制时保留本机内容。")
                                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                                 ForEach(model.clipboardItems, id: \.offerID) { item in
                                     HStack(alignment: .top, spacing: 12) {
