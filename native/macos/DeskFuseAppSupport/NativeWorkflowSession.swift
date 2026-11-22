@@ -41,15 +41,18 @@ public struct NativeWorkflowRunRequest: Sendable {
     public let workflowID: String
     public let input: WorkflowInput
     public let outputMode: WorkflowOutputMode
+    public let ownerID: UUID?
 
     public init(
         workflowID: String,
         input: WorkflowInput,
-        outputMode: WorkflowOutputMode = .configured
+        outputMode: WorkflowOutputMode = .configured,
+        ownerID: UUID? = nil
     ) {
         self.workflowID = workflowID
         self.input = input
         self.outputMode = outputMode
+        self.ownerID = ownerID
     }
 }
 
@@ -78,6 +81,7 @@ public struct NativeWorkflowPublication: Sendable {
 public actor NativeWorkflowSession {
     private struct ActiveRun {
         let generation: UInt64
+        let ownerID: UUID?
         let cancellation: WorkflowCancellationToken
         let task: Task<WorkflowExecutionResult, any Error>
     }
@@ -293,6 +297,7 @@ public actor NativeWorkflowSession {
         runTail = Task.detached { _ = await task.result }
         activeRun = ActiveRun(
             generation: runGeneration,
+            ownerID: request.ownerID,
             cancellation: cancellation,
             task: task
         )
@@ -318,7 +323,8 @@ public actor NativeWorkflowSession {
         }
     }
 
-    public func cancelActive() async {
+    public func cancelActive(ownerID: UUID? = nil) async {
+        if let ownerID, activeRun?.ownerID != ownerID { return }
         generation &+= 1
         let current = activeRun
         activeRun = nil

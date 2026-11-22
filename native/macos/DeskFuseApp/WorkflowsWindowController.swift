@@ -4,11 +4,19 @@ import SwiftUI
 @MainActor
 final class WorkflowsWindowController: NSWindowController, NSWindowDelegate {
     let model: WorkflowsModel
+    let automation: WorkflowsAutomationModel
     var didClose: (() -> Void)?
 
     init(runtime: AppRuntime) {
         model = WorkflowsModel(runtime: runtime)
-        let hosting = NSHostingController(rootView: WorkflowsView(runtime: runtime, model: model))
+        automation = WorkflowsAutomationModel(runtime: runtime)
+        let hosting = NSHostingController(
+            rootView: WorkflowsView(
+                runtime: runtime,
+                model: model,
+                automation: automation
+            )
+        )
         let window = NSWindow(contentViewController: hosting)
         window.title = "DeskFuse Native Dev · 工作流"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -31,6 +39,7 @@ final class WorkflowsWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         model.releaseViews()
+        automation.releaseViews()
         didClose?()
     }
 }
