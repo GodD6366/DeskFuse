@@ -26,6 +26,7 @@ struct HistoryMigrationEntry {
     /// as a durable reference, never as a local Offer.
     let referenceKey: String?
     let preview: String
+    let title: String
     let searchText: String
     let lastUsedMilliseconds: Int64
     let favorite: Bool
@@ -39,6 +40,7 @@ struct HistoryMigrationEntry {
         offerID: UUID? = nil,
         referenceKey: String? = nil,
         preview: String,
+        title: String = "",
         searchText: String,
         lastUsedMilliseconds: Int64,
         favorite: Bool,
@@ -51,6 +53,7 @@ struct HistoryMigrationEntry {
         self.offerID = offerID
         self.referenceKey = referenceKey
         self.preview = preview
+        self.title = title
         self.searchText = searchText
         self.lastUsedMilliseconds = lastUsedMilliseconds
         self.favorite = favorite
@@ -58,6 +61,15 @@ struct HistoryMigrationEntry {
         self.representations = representations
         self.ocr = ocr
     }
+}
+
+/// A resolved v1 manual list. `members` already point at the deduplicated v2
+/// history rows in their preserved order.
+struct HistoryMigrationList {
+    let id: String
+    let name: String
+    let position: Int64
+    let members: [UUID]
 }
 
 /// Bounded random-access bytes for one immutable representation.  Large v1
@@ -111,4 +123,7 @@ struct HistoryMigrationImportResult {
     let externalBlobs: Int
     let byteCount: Int
     let referenceEntries: Int
+    let titles: Int
+    let lists: Int
+    let listMembers: Int
 }

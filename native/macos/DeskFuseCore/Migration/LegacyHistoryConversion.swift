@@ -129,7 +129,10 @@ public struct LegacyHistoryConverter {
             var verification = LegacyHistoryReport.Verification(
                 entries: 0, offers: 0, representations: 0, blobs: 0, bytes: 0,
                 contentHashesChecked: 0, contentHashesMatched: 0,
-                blobsChecked: 0, blobsMatched: 0, ok: false
+                blobsChecked: 0, blobsMatched: 0,
+                titlesChecked: 0, titlesMatched: 0,
+                listsChecked: 0, listsMatched: 0,
+                membershipsChecked: 0, membershipsMatched: 0, ok: false
             )
             var outputs: [MigrationOutput] = []
             var counts = analysis.counts
@@ -137,11 +140,13 @@ public struct LegacyHistoryConverter {
             if !hasBlocking {
                 let historyDirectory = workDirectory.appendingPathComponent("History", isDirectory: true)
                 let imported = try ClipboardHistoryStore.importMigration(
-                    at: historyDirectory, entries: analysis.entries, source: options.newLocalDeviceID
+                    at: historyDirectory, entries: analysis.entries,
+                    source: options.newLocalDeviceID, lists: analysis.migrationLists
                 )
                 verification = try verifyV2(
                     historyDirectory: historyDirectory,
                     expected: analysis.entries,
+                    expectedLists: analysis.migrationLists,
                     imported: imported,
                     limits: options.limits,
                     shouldCancel: options.shouldCancel
@@ -158,6 +163,9 @@ public struct LegacyHistoryConverter {
                 counts.importedInlineBlobs = imported.inlineBlobs
                 counts.importedExternalBlobs = imported.externalBlobs
                 counts.importedBytes = verification.bytes
+                counts.importedTitles = imported.titles
+                counts.importedLists = imported.lists
+                counts.importedMemberships = imported.listMembers
                 let database = historyDirectory.appendingPathComponent("history.sqlite")
                 outputs.append(try Self.output(
                     id: "legacy-history-v2-database",
@@ -341,6 +349,7 @@ struct LegacyHistoryReport: Codable {
         var v1Memberships: Int
         var deletedItems: Int
         var deduplicatedItems: Int
+        var titleConflicts: Int
         var referenceEntries: Int
         var blockingIssues: Int
         var importedEntries: Int
@@ -350,6 +359,9 @@ struct LegacyHistoryReport: Codable {
         var importedInlineBlobs: Int
         var importedExternalBlobs: Int
         var importedBytes: Int
+        var importedTitles: Int
+        var importedLists: Int
+        var importedMemberships: Int
     }
 
     struct Format: Codable {
@@ -372,6 +384,8 @@ struct LegacyHistoryReport: Codable {
         let copiedMilliseconds: Int64?
         let importedMilliseconds: Int64?
         let preview: String
+        let title: String?
+        let titleConflict: Bool
         let byteCount: Int
         let lists: [String]
         let reasons: [String]
@@ -396,6 +410,12 @@ struct LegacyHistoryReport: Codable {
         let contentHashesMatched: Int
         let blobsChecked: Int
         let blobsMatched: Int
+        let titlesChecked: Int
+        let titlesMatched: Int
+        let listsChecked: Int
+        let listsMatched: Int
+        let membershipsChecked: Int
+        let membershipsMatched: Int
         let ok: Bool
     }
 
@@ -454,6 +474,7 @@ private struct LegacyConvertedEntry {
     var contentHash: Data?
     var referenceKey: String?
     var preview: String
+    var titles: [String: Int64]
     var searchText: String
     var lastUsedMilliseconds: Int64
     var copiedMilliseconds: Int64?
@@ -502,6 +523,7 @@ private final class LegacyHistoryAnalysis {
         var counts: LegacyHistoryReport.Counts
         var reportEntries: [LegacyHistoryReport.Entry]
         var lists: [LegacyHistoryReport.List]
+        var migrationLists: [HistoryMigrationList]
         var sidecarItems: [LegacyHistorySidecar.Item]
         var source: LegacyHistoryReport.Source
         var isPartial: Bool
@@ -547,21 +569,22 @@ private final class LegacyHistoryAnalysis {
         }
         let entries = order.compactMap { converted[$0] }.map(historyEntry)
         let reportEntries = entries.map { reportEntry($0) }
-        let manualLists = lists.values.filter { $0.kind == "manual" && !$0.deleted }
-        if !manualLists.isEmpty {
-            issues.append(.init(
-                field: "cl_records.list",
-                severity: .unsupported,
-                reason: "v1 named manual lists are preserved in legacy-history-source.json; v2 has no list model, so memberships are represented as favorite"
-            ))
-        }
-        if read.items.contains(where: { ($0.title ?? "").isEmpty == false }) {
+        let titleConflicts = converted.values.filter { $0.titles.count > 1 }.count
+        if titleConflicts > 0 {
             issues.append(.init(
                 field: "cl_items.title",
-                severity: .unsupported,
-                reason: "v1 titles are preserved in legacy-history-source.json; v2 history has no title field"
+                severity: .note,
+                reason: "\(titleConflicts) deduplicated content rows have multiple v1 titles; the newest title is stored in v2 and every source title remains in legacy-history-source.json"
             ))
         }
+        if lists.values.contains(where: { $0.kind == "smart" && !$0.deleted }) {
+            issues.append(.init(
+                field: "cl_records.smart_list",
+                severity: .note,
+                reason: "v1 smart list definitions are dynamic queries; their names and source definitions remain in the report/sidecar and are not materialized as v2 manual lists"
+            ))
+        }
+        let migrationLists = makeMigrationLists()
         if read.items.contains(where: { item in
             (item.snapshot?.fileURLs.isEmpty == false)
                 || (item.snapshot?.representations.contains(where: { $0.isFileReference }) ?? false)
@@ -593,6 +616,7 @@ private final class LegacyHistoryAnalysis {
             v1Memberships: membershipLists.values.reduce(0) { $0 + $1.count },
             deletedItems: deletedItems.count,
             deduplicatedItems: deduplicated,
+            titleConflicts: titleConflicts,
             referenceEntries: referenceEntries,
             blockingIssues: blocking,
             importedEntries: 0,
@@ -601,7 +625,10 @@ private final class LegacyHistoryAnalysis {
             importedBlobs: 0,
             importedInlineBlobs: 0,
             importedExternalBlobs: 0,
-            importedBytes: 0
+            importedBytes: 0,
+            importedTitles: 0,
+            importedLists: 0,
+            importedMemberships: 0
         )
         let source = LegacyHistoryReport.Source(
             schemaVersion: read.schemaVersion,
@@ -629,6 +656,7 @@ private final class LegacyHistoryAnalysis {
             counts: counts,
             reportEntries: reportEntries,
             lists: resolvedLists,
+            migrationLists: migrationLists,
             sidecarItems: sidecarItems,
             source: source,
             isPartial: isPartial
@@ -639,7 +667,14 @@ private final class LegacyHistoryAnalysis {
         for record in read.records {
             if record.key.hasPrefix("list:") {
                 let id = String(record.key.dropFirst(5))
-                guard !id.isEmpty, let object = jsonObject(record.value) else {
+                guard !id.isEmpty, id.utf8.count <= 128, !id.utf8.contains(0) else {
+                    issues.append(.init(
+                        field: record.key, severity: .blocking,
+                        reason: "v1 list id is empty or exceeds the accepted bounds"
+                    ))
+                    continue
+                }
+                guard let object = jsonObject(record.value) else {
                     if record.deleted, !id.isEmpty {
                         lists[id] = ParsedList(
                             id: id, name: "", kind: "unknown", position: 0, deleted: true
@@ -730,6 +765,44 @@ private final class LegacyHistoryAnalysis {
         }
     }
 
+    private func makeMigrationLists() -> [HistoryMigrationList] {
+        var historyIDByGlobal: [String: UUID] = [:]
+        for (key, entry) in converted {
+            let historyID = LegacyDeterministicUUID.make("history\0" + key)
+            for globalID in entry.globalIDs {
+                let base = stripArchive(globalID)
+                historyIDByGlobal[globalID] = historyID
+                historyIDByGlobal[base] = historyID
+                historyIDByGlobal["archive:" + base] = historyID
+            }
+        }
+        return lists.values
+            .filter { list in
+                guard list.kind == "manual", !list.deleted else { return false }
+                guard !list.name.isEmpty else {
+                    issues.append(.init(
+                        field: "cl_records.list.\(list.id)",
+                        severity: .unsupported,
+                        reason: "v1 manual list has no name; its definition and memberships remain in the report/sidecar and are not materialized as a v2 named list"
+                    ))
+                    return false
+                }
+                return true
+            }
+            .sorted { $0.position == $1.position ? $0.id < $1.id : $0.position < $1.position }
+            .map { list in
+                var seen: Set<UUID> = []
+                let members = (membershipLists[list.id] ?? []).sorted().compactMap { itemID -> UUID? in
+                    guard let historyID = historyIDByGlobal[itemID] ?? historyIDByGlobal[stripArchive(itemID)],
+                          seen.insert(historyID).inserted else { return nil }
+                    return historyID
+                }
+                return HistoryMigrationList(
+                    id: list.id, name: list.name, position: list.position, members: members
+                )
+            }
+    }
+
     private func analyzeItem(_ item: LegacyItemRecord) throws {
         if deletedItems.contains(item.globalID) {
             sidecarItems.append(sidecarItem(item, formats: [], status: "tombstone"))
@@ -740,7 +813,10 @@ private final class LegacyHistoryAnalysis {
             sidecarItems.append(sidecarItem(item, formats: sidecarFormats(item), status: "blocked"))
             return
         }
-        let favorite = isFavorite(item)
+        // v1 has no independent favorite flag. Archive rows and manual-list
+        // membership belong to list semantics; promoting either to `favorite`
+        // would make the two v2 concepts indistinguishable.
+        let favorite = false
         let listNames = listNames(for: item)
         let fallbackPreview = preview(item)
 
@@ -750,6 +826,7 @@ private final class LegacyHistoryAnalysis {
                 contentHash: nil,
                 referenceKey: referenceKey,
                 preview: fallbackPreview,
+                titles: titles(for: item),
                 searchText: searchText(item, preview: fallbackPreview),
                 lastUsedMilliseconds: lastUsed(item),
                 copiedMilliseconds: item.copiedMilliseconds,
@@ -783,6 +860,7 @@ private final class LegacyHistoryAnalysis {
             let entry = LegacyConvertedEntry(
                 contentHash: nil, referenceKey: referenceKey,
                 preview: fallbackPreview,
+                titles: titles(for: item),
                 searchText: searchText(item, preview: fallbackPreview),
                 lastUsedMilliseconds: lastUsed(item),
                 copiedMilliseconds: item.copiedMilliseconds,
@@ -833,6 +911,7 @@ private final class LegacyHistoryAnalysis {
             contentHash: contentHash,
             referenceKey: nil,
             preview: fallbackPreview,
+            titles: titles(for: item),
             searchText: searchText(item, preview: fallbackPreview),
             lastUsedMilliseconds: lastUsed(item),
             copiedMilliseconds: item.copiedMilliseconds,
@@ -1024,13 +1103,6 @@ private final class LegacyHistoryAnalysis {
         "com.deskfuse.library-file-reference-v1",
     ]
 
-    private func isFavorite(_ item: LegacyItemRecord) -> Bool {
-        if !item.ordinary && item.globalID.hasPrefix("archive:") { return true }
-        let base = stripArchive(item.globalID)
-        return !(memberships[base] ?? []).isEmpty
-            || !(memberships[item.globalID] ?? []).isEmpty
-    }
-
     private func listNames(for item: LegacyItemRecord) -> [String] {
         let base = stripArchive(item.globalID)
         var ids = memberships[base] ?? []
@@ -1039,6 +1111,20 @@ private final class LegacyHistoryAnalysis {
             guard let list = lists[id], !list.name.isEmpty else { return id }
             return list.name
         }
+    }
+
+    private func titles(for item: LegacyItemRecord) -> [String: Int64] {
+        guard let raw = item.title, !raw.isEmpty else { return [:] }
+        let maximum = HistoryCollectionLimits.standard.titleBytes
+        let title = utf8Prefix(raw, maximumBytes: maximum)
+        if title != raw {
+            issues.append(.init(
+                field: "cl_items[\(item.id)].title",
+                severity: .unsupported,
+                reason: "v1 title exceeds the v2 \(maximum)-byte title bound and is preserved in full only in the sidecar"
+            ))
+        }
+        return [title: lastUsed(item)]
     }
 
     private func stripArchive(_ value: String) -> String {
@@ -1153,6 +1239,9 @@ private final class LegacyHistoryAnalysis {
         existing.copiedMilliseconds = existing.copiedMilliseconds ?? entry.copiedMilliseconds
         existing.importedMilliseconds = existing.importedMilliseconds ?? entry.importedMilliseconds
         existing.ocr = existing.ocr ?? entry.ocr
+        for (title, milliseconds) in entry.titles {
+            existing.titles[title] = max(existing.titles[title] ?? 0, milliseconds)
+        }
         existing.lists = Array(Set(existing.lists + entry.lists)).sorted()
         existing.reasons = Array(Set(existing.reasons + entry.reasons)).sorted()
         if existing.byteCount != entry.byteCount {
@@ -1184,6 +1273,7 @@ private final class LegacyHistoryAnalysis {
             offerID: entry.contentHash.map { LegacyDeterministicUUID.make("offer\0" + $0.hexString) },
             referenceKey: entry.referenceKey,
             preview: entry.preview,
+            title: selectedTitle(entry) ?? "",
             searchText: entry.searchText,
             lastUsedMilliseconds: entry.lastUsedMilliseconds,
             favorite: entry.favorite,
@@ -1203,6 +1293,7 @@ private final class LegacyHistoryAnalysis {
                 lastUsedMilliseconds: entry.lastUsedMilliseconds,
                 copiedMilliseconds: nil, importedMilliseconds: nil,
                 preview: entry.preview,
+                title: nil, titleConflict: false,
                 byteCount: entry.representations.reduce(0) { $0 + $1.byteCount },
                 lists: [], reasons: []
             )
@@ -1219,10 +1310,21 @@ private final class LegacyHistoryAnalysis {
             copiedMilliseconds: converted.copiedMilliseconds,
             importedMilliseconds: converted.importedMilliseconds,
             preview: utf8Prefix(converted.preview, maximumBytes: 512),
+            title: selectedTitle(converted),
+            titleConflict: converted.titles.count > 1,
             byteCount: converted.byteCount,
             lists: converted.lists,
             reasons: converted.reasons
         )
+    }
+
+    /// A v2 history row has one title. When deduplicated v1 rows disagree, keep
+    /// the title from the most recently used row, then the lexicographically
+    /// smallest title for determinism. Every source title stays in the sidecar.
+    private func selectedTitle(_ entry: LegacyConvertedEntry) -> String? {
+        entry.titles.sorted {
+            $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+        }.first?.key
     }
 
     private func sidecarFormats(_ item: LegacyItemRecord) -> [LegacyHistoryReport.Format] {
@@ -1281,6 +1383,7 @@ private final class LegacyHistoryAnalysis {
 private func verifyV2(
     historyDirectory: URL,
     expected: [HistoryMigrationEntry],
+    expectedLists: [HistoryMigrationList],
     imported: HistoryMigrationImportResult,
     limits: LegacyHistoryLimits,
     shouldCancel: @escaping () -> Bool
@@ -1290,14 +1393,21 @@ private func verifyV2(
     let db = try LegacySQLite(path: database.path, shouldCancel: shouldCancel)
     defer { db.close() }
 
-    let historyRows = try db.rows("SELECT id,content_hash FROM history ORDER BY id")
+    let historyRows = try db.rows("SELECT id,content_hash,title FROM history ORDER BY id")
+    let expectedTitles = Dictionary(uniqueKeysWithValues: expected.map { ($0.historyID.uuidString, $0.title) })
     var contentChecked = 0
     var contentMatched = 0
+    var titleChecked = 0
+    var titleMatched = 0
     var actualHashes = Set<String>()
     var actualReferences = Set<String>()
     for row in historyRows {
         guard let historyID = row["id"]?.text, let contentHash = row["content_hash"]?.text else {
             throw MigrationError.verificationFailed("v2 history row has no id/content hash")
+        }
+        titleChecked += 1
+        if (row["title"]?.text ?? "") == (expectedTitles[historyID] ?? "") {
+            titleMatched += 1
         }
         if contentHash.hasPrefix("v1ref:") {
             actualReferences.insert(contentHash)
@@ -1363,6 +1473,34 @@ private func verifyV2(
     let offers = Int(try db.scalar("SELECT COUNT(*) FROM offers"))
     let representations = Int(try db.scalar("SELECT COUNT(*) FROM representations"))
     let blobs = Int(try db.scalar("SELECT COUNT(*) FROM blobs"))
+    let actualListRows = try db.rows("SELECT id,name,position FROM history_lists ORDER BY position,id")
+    var actualLists: [String: (name: String, position: Int64)] = [:]
+    for row in actualListRows {
+        guard let id = row["id"]?.text, let name = row["name"]?.text, let position = row["position"]?.int else {
+            throw MigrationError.verificationFailed("v2 history list row has invalid metadata")
+        }
+        actualLists[id] = (name, position)
+    }
+    var listsChecked = 0
+    var listsMatched = 0
+    var membershipsChecked = 0
+    var membershipsMatched = 0
+    for expectedList in expectedLists {
+        listsChecked += 1
+        guard let actual = actualLists[expectedList.id],
+              actual.name == expectedList.name, actual.position == expectedList.position else { continue }
+        let actualMembers = try db.rows(
+            "SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id",
+            [SQLiteValue.text(expectedList.id)]
+        ).compactMap { $0["history_id"]?.text }
+        membershipsChecked += expectedList.members.count
+        if actualMembers == expectedList.members.map(\.uuidString) {
+            listsMatched += 1
+            membershipsMatched += expectedList.members.count
+        }
+    }
+    let titleIndex = Int(try db.scalar("SELECT COUNT(*) FROM history_title_fts"))
+    let expectedTitleIndex = expected.reduce(0) { $0 + ($1.title.isEmpty ? 0 : 1) }
     let expectedHashes = Set(expected.compactMap { $0.contentHash?.hexString })
     let expectedReferences = Set(expected.compactMap(\.referenceKey))
     let expectedOffers = expected.filter { $0.contentHash != nil }.count
@@ -1376,11 +1514,21 @@ private func verifyV2(
         && blobMatched == blobChecked
         && actualHashes == expectedHashes
         && actualReferences == expectedReferences
+        && titleChecked == expected.count
+        && titleMatched == titleChecked
+        && titleIndex == expectedTitleIndex
+        && actualListRows.count == expectedLists.count
+        && listsMatched == listsChecked
+        && membershipsMatched == membershipsChecked
     return LegacyHistoryReport.Verification(
         entries: entries, offers: offers, representations: representations,
         blobs: blobs, bytes: totalBytes,
         contentHashesChecked: contentChecked, contentHashesMatched: contentMatched,
-        blobsChecked: blobChecked, blobsMatched: blobMatched, ok: ok
+        blobsChecked: blobChecked, blobsMatched: blobMatched,
+        titlesChecked: titleChecked, titlesMatched: titleMatched,
+        listsChecked: listsChecked, listsMatched: listsMatched,
+        membershipsChecked: membershipsChecked, membershipsMatched: membershipsMatched,
+        ok: ok
     )
 }
 
