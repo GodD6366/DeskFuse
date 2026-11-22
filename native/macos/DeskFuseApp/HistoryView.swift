@@ -6,6 +6,7 @@ import SwiftUI
 struct HistoryView: View {
     @ObservedObject var runtime: AppRuntime
     @StateObject var model: HistoryModel
+    @StateObject private var export: HistoryExportModel
     @FocusState private var searchFocused: Bool
     @State private var listNameDraft = ""
     @State private var editingList: HistoryList?
@@ -18,6 +19,7 @@ struct HistoryView: View {
     init(runtime: AppRuntime, model: HistoryModel) {
         self.runtime = runtime
         _model = StateObject(wrappedValue: model)
+        _export = StateObject(wrappedValue: HistoryExportModel(runtime: runtime))
     }
 
     var body: some View {
@@ -74,8 +76,8 @@ struct HistoryView: View {
             await model.refresh()
         }
         .task(id: model.selection) { await model.loadDetail() }
-        .onAppear { searchFocused = true }
-        .onDisappear { model.releaseViews() }
+        .onAppear { export.resume(); searchFocused = true }
+        .onDisappear { export.suspend(); model.releaseViews() }
         .sheet(isPresented: $showingListEditor) { listEditor }
         .sheet(isPresented: $showingTitleEditor) { titleEditor }
         .alert("删除列表？", isPresented: deleteListPresented, presenting: pendingListDelete) { list in
@@ -143,7 +145,10 @@ struct HistoryView: View {
                             if entry.availability != .local {
                                 Text(HistoryPresentation.availability(entry.availability)).font(.caption).foregroundStyle(.secondary)
                             }
-                        }.padding(.vertical, 6).tag(entry.id)
+                        }
+                        .padding(.vertical, 6)
+                        .tag(entry.id)
+                        .onDrag { export.dragProvider(for: entry) ?? NSItemProvider() }
                     }
                 }.listStyle(.inset).disabled(model.loading)
                 if model.rows.isEmpty && !model.loading {
@@ -191,10 +196,20 @@ struct HistoryView: View {
                             Button("保存在本机并收藏") { Task { await model.favorite(.offline) } }.disabled(entry.availability != .local)
                         } label: { Label("收藏", systemImage: "star") }
                     }
+                    quickLookControl(entry)
+                    if export.preparing { ProgressView().controlSize(.small).accessibilityLabel("正在准备快速查看") }
                     Button("复制", systemImage: "doc.on.doc") { Task { await model.copy() } }
                         .buttonStyle(.borderedProminent).keyboardShortcut("c", modifiers: [.command, .shift])
                         .disabled(entry.availability != .local)
                 }.disabled(model.actionBusy || model.loading)
+                if let exportError = export.error {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(exportError).font(.callout).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("关闭", systemImage: "xmark") { export.clearError() }.labelStyle(.iconOnly)
+                    }
+                }
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .firstTextBaseline) {
                         Text(Self.detailTitle(entry)).font(.headline).textSelection(.enabled)
@@ -350,6 +365,36 @@ struct HistoryView: View {
         editingTitleID = entry.id
         titleDraft = entry.title
         showingTitleEditor = true
+    }
+
+    @ViewBuilder private func quickLookControl(_ entry: HistoryEntry) -> some View {
+        let options = export.previewOptions(for: entry)
+        if options.count == 1, let format = options.first {
+            Button("快速查看", systemImage: "eye") {
+                export.preview(entry, format: format)
+            }
+            .disabled(entry.availability == .referenceOnly || export.preparing)
+            .help(entry.availability == .referenceOnly ? "内容尚未下载到本机，无法快速查看" : "用系统 Quick Look 查看\(format.title)")
+        } else {
+            Menu {
+                if options.isEmpty {
+                    Button("原格式无法用 Quick Look 预览") {}.disabled(true)
+                } else {
+                    ForEach(options, id: \.rawValue) { format in
+                        Button(format.title) { export.preview(entry, format: format) }
+                    }
+                }
+            } label: {
+                Label("快速查看", systemImage: "eye")
+            }
+            .fixedSize()
+            .disabled(entry.availability == .referenceOnly || export.preparing)
+            .help(
+                entry.availability == .referenceOnly
+                    ? "内容尚未下载到本机，无法快速查看"
+                    : (options.isEmpty ? "原格式无法用 Quick Look 预览" : "选择交给系统 Quick Look 的格式")
+            )
+        }
     }
 
     private func saveTitle() {
