@@ -52,6 +52,18 @@ public final class NativeMainNode {
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
     public var isStopped: Bool { snapshot.phase == .closed }
     public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
+    /// Authenticated Control ping/pong, including local scheduling/queue delay.
+    /// This is not a physical input delivery or one-way latency measurement.
+    public var controlRoundTripMilliseconds: UInt64? { socket?.roundTripMilliseconds }
+    private var lastInputActivity: UInt64?
+    public var inputRecentlyActive: Bool {
+        guard let lastInputActivity else { return false }
+        return NativePairingClock.milliseconds - lastInputActivity < 500
+    }
+    public var bulkBytesPerSecond: UInt64 {
+        if let rtt = controlRoundTripMilliseconds, rtt >= 30 { return 512 * 1024 }
+        return inputRecentlyActive ? 2 * 1024 * 1024 : 16 * 1024 * 1024
+    }
     /// Bulk connects only to the already authenticated main endpoint's host.
     /// The peer supplies a port, never a redirect hostname or URL.
     public var bulkConnectHost: NWEndpoint.Host? { isActive ? connectedHost : nil }
@@ -225,6 +237,7 @@ public final class NativeMainNode {
     public func sendInput(_ packet: InputWirePacket) throws {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendInput(packet)
+        lastInputActivity = NativePairingClock.milliseconds
     }
     public func refreshTrust() async {
         guard !isStopped else { return }
@@ -343,6 +356,7 @@ public final class NativeMainNode {
             // active. Do not retain/decode early event payloads as probes.
             guard let self, self.isActive else { throw ControlProtocolError.notReady }
             try self.onInputEnvelope(envelope)
+            self.lastInputActivity = NativePairingClock.milliseconds
         }
         peer.onClosed = { [weak self, weak peer] reason in
             guard let self, !self.isStopped, self.socket === peer else { return }

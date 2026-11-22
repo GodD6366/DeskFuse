@@ -38,3 +38,11 @@ TCP main和TCP Bulk路径保留，仍使用原有逻辑mux/绑定合同。
 listener ready事件不能把已连接状态覆盖回等待；取消的trust检查必须确认仍是当前socket才发布/关闭。退出关闭等待continuation，外层启动在await后重查终止状态。
 
 本阶段仍只构建所有Swift产品，未运行自动回退、双机或故障测试。
+
+## 后续：Bulk发送预算与Control RTT
+
+每个独立Bulk owner在既有128KiB/4项队列与单笔write之外，增加64KiB突发额度的token bucket。默认上限16MiB/s，500ms内有有效输入收发时降为2MiB/s，最近认证Control ping/pong的RTT达到30ms时降为512KiB/s；TCP/QUIC均适用。握手hello/ready不受业务额度限制，额度等待使用可取消Task，关闭同时结算全部等待者。速率下降按新旧较低速率补充额度，不因等待或旧高速率积累无限额度。
+
+ControlSession仅对匹配当前binding/pending nonce的Pong记录本机单调时间差。设备诊断包含实际传输、Control RTT和当前Bulk字节上限。这个数包含调度与Control排队，不是单向网络延迟、输入sink回执或物理应用延迟；不得作为输入P99验收。
+
+这些上限是当前候选策略，尚未跑并发负载、CPU/能耗或实际公平性测试，不能因此宣布输入SLO达标。
