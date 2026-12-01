@@ -250,7 +250,7 @@ private func refreshScreenLayout(peerDisplays: [InputDisplayDescriptor], peer: D
 
 ### 9.3 本机指针监视
 
-`startBoundaryMonitor()` 的 16ms 循环里，保留现有 `screenCrossing`、权限、冷却和物理按键检查，把每次构造 `ScreenBoundary` 替换为：
+`startBoundaryMonitor()` 的指针事件循环（`MacPointerMonitor`）里，保留现有 `screenCrossing`、权限、冷却和物理按键检查，把每次构造 `ScreenBoundary` 替换为：
 
 ```swift
 guard var route = self.screenRoute,

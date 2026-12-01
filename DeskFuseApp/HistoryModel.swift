@@ -1,0 +1,1428 @@
+import AppKit
+import Combine
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+
+enum AppActionError: Error, Equatable { case clipboardChanged, sessionUnavailable }
+enum AppHistoryPolicyError: LocalizedError {
+    case excludedApplication
+    var errorDescription: String? { "当前来源应用在历史排除列表中，未记录。可在设置中调整。" }
+}
+
+struct ObservedClipboard {
+    let generation: Int
+    let bundleID: String?
+    var retryAttempt: Int = 0
+}
+
+@MainActor
+final class AppRuntime: ObservableObject {
+    @Published var isReady = false
+    @Published var startupError: String?
+    @Published private(set) var historyRevision = 0
+    @Published private(set) var automaticHistory = false
+    @Published private(set) var clipboardSyncDeviceCount = 0
+    @Published private(set) var historyCaptureNotice: String?
+    @Published private(set) var preferences = NativePreferences() {
+        didSet {
+            if preferences.keepAwakeDuringInput != oldValue.keepAwakeDuringInput {
+                keepAwake.applyAutomaticPreference(preferences.keepAwakeDuringInput)
+            }
+        }
+    }
+    @Published private(set) var preferencesError: String?
+    @Published private(set) var preferencesLoaded = false
+    @Published private(set) var preferencesSaving = false
+    @Published private(set) var workflowReady = false
+    @Published private(set) var workflowError: String?
+    let keepAwake = NativeKeepAwake()
+    private let preferencesStore: NativePreferencesStore
+    private var preferencesWriter: Task<Void, Never>?
+    private var preferencesDirty = false
+    var onLocalClipboardChange: (@MainActor (ObservedClipboard) -> Void)?
+    private var observedClipboardGeneration: Int?
+    private var localClipboardRetryTask: Task<Void, Never>?
+    private var localClipboardRetryAttempt = 0
+    private var automaticCaptureTask: Task<Void, Never>?
+    private struct HistoryCaptureRequest {
+        let id: UUID
+        let generation: Int
+        let bundleID: String?
+        let task: Task<UUID, any Error>
+    }
+    private var historyCaptureRequest: HistoryCaptureRequest?
+    private var pendingHistoryInput: ObservedClipboard?
+    private var historyMaintenance: Task<Void, Never>?
+    private var automaticOCRTask: Task<Void, Never>?
+    private var automaticOCRRescanRequested = false
+    private var automaticOCRSkippedIDs: Set<UUID> = []
+    private(set) var session: HistorySession?
+    @Published private(set) var transfers: TransferLibrary?
+    @Published private(set) var transferLibraryError: String?
+    @Published private(set) var transferLibraryCanReset = false
+    private var transferDirectory: URL { directory.appendingPathComponent("Transfers", isDirectory: true) }
+    private static let fileMarker = NSPasteboard.PasteboardType(ClipboardCaptureWire.fileReferenceType)
+    private struct FileReference: Codable, Hashable { let transferID: UUID; let token: UUID }
+    private var fileReference: FileReference?
+    private var fileGeneration: Int?
+    private var retiredFiles: Set<FileReference> = []
+    let directory: URL
+    let board: NSPasteboard
+    var canResetPreferences: Bool { locationFailure == nil && requiredHistoryCapacity == nil }
+    var legacyInputInUse: Bool { devices?.inputStackLease != nil }
+    private let locationFailure: String?
+    private let requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
+    private let ephemeral: Bool
+    private let clipboardReader: ClipboardCaptureWorkerClient
+    private var opening = false
+    private var startupTask: Task<Void, Never>?
+    private var stopping = false
+    private var publication: NativeClipboardPublication?
+    private var copySequence: UInt64 = 0
+    private var workflowPublishing = false
+    private var publishedHistoryID: UUID?
+    private var currentProtection: UUID?
+    private var ownedGeneration: Int?
+    private var retiredProtections: Set<UUID> = []
+    private var generationMonitor: Task<Void, Never>?
+    private var diagnosticError: String?
+    private(set) var devices: DevicesModel?
+    private(set) var workflows: NativeWorkflowSession?
+    private var localWorkflowFingerprint: String?
+    private var workflowOpening = false
+    private(set) var automation: NativeWorkflowAutomationController?
+    private var automationBridge: WorkflowAutomationBridge?
+    private var automationContexts: [UUID: AutomationRunContext] = [:]
+    private var automationContextOrder: [UUID] = []
+    private var automationWarnings: [String] = []
+    private(set) var manualWorkflowRunActive = false
+    lazy var lanWeb = LanWebSharingModel(runtime: self)
+    lazy var updates = NativeUpdateModel(runtime: self)
+    lazy var finderPaste = makeFinderPaste()
+    lazy var remoteClipboardPaste = RemoteClipboardPasteController(board: board)
+
+    private func makeFinderPaste() -> FinderPasteController {
+        FinderPasteController(board: board, resolve: { try await FinderPasteDestination.currentDirectory() },
+                              save: { [weak self] offer, destination in
+            guard let self, let transfers = self.transfers else { throw AppActionError.sessionUnavailable }
+            try await transfers.receiver.deliver(transferID: offer.manifest.transferID, source: offer.source,
+                                                 manifestHash: offer.manifest.sha256, to: destination)
+        }, copy: { [weak self] offer, generation in
+            guard let self else { throw AppActionError.sessionUnavailable }
+            try await self.copyFiles(offer.manifest, source: offer.source, expectedGeneration: generation)
+        })
+    }
+
+    struct AutomationRunContext {
+        let generation: Int
+        let pasteTarget: NativeWorkflowPasteTarget?
+    }
+
+    init(directory: URL, board: NSPasteboard, ephemeral: Bool, locationFailure: String? = nil,
+         requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity? = nil) {
+        self.directory = directory
+        self.locationFailure = locationFailure
+        self.requiredHistoryCapacity = requiredHistoryCapacity
+        self.board = board
+        self.ephemeral = ephemeral
+        preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
+        clipboardReader = ClipboardCaptureWorkerClient(
+            executable: ClipboardCaptureWorkerClient.resolveExecutable(
+                near: OCRWorkerClient.bundledExecutable
+            )
+        )
+    }
+    func start() {
+        if let locationFailure { startupError = locationFailure; return }
+        guard !opening, !isReady, !stopping else { return }
+        opening = true
+        stopping = false
+        startupError = nil
+        startupTask = Task {
+            do {
+                let loaded = try await preferencesStore.load(requiringPersisted: requiredHistoryCapacity != nil)
+                if let requiredHistoryCapacity, !requiredHistoryCapacity.fits(in: loaded) {
+                    throw MigrationError.phaseConflict("无法确认迁入历史的保留容量，未打开该数据目录")
+                }
+                preferences = loaded
+                automaticHistory = loaded.automaticHistory && loaded.isFeatureEnabled(.clipboard)
+                preferencesLoaded = true
+                let limits = try HistoryLimits(
+                    entries: loaded.historyEntries,
+                    bytes: loaded.historyPayloadBytes,
+                    unlimitedBytes: loaded.historyUnlimitedCapacity,
+                    syncBufferBytes: loaded.clipboardSyncBufferBytes
+                )
+                let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral, limits: limits)
+                session = opened
+                let source = await opened.source
+                localWorkflowFingerprint = source.fingerprint
+                // Marker reads run in the disposable helper. A timeout, an
+                // unknown reply or a generation change skips reconciliation:
+                // no materialization or protection token is released on a
+                // guess, so published files survive until a later startup.
+                let markers: ClipboardMarkerSnapshot?
+                do {
+                    markers = try await clipboardReader.readMarkers(name: board.name.rawValue)
+                } catch {
+                    recordFailure(error)
+                    markers = nil
+                }
+                await openTransferLibrary(markers: markers)
+                if let markers, board.changeCount == markers.generation {
+                    let marker = markers.values[NativeClipboardPublication.originType.rawValue]
+                        .flatMap { String(data: $0, encoding: .utf8) }?
+                        .split(separator: ":") ?? []
+                    let currentOffer = marker.count == 4 && marker[0] == "v2" && marker[1] == source.fingerprint ? UUID(uuidString: String(marker[2])) : nil
+                    currentProtection = try await opened.reconcileCurrent(offerID: currentOffer)
+                    ownedGeneration = currentProtection == nil ? nil : markers.generation
+                } else if markers != nil {
+                    recordFailure(ClipboardCaptureError.changedDuringRead)
+                }
+                isReady = true
+                updates.start(ephemeral: ephemeral)
+                if !ephemeral, loaded.isFeatureEnabled(.files) {
+                    lanWeb.restoreIfEnabled(loaded.lanWebEnabled)
+                }
+                if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
+                await openWorkflows(deviceID: source.fingerprint)
+                if !stopping, !ephemeral, loaded.isFeatureEnabled(.mouse), MouseProfilesModel.storedStandardEnabled {
+                    devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
+                }
+                if !stopping, !ephemeral {
+                    await devicesModel().start()
+                }
+            } catch {
+                try? await session?.close()
+                await transfers?.close(); transfers = nil
+                await workflows?.close(); workflows = nil
+                workflowReady = false
+                session = nil
+                recordFailure(error)
+                startupError = HistoryPresentation.recovery(error)
+            }
+            opening = false
+        }
+    }
+    private func openTransferLibrary(markers: ClipboardMarkerSnapshot? = nil) async {
+        do {
+            let library = try await TransferLibrary.open(directory: transferDirectory, quotaBytes: preferences.transferPayloadBytes)
+            do {
+                if let markers, board.changeCount == markers.generation {
+                    let reference = markers.values[Self.fileMarker.rawValue].flatMap { try? JSONDecoder().decode(FileReference.self, from: $0) }
+                    let keep = try await library.receiver.reconcileMaterializations(transferID: reference?.transferID, protection: reference?.token)
+                    if keep { fileReference = reference; fileGeneration = markers.generation }
+                }
+            } catch {
+                await library.close(); throw error
+            }
+            guard !stopping else { await library.close(); return }
+            transfers = library; transferLibraryError = nil; transferLibraryCanReset = false
+        } catch {
+            recordFailure(error)
+            transferLibraryCanReset = error as? TransferError != .alreadyOpen
+            transferLibraryError = transferLibraryCanReset
+                ? "文件传输缓存无法打开。可以移出旧缓存并重建；剪贴板历史不受影响。"
+                : "文件传输缓存正在被另一个 DeskFuse 实例使用。请退出另一个实例后重新打开 DeskFuse。"
+        }
+    }
+    func resetTransferLibrary() async {
+        guard transferLibraryCanReset, transfers == nil, !stopping else { return }
+        transferLibraryCanReset = false
+        do {
+            let markers = try await clipboardReader.readMarkers(name: board.name.rawValue)
+            guard !stopping else { return }
+            guard board.changeCount == markers.generation else { throw ClipboardCaptureError.changedDuringRead }
+            guard markers.values[Self.fileMarker.rawValue] == nil else {
+                transferLibraryError = "当前剪贴板仍引用下载的文件。请先粘贴并复制其他内容，再重建文件缓存。"
+                transferLibraryCanReset = true
+                return
+            }
+            try TransferLibrary.setAsideUnavailableCache(directory: transferDirectory)
+            await openTransferLibrary()
+            if transfers != nil { transferLibraryError = "文件缓存已重建。请重新连接设备以恢复传输。" }
+        } catch {
+            recordFailure(error)
+            transferLibraryCanReset = !stopping && error as? TransferError != .alreadyOpen
+            transferLibraryError = "暂时无法安全重建文件缓存。请确认剪贴板内容未在变化后重试。"
+        }
+    }
+    func devicesModel() -> DevicesModel {
+        if let devices { return devices }
+        let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral, runtime: self)
+        model.onInputActivityChanged = { [weak keepAwake] controlling, controlled in
+            keepAwake?.updateInput(isControlling: controlling, isBeingControlled: controlled)
+        }
+        devices = model
+        DeskFuseSupport.devices = model
+        return model
+    }
+
+    func updateClipboardSyncDeviceCount(_ count: Int) {
+        guard clipboardSyncDeviceCount != count else { return }
+        clipboardSyncDeviceCount = count
+        monitorOwnership()
+    }
+    var updateActivityInProgress: Bool {
+        if lanWeb.tasks.contains(where: \.isActive) { return true }
+        guard let devices else { return false }
+        return devices.inputControlling || devices.inputReceiving || devices.startingInput || devices.switchingInput ||
+            devices.sessions.contains(where: \.updateActivityInProgress)
+    }
+    func peerSession(forFingerprint fingerprint: String) -> DevicesPeerSession? {
+        devices?.session(forFingerprint: fingerprint)
+    }
+    func retryWorkflows() {
+        guard !stopping, workflows == nil, !workflowOpening,
+              let fingerprint = localWorkflowFingerprint else { return }
+        workflowReady = false
+        workflowError = nil
+        Task { await openWorkflows(deviceID: fingerprint) }
+    }
+    private func openWorkflows(deviceID: String) async {
+        guard workflows == nil, !workflowOpening, !stopping else { return }
+        workflowOpening = true
+        defer { workflowOpening = false }
+        do {
+            let opened = try await NativeWorkflowSession.open(
+                directory: directory.appendingPathComponent("Workflows", isDirectory: true),
+                localDeviceID: deviceID
+            )
+            guard !stopping else {
+                await opened.close()
+                return
+            }
+            workflows = opened
+            let bridge = WorkflowAutomationBridge(runtime: self)
+            automationBridge = bridge
+            automation = NativeWorkflowAutomationController(
+                directory: directory.appendingPathComponent("Workflows/Automation", isDirectory: true),
+                hooks: bridge.hooks(),
+                pasteboard: board
+            )
+            automationContexts.removeAll()
+            automationContextOrder.removeAll()
+            workflowReady = true
+            workflowError = nil
+        } catch {
+            automation = nil
+            automationBridge = nil
+            workflowReady = false
+            workflowError = "工作流目录未能打开：\(String(describing: error))。历史与设备功能不受影响。"
+            recordFailure(error)
+        }
+    }
+    func setAutomaticHistory(_ enabled: Bool) {
+        guard preferencesLoaded, !stopping else { return }
+        if !enabled { pendingHistoryInput = nil }
+        var next = preferences; next.automaticHistory = enabled; updatePreferences(next)
+    }
+    func setFeature(_ feature: NativeFeature, enabled: Bool) {
+        guard preferencesLoaded, !stopping else { return }
+        updatePreferences { $0.setFeature(feature, enabled: enabled) }
+    }
+    var canChangeKeepAwake: Bool { preferencesLoaded && !stopping }
+
+    func setKeepAwake(_ mode: NativeKeepAwake.Mode) {
+        guard canChangeKeepAwake else { return }
+        keepAwake.select(mode)
+        var next = preferences
+        next.keepAwakeDuringInput = mode == .duringInput
+        if case let .manual(duration) = mode { next.keepAwakeManualDuration = duration }
+        if next != preferences { updatePreferences(next) }
+    }
+
+    func updatePreferences(_ mutate: (inout NativePreferences) -> Void) {
+        var next = preferences
+        mutate(&next)
+        updatePreferences(next)
+    }
+
+    func updatePreferences(_ next: NativePreferences) {
+        guard preferencesLoaded, !stopping else { return }
+        let previous = preferences
+        do {
+            let validated = try next.validated()
+            preferences = validated
+            automaticHistory = validated.automaticHistory && validated.isFeatureEnabled(.clipboard)
+            preferencesDirty = true; preferencesError = nil
+            applyFeatureTransitions(from: previous, to: validated)
+            monitorOwnership()
+        } catch { preferencesError = "设置超出支持范围，请调整后重试。"; return }
+        guard preferencesWriter == nil else { return }
+        preferencesSaving = true
+        preferencesWriter = Task {
+            defer { preferencesWriter = nil; preferencesSaving = false }
+            while preferencesDirty {
+                preferencesDirty = false
+                let next = preferences
+                do { try await preferencesStore.save(next); preferencesError = nil }
+                catch { preferencesError = "设置未能保存。请检查磁盘空间和数据目录权限，再重试。"; recordFailure(error) }
+            }
+        }
+    }
+
+    private func applyFeatureTransitions(from previous: NativePreferences, to current: NativePreferences) {
+        if previous.isFeatureEnabled(.clipboard), !current.isFeatureEnabled(.clipboard) {
+            pendingHistoryInput = nil
+        }
+        let wasAutoOCR = previous.automaticImageOCR && previous.isFeatureEnabled(.clipboard)
+        let nowAutoOCR = current.automaticImageOCR && current.isFeatureEnabled(.clipboard)
+        if wasAutoOCR, !nowAutoOCR {
+            cancelAutomaticOCR()
+        } else if !wasAutoOCR, nowAutoOCR {
+            automaticOCRSkippedIDs.removeAll()
+            scheduleAutomaticOCR()
+        }
+        if previous.isFeatureEnabled(.clipboard) != current.isFeatureEnabled(.clipboard)
+            || previous.clipboardPausedPeers != current.clipboardPausedPeers {
+            for session in devices?.sessions ?? [] where previous.allowsClipboardSync(for: session.id) != current.allowsClipboardSync(for: session.id) {
+                session.refreshClipboardSyncPreference()
+            }
+            devices?.clipboardSyncStateChanged()
+        }
+        if previous.isFeatureEnabled(.files), !current.isFeatureEnabled(.files) {
+            lanWeb.setEnabled(false, persist: false)
+        } else if !previous.isFeatureEnabled(.files), current.isFeatureEnabled(.files), !ephemeral {
+            lanWeb.restoreIfEnabled(current.lanWebEnabled)
+        }
+        if previous.isFeatureEnabled(.input), !current.isFeatureEnabled(.input) {
+            devices?.setScreenCrossing(false)
+            devices?.endInputControl()
+            devices?.stopInput()
+        }
+        if previous.isFeatureEnabled(.microphone) != current.isFeatureEnabled(.microphone) {
+            // Policy turns consent off (stopping both directions) or back on.
+            devices?.microphoneDemandChanged()
+        }
+        if previous.isFeatureEnabled(.mouse), !current.isFeatureEnabled(.mouse) {
+            devices?.mouseHardware.stop()
+            devices?.mouseProfilesModel.setFeatureAllowsMapping(false)
+        } else if !previous.isFeatureEnabled(.mouse), current.isFeatureEnabled(.mouse), MouseProfilesModel.storedStandardEnabled {
+            devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
+        }
+        let limitsChanged = previous.historyEntries != current.historyEntries
+            || previous.historyPayloadBytes != current.historyPayloadBytes
+            || previous.historyUnlimitedCapacity != current.historyUnlimitedCapacity
+            || previous.clipboardSyncBufferBytes != current.clipboardSyncBufferBytes
+        let retentionChanged = previous.historyRetentionDays != current.historyRetentionDays
+        if (limitsChanged || retentionChanged), let session {
+            Task { @MainActor [weak self] in
+                guard let self, !self.stopping else { return }
+                do {
+                    if limitsChanged {
+                        let updated = try HistoryLimits(
+                            entries: current.historyEntries,
+                            bytes: current.historyPayloadBytes,
+                            unlimitedBytes: current.historyUnlimitedCapacity,
+                            syncBufferBytes: current.clipboardSyncBufferBytes
+                        )
+                        try await session.updateLimits(updated)
+                    }
+                    if retentionChanged, let days = current.historyRetentionDays {
+                        _ = try await session.pruneHistory(retentionDays: days)
+                    }
+                    self.historyChanged()
+                } catch {
+                    self.recordFailure(error)
+                }
+            }
+        }
+        if previous.isFeatureEnabled(.workflows), !current.isFeatureEnabled(.workflows) {
+            let controller = automation
+            Task { await controller?.stop() }
+        }
+    }
+    func resetPreferencesAndRetry() {
+        guard canResetPreferences else { return }
+        guard !opening, !stopping, !preferencesLoaded else { return }
+        opening = true; preferencesSaving = true
+        startupTask = Task {
+            do {
+                let defaults = NativePreferences()
+                try await preferencesStore.save(defaults)
+                preferences = defaults; preferencesLoaded = true; preferencesError = nil
+                preferencesSaving = false; opening = false
+                if !stopping { start() }
+            } catch {
+                recordFailure(error); preferencesError = "默认设置未能保存，请检查磁盘空间与数据目录权限。"
+                preferencesSaving = false; opening = false
+            }
+        }
+    }
+    func saveScreenLayout(peer: DeviceID, layout: PeerScreenLayout) {
+        guard isReady, !stopping else { return }
+        var next = preferences; next.screenLayouts[peer.fingerprint] = layout; updatePreferences(next)
+    }
+    func historyChanged() {
+        historyRevision += 1
+        scheduleAutomaticOCR()
+    }
+
+    private var allowsAutomaticOCR: Bool {
+        !stopping && isReady && !ephemeral
+            && preferences.automaticImageOCR
+            && preferences.isFeatureEnabled(.clipboard)
+    }
+
+    private func cancelAutomaticOCR() {
+        automaticOCRRescanRequested = false
+        automaticOCRTask?.cancel()
+        automaticOCRTask = nil
+    }
+
+    func scheduleAutomaticOCR() {
+        guard allowsAutomaticOCR else { return }
+        automaticOCRRescanRequested = true
+        guard automaticOCRTask == nil else { return }
+        automaticOCRTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer { self.automaticOCRTask = nil }
+            while self.automaticOCRRescanRequested, self.allowsAutomaticOCR, !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard self.allowsAutomaticOCR, !Task.isCancelled else { return }
+                self.automaticOCRRescanRequested = false
+                guard let session = self.session else { return }
+                let pending: [UUID]
+                do {
+                    pending = try await session.pendingOCRHistoryIDs(limit: 48)
+                        .filter { !self.automaticOCRSkippedIDs.contains($0) }
+                } catch {
+                    return
+                }
+                guard !pending.isEmpty else { continue }
+                for id in pending {
+                    guard self.allowsAutomaticOCR, !Task.isCancelled else { return }
+                    do {
+                        _ = try await session.recognizeText(id)
+                        guard !Task.isCancelled, !self.stopping else { return }
+                        self.historyRevision += 1
+                    } catch is CancellationError {
+                        return
+                    } catch LocalOCRError.busy {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        self.automaticOCRRescanRequested = true
+                        break
+                    } catch LocalOCRError.unavailable {
+                        return
+                    } catch {
+                        if self.automaticOCRSkippedIDs.count >= 512 {
+                            self.automaticOCRSkippedIDs.removeAll(keepingCapacity: true)
+                        }
+                        self.automaticOCRSkippedIDs.insert(id)
+                    }
+                }
+                if pending.count == 48 {
+                    self.automaticOCRRescanRequested = true
+                }
+            }
+        }
+    }
+    func capture() async throws -> UUID {
+        try await captureHistory(expectedGeneration: board.changeCount,
+                                 bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+    }
+    func capture(_ observation: ObservedClipboard) async throws -> UUID {
+        do {
+            return try await captureHistory(expectedGeneration: observation.generation, bundleID: observation.bundleID)
+        } catch let captureError as ClipboardCaptureError where captureError == .empty || captureError == .unsupported {
+            scheduleObservedClipboardRetry(observation)
+            throw captureError
+        }
+    }
+    private func captureHistory(expectedGeneration: Int, bundleID: String?) async throws -> UUID {
+        while let request = historyCaptureRequest {
+            try Task.checkCancellation()
+            guard !stopping else { throw AppActionError.sessionUnavailable }
+            if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
+                throw AppHistoryPolicyError.excludedApplication
+            }
+            if request.generation == expectedGeneration, request.bundleID == bundleID {
+                defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
+                let id = try await request.task.value
+                try Task.checkCancellation()
+                historyCaptureNotice = nil
+                guard !stopping, board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+                return id
+            }
+            // A new generation waits for the bounded old helper instead of
+            // racing its single-client busy gate. Never cancel other consumers.
+            _ = try? await request.task.value
+            if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil }
+        }
+        try Task.checkCancellation()
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        guard board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+        if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
+            throw AppHistoryPolicyError.excludedApplication
+        }
+        let name = board.name.rawValue
+        let request = HistoryCaptureRequest(id: UUID(), generation: expectedGeneration, bundleID: bundleID,
+            task: Task { try await session.capture(pasteboardName: name, expectedChangeCount: expectedGeneration, sourceAppID: bundleID) })
+        historyCaptureRequest = request
+        defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
+        let id = try await request.task.value
+        try Task.checkCancellation()
+        historyCaptureNotice = nil
+        guard !stopping, board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+        return id
+    }
+    private func startHistoryMaintenance() {
+        historyMaintenance?.cancel()
+        historyMaintenance = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                guard let self, !self.stopping, let session = self.session else { return }
+                // Wait for durable preferences; a failed save must not make an
+                // uncommitted age policy delete history.
+                guard !self.preferencesSaving, self.preferencesError == nil,
+                      let days = self.preferences.historyRetentionDays else { continue }
+                do {
+                    let removed = try await session.pruneHistory(retentionDays: days)
+                    if removed > 0 { self.historyChanged() }
+                } catch is CancellationError { return }
+                catch { self.recordFailure(error) }
+            }
+        }
+    }
+    func captureForSharing() async throws -> UUID {
+        guard !stopping else { throw AppActionError.sessionUnavailable }
+        // An explicit send may re-share our verified current publication. Do
+        // not trust an arbitrary origin marker or bypass automatic loop guards.
+        if let publication, publication.stillOwnsClipboard, let publishedHistoryID { return publishedHistoryID }
+        return try await capture()
+    }
+    func supersedeClipboardForExplicitWrite() {
+        copySequence &+= 1
+        remoteClipboardPaste.supersedeByLocalCopy()
+    }
+
+    func copy(
+        _ id: UUID,
+        expectedGeneration: Int? = nil,
+        isUserInitiated: Bool = true,
+        admitted: @MainActor () -> Bool = { true }
+    ) async throws {
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        let sequence: UInt64
+        if isUserInitiated {
+            copySequence &+= 1
+            sequence = copySequence
+            remoteClipboardPaste.supersedeByLocalCopy()
+        } else {
+            sequence = copySequence
+        }
+        if let expectedGeneration {
+            guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        }
+        guard admitted() else { throw AppActionError.clipboardChanged }
+        let payload = try await session.publication(id)
+        try Task.checkCancellation()
+        guard !stopping else { throw AppActionError.sessionUnavailable }
+        guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
+        if let expectedGeneration {
+            guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        }
+        let protection = try await session.protect(id)
+        let previousProtection = currentProtection
+        do {
+            try Task.checkCancellation()
+            guard !stopping else { throw AppActionError.sessionUnavailable }
+            guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
+            if let expectedGeneration {
+                guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+            }
+            let next = try NativeClipboardPublication(materialized: payload, pasteboard: board)
+            let old = publication
+            publication = next
+            publishedHistoryID = id
+            currentProtection = protection
+            ownedGeneration = next.generation
+            monitorOwnership()
+            old?.cancel()
+        } catch { try? await session.release(protection); throw error }
+        if let previousProtection {
+            do { try await session.release(previousProtection) }
+            catch { retiredProtections.insert(previousProtection) }
+        }
+        if !retiredProtections.isEmpty {
+            for token in Array(retiredProtections) {
+                if (try? await session.release(token)) != nil {
+                    retiredProtections.remove(token)
+                }
+            }
+        }
+    }
+    func prepareClipboardFiles(generation: Int) async throws -> TransferManifest? {
+        guard !stopping, let transfers, !finderPaste.ownsClipboard, !remoteClipboardPaste.ownsClipboard, board.changeCount == generation else { return nil }
+        let snapshot = try await clipboardReader.readFileReferences(name: board.name.rawValue, expectedChangeCount: generation, allowOwnPublication: false)
+        guard !stopping, board.changeCount == snapshot.generation, !snapshot.fileURLs.isEmpty else { return nil }
+        return try await transfers.clipboardSource.prepareClipboard(snapshot.fileURLs)
+    }
+
+    func copyFiles(_ manifest: TransferManifest, source: DeviceID, expectedGeneration: Int? = nil) async throws {
+        guard !stopping, let transfers else { throw AppActionError.sessionUnavailable }
+        defer { monitorOwnership() }
+        let generation = expectedGeneration ?? board.changeCount
+        guard board.changeCount == generation else { throw AppActionError.clipboardChanged }
+        let result = try await transfers.receiver.materialize(transferID: manifest.transferID, source: source, manifestHash: manifest.sha256)
+        let next = FileReference(transferID: result.transferID, token: result.protection)
+        do {
+            try Task.checkCancellation()
+            guard !stopping, board.changeCount == generation else { throw AppActionError.clipboardChanged }
+            let marker = try JSONEncoder().encode(next)
+            let items = result.roots.map { url -> NSPasteboardItem in
+                let item = NSPasteboardItem(); item.setString(url.absoluteString, forType: .fileURL)
+                item.setData(marker, forType: Self.fileMarker); return item
+            }
+            board.prepareLocalContents()
+            guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
+            if let old = fileReference { retiredFiles.insert(old) }
+            fileReference = next; fileGeneration = board.changeCount
+            publication?.cancel(); publication = nil; publishedHistoryID = nil
+        } catch {
+            let publicationError = error
+            // A partial AppKit publication can already expose a URL. Retain its
+            // token if our marker is present; otherwise release it explicitly.
+            let expected = try? JSONEncoder().encode(next)
+            var observed: Data?
+            do {
+                let snapshot = try await clipboardReader.readMarkers(
+                    name: board.name.rawValue
+                )
+                guard snapshot.generation == board.changeCount else {
+                    throw ClipboardCaptureError.changedDuringRead
+                }
+                observed = snapshot.values[Self.fileMarker.rawValue]
+            } catch {
+                // Publication outcome is unknown. Keep the token instead of
+                // releasing files that may already be visible to another app.
+                if let old = fileReference { retiredFiles.insert(old) }
+                fileReference = next; fileGeneration = board.changeCount
+                throw publicationError
+            }
+            if observed == expected {
+                if let old = fileReference { retiredFiles.insert(old) }
+                fileReference = next; fileGeneration = board.changeCount
+            } else { try? await transfers.receiver.releaseMaterialization(transferID: next.transferID, protection: next.token) }
+            throw publicationError
+        }
+    }
+    func copyRecognizedText(_ text: String) throws {
+        guard !stopping, isReady else { throw AppActionError.sessionUnavailable }
+        supersedeClipboardForExplicitWrite()
+        board.prepareLocalContents()
+        guard board.setString(text, forType: .string) else { throw ClipboardError.publicationFailed }
+    }
+    @MainActor
+    func publishWorkflowResult(
+        _ result: WorkflowExecutionResult,
+        expectedGeneration: Int,
+        pasteTarget: NativeWorkflowPasteTarget? = nil
+    ) async throws -> NativeWorkflowPublication {
+        guard !stopping else { throw NativeWorkflowError.closed }
+        guard !workflowPublishing else { throw NativeWorkflowError.publicationFailed }
+        if result.output == .copy, board.changeCount != expectedGeneration {
+            throw NativeWorkflowError.clipboardChanged
+        }
+        workflowPublishing = true
+        defer { workflowPublishing = false }
+
+        let staged = try await NativeWorkflowResultMaterializer.stage(
+            result,
+            baseDirectory: NativeWorkflowSession.resultsDirectory(under: directory),
+            materializeText: result.output != .copy
+        )
+        do {
+            guard !stopping else { throw NativeWorkflowError.closed }
+            if result.output == .returnResult {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: false,
+                    textFile: staged.textFile
+                )
+            }
+            if board.changeCount != expectedGeneration {
+                if result.output == .paste {
+                    return NativeWorkflowPublication(files: staged.files.map(\.url), copied: false,
+                        paste: .unavailable(.clipboardChanged), textFile: staged.textFile)
+                }
+                throw NativeWorkflowError.clipboardChanged
+            }
+            guard result.output == .copy || result.output == .paste else {
+                throw NativeWorkflowError.publicationFailed
+            }
+            let preflightFailure = result.output == .paste
+                ? NativeWorkflowPasteController.preflight(pasteTarget)
+                : nil
+            if result.files.isEmpty {
+                board.prepareLocalContents()
+                guard board.setString(result.text, forType: .string) else {
+                    throw NativeWorkflowError.publicationFailed
+                }
+            } else {
+                var items: [NSPasteboardItem] = []
+                for file in staged.files {
+                    let item = NSPasteboardItem()
+                    if let type = file.imageType, let data = file.imageData {
+                        guard item.setData(data, forType: NSPasteboard.PasteboardType(type)) else {
+                            throw NativeWorkflowError.publicationFailed
+                        }
+                    }
+                    guard item.setString(file.url.absoluteString, forType: .fileURL) else {
+                        throw NativeWorkflowError.publicationFailed
+                    }
+                    items.append(item)
+                }
+                board.prepareLocalContents()
+                guard board.writeObjects(items) else {
+                    throw NativeWorkflowError.publicationFailed
+                }
+            }
+            let publishedGeneration = board.changeCount
+            guard result.output == .paste else {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    textFile: staged.textFile
+                )
+            }
+            if let preflightFailure {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    paste: .unavailable(preflightFailure),
+                    textFile: staged.textFile
+                )
+            }
+            guard let pasteTarget else {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    paste: .unavailable(.targetNotCaptured),
+                    textFile: staged.textFile
+                )
+            }
+            if let failure = NativeWorkflowPasteController.paste(
+                into: pasteTarget,
+                expectedChangeCount: publishedGeneration,
+                pasteboard: board
+            ) {
+                return NativeWorkflowPublication(
+                    files: staged.files.map(\.url),
+                    copied: true,
+                    paste: .unavailable(failure),
+                    textFile: staged.textFile
+                )
+            }
+            return NativeWorkflowPublication(
+                files: staged.files.map(\.url),
+                copied: true,
+                paste: .pasted(pasteTarget),
+                textFile: staged.textFile
+            )
+        } catch {
+            let publicationError = error
+            // Only delete staged results when a verified, bounded file URL
+            // read proves nothing on the pasteboard references them. Timeout,
+            // unknown reply or a generation change keeps the directory.
+            if let snapshot = try? await clipboardReader.readFileReferences(
+                name: board.name.rawValue
+            ), snapshot.generation == board.changeCount {
+                let exposed = snapshot.fileURLs
+                let stagedPaths = Set(
+                    staged.files.map { $0.url.standardizedFileURL.path.lowercased() }
+                )
+                let referencesStaged = exposed.contains {
+                    stagedPaths.contains($0.standardizedFileURL.path.lowercased())
+                }
+                if !referencesStaged {
+                    staged.remove()
+                }
+            }
+            throw publicationError
+        }
+    }
+    func close() async throws {
+        stopping = true
+        await finderPaste.stop()
+        await remoteClipboardPaste.stop()
+        // Quit can arrive before Keychain/SQLite opening has returned. Settle
+        // that owner before closing so it cannot publish a live session later.
+        await startupTask?.value
+        startupTask = nil
+        await preferencesWriter?.value
+        historyCaptureRequest?.task.cancel()
+        _ = try? await historyCaptureRequest?.task.value
+        historyCaptureRequest = nil
+        historyMaintenance?.cancel(); await historyMaintenance?.value; historyMaintenance = nil
+        automaticOCRRescanRequested = false
+        automaticOCRTask?.cancel(); await automaticOCRTask?.value; automaticOCRTask = nil
+        localClipboardRetryTask?.cancel(); await localClipboardRetryTask?.value; localClipboardRetryTask = nil
+        automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
+            onLocalClipboardChange = nil
+            updates.stop()
+            await lanWeb.shutdown()
+            await devices?.close()
+        do {
+            try publication?.materializeBeforeExit()
+            generationMonitor?.cancel()
+            generationMonitor = nil
+            // Materialized bytes no longer depend on a disk protection token.
+            if let currentProtection { try await session?.release(currentProtection); self.currentProtection = nil }
+            ownedGeneration = nil
+            for token in retiredProtections { try await session?.release(token) }
+            retiredProtections.removeAll()
+            // Automatic rules, Carbon hot keys and clipboard observation are
+            // stopped before the workflow session and history database close.
+            if let automation { await automation.shutdown() }
+            automation = nil
+            automationBridge = nil
+            automationContexts.removeAll()
+            automationContextOrder.removeAll()
+            automationWarnings.removeAll()
+            try await session?.close()
+            // File URLs already handed to pasteboard survive quit; their current
+            // durable protection is reconciled on the next app startup.
+            await transfers?.close(); transfers = nil
+            await preferencesStore.close()
+            await workflows?.close(); workflows = nil
+            await clipboardReader.close()
+            workflowReady = false
+            manualWorkflowRunActive = false
+            session = nil
+            keepAwake.select(.off)
+            isReady = false
+        } catch {
+            stopping = false
+            finderPaste.resumeAfterCancelledQuit()
+            remoteClipboardPaste.resumeAfterCancelledQuit()
+            // Device resources have already closed. A cancelled quit may open
+            // a fresh Devices model instead of reusing its terminal owner.
+            devices = nil
+            recordFailure(error)
+            if isReady { monitorOwnership() }
+            throw error
+        }
+    }
+    func diagnostics(error: String?) async -> String {
+        let stats = try? await session?.statistics()
+        let attempts = await session?.ocrWorkerAttempts() ?? []
+        let workerDiagnostics = (try? JSONEncoder().encode(Array(attempts.suffix(6)))).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let captures = await session?.clipboardWorkerAttempts() ?? []
+        let captureDiagnostics = (try? JSONEncoder().encode(Array(captures.suffix(6)))).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        return "\(NativeAppIdentity.displayName)\nbundle=\(NativeAppIdentity.currentBundleID)\nOS=\(ProcessInfo.processInfo.operatingSystemVersionString)\nentries=\(stats?.entries ?? 0)\nlocal_payload_bytes=\(stats?.localBytes ?? 0)\nerror=\(error ?? "none")\ndetail=\(diagnosticError ?? "none")\nocr_attempts=\(workerDiagnostics)\nclipboard_attempts=\(captureDiagnostics)\n"
+    }
+    var automationController: NativeWorkflowAutomationController? { automation }
+    var isStopping: Bool { stopping }
+
+    func rememberAutomationRun(
+        runID: UUID,
+        generation: Int,
+        pasteTarget: NativeWorkflowPasteTarget?
+    ) {
+        if automationContexts[runID] == nil {
+            automationContextOrder.append(runID)
+        }
+        automationContexts[runID] = AutomationRunContext(
+            generation: generation,
+            pasteTarget: pasteTarget
+        )
+        while automationContextOrder.count > 64 {
+            automationContexts.removeValue(forKey: automationContextOrder.removeFirst())
+        }
+    }
+
+    func automationContext(for runID: UUID) -> AutomationRunContext? {
+        automationContexts[runID]
+    }
+
+    func finishAutomationRun(_ runID: UUID) {
+        automationContexts.removeValue(forKey: runID)
+        automationContextOrder.removeAll { $0 == runID }
+    }
+
+    func updateAutomationRun(runID: UUID, generation: Int) {
+        guard let context = automationContexts[runID] else { return }
+        automationContexts[runID] = AutomationRunContext(
+            generation: generation,
+            pasteTarget: context.pasteTarget
+        )
+    }
+
+    func enqueueAutomationWarning(_ message: String) {
+        automationWarnings.append(message)
+        while automationWarnings.count > 32 {
+            automationWarnings.removeFirst()
+        }
+    }
+
+    func takeAutomationWarnings() -> [String] {
+        defer { automationWarnings.removeAll() }
+        return automationWarnings
+    }
+
+    /// A person-initiated run takes ownership of the single run slot. An
+    /// automatic run is cancelled explicitly so it can never look like the
+    /// manual run cancelled itself.
+    func beginManualWorkflowRun() async -> Bool {
+        guard !stopping, !manualWorkflowRunActive else { return false }
+        manualWorkflowRunActive = true
+        if let automation { await automation.cancelActive() }
+        guard !stopping else { manualWorkflowRunActive = false; return false }
+        return true
+    }
+
+    func endManualWorkflowRun() {
+        manualWorkflowRunActive = false
+    }
+
+    func recordFailure(_ error: any Error) { diagnosticError = String(String(describing: error).prefix(4096)) }
+    private func observeLocalClipboard(_ generation: Int) {
+        guard observedClipboardGeneration != generation else { return }
+        let initial = observedClipboardGeneration == nil
+        observedClipboardGeneration = generation
+        localClipboardRetryTask?.cancel()
+        localClipboardRetryTask = nil
+        localClipboardRetryAttempt = 0
+        guard !initial, !stopping else { return }
+        guard generation != ownedGeneration, generation != fileGeneration,
+              !finderPaste.ownsClipboard, !remoteClipboardPaste.ownsClipboard,
+              automaticHistory || automaticClipboardSyncActive else { return }
+        let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) { return }
+        dispatchObservedClipboard(ObservedClipboard(generation: generation, bundleID: bundleID, retryAttempt: 0))
+    }
+
+    private func scheduleObservedClipboardRetry(_ observation: ObservedClipboard) {
+        let delaysMilliseconds = [80, 200, 450]
+        guard !stopping,
+              observation.generation == observedClipboardGeneration,
+              board.changeCount == observation.generation,
+              observation.retryAttempt < delaysMilliseconds.count,
+              observation.retryAttempt >= localClipboardRetryAttempt else { return }
+        let nextAttempt = observation.retryAttempt + 1
+        localClipboardRetryAttempt = nextAttempt
+        localClipboardRetryTask?.cancel()
+        let delay = delaysMilliseconds[observation.retryAttempt]
+        localClipboardRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            guard let self, !self.stopping, !Task.isCancelled,
+                  self.observedClipboardGeneration == observation.generation,
+                  self.board.changeCount == observation.generation,
+                  observation.generation != self.ownedGeneration,
+                  observation.generation != self.fileGeneration,
+                  !self.finderPaste.ownsClipboard,
+                  !self.remoteClipboardPaste.ownsClipboard,
+                  self.automaticHistory || self.automaticClipboardSyncActive else { return }
+            self.dispatchObservedClipboard(
+                ObservedClipboard(
+                    generation: observation.generation,
+                    bundleID: observation.bundleID,
+                    retryAttempt: nextAttempt
+                )
+            )
+        }
+    }
+
+    private func dispatchObservedClipboard(_ observation: ObservedClipboard) {
+        onLocalClipboardChange?(observation)
+        guard automaticHistory else { return }
+        pendingHistoryInput = observation
+        guard automaticCaptureTask == nil else { return }
+        automaticCaptureTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.automaticCaptureTask = nil }
+            while let input = self.pendingHistoryInput, !self.stopping, self.automaticHistory, !Task.isCancelled {
+                self.pendingHistoryInput = nil
+                guard self.board.changeCount == input.generation else { continue }
+                do {
+                    _ = try await self.capture(input)
+                    self.historyChanged()
+                } catch {
+                    if ![.empty,.sensitive,.ownPublication,.multipleItems,.fileTransferRequired,.unsupported,.changedDuringRead].contains(error as? ClipboardCaptureError ?? .tooLarge) { self.recordFailure(error) }
+                    await self.showHistoryCapacityFailure(error)
+                }
+            }
+        }
+    }
+    private var automaticClipboardSyncActive: Bool {
+        clipboardSyncDeviceCount > 0
+    }
+
+    private var needsClipboardMonitor: Bool {
+        !stopping && (automaticHistory || automaticClipboardSyncActive || fileGeneration != nil || ownedGeneration != nil
+                      || finderPaste.summary != nil || remoteClipboardPaste.ownsClipboard || remoteClipboardPaste.active
+                      || !retiredFiles.isEmpty || !retiredProtections.isEmpty)
+    }
+
+    private func showHistoryCapacityFailure(_ error: any Error) async {
+        let failure = error as NSError
+        let quota = error as? HistoryError == .protectedCapacity
+        let diskFull = (failure.domain == NSPOSIXErrorDomain && failure.code == Int(ENOSPC))
+            || (failure.domain == NSCocoaErrorDomain && failure.code == CocoaError.fileWriteOutOfSpace.rawValue)
+        guard quota || diskFull else { return }
+        let reason = diskFull ? "磁盘空间不足，最近复制的内容未保存。" : "剪贴板历史已达到条数或空间上限，最近复制的内容未保存。"
+        historyCaptureNotice = reason
+        let stats = try? await session?.statistics()
+        guard !stopping, historyCaptureNotice == reason else { return }
+        let size = stats.map { "当前 \($0.entries.formatted()) 条，已用 \(ByteCountFormatter.string(fromByteCount: Int64($0.physicalBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64($0.diskBudgetBytes), countStyle: .file))。" }
+        historyCaptureNotice = reason + (size ?? "")
+    }
+
+    func monitorOwnership() {
+        guard needsClipboardMonitor else { return }
+        guard generationMonitor == nil else { return }
+        observedClipboardGeneration = board.changeCount
+        generationMonitor = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.generationMonitor = nil } }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self, self.needsClipboardMonitor else { return }
+                let currentGeneration = self.board.changeCount
+                self.observeLocalClipboard(currentGeneration)
+                self.finderPaste.refresh()
+                self.remoteClipboardPaste.refresh()
+                if let generation = self.fileGeneration, currentGeneration != generation {
+                    if let reference = self.fileReference { self.retiredFiles.insert(reference) }
+                    self.fileReference = nil; self.fileGeneration = nil
+                }
+                if let generation = self.ownedGeneration, currentGeneration != generation {
+                    _ = self.publication?.checkOwnership()
+                    self.publication = nil
+                    self.publishedHistoryID = nil
+                    self.ownedGeneration = nil
+                    if let token = self.currentProtection {
+                        self.currentProtection = nil
+                        self.retiredProtections.insert(token)
+                    }
+                }
+                for reference in self.retiredFiles {
+                    do {
+                        try await self.transfers?.receiver.releaseMaterialization(transferID: reference.transferID, protection: reference.token)
+                        self.retiredFiles.remove(reference)
+                    } catch { }
+                }
+                for token in self.retiredProtections {
+                    do { try await self.session?.release(token); self.retiredProtections.remove(token) } catch { }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+final class HistoryModel: ObservableObject {
+    @Published var query = ""
+    @Published var favorites = false
+    @Published var kind: HistoryKind?
+    @Published var kindCounts: HistoryKindCounts?
+    @Published var lists: [HistoryList] = []
+    @Published var listID: String?
+    @Published var rows: [HistoryEntry] = []
+    @Published var selection: UUID?
+    @Published var detail: HistoryDetail?
+    @Published var thumbnail: NSImage?
+    @Published var loading = false
+    @Published var loadingDetail = false
+    @Published var fetchingRemote = false
+    @Published var actionBusy = false
+    @Published var recognizingText = false
+    @Published var error: String?
+    @Published var confirmation: String?
+    let runtime: AppRuntime
+    private var searchGeneration = 0
+    private var detailGeneration = 0
+    private var pendingSelection: UUID?
+    private let pageSize = 100
+    private var pagination = HistoryPagination()
+    var currentSearch: HistoryPagination.Query {
+        HistoryPagination.Query(text: query, favorites: favorites, kind: kind, listID: listID)
+    }
+    private var loadedSearch: HistoryPagination.Query?
+    private var loadedRevision: Int?
+    private var loadedPages = 0
+    private var noticeTask: Task<Void, Never>?
+    private var released = false
+    var selected: HistoryEntry? { rows.first { $0.id == selection } }
+    var nextPage: HistoryPagination.Request? {
+        guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return nil }
+        return pagination.next
+    }
+
+    init(runtime: AppRuntime) { self.runtime = runtime }
+
+    func refresh(select: UUID? = nil) async {
+        guard !released, let session = runtime.session else { return }
+        if let select { pendingSelection = select }
+        searchGeneration += 1
+        let generation = searchGeneration
+        let search = currentSearch
+        let revision = runtime.historyRevision
+        let sameSearch = search == loadedSearch
+        let pages = sameSearch ? max(1, loadedPages) : 1
+        let previousSelection = sameSearch ? selection : nil
+        pagination.reset()
+        loading = true
+        defer { if generation == searchGeneration { loading = false } }
+        do {
+            let collections = try await session.lists()
+            try Task.checkCancellation()
+            guard generation == searchGeneration else { return }
+            lists = collections
+            if let listID = search.listID, !collections.contains(where: { $0.id == listID }) {
+                self.listID = nil
+                await refresh()
+                return
+            }
+            let counts = try await session.kindCounts()
+            try Task.checkCancellation()
+            guard generation == searchGeneration else { return }
+            kindCounts = counts
+            var fetched: [HistoryEntry] = []
+            var nextOffset: Int? = 0
+            var pageCount = 0
+            while let offset = nextOffset, pageCount < pages + 1 {
+                let keepSelection = previousSelection.map { id in rows.contains { $0.id == id } && !fetched.contains { $0.id == id } } ?? false
+                guard pageCount < pages || keepSelection else { break }
+                let page = try await search.page(in: session, size: pageSize, offset: offset)
+                guard generation == searchGeneration, search == currentSearch, revision == runtime.historyRevision else { return }
+                fetched += page.rows
+                nextOffset = page.nextOffset
+                pageCount += 1
+            }
+            var unique = Set<UUID>()
+            loadedSearch = search
+            loadedRevision = revision
+            loadedPages = pageCount
+            pagination.publish(nextOffset: nextOffset, generation: generation)
+            rows = fetched.filter { unique.insert($0.id).inserted }
+            if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
+            else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            pendingSelection = nil
+        } catch is CancellationError { }
+        catch { if generation == searchGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }
+    }
+
+    func loadNextPage(_ request: HistoryPagination.Request) async {
+        guard !released, let session = runtime.session, request == nextPage,
+              pagination.beginAppend(request) else { return }
+        let generation = searchGeneration
+        let search = currentSearch
+        let revision = runtime.historyRevision
+        loading = true
+        defer {
+            pagination.cancelAppend(request)
+            if generation == searchGeneration { loading = false }
+        }
+        do {
+            let page = try await search.page(in: session, size: pageSize, offset: request.offset)
+            guard request == nextPage, let updated = pagination.append(page, for: request, to: rows) else { return }
+            loadedPages += 1
+            rows = updated
+        } catch is CancellationError {
+        } catch {
+            guard generation == searchGeneration, search == currentSearch, revision == runtime.historyRevision else { return }
+            runtime.recordFailure(error)
+            self.error = HistoryPresentation.recovery(error)
+        }
+    }
+
+    func loadDetail(force: Bool = false) async {
+        // A selection .task can arrive after an explicit load has completed.
+        // Keep a current immutable detail instead of clearing/re-reading it.
+        if !force, let selection, detail?.historyID == selection { return }
+        detailGeneration += 1
+        let generation = detailGeneration
+        // A forced reload of the current entry must keep the rendered preview
+        // until the replacement arrives; only a selection change starts blank.
+        if detail?.historyID != selection {
+            detail = nil
+            thumbnail = nil
+        }
+        guard let selection, let session = runtime.session else { loadingDetail = false; fetchingRemote = false; return }
+        loadingDetail = true
+        fetchingRemote = false
+        defer {
+            if generation == detailGeneration {
+                loadingDetail = false
+                fetchingRemote = false
+            }
+        }
+        do {
+            let loaded = try await session.detail(selection)
+            try Task.checkCancellation()
+            guard generation == detailGeneration, self.selection == selection else { return }
+            detail = loaded
+            thumbnail = loaded.thumbnail.flatMap(NSImage.init(data:))
+        } catch is CancellationError { }
+        catch let historyError as HistoryError where historyError == .referenceOnly || historyError == .missingBlob {
+            guard generation == detailGeneration, self.selection == selection else { return }
+            let devices = runtime.devices
+            let shouldFetch = force || devices?.canFetchClipboard(historyID: selection) == true
+            if shouldFetch, let devices {
+                fetchingRemote = true
+                let fetched = await devices.fetchClipboard(historyID: selection)
+                guard !Task.isCancelled, generation == detailGeneration, self.selection == selection else { return }
+                fetchingRemote = false
+                switch fetched {
+                case true?:
+                    do {
+                        let loaded = try await session.detail(selection)
+                        try Task.checkCancellation()
+                        guard generation == detailGeneration, self.selection == selection else { return }
+                        detail = loaded
+                        thumbnail = loaded.thumbnail.flatMap(NSImage.init(data:))
+                        error = nil
+                        runtime.historyChanged()
+                        await refresh()
+                    } catch is CancellationError { }
+                    catch {
+                        if generation == detailGeneration {
+                            runtime.recordFailure(error)
+                            self.error = HistoryPresentation.recovery(error)
+                        }
+                    }
+                case false?:
+                    runtime.recordFailure(historyError)
+                    error = "来源设备未能提供内容，可能已过期。请在对端重新复制。"
+                case nil:
+                    if force {
+                        runtime.recordFailure(historyError)
+                        error = "内容尚未保存在本机。来源设备未连接或引用已失效，请在对端重新复制。"
+                    }
+                }
+            }
+        }
+        catch { if generation == detailGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }
+    }
+
+    func downloadSelected() async {
+        error = nil
+        await loadDetail(force: true)
+    }
+
+    func capture() async {
+        await action {
+            let id = try await self.runtime.capture()
+            self.query = ""
+            self.favorites = false
+            self.kind = nil
+            self.listID = nil
+            await self.refresh(select: id)
+            self.showNotice("已记录")
+        }
+    }
+    func copy() async {
+        guard let targetID = selection else { return }
+        error = nil
+        do {
+            try await runtime.copy(targetID)
+            showNotice("已复制")
+        } catch let historyError as HistoryError where historyError == .referenceOnly || historyError == .missingBlob {
+            guard let devices = runtime.devices else {
+                runtime.recordFailure(historyError)
+                error = HistoryPresentation.recovery(historyError)
+                return
+            }
+            fetchingRemote = true
+            defer { fetchingRemote = false }
+            let fetched = await devices.fetchClipboard(historyID: targetID)
+            guard !Task.isCancelled else { return }
+            switch fetched {
+            case true?:
+                runtime.historyChanged()
+                do {
+                    try await runtime.copy(targetID)
+                    await refresh()
+                    await loadDetail(force: false)
+                    showNotice("已下载并复制")
+                } catch is CancellationError {
+                } catch AppActionError.clipboardChanged {
+                } catch {
+                    runtime.recordFailure(error)
+                    self.error = HistoryPresentation.recovery(error)
+                }
+            case false?:
+                runtime.recordFailure(historyError)
+                error = "来源设备未能提供内容，可能已过期。请在对端重新复制。"
+            case nil:
+                runtime.recordFailure(historyError)
+                error = HistoryPresentation.recovery(historyError)
+            }
+        } catch is CancellationError {
+        } catch AppActionError.clipboardChanged {
+        } catch {
+            runtime.recordFailure(error)
+            self.error = HistoryPresentation.recovery(error)
+        }
+    }
+    func remove(_ id: UUID) async {
+        guard let session = runtime.session else { return }
+        await action {
+            try await session.remove(id)
+            if self.selection == id {
+                self.detailGeneration += 1
+                self.detail = nil
+                self.thumbnail = nil
+                self.loadingDetail = false
+                self.selection = nil
+            }
+            self.runtime.historyChanged()
+            await self.refresh()
+            self.showNotice("已删除历史记录")
+        }
+    }
+    func favorite(_ mode: HistoryFavorite) async {
+        guard let selection, let session = runtime.session else { return }
+        await action { try await session.favorite(selection, mode: mode); await self.refresh() }
+    }
+    func recognizeText() async {
+        guard let selection, let session = runtime.session else { return }
+        await action {
+            self.recognizingText = true
+            defer { self.recognizingText = false }
+            _ = try await session.recognizeText(selection)
+            guard !self.released else { return }
+            // Recognition can take seconds. Refresh titles/index without taking
+            // selection back from a user who has already moved to another row.
+            await self.refresh()
+            if self.selection == selection { await self.loadDetail(force: true) }
+            self.showNotice("识别完成")
+        }
+    }
+    func copyRecognizedText() async {
+        guard detail?.historyID == selection, let recognized = detail?.recognized, !recognized.text.isEmpty else { return }
+        await action { try self.runtime.copyRecognizedText(recognized.text); self.showNotice("已复制图片文字") }
+    }
+    func releaseViews() {
+        released = true
+        searchGeneration += 1
+        pagination.reset()
+        detailGeneration += 1
+        noticeTask?.cancel()
+        detail = nil
+        thumbnail = nil
+        rows = []
+    }
+    private func action(_ work: () async throws -> Void) async {
+        guard !actionBusy else { return }
+        actionBusy = true
+        error = nil
+        defer { actionBusy = false }
+        do { try await work() }
+        catch is CancellationError { }
+        catch let policy as AppHistoryPolicyError { error = policy.localizedDescription }
+        catch AppActionError.clipboardChanged { error = "准备内容时剪贴板发生变化，未覆盖新复制。请再按一次复制。" }
+        catch { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) }
+    }
+    private func showNotice(_ message: String) {
+        noticeTask?.cancel()
+        confirmation = message
+        noticeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            self?.confirmation = nil
+        }
+    }
+}

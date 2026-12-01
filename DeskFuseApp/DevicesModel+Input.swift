@@ -1,0 +1,1307 @@
+import AppKit
+import ApplicationServices
+import Combine
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+
+extension DevicesModel {
+    static let screenLayoutChangedMessage = "屏幕布局已变化，已回到本机。请重新选择要控制的屏幕。"
+    func controlSourceChanged(_ session: DevicesPeerSession, source: NativeInputController) {
+        guard controlSession === session, session.inputSource === source else { return }
+        inputPhase = source.phase
+        switch source.phase {
+        case .releasing, .idle, .closed:
+            mouseHardware.stopInputDiversion()
+        case .requesting, .granted, .controlling:
+            break
+        }
+        switch source.phase {
+        case .requesting: inputStatus = "正在请求对端允许控制…"
+        case .granted: inputStatus = "对端已授予控制，正在准备本机捕获…"
+        case .releasing: inputStatus = "已停止捕获，正在等待对端释放确认"
+        case .idle:
+            if source.denial == nil { inputStatus = "已返回本机" }
+            completeBoundaryReturn()
+            boundaryCooldown = NativePairingClock.milliseconds + 750
+        case .closed: inputStatus = "控制已停止"
+        case .controlling: break
+        }
+        if let deadline = source.captureDeadline {
+            inputCapture?.buffer.updateDeadline(deadline, now: NativePairingClock.milliseconds)
+        } else if source.phase != .requesting, source.phase != .granted {
+            // While the lease is pending, capture runs ahead on its own short deadline.
+            inputCapture?.stop()
+        }
+        if let failure = source.failure {
+            diagnosticError = failure
+            inputError = failure == InputControllerError.expired.rawValue
+                ? Self.inputFailureMessage(InputControllerError.expired)
+                : "键鼠控制已停止。请检查连接和对端授权后重试。"
+        } else if let denied = source.denial {
+            inputError = Self.denialMessage(denied)
+        } else if source.revocation == .secureInput {
+            inputError = "对端因安全输入结束了本次控制，设备仍已连接。请更新被控端的 DeskFuse，或在关闭密码框后重新开始控制。"
+        } else if source.revocation == .permissionRevoked {
+            inputError = "对端已停止键鼠控制，请恢复对端的辅助功能/输入监控授权后重新开始控制。"
+        }
+        if (source.phase == .idle || source.phase == .closed), !startingInput, !switchingInput {
+            controlSession = nil
+            inputCapture?.stop(); inputCapture = nil
+            if inputStackOwner == .control(session.id) { inputStackOwner = nil }
+            Task { await releaseInputStackIfIdle() }
+            tickInputEnvironment()
+        }
+    }
+
+    func persistLegacyScreenLayout(_ session: DevicesPeerSession) {
+        guard !restoringScreenLayout, !inputLocalDisplayID.isEmpty, !session.inputRemoteDisplayID.isEmpty else { return }
+        runtime?.saveScreenLayout(
+            peer: session.peer.deviceID,
+            layout: PeerScreenLayout(
+                localDisplayID: inputLocalDisplayID,
+                remoteDisplayID: session.inputRemoteDisplayID,
+                side: session.remoteScreenSide
+            )
+        )
+        if !inputControlling, !startingInput, activeLayoutDisplay == nil, activeBoundary == nil {
+            loadScreenLayout()
+        }
+    }
+
+    var arbitraryLayoutStore: ScreenLayoutStore {
+        arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+    }
+
+    func arbitraryLayoutStore(for wifiSSID: String?) -> ScreenLayoutStore {
+        NativeScreenLayout.store(
+            directory: directory.appendingPathComponent("ScreenLayouts", isDirectory: true),
+            wifiSSID: wifiSSID
+        )
+    }
+
+    func initializeInputEnvironment(localDevice: DeviceID) {
+        let prefs = runtime?.preferences ?? NativePreferences()
+        var engine = InputEnvironmentEngine(
+            localDevice: localDevice.fingerprint,
+            localControllerEnabled: prefs.inputControllerEnabled,
+            localClaimedAtMs: prefs.inputControllerClaimedAtMs,
+            rules: prefs.inputWifiControllerRules
+        )
+        let observer = wifiEnvironmentObserver ?? NativeWifiEnvironmentObserver()
+        wifiEnvironmentObserver = observer
+        wifiPermissionState = observer.permissionState
+        engine.observeLocalSSID(observer.observedSSID)
+        inputEnvironmentEngine = engine
+
+        observer.onUpdate = { [weak self] ssid, permission in
+            guard let self, !self.stopping else { return }
+            self.wifiPermissionState = permission
+            self.inputEnvironmentEngine?.observeLocalSSID(ssid)
+            self.tickInputEnvironment(broadcastNow: true)
+        }
+        observer.start()
+
+        inputEnvironmentTickTask?.cancel()
+        inputEnvironmentTickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, !self.stopping, !Task.isCancelled else { return }
+                self.tickInputEnvironment(broadcastNow: false)
+            }
+        }
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    func sendCurrentInputEnvironment(to session: DevicesPeerSession) {
+        guard session.mainActive, session.inputEnvironmentAvailable,
+              let message = inputEnvironmentEngine?.presenceMessage() else { return }
+        session.sendInputEnvironment(message)
+    }
+
+    func receiveInputEnvironment(_ message: InputLeaseWireMessage, from session: DevicesPeerSession) {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        let trusted = Set(peers.map(\.deviceID.fingerprint))
+        let peerFP = session.peer.deviceID.fingerprint
+        let nowMs = NativePairingClock.milliseconds
+        let wallMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
+        switch message {
+        case let .controllerPresence(isController, ssid, preferred, claimedAtMs, receiverPaused):
+            engine.receivePresence(
+                from: peerFP,
+                isController: isController,
+                ssid: ssid,
+                preferred: preferred,
+                claimedAtMs: claimedAtMs,
+                receiverPaused: receiverPaused,
+                nowMs: nowMs,
+                trustedPeers: trusted
+            )
+            inputEnvironmentEngine = engine
+            tickInputEnvironment(broadcastNow: false)
+        case let .controllerSelection(controller, ssid, remember):
+            engine.receiveSelection(
+                from: peerFP,
+                controller: controller,
+                ssid: ssid,
+                remember: remember,
+                trustedPeers: trusted,
+                wallClockMs: wallMs
+            )
+            inputEnvironmentEngine = engine
+            tickInputEnvironment(broadcastNow: true)
+        case let .forgetControllerEnvironment(ssid):
+            engine.receiveForgetEnvironment(from: peerFP, ssid: ssid, trustedPeers: trusted)
+            inputEnvironmentEngine = engine
+            tickInputEnvironment(broadcastNow: true)
+        default:
+            break
+        }
+    }
+
+    func enableAsInputController() {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        userPausedCrossing = false
+        inputError = nil
+        // Immediately drop any incoming control before taking over as controller.
+        if let owner = receiveOwner {
+            owner.revokeInputTarget()
+            releaseReceiveOwner(owner)
+        }
+        for session in sessions where session.inputReceiving {
+            try? session.setInputTargetAllowed(false)
+        }
+        let trusted = Set(peers.map(\.deviceID.fingerprint))
+        let connected = Set(sessions.filter(\.mainActive).map(\.peer.deviceID.fingerprint))
+        let nowMs = NativePairingClock.milliseconds
+        let wallMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
+        let outgoing = engine.enableLocalController(
+            wallClockMs: wallMs,
+            nowMs: nowMs,
+            trustedPeers: trusted,
+            connectedPeers: connected,
+            activeIncomingPeer: nil,
+            isActivelyControlling: inputControlling
+        )
+        inputEnvironmentEngine = engine
+        for message in outgoing {
+            broadcastInputEnvironment(message)
+        }
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    func stopAsInputController() {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        userPausedCrossing = false
+        inputError = nil
+        if screenCrossing || controlSession != nil || activeBoundary != nil || activeLayoutDisplay != nil {
+            setScreenCrossing(false)
+        }
+        let trusted = Set(peers.map(\.deviceID.fingerprint))
+        let connected = Set(sessions.filter(\.mainActive).map(\.peer.deviceID.fingerprint))
+        let nowMs = NativePairingClock.milliseconds
+        let outgoing = engine.stopLocalController(
+            nowMs: nowMs,
+            trustedPeers: trusted,
+            connectedPeers: connected,
+            activeIncomingPeer: receiveOwner?.peer.deviceID.fingerprint,
+            isActivelyControlling: false
+        )
+        inputEnvironmentEngine = engine
+        for message in outgoing {
+            broadcastInputEnvironment(message)
+        }
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    func closeIncomingInputControl() {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        inputError = nil
+        let activeController = receiveOwner?.peer.deviceID.fingerprint ?? inputEnvironment?.controlledByPeer
+        for session in sessions where session.inputReceiving {
+            try? session.setInputTargetAllowed(false)
+        }
+        if let owner = receiveOwner {
+            owner.revokeInputTarget()
+            releaseReceiveOwner(owner)
+        }
+        let presence = engine.closeIncomingControl(currentController: activeController)
+        inputEnvironmentEngine = engine
+        broadcastInputEnvironment(presence)
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    func resumeIncomingInputControl() {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        inputError = nil
+        let presence = engine.resumeIncomingControl()
+        inputEnvironmentEngine = engine
+        broadcastInputEnvironment(presence)
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    func forgetWifiControllerRule(ssid: String) {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        if let message = engine.forgetRule(ssid: ssid) {
+            inputEnvironmentEngine = engine
+            broadcastInputEnvironment(message)
+            tickInputEnvironment(broadcastNow: true)
+        }
+    }
+
+    func authorizeWifiPermission() {
+        let observer = wifiEnvironmentObserver ?? NativeWifiEnvironmentObserver()
+        wifiEnvironmentObserver = observer
+        if !observer.authorize() {
+            inputError = "无法打开定位服务设置，请在系统设置 → 隐私与安全性 → 定位服务中为 DeskFuse 授权。"
+        }
+        wifiPermissionState = observer.permissionState
+    }
+
+    private func broadcastInputEnvironment(_ message: InputLeaseWireMessage) {
+        for session in sessions where session.mainActive && session.inputEnvironmentAvailable {
+            session.sendInputEnvironment(message)
+        }
+    }
+
+    func tickInputEnvironment(broadcastNow: Bool = false) {
+        guard !stopping, var engine = inputEnvironmentEngine else { return }
+        let nowMs = NativePairingClock.milliseconds
+        let trusted = Set(peers.map(\.deviceID.fingerprint))
+        let connected = Set(sessions.filter(\.mainActive).map(\.peer.deviceID.fingerprint))
+        let activeIncoming = receiveOwner?.peer.deviceID.fingerprint
+        let controlling = inputControlling
+
+        let previousCanConfigure = inputEnvironment?.canConfigureLayout ?? false
+        let previousEffectiveSSID = inputEnvironment?.effectiveSSID
+
+        engine.tick(
+            nowMs: nowMs,
+            trustedPeers: trusted,
+            connectedPeers: connected,
+            activeIncomingPeer: activeIncoming,
+            isActivelyControlling: controlling
+        )
+        let shouldReloadLayout = engine.consumeLayoutPending(
+            activeIncomingPeer: activeIncoming,
+            connectedPeers: connected,
+            isActivelyControlling: controlling
+        )
+        let next = engine.snapshot(activeIncomingPeer: activeIncoming, connectedPeers: connected)
+
+        if engine.consumePreferencesDirty(), let runtime {
+            var prefs = runtime.preferences
+            let changed = prefs.inputControllerEnabled != engine.localControllerEnabled
+                || prefs.inputControllerClaimedAtMs != engine.localClaimedAtMs
+                || prefs.inputWifiControllerRules != engine.rules
+            if changed {
+                prefs.inputControllerEnabled = engine.localControllerEnabled
+                prefs.inputControllerClaimedAtMs = engine.localClaimedAtMs
+                prefs.inputWifiControllerRules = engine.rules
+                runtime.updatePreferences(prefs)
+            }
+        }
+        inputEnvironmentEngine = engine
+
+        if inputEnvironment != next {
+            inputEnvironment = next
+        }
+
+        // Enforce strict controller vs controlled separation.
+        if next.canConfigureLayout {
+            for session in sessions where session.inputReceiving {
+                try? session.setInputTargetAllowed(false)
+            }
+            if let owner = receiveOwner {
+                owner.revokeInputTarget()
+                releaseReceiveOwner(owner)
+            }
+            if shouldReloadLayout || !previousCanConfigure || previousEffectiveSSID != next.effectiveSSID {
+                loadScreenLayout()
+            }
+            autoEnableCrossingIfReady()
+        } else {
+            userPausedCrossing = false
+            if screenCrossing || controlSession != nil || activeBoundary != nil || activeLayoutDisplay != nil {
+                setScreenCrossing(false)
+            }
+            if let layoutController {
+                layoutController.close()
+                self.layoutController = nil
+            }
+            for session in sessions where session.mainActive {
+                let allow = shouldAllowIncomingInput(from: session, roleState: next.roleState)
+                if session.inputReceiving != allow {
+                    try? session.setInputTargetAllowed(allow)
+                }
+            }
+        }
+
+        if broadcastNow || nowMs >= lastInputEnvironmentBroadcastMs + 2_000 || lastInputEnvironmentBroadcastMs == 0 {
+            lastInputEnvironmentBroadcastMs = nowMs
+            broadcastInputEnvironment(engine.presenceMessage())
+        }
+    }
+
+    func loadScreenLayout(present: Bool = false) {
+        layoutLoad?.cancel()
+        guard identity != nil, !inputLocalDisplays.isEmpty else { return }
+        if present, !canConfigureInputLayout { return }
+        let effectiveSSID = inputEnvironment?.effectiveSSID
+        let store = arbitraryLayoutStore(for: effectiveSSID)
+        let fallbackStore = effectiveSSID != nil ? arbitraryLayoutStore(for: nil) : nil
+        let localDisplays = inputLocalDisplays
+        let preferred = primaryScreenSession
+        let includedPeerSet = Set(includedScreenPeers.map(\.deviceID.fingerprint))
+        var layoutPeers: [ScreenLayoutPeerDisplays] = []
+        for session in onlineIncludedScreenSessions where !session.inputRemoteDisplays.isEmpty {
+            if let peer = try? ScreenLayoutPeerDisplays(device: session.peer.deviceID, displays: session.inputRemoteDisplays) {
+                layoutPeers.append(peer)
+            }
+        }
+        if let preferred, let index = layoutPeers.firstIndex(where: { $0.device.fingerprint == preferred.peer.deviceID.fingerprint }) {
+            layoutPeers.insert(layoutPeers.remove(at: index), at: 0)
+        }
+        var deviceNames: [String: String] = [:]
+        if let identity { deviceNames[identity.deviceID.fingerprint] = "本机" }
+        for peer in self.peers { deviceNames[peer.deviceID.fingerprint] = peer.name }
+        for session in sessions where session.mainActive {
+            deviceNames[session.peer.deviceID.fingerprint] = session.peer.name
+        }
+        layoutLoad = Task { [weak self] in
+            do {
+                let wifiSaved = try await store.load()
+                let rawSaved: ScreenLayout?
+                if let wifiSaved {
+                    rawSaved = wifiSaved
+                } else if let fallbackStore {
+                    rawSaved = try? await fallbackStore.load()
+                } else {
+                    rawSaved = nil
+                }
+                let saved = rawSaved.flatMap { try? $0.filteringPeers(includedPeerSet) }
+                guard !Task.isCancelled, let self, let identity = self.identity else { return }
+                let layout = try NativeScreenLayout.compose(
+                    localDevice: identity.deviceID,
+                    localDisplays: localDisplays,
+                    peers: layoutPeers,
+                    saved: saved,
+                    preferredSide: preferred?.remoteScreenSide
+                )
+                self.routingLayout = layout
+                self.usesArbitraryScreenLayout = saved != nil
+                if let saved {
+                    self.lastSyncedLayoutRevision = max(self.lastSyncedLayoutRevision, saved.revision)
+                }
+                let unavailable = self.unavailableLayoutDisplays(layout)
+                if present, self.canConfigureInputLayout {
+                    self.setScreenCrossing(false)
+                    let controller = ScreenLayoutWindowController(
+                        store: store,
+                        layout: layout,
+                        unavailable: unavailable,
+                        deviceNames: deviceNames
+                    )
+                    controller.model.didSave = { [weak self, weak controller] saved in
+                        guard let self, self.canConfigureInputLayout else { return }
+                        self.routingLayout = saved
+                        self.usesArbitraryScreenLayout = true
+                        self.activeLayoutDisplay = nil
+                        self.boundaryPoint = nil
+                        controller?.model.setUnavailable(self.unavailableLayoutDisplays(saved))
+                        self.broadcastScreenLayout(saved)
+                    }
+                    self.layoutController?.close()
+                    self.layoutController = controller
+                    controller.present()
+                } else if let controller = self.layoutController {
+                    controller.model.setUnavailable(unavailable)
+                }
+                if !present {
+                    self.autoEnableCrossingIfReady()
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.routingLayout = nil
+                self.setScreenCrossing(false)
+                self.inputError = NativeScreenLayout.message(for: error)
+            }
+        }
+    }
+
+    func unavailableLayoutDisplays(_ layout: ScreenLayout) -> Set<ScreenLayoutDisplayKey> {
+        guard let identity else { return Set(layout.displays.map(\.key)) }
+        var available = Set<ScreenLayoutDisplayKey>()
+        for display in inputLocalDisplays {
+            if let key = try? ScreenLayoutDisplayKey(device: identity.deviceID, displayID: display.id) {
+                available.insert(key)
+            }
+        }
+        for session in onlineIncludedScreenSessions {
+            for display in session.inputRemoteDisplays {
+                if let key = try? ScreenLayoutDisplayKey(device: session.peer.deviceID, displayID: display.id) {
+                    available.insert(key)
+                }
+            }
+        }
+        return Set(layout.displays.filter { !available.contains($0.key) }.map(\.key))
+    }
+
+    func addPeerToScreenLayout(_ fingerprint: String) {
+        guard !fingerprint.isEmpty, let runtime else { return }
+        var next = runtime.preferences
+        next.setPeerIncludedInScreenLayout(true, fingerprint: fingerprint)
+        runtime.updatePreferences(next)
+        objectWillChange.send()
+        loadScreenLayout()
+        autoEnableCrossingIfReady()
+    }
+
+    func removePeerFromScreenLayout(_ fingerprint: String) {
+        guard !fingerprint.isEmpty, let runtime else { return }
+        if controlSession?.peer.deviceID.fingerprint == fingerprint {
+            endInputControl()
+        }
+        var next = runtime.preferences
+        next.setPeerIncludedInScreenLayout(false, fingerprint: fingerprint)
+        next.screenLayouts.removeValue(forKey: fingerprint)
+        runtime.updatePreferences(next)
+        objectWillChange.send()
+        if !screenInputAvailable, screenCrossing {
+            setScreenCrossing(false)
+        }
+        let targetStore = arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        let includedSet = Set(includedScreenPeers.map(\.deviceID.fingerprint))
+        Task { [weak self] in
+            guard let self else { return }
+            if let existing = try? await targetStore.load(),
+               let pruned = try? existing.filteringPeers(includedSet),
+               let identity = self.identity {
+                let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
+                let revision = max(nowMs, max(self.lastSyncedLayoutRevision, pruned.revision) &+ 1)
+                if let retargeted = try? pruned.retargeted(toLocalDevice: identity.deviceID, revision: revision) {
+                    try? await targetStore.save(retargeted)
+                    self.lastSyncedLayoutRevision = revision
+                    self.broadcastScreenLayout(retargeted)
+                }
+            }
+            self.loadScreenLayout()
+        }
+    }
+
+    func showScreenLayout() { loadScreenLayout(present: true) }
+
+    func screenLayoutDeviceNames() -> [String: String] {
+        var names: [String: String] = [:]
+        if let identity { names[identity.deviceID.fingerprint] = "这台 Mac" }
+        for peer in peers { names[peer.deviceID.fingerprint] = peer.name }
+        for session in sessions where session.mainActive {
+            names[session.peer.deviceID.fingerprint] = session.peer.name
+        }
+        return names
+    }
+
+    /// Directly repositions all displays of a device in 2D layout space, attaches flush to
+    /// the nearest non-overlapping edge, and persists the updated arbitrary layout.
+    func moveDeviceInScreenLayout(deviceFingerprint: String, dx: Double, dy: Double) async {
+        guard canConfigureInputLayout else {
+            inputError = "只能在主控电脑上调整屏幕布局。"
+            return
+        }
+        guard inputEnvironment?.pendingTransition != true, inputEnvironment?.layoutPending != true else {
+            inputError = "正在切换 Wi-Fi 场景，请稍候再调整屏幕布局。"
+            return
+        }
+        guard !inputControlling, let current = routingLayout, let identity else { return }
+        let targetStore = arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        do {
+            let moved = try current.movingDevice(
+                deviceFingerprint: deviceFingerprint,
+                dx: dx,
+                dy: dy,
+                ignoring: unavailableLayoutDisplays(current)
+            )
+            let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
+            let revision = max(nowMs, max(lastSyncedLayoutRevision, moved.revision) &+ 1)
+            let updated = try moved.retargeted(toLocalDevice: identity.deviceID, revision: revision)
+            lastSyncedLayoutRevision = revision
+            try await targetStore.save(updated)
+            routingLayout = updated
+            usesArbitraryScreenLayout = true
+            activeLayoutDisplay = nil
+            boundaryPoint = nil
+            inputError = nil
+            layoutController?.model.apply(updated)
+            layoutController?.model.setUnavailable(unavailableLayoutDisplays(updated))
+
+            // Keep legacy remoteScreenSide roughly aligned when a direct seam connects local & peer.
+            let localFingerprint = identity.deviceID.fingerprint
+            for session in sessions where session.mainActive {
+                let peerFingerprint = session.peer.deviceID.fingerprint
+                guard let seam = updated.allSeams().first(where: {
+                    $0.source.deviceFingerprint == localFingerprint
+                        && $0.target.deviceFingerprint == peerFingerprint
+                }) else { continue }
+                let side: ScreenSide = switch seam.sourceEdge {
+                case .left: .left
+                case .right: .right
+                case .above: .above
+                case .below: .below
+                }
+                if session.remoteScreenSide != side {
+                    restoringScreenLayout = true
+                    session.remoteScreenSide = side
+                    restoringScreenLayout = false
+                }
+            }
+            broadcastScreenLayout(updated)
+        } catch {
+            inputError = NativeScreenLayout.message(for: error)
+        }
+    }
+
+    func broadcastScreenLayout(_ layout: ScreenLayout) {
+        guard canConfigureInputLayout else { return }
+        let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
+        let revision = max(nowMs, max(lastSyncedLayoutRevision, layout.revision))
+        lastSyncedLayoutRevision = revision
+        for session in sessions where session.mainActive && session.screenLayoutSyncAvailable {
+            session.sendScreenLayout(layout, revision: revision)
+        }
+    }
+
+    func syncSavedScreenLayoutToPeer(_ session: DevicesPeerSession) {
+        guard canConfigureInputLayout, session.mainActive, session.screenLayoutSyncAvailable,
+              usesArbitraryScreenLayout, let layout = routingLayout else { return }
+        let peerFP = session.peer.deviceID.fingerprint
+        guard layout.displays.contains(where: { $0.deviceFingerprint == peerFP }) else { return }
+        let revision = max(lastSyncedLayoutRevision, max(layout.revision, 1))
+        lastSyncedLayoutRevision = revision
+        session.sendScreenLayout(layout, revision: revision)
+    }
+
+    func receiveRemoteScreenLayout(_ payload: Data, revision: UInt64, from session: DevicesPeerSession) async {
+        // Layout authoring belongs strictly to the active controller; never let a peer overwrite it.
+        guard !canConfigureInputLayout,
+              inputEnvironment?.controlledByPeer == session.peer.deviceID.fingerprint,
+              inputEnvironment?.pendingTransition != true else { return }
+        guard !inputControlling, let identity, !inputLocalDisplays.isEmpty else { return }
+        guard revision > lastSyncedLayoutRevision else { return }
+        let targetStore = arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        do {
+            let remote = try ScreenLayoutStore.decode(payload)
+            let retargeted = try remote.retargeted(toLocalDevice: identity.deviceID, revision: revision)
+            var layoutPeers: [ScreenLayoutPeerDisplays] = []
+            for peerSession in sessions where peerSession.mainActive && !peerSession.inputRemoteDisplays.isEmpty {
+                if let peer = try? ScreenLayoutPeerDisplays(device: peerSession.peer.deviceID, displays: peerSession.inputRemoteDisplays) {
+                    layoutPeers.append(peer)
+                }
+            }
+            let merged = try NativeScreenLayout.compose(
+                localDevice: identity.deviceID,
+                localDisplays: inputLocalDisplays,
+                peers: layoutPeers,
+                saved: retargeted,
+                preferredSide: primarySession?.remoteScreenSide
+            )
+            lastSyncedLayoutRevision = revision
+            try await targetStore.save(merged)
+            routingLayout = merged
+            usesArbitraryScreenLayout = true
+            activeLayoutDisplay = nil
+            boundaryPoint = nil
+            layoutController?.model.apply(merged)
+            layoutController?.model.setUnavailable(unavailableLayoutDisplays(merged))
+
+            let localFingerprint = identity.deviceID.fingerprint
+            for peerSession in sessions where peerSession.mainActive {
+                let peerFingerprint = peerSession.peer.deviceID.fingerprint
+                guard let seam = merged.allSeams().first(where: {
+                    $0.source.deviceFingerprint == localFingerprint
+                        && $0.target.deviceFingerprint == peerFingerprint
+                }) else { continue }
+                let side: ScreenSide = switch seam.sourceEdge {
+                case .left: .left
+                case .right: .right
+                case .above: .above
+                case .below: .below
+                }
+                if peerSession.remoteScreenSide != side {
+                    restoringScreenLayout = true
+                    peerSession.remoteScreenSide = side
+                    restoringScreenLayout = false
+                }
+            }
+        } catch {
+            recordDiagnostic("remote screen layout sync ignored: \(error)")
+        }
+    }
+
+    func shouldAllowIncomingInput(from session: DevicesPeerSession, roleState: InputLocalRoleState? = nil) -> Bool {
+        let state = roleState ?? inputRoleState
+        switch state {
+        case .activeController, .controlledPaused:
+            return false
+        case let .controlled(controllerFP):
+            return session.peer.deviceID.fingerprint == controllerFP
+        case let .controllerSuspended(elected):
+            return elected != nil && session.peer.deviceID.fingerprint == elected
+        case .waitingForController:
+            return true
+        }
+    }
+
+    func setUserScreenCrossing(_ enabled: Bool) {
+        userPausedCrossing = !enabled
+        setScreenCrossing(enabled)
+    }
+
+    /// Automatically arms screen-edge crossing in the background whenever this Mac
+    /// is the active controller and at least one peer has an active input session,
+    /// without requiring the user to open the window or switch to InputPage.
+    func autoEnableCrossingIfReady() {
+        guard !stopping, connectionBlocks.isEmpty,
+              canConfigureInputLayout, !userPausedCrossing, !DFDeveloper.enabled,
+              runtime?.preferences.isFeatureEnabled(.input) != false,
+              screenInputAvailable, !screenCrossing,
+              !inputControlling, !startingInput, receiveOwner == nil,
+              inputCleanup == nil,
+              inputStackOwner == nil || inputStackOwner == .armed,
+              onlineIncludedScreenSessions.contains(where: { !$0.inputRemoteDisplays.isEmpty }) else { return }
+        let permissions = MacInputEnvironment.cached()
+        guard permissions.accessibilityTrusted, permissions.listenAccess else { return }
+        setScreenCrossing(true)
+    }
+
+    func setScreenCrossing(_ enabled: Bool) {
+        if enabled {
+            guard canConfigureInputLayout else {
+                inputError = "当前未作为主控，请先启用主控后再开启跨屏。"
+                return
+            }
+            guard inputCleanup == nil, screenInputAvailable, receiveOwner == nil, !inputControlling,
+                  inputStackOwner == nil || inputStackOwner == .armed,
+                  AXIsProcessTrusted(), CGPreflightListenEventAccess() else {
+                inputError = inputCleanup != nil
+                    ? "正在释放上一次键鼠会话，请稍候再开启跨屏。"
+                    : inputStackOwner != nil
+                        ? "本机输入锁正在被键鼠接收或控制使用。请先关闭那项操作。"
+                        : "请先添加在线屏幕、关闭本机接收控制，并允许辅助功能和输入监控，再开启跨屏。"
+                return
+            }
+            do {
+                if inputStackOwner == nil { inputStackOwner = .armed }
+                if inputStackLease == nil { inputStackLease = try NativeInputStackLease() }
+            } catch { recordInput(error); return }
+        } else {
+            if controlSession != nil || activeBoundary != nil || activeLayoutDisplay != nil { endInputControl() }
+            if inputStackOwner == .armed { inputStackOwner = nil; Task { await releaseInputStackIfIdle() } }
+        }
+        screenCrossing = enabled; boundaryPoint = nil
+        if enabled { startBoundaryMonitor() } else { boundaryMonitor?.cancel(); boundaryMonitor = nil }
+    }
+
+    /// Per-peer permission only; the local input lock is claimed when a grant is issued.
+    func setInputReceiving(_ allowed: Bool, peer: TrustedPeer) {
+        guard let session = pool.session(for: peer.deviceID) else { return }
+        if allowed, !CGPreflightPostEventAccess() {
+            inputError = "请在系统设置的辅助功能中允许 \(NativeAppIdentity.displayName)，再开启接收。"
+        }
+        do { try session.setInputTargetAllowed(allowed) } catch { recordInput(error) }
+    }
+
+    func setInputReceiving(_ allowed: Bool) {
+        guard let peer = primarySession?.peer else { return }
+        setInputReceiving(allowed, peer: peer)
+    }
+
+    func beginInputControl(entry: InputAnchor? = nil, boundary: ScreenBoundary? = nil) async {
+        guard let session = primarySession else { return }
+        await beginInputControl(session: session, entry: entry, boundary: boundary)
+    }
+
+    func beginInputControl(peer: TrustedPeer, entry: InputAnchor? = nil, boundary: ScreenBoundary? = nil) async {
+        guard let session = pool.session(for: peer.deviceID) else { return }
+        await beginInputControl(session: session, entry: entry, boundary: boundary)
+    }
+
+    func beginInputControl(session: DevicesPeerSession, entry: InputAnchor? = nil,
+                           boundary: ScreenBoundary? = nil, crossing: ScreenLayoutCrossing? = nil,
+                           displayID: String? = nil) async {
+        guard canConfigureInputLayout else {
+            inputError = "当前未作为主控，请先启用主控后再跨屏控制。"
+            return
+        }
+        let requestedID = crossing?.targetKey.displayID ?? displayID
+        if !startingInput, let requestedID {
+            inputRetryDisplay = try? ScreenLayoutDisplayKey(device: session.id, displayID: requestedID)
+        }
+        guard !startingInput, !stopping else { return }
+        if let owner = controlSession {
+            if owner !== session {
+                await switchInputControl(to: session, entry: entry, crossing: crossing, displayID: requestedID)
+            } else if let requestedID, owner.inputSource?.lease?.displayID != requestedID {
+                endInputControl()
+                await beginInputControl(session: session, entry: entry, boundary: boundary, crossing: crossing, displayID: requestedID)
+            }
+            return
+        }
+        guard receiveOwner == nil else {
+            inputError = "本机正在接收“\(receiveOwner?.peer.name ?? "设备")”的键鼠。请先关闭接收，再开始控制。"
+            return
+        }
+        guard session.inputAvailable else {
+            inputError = "这台设备的输入会话尚未就绪。"; return
+        }
+        startingInput = true; inputError = nil; switchingInput = false
+        mouseHardware.requestLocalMXStop()
+        mouseHardware.stopInputDiversion()
+        inputGeneration += 1; let operation = inputGeneration
+        await inputCleanup?.value
+        defer { startingInput = false }
+        guard !stopping, operation == inputGeneration, !Task.isCancelled,
+              receiveOwner == nil, session.mainActive, session.inputAvailable else { return }
+        guard let display = InputDisplayDescriptor.controlTarget(in: session.inputRemoteDisplays,
+                  requestedID: requestedID, preferredID: session.inputRemoteDisplayID) else {
+            inputError = requestedID == nil ? "对端尚未报告可用显示器。" : Self.screenLayoutChangedMessage
+            return
+        }
+        inputRetryDisplay = try? ScreenLayoutDisplayKey(device: session.id, displayID: display.id)
+        inputCleanup = nil
+        do {
+            let permissions = MacInputEnvironment.cached()
+            guard permissions.accessibilityTrusted, permissions.listenAccess else { throw MacCaptureError.permissionDenied }
+            if inputStackOwner == .armed {
+                if inputStackLease == nil { inputStackLease = try NativeInputStackLease() }
+                inputStackOwner = .control(session.id)
+            } else {
+                try reserveInputStack(.control(session.id))
+            }
+            let source = try session.prepareControlSource()
+            controlSession = session
+            // Freeze and hide the local cursor now instead of after the grant round trip;
+            // motion buffers meanwhile. The deadline stays inside the request's 1 s TTL.
+            startCapture(deadline: NativePairingClock.milliseconds + 1_000, session: session, operation: operation)
+            try await source.request(displayID: display.id, topologyGeneration: session.inputRemoteTopology, bounds: display.bounds)
+            let timeout = ContinuousClock.now.advanced(by: .seconds(2))
+            while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard operation == inputGeneration, controlSession === session,
+                  session.inputSource === source, source.phase == .granted else {
+                throw source.denial ?? InputControllerError.expired
+            }
+            try source.begin(anchor: entry ?? display.bounds.center)
+            activeBoundary = boundary; boundaryEnteredAt = NativePairingClock.milliseconds
+            activeLayoutDisplay = crossing?.targetKey ?? (boundary == nil ? try? ScreenLayoutDisplayKey(device: session.id, displayID: display.id) : nil)
+            if let key = crossing?.source, let routed = routingLayout?.display(key) {
+                layoutCaptureScale = InputAnchor(x: routed.scaleX, y: routed.scaleY)
+            }
+            inputStatus = "正在控制 \(session.peer.name) · 按 Control+Option+Command+Esc 返回本机"
+            drainInputCapture()
+        } catch {
+            guard operation == inputGeneration else { return }
+            abortControlAttempt(session: session, error: error)
+        }
+    }
+
+    func retryInputControl() async {
+        if let key = inputRetryDisplay, let session = sessionForFingerprint(key.deviceFingerprint) {
+            await beginInputControl(session: session, displayID: key.displayID)
+        } else {
+            await beginInputControl()
+        }
+    }
+
+    func startCapture(deadline: UInt64, session: DevicesPeerSession, operation: Int) {
+        let capture = MacInputCapture(deadline: deadline, forwardsFn: session.inputAppleFnAvailable) { [weak self] in
+            Task { @MainActor in self?.drainInputCapture() }
+        }
+        inputCapture?.stop()
+        inputCapture = capture
+        Task { [weak self] in
+            do {
+                try await capture.start()
+                guard let self, operation == self.inputGeneration, self.controlSession === session else { await capture.close(); return }
+            } catch {
+                // An abort that already dropped this capture owns the error message.
+                guard let self, operation == self.inputGeneration, self.inputCapture === capture else { return }
+                self.inputCapture = nil
+                self.abortControlAttempt(session: session, error: error)
+            }
+        }
+    }
+
+    func abortControlAttempt(session: DevicesPeerSession, error: any Error) {
+        inputCapture?.stop(); inputCapture = nil
+        if controlSession === session {
+            controlSession = nil
+            session.inputSource?.cancelLease()
+        }
+        if inputStackOwner == .control(session.id) { inputStackOwner = nil }
+        inputPhase = .idle
+        recordInput(error)
+        Task { await releaseInputStackIfIdle() }
+    }
+
+    func switchInputControl(to target: DevicesPeerSession, entry: InputAnchor?,
+                            crossing: ScreenLayoutCrossing? = nil, displayID: String? = nil) async {
+        guard let old = controlSession, old !== target else { return }
+        guard receiveOwner == nil else {
+            inputError = "本机正在接收键鼠，无法切换控制。"; return
+        }
+        startingInput = true; switchingInput = true; inputError = nil
+        inputGeneration += 1; let operation = inputGeneration
+        defer { startingInput = false; switchingInput = false }
+        mouseHardware.stopInputDiversion()
+        let capture = inputCapture; inputCapture = nil; capture?.stop()
+        let oldSource = old.inputSource
+        if oldSource?.phase == .controlling || oldSource?.phase == .granted {
+            oldSource?.release()
+        } else if oldSource?.phase == .requesting {
+            oldSource?.cancelLease()
+        }
+        inputStatus = "正在释放“\(old.peer.name)”的控制…"
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        var released = false
+        while operation == inputGeneration, ContinuousClock.now < deadline {
+            let phase = oldSource?.phase
+            let holding = phase == .releasing || phase == .requesting || phase == .granted
+            if !holding, !mouseHardware.helperRunning {
+                released = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        if operation != inputGeneration { await capture?.close(); return }
+        guard released else {
+            oldSource?.cancelLease()
+            controlSession = nil
+            inputStackOwner = nil
+            inputPhase = .idle
+            inputCapture = nil
+            completeBoundaryReturn()
+            inputError = "释放“\(old.peer.name)”的控制超时，已停在本机，未申请新的控制。"
+            await capture?.close()
+            Task { await releaseInputStackIfIdle() }
+            return
+        }
+        await capture?.close()
+        guard inputStackOwner == .control(old.id) else {
+            controlSession = nil
+            inputError = "本机输入锁的归属已变化，已停在本机。"
+            Task { await releaseInputStackIfIdle() }
+            return
+        }
+        inputStackOwner = .control(target.id)
+        controlSession = target
+        let requestedID = crossing?.targetKey.displayID ?? displayID
+        if let requestedID { inputRetryDisplay = try? ScreenLayoutDisplayKey(device: target.id, displayID: requestedID) }
+        guard let display = InputDisplayDescriptor.controlTarget(in: target.inputRemoteDisplays,
+                  requestedID: requestedID, preferredID: target.inputRemoteDisplayID) else {
+            controlSession = nil; inputStackOwner = nil
+            completeBoundaryReturn()
+            inputError = Self.screenLayoutChangedMessage
+            Task { await releaseInputStackIfIdle() }
+            return
+        }
+        inputRetryDisplay = try? ScreenLayoutDisplayKey(device: target.id, displayID: display.id)
+        do {
+            let source = try target.prepareControlSource()
+            try await source.request(displayID: display.id, topologyGeneration: target.inputRemoteTopology, bounds: display.bounds)
+            let timeout = ContinuousClock.now.advanced(by: .seconds(2))
+            while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            guard operation == inputGeneration, controlSession === target,
+                  target.inputSource === source, source.phase == .granted else {
+                throw source.denial ?? InputControllerError.expired
+            }
+            try source.begin(anchor: entry ?? display.bounds.center)
+            activeBoundary = nil
+            boundaryReturn = nil
+            boundaryEnteredAt = NativePairingClock.milliseconds
+            activeLayoutDisplay = crossing?.targetKey ?? (try? ScreenLayoutDisplayKey(device: target.id, displayID: display.id))
+            // Preserve the physical source display's scale across peer hops.
+            guard let deadline = source.captureDeadline else { throw InputControllerError.expired }
+            startCapture(deadline: deadline, session: target, operation: operation)
+            inputStatus = "正在控制 \(target.peer.name) · 按 Control+Option+Command+Esc 返回本机"
+        } catch {
+            guard operation == inputGeneration else { return }
+            controlSession = nil
+            inputStackOwner = nil
+            target.inputSource?.cancelLease()
+            inputPhase = .idle
+            completeBoundaryReturn()
+            recordInput(error)
+            Task { await releaseInputStackIfIdle() }
+        }
+    }
+
+    func endInputControl() {
+        mouseHardware.stopInputDiversion()
+        inputGeneration += 1
+        let operation = inputGeneration
+        let capture = inputCapture; inputCapture = nil
+        if let capture, let point = boundaryReturn {
+            if capture.stop(returningTo: CGPoint(x: point.x, y: point.y)) { boundaryReturn = nil }
+        } else {
+            capture?.stop()
+        }
+        // The cursor now lands on the seam at once; keep a hand tremor from re-crossing.
+        boundaryCooldown = NativePairingClock.milliseconds + 750
+        guard let session = controlSession else {
+            completeBoundaryReturn()
+            inputStatus = "已返回本机"
+            Task { await releaseInputStackIfIdle() }
+            return
+        }
+        controlSession = nil
+        let source = session.inputSource
+        source?.cancelLease()
+        inputStatus = "已停止捕获，正在等待对端释放确认"
+        if inputStackOwner == .control(session.id) { inputStackOwner = nil }
+        let previous = inputCleanup
+        let token = UUID()
+        inputCleanupToken = token
+        inputCleanup = Task { [weak self] in
+            await previous?.value
+            await capture?.close()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while let phase = session.inputSource?.phase,
+                  phase == .releasing || phase == .requesting,
+                  ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            guard let self else { return }
+            if operation == self.inputGeneration, self.controlSession == nil {
+                let phase = session.inputSource?.phase
+                if phase == .controlling || phase == .granted { session.inputSource?.release() }
+                else if phase == .requesting { session.inputSource?.cancelLease() }
+                self.inputPhase = .idle
+                self.completeBoundaryReturn()
+            }
+            await self.releaseInputStackIfIdle()
+            if self.inputCleanupToken == token {
+                self.inputCleanup = nil
+                self.inputCleanupToken = nil
+            }
+            self.autoEnableCrossingIfReady()
+        }
+    }
+
+    func drainInputCapture() {
+        guard let capture = inputCapture, let session = controlSession, let source = session.inputSource else {
+            inputCapture?.stop(); inputCapture = nil
+            return
+        }
+        let pending = source.phase == .requesting || source.phase == .granted
+        // Keep motion buffered until begin() drains it; a stop is handled once the request resolves.
+        if pending, capture.buffer.isActive { return }
+        let batch = capture.buffer.drain()
+        if let reason = batch.stopped {
+            if source.canCapture { source.release() } else if pending { endInputControl() }
+            inputStatus = reason == .emergency ? "已返回本机" : "捕获已停止"
+            if reason == .expired {
+                recordInput(MacCaptureError.expired)
+            } else if reason == .permissionRevoked {
+                setScreenCrossing(false)
+                recordInput(MacCaptureError.permissionDenied)
+            } else if ![.localStop, .emergency].contains(reason) {
+                inputError = "系统输入捕获已中断，已停止远端控制。检查输入监控、辅助功能或安全输入状态后重试。"
+            }
+            return
+        }
+        guard source.canCapture else { capture.stop(); return }
+        do {
+            for event in batch.events {
+                switch event {
+                case let .motion(totals):
+                    let activeDisplay = activeLayoutDisplay.flatMap { routingLayout?.display($0) }
+                    let dx = totals.dx * (activeDisplay.map { layoutCaptureScale.x / $0.scaleX } ?? 1)
+                    let dy = totals.dy * (activeDisplay.map { layoutCaptureScale.y / $0.scaleY } ?? 1)
+                    if let layout = routingLayout, let active = activeLayoutDisplay,
+                       !source.hasHeldControls, NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
+                       case let .cross(crossing) = layout.decision(
+                        active: active, previous: source.currentAnchor,
+                        current: InputAnchor(x: source.currentAnchor.x + dx, y: source.currentAnchor.y + dy),
+                        pointerIsClamped: false, unavailable: unavailableLayoutDisplays(layout)
+                       ) {
+                        if crossing.intent == .returnLocal {
+                            boundaryReturn = crossing.entry
+                            endInputControl(); return
+                        }
+                        if crossing.intent == .switchRemote,
+                           let target = sessionForFingerprint(crossing.target.deviceFingerprint) {
+                            if target === session {
+                                switchRemoteDisplay(crossing)
+                            } else {
+                                Task { await self.switchInputControl(to: target, entry: crossing.entry, crossing: crossing) }
+                            }
+                            return
+                        }
+                    }
+                    if let boundary = activeBoundary, !source.hasHeldControls,
+                       NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
+                       boundary.shouldReturn(anchor: source.currentAnchor, dx: dx, dy: dy) {
+                        boundaryReturn = boundary.localReturn(from: source.currentAnchor)
+                        endInputControl(); return
+                    }
+                    try source.move(dx: dx, dy: dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
+                case let .semantic(event): try source.send(event)
+                }
+            }
+        } catch {
+            capture.stop(); source.cancelLease(); recordInput(error)
+        }
+    }
+
+    func switchRemoteDisplay(_ crossing: ScreenLayoutCrossing) {
+        guard let session = controlSession else { return }
+        endInputControl()
+        let operation = inputGeneration
+        Task { [weak self] in
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while let self, self.inputGeneration == operation,
+                  self.inputControlling || self.mouseHardware.helperRunning,
+                  ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            guard let self, self.inputGeneration == operation, self.screenCrossing else { return }
+            await self.beginInputControl(session: session, entry: crossing.entry, crossing: crossing)
+            if !self.inputControlling { self.activeLayoutDisplay = nil }
+        }
+    }
+
+    func startBoundaryMonitor() {
+        boundaryMonitor?.cancel()
+        let pointer = MacPointerMonitor()
+        boundaryMonitor = Task { [weak self] in
+            defer { pointer.stop() }
+            for await location in pointer.locations {
+                guard let self else { return }
+                guard self.screenCrossing, !Task.isCancelled else { return }
+                let permissions = MacInputEnvironment.cached()
+                guard permissions.accessibilityTrusted, permissions.listenAccess else {
+                    self.setScreenCrossing(false)
+                    self.inputError = "输入权限已撤回，已关闭自动跨屏。"
+                    return
+                }
+                guard self.screenCrossing, self.screenInputAvailable, self.receiveOwner == nil,
+                      !self.inputControlling, !self.startingInput,
+                      NativePairingClock.milliseconds >= self.boundaryCooldown else {
+                    self.boundaryPoint = nil; continue
+                }
+                guard let local = self.inputLocalDisplays.first(where: { $0.id == self.inputLocalDisplayID }) else { continue }
+                let current = InputAnchor(x: location.x, y: location.y)
+                let previous = self.boundaryPoint
+                self.boundaryPoint = current
+                if let layout = self.routingLayout {
+                    guard let previous, let localDisplay = layout.localDisplay(containing: current),
+                          case let .cross(crossing) = layout.decision(
+                            active: localDisplay.key, previous: previous, current: current,
+                            pointerIsClamped: true, unavailable: self.unavailableLayoutDisplays(layout)
+                          ), crossing.intent == .enterRemote || crossing.intent == .switchRemote,
+                          !MacHIDKeyMap.usageToVirtualKey.values.contains(where: {
+                              $0 != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: $0)
+                          }),
+                          !(0..<32).contains(where: {
+                              CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!)
+                          }) else { continue }
+                    guard let target = self.sessionForFingerprint(crossing.target.deviceFingerprint) else { continue }
+                    self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
+                    await self.beginInputControl(session: target, entry: crossing.entry, crossing: crossing)
+                    if !self.inputControlling { self.activeLayoutDisplay = nil }
+                    continue
+                }
+                guard let session = self.onlineIncludedScreenSessions.first(where: { !$0.inputRemoteDisplays.isEmpty }),
+                      let remote = session.inputRemoteDisplays.first(where: { $0.id == session.inputRemoteDisplayID })
+                        ?? session.inputRemoteDisplays.first else { continue }
+                let boundary = ScreenBoundary(local: local.bounds, remote: remote.bounds, side: session.remoteScreenSide)
+                let others = self.inputLocalDisplays.filter { $0.id != local.id }.map(\.bounds)
+                guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others) else { continue }
+                guard !MacHIDKeyMap.usageToVirtualKey.values.contains(where: {
+                    $0 != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: $0)
+                }), !(0..<32).contains(where: {
+                    CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!)
+                }) else { continue }
+                self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
+                await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id)
+            }
+        }
+    }
+
+    func startInputEnvironmentMonitor() {
+        guard inputEnvironmentMonitor == nil else { return }
+        inputEnvironmentMonitor = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.stopping else { return }
+                    if let current = try? Self.localInputDisplays(), current != self.inputLocalDisplays {
+                        await self.handleLocalDisplayChange(current)
+                    }
+                }
+            }
+        ScreenWallpaper.shared.startMonitoring { [weak self] in
+            guard let self, !self.stopping else { return }
+            for session in self.sessions where session.mainActive {
+                session.reannounceWallpapers()
+            }
+        }
+    }
+
+    func handleLocalDisplayChange(_ displays: [InputDisplayDescriptor]) async {
+        inputLocalDisplays = displays
+        if inputLocalDisplayID.isEmpty || !displays.contains(where: { $0.id == inputLocalDisplayID }) {
+            inputLocalDisplayID = displays.first?.id ?? ""
+        }
+        inputTopology &+= 1
+        if controlSession != nil || receiveOwner != nil {
+            stopInput()
+            await inputCleanup?.value
+            inputError = Self.screenLayoutChangedMessage
+        }
+        for session in sessions where session.mainActive {
+            await session.refreshInputTopology()
+        }
+        loadScreenLayout()
+    }
+
+    func completeBoundaryReturn() {
+        activeBoundary = nil
+        activeLayoutDisplay = nil
+        guard let point = boundaryReturn else { return }
+        boundaryReturn = nil
+        let operation = inputGeneration, capture = inputCapture
+        Task { [weak self] in
+            await capture?.close()
+            guard let self, self.inputGeneration == operation, self.controlSession == nil else { return }
+            if self.inputCapture === capture { self.inputCapture = nil }
+            guard AXIsProcessTrusted() else { return }
+            if CGWarpMouseCursorPosition(CGPoint(x: point.x, y: point.y)) != .success {
+                self.inputError = "已返回本机，但光标复位未完成。"
+            }
+            MacInputCapture.recouple()
+        }
+    }
+
+    func reserveInputStack(_ owner: InputStackOwner) throws {
+        if let current = inputStackOwner, current != owner { throw InputArbiterError.ownerConflict }
+        guard !sessions.contains(where: \.inputReleasePending) else { throw InputArbiterError.ownerConflict }
+        if inputStackLease == nil { inputStackLease = try NativeInputStackLease() }
+        inputStackOwner = owner
+    }
+
+    func releaseInputStackIfIdle() async {
+        guard inputStackOwner == nil, let lease = inputStackLease else { return }
+        for session in sessions { await session.waitForInputRelease() }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while mouseHardware.helperRunning, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard inputStackOwner == nil, inputStackLease === lease, !mouseHardware.helperRunning else { return }
+        inputStackLease = nil
+        lease.close()
+    }
+
+    func stopInput() {
+        mouseHardware.requestLocalMXStop()
+        mouseHardware.stopInputDiversion()
+        inputGeneration += 1
+        boundaryMonitor?.cancel(); boundaryMonitor = nil
+        screenCrossing = false; boundaryPoint = nil
+        layoutLoad?.cancel(); layoutLoad = nil
+        layoutController?.close(); layoutController = nil
+        routingLayout = nil; activeLayoutDisplay = nil
+        usesArbitraryScreenLayout = false
+        activeBoundary = nil; boundaryReturn = nil
+        let capture = inputCapture; inputCapture = nil; capture?.stop()
+        let owner = controlSession; controlSession = nil
+        owner?.inputSource?.cancelLease()
+        receiveOwner?.revokeInputTarget()
+        receiveOwner = nil
+        for session in sessions { session.revokeInputTarget() }
+        inputStackOwner = nil
+        inputPhase = .idle
+        inputStatus = ""
+        let lease = inputStackLease; inputStackLease = nil
+        let retiringSessions = sessions
+        let previous = inputCleanup
+        let token = UUID()
+        inputCleanupToken = token
+        inputCleanup = Task { [weak self] in
+            await previous?.value
+            await capture?.close()
+            for session in retiringSessions { await session.waitForInputRelease() }
+            await self?.mouseHardware.waitForInputDiversionStop()
+            while self?.mouseHardware.helperRunning == true { try? await Task.sleep(for: .milliseconds(100)) }
+            lease?.close()
+            if let self, self.inputCleanupToken == token {
+                self.inputCleanup = nil
+                self.inputCleanupToken = nil
+            }
+        }
+    }
+
+    func deliverMouseIntent(_ event: MouseIntentEvent) throws {
+        guard inputCanDeliverMouseIntent, let source = controlSession?.inputSource else {
+            throw InputControllerError.unavailable
+        }
+        try source.send(.mouseIntent(event))
+    }
+
+    func checkInputDeniedWithoutCapture() async throws -> Bool {
+        guard CommandLine.arguments.contains("--pairing-ui-check"), let session = primarySession else {
+            throw InputControllerError.unavailable
+        }
+        return try await session.checkInputDeniedWithoutCapture()
+    }
+
+    static func denialMessage(_ denied: InputLeaseDenial) -> String {
+        if denied == .wrongTarget { return screenLayoutChangedMessage }
+        if denied == .secureInput {
+            return "对端因安全输入拒绝了本次控制。请更新被控端的 DeskFuse，或在关闭密码框后重试。"
+        }
+        return denied == .permissionDenied
+            ? "对端尚未允许控制或已关闭控制。请在对端确认允许被控后重试。"
+            : "对端当前无法授予控制。确认显示器仍可用，且没有其它控制会话后重试。"
+    }
+
+    func recordInput(_ error: any Error) {
+        recordDiagnostic(error)
+        inputError = Self.inputFailureMessage(error)
+    }
+
+    static func inputFailureMessage(_ error: any Error) -> String {
+        let local = "暂时无法接管键鼠，已回到本机。"
+        if let stack = error as? NativeInputStackError {
+            switch stack {
+            case .legacyRunning:
+                return "旧版 DeskFuse 仍在运行。请先退出旧版，再开启原生版键鼠；本次未捕获或注入输入。"
+            case .unsafeLock, .io:
+                return local + "本机的键鼠控制锁不可用，请稍后重试。"
+            }
+        } else if let capture = error as? MacCaptureError {
+            switch capture {
+            case .permissionDenied:
+                return local + "请在系统设置中允许 \(NativeAppIdentity.displayName) 使用键鼠权限。"
+            case .keysHeld:
+                return local + "请松开本机所有按键和鼠标按钮后重试。"
+            case .secureInput:
+                return local + "系统正在使用安全输入。请结束安全输入后重试。"
+            case .expired:
+                return local + "对端未能及时确认控制，请重新开始控制。"
+            case .tapUnavailable:
+                return local + "macOS 未能开启键鼠监听，请重新开始控制。"
+            }
+        } else if (error as? InputControllerError) == .expired {
+            return local + "对端未能及时确认控制，请重新开始控制。"
+        } else if let denied = error as? InputLeaseDenial {
+            return denialMessage(denied)
+        } else if let arbiter = error as? InputArbiterError, arbiter == .ownerConflict {
+            return local + "本机正在使用另一项键鼠操作，请结束后重试。"
+        } else {
+            return local + "请检查连接、对端授权和屏幕布局后重试。"
+        }
+    }
+}

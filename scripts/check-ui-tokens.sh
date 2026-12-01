@@ -4,7 +4,10 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SOURCES="$ROOT_DIR/apps/deskfuse-macos/Sources/DeskFuse"
+# 两个客户端共用同一套设计令牌：已发布客户端与 v2 原生开发 App。
+SOURCES=(
+  "$ROOT_DIR/DeskFuseApp"
+)
 
 # 每行：说明<TAB>扩展正则
 RULES=(
@@ -22,12 +25,19 @@ for rule in "${RULES[@]}"; do
   message="${rule%%$'\t'*}"
   pattern="${rule#*$'\t'}"
   # 行内 `ui-tokens: allow <原因>` 可豁免单行（例如色板结构体的字段名本身叫 red/green/blue）。
-  if matches="$(grep -rEn --include='*.swift' --exclude-dir=DesignSystem -e "$pattern" "$SOURCES" \
+  if matches="$(grep -rEn --include='*.swift' --exclude-dir=DesignSystem -e "$pattern" "${SOURCES[@]}" \
       | grep -v 'ui-tokens: allow' || true)" && [[ -n "$matches" ]]; then
     printf 'error: %s\n%s\n\n' "$message" "$matches" >&2
     status=1
   fi
 done
+
+# v2 原生 App：SwiftUI 的 .help / .accessibilityHint 在当前 macOS 上命中测试时会崩溃（见 DESIGN.md）。
+if matches="$(grep -rEn --include='*.swift' -e '\.(help|accessibilityHint)\(' "$ROOT_DIR/DeskFuseApp" || true)" \
+    && [[ -n "$matches" ]]; then
+  printf 'error: v2 界面禁止 .help / .accessibilityHint（会崩溃），请改为可见文字或说明行\n%s\n\n' "$matches" >&2
+  status=1
+fi
 
 if [[ "$status" -eq 0 ]]; then
   echo "ui tokens: ok"

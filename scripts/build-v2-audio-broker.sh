@@ -8,7 +8,7 @@ ARCH="${DESKFUSE_V2_AUDIO_ARCH:-universal}"
 OUTPUT="$ROOT/target/v2-audio-broker"
 APP_REQUIREMENT=""
 CORE_REQUIREMENT=""
-DEFAULT_CORE_REQUIREMENT='identifier "com.apple.audio.coreaudiod" and anchor apple'
+DEFAULT_CORE_REQUIREMENT='anchor apple and (identifier "com.apple.audio.coreaudiod" or identifier "com.apple.audio.Core-Audio-Driver-Service" or identifier "com.apple.audio.Core-Audio-Driver-Service.helper")'
 
 usage() {
   cat <<'USAGE'
@@ -133,16 +133,17 @@ trap cleanup EXIT
   -isysroot "$SDKROOT" \
   "${ARCH_FLAGS[@]}" \
   -O2 -g \
-  -I"$ROOT/native/macos/AudioBroker" \
-  -I"$ROOT/native/macos/CAudioRing" \
+  -I"$ROOT/AudioBroker" \
+  -I"$ROOT/CAudioRing" \
   ${DEFINES[@]+"${DEFINES[@]}"} \
-  "$ROOT/native/macos/AudioBroker/DeskFuseAudioBroker.c" \
+  "$ROOT/AudioBroker/DeskFuseAudioBroker.c" \
   -framework SystemConfiguration \
   -framework CoreFoundation \
+  -framework CoreAudio \
   -o "$STAGE/DeskFuseAudioBroker"
 
 chmod 755 "$STAGE/DeskFuseAudioBroker"
-"$PLUTIL" -lint "$ROOT/native/macos/AudioBroker/com.deskfuse.v2.audio.broker.plist" >/dev/null
+"$PLUTIL" -lint "$ROOT/AudioBroker/com.deskfuse.v2.audio.broker.plist" >/dev/null
 /usr/bin/python3 "$ROOT/scripts/v2-audio.py" record-build \
   --output "$STAGE/DeskFuseAudioBroker.build.json" \
   --binary "$STAGE/DeskFuseAudioBroker" \

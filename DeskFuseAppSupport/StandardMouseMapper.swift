@@ -1,0 +1,144 @@
+import CoreGraphics
+import DeskFuseCore
+import Foundation
+
+@MainActor
+public final class StandardMouseMapper {
+    private enum Press {
+        case suppress
+        case replace(UInt8)
+    }
+
+    private enum Phase { case down, up, drag }
+
+    private var profile: MouseProfile?
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var held: [UInt8: Press] = [:]
+    private var sink: MacCGEventSink?
+    public var isActive: Bool { profile != nil && (tap.map(CGEvent.tapIsEnabled(tap:)) ?? false) }
+
+    public init() {}
+
+    public func update(profile: MouseProfile?, enabled: Bool, environment: MacInputEnvironment) {
+        if !environment.canCapture || !environment.canPost {
+            self.profile = nil
+            if held.isEmpty, tap != nil { close() }
+            return
+        }
+        self.profile = enabled ? profile : nil
+        if self.profile == nil, held.isEmpty, tap != nil { close() }
+        guard self.profile != nil, tap == nil else { return }
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown,
+                                     .rightMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseUp, .otherMouseDragged]
+        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
+                                         eventsOfInterest: mask, callback: { _, type, event, info in
+            guard let info else { return Unmanaged.passUnretained(event) }
+            nonisolated(unsafe) let callbackEvent = event
+            let pass = MainActor.assumeIsolated {
+                Unmanaged<StandardMouseMapper>.fromOpaque(info).takeUnretainedValue().receive(type, event: callbackEvent)
+            }
+            return pass ? Unmanaged.passUnretained(event) : nil
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+              let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { return }
+        self.tap = tap
+        self.source = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    public func close() {
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        tap = nil
+        source = nil
+        profile = nil
+        releaseReplacements()
+        held.removeAll()
+        sink = nil
+    }
+
+    private func receive(_ type: CGEventType, event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            releaseReplacements()
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return true
+        }
+        guard !MacSyntheticInput.isSynthetic(
+                userData: event.getIntegerValueField(.eventSourceUserData),
+                sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID)),
+              let button = UInt8(exactly: event.getIntegerValueField(.mouseEventButtonNumber)),
+              let controlID = StandardMouseControl.id(forButton: button) else { return true }
+        let phase: Phase
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown: phase = .down
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp: phase = .up
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged: phase = .drag
+        default: return true
+        }
+        if phase == .down {
+            held.removeValue(forKey: button)
+            guard button != 0 || !event.flags.contains(.maskAlternate),
+                  let action = profile?.global.first(where: { $0.controlID == controlID })?.action else { return true }
+            switch action {
+            case let .mouseButton(target): held[button] = .replace(target)
+            case .none: held[button] = .suppress
+            case .scroll, .workflow: return true
+            default:
+                guard runShortcut(action) else { return true }
+                held[button] = .suppress
+            }
+        }
+        guard let press = held[button] else { return true }
+        if phase == .up { held.removeValue(forKey: button) }
+        guard case let .replace(target) = press else { return false }
+        event.type = Self.eventType(target, phase)
+        event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(target))
+        return true
+    }
+
+    private static func eventType(_ target: UInt8, _ phase: Phase) -> CGEventType {
+        switch (target, phase) {
+        case (0, .down): .leftMouseDown
+        case (0, .up): .leftMouseUp
+        case (0, .drag): .leftMouseDragged
+        case (1, .down): .rightMouseDown
+        case (1, .up): .rightMouseUp
+        case (1, .drag): .rightMouseDragged
+        case (_, .down): .otherMouseDown
+        case (_, .up): .otherMouseUp
+        case (_, .drag): .otherMouseDragged
+        }
+    }
+
+    private func runShortcut(_ action: MouseActionIntent) -> Bool {
+        do {
+            if sink == nil {
+                sink = try MacCGEventSink(bounds: CGRect(x: 0, y: 0, width: 1, height: 1), initialLocation: .zero)
+            }
+            let keys = try MouseIntentResolver.macControls(action)
+            guard !keys.isEmpty, let sink else { return false }
+            try sink.apply(keys.map { .semantic(.press($0)) } + keys.reversed().map { .semantic(.release($0)) })
+            return true
+        } catch {
+            _ = sink?.emergencyRelease()
+            sink = nil
+            return false
+        }
+    }
+
+    private func releaseReplacements() {
+        guard let point = CGEvent(source: nil)?.location else { return }
+        for (button, press) in held {
+            guard case let .replace(target) = press,
+                  let quartzButton = CGMouseButton(rawValue: UInt32(target)),
+                  let event = CGEvent(mouseEventSource: nil, mouseType: Self.eventType(target, .up),
+                                      mouseCursorPosition: point, mouseButton: quartzButton) else { continue }
+            event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(target))
+            event.setIntegerValueField(.eventSourceUserData, value: MacInputEventBuilder.syntheticMarker)
+            event.post(tap: .cgSessionEventTap)
+            held[button] = .suppress
+        }
+    }
+}

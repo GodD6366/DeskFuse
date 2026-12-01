@@ -2,11 +2,13 @@
 
 DeskFuse 使用独立的应用身份、协议和数据目录。首次启动可确认导入旧安装的剪贴板历史，导入后可选择移除旧应用；不兼容旧协议。源码、安装包、Homebrew tap 和问题反馈都在本仓库 `GodD6366/DeskFuse`。
 
-[English](README.en.md) · [开发指南](CONTRIBUTING.md) · [发行指南](docs/RELEASING.md) · [计划与待办](TODO.md)
+[English](README.en.md) · [开发指南](CONTRIBUTING.md) · [发行指南](docs/RELEASING.md) · [原生架构](docs/v2-native/README.md)
 
-DeskFuse 是 macOS 优先的原生桌面协作工具（Rust 2024 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享。交互约定见[当前界面与行为约定](design/current/README.md)。
+DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享。原生界面的实现契约见[历史窗口](DeskFuseApp/DESIGN.md)与[设备窗口](DeskFuseApp/DEVICES_DESIGN.md)。
 
-> 开发预发行：GitHub 提供 macOS arm64、macOS Intel 和 Windows x64 安装包；Windows x64 为 Beta，安装器必须通过 Authenticode 门禁，构建通过不代表安装、NLA 或真实两机验收。
+> **仓库状态**：`main` 是重写的原生实现（v2），当前处于开发与集中验收阶段，尚未发布，也还不能替换现用客户端。本页的下载、更新与 Homebrew 说明对应已发布的 v1 构建（最新 `0.8.3`）；v1 的 Rust/Go/Windows 源码与发行入口保留在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
+
+> 已发布版本：GitHub 提供 macOS arm64、macOS Intel 和 Windows x64 安装包；Windows x64 为 Beta，安装器必须通过 Authenticode 门禁，构建通过不代表安装、NLA 或真实两机验收。
 
 ## 能做什么
 
@@ -20,7 +22,7 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Rust 2024 + SwiftUI）：
 - 工作流为进阶功能，默认关闭，可在设置 → 高级启用。
 - Beta：远程应用（macOS 窗口与 Windows RemoteApp）。
 
-行为以[文件传输契约](docs/FILE_TRANSFER.md)、[架构](docs/ARCHITECTURE.md)和[路线图](docs/ROADMAP.md)为准。
+行为以[原生架构与开发方案](docs/v2-native/README.md)、[协议草案](docs/v2-native/PROTOCOL_SPEC.md)和[开发计划](docs/v2-native/DEVELOPMENT_PLAN.md)为准。v1 历史实现已归档至 `v1-mygo` 分支。
 
 ## 对比 macOS 连续互通与 Deskflow
 
@@ -40,7 +42,8 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Rust 2024 + SwiftUI）：
 
 | 平台 | 状态 |
 | --- | --- |
-| macOS 14+、Apple Silicon | 主平台，发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
+| macOS 15+、Apple Silicon | `main`（v2 原生实现）的开发与验收目标，尚未发布 |
+| macOS 14+、Apple Silicon | 已发布 v1 版本：发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
 | macOS 26+ | 导航与操作层使用原生 Liquid Glass，旧系统回退标准材质 |
 | Intel Mac | 发行 x86_64 应用包（zip），功能和实机验收与 arm64 分开记录 |
 | Windows x64 | Beta；提供 Authenticode 签名安装器；安装、SCM、NLA、RemoteApp 和实机验收单独记录 |
@@ -82,37 +85,44 @@ brew update && brew upgrade --cask deskfuse
 
 ## 从源码运行
 
-需要 Apple Silicon Mac、完整 **Xcode 27+（macOS 27+ SDK）**、Rustup、Python 3.11+；Command Line Tools 不足。最低运行目标 macOS 14，工具链与依赖分别固定在 `rust-toolchain.toml` 和 `Cargo.lock`。
+`main` 分支是单个 SwiftPM package，位于仓库根目录。需要 Apple Silicon Mac、完整 **Xcode 27+（macOS 27+ SDK，Swift 6.4）**、Python 3.11+；Command Line Tools 不足。运行目标是 macOS 15+，依赖只有系统框架与仓库内固定版本的 libopus。
 
 ```sh
 git clone git@github.com:GodD6366/DeskFuse.git
 cd DeskFuse
-rustup show active-toolchain
-rustup target add aarch64-apple-darwin
-rustup component add rust-src
-CODESIGN_IDENTITY=- ./scripts/build_and_run.sh
+swift build
+swift test --no-parallel
+python3 interop/build-native-dev-app.py
+open "artifacts/v2-native/DeskFuse Native Dev.app"
 ```
 
-无签名证书时显式加 `CODESIGN_IDENTITY=-`；加 `--build` 只构建不启动，多套 Xcode 用 `DEVELOPER_DIR=...` 单次选择。本地局域网安装包直接运行 `./scripts/package-macos.sh`（等同 `--lan`），输出到 `dist/{version}-build{number}/`。本机迭代运行 `./scripts/package-macos.sh --auto`：默认使用增量 Swift、复用 Rust 和麦克风缓存，签名并安装应用，保留 LAN 更新包，跳过 DMG 和公证。首次构建或缓存失效仍需编译；需要完整打包时使用 `--auto --full`，仅需额外生成 DMG 时使用 `--auto --with-dmg`。快速模式产物仅供本地测试，不用于公开发布；CI 或要求公证时默认保留完整流程。Homebrew/GitHub 渠道需显式指定 `--homebrew`；无发行证书的渠道测试可使用 `CODESIGN_IDENTITY=- ./scripts/package-macos.sh --homebrew`，输出到 `dist/homebrew/`，不参与局域网更新。
+`swift test` 的 loopback TCP/QUIC 用例独占真实 socket 与期限，串行运行才稳定，因此始终带 `--no-parallel`。开发 App 只构建独立 bundle `cc.godd.deskfuse.v2.development`、ad-hoc 签名、版本 `0.0.0`，不安装也不发布，数据和 Keychain 与已安装的 v1 隔离；`--lan` 另出签名 zip，`--auto` 签名后安装到「应用程序」供本机迭代。完整参数与验收边界见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
 
 ## 项目结构
 
 ```text
-apps/           SwiftUI 应用、Windows 服务、诊断探针
-crates/         领域模型、协议、身份、存储、网络、传输、输入及平台实现
-scripts/        开发、检查、资源生成、打包与发行工具
-Casks/          公开 Homebrew cask（同时作为 tap）
-resources/      原始 SVG、bundle 元数据、第三方图标、公开传输引导材料
-design/current/ 当前界面行为规范与图标资源
-docs/           架构、功能契约、发布与支持边界
-.github/        CI、预发行工作流、贡献模板和依赖更新
+Package.swift       SwiftPM 清单：应用、worker、helper、PoC 可执行目标
+DeskFuseCore/      协议、身份、配对、传输（TCP/QUIC）、输入、存储与迁移
+DeskFuseAppSupport/ 历史会话、剪贴板、音频、更新与 Finder 粘贴等应用服务
+DeskFuseApp/       SwiftUI/AppKit 菜单栏与窗口
+DeskFuseOCR*/      按需派生的本地文字识别 worker
+DeskFuse*Helper/   HID 恢复与更新 helper
+COpus/ CSQLite/ CAudioRing/  固定版本 C 依赖（libopus 源码在 third-party/opus）
+Tests/              Swift Testing 回归、PoC 可执行目标
+resources/          原始 SVG、bundle 元数据、图标、鼠标与麦克风资源
+scripts/            开发、检查、资源生成与发行工具
+docs/v2-native/     原生架构、协议草案、批次实现说明与验收记录
+design/             界面设计稿与行为约定
+web/ Casks/         产品站点（含更新镜像）与公开 Homebrew cask
+.github/            CI、Pages、发行工作流与依赖更新
 ```
 
-`target/`、`dist/`、`artifacts/` 和历史设计不属于公开源码。
+`target/`、`dist/`、`artifacts/`、`.build/` 和历史设计不属于公开源码。
 
 ## 已知限制
 
-- Windows 安装器为离线桌面包；安装、SCM、会话切换、NLA 和跨平台功能需独立验收。
+- `main` 的 v2 实现尚未做双机实机验收，不能替换现用客户端；已发布版本仍是 v1 构建。
+- v1 的 Windows 安装器为离线桌面包；安装、SCM、会话切换、NLA 和跨平台功能需独立验收。
 - 原生 Finder 粘贴、拖出、权限变化、Wi-Fi 键鼠跨屏和真实两机行为不能由 CI 代替。
 - GitHub CI 不签发局域网更新载荷；本机协调端正式包支持 macOS 局域网自动更新，旧版需先手动安装一次基础包，见[发行指南](docs/RELEASING.md)。
 - 日志只记录元数据、状态和哈希；提交问题前检查附件，不上传剪贴板内容、设备密钥或凭据。

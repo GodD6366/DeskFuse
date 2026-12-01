@@ -119,7 +119,7 @@ base64 -i AuthKey_XXXXXXXXXX.p8 | pbcopy
 ## 5. 加到 GitHub 之后
 
 1. 六个主 secret 都在 **Settings → Secrets and variables → Actions** 里（备用两项可空）。
-2. 推送 `vX.Y.Z` tag 后，`Prerelease` 的 `package` job 会导入证书、用 Developer ID + hardened runtime 打包、`notarytool submit --wait`、staple，再写 `build-info.json` 的 `signing=developer-id`、`notarized=true`。
+2. 推送 `vX.Y.Z` tag 后，发行 workflow 的打包 job 应导入证书、用 Developer ID + hardened runtime 打包、`notarytool submit --wait`、staple，再写 `build-info.json` 的 `signing=developer-id`、`notarized=true`。`main` 目前还没有这条流水线，需要先补齐打包与 DMG 步骤，见 [发行指南](RELEASING.md#v2-发行流水线待补齐)。
 3. 缺任何必需 secret 时该 job 直接失败，**不会再发 ad-hoc 公开包**。
 4. 证书轮换：重新导出 `.p12` / 新建 API Key，更新对应 secret；不要改 bundle id `com.deskfuse.app`。
 
@@ -128,9 +128,9 @@ base64 -i AuthKey_XXXXXXXXXX.p8 | pbcopy
 ```sh
 set -a && source .env && set +a
 CODESIGN_IDENTITY="Developer ID Application: 你的名字 (TEAMID)" \
-DESKFUSE_REQUIRE_NOTARIZE=1 \
-DESKFUSE_DMG_FINDER_LAYOUT=0 \
-./scripts/package-macos.sh --homebrew
+  python3 interop/build-native-dev-app.py --production --release
+# 生成 DMG 后（v2 打包步骤待补齐）再提交公证并 staple：
+./scripts/notarize-macos.sh "dist/DeskFuse-arm64.dmg"
 ```
 
 `scripts/import-developer-id.sh` 只给 CI 或本机没有把证书装进登录钥匙串时用。

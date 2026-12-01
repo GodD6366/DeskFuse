@@ -1,0 +1,1937 @@
+import AppKit
+import Combine
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+import Network
+
+@MainActor
+final class DevicesPeerSession: ObservableObject, Identifiable {
+    let id: DeviceID
+    private(set) var peer: TrustedPeer
+    private let identity: NativeIdentity
+    private let directory: URL
+    private weak var runtime: AppRuntime?
+    weak var coordinator: DevicesModel?
+    private var coordinatorObservation: AnyCancellable?
+
+    @Published private(set) var mainSnapshot: MainConnectionSnapshot?
+    @Published private(set) var busy = false
+    @Published private(set) var mainError: String?
+    @Published private(set) var recoveryMessage: String?
+    @Published private(set) var restoreOnLaunch = true
+    @Published private(set) var automaticReconnect: Bool
+    @Published private(set) var reconnecting = false
+    /// Kind of the interface the current attempt is bound to (雷电/有线/Wi-Fi), nil when the system picks.
+    @Published private(set) var routeKind: String?
+    /// Interface the current connection was bound to; nil when the system picked the route.
+    @Published private(set) var routeInterface: String?
+    /// Only the dialing side chooses the outgoing interface.
+    var canSwitchRoute: Bool { mainActive && reconnectPlan?.accepting == false }
+    var activeInterfaceNames: [String] {
+        guard mainActive else { return [] }
+        return routeInterface.map { [$0] } ?? main?.connectionRoute?.interfaceNames ?? []
+    }
+    var activeRouteDisplayKind: String? {
+        guard mainActive else { return nil }
+        if let routeKind { return routeKind }
+        if let name = activeInterfaceNames.first, let kind = coordinator?.interfaceKind(name) {
+            return kind
+        }
+        if let type = main?.connectionRoute?.interfaceTypes.first {
+            switch type {
+            case "wired": return "有线"
+            case "wifi": return "Wi-Fi"
+            case "cellular": return "蜂窝网络"
+            default: break
+            }
+        }
+        return nil
+    }
+    var activeRemoteEndpoint: String? {
+        guard mainActive else { return nil }
+        if let raw = main?.connectionRoute?.remoteEndpoint, !raw.isEmpty,
+           let formatted = Self.formatRouteEndpoint(raw) {
+            return formatted
+        }
+        if let manual = manualAddress {
+            return "\(manual.host):\(manual.port)"
+        }
+        return nil
+    }
+    var controlRoundTripMilliseconds: UInt64? {
+        guard mainActive else { return nil }
+        return main?.controlRoundTripMilliseconds
+    }
+    private static func formatRouteEndpoint(_ raw: String) -> String? {
+        guard let split = raw.lastIndex(of: "#") else {
+            return NativeConnectionRoute.isIPv6Address(raw) ? nil : raw
+        }
+        let host = String(raw[..<split])
+        let port = String(raw[raw.index(after: split)...])
+        guard !NativeConnectionRoute.isIPv6Address(host) else { return nil }
+        return "\(host):\(port)"
+    }
+    @Published private(set) var port: UInt16?
+    @Published private(set) var receiveClipboard = false
+    @Published private(set) var transferItems: [IncomingTransfer] = []
+    @Published private(set) var outgoingFiles: [TransferManifest] = []
+    @Published private(set) var outgoingFileStatus: [UUID: OutgoingTransferState] = [:]
+    @Published private(set) var receiveFiles = false
+    @Published private(set) var transferBusy = false
+    @Published private(set) var transferError: String?
+    @Published private(set) var transferStatus = ""
+    @Published private(set) var clipboardItems: [IncomingClipboardItem] = []
+    @Published private(set) var clipboardBusy = false
+    @Published private(set) var automaticClipboardSync = false
+    @Published private(set) var clipboardStatus = ""
+    @Published private(set) var clipboardError: String?
+    @Published private(set) var workflowSyncStatus = ""
+    @Published private(set) var remoteWorkflowSnapshot: NativeWorkflowRemoteConnection.Snapshot?
+    @Published var remoteWorkflowRuleID = ""
+    @Published private(set) var remoteWorkflowBusy = false
+    @Published private(set) var remoteWorkflowStatus = ""
+    @Published private(set) var audioSnapshot: NativeAudioConnectionSnapshot?
+    @Published private(set) var audioError: String?
+    @Published private(set) var updatesAvailable = false
+    @Published private(set) var inputReceiving = false
+    @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
+    @Published private(set) var inputRemoteWallpapers: [String: NSImage] = [:]
+    @Published private(set) var inputRemoteTopology: UInt64 = 0
+    @Published private(set) var inputError: String?
+    @Published var inputRemoteDisplayID = "" { didSet { persistScreenLayout() } }
+    @Published var remoteScreenSide = ScreenSide.right { didSet { persistScreenLayout() } }
+
+    var mainActive: Bool { main?.isActive == true }
+    var hasMainAttempt: Bool { main != nil && main?.isStopped == false }
+    var canReconnect: Bool {
+        coordinator?.connectionBlocksAreEmpty == true && reconnectPlan != nil && !hasMainAttempt && !busy && !reconnecting
+    }
+    var mainStatus: String {
+        if reconnecting, !mainActive { return "正在恢复连接（第 \(reconnectAttempts) 次）…" }
+        return switch mainSnapshot?.phase {
+        case .prepared: "正在准备连接…"
+        case .waiting: "等待这台设备连接"
+        case .connecting: "正在连接…"
+        case .checkingTrust: "正在验证双方会话…"
+        case .active: "已连接 · \(mainSnapshot?.transport == .quic ? "QUIC" : "TCP")\(activeRouteDisplayKind.map { " · \($0)" } ?? "")"
+        case .closed: "连接已断开"
+        case nil: "尚未连接"
+        }
+    }
+    var inputAvailable: Bool { mainActive && inputTarget != nil }
+    var inputAppleFnAvailable: Bool { main?.inputAppleFnAvailable == true }
+    var inputCanDeliverMouseIntent: Bool {
+        mainActive && inputTarget != nil && inputSource?.canCapture == true
+    }
+    var clipboardAvailable: Bool {
+        runtime?.preferences.isFeatureEnabled(.clipboard) == true && main?.clipboardAvailable == true && clipboard?.isStopped == false
+    }
+    var clipboardSyncPaused: Bool { runtime?.preferences.isClipboardSyncPaused(for: id) == true }
+    var clipboardSyncActive: Bool { clipboardAvailable && !clipboardSyncPaused && receiveClipboard && automaticClipboardSync }
+    private var clipboardFileSyncActive: Bool { clipboardSyncActive && main?.clipboardFilesAvailable == true && receiveFiles }
+    var canShareClipboardFiles: Bool { clipboardFileSyncActive && transfer?.peerAllowsClipboardFiles == true }
+    var canChangeClipboardSync: Bool { runtime?.preferencesLoaded == true && runtime?.preferences.isFeatureEnabled(.clipboard) == true }
+    var clipboardSyncStatus: String {
+        if clipboardSyncActive { return "同步中" }
+        if canChangeClipboardSync, clipboardSyncPaused { return "已暂停" }
+        return "不可用"
+    }
+    var filesAvailable: Bool { mainActive && transfer?.isStopped == false }
+    var audioAvailable: Bool { mainActive && main?.audioAvailable == true }
+    var audioReady: Bool { audioAvailable && audio != nil }
+    var remoteWorkflowAvailable: Bool { main?.workflowRemoteAvailable == true }
+    var remoteWorkflowEnabled: Bool { remoteWorkflowSnapshot?.receivingEnabled == true }
+    var remoteWorkflowRules: [WorkflowRemoteRuleDescriptor] { remoteWorkflowSnapshot?.remoteRules ?? [] }
+    var remoteWorkflowLocalRules: [WorkflowRemoteRuleDescriptor] { remoteWorkflowSnapshot?.localGrantedRules ?? [] }
+    var remoteWorkflowLocalResultFiles: [URL] { remoteWorkflowSnapshot?.localResultFiles ?? [] }
+    var remoteWorkflowResult: WorkflowRemoteResult? { remoteWorkflowSnapshot?.lastResult }
+    var controlPhase: InputControllerPhase { inputSource?.phase ?? .idle }
+
+    private struct ReconnectPlan {
+        let accepting: Bool
+        let bindHost: NWEndpoint.Host?
+        let endpoint: NWEndpoint?
+        let mode: MainTransportMode
+        var port: UInt16?
+    }
+    private var reconnectPlan: ReconnectPlan?
+    private var reconnectArmed = false
+    private var reconnectAttempts = 0
+    private var reconnectGeneration = 0
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectCleanup: Task<Void, Never>?
+    private var mainReadyAt: UInt64?
+    private var mainPreparing: Task<NativeMainNode, any Error>?
+    private var main: NativeMainNode?
+    private var mainGeneration = 0
+    private var stopping = false
+    private func notifyCoordinator() {
+        coordinator?.objectWillChange.send()
+    }
+
+    private var transfer: TransferConnection?
+    private var transferCleanup: Task<Void, Never>?
+    private var clipboard: ClipboardConnection?
+    private var clipboardBulk: ClipboardBulkTransport?
+    private var clipboardCleanup: Task<Void, Never>?
+    private var clipboardConfiguration = 0
+    private var clipboardSyncBaseline: Int?
+    private var syncEpoch: UInt64 = 0
+    private struct AutomaticIncoming { let offer: UUID; let generation: Int; let epoch: UInt64 }
+    private var automaticIncoming: AutomaticIncoming?
+    private var automaticReceiver: Task<Void, Never>?
+    private(set) var mouseProfiles: MouseProfileConnection?
+    private var mouseForeground: MouseForegroundObserver?
+    private var workflowSync: WorkflowSyncConnection?
+    private var remoteWorkflows: NativeWorkflowRemoteConnection?
+    private var audio: NativeAudioConnection?
+    private var audioOpening: Task<Void, Never>?
+    private var audioCleanup: Task<Void, Never>?
+    private var updateConnection: NativeUpdateConnection?
+    private var inputTarget: NativeInputTarget?
+    private(set) var inputSource: NativeInputController?
+    private var inputCleanup: Task<Void, Never>?
+    private var wallpaperAnnounceTask: Task<Void, Never>?
+    private var restoringScreenLayout = false
+
+    init(peer: TrustedPeer, identity: NativeIdentity, directory: URL, runtime: AppRuntime?, automaticReconnect: Bool, savedConnection: NativePeerConnectionPreference? = nil) {
+        self.id = peer.deviceID
+        self.peer = peer
+        self.identity = identity
+        self.directory = directory
+        self.runtime = runtime
+        self.automaticReconnect = savedConnection?.automaticReconnect ?? automaticReconnect
+        self.reconnectArmed = self.automaticReconnect
+        if let savedConnection, (try? savedConnection.validate()) != nil {
+            self.restoreOnLaunch = savedConnection.restoreOnLaunch
+            let accepting: Bool
+            let bindHost: NWEndpoint.Host?
+            let endpoint: NWEndpoint?
+            let port: UInt16?
+            switch savedConnection.endpoint {
+            case let .listener(host, value):
+                accepting = true; bindHost = host.map { NWEndpoint.Host($0) }; endpoint = nil; port = value
+            case let .hostPort(host, value):
+                accepting = false; bindHost = nil
+                endpoint = .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: value)!)
+                port = nil
+            case let .bonjour(name, domain):
+                accepting = false; bindHost = nil
+                endpoint = .service(name: name, type: NativeDiscovery.serviceType, domain: domain, interface: nil)
+                port = nil
+            }
+            let restoredMode: MainTransportMode
+            if case .bonjour = savedConnection.endpoint, savedConnection.transport == .tcp,
+               let defaultMode = runtime?.preferences.defaultMainTransport, defaultMode != .tcp {
+                restoredMode = defaultMode
+            } else {
+                restoredMode = savedConnection.transport
+            }
+            self.reconnectPlan = ReconnectPlan(accepting: accepting, bindHost: bindHost,
+                endpoint: endpoint, mode: restoredMode, port: port)
+        }
+        coordinatorObservation = objectWillChange.sink { [weak self] in self?.notifyCoordinator() }
+    }
+
+    func update(peer: TrustedPeer) {
+        guard peer.deviceID == id else { return }
+        self.peer = peer
+    }
+
+    func begin(accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint?, mode: MainTransportMode,
+               listenPort: UInt16? = nil, isRecovery: Bool = false,
+               interfaceBinding: NativeInterfaceBinding? = nil, discoverOnly: Bool = false) async {
+        await coordinator?.environmentSettled()
+        guard coordinator?.connectionBlocksAreEmpty == true else {
+            mainError = "请解锁并恢复当前用户会话后再连接。"
+            return
+        }
+        guard !busy, !stopping, !hasMainAttempt else { return }
+        if !isRecovery {
+            cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect
+            recoveryMessage = nil
+        }
+        busy = true; mainError = nil
+        mainGeneration += 1
+        let operation = mainGeneration
+        defer { busy = false; mainPreparing = nil; stateChanged() }
+        do {
+            var binding = try interfaceBinding ?? coordinator?.connectionBinding()
+            try binding?.validate()
+            let found = !accepting && (isRecovery || discoverOnly)
+                ? await coordinator?.rediscoverEndpoint(for: id) : nil
+            let discovered = found?.endpoint
+            guard operation == mainGeneration, !stopping, !Task.isCancelled else { return }
+            routeInterface = binding?.name
+            routeKind = binding.flatMap { coordinator?.interfaceKind($0.name) }
+            if binding == nil, !accepting, let coordinator, case .service? = discovered ?? endpoint,
+               let route = coordinator.automaticRoute(seenOn: found?.interfaces ?? coordinator.interfacesSeen(for: id),
+                                                      attempt: reconnectAttempts) {
+                binding = route.binding; routeKind = route.kind; routeInterface = route.binding.name
+            }
+            if discoverOnly, discovered == nil {
+                mainError = "未发现这台已配对的设备。请在对端开启等待连接，或手动更改地址。"
+                return
+            }
+            let endpoint = switch discovered ?? endpoint {
+            case let .service(name, type, domain, _): NWEndpoint.service(name: name, type: type, domain: domain, interface: binding?.interface)
+            case let other: other
+            }
+            let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
+            guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
+            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
+            if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles]) }
+            if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
+            capabilities.insert(.audio)
+            capabilities.insert([.updates, .updateVersion, .updatePull])
+            let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
+            let preparation = Task {
+                try await NativeMainNode.open(
+                    identity: identity,
+                    peer: peer.deviceID,
+                    directory: directory,
+                    options: options,
+                    transport: mode == .tcp ? .tcp : .quic,
+                    tcpFallback: mode == .automatic,
+                    interfaceBinding: binding
+                )
+            }
+            mainPreparing = preparation
+            let opened = try await preparation.value
+            guard operation == mainGeneration, !stopping else { opened.close(); return }
+            main = opened
+            mainSnapshot = opened.snapshot
+            reconnectPlan = ReconnectPlan(accepting: accepting, bindHost: bindHost,
+                                          endpoint: accepting ? nil : endpoint, mode: mode, port: listenPort)
+            mainReadyAt = nil
+            if let exchange {
+                attachClipboard(exchange, to: opened, bindHost: bindHost)
+                await setAutomaticClipboardSync(runtime?.preferences.allowsClipboardSync(for: id) == true)
+                guard operation == mainGeneration, !stopping, !Task.isCancelled else { opened.close(); return }
+            }
+            opened.onSnapshot = { [weak self, weak opened] snapshot in
+                guard let self, let opened, self.main === opened else { return }
+                if snapshot.phase == .active, self.mainSnapshot?.phase != .active {
+                    self.clipboardSyncBaseline = self.runtime?.board.changeCount
+                }
+                self.mainSnapshot = snapshot
+                self.stateChanged()
+                if let port = snapshot.listeningPort { self.reconnectPlan?.port = port; self.port = port; self.persistConnection() }
+                if snapshot.phase == .closed {
+                    if let ready = self.mainReadyAt, NativePairingClock.milliseconds - ready >= 30_000 {
+                        self.reconnectAttempts = 0
+                    }
+                    self.mainReadyAt = nil
+                    self.coordinator?.sessionWillCloseInput(self)
+                    self.stopBusinessOwners()
+                    self.coordinator?.sessionDidCloseMain(self)
+                    self.scheduleReconnect(reason: snapshot.reason ?? "")
+                }
+                if snapshot.phase == .active {
+                    Task { await self.updateClipboardFileAvailability() }
+                    self.persistConnection()
+                    self.mainReadyAt = NativePairingClock.milliseconds
+                    if isRecovery {
+                        self.recoveryMessage = "连接已恢复。剪贴板按原设置同步，文件可从保存进度继续。"
+                    }
+                    if self.runtime != nil {
+                        do {
+                            try self.attachInput(to: opened)
+                            try self.attachWorkflowSync(to: opened)
+                            self.attachRemoteWorkflows(to: opened)
+                            self.attachAudio(to: opened)
+                            self.attachUpdates(to: opened)
+                        } catch {
+                            self.recordInput(error)
+                            opened.close(reason: "business-setup-failed:\(error)")
+                            return
+                        }
+                    }
+                    self.coordinator?.sessionDidActivate(self)
+                    self.coordinator?.remoteTopologyChanged(self)
+                }
+                if let reason = snapshot.reason, snapshot.phase == .closed,
+                   !reason.hasPrefix("environment:"),
+                   !["local-disconnected", "route-changed", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
+                    self.recordMain(reason)
+                }
+            }
+            if accepting {
+                let value = try await opened.startAccepting(bindHost: bindHost, port: listenPort)
+                if operation == mainGeneration { reconnectPlan?.port = value; port = value; persistConnection() }
+            } else if let endpoint {
+                try opened.connect(endpoint: endpoint)
+            } else {
+                throw PairingError.invalidState
+            }
+            guard operation == mainGeneration, !stopping else { opened.close(); return }
+        } catch {
+            if operation == mainGeneration {
+                if error as? PairingError == .incomplete {
+                    reconnectArmed = false
+                }
+                main?.close(); recordMain(String(describing: error))
+                if error is NetworkInterfaceError {
+                    mainError = DevicesModel.interfaceUnavailableMessage
+                }
+            }
+        }
+    }
+
+    func disconnect(reason: String = "local-disconnected") {
+        reconnectArmed = false; recoveryMessage = nil; cancelReconnect()
+        mainGeneration += 1
+        coordinator?.sessionWillCloseInput(self)
+        main?.close(reason: reason)
+        stopBusinessOwners()
+    }
+
+    /// Reconnects so the saved interface choice takes effect. Only the dialing side can
+    /// pick the outgoing route; returns false when this side cannot reconnect.
+    func reconnectOnSelectedRoute() async -> Bool {
+        guard mainActive, !busy, let plan = reconnectPlan, !plan.accepting else { return false }
+        disconnect(reason: "route-changed")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !canReconnect, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
+        guard canReconnect else { mainError = "暂时无法重新连接，请稍后在设备页点“重新连接”。"; return false }
+        await reconnect()
+        return true
+    }
+
+    func setAutomaticReconnect(_ enabled: Bool) {
+        automaticReconnect = enabled; reconnectArmed = enabled
+        persistConnection()
+        stateChanged()
+        if !enabled { cancelReconnect() }
+        else if main?.isStopped == true { scheduleReconnect(reason: mainSnapshot?.reason ?? "") }
+    }
+
+    var canRememberConnection: Bool { connectionPreference() != nil }
+
+    func setRestoreOnLaunch(_ enabled: Bool) {
+        guard !enabled || canRememberConnection else { return }
+        restoreOnLaunch = enabled
+        persistConnection()
+        stateChanged()
+    }
+
+    private func connectionPreference() -> NativePeerConnectionPreference? {
+        guard let plan = reconnectPlan else { return nil }
+        let endpoint: NativePeerConnectionPreference.Endpoint
+        if plan.accepting {
+            guard let port = plan.port, port > 0 else { return nil }
+            endpoint = .listener(host: plan.bindHost.map { String(describing: $0) }, port: port)
+        } else {
+            switch plan.endpoint {
+            case let .hostPort(host, port): endpoint = .hostPort(host: String(describing: host), port: port.rawValue)
+            case let .service(name, type, domain, _):
+                guard type == NativeDiscovery.serviceType || type == NativeDiscovery.serviceType + "." else { return nil }
+                endpoint = .bonjour(name: name, domain: domain)
+            default: return nil
+            }
+        }
+        let value = NativePeerConnectionPreference(endpoint: endpoint, transport: plan.mode,
+            automaticReconnect: automaticReconnect, restoreOnLaunch: restoreOnLaunch)
+        guard (try? value.validate()) != nil else { return nil }
+        return value
+    }
+
+    private func persistConnection() {
+        guard !stopping, let runtime, let value = connectionPreference() else { return }
+        var next = runtime.preferences
+        guard next.peerConnections[id.fingerprint] != value else { return }
+        next.peerConnections[id.fingerprint] = value
+        runtime.updatePreferences(next)
+    }
+
+    func reconnect() async {
+        guard canReconnect, let plan = reconnectPlan else { return }
+        cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect
+        let mainBeforeAttempt = main
+        await begin(
+            accepting: plan.accepting,
+            bindHost: plan.bindHost,
+            endpoint: plan.endpoint,
+            mode: plan.mode,
+            listenPort: plan.port,
+            isRecovery: true
+        )
+        guard !stopping, !hasMainAttempt, reconnectArmed, reconnectTask == nil else { return }
+        if let currentMain = main, currentMain !== mainBeforeAttempt, currentMain.isStopped {
+            scheduleReconnect(reason: mainSnapshot?.reason ?? "")
+        } else {
+            scheduleReconnect(reason: "transport:reconnect-failed")
+        }
+    }
+
+    var manualAddress: (host: String, port: String)? {
+        guard case let .hostPort(host, port) = reconnectPlan?.endpoint else { return nil }
+        return (String(describing: host), String(port.rawValue))
+    }
+
+    func changeAddress(to endpoint: NWEndpoint, defaultMode: MainTransportMode) async {
+        guard !mainActive, !busy else { return }
+        if hasMainAttempt { disconnect() }
+        await begin(accepting: false, bindHost: nil, endpoint: endpoint, mode: reconnectPlan?.mode ?? defaultMode)
+    }
+
+    func rediscoverAddress() async {
+        guard !mainActive, !busy else { return }
+        if hasMainAttempt { disconnect() }
+        await begin(accepting: false, bindHost: nil, endpoint: nil, mode: .tcp, discoverOnly: true)
+    }
+
+    func suspend() {
+        cancelReconnect()
+        mainGeneration += 1
+        coordinator?.sessionWillCloseInput(self)
+        main?.close(reason: "environment:suspended")
+        stopBusinessOwners()
+    }
+
+    func resumeReconnectIfArmed() {
+        guard automaticReconnect, reconnectArmed, reconnectPlan != nil, !hasMainAttempt,
+              coordinator?.connectionBlocksAreEmpty == true else { return }
+        scheduleReconnect(reason: "transport:environment-resumed")
+    }
+
+    func environmentResumed() {
+        recoveryMessage = automaticReconnect && reconnectArmed
+            ? "正在恢复连接。剪贴板会按原设置同步。"
+            : "请重新连接。剪贴板会按原设置同步。"
+    }
+
+    private func stateChanged() {
+        notifyCoordinator()
+        coordinator?.clipboardSyncStateChanged()
+    }
+
+    func retire(reason: String = "local-unpaired") async {
+        stopping = true
+        disconnect(reason: reason)
+        if let mainPreparing, let opened = try? await mainPreparing.value {
+            opened.close(reason: reason)
+        }
+        await automaticReceiver?.value
+        automaticReceiver = nil
+        await clipboardCleanup?.value
+        await transferCleanup?.value
+        await inputCleanup?.value
+        await audioCleanup?.value
+        await reconnectCleanup?.value
+    }
+
+    private func cancelReconnect() {
+        reconnectGeneration += 1; reconnecting = false
+        if let task = reconnectTask {
+            reconnectTask = nil; task.cancel()
+            let previous = reconnectCleanup
+            reconnectCleanup = Task { await previous?.value; await task.value }
+        }
+    }
+
+    /// A network path change (cable plugged, Wi-Fi back) is the best moment to retry; skip the backoff wait.
+    func retryReconnectNow() {
+        if main?.snapshot.phase == .waiting, main?.hasInvalidInterfaceBinding == true {
+            main?.close(reason: "transport:interface-binding-invalidated")
+            return
+        }
+        guard !busy, !hasMainAttempt else { return }
+        guard reconnectTask != nil else { resumeReconnectIfArmed(); return }
+        cancelReconnect()
+        scheduleReconnect(reason: "transport:network-changed", immediate: true)
+    }
+
+    private func scheduleReconnect(reason: String, immediate: Bool = false) {
+        guard coordinator?.connectionBlocksAreEmpty == true, automaticReconnect, reconnectArmed, !stopping,
+              reconnectTask == nil, let plan = reconnectPlan,
+              MainReconnectPolicy.shouldReconnect(forReason: reason) else { return }
+        reconnectAttempts += 1; reconnecting = true
+        if reconnectAttempts > 3 { recoveryMessage = "暂时连不上对方，会在网络恢复或每 30 秒自动再试。" }
+        reconnectGeneration += 1
+        let token = reconnectGeneration
+        let delay = MainReconnectPolicy.delaySeconds(forAttempt: reconnectAttempts, immediate: immediate)
+        let listenPort: UInt16? = MainReconnectPolicy.shouldFallbackToEphemeralPort(
+            accepting: plan.accepting,
+            bindHostPresent: plan.bindHost != nil,
+            attempts: reconnectAttempts,
+            lastReason: reason
+        ) ? nil : plan.port
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            var mainBeforeAttempt: NativeMainNode?
+            defer {
+                if token == self.reconnectGeneration {
+                    self.reconnectTask = nil; self.reconnecting = false
+                    if !self.stopping, !self.hasMainAttempt, self.reconnectArmed {
+                        let retryReason: String
+                        if let currentMain = self.main, currentMain !== mainBeforeAttempt, currentMain.isStopped {
+                            retryReason = self.mainSnapshot?.reason ?? ""
+                        } else {
+                            retryReason = "transport:retry-failed"
+                        }
+                        self.scheduleReconnect(reason: retryReason)
+                    }
+                }
+            }
+            do {
+                try await Task.sleep(for: .seconds(delay))
+                for _ in 0..<50 {
+                    guard token == self.reconnectGeneration, !self.stopping else { return }
+                    if !self.busy { break }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                try Task.checkCancellation()
+                guard token == self.reconnectGeneration, !self.stopping, !self.busy, !self.hasMainAttempt else { return }
+                mainBeforeAttempt = self.main
+                await self.begin(
+                    accepting: plan.accepting,
+                    bindHost: plan.bindHost,
+                    endpoint: plan.endpoint,
+                    mode: plan.mode,
+                    listenPort: listenPort,
+                    isRecovery: true
+                )
+            } catch { }
+        }
+    }
+
+    private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
+        let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
+        clipboardBulk = bulk
+        if let library = runtime?.transfers {
+            let files = TransferConnection(main: opened, bulk: bulk, library: library)
+            transfer = files; transferItems = []; transferError = nil; transferStatus = ""
+            try? files.setReceiveAllowed(true)
+            receiveFiles = files.receiveAllowed
+            files.onUpdate = { [weak self, weak files] items in
+                guard let self, self.transfer === files else { return }; self.transferItems = items
+            }
+            files.clipboardGeneration = { [weak self, weak files] in
+                guard let self, self.transfer === files, self.clipboardFileSyncActive else { return nil }
+                return self.runtime?.finderPaste.incomingGeneration
+            }
+            files.onClipboardOffer = { [weak self, weak files] item, generation in
+                guard let self, let files, self.transfer === files, self.canShareClipboardFiles else { return }
+                self.runtime?.finderPaste.publish(.init(
+                    manifest: item.manifest,
+                    source: self.id,
+                    online: { [weak self, weak files] in
+                        guard let self, let files else { return false }
+                        return self.transfer === files && !files.isStopped && files.peerAllowsClipboardFiles
+                            && files.items.contains(where: { $0.id == item.id && $0.isOffered })
+                            && self.clipboardFileSyncActive
+                    },
+                    download: { [weak self, weak files] report in
+                        guard let self, let files, self.transfer === files else { throw FinderPasteFailure.offline }
+                        try await self.downloadClipboardFile(item.id, using: files, report: report)
+                    }
+                ), expectedGeneration: generation)
+            }
+            files.onOutgoing = { [weak self, weak files] manifests in
+                guard let self, self.transfer === files else { return }; self.outgoingFiles = manifests
+            }
+            files.onOutgoingStatus = { [weak self, weak files] status in
+                guard let self, self.transfer === files else { return }; self.outgoingFileStatus = status
+            }
+            files.onError = { [weak self, weak files] error in
+                guard let self, self.transfer === files else { return }
+                self.coordinator?.recordDiagnostic(error)
+                self.transferError = error
+            }
+        }
+        let bridge = ClipboardConnection(exchange: exchange, sendBulk: { [weak bulk] message in
+            guard let bulk else { throw BulkProtocolError.closed }
+            try await bulk.send(message)
+        }, sendCheckingAdmission: { [weak opened] message, admitted in
+            guard let opened else { throw ControlProtocolError.notReady }
+            try await opened.sendClipboard(message, admitted: admitted)
+        })
+        bulk.onPayload = { [weak bridge] message in
+            guard let bridge else { throw ClipboardWireError.notAllowed }
+            try bridge.receiveBulk(message)
+        }
+        bulk.onClosed = { [weak self, weak bridge] in
+            if let bridge, !bridge.isStopped { try? bridge.bulkClosed() }
+            if let files = self?.transfer, !files.isStopped { try? files.bulkClosed() }
+        }
+        bridge.onBulkFailure = { [weak self, weak bridge] failure in
+            guard let self, self.clipboard === bridge else { return }
+            self.coordinator?.recordDiagnostic(String(String(describing: failure).prefix(1024)))
+            self.clipboardError = "大对象传输中断，未完成的内容没有标为可用。请重新下载；主连接与键鼠控制仍可使用。"
+        }
+        clipboard = bridge; receiveClipboard = false; clipboardItems = []; clipboardStatus = ""; clipboardError = nil
+        opened.onClipboard = { [weak bridge] message in
+            guard let bridge else { throw ClipboardWireError.notAllowed }
+            try bridge.receive(message)
+        }
+        bridge.onFailure = { [weak self, weak bridge] failure in
+            guard let self, self.clipboard === bridge else { return }
+            self.coordinator?.recordDiagnostic(String(String(describing: failure).prefix(1024)))
+            self.clipboardError = "剪贴板连接已关闭，本机剪贴板没有被覆盖。请重新连接后再试。"
+            self.disconnect(reason: "clipboard-failed")
+        }
+        bridge.onUpdate = { [weak self, weak bridge] items, effects in
+            guard let self, self.clipboard === bridge else { return }
+            self.clipboardItems = items
+            if let runtime = self.runtime,
+               let activeOfferID = runtime.remoteClipboardPaste.activeOfferID,
+               let progressItem = items.first(where: { $0.offerID == activeOfferID }) {
+                runtime.remoteClipboardPaste.updateProgress(
+                    offerID: activeOfferID,
+                    receivedBytes: progressItem.receivedBytes,
+                    totalBytes: progressItem.byteCount
+                )
+            }
+            if self.clipboardSyncActive, let runtime = self.runtime {
+                for effect in effects {
+                    if case let .send(.receipt(offerID, .accepted)) = effect,
+                       effects.contains(where: { if case let .received(_, receivedID, _) = $0 { return receivedID == offerID }; return false }),
+                       let item = items.first(where: { $0.offerID == offerID }) {
+                        let expectedGeneration: Int
+                        if !item.locallyAvailable {
+                            let incomingBase = runtime.remoteClipboardPaste.incomingGeneration
+                            let placeholderGeneration = runtime.remoteClipboardPaste.publish(
+                                .init(
+                                    offerID: item.offerID,
+                                    historyID: item.historyID,
+                                    title: item.title,
+                                    sourceName: self.peer.name,
+                                    totalBytes: item.byteCount,
+                                    online: { [weak self, weak bridge] in
+                                        guard let self, let bridge else { return false }
+                                        return self.clipboard === bridge && !bridge.isStopped && self.clipboardSyncActive
+                                            && self.clipboardItems.contains(where: { $0.offerID == item.offerID && !$0.expired })
+                                    },
+                                    ensureDownload: { [weak self] in
+                                        self?.startAutomaticReceiver()
+                                    },
+                                    cancelDownload: { [weak self, weak bridge] in
+                                        guard let self, let bridge, self.clipboard === bridge, !bridge.isStopped else { return }
+                                        self.cancelledClipboardOffer = item.offerID
+                                        try? await bridge.cancelDownload(offerID: item.offerID)
+                                    }
+                                ),
+                                expectedGeneration: incomingBase
+                            )
+                            runtime.monitorOwnership()
+                            expectedGeneration = placeholderGeneration ?? incomingBase
+                        } else {
+                            expectedGeneration = runtime.board.changeCount
+                        }
+                        self.automaticIncoming = AutomaticIncoming(
+                            offer: offerID,
+                            generation: expectedGeneration,
+                            epoch: self.syncEpoch
+                        )
+                    }
+                }
+                self.startAutomaticReceiver()
+            }
+            for effect in effects {
+                switch effect {
+                case .received: self.runtime?.historyChanged()
+                case let .receipt(_, status):
+                    self.clipboardStatus = status == .accepted ? "对端已接收内容引用" : "对端未接收：\(Self.clipboardRecovery(status))"
+                case let .failed(offerID, status):
+                    self.failedClipboardOffer = offerID
+                    let message = Self.clipboardRecovery(status)
+                    self.clipboardError = message
+                    self.runtime?.remoteClipboardPaste.didFail(offerID: offerID, message: message)
+                case let .rejected(offerID, reason):
+                    self.failedClipboardOffer = offerID
+                    let message = switch reason {
+                    case .unsupportedFormat: "这条内容的格式不支持同步。请复制为普通文本或图片后重试。"
+                    case .storage: "本机未能保存这条内容。请检查磁盘空间，或在剪贴板页删除不再需要的记录后重试。"
+                    }
+                    self.clipboardError = message
+                    self.runtime?.remoteClipboardPaste.didFail(offerID: offerID, message: message)
+                case .send, .sendBulk: break
+                }
+            }
+        }
+    }
+
+    private func stopClipboard() {
+        clipboardConfiguration += 1
+        automaticClipboardSync = false; syncEpoch += 1
+        automaticIncoming = nil
+        automaticReceiver?.cancel()
+        automaticReceiver = nil
+        if let activeOfferID = runtime?.remoteClipboardPaste.activeOfferID,
+           clipboardItems.contains(where: { $0.offerID == activeOfferID }) {
+            runtime?.remoteClipboardPaste.clearIfOwned(offerID: activeOfferID)
+        }
+        if let files = transfer {
+            transfer = nil; files.stop(); receiveFiles = false; transferItems = []; outgoingFiles = []
+            outgoingFileStatus = [:]
+            let previous = transferCleanup
+            transferCleanup = Task { await previous?.value; await files.close() }
+        }
+        clipboardBulk?.stop(); clipboardBulk = nil
+        guard let bridge = clipboard else { return }
+        clipboard = nil; bridge.stop(); receiveClipboard = false; clipboardItems = []
+        let previous = clipboardCleanup
+        clipboardCleanup = Task { await previous?.value; await bridge.close() }
+    }
+
+    func setFileReceiving(_ allowed: Bool) {
+        do { try transfer?.setReceiveAllowed(allowed); receiveFiles = transfer?.receiveAllowed ?? false }
+        catch { recordFile(error) }
+        Task { await updateClipboardFileAvailability() }
+    }
+
+    func chooseFiles() async {
+        guard filesAvailable, !transferBusy, transfer != nil else { return }
+        let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = true
+        panel.allowsMultipleSelection = true; panel.prompt = "发送"
+        guard await panel.begin() == .OK else { return }
+        await shareFiles(panel.urls)
+    }
+
+    /// Explicit drag-and-drop path. It uses the same immutable snapshot and
+    /// announcement path as the file picker; dropping never auto-accepts on the
+    /// receiving Mac.
+    func shareFiles(_ urls: [URL]) async {
+        guard filesAvailable, !transferBusy, !urls.isEmpty else { return }
+        do { try await sendFiles(urls) } catch { recordFile(error) }
+    }
+
+    func sendFiles(_ urls: [URL]) async throws {
+        guard filesAvailable, let files = transfer else { throw TransferError.closed }
+        guard !transferBusy else { throw TransferError.inUse }
+        transferBusy = true; transferError = nil
+        defer { transferBusy = false }
+        try await files.share(urls)
+        guard transfer === files else { throw TransferError.closed }
+        transferStatus = "已发送文件任务"
+    }
+
+    func announceFiles(_ manifest: TransferManifest) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; transferError = nil; defer { transferBusy = false }
+        do { try await files.announce(manifest.transferID); transferStatus = "已重新发送文件引用，可从已保存进度继续下载" }
+        catch { recordFile(error) }
+    }
+
+    func removeSourceFiles(_ manifest: TransferManifest) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; defer { transferBusy = false }
+        do { try await files.removeSource(manifest.transferID) } catch { recordFile(error) }
+    }
+
+    func removeReceivedFiles(_ item: IncomingTransfer) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; defer { transferBusy = false }
+        do { try await files.removeReceived(item.id) } catch { recordFile(error) }
+    }
+
+    func downloadFiles(_ item: IncomingTransfer) async {
+        guard !transferBusy, let files = transfer else { return }
+        transferBusy = true; transferError = nil
+        defer { transferBusy = false }
+        do { try await files.download(item.id) } catch { recordFile(error) }
+    }
+
+    func cancelFiles(_ item: IncomingTransfer) { do { try transfer?.cancel(item.id) } catch { recordFile(error) } }
+
+    func copyFiles(_ item: IncomingTransfer) async {
+        guard !transferBusy, let runtime else { return }
+        transferBusy = true; transferError = nil
+        defer { transferBusy = false }
+        do { try await runtime.copyFiles(item.manifest, source: peer.deviceID); transferStatus = "已复制本地文件，可粘贴到 Finder" }
+        catch { recordFile(error) }
+    }
+
+    private func recordFile(_ error: any Error) {
+        coordinator?.recordDiagnostic(error)
+        transferError = (error as? AppActionError).map {
+            if case .clipboardChanged = $0 { true } else { false }
+        } == true ? "准备文件时剪贴板已改变，请重新复制。" : TransferConnection.recovery(error)
+    }
+
+    func setAutomaticClipboardSync(_ enabled: Bool) async {
+        await configureClipboard(receiving: enabled, automatically: enabled)
+    }
+
+    func setClipboardSyncPaused(_ paused: Bool) {
+        runtime?.updatePreferences { $0.setClipboardSyncPaused(paused, for: id) }
+    }
+
+    func refreshClipboardSyncPreference() {
+        objectWillChange.send()
+        Task { [weak self] in
+            guard let self else { return }
+            await self.setAutomaticClipboardSync(self.runtime?.preferences.allowsClipboardSync(for: self.id) == true)
+        }
+    }
+
+    private func configureClipboard(receiving: Bool, automatically: Bool) async {
+        guard let bridge = clipboard, !bridge.isStopped else { return }
+        clipboardConfiguration += 1
+        let configuration = clipboardConfiguration
+        syncEpoch += 1; automaticClipboardSync = false
+        automaticIncoming = nil
+        if !receiving { receiveClipboard = false }
+        defer { stateChanged(); Task { await updateClipboardFileAvailability() } }
+        do {
+            try await bridge.setReceiveAllowed(receiving)
+            guard clipboard === bridge, clipboardConfiguration == configuration else { return }
+            receiveClipboard = bridge.receiveAllowed
+            automaticClipboardSync = automatically && receiveClipboard
+            if automaticClipboardSync {
+                clipboardSyncBaseline = runtime?.board.changeCount
+                clipboardError = nil
+            }
+        } catch {
+            guard clipboard === bridge, clipboardConfiguration == configuration else { return }
+            recordClipboard(error)
+        }
+    }
+
+    // The coordinator captures each local generation once for all peers.
+    func handleLocalClipboardChange(_ generation: Int) -> UInt64? {
+        guard clipboardSyncActive, generation != clipboardSyncBaseline else { return nil }
+        syncEpoch += 1; automaticIncoming = nil
+        return syncEpoch
+    }
+
+    func shareAutomaticCapture(_ id: UUID, generation: Int, epoch: UInt64) async {
+        guard clipboardSyncActive, syncEpoch == epoch,
+              let runtime, runtime.board.changeCount == generation,
+              let bridge = clipboard, !bridge.isStopped, !Task.isCancelled else { return }
+        do {
+            try await bridge.share(id, admitted: { [weak self, weak runtime] in
+                self?.clipboardSyncActive == true && self?.syncEpoch == epoch && runtime?.board.changeCount == generation
+            })
+            if clipboard === bridge, clipboardSyncActive, syncEpoch == epoch, runtime.board.changeCount == generation {
+                clipboardError = nil
+            }
+        }
+        catch { recordAutomaticCaptureFailure(error, epoch: epoch) }
+    }
+
+    private func updateClipboardFileAvailability() async {
+        guard main?.clipboardFilesAvailable == true, let transfer else { return }
+        try? await transfer.setClipboardAvailability(clipboardFileSyncActive)
+    }
+
+    func shareClipboardFiles(_ manifest: TransferManifest, generation: Int, epoch: UInt64) async {
+        guard canShareClipboardFiles, syncEpoch == epoch, runtime?.board.changeCount == generation, let transfer else { return }
+        do {
+            try await transfer.announceClipboard(manifest, admitted: { [weak self, weak transfer] in
+                guard let self else { return false }
+                return self.transfer === transfer && self.canShareClipboardFiles && self.syncEpoch == epoch
+                    && self.runtime?.board.changeCount == generation
+            })
+        } catch { recordClipboardFileFailure(error, epoch: epoch) }
+    }
+
+    func recordClipboardFileFailure(_ error: any Error, epoch: UInt64) {
+        guard clipboardSyncActive, syncEpoch == epoch, !Task.isCancelled else { return }
+        if let capture = error as? ClipboardCaptureError, [.empty, .sensitive, .ownPublication, .unsupported, .changedDuringRead, .timeout].contains(capture) { return }
+        clipboardError = FinderPasteFailure.message(error)
+    }
+
+    private func downloadClipboardFile(_ id: UUID, using files: TransferConnection,
+                                       report: @MainActor (Double) -> Void) async throws {
+        guard clipboardFileSyncActive, transfer === files else { throw FinderPasteFailure.offline }
+        guard !transferBusy, files.items.first(where: { $0.id == id })?.active != true else { throw TransferError.inUse }
+        transferBusy = true
+        defer {
+            if Task.isCancelled, files.items.contains(where: { $0.id == id && $0.active }) { try? files.cancel(id) }
+            transferBusy = false
+        }
+        do { try await files.download(id) }
+        catch {
+            guard clipboardFileSyncActive, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
+            throw error
+        }
+        while true {
+            try Task.checkCancellation()
+            guard clipboardFileSyncActive, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
+            guard let item = files.items.first(where: { $0.id == id }) else { throw FinderPasteFailure.withdrawn }
+            if let failure = item.failure { throw FinderPasteFailure.transfer(failure) }
+            if item.progress?.phase == .verified { return }
+            if let progress = item.progress, progress.totalBytes > 0 {
+                report(Double(progress.receivedBytes) / Double(progress.totalBytes))
+            }
+            guard item.active else { throw FinderPasteFailure.withdrawn }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    func recordAutomaticCaptureFailure(_ error: any Error, epoch: UInt64) {
+        guard clipboardSyncActive, syncEpoch == epoch, !Task.isCancelled else { return }
+        if let capture = error as? ClipboardCaptureError,
+           [.empty, .sensitive, .ownPublication, .multipleItems, .fileTransferRequired, .unsupported, .changedDuringRead, .timeout].contains(capture) {
+            // A background read timeout is a local, transient capture miss (already in
+            // diagnostics); it is not a device problem and the next copy retries.
+            return
+        }
+        recordClipboard(error)
+    }
+
+    private var failedClipboardOffer: UUID?
+    private var cancelledClipboardOffer: UUID?
+    private var activeClipboardDownloadOffer: UUID?
+
+    private func startAutomaticReceiver() {
+        guard automaticReceiver == nil, automaticIncoming != nil else { return }
+        automaticReceiver = Task { [weak self] in
+            guard let self else { return }
+            defer { self.automaticReceiver = nil }
+            while self.clipboardSyncActive, !Task.isCancelled, let candidate = self.automaticIncoming,
+                  let runtime = self.runtime, let bridge = self.clipboard, !bridge.isStopped {
+                self.automaticIncoming = nil
+                self.failedClipboardOffer = nil
+                if self.cancelledClipboardOffer == candidate.offer {
+                    self.cancelledClipboardOffer = nil
+                    continue
+                }
+                guard let item = self.clipboardItems.first(where: { $0.offerID == candidate.offer }), !item.expired else {
+                    runtime.remoteClipboardPaste.didFail(offerID: candidate.offer, message: "远端剪贴板内容已过期，请在对端重新复制。")
+                    continue
+                }
+                do {
+                    if !item.locallyAvailable {
+                        var attempt = 0
+                        while attempt < 2 {
+                            try await bridge.cancelDownload(excludingOfferID: item.offerID)
+                            guard self.automaticClipboardSync, self.syncEpoch == candidate.epoch,
+                                  self.cancelledClipboardOffer != candidate.offer else { break }
+                            if item.requiresBulk {
+                                guard let bulk = self.clipboardBulk else { throw ClipboardWireError.requiresBulk }
+                                try await bulk.ensureActive()
+                                guard self.syncEpoch == candidate.epoch, self.automaticClipboardSync,
+                                      self.cancelledClipboardOffer != candidate.offer else { break }
+                            }
+                            self.activeClipboardDownloadOffer = item.offerID
+                            defer {
+                                if self.activeClipboardDownloadOffer == item.offerID {
+                                    self.activeClipboardDownloadOffer = nil
+                                }
+                            }
+                            try await bridge.prepare(item.offerID, usingBulk: item.requiresBulk)
+                            let seconds = min(570, 15 + (item.byteCount + 262_143) / 262_144)
+                            let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+                            while !Task.isCancelled, self.clipboard === bridge, self.automaticClipboardSync,
+                                  self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
+                                  self.failedClipboardOffer != candidate.offer, self.cancelledClipboardOffer != candidate.offer,
+                                  self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == false,
+                                  ContinuousClock.now < deadline {
+                                try await Task.sleep(for: .milliseconds(20))
+                            }
+                            if self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == true {
+                                break
+                            }
+                            // Retry once if an idle-closing or transient Bulk child dropped mid-transfer while main stayed alive.
+                            if attempt == 0, item.requiresBulk, self.mainActive, self.clipboard === bridge,
+                               self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
+                               self.cancelledClipboardOffer != candidate.offer,
+                               self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.expired == false,
+                               self.failedClipboardOffer == candidate.offer {
+                                self.failedClipboardOffer = nil
+                                self.clipboardError = nil
+                                attempt += 1
+                                continue
+                            }
+                            if self.clipboard === bridge, self.syncEpoch == candidate.epoch,
+                               self.failedClipboardOffer != candidate.offer, self.cancelledClipboardOffer != candidate.offer,
+                               self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == false {
+                                try await bridge.cancelDownload(offerID: candidate.offer)
+                                if self.automaticIncoming == nil, ContinuousClock.now >= deadline {
+                                    throw ClipboardWireError.expired
+                                }
+                            }
+                            break
+                        }
+                    }
+                    guard self.clipboardSyncActive, self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
+                          self.cancelledClipboardOffer != candidate.offer,
+                          self.clipboard === bridge, self.receiveClipboard, !Task.isCancelled,
+                          self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == true else { continue }
+                    try await runtime.copy(
+                        item.historyID,
+                        expectedGeneration: candidate.generation,
+                        isUserInitiated: false
+                    ) {
+                        self.clipboardSyncActive && self.syncEpoch == candidate.epoch
+                            && self.automaticIncoming == nil && self.cancelledClipboardOffer != candidate.offer
+                            && self.clipboard === bridge && self.receiveClipboard
+                    }
+                    runtime.remoteClipboardPaste.didPublish(offerID: candidate.offer, copiedGeneration: runtime.board.changeCount)
+                    self.clipboardStatus = "已自动同步到本机剪贴板"
+                    self.clipboardError = nil
+                } catch {
+                    if case AppActionError.clipboardChanged = error {
+                        runtime.remoteClipboardPaste.refresh()
+                        continue
+                    }
+                    guard self.automaticClipboardSync, !Task.isCancelled else {
+                        runtime.remoteClipboardPaste.clearIfOwned(offerID: candidate.offer)
+                        return
+                    }
+                    self.recordClipboard(error)
+                    runtime.remoteClipboardPaste.didFail(
+                        offerID: candidate.offer,
+                        message: self.clipboardError ?? "未能完成跨设备剪贴板传输，请在对端重新复制。"
+                    )
+                }
+            }
+        }
+    }
+
+    func setClipboardReceiving(_ enabled: Bool) async {
+        await configureClipboard(receiving: enabled, automatically: false)
+    }
+
+    func sendCurrentClipboard() async {
+        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard, let runtime else { return }
+        clipboardBusy = true; clipboardError = nil; clipboardStatus = ""
+        defer { clipboardBusy = false }
+        do {
+            let id = try await runtime.captureForSharing()
+            runtime.historyChanged()
+            guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+            try await bridge.share(id)
+            if clipboard === bridge, clipboardStatus.isEmpty { clipboardStatus = "内容引用已发送，等待对端确认" }
+        } catch { recordClipboard(error) }
+    }
+
+    func sendClipboardHistory(_ historyID: UUID) async throws {
+        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard else {
+            throw ClipboardWireError.notAllowed
+        }
+        clipboardBusy = true; clipboardError = nil; clipboardStatus = ""
+        defer { clipboardBusy = false }
+        do {
+            guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+            try await bridge.share(historyID)
+            if clipboard === bridge, clipboardStatus.isEmpty {
+                clipboardStatus = "内容引用已发送，等待对端确认"
+            }
+        } catch {
+            recordClipboard(error)
+            throw error
+        }
+    }
+
+    func prepareClipboard(_ item: IncomingClipboardItem) async {
+        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard else { return }
+        clipboardBusy = true; clipboardError = nil
+        defer { clipboardBusy = false }
+        do {
+            if item.requiresBulk {
+                guard let bulk = clipboardBulk else { throw ClipboardWireError.requiresBulk }
+                try await bulk.ensureActive()
+                guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+                try await bridge.prepare(item.offerID, usingBulk: true)
+            } else {
+                try await bridge.prepare(item.offerID)
+            }
+        } catch { recordClipboard(error) }
+    }
+
+    /// Downloads a received reference so it can be pasted. nil: this peer did not send it.
+    func fetchClipboard(historyID: UUID, allowPreempt: Bool = true) async -> Bool? {
+        guard let item = clipboardItems.first(where: { $0.historyID == historyID }) else { return nil }
+        if item.locallyAvailable { return true }
+        guard !item.expired, clipboardAvailable, let bridge = clipboard else { return false }
+        let offer = item.offerID
+        if !allowPreempt {
+            if let active = activeClipboardDownloadOffer, active != offer { return false }
+            if let pending = automaticIncoming?.offer, pending != offer { return false }
+        }
+        if failedClipboardOffer == offer { failedClipboardOffer = nil }
+        for attempt in 0..<2 {
+            do {
+                // Coalesce with an in-flight download of the SAME offer; only cancel a different offer.
+                try await bridge.cancelDownload(excludingOfferID: offer)
+                if item.requiresBulk {
+                    guard let bulk = clipboardBulk else { throw ClipboardWireError.requiresBulk }
+                    try await bulk.ensureActive()
+                }
+                guard clipboard === bridge else { return false }
+                activeClipboardDownloadOffer = offer
+                try await bridge.prepare(offer, usingBulk: item.requiresBulk)
+            } catch {
+                if activeClipboardDownloadOffer == offer { activeClipboardDownloadOffer = nil }
+                recordClipboard(error); return false
+            }
+            defer {
+                if activeClipboardDownloadOffer == offer { activeClipboardDownloadOffer = nil }
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(min(570, 15 + (item.byteCount + 262_143) / 262_144)))
+            while !Task.isCancelled, ContinuousClock.now < deadline, clipboard === bridge, failedClipboardOffer != offer,
+                  activeClipboardDownloadOffer == offer,
+                  let current = clipboardItems.first(where: { $0.offerID == offer }), !current.expired {
+                if current.locallyAvailable { return true }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            if clipboardItems.first(where: { $0.offerID == offer })?.locallyAvailable == true { return true }
+            if attempt == 0, item.requiresBulk, mainActive, clipboard === bridge, !Task.isCancelled,
+               failedClipboardOffer == offer,
+               clipboardItems.first(where: { $0.offerID == offer })?.expired == false {
+                failedClipboardOffer = nil
+                clipboardError = nil
+                continue
+            }
+            if Task.isCancelled || ContinuousClock.now >= deadline {
+                try? await bridge.cancelDownload(offerID: offer)
+            }
+            break
+        }
+        return clipboardItems.first(where: { $0.offerID == offer })?.locallyAvailable == true
+    }
+
+    func copyClipboard(_ item: IncomingClipboardItem) async {
+        guard !clipboardBusy, item.locallyAvailable, let runtime else { return }
+        clipboardBusy = true; clipboardError = nil
+        defer { clipboardBusy = false }
+        do { try await runtime.copy(item.historyID); clipboardStatus = "已复制到本机剪贴板" }
+        catch { recordClipboard(error) }
+    }
+
+    private func recordClipboard(_ value: any Error) {
+        coordinator?.recordDiagnostic(value)
+        if let wire = value as? ClipboardWireError {
+            switch wire {
+            case .requiresBulk: clipboardError = Self.clipboardRecovery(.requiresBulk)
+            case .expired: clipboardError = Self.clipboardRecovery(.expired)
+            case .notAllowed: clipboardError = "当前连接未允许接收，或连接已关闭。请先连接并在本机开启接收。"
+            case .tooLarge: clipboardError = "本次连接的内容数量或排队预算已满。请重连后再发送。"
+            default: clipboardError = "这份内容尚未准备完成，请重试。"
+            }
+        } else if let action = value as? AppActionError, case .clipboardChanged = action {
+            clipboardError = "准备内容时剪贴板发生变化，未覆盖新复制。请再按一次复制。"
+        } else {
+            clipboardError = HistoryPresentation.recovery(value)
+        }
+    }
+
+    private static func clipboardRecovery(_ status: ClipboardWireStatus) -> String {
+        switch status {
+        case .accepted: "已接收引用"
+        case .permissionDenied: "请在对端开启剪贴板接收，再重新发送。"
+        case .requiresBulk: "本次连接未能使用大对象通道。请确认两端版本支持后重连，再重新发送。"
+        case .expired: "对端保留期已到，请让对端重新发送。"
+        case .unavailable: "对端内容不可用、格式不受支持或下载超时。请让对端重新发送。"
+        case .failed: "对端保存失败。请检查对端的剪贴板历史占用和磁盘空间，再重新发送。"
+        }
+    }
+
+    private func attachWorkflowSync(to opened: NativeMainNode) throws {
+        guard workflowSync == nil, opened.workflowsAvailable, let session = runtime?.workflows else { return }
+        let connection = try WorkflowSyncConnection(
+            main: opened,
+            export: { try await session.syncCatalog() },
+            merge: { try await session.mergeRemoteRecords($0) }
+        )
+        workflowSync = connection
+        workflowSyncStatus = "工作流：正在核对"
+        connection.onChanged = { [weak self, weak connection] state in
+            guard let self, self.workflowSync === connection else { return }
+            switch state {
+            case .checking: self.workflowSyncStatus = "工作流：正在核对"
+            case .synchronizing: self.workflowSyncStatus = "工作流：正在同步"
+            case .synchronized: self.workflowSyncStatus = "工作流：两端目录已确认一致"
+            case .unavailable: self.workflowSyncStatus = "工作流：暂不可用，稍后重试"
+            case let .failed(reason):
+                self.workflowSyncStatus = "工作流同步未完成，请重连后重试"
+                self.coordinator?.recordDiagnostic(reason)
+            case .closed: self.workflowSyncStatus = ""
+            }
+        }
+    }
+
+    private func attachRemoteWorkflows(to opened: NativeMainNode) {
+        guard remoteWorkflows == nil, opened.workflowRemoteAvailable, let runtime else { return }
+        do {
+            let connection = try NativeWorkflowRemoteConnection(
+                main: opened,
+                resultsDirectory: runtime.directory.appendingPathComponent("Workflows/RemoteResults", isDirectory: true),
+                controller: { [weak self] in self?.runtime?.automationController },
+                manualRunActive: { [weak self] in self?.runtime?.manualWorkflowRunActive ?? false }
+            )
+            remoteWorkflows = connection
+            remoteWorkflowSnapshot = connection.snapshot
+            remoteWorkflowStatus = ""
+            connection.onSnapshot = { [weak self, weak connection] snapshot in
+                guard let self, self.remoteWorkflows === connection else { return }
+                self.remoteWorkflowSnapshot = snapshot
+                if let error = snapshot.error, !error.isEmpty {
+                    self.remoteWorkflowStatus = error
+                } else if let status = Self.remoteWorkflowSenderStatus(snapshot.sender) {
+                    self.remoteWorkflowStatus = status
+                }
+                if !snapshot.remoteRules.contains(where: { $0.id == self.remoteWorkflowRuleID }) {
+                    self.remoteWorkflowRuleID = snapshot.remoteRules.first?.id ?? ""
+                }
+            }
+            Task { [weak connection] in
+                guard let connection else { return }
+                await connection.start()
+            }
+        } catch {
+            remoteWorkflowStatus = "远端工作流不可用：\(String(describing: error))"
+        }
+    }
+
+    private static func remoteWorkflowSenderStatus(_ state: NativeWorkflowRemoteSender.State) -> String? {
+        switch state {
+        case .idle: return nil
+        case .sending: return "已发送触发请求，等待对端确认。"
+        case let .unknown(_, detail): return "对端未在 3 秒内确认准入：\(detail)。结果未知，不会自动重试。"
+        case .accepted: return "对端已接受，正在执行。"
+        case .cancelling: return "已请求取消，等待对端确认。"
+        case .result: return "已收到对端结果。"
+        case .cancelled: return "对端已取消这次运行。"
+        case let .failed(_, code, detail): return "对端未执行：\(detail)（\(String(describing: code))）"
+        case let .unavailable(message): return message
+        }
+    }
+
+    func setRemoteWorkflowEnabled(_ enabled: Bool) async {
+        guard let connection = remoteWorkflows, !remoteWorkflowBusy else { return }
+        remoteWorkflowBusy = true
+        defer { remoteWorkflowBusy = false }
+        do {
+            try await connection.setReceivingEnabled(enabled)
+            remoteWorkflowStatus = enabled
+                ? "已允许这台设备触发本机 \(connection.snapshot.localGrantedRules.count) 条规则；断开后自动撤销。"
+                : "已撤销这台设备的远端触发授权。"
+        } catch NativeWorkflowRemoteAuthorization.AuthorizationError.noEnabledRules {
+            remoteWorkflowStatus = "本机没有已启用的“远端授权”规则。请先在工作流自动化里创建并启用。"
+        } catch {
+            remoteWorkflowStatus = "远端授权未生效：\(String(describing: error))"
+        }
+    }
+
+    func triggerRemoteWorkflow() async {
+        guard let connection = remoteWorkflows, !remoteWorkflowBusy, !remoteWorkflowRuleID.isEmpty else { return }
+        guard connection.trigger(ruleID: remoteWorkflowRuleID) else {
+            remoteWorkflowStatus = "已有请求在等待结果，或当前连接不支持远端工作流。"
+            return
+        }
+        remoteWorkflowStatus = "已发送触发请求，等待对端确认。"
+    }
+
+    func cancelRemoteWorkflow() {
+        remoteWorkflows?.cancelOutgoing()
+        remoteWorkflowStatus = "已请求取消；等待对端确认。"
+    }
+
+    func shareRemoteWorkflowResultFiles() async {
+        guard let files = remoteWorkflows?.shareableResultFiles(), !files.isEmpty else {
+            remoteWorkflowStatus = "本机没有可发送的结果文件。"
+            return
+        }
+        guard let transfer, !transfer.isStopped else {
+            remoteWorkflowStatus = "文件传输通道尚未就绪，请重连后再发送。"
+            return
+        }
+        do {
+            try await transfer.share(files)
+            remoteWorkflowStatus = "已把结果文件加入文件传输，等待对端下载。"
+        } catch {
+            remoteWorkflowStatus = "结果文件未能发送：\(String(describing: error))"
+        }
+    }
+
+    private func stopRemoteWorkflows() {
+        remoteWorkflows?.close()
+        remoteWorkflows = nil
+        remoteWorkflowSnapshot = nil
+        remoteWorkflowRuleID = ""
+        remoteWorkflowStatus = ""
+        remoteWorkflowBusy = false
+    }
+
+    private func attachAudio(to opened: NativeMainNode) {
+        guard audio == nil, audioOpening == nil, opened.audioAvailable else { return }
+        let uid = coordinator?.audioDeviceUID ?? ""
+        audioOpening = Task { [weak self, weak opened] in
+            guard let self, let opened else { return }
+            defer { self.audioOpening = nil }
+            do {
+                let publisher = NativeVirtualMicrophonePublisher()
+                let device = NativeAudioPlaybackDevice(open: { grant in
+                    let endpoint = try NativeVirtualMicrophoneEndpoint(
+                        peer: grant.peer,
+                        mainSessionID: grant.mainSession.mainSessionID,
+                        mainGeneration: grant.mainSession.generation,
+                        audioSessionID: grant.audioSessionID
+                    )
+                    if publisher.isOpen {
+                        publisher.close()
+                    }
+                    try publisher.open(endpoint: endpoint, configuration: .init(channelCount: grant.parameters.channels))
+                    return try NativeVirtualMicrophoneRenderSink(
+                        publisher: publisher,
+                        binding: endpoint,
+                        codecAvailability: OpusCodec.linkedAvailability
+                    )
+                }, close: { publisher.close() })
+                let connection = try await NativeAudioConnection.open(
+                    main: opened,
+                    playbackDevice: device,
+                    inputDeviceUID: uid.isEmpty ? nil : uid
+                )
+                guard !Task.isCancelled, !self.stopping, self.main === opened, opened.isActive else {
+                    await connection.close(); return
+                }
+                self.audio = connection
+                self.applyAudioPolicy(to: connection)
+                self.audioSnapshot = connection.snapshot
+                self.audioError = nil
+                connection.onChanged = { [weak self, weak connection] state in
+                    guard let self, self.audio === connection else { return }
+                    self.audioSnapshot = state
+                    self.coordinator?.audioStateChanged(self)
+                }
+                self.coordinator?.microphoneDemandChanged()
+            } catch {
+                if !Task.isCancelled, self.main === opened {
+                    self.audioError = "音频初始化失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    /// No manual start on either side: a trusted peer's request is accepted
+    /// whenever the feature is on, and the
+    /// receiver requests only while an app reads the virtual microphone.
+    func applyAudioPolicy(to target: NativeAudioConnection? = nil) {
+        guard let connection = target ?? audio else { return }
+        // Mic permission is checked live per request (rejected as endpointNotPermitted).
+        let enabled = runtime?.preferences.isFeatureEnabled(.microphone) ?? true
+        if connection.snapshot.captureAllowed != enabled { connection.setCaptureAllowed(enabled) }
+        if connection.snapshot.receivingAllowed != enabled { connection.setReceivingAllowed(enabled) }
+    }
+
+    func requestAudio(_ direction: AudioDirection) async {
+        guard let audio else { audioError = "音频尚未就绪，请重新连接。"; return }
+        guard coordinator?.reserveAudioPlayback(self, enabling: direction == .playback) == true else { return }
+        do { try await audio.request(direction); audioError = nil }
+        catch {
+            if case NativeAudioConnectionError.rejected(.featureDisabled) = error {
+                audioError = "\(peer.name) 关闭了麦克风共享功能，请在那台 Mac 的设置中打开。"
+            } else {
+                audioError = error.localizedDescription
+            }
+            if direction == .playback { coordinator?.releaseAudioPlayback(self) }
+        }
+    }
+
+    func stopAudio(_ direction: AudioDirection) {
+        audio?.stop(direction)
+        if direction == .playback { coordinator?.releaseAudioPlayback(self) }
+    }
+
+    func clearAudioError() {
+        audioError = nil
+        audio?.clearError()
+    }
+
+    func setAudioMuted(_ value: Bool) async { await audio?.setMuted(value) }
+    func selectAudioInput(_ uid: String?) { audio?.selectInputDevice(uid) }
+
+    private func stopAudioConnection() {
+        let opening = audioOpening; opening?.cancel()
+        let owner = audio; audio = nil; audioSnapshot = nil; audioError = nil
+        coordinator?.releaseAudioPlayback(self)
+        let prior = audioCleanup
+        audioCleanup = Task {
+            await prior?.value
+            await opening?.value
+            await owner?.close()
+        }
+    }
+
+    private func attachUpdates(to opened: NativeMainNode) {
+        guard updateConnection == nil, opened.updatesAvailable else { return }
+        let connection = NativeUpdateConnection(
+            main: opened,
+            localPackageProvider: { [weak self] in self?.runtime?.updates.localPackage }
+        )
+        let peerID = id.fingerprint
+        connection.onPeerOffer = { [weak self] offer in
+            guard let self else { return }
+            self.runtime?.updates.registerPeerOffer(offer, peerID: peerID, peerName: self.peer.name)
+        }
+        connection.onPeerVersion = { [weak self] info in
+            self?.runtime?.updates.registerPeerVersion(info, peerID: peerID)
+        }
+        connection.onServingError = { [weak self] releaseID, message in
+            self?.runtime?.updates.recordServingError(peerID: peerID, releaseID: releaseID, message: message)
+        }
+        connection.onServingProgress = { [weak self] releaseID, sent, total in
+            self?.runtime?.updates.recordServingProgress(peerID: peerID, releaseID: releaseID, sent: sent, total: total)
+        }
+        connection.onTriggerReceived = { [weak self] releaseID in
+            guard let self, let runtime = self.runtime else {
+                return (false, "本机暂未就绪")
+            }
+            return await runtime.updates.handleIncomingTrigger(
+                peerID: peerID,
+                peerName: self.peer.name,
+                releaseID: releaseID,
+                session: self
+            )
+        }
+        connection.onTriggerAck = { [weak self] releaseID, accepted, message in
+            guard let self else { return }
+            self.runtime?.updates.recordTriggerAck(
+                peerID: peerID,
+                releaseID: releaseID,
+                accepted: accepted,
+                message: message
+            )
+        }
+        connection.onOfferRequested = { [weak self] in
+            guard let self else { return }
+            self.runtime?.updates.servePullRequest(peerID: peerID, session: self)
+        }
+        updateConnection = connection
+        updatesAvailable = true
+        if let updates = runtime?.updates, let release = updates.currentRelease {
+            let info = PeerUpdateVersion(channel: updates.channel, release: release, architecture: updates.architecture)
+            Task { [weak self, weak connection] in
+                do { try await connection?.announceVersion(info) }
+                catch { self?.coordinator?.recordDiagnostic(error.localizedDescription) }
+            }
+        }
+    }
+
+    private func stopUpdateConnection() {
+        updateConnection?.stop()
+        updateConnection = nil
+        updatesAvailable = false
+        runtime?.updates.removePeer(peerID: id.fingerprint)
+    }
+
+    func downloadPeerUpdate(
+        offer: PeerUpdateOffer,
+        destination: URL,
+        onProgress: @escaping @MainActor (UInt64, UInt64) -> Void
+    ) async throws -> URL {
+        guard let updateConnection else {
+            throw NativeUpdateError.message("对端更新通道未就绪")
+        }
+        return try await updateConnection.download(offer: offer, destination: destination, onProgress: onProgress)
+    }
+
+    func cancelPeerUpdateDownload() {
+        updateConnection?.cancelDownload()
+    }
+
+    func pushUpdate(
+        prepare: @MainActor () async throws -> NativeUpdateConnection.LocalPackage,
+        sending: @MainActor (PeerUpdateOffer) -> Void,
+        awaitingAck: @MainActor () -> Void
+    ) async throws {
+        guard let updateConnection else {
+            throw NativeUpdateError.message("对端更新通道未就绪")
+        }
+        try await updateConnection.push(prepare: prepare, sending: sending, awaitingAck: awaitingAck)
+    }
+
+    var canRequestPeerOffer: Bool { updateConnection?.canRequestOffer == true }
+
+    func requestPeerOffer() async throws {
+        guard let updateConnection else { throw NativeUpdateError.message("对端更新通道未就绪") }
+        try await updateConnection.requestOffer()
+    }
+
+    func announcePeerUpdate(_ local: NativeUpdateConnection.LocalPackage) async throws {
+        guard let updateConnection else { throw NativeUpdateError.message("对端更新通道未就绪") }
+        try await updateConnection.announce(local)
+    }
+
+    func cancelPushedUpdate(releaseID: UUID) {
+        reportPeerUpdateFailure(releaseID: releaseID, message: "对方已取消推送更新")
+    }
+
+    func reportPeerUpdateFailure(releaseID: UUID, message: String) {
+        updateConnection?.notifyPeerOfTransferFailure(releaseID: releaseID, reason: message)
+    }
+
+    var updateActivityInProgress: Bool {
+        transferBusy || clipboardBusy || transferItems.contains(where: \.active) ||
+            outgoingFileStatus.values.contains(.transferring) || audioOpening != nil ||
+            [audioSnapshot?.capture, audioSnapshot?.playback].contains { $0 != nil && $0 != .closed }
+    }
+
+    private func attachInput(to opened: NativeMainNode) throws {
+        guard inputTarget == nil, opened.isActive, let coordinator else { return }
+        if opened.mouseProfilesAvailable {
+            let profiles = try MouseProfileConnection(main: opened)
+            profiles.onFailure = { [weak opened] _ in opened?.close(reason: "mouse-profile-sync-failed") }
+            mouseProfiles = profiles
+            mouseForeground = MouseForegroundObserver(context: profiles.context)
+            coordinator.attachMouseProfiles(self)
+        }
+        var displays = coordinator.inputLocalDisplays
+        if displays.isEmpty, let refreshed = try? DevicesModel.localInputDisplays(), !refreshed.isEmpty {
+            coordinator.inputLocalDisplays = refreshed
+            if coordinator.inputLocalDisplayID.isEmpty {
+                coordinator.inputLocalDisplayID = refreshed.first?.id ?? ""
+            }
+            displays = refreshed
+        }
+        let target = try NativeInputTarget(
+            main: opened,
+            local: opened.localDeviceID,
+            displaySinks: displaySinks(for: displays),
+            topologyGeneration: coordinator.inputTopologyGeneration
+        )
+        let profiles = mouseProfiles
+        target.onMouseIntent = { [weak profiles] event in
+            guard let profiles else { throw ControlProtocolError.unsupportedCapability }
+            if event.phase == .down, profiles.context.snapshot(for: event).profile == nil {
+                try profiles.requestVersion(for: event)
+            }
+        }
+        target.admitGrant = { [weak self] in
+            guard let self, let coordinator = self.coordinator else { return false }
+            return coordinator.admitInputReceive(self)
+        }
+        inputTarget = target
+        try? target.setAllowed(coordinator.shouldAllowIncomingInput(from: self))
+        inputReceiving = target.allowed
+        inputError = nil
+        opened.onInputLease = { [weak self, weak target, weak opened] message in
+            guard let self, let target, self.inputTarget === target, self.main === opened else {
+                throw InputTargetError.unavailable
+            }
+            switch message {
+            case let .targets(generation, displays):
+                guard generation > self.inputRemoteTopology else { throw InputTargetError.protocolViolation }
+                if self.coordinator?.controlSession === self {
+                    self.coordinator?.endInputControl()
+                    self.coordinator?.inputError = DevicesModel.screenLayoutChangedMessage
+                }
+                self.inputRemoteTopology = generation
+                self.inputRemoteDisplays = displays
+                self.restoringScreenLayout = true
+                if let saved = self.runtime?.preferences.screenLayouts[self.peer.deviceID.fingerprint] {
+                    if displays.contains(where: { $0.id == saved.remoteDisplayID }) {
+                        self.inputRemoteDisplayID = saved.remoteDisplayID
+                    } else {
+                        self.inputRemoteDisplayID = displays.first?.id ?? ""
+                    }
+                    self.remoteScreenSide = saved.side
+                } else {
+                    self.inputRemoteDisplayID = displays.first?.id ?? ""
+                }
+                self.restoringScreenLayout = false
+                self.coordinator?.remoteTopologyChanged(self)
+                self.coordinator?.syncSavedScreenLayoutToPeer(self)
+            case let .layoutSync(revision, payload):
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.coordinator?.receiveRemoteScreenLayout(payload, revision: revision, from: self)
+                }
+            case let .displayWallpaper(displayID, jpeg):
+                if jpeg.isEmpty {
+                    self.inputRemoteWallpapers.removeValue(forKey: displayID)
+                } else if let image = NSImage(data: jpeg) {
+                    self.inputRemoteWallpapers[displayID] = image
+                }
+            case .requestWallpapers:
+                if let displays = self.coordinator?.inputLocalDisplays, !displays.isEmpty, let opened = self.main {
+                    self.announceLocalWallpapers(displays, on: opened, forceRefresh: true)
+                }
+            case .controllerPresence, .controllerSelection, .forgetControllerEnvironment:
+                self.coordinator?.receiveInputEnvironment(message, from: self)
+            case .request:
+                try target.receiveLease(message)
+            case .renew, .release:
+                try target.receiveLease(message)
+            default:
+                try self.inputSource?.receive(message)
+            }
+        }
+        opened.onInputEnvelope = { [weak target] in
+            guard let target else { throw InputTargetError.unavailable }
+            try target.receive($0)
+        }
+        target.onChanged = { [weak self, weak target] in
+            guard let self, let target, self.inputTarget === target else { return }
+            self.inputReceiving = target.allowed
+            if let failure = target.failure {
+                self.coordinator?.recordDiagnostic(failure)
+                self.inputError = "本机输入执行未能完成，连接已关闭。请检查辅助功能权限后重试。"
+            }
+            self.coordinator?.inputTargetChanged(self)
+            self.stateChanged()
+        }
+        announceInputDisplays(displays, topology: coordinator.inputTopologyGeneration, on: opened)
+        if !opened.wallpaperPullAvailable {
+            announceLocalWallpapers(displays, on: opened)
+        }
+        coordinator.sendCurrentInputEnvironment(to: self)
+    }
+
+    var screenLayoutSyncAvailable: Bool { main?.screenLayoutSyncAvailable == true }
+    var wallpaperPullAvailable: Bool { main?.wallpaperPullAvailable == true }
+    var inputEnvironmentAvailable: Bool { main?.inputEnvironmentAvailable == true }
+
+    func sendInputEnvironment(_ message: InputLeaseWireMessage) {
+        guard let opened = main, opened.isActive, opened.inputEnvironmentAvailable else { return }
+        Task { [weak self, weak opened] in
+            guard let self, let opened, self.main === opened, opened.isActive else { return }
+            try? await opened.sendInputLease(message) {
+                self.main === opened && opened.isActive
+            }
+        }
+    }
+
+    func sendScreenLayout(_ layout: ScreenLayout, revision: UInt64) {
+        guard let opened = main, opened.isActive, opened.screenLayoutSyncAvailable else { return }
+        guard let payload = try? ScreenLayoutStore.encode(layout),
+              payload.count <= InputLeaseWireMessage.maximumLayoutPayloadBytes else { return }
+        Task { [weak self, weak opened] in
+            guard let self, let opened, self.main === opened, opened.isActive else { return }
+            try? await opened.sendInputLease(.layoutSync(revision: revision, payload: payload)) {
+                self.main === opened && opened.isActive
+            }
+        }
+    }
+
+    func requestRemoteWallpapers() {
+        guard let opened = main, opened.isActive, opened.wallpaperPullAvailable else { return }
+        Task { [weak self, weak opened] in
+            guard let self, let opened, self.main === opened, opened.isActive else { return }
+            try? await opened.sendInputLease(.requestWallpapers) {
+                self.main === opened && opened.isActive
+            }
+        }
+    }
+
+    func reannounceWallpapers() {
+        guard let main, let coordinator else { return }
+        announceLocalWallpapers(coordinator.inputLocalDisplays, on: main)
+    }
+
+    func announceLocalWallpapers(_ displays: [InputDisplayDescriptor], on opened: NativeMainNode, forceRefresh: Bool = false) {
+        guard opened.isActive, opened.screenLayoutSyncAvailable, !displays.isEmpty else { return }
+        wallpaperAnnounceTask?.cancel()
+        wallpaperAnnounceTask = Task { [weak self, weak opened] in
+            if forceRefresh || displays.contains(where: { ScreenWallpaper.shared.previews[$0.id] == nil }) {
+                await ScreenWallpaper.shared.refresh()
+            }
+            var missingDisplays: [InputDisplayDescriptor] = []
+            for display in displays {
+                guard !Task.isCancelled, let self, let opened, self.main === opened, opened.isActive else { return }
+                guard let jpeg = ScreenWallpaper.shared.previews[display.id]?.jpeg else {
+                    missingDisplays.append(display)
+                    continue
+                }
+                await self.sendWallpaperWithBackpressureRetry(displayID: display.id, jpeg: jpeg, on: opened)
+            }
+            // Retry once after a short delay if any display missed transiently (e.g. just woke/unlocked).
+            guard !missingDisplays.isEmpty, !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard !Task.isCancelled else { return }
+            await ScreenWallpaper.shared.refresh()
+            for display in missingDisplays {
+                guard !Task.isCancelled, let self, let opened, self.main === opened, opened.isActive else { return }
+                guard let jpeg = ScreenWallpaper.shared.previews[display.id]?.jpeg else { continue }
+                await self.sendWallpaperWithBackpressureRetry(displayID: display.id, jpeg: jpeg, on: opened)
+            }
+        }
+    }
+
+    private func sendWallpaperWithBackpressureRetry(displayID: String, jpeg: Data, on opened: NativeMainNode) async {
+        let delaysMs: [UInt64] = [200, 500, 1_000]
+        for attempt in 0...delaysMs.count {
+            guard !Task.isCancelled, self.main === opened, opened.isActive else { return }
+            do {
+                try await opened.sendInputLease(.displayWallpaper(displayID: displayID, jpeg: jpeg)) {
+                    self.main === opened && opened.isActive
+                }
+                return
+            } catch ControlProtocolError.backpressure {
+                guard attempt < delaysMs.count else { return }
+                try? await Task.sleep(for: .milliseconds(delaysMs[attempt]))
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func displaySinks(for displays: [InputDisplayDescriptor]) -> [String: InputSinkFactory] {
+        let mouseContext = mouseProfiles?.context
+        return Dictionary(uniqueKeysWithValues: displays.map { display -> (String, InputSinkFactory) in
+            let bounds = display.bounds
+            return (display.id, {
+                let sink = try MacCGEventSink(
+                    bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height),
+                    initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y)
+                )
+                if let mouseContext { return MouseIntentBatchSink(sink: sink, context: mouseContext) }
+                return sink
+            })
+        })
+    }
+
+    private func announceInputDisplays(_ displays: [InputDisplayDescriptor], topology: UInt64, on opened: NativeMainNode) {
+        Task { [weak self, weak opened] in
+            guard let self, let opened, self.main === opened else { return }
+            do {
+                try await opened.sendInputLease(.targets(topologyGeneration: topology, displays: displays)) {
+                    self.coordinator?.inputTopologyGeneration == topology
+                }
+            } catch {
+                if self.main === opened, opened.isActive, self.coordinator?.inputTopologyGeneration == topology {
+                    self.recordInput(error)
+                    opened.close(reason: "input-topology-failed")
+                }
+            }
+        }
+    }
+
+    func prepareControlSource() throws -> NativeInputController {
+        if let source = inputSource, !source.isStopped { return source }
+        guard let main, main.isActive else { throw InputControllerError.unavailable }
+        let source = try NativeInputController(main: main)
+        let profiles = mouseProfiles
+        source.admitMouseIntent = { [weak profiles] event in
+            guard let profiles else { throw MouseProfileError.notAcknowledged }
+            try profiles.admitOutgoing(event)
+        }
+        source.onChanged = { [weak self, weak source] in
+            guard let self, let source, self.inputSource === source else { return }
+            self.coordinator?.controlSourceChanged(self, source: source)
+        }
+        inputSource = source
+        return source
+    }
+
+    func reportAudio(_ message: String) {
+        audioError = message
+    }
+
+    func reportMainError(_ message: String) {
+        mainError = message
+        stateChanged()
+    }
+
+    func refreshInputTopology() async {
+        guard !stopping, let main, main.isActive, let coordinator else { return }
+        do {
+            if let inputTarget {
+                let displays = coordinator.inputLocalDisplays
+                let revision = coordinator.inputTopologyGeneration
+                try inputTarget.updateDisplays(displaySinks(for: displays), topologyGeneration: revision)
+                if !displays.isEmpty {
+                    announceInputDisplays(displays, topology: revision, on: main)
+                    if !main.wallpaperPullAvailable {
+                        announceLocalWallpapers(displays, on: main)
+                    }
+                }
+            } else {
+                try attachInput(to: main)
+            }
+        } catch {
+            recordInput(error)
+        }
+    }
+
+    func setInputTargetAllowed(_ allowed: Bool) throws {
+        try inputTarget?.setAllowed(allowed)
+    }
+
+    func revokeInputTarget() {
+        try? inputTarget?.setAllowed(false)
+    }
+    var inputReleasePending: Bool { inputTarget?.hasPendingRelease == true }
+    var inputLeaseActive: Bool { inputTarget?.lease != nil }
+    func waitForInputRelease() async {
+        try? await inputTarget?.waitForRelease()
+        await inputCleanup?.value
+    }
+
+    func checkInputDeniedWithoutCapture() async throws -> Bool {
+        guard let target = inputTarget, let display = inputRemoteDisplays.first else {
+            throw InputControllerError.unavailable
+        }
+        _ = target
+        let source = try prepareControlSource()
+        defer {
+            if source.phase == .idle {
+                if inputSource === source { inputSource = nil }
+            } else {
+                source.stop()
+                if inputSource === source { inputSource = nil }
+            }
+        }
+        try await source.request(
+            displayID: display.id,
+            topologyGeneration: inputRemoteTopology,
+            bounds: display.bounds
+        )
+        let timeout = ContinuousClock.now.advanced(by: .seconds(2))
+        while source.phase == .requesting, ContinuousClock.now < timeout {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return source.phase == .idle && source.denial == .permissionDenied
+            && coordinator?.inputCaptureActive == false
+    }
+
+    private func stopBusinessOwners() {
+        stopUpdateConnection()
+        stopAudioConnection()
+        workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
+        stopRemoteWorkflows()
+        mouseForeground?.close(); mouseForeground = nil
+        coordinator?.detachMouseProfiles(self)
+        mouseProfiles?.close(); mouseProfiles = nil
+        stopClipboard()
+        stopInputOwners()
+    }
+
+    private func stopInputOwners() {
+        wallpaperAnnounceTask?.cancel()
+        wallpaperAnnounceTask = nil
+        let source = inputSource; inputSource = nil
+        source?.stop()
+        let target = inputTarget; inputTarget = nil
+        target?.stop()
+        let previous = inputCleanup
+        if let target {
+            inputCleanup = Task {
+                await previous?.value
+                await target.close()
+            }
+        }
+        inputReceiving = false
+        inputRemoteDisplays = []
+        inputRemoteWallpapers = [:]
+        inputRemoteTopology = 0
+    }
+
+    private func persistScreenLayout() {
+        guard !restoringScreenLayout, !inputRemoteDisplayID.isEmpty else { return }
+        coordinator?.persistLegacyScreenLayout(self)
+    }
+
+    private func recordInput(_ error: any Error) {
+        coordinator?.recordDiagnostic(error)
+        inputError = DevicesModel.inputFailureMessage(error)
+    }
+
+    private func recordMain(_ value: String) {
+        coordinator?.recordDiagnostic(value)
+        if value.contains("network-path-changed") || value.contains("network-unavailable") {
+            mainError = "网络路径已变化或不可用，旧会话已关闭，控制和传输已停止。"
+        } else if value.contains("trust") || value.contains("incomplete") {
+            mainError = "本机配对记录已变化，连接已关闭。请在两端核对记录，需要时重新配对。"
+        } else {
+            mainError = "连接未能保持。请确认对端正在等待连接，然后重新连接、更改地址或重新发现。"
+        }
+    }
+}

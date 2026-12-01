@@ -24,7 +24,7 @@
 ## 2. 构建与调用
 
 ```sh
-cd /Users/godd/workspace/DeskFuse
+cd <repo-root>
 swift build --package-path native/macos --product deskfuse-migration
 ```
 
@@ -95,12 +95,12 @@ deskfuse-migration rollback-review --plan /absolute/migration-plan \
   "schema": 1,
   "transactionID": "review-2026-11-22",
   "roots": {
-    "workspace": "/Users/me/DeskFuseMigration/workspace",
-    "source": "/Users/me/DeskFuseMigration/v1",
-    "staging": "/Users/me/DeskFuseMigration/staging",
-    "target": "/Users/me/DeskFuseMigration/v2"
+    "workspace": "$HOME/DeskFuseMigration/workspace",
+    "source": "$HOME/DeskFuseMigration/v1",
+    "staging": "$HOME/DeskFuseMigration/staging",
+    "target": "$HOME/DeskFuseMigration/v2"
   },
-  "v1InstanceLock": "/Users/me/DeskFuseMigration/v1/instance.lock",
+  "v1InstanceLock": "$HOME/DeskFuseMigration/v1/instance.lock",
   "identity": {
     "localDeviceID": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     "legacyLocalDeviceID": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
@@ -205,7 +205,7 @@ sqlite3 -json /absolute/v1/state.sqlite3 \
     {
       "key": "file_transfer_policy_v1",
       "artifact": "fileTransferSettings",
-      "value": "{\"enabled\":true,\"small_file_prefetch_enabled\":true,\"small_file_threshold_bytes\":1048576,\"cache_max_bytes\":1073741824,\"download_directory\":\"/Users/me/Downloads\"}"
+      "value": "{\"enabled\":true,\"small_file_prefetch_enabled\":true,\"small_file_threshold_bytes\":1048576,\"cache_max_bytes\":1073741824,\"download_directory\":\"$HOME/Downloads\"}"
     }
   ]
 }

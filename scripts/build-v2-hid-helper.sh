@@ -73,18 +73,21 @@ FILE="$(xcrun --find file)"
 OTOOL="$(xcrun --find otool)"
 
 CORE_SOURCES=(
-  "$ROOT"/native/macos/DeskFuseCore/HIDPP/*.swift
-  "$ROOT"/native/macos/DeskFuseCore/Mouse/MouseProfile.swift
-  "$ROOT"/native/macos/DeskFuseCore/Mouse/MouseIntentResolver.swift
-  "$ROOT"/native/macos/DeskFuseCore/Mouse/MouseIntentState.swift
-  "$ROOT"/native/macos/DeskFuseCore/Input/InputTypes.swift
-  "$ROOT"/native/macos/DeskFuseCore/Input/InputExecutionThread.swift
-  "$ROOT"/native/macos/DeskFuseCore/Input/InputReceiver.swift
-  "$ROOT"/native/macos/DeskFuseCore/Input/MacInputEnvironment.swift
-  "$ROOT"/native/macos/DeskFuseCore/Input/MacInputCapture.swift
-  "$ROOT"/native/macos/DeskFuseCore/Input/MacInputSink.swift
+  "$ROOT"/DeskFuseCore/HIDPP/*.swift
+  "$ROOT"/DeskFuseCore/Mouse/MouseProfile.swift
+  "$ROOT"/DeskFuseCore/Mouse/MouseIntentResolver.swift
+  "$ROOT"/DeskFuseCore/Mouse/MouseIntentState.swift
+  "$ROOT"/DeskFuseCore/Input/NativePairingClock.swift
+  "$ROOT"/DeskFuseCore/Input/InputTypes.swift
+  "$ROOT"/DeskFuseCore/Input/InputExecutionThread.swift
+  "$ROOT"/DeskFuseCore/Input/InputReceiver.swift
+  "$ROOT"/DeskFuseCore/Input/MacInputEnvironment.swift
+  "$ROOT"/DeskFuseCore/Input/MacCapsLockState.swift
+  "$ROOT"/DeskFuseCore/Input/MacSyntheticInput.swift
+  "$ROOT"/DeskFuseCore/Input/MacInputCapture.swift
+  "$ROOT"/DeskFuseCore/Input/MacInputSink.swift
 )
-HELPER_SOURCES=("$ROOT"/native/macos/DeskFuseHIDRecoveryHelper/*.swift)
+HELPER_SOURCES=("$ROOT"/DeskFuseHIDRecoveryHelper/*.swift)
 
 mkdir -p "$OUTPUT"
 STAGE="$(mktemp -d "$OUTPUT/.stage.XXXXXX")"

@@ -69,7 +69,7 @@ class ReleaseTests(unittest.TestCase):
             "authenticode": "Valid",
             "release_signed": True,
         }), encoding="utf-8-sig")
-        with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="rustc test"):
+        with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="Apple Swift version test\nTarget: arm64-apple-macosx"):
             release.inventory(self.root, self.commit)
 
     def make_macos_inventory(self):
@@ -77,7 +77,7 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "DeskFuse-x86_64.dmg").write_bytes(b"intel fixture, not a DMG")
         (self.root / release.ARM64_APP_ZIP).write_bytes(b"test fixture, not a zip")
         (self.root / release.X86_64_APP_ZIP).write_bytes(b"intel fixture, not a zip")
-        with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="rustc test"):
+        with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="Apple Swift version test\nTarget: arm64-apple-macosx"):
             release.inventory(self.root, self.commit, include_windows=False)
 
     def local_digests(self, names):
@@ -90,15 +90,16 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual({item["target"] for item in info["targets"]}, set(release.MACOS_TARGET_ASSETS.values()))
         self.assertNotIn(release.DISTRIBUTION["assets"]["windows_x64"], (self.root / "SHA256SUMS").read_text())
 
-    def test_inventory_records_supplied_rustc_version(self):
+    def test_inventory_records_supplied_swift_version(self):
         self.make_macos_inventory()
         with patch.object(release, "version", return_value=self.data["version"]):
             release.inventory(self.root, self.commit, include_windows=False,
-                              rustc_version="rustc 1.97.1 (release 2026-01-01)")
+                              swift_version="Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)")
             info = json.loads((self.root / "build-info.json").read_text())
-            self.assertEqual(info["rustc"], "rustc 1.97.1 (release 2026-01-01)")
+            self.assertEqual(info["swift"], "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)")
+            self.assertEqual(info["minimum_macos"], "15.0")
             with self.assertRaises(ValueError):
-                release.inventory(self.root, self.commit, include_windows=False, rustc_version="1.97.1")
+                release.inventory(self.root, self.commit, include_windows=False, swift_version="6.4.2")
 
     def test_verify_ci_requires_a_green_macos_check(self):
         with patch.object(release, "api", return_value={"check_runs": [
@@ -176,7 +177,7 @@ class ReleaseTests(unittest.TestCase):
                        {"release_signed": False}, {"authenticode": "NotSigned"}):
             with self.subTest(change=change):
                 path.write_text(json.dumps({**manifest, **change}), encoding="utf-8-sig")
-                with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="rustc test"):
+                with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="Apple Swift version test\nTarget: arm64-apple-macosx"):
                     with self.assertRaises(ValueError):
                         release.inventory(self.root, self.commit)
 

@@ -110,7 +110,7 @@ payload 不经过 stdout。每个格式写入临时目录中的独立文件，�
 ## 进程与资源回收合同
 
 1. **每次采集一个进程**：不池化、不常驻、不复用。成功、类型化失败、超时、取消都退出。
-2. **父 watchdog**：默认 500ms（可配置，钳制 250ms...60s）。到时对子进程 `SIGKILL`，随后 `waitUntilExit()`。
+2. **父 watchdog**：默认 5000ms（可配置，钳制 250ms...60s）。到时对子进程 `SIGKILL`，随后 `waitUntilExit()`。
 3. **子 watchdog**：`deadline + 2s` 后 `_exit(124)`，覆盖父进程崩溃时子进程仍卡在 AppKit 的情况。父进程的 deadline 先到，正常情况下由父进程杀死。
 4. **不使用 SIGTERM 宽限**：pasteboard 同步等待没有可协作的清理阶段，宽限只会延长阻塞；payload 是不可变字节，强杀不会产生半提交的本地状态。
 5. **reap 先于校验**：父进程在读取 payload 之前已经回收子进程；attempt 记录 `reaped`、phase、outcome、pid、耗时、回复字节、payload 字节与 `changeCount`。
@@ -166,4 +166,4 @@ helper 缺失时不会回退到进程内读取。回退会让“硬超时”在�
 5. 文件 URL、promised file 与多 item：确认仍在读取前拒绝，未打开任何外部文件。
 6. 沙箱/生产签名下验证 helper 的路径、签名和父子进程权限继承。
 
-父进程默认 watchdog 为 500ms（可显式配置 250ms–60s），包含 helper 启动后请求、provider 读取与落盘等待；本机 payload 验证在 reap 后进行。校验使用 `open(O_NOFOLLOW|O_NONBLOCK)` + `fstat` 的同一描述符，限定普通私有单链接文件并分块限长读取，不会在 lstat 后重新跟随路径。子进程退出后原子撤销 watchdog，避免已排队定时器把本机校验误报超时。真实启动成本与 provider deadline 仍需集中测试测量。
+父进程默认 watchdog 为 5000ms（可显式配置 250ms–60s），包含 helper 启动后请求、provider 读取与落盘等待；本机 payload 验证在 reap 后进行。校验使用 `open(O_NOFOLLOW|O_NONBLOCK)` + `fstat` 的同一描述符，限定普通私有单链接文件并分块限长读取，不会在 lstat 后重新跟随路径。子进程退出后原子撤销 watchdog，避免已排队定时器把本机校验误报超时。真实启动成本与 provider deadline 仍需集中测试测量。

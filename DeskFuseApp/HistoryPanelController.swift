@@ -1,0 +1,1104 @@
+import AppKit
+import DeskFuseAppSupport
+import DeskFuseCore
+import QuickLookUI
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Persists whether the floating clipboard panel opens as a bottom horizontal
+/// dock or a vertical 440pt panel, using the exact same UserDefaults key as v1.
+enum HistoryPanelLayoutPreference {
+    static let horizontalKey = "deskfuse.clipboard.bottomPanelHorizontal"
+
+    static var isHorizontal: Bool {
+        UserDefaults.standard.bool(forKey: horizontalKey)
+    }
+
+    static func setHorizontal(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: horizontalKey)
+    }
+}
+
+/// Borderless non-activating panel that can still become key for search typing,
+/// keyboard navigation, and Space Quick Look control, matching v1 `ClipboardPointerPanel`.
+private final class HistoryFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        MainActor.assumeIsolated {
+            HistoryPanelSystemQuickLook.shared.acceptsControl()
+        }
+    }
+
+    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            HistoryPanelSystemQuickLook.shared.beginControl(panel)
+        }
+    }
+
+    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            HistoryPanelSystemQuickLook.shared.endControl(panel)
+        }
+    }
+}
+
+/// Remembers the last non-DeskFuse frontmost application from launch, so the
+/// menu path can still paste into the app that was active before the menu was
+/// opened. Building this tracker does not touch the pasteboard or permissions.
+@MainActor
+final class HistoryPanelTargetTracker {
+    static let shared = HistoryPanelTargetTracker()
+
+    private var targetValue: NativeWorkflowPasteTarget?
+    private var observer: NSObjectProtocol?
+    private var started = false
+
+    private init() {}
+
+    var target: NativeWorkflowPasteTarget? { targetValue }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let app = notification.userInfo?[
+                NSWorkspace.applicationUserInfoKey
+            ] as? NSRunningApplication else {
+                return
+            }
+            let processIdentifier = app.processIdentifier
+            let bundleIdentifier = app.bundleIdentifier
+            let localizedName = app.localizedName
+            let launchDate = app.launchDate
+            Task { @MainActor in
+                HistoryPanelTargetTracker.shared.recordActivation(
+                    processIdentifier: processIdentifier,
+                    bundleIdentifier: bundleIdentifier,
+                    localizedName: localizedName,
+                    launchDate: launchDate
+                )
+            }
+        }
+    }
+
+    func rememberCurrent() {
+        guard let target = NativeWorkflowPasteController.captureFrontmost(),
+              !NativeWorkflowPasteController.isDeskFuse(target) else {
+            return
+        }
+        targetValue = target
+    }
+
+    func stop() {
+        if let observer {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            self.observer = nil
+        }
+        started = false
+    }
+
+    private func recordActivation(
+        processIdentifier: pid_t,
+        bundleIdentifier: String?,
+        localizedName: String?,
+        launchDate: Date?
+    ) {
+        if processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return
+        }
+        if let own = Bundle.main.bundleIdentifier,
+           bundleIdentifier == own {
+            return
+        }
+        targetValue = NativeWorkflowPasteTarget(
+            processIdentifier: processIdentifier,
+            bundleIdentifier: bundleIdentifier,
+            localizedName: localizedName
+                ?? bundleIdentifier
+                ?? "未知应用",
+            launchDate: launchDate
+        )
+    }
+}
+
+@MainActor
+final class HistoryPanelController: NSWindowController, NSWindowDelegate {
+    private static let verticalWidth: CGFloat = 440
+    private static let dockHeight: CGFloat = 320
+
+    private let runtime: AppRuntime
+    let model: HistoryPanelModel
+    private var actionTask: Task<Void, Never>?
+    private var actionToken: UUID?
+    private var presentedTarget: NativeWorkflowPasteTarget?
+    private var outsideClickMonitor: Any?
+    private var localMouseMonitor: Any?
+    private var keyDownMonitor: Any?
+    private var flagsMonitor: Any?
+    private var dockWheelMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var closingForPaste = false
+    private(set) var isPresented = false
+    var autoDismissEnabled = true
+    var didClose: (() -> Void)?
+
+    init(
+        runtime: AppRuntime,
+        onOpenMainWindow: @escaping () -> Void = {},
+        onOpenSettings: @escaping () -> Void = {},
+        onFeedback: @escaping () -> Void = { DeskFuseSupport.feedback() },
+        onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+    ) {
+        self.runtime = runtime
+        model = HistoryPanelModel(runtime: runtime)
+
+        let panel = HistoryFloatingPanel(
+            contentRect: NSRect(x: 0, y: 0, width: Self.verticalWidth, height: 640),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.titleVisibility = .hidden
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.isFloatingPanel = true
+        panel.level = .popUpMenu
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.hasShadow = true
+        panel.isMovable = false
+
+        super.init(window: panel)
+        panel.delegate = self
+
+        let root = HistoryPanelView(
+            model: model,
+            onCopy: { [weak self] id in self?.requestCopy(id, paste: false, plainText: false) },
+            onPaste: { [weak self] id in self?.requestCopy(id, paste: true, plainText: false) },
+            onPastePlainText: { [weak self] id in self?.requestCopy(id, paste: true, plainText: true) },
+            onSave: { [weak self] entry in self?.saveEntry(entry) },
+            onEditContent: { [weak self] entry, point in self?.editEntry(entry, at: point) },
+            onOpenInPreview: { [weak self] entry in self?.openInPreview(entry) },
+            onSendToPeer: { [weak self] entry, peerID in self?.sendEntry(entry, to: peerID) },
+            onRunWorkflow: { [weak self] entry, flow in self?.runWorkflow(flow, on: entry) },
+            onToggleLayout: { [weak self] in self?.toggleLayout() },
+            onOpenMainWindow: onOpenMainWindow,
+            onOpenSettings: onOpenSettings,
+            onFeedback: onFeedback,
+            onQuit: onQuit,
+            onClose: { [weak self] in self?.closePanel() }
+        )
+        let hosting = NSHostingController(rootView: root)
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentViewController = hosting
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("Programmatic history panel")
+    }
+
+    var panelWindow: NSWindow? { window }
+
+    func present(
+        atPointer: Bool = true,
+        statusButton: NSStatusBarButton? = nil,
+        forceDockMode: Bool? = nil
+    ) {
+        HistoryPanelTargetTracker.shared.rememberCurrent()
+        presentedTarget = HistoryPanelTargetTracker.shared.target
+        closingForPaste = false
+
+        let dockMode = forceDockMode ?? HistoryPanelLayoutPreference.isHorizontal
+        let screen = targetScreen(atPointer: atPointer, statusButton: statusButton)
+        model.prepareForPresentation(dockMode: dockMode, pasteTargetName: presentedTarget?.localizedName)
+
+        if let screen {
+            applyLayoutFrame(dockMode: dockMode, screen: screen, atPointer: atPointer, statusButton: statusButton)
+        }
+
+        if dockMode && autoDismissEnabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            window?.hasShadow = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak panel = window] in
+                panel?.hasShadow = true
+            }
+        } else {
+            window?.hasShadow = true
+        }
+
+        window?.appearance = NSApp.appearance
+        window?.orderFrontRegardless()
+        window?.makeKey()
+        isPresented = true
+        releaseInitialSearchFocus()
+        installMonitors(dockMode: dockMode)
+    }
+
+    /// 面板成为 key window 时 AppKit 会默认聚焦第一个文本框；打开时把焦点交还给窗口，
+    /// 让空格快速查看、方向键与退格删除直接作用于卡片，敲字时再自动转入搜索框（同 v1）。
+    private func releaseInitialSearchFocus() {
+        let panel = window
+        for delay in [0.0, 0.08] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak panel] in
+                guard let self, let panel, self.isPresented, panel.attachedSheet == nil,
+                      panel.firstResponder is NSTextView else { return }
+                panel.makeFirstResponder(nil)
+            }
+        }
+    }
+
+    func toggleLayout() {
+        model.dismissBubblePreview()
+        let nextDock = !model.isDockMode
+        HistoryPanelLayoutPreference.setHorizontal(nextDock)
+        model.isDockMode = nextDock
+        model.dockRevealed = true
+        guard isPresented, let screen = currentPanelScreen() else { return }
+        if nextDock {
+            applyLayoutFrame(dockMode: true, screen: screen, atPointer: false, statusButton: nil)
+            installDockWheelMonitor()
+        } else {
+            removeDockWheelMonitor()
+            applyVerticalInPlaceFrame(screen: screen)
+        }
+        window?.hasShadow = true
+        window?.orderFrontRegardless()
+        window?.makeKey()
+    }
+
+    func closePanel() {
+        actionTask?.cancel()
+        actionTask = nil
+        actionToken = nil
+        closingForPaste = false
+        removeMonitors()
+        isPresented = false
+        window?.hasShadow = true
+        model.resetTransientState()
+        window?.orderOut(nil)
+    }
+
+    func teardown() {
+        closePanel()
+        model.release()
+        window?.close()
+        didClose?()
+    }
+
+    private func ownsInteractionWindow(_ candidate: NSWindow?) -> Bool {
+        guard let candidate, let panel = window else { return false }
+        if candidate === panel { return true }
+        if candidate.sheetParent === panel { return true }
+        if candidate === HistoryPanelQuickLookBubbleController.shared.window { return true }
+        if candidate === HistoryPanelSystemQuickLook.shared.window { return true }
+        if HistoryPanelContentEditorController.shared.owns(candidate) { return true }
+        return false
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard isPresented, autoDismissEnabled, !closingForPaste else { return }
+        if HistoryPanelMenuSession.isTracking { return }
+        if window?.attachedSheet != nil { return }
+        if ownsInteractionWindow(NSApp.keyWindow) { return }
+        // 若应用不再活跃或焦点切到主窗口等无关窗口，则收起面板。
+        closePanel()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        removeMonitors()
+        isPresented = false
+        actionTask?.cancel()
+        actionTask = nil
+        model.release()
+        didClose?()
+    }
+
+    // MARK: - Positioning
+
+    private func targetScreen(atPointer: Bool, statusButton: NSStatusBarButton?) -> NSScreen? {
+        if let statusButton, let buttonScreen = statusButton.window?.screen {
+            return buttonScreen
+        }
+        if atPointer {
+            let mouse = NSEvent.mouseLocation
+            if let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
+                return screen
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func currentPanelScreen() -> NSScreen? {
+        window?.screen
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+    }
+
+    private static func dockWidth(for visibleWidth: CGFloat) -> CGFloat {
+        min(visibleWidth, max(360, visibleWidth - 16))
+    }
+
+    private func applyLayoutFrame(
+        dockMode: Bool,
+        screen: NSScreen,
+        atPointer: Bool,
+        statusButton: NSStatusBarButton?
+    ) {
+        guard let panel = window else { return }
+        let area = screen.visibleFrame
+        if dockMode {
+            let width = Self.dockWidth(for: area.width)
+            let frame = NSRect(
+                x: area.midX - width / 2,
+                y: area.minY,
+                width: width,
+                height: Self.dockHeight
+            )
+            panel.setFrame(frame, display: true)
+            return
+        }
+
+        let visible = area.insetBy(dx: 8, dy: 8)
+        let width = Self.verticalWidth
+        let height = min(780, max(360, visible.height - 40))
+
+        let origin: NSPoint
+        if let statusButton, let buttonWindow = statusButton.window {
+            let buttonRect = buttonWindow.convertToScreen(statusButton.convert(statusButton.bounds, to: nil))
+            let preferredX = buttonRect.midX - width / 2
+            let x = min(max(preferredX, visible.minX), max(visible.minX, visible.maxX - width))
+            let y = max(visible.minY, min(buttonRect.minY - height - 6, visible.maxY - height))
+            origin = NSPoint(x: x, y: y)
+        } else if atPointer {
+            let mouse = NSEvent.mouseLocation
+            let preferredX = mouse.x + 12 + width <= visible.maxX ? mouse.x + 12 : mouse.x - width - 12
+            let x = min(max(preferredX, visible.minX), max(visible.minX, visible.maxX - width))
+            let y = min(max(mouse.y + 16 - height, visible.minY), max(visible.minY, visible.maxY - height))
+            origin = NSPoint(x: x, y: y)
+        } else {
+            let x = area.maxX - width - 8
+            let y = area.maxY - height - 8
+            origin = NSPoint(x: x, y: y)
+        }
+
+        panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
+    }
+
+    private func applyVerticalInPlaceFrame(screen: NSScreen) {
+        guard let panel = window else { return }
+        let area = screen.visibleFrame
+        let width = Self.verticalWidth
+        let height = min(780, max(360, area.height - 40))
+        let frame = NSRect(
+            x: area.maxX - width - 8,
+            y: area.maxY - height - 8,
+            width: width,
+            height: height
+        )
+        panel.setFrame(frame, display: true)
+    }
+
+    // MARK: - Event Monitors
+
+    private func installMonitors(dockMode: Bool) {
+        removeMonitors()
+        if autoDismissEnabled {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isPresented, !self.closingForPaste, !HistoryPanelMenuSession.isTracking else { return }
+                    self.closePanel()
+                }
+            }
+            localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, self.isPresented, !self.closingForPaste, !HistoryPanelMenuSession.isTracking else { return }
+                    if let clicked = event.window, !self.ownsInteractionWindow(clicked) {
+                        self.closePanel()
+                    }
+                }
+                return event
+            }
+            resignActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isPresented, !self.closingForPaste else { return }
+                    self.closePanel()
+                }
+            }
+        }
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, self.isPresented else { return }
+                self.model.commandHeld = event.modifierFlags.contains(.command)
+            }
+            return event
+        }
+        keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.isPresented, let panel = self.window, event.window === panel,
+                      panel.attachedSheet == nil else {
+                    return false
+                }
+                return self.handleKeyDown(event)
+            }
+            return handled ? nil : event
+        }
+        if dockMode {
+            installDockWheelMonitor()
+        }
+    }
+
+    private func installDockWheelMonitor() {
+        removeDockWheelMonitor()
+        dockWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            let consumed = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.isPresented, self.model.isDockMode,
+                      let panel = self.window, event.window === panel else {
+                    return false
+                }
+                return self.forwardVerticalWheelToHorizontal(event, in: panel)
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func removeDockWheelMonitor() {
+        if let dockWheelMonitor {
+            NSEvent.removeMonitor(dockWheelMonitor)
+            self.dockWheelMonitor = nil
+        }
+    }
+
+    private func removeMonitors() {
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+            self.localMouseMonitor = nil
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
+        if let keyDownMonitor {
+            NSEvent.removeMonitor(keyDownMonitor)
+            self.keyDownMonitor = nil
+        }
+        if let flagsMonitor {
+            NSEvent.removeMonitor(flagsMonitor)
+            self.flagsMonitor = nil
+        }
+        removeDockWheelMonitor()
+    }
+
+    private func forwardVerticalWheelToHorizontal(_ event: NSEvent, in panel: NSWindow) -> Bool {
+        let deltaY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18
+        let deltaX = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 18
+        guard abs(deltaY) > abs(deltaX), abs(deltaY) > 0.1 else { return false }
+        guard let contentView = panel.contentView else { return false }
+        let location = contentView.convert(event.locationInWindow, from: nil)
+        var cursor: NSView? = contentView.hitTest(location)
+        while let view = cursor {
+            if let scrollView = view as? NSScrollView,
+               let documentView = scrollView.documentView {
+                let clipBounds = scrollView.contentView.bounds
+                let canScrollHorizontal = documentView.frame.width > clipBounds.width + 0.5
+                let canScrollVertical = documentView.frame.height > clipBounds.height + 0.5
+                if canScrollHorizontal && !canScrollVertical {
+                    let maxX = max(0, documentView.frame.width - clipBounds.width)
+                    let nextX = min(max(0, clipBounds.origin.x - deltaY), maxX)
+                    scrollView.contentView.scroll(to: NSPoint(x: nextX, y: clipBounds.origin.y))
+                    scrollView.reflectScrolledClipView(scrollView.contentView)
+                    return true
+                }
+            }
+            cursor = view.superview
+        }
+        return false
+    }
+
+    // MARK: - Keyboard Contract (与 v1 MenuBarClipboardView.handleKey 完全对齐)
+
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        let fieldEditor = window?.firstResponder as? NSTextView
+        if fieldEditor?.hasMarkedText() == true { return false }
+        let editingText = fieldEditor != nil
+
+        if modifiers == .command {
+            let char = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if char == "f" {
+                model.requestFocus()
+                return true
+            }
+            if char == "c" {
+                if editingText, (fieldEditor?.selectedRange.length ?? 0) > 0 {
+                    return false
+                }
+                if let entry = model.selectedEntry {
+                    requestCopy(entry.id, paste: false, plainText: false)
+                    return true
+                }
+            }
+            if !editingText, char == "t", let entry = model.selectedEntry {
+                model.requestTitleEdit(entry)
+                return true
+            }
+            if !editingText, char == "s", let entry = model.selectedEntry {
+                saveEntry(entry)
+                return true
+            }
+            if !editingText, char == "e", let entry = model.selectedEntry {
+                editEntry(entry, at: nil)
+                return true
+            }
+            if !editingText, char == "o", let entry = model.selectedEntry, HistoryMasonryLayout.hasImage(entry) {
+                openInPreview(entry)
+                return true
+            }
+            if let digit = Int(char), (1...9).contains(digit), model.rows.indices.contains(digit - 1) {
+                let target = model.rows[digit - 1]
+                model.select(target.id, followPreview: false)
+                requestCopy(target.id, paste: true, plainText: false)
+                return true
+            }
+        }
+
+        // Return pastes; Option+Return copies without pasting.
+        if event.keyCode == 36 || event.keyCode == 76 {
+            if modifiers.isEmpty, let entry = model.selectedEntry {
+                requestCopy(entry.id, paste: true, plainText: false)
+                return true
+            }
+            if modifiers == .option, let entry = model.selectedEntry {
+                requestCopy(entry.id, paste: false, plainText: false)
+                return true
+            }
+        }
+
+        // 未聚焦搜索框时敲击可打印字符，自动聚焦搜索框并把本次按键输入进去。
+        if !editingText, modifiers.isEmpty || modifiers == .shift, startsTyping(event) {
+            beginTyping(event)
+            return true
+        }
+
+        guard modifiers.isEmpty else { return false }
+
+        // Space 切换系统快速查看（搜索框未聚焦时生效）。
+        if event.keyCode == 49 {
+            guard !editingText else { return false }
+            model.toggleSystemQuickLook()
+            return true
+        }
+
+        let displayMode = HistoryPanelView.currentDisplayMode()
+        switch event.keyCode {
+        case 53: // Esc：先关快速查看或预览气泡，再清筛选，最后关面板
+            if HistoryPanelSystemQuickLook.shared.close() {
+                return true
+            }
+            if model.dismissBubblePreview() {
+                return true
+            }
+            if !model.query.isEmpty {
+                model.query = ""
+            } else if model.listID != nil || model.favoritesOnly || model.selectedKind != nil {
+                model.selectFilter()
+            } else {
+                closePanel()
+            }
+            return true
+        case 51, 117: // Backspace / Forward Delete
+            if editingText { return false }
+            model.deleteSelected()
+            return true
+        case 126: // Up arrow
+            guard !model.isDockMode else { return false }
+            window?.makeFirstResponder(nil)
+            model.move(.up, displayMode: displayMode)
+            return true
+        case 125: // Down arrow
+            guard !model.isDockMode else { return false }
+            window?.makeFirstResponder(nil)
+            model.move(.down, displayMode: displayMode)
+            return true
+        case 123: // Left arrow
+            guard !editingText else { return false }
+            guard model.isDockMode || displayMode == .grid else { return false }
+            window?.makeFirstResponder(nil)
+            model.move(.left, displayMode: displayMode)
+            return true
+        case 124: // Right arrow
+            guard !editingText else { return false }
+            guard model.isDockMode || displayMode == .grid else { return false }
+            window?.makeFirstResponder(nil)
+            model.move(.right, displayMode: displayMode)
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func startsTyping(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              let scalar = event.characters?.unicodeScalars.first else { return false }
+        if scalar == " " || CharacterSet.controlCharacters.contains(scalar) { return false }
+        return !(0xF700...0xF8FF).contains(scalar.value)
+    }
+
+    private func beginTyping(_ event: NSEvent) {
+        model.requestFocus()
+        let panel = window
+        DispatchQueue.main.async {
+            guard let editor = panel?.firstResponder as? NSTextView else { return }
+            editor.moveToEndOfDocument(nil)
+            editor.keyDown(with: event)
+        }
+    }
+
+    // MARK: - Copy & Paste (含纯文本粘贴与跨设备按需拉取)
+
+    private func requestCopy(_ id: UUID, paste: Bool, plainText: Bool) {
+        guard model.actionGeneration(for: id) != nil else { return }
+        actionTask?.cancel()
+        let token = UUID()
+        actionToken = token
+        actionTask = Task { [weak self] in
+            guard let self else { return }
+            await self.copy(id, paste: paste, plainText: plainText, token: token)
+            if self.actionToken == token { self.actionTask = nil }
+        }
+    }
+
+    private func isActionAdmitted(_ token: UUID) -> Bool {
+        isPresented && !runtime.isStopping && actionToken == token && !Task.isCancelled
+    }
+
+    private func ensureLocalMaterialized(_ id: UUID, token: UUID) async throws -> MaterializedClipboard {
+        guard let session = runtime.session else { throw AppActionError.sessionUnavailable }
+        do {
+            return try await session.publication(id)
+        } catch let original as HistoryError where original == .referenceOnly || original == .missingBlob {
+            guard let devices = runtime.devices else { throw original }
+            if actionToken == token {
+                model.showStatus("正在从来源设备获取内容…", copying: true)
+            }
+            let fetched: Bool? = await devices.fetchClipboard(historyID: id, allowPreempt: true)
+            guard isActionAdmitted(token) else { throw CancellationError() }
+            if fetched == nil, original == .missingBlob { throw original }
+            switch fetched {
+            case true?:
+                return try await session.publication(id)
+            case false?:
+                throw HistoryPanelActionFailure.message("来源设备未能提供内容，可能已过期。请在对端重新复制。")
+            case nil:
+                throw HistoryPanelActionFailure.message("来源设备未连接，内容尚未保存在本机。连接后再试。")
+            }
+        }
+    }
+
+    private func copy(_ id: UUID, paste: Bool, plainText: Bool, token: UUID) async {
+        guard isActionAdmitted(token) else { return }
+        guard !runtime.isStopping else {
+            model.showStatus("DeskFuse 正在退出，未复制。", error: true)
+            return
+        }
+        model.showStatus(paste ? "正在复制并准备粘贴…" : "正在准备内容…", copying: true)
+        defer {
+            if actionToken == token {
+                model.finishCopy()
+            }
+        }
+        do {
+            if plainText {
+                let materialized = try await ensureLocalMaterialized(id, token: token)
+                guard isActionAdmitted(token) else { return }
+                let text = materialized.bytes["public.utf8-plain-text"]
+                    .map { String(decoding: $0, as: UTF8.self) }
+                    ?? model.rows.first(where: { $0.id == id })?.preview
+                    ?? ""
+                runtime.supersedeClipboardForExplicitWrite()
+                runtime.board.prepareLocalContents()
+                guard runtime.board.setString(text, forType: .string) else {
+                    throw ClipboardError.publicationFailed
+                }
+            } else {
+                do {
+                    try await runtime.copy(id, admitted: { [weak self] in self?.isActionAdmitted(token) == true })
+                } catch let original as HistoryError where original == .referenceOnly || original == .missingBlob {
+                    _ = try await ensureLocalMaterialized(id, token: token)
+                    guard isActionAdmitted(token) else { return }
+                    try await runtime.copy(id, admitted: { [weak self] in self?.isActionAdmitted(token) == true })
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch let failure as HistoryPanelActionFailure {
+            guard actionToken == token else { return }
+            model.showStatus(failure.localizedDescription, error: true)
+            return
+        } catch AppActionError.clipboardChanged {
+            guard isActionAdmitted(token) else { return }
+            model.showStatus("准备内容时剪贴板发生变化，未覆盖新复制。请重试。", error: true)
+            return
+        } catch AppActionError.sessionUnavailable {
+            guard actionToken == token else { return }
+            model.showStatus("历史库当前不可用，未复制。请重新打开 DeskFuse 后再试。", error: true)
+            return
+        } catch {
+            guard actionToken == token else { return }
+            runtime.recordFailure(error)
+            model.showStatus(HistoryPresentation.recovery(error), error: true)
+            return
+        }
+
+        guard isActionAdmitted(token) else { return }
+        guard paste else {
+            model.showStatus("已复制到剪贴板。")
+            closePanel()
+            return
+        }
+
+        guard let target = presentedTarget else {
+            model.showStatus("内容已复制，但没有记录到可粘贴的原应用。请手动粘贴。", error: true)
+            return
+        }
+
+        guard isActionAdmitted(token) else { return }
+        let generation = runtime.board.changeCount
+        closingForPaste = true
+        model.dismissBubblePreview()
+        HistoryPanelSystemQuickLook.shared.close()
+        window?.orderOut(nil)
+        guard activate(target) else {
+            closingForPaste = false
+            model.showStatus("原应用已退出或身份发生变化。内容已复制，请手动粘贴。", error: true)
+            restorePanel()
+            return
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(600))
+        var failure = NativeWorkflowPasteController.preflight(target)
+        while failure == .targetNotFrontmost,
+              actionToken == token,
+              !Task.isCancelled,
+              ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(30))
+            if Task.isCancelled || actionToken != token {
+                closingForPaste = false
+                return
+            }
+            failure = NativeWorkflowPasteController.preflight(target)
+        }
+        guard actionToken == token, !Task.isCancelled else {
+            closingForPaste = false
+            return
+        }
+        if failure == nil {
+            failure = NativeWorkflowPasteController.paste(
+                into: target,
+                expectedChangeCount: generation,
+                pasteboard: runtime.board
+            )
+        }
+
+        guard !Task.isCancelled else {
+            closingForPaste = false
+            return
+        }
+        closingForPaste = false
+        if let failure {
+            model.showStatus(pasteFailureMessage(failure, target: target), error: true)
+            restorePanel()
+            return
+        }
+        closePanel()
+    }
+
+    // MARK: - 保存、编辑、在预览中打开、发送到设备与工作流（与 v1 ClipboardItemActions 对齐）
+
+    private func loadMaterializedForAction(_ entry: HistoryEntry) async throws -> MaterializedClipboard {
+        guard let session = runtime.session else { throw AppActionError.sessionUnavailable }
+        do {
+            return try await session.publication(entry.id)
+        } catch let original as HistoryError where original == .referenceOnly || original == .missingBlob {
+            guard let devices = runtime.devices, await devices.fetchClipboard(historyID: entry.id) == true else {
+                throw original
+            }
+            return try await session.publication(entry.id)
+        }
+    }
+
+    private func saveEntry(_ entry: HistoryEntry) {
+        let hasImage = HistoryMasonryLayout.hasImage(entry)
+        closePanel()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let materialized = try await self.loadMaterializedForAction(entry)
+                if hasImage {
+                    let png = materialized.bytes["public.png"]
+                    let tiff = materialized.bytes["public.tiff"]
+                    guard let data = png ?? tiff else { throw HistoryError.missingBlob }
+                    let type: UTType = png != nil ? .png : .tiff
+                    let name = png != nil ? "剪贴板图片.png" : "剪贴板图片.tiff"
+                    await Self.presentSavePanel(data: data, name: name, types: [type])
+                } else {
+                    let data = materialized.bytes["public.utf8-plain-text"] ?? Data(entry.preview.utf8)
+                    await Self.presentSavePanel(data: data, name: "剪贴板文本.txt", types: [.plainText])
+                }
+            } catch {
+                self.runtime.recordFailure(error)
+            }
+        }
+    }
+
+    private static func presentSavePanel(data: Data, name: String, types: [UTType]) async {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = types
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = name
+        NSApp.activate(ignoringOtherApps: true)
+        let url: URL? = await withCheckedContinuation { continuation in
+            panel.begin { response in
+                continuation.resume(returning: response == .OK ? panel.url : nil)
+            }
+        }
+        guard let url else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func openInPreview(_ entry: HistoryEntry) {
+        guard HistoryMasonryLayout.hasImage(entry) else { return }
+        closePanel()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let materialized = try await self.loadMaterializedForAction(entry)
+                let isPNG = materialized.bytes["public.png"] != nil
+                guard let data = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"] else { return }
+                let ext = isPNG ? "png" : "tiff"
+                let folder = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("DeskFuse-Preview", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: folder,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                let url = folder.appendingPathComponent("deskfuse-preview-\(entry.id.uuidString.prefix(8)).\(ext)")
+                try data.write(to: url, options: .atomic)
+                if let previewApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Preview") {
+                    _ = try await NSWorkspace.shared.open([url], withApplicationAt: previewApp, configuration: NSWorkspace.OpenConfiguration())
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
+            } catch {
+                self.runtime.recordFailure(error)
+            }
+        }
+    }
+
+    private func editEntry(_ entry: HistoryEntry, at point: NSPoint?) {
+        if HistoryMasonryLayout.hasImage(entry) {
+            openInPreview(entry)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let materialized = try await self.loadMaterializedForAction(entry)
+                let text = materialized.bytes["public.utf8-plain-text"]
+                    .map { String(decoding: $0, as: UTF8.self) } ?? entry.preview
+                let rtf = materialized.bytes["public.rtf"] ?? Data()
+                let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayTitle = custom.isEmpty ? HistoryMasonryLayout.panelClipboardTitle(entry) : custom
+                HistoryPanelContentEditorController.shared.present(
+                    entryID: entry.id,
+                    title: displayTitle,
+                    text: text,
+                    rtf: rtf,
+                    at: point,
+                    panelVisible: self.isPresented
+                ) { [weak self] attributed in
+                    guard let self, let session = self.runtime.session else { return }
+                    let styledRTF = HistoryPanelContentEditorController.extractStyledRTF(from: attributed)
+                    let plainString = attributed.string
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        do {
+                            let newID = try await session.saveEditedText(
+                                replacing: entry.id,
+                                text: plainString,
+                                rtf: styledRTF,
+                                title: custom.isEmpty ? nil : custom,
+                                favorite: entry.favorite,
+                                listIDs: entry.listIDs,
+                                sourceAppID: entry.sourceAppID
+                            )
+                            self.model.selection = newID
+                            self.runtime.historyChanged()
+                        } catch {
+                            self.model.showStatus(HistoryPresentation.recovery(error), error: true)
+                        }
+                    }
+                }
+            } catch {
+                self.model.showStatus(HistoryPresentation.recovery(error), error: true)
+            }
+        }
+    }
+
+    private func sendEntry(_ entry: HistoryEntry, to peerID: DeviceID) {
+        guard let peerSession = runtime.peerSession(forFingerprint: peerID.fingerprint) else {
+            model.showStatus("目标设备未连接。", error: true)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.loadMaterializedForAction(entry)
+                try await peerSession.sendClipboardHistory(entry.id)
+                self.closePanel()
+            } catch {
+                self.model.showStatus("发送到设备失败，请确认连接状态后重试。", error: true)
+            }
+        }
+    }
+
+    private func runWorkflow(_ definition: WorkflowDefinition, on entry: HistoryEntry) {
+        guard let workflows = runtime.workflows else {
+            model.showStatus("工作流会话尚未就绪。", error: true)
+            return
+        }
+        let pasteTarget = definition.steps.last?.kind == .paste ? presentedTarget : nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard await self.runtime.beginManualWorkflowRun() else {
+                self.model.showStatus("已有工作流正在运行，请稍后重试。", error: true)
+                return
+            }
+            defer { self.runtime.endManualWorkflowRun() }
+            self.model.showStatus("正在运行工作流“\(definition.name)”…", copying: true)
+            var temporaryInput: NativeWorkflowTemporaryInput?
+            var result: WorkflowExecutionResult?
+            defer {
+                temporaryInput?.remove()
+                result?.lease?.close()
+                self.model.finishCopy()
+            }
+            do {
+                let materialized = try await self.loadMaterializedForAction(entry)
+                let generation = self.runtime.board.changeCount
+                let input: WorkflowInput
+                if HistoryMasonryLayout.hasImage(entry) {
+                    let isPNG = materialized.bytes["public.png"] != nil
+                    guard let data = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"] else {
+                        throw HistoryError.missingBlob
+                    }
+                    let temp = try await NativeWorkflowClipboardInput.materializeImage(
+                        data,
+                        type: isPNG ? "public.png" : "public.tiff",
+                        baseDirectory: self.runtime.directory.appendingPathComponent("WorkflowInputs", isDirectory: true)
+                    )
+                    temporaryInput = temp
+                    input = .files([temp.url])
+                } else {
+                    let text = materialized.bytes["public.utf8-plain-text"]
+                        .map { String(decoding: $0, as: UTF8.self) } ?? entry.preview
+                    input = .text(text)
+                }
+                if definition.steps.last?.kind == .paste {
+                    self.closingForPaste = true
+                    self.window?.orderOut(nil)
+                    if let target = pasteTarget {
+                        _ = self.activate(target)
+                        try? await Task.sleep(for: .milliseconds(120))
+                    }
+                }
+                let executed = try await workflows.run(
+                    NativeWorkflowRunRequest(workflowID: definition.id, input: input)
+                )
+                result = executed
+                let publication = try await self.runtime.publishWorkflowResult(
+                    executed,
+                    expectedGeneration: generation,
+                    pasteTarget: pasteTarget
+                )
+                self.closingForPaste = false
+                if case .unavailable(let failure) = publication.paste, let target = pasteTarget {
+                    self.restorePanel()
+                    self.model.showStatus(self.pasteFailureMessage(failure, target: target), error: true)
+                    return
+                }
+                self.closePanel()
+            } catch {
+                self.closingForPaste = false
+                if !self.isPresented { self.restorePanel() }
+                self.model.showStatus(WorkflowPresentation.message(error), error: true)
+            }
+        }
+    }
+
+    private func restorePanel() {
+        window?.orderFrontRegardless()
+        window?.makeKey()
+        isPresented = true
+    }
+
+    private func activate(_ target: NativeWorkflowPasteTarget) -> Bool {
+        guard let app = NSRunningApplication(
+            processIdentifier: target.processIdentifier
+        ), !app.isTerminated, !NativeWorkflowPasteController.isDeskFuse(target),
+              app.bundleIdentifier == target.bundleIdentifier,
+              let expected = target.launchDate, app.launchDate == expected else {
+            return false
+        }
+        return app.activate(options: [])
+    }
+
+    private func pasteFailureMessage(
+        _ failure: NativeWorkflowPasteFailure,
+        target: NativeWorkflowPasteTarget
+    ) -> String {
+        switch failure {
+        case .targetNotCaptured:
+            return "内容已复制，但没有记录到原应用。请手动粘贴。"
+        case .targetIsDeskFuse:
+            return "原应用是 DeskFuse 自身，未自动粘贴。内容已复制。"
+        case .targetTerminated:
+            return "原应用 \(target.localizedName) 已退出。内容已复制，请手动粘贴。"
+        case .targetNotFrontmost:
+            return "未能把 \(target.localizedName) 切回前台。内容已复制，请手动粘贴。"
+        case .accessibilityDenied:
+            return "未获得辅助功能权限，未自动粘贴。内容已复制，请在原应用按 ⌘V。"
+        case .clipboardChanged:
+            return "复制后剪贴板又发生变化，未自动粘贴。请重新选择一条历史。"
+        case .pasteboardUnavailable:
+            return "剪贴板当前不可用，未自动粘贴。请重试。"
+        case .eventInjectionFailed:
+            return "无法向 \(target.localizedName) 发送粘贴按键。内容已复制，请手动粘贴。"
+        }
+    }
+}
+
+private enum HistoryPanelActionFailure: LocalizedError {
+    case message(String)
+    var errorDescription: String? {
+        switch self {
+        case .message(let text): text
+        }
+    }
+}

@@ -7,7 +7,6 @@ import hashlib
 from pathlib import Path
 import re
 import sys
-import tomllib
 import runpy
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,8 +18,8 @@ VERSION_PATTERN = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
 SHA256_PATTERN = re.compile(r"[a-f0-9]{64}")
 
 
-def workspace_version(root: Path = ROOT) -> str:
-    return tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+def repository_version(root: Path = ROOT) -> str:
+    return (root / "VERSION").read_text().strip()
 
 
 def checksum(path: Path) -> str:
@@ -70,7 +69,7 @@ def expected_cask(zip_path: Path, version: str | None = None, root: Path = ROOT,
     # The post-release job runs on the default branch, which may be ahead of
     # or behind the published tag. An explicit version identifies the release;
     # only local calls without --version inherit the workspace version.
-    resolved = workspace_version(root) if version is None else version
+    resolved = repository_version(root) if version is None else version
     if not zip_path.is_file():
         raise FileNotFoundError(f"app zip not found: {zip_path}")
     return render(resolved, checksum(zip_path), zip_path.name, retap_notice)

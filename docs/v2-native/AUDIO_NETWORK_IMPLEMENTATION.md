@@ -1,6 +1,6 @@
 # 一期音频网络接入
 
-> 状态：Control 音频协商、已认证主会话绑定、QUIC Datagram 与 TCP Audio 逻辑流已实现，并在 HEAD 快照上完成整个 Swift 包的编译。**未运行测试、PoC、App、音频、网络或硬件**；没有端到端音质、延迟、丢包、权限或双设备验收。
+> 状态：Control 音频协商、已认证主会话绑定、QUIC/TCP 独立 Audio 流已实现，并在 HEAD 快照上完成整个 Swift 包的编译。**未运行测试、PoC、App、音频、网络或硬件**；没有端到端音质、延迟、丢包、权限或双设备验收。
 >
 > 代码边界：`native/macos/DeskFuseCore/Audio/AudioControlMessage.swift`（新增）、`native/macos/DeskFuseCore/Transport/**`（仅本任务涉及的文件）。没有修改 App、AppSupport、`Package.swift`、其他 `Audio/*` 文件、虚拟麦克风驱动或测试。
 
@@ -10,8 +10,8 @@
 - 能力位 `ControlCapabilities.audio = 512`，默认不广播；`NativeMainNode` 默认 `[.heartbeat]` 仍然不开放音频。双方都必须显式把 `.audio` 放进 `ControlSessionOptions.capabilities`，否则音频 Control 会被当作未协商能力拒绝。
 - 媒体绑定不是 UI 状态：必须由本地 `AudioSessionGrant` 与当前已认证 `ControlBinding` 共同构造 `AudioMediaBinding`，peer 取 TLS SPKI；绑定同时保存完整 `ControlBinding`，arm 时逐字段比较，64 位派生 session ID 只作兼容索引。
 - Control 协商按 `request_id` 做精确关联：只有真实入站请求才能被接受，只有真实出站请求的响应才能激活；同一 ID 的重复内容只允许原样重发，内容变化、超时后到达或复用媒体 ID 都不会覆盖当前方向。
-- QUIC 使用独立 Datagram flow；TCP 使用独立 `.audio` 逻辑流和 4 字节内层长度。两条路径都复用现有 QUIC group / TCP mux，不新建连接。
-- 早到媒体帧在未 arm 时也会被消费丢弃；TCP 非法长度直接 poison 并只关闭音频流。QUIC 音频/未识别 Datagram 错误只 drop 该 flow，不关闭 Control/Input；主连接断开时音频随主会话终止。
+- QUIC 使用独立双向 `.audio` 流，TCP 使用 mux 中独立的 `.audio` 逻辑流，两者都用 4 字节内层长度；QUIC 唯一的 Datagram flow 只给 Motion。两条路径都复用现有 QUIC group / TCP mux，不新建连接。
+- 早到媒体帧在未 arm 时也会被消费丢弃；非法长度直接 poison 并只关闭音频流。音频流错误与未识别 Datagram 只 drop 该 flow，不关闭 Control/Input；主连接断开时音频随主会话终止。
 - 媒体队列在真正写入 socket 前按 40ms/250ms 预算丢弃过期音频；TCP 已经写入半帧的剩余部分必须完整发完，不能任意截断字节流。
 
 ## 2. 文件与职责
@@ -25,7 +25,7 @@
 | `DeskFuseCore/Transport/MainBusinessTransport.swift` | 单通道关闭与发起者角色 |
 | `DeskFuseCore/Transport/NativeTCPPeer.swift` | 允许单独 RESET `.audio`，不结束 mux |
 | `DeskFuseCore/Transport/TCPMultiplexer.swift` | `.audio` 超时隔离、stream ID 高水位退休、发送时 TTL、同连接重新协商 |
-| `DeskFuseCore/Transport/NativeQUICPeer.swift` | Audio Datagram flow、preface、逐 flow 故障隔离 |
+| `DeskFuseCore/Transport/NativeQUICPeer.swift` | Audio 独立流、preface、逐 flow 故障隔离 |
 | `DeskFuseCore/Transport/NativeControlPeer.swift` | 已认证绑定校验、媒体 arm/disarm、队列、超时、收发 |
 | `DeskFuseCore/Transport/NativeMainNode.swift` | 对外 API、信任校验、关闭回调 |
 
@@ -100,14 +100,13 @@ try node.armAudio(media)
 
 ## 5. 媒体通道
 
-### 5.1 QUIC Datagram
+### 5.1 QUIC `.audio` 流
 
-- 发起者在第一次 arm 时 `open(.audio)`，从现有 authenticated group 提取一个 Datagram connection。
-- 先发送 9 字节 preface：`"DF2QCH01" + channel(4)`。服务端在未识别 Datagram 上先看 preface；没有 preface 但符合 Motion 4B 长度格式时仍按 Motion 识别，保持旧路径行为。
-- 之后每个 Datagram 就是一个完整 `AudioPacket`（`DFA1`，32B 头 + Opus），不再加 4B 长度。
-- 单包上限取协商包长与 1100B 的较小值；发送队列为 8 包 / 16KB 的 latest-wins ring，溢出丢弃最旧包。
-- 每个音频包带绝对过期时间（入队时刻 + 40ms）。`pump` 在真正调用 `nw_connection_send` 前再次丢弃过期包，因此 8 × 5ms 的队列不会变成 80ms 的突发。
-- 未识别的 Datagram flow 5s 后只关闭该 flow；Audio flow 的 read/write/cancel/viability/path 失败、空包、`complete == false`、preface 识别失败同样只关闭该 flow，不调用 group `fail`，并回调 `onAudioMediaClosed`。
+- Network.framework 每条 QUIC 连接只允许一个 Datagram flow，且已由 Motion 占用；音频若再提取 Datagram flow，会让音频包落入 Motion flow 并触发 group `fail`，键鼠与剪贴板随主连接一起断开。因此音频不使用 Datagram。
+- 发起者在第一次 arm 时 `open(.audio)`，从现有 authenticated group 提取一条独立双向 QUIC 流，先发 9 字节 preface `"DF2QCH01" + channel(4)`；之后与 TCP 完全相同，每个 `AudioPacket` 前加 4B 小端长度。协商的 transport 统一为 `.tcp`（20ms 帧、TCP 预算）。
+- 发送队列为 8 包 / 16KB 的 latest-wins ring，只丢弃尚未写出的整包；每包带绝对过期时间（入队 + 250ms），`pump` 写出前再次丢弃过期包。
+- Audio 流的 read/write/cancel/viability/path 失败或分帧错误只关闭该流并回调 `onAudioMediaClosed`，不调用 group `fail`。
+- 回归测试：`NativeMainNodeTests.quicAudioUsesItsOwnStreamAndMotionKeepsFlowing`。
 
 ### 5.2 TCP `.audio`
 
@@ -124,7 +123,7 @@ try node.armAudio(media)
 | 项目 | 值 |
 |---|---:|
 | Audio Control 消息 | 60B |
-| QUIC Datagram / 包长 | 1100B 上限，协商包长更小时取更小 |
+| 音频包长 | 1400B 上限，协商包长更小时取更小 |
 | TCP 内层包长 | 1400B 上限 |
 | TCP 重组缓冲 | 64KB，超过即丢缓冲 |
 | 媒体发送队列 | 8 包 / 16KB（transport 侧），超过丢最旧 |
@@ -230,7 +229,7 @@ swift build --package-path <snapshot>/native/macos --build-tests
 
 - 上层 `AudioCoordinator` 接线、授权 UI、默认关闭的开关、错误文案与“发现—诊断—反馈”入口。
 - Render HAL、虚拟麦克风驱动、AudioServerPlugIn、驱动安装和麦克风权限流程；这些仍不在本任务边界。
-- 真实 Opus 收发、抖动/丢包/时钟漂移、TCP 队头阻塞、QUIC Datagram 可用大小、端到端延迟和音质。
+- 真实 Opus 收发、抖动/丢包/时钟漂移、音频流队头阻塞、端到端延迟和音质。
 - 双设备、真实网络切换、休眠/锁屏、设备热插拔和跨架构互操作。
 - `AudioAuthorization` 仍只保存 64 位派生 `AudioPeerSession`，无法在 grant 生成处验证完整 `ControlBinding`；当前在 `AudioMediaBinding`/`armAudio` 侧做完整比较，依赖上层不混用不同主绑定的 grant。
 - Windows 实现、`spec/proto` 冻结合同、黄金向量和故障注入。

@@ -83,7 +83,7 @@ STAGE="$OUTPUT/.stage"
 rm -rf "$STAGE" "$BUNDLE"
 mkdir -p "$STAGE/Contents/MacOS"
 
-"$DITTO" "$ROOT/native/macos/AudioDriver/Info.plist" "$STAGE/Contents/Info.plist"
+"$DITTO" "$ROOT/AudioDriver/Info.plist" "$STAGE/Contents/Info.plist"
 printf 'BNDL????' > "$STAGE/Contents/PkgInfo"
 "$PLUTIL" -lint "$STAGE/Contents/Info.plist" >/dev/null
 
@@ -97,12 +97,12 @@ printf 'BNDL????' > "$STAGE/Contents/PkgInfo"
   -isysroot "$SDKROOT" \
   "${ARCH_FLAGS[@]}" \
   "${OPTIMIZATION[@]}" \
-  -I"$ROOT/native/macos/AudioDriver" \
-  -I"$ROOT/native/macos/CAudioRing/include" \
+  -I"$ROOT/AudioDriver" \
+  -I"$ROOT/CAudioRing/include" \
   -bundle \
-  "$ROOT/native/macos/AudioDriver/DFVirtualMicrophoneDriver.c" \
-  "$ROOT/native/macos/CAudioRing/deskfuse_audio_ring.c" \
-  "$ROOT/native/macos/CAudioRing/deskfuse_audio_broker_client.c" \
+  "$ROOT/AudioDriver/DFVirtualMicrophoneDriver.c" \
+  "$ROOT/CAudioRing/deskfuse_audio_ring.c" \
+  "$ROOT/CAudioRing/deskfuse_audio_broker_client.c" \
   -framework CoreAudio \
   -framework CoreFoundation \
   -o "$STAGE/Contents/MacOS/DeskFuseV2AudioDriver"

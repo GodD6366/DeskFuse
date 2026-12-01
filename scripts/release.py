@@ -26,7 +26,7 @@ DISTRIBUTION = runpy.run_path(str(ROOT / "scripts/distribution-config.py"))["loa
 
 
 def version(root: Path = ROOT) -> str:
-    return tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    return (root / "VERSION").read_text().strip()
 
 
 def app_zip_name(arch: str) -> str:
@@ -103,7 +103,16 @@ def prepare(out: Path) -> None:
     if ledger.is_relative_to(ROOT.resolve()):
         raise ValueError("release ledger must stay outside the checkout")
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cargo", "run", "--locked", "--quiet", "-p", "deskfuse-update", "--bin", "deskfuse-release", "--", "next", version(), str(ledger), str(out)], cwd=ROOT, check=True)
+    current = 0
+    if ledger.is_file():
+        try:
+            current = max(int(line) for line in ledger.read_text().split())
+        except ValueError:
+            raise ValueError("release ledger must contain build numbers only") from None
+    next_build = current + 1
+    with ledger.open("a") as handle:
+        handle.write(f"{next_build}\n")
+    write_json(out, {"version": version(), "build_number": next_build, "release_id": str(uuid.uuid4())})
     validate(out, version())
 
 
@@ -126,7 +135,7 @@ def signing_status(directory: Path, sidecar: Path | None = None) -> tuple[str, b
 
 
 def inventory(directory: Path, commit: str, include_windows: bool = True,
-              rustc_version: str | None = None) -> None:
+              swift_version: str | None = None) -> None:
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("expected full source commit SHA")
     release = validate(directory / "release.json", version())
@@ -176,16 +185,16 @@ def inventory(directory: Path, commit: str, include_windows: bool = True,
         targets.append(target_info)
     # The publish job runs where the compilers are not; it passes the version the
     # build jobs recorded so the published metadata keeps describing the build.
-    rustc = rustc_version
-    if rustc is None:
-        rustc = "unavailable"
-        if shutil.which("rustc"):
-            rustc = subprocess.check_output(["rustc", "--version"], text=True).strip()
-    elif not rustc.startswith("rustc "):
-        raise ValueError("rustc version must be the `rustc --version` line")
+    swift = swift_version
+    if swift is None:
+        swift = "unavailable"
+        if shutil.which("swift"):
+            swift = subprocess.check_output(["swift", "--version"], text=True).splitlines()[0].strip()
+    elif "Swift" not in swift or "\n" in swift:
+        raise ValueError("swift version must be one `swift --version` line")
     write_json(directory / "build-info.json", {
         "commit": commit, "release": release, "targets": targets,
-        "minimum_macos": "14.0", "rustc": rustc,
+        "minimum_macos": "15.0", "swift": swift,
         "dmg_sha256": checksum(directory / asset_names[0]),
     })
     (directory / "SHA256SUMS").write_text("".join(f"{checksum(directory / name)}  {name}\n" for name in asset_names if name != "SHA256SUMS"))
@@ -522,7 +531,7 @@ def main() -> None:
     parser.add_argument("--tag")
     parser.add_argument("--repo", default=os.environ.get("DESKFUSE_RELEASE_REPOSITORY", DISTRIBUTION["release_repository"]))
     parser.add_argument("--commit", default=os.environ.get("GITHUB_SHA"))
-    parser.add_argument("--rustc", default=None, help="`rustc --version` line recorded by the build jobs")
+    parser.add_argument("--swift", default=None, help="`swift --version` line recorded by the build jobs")
     parser.add_argument("--macos-only", action="store_true", help="publish and verify only the macOS DMGs and app zips")
     args = parser.parse_args()
     if args.command == "version":
@@ -533,7 +542,7 @@ def main() -> None:
         validate(args.descriptor, version(), args.tag)
         print("release descriptor verified")
     elif args.command == "inventory":
-        inventory(args.directory, args.commit or "", include_windows=not args.macos_only, rustc_version=args.rustc)
+        inventory(args.directory, args.commit or "", include_windows=not args.macos_only, swift_version=args.swift)
     elif args.command == "verify-ci":
         if not args.repo or not args.commit:
             parser.error("--repo and --commit required")

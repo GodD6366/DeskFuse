@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BROKER_SOURCE = ROOT / "target" / "v2-audio-broker" / "DeskFuseAudioBroker"
 DEFAULT_DRIVER_SOURCE = ROOT / "target" / "v2-audio-driver" / "DeskFuseV2AudioDriver.driver"
 DEFAULT_BROKER_PLIST_SOURCE = (
-    ROOT / "native" / "macos" / "AudioBroker" / "com.deskfuse.v2.audio.broker.plist"
+    ROOT / "AudioBroker" / "com.deskfuse.v2.audio.broker.plist"
 )
 DEFAULT_BUILD_INFO = (
     ROOT / "target" / "v2-audio-broker" / "DeskFuseAudioBroker.build.json"
@@ -70,8 +70,11 @@ DRIVER_TYPE_UUID = "443ABAB8-E7B3-491A-B985-BEB9187030DB"
 APP_IDENTIFIER = "com.deskfuse.app"
 V1_BUNDLE_ID = "com.deskfuse.microphone.driver"
 
+LEGACY_CORE_REQUIREMENT = 'identifier "com.apple.audio.coreaudiod" and anchor apple'
 DEFAULT_CORE_REQUIREMENT = (
-    'identifier "com.apple.audio.coreaudiod" and anchor apple'
+    'anchor apple and (identifier "com.apple.audio.coreaudiod" or '
+    'identifier "com.apple.audio.Core-Audio-Driver-Service" or '
+    'identifier "com.apple.audio.Core-Audio-Driver-Service.helper")'
 )
 APP_REQUIREMENT_RE = re.compile(
     r'^anchor\s+apple\s+generic\s+and\s+'
@@ -698,12 +701,15 @@ def _codesign_inspect(
             f"signature for {path} has no TeamIdentifier",
         )
         values["TeamIdentifier"] = None
-    if not any(authority.startswith("Developer ID Application:") for authority in values["authorities"]):
+    if not any(
+        authority.startswith(("Developer ID Application:", "Apple Development:"))
+        for authority in values["authorities"]
+    ):
         _add_issue(
             issues,
             "blocker",
             "SIGNATURE_NOT_DEVELOPER_ID",
-            f"signature for {path} is not a Developer ID Application signature",
+            f"signature for {path} is not a Developer ID Application or Apple Development signature",
         )
     identifier = values.get("Identifier")
     if expected_identifier and identifier != expected_identifier:
@@ -855,12 +861,12 @@ def _validate_driver_info(path: Path, issues: List[Dict[str, str]]) -> Dict[str,
             "DRIVER_TYPE",
             f"CFPlugInTypes must map {DRIVER_TYPE_UUID} to [{DRIVER_FACTORY_UUID}]",
         )
-    if value.get("AudioServerPlugIn_MachServices") != []:
+    if value.get("AudioServerPlugIn_MachServices") != [BROKER_SERVICE_CORE]:
         _add_issue(
             issues,
             "blocker",
             "DRIVER_MACH_SERVICES",
-            "AudioServerPlugIn_MachServices must be empty",
+            f"AudioServerPlugIn_MachServices must declare only {BROKER_SERVICE_CORE}",
         )
     if value.get("sandboxSafe") is not True:
         _add_issue(issues, "blocker", "DRIVER_SANDBOX_SAFE", "sandboxSafe must be true")
@@ -891,9 +897,11 @@ def _validate_app_requirement(requirement: str) -> str:
     return match.group(1)
 
 
-def _validate_core_requirement(requirement: str) -> None:
+def _validate_core_requirement(requirement: str, *, existing_receipt: bool = False) -> None:
     if not requirement:
         raise LifecycleError("coreaudiod peer requirement is empty")
+    if existing_receipt and requirement == LEGACY_CORE_REQUIREMENT:
+        return
     if requirement != DEFAULT_CORE_REQUIREMENT:
         raise LifecycleError(
             "coreaudiod peer requirement must be exactly "
@@ -1319,7 +1327,7 @@ def _validate_receipt(receipt: Any) -> None:
     core_requirement = requirements.get("core")
     if not isinstance(core_requirement, str) or not core_requirement:
         raise LifecycleError("receipt coreaudiod requirement is empty")
-    _validate_core_requirement(core_requirement)
+    _validate_core_requirement(core_requirement, existing_receipt=True)
     current = receipt.get("current")
     if state == "installed":
         if not isinstance(current, dict):
@@ -1353,7 +1361,7 @@ def _validate_receipt(receipt: Any) -> None:
             if not isinstance(backup_app, str) or not isinstance(backup_core, str):
                 raise LifecycleError("backup requirements are incomplete")
             _validate_app_requirement(backup_app)
-            _validate_core_requirement(backup_core)
+            _validate_core_requirement(backup_core, existing_receipt=True)
         components = record.get("components")
         if not isinstance(components, dict):
             raise LifecycleError("backup record has no components")
