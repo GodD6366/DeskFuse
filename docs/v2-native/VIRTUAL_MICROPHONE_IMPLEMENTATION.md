@@ -278,7 +278,7 @@ v2 使用固定槽队列：
 | device | 2 | 输入-only 虚拟设备 |
 | stream | 3 | 单个输入流，48 kHz Float32 |
 
-驱动入口为 `DeskFuseV2AudioEntryPoint`，由 CFPlugIn factory 调用；`CFPlugInTypes` 只注册 `443ABAB8-E7B3-491A-B985-BEB9187030DB`。`Info.plist` 的 `AudioServerPlugIn_MachServices` 为空；broker 连接由驱动在 `StartIO`/maintenance 线程主动发起，不依赖 HAL Mach service。
+驱动入口为 `DeskFuseV2AudioEntryPoint`，由 CFPlugIn factory 调用；`CFPlugInTypes` 只注册 `443ABAB8-E7B3-491A-B985-BEB9187030DB`。`AudioServerPlugIn_MachServices` 只声明 `com.deskfuse.v2.audio.broker.coreaudio`，让沙盒内的 HAL 宿主可以从维护线程访问 reader 服务；不开放 App 发布端口。
 
 ### 7.2 设备与流属性
 
@@ -325,11 +325,11 @@ mBytesPerPacket  = 4 * channels
 `io_lock` 是 `PTHREAD_MUTEX_ERRORCHECK`：
 
 - `DoIOOperation` 只 `trylock`，永不阻塞；同一线程重入或其它线程占用时返回非零，输出静音；
-- `StartIO`、`StopIO`、maintenance 和 `Release` 使用阻塞 `lock`，等待当前回调完成后再替换/释放 reader；
+- `StopIO`、maintenance 和 `Release` 使用阻塞 `lock`，等待当前回调完成后再替换/释放 reader；
 - 因此 `driver->scratch`、anchor、reader cursor 不会并发共享；
 - 不再有 `retired_readers` 上限；reader 交换后立即 close 是安全的，因为交换发生在持有 `io_lock` 时，且 DoIO 不可能同时持有旧指针。
 
-回调内没有阻塞 mutex、`malloc`、文件、socket、XPC、CoreAudio 枚举或日志。`trylock` 是唯一的锁操作；ring 的 XPC/`mmap` 只在 `StartIO` 或 maintenance 线程执行。竞态下的代价是静音，不是 tearing 或 UAF。
+回调内没有阻塞 mutex、`malloc`、文件、socket、XPC、CoreAudio 枚举或日志。`trylock` 是唯一的锁操作；ring 的 XPC/`mmap` 只在 maintenance 线程执行，`StartIO` 不等待发布端。竞态下的代价是静音，不是 tearing 或 UAF。
 
 驱动在 StartIO 后以 200 ms 周期尝试 attach；publisher 晚于 HAL 启动时，第一次 StartIO 可能先静音，之后由 maintenance 线程补上。reader 被替换或 StopIO 时，旧 reader 在 `io_lock` 保护下 detach，随后 close；不存在“回调仍在使用 mapping 时 munmap”的窗口。
 
@@ -356,9 +356,9 @@ seed       = StartIO 递增的 seed
 | 服务 | 允许的 peer | 操作 |
 |---|---|---|
 | `com.deskfuse.v2.audio.broker.app` | App 代码签名 requirement + console user euid | `acquire`、`ready`、`release` |
-| `com.deskfuse.v2.audio.broker.coreaudio` | coreaudiod 代码签名 requirement + `_coreaudiod` euid | `reader` |
+| `com.deskfuse.v2.audio.broker.coreaudio` | Apple 签名的 Core Audio daemon 或 HAL 驱动宿主 + `_coreaudiod` euid | `reader` |
 
-两个 listener 都用 `xpc_connection_set_peer_code_signing_requirement` 绑定 peer requirement。App 的默认 requirement **故意为空**：只写 `anchor apple generic` 会让任意 Developer ID 团队签出同 identifier 的二进制通过，因此生产构建必须显式提供同时固定 signing team 和 identifier 的字符串；为空时 broker 拒绝启动服务。默认 coreaudiod requirement 为 `identifier "com.apple.audio.coreaudiod" and anchor apple`。构建脚本支持 `--app-requirement`/`--core-requirement` 覆盖。
+两个 listener 都用 `xpc_connection_set_peer_code_signing_requirement` 绑定 peer requirement。App 的默认 requirement **故意为空**：生产构建必须固定 signing team 和 identifier。reader 只接受 `anchor apple` 且 identifier 为 `com.apple.audio.coreaudiod`、`com.apple.audio.Core-Audio-Driver-Service` 或 `com.apple.audio.Core-Audio-Driver-Service.helper` 的进程，仍检查 `_coreaudiod` euid。
 
 ### 8.2 请求与回复
 
@@ -408,7 +408,7 @@ broker 只返回当前 console user 的、已 `ready` 的 lease；没有活动 p
 - `flock` 文件位于 root-owned 0700 的 `/var/run/deskfuse-v2-audio`；
 - `shm_open` 使用短名 `/df2.<uid>.<generation>.pcm`，创建后立即 unlink；
 - broker 重启后 generation 从 1 开始；`O_EXCL` 防止覆盖未清理对象，失败时门禁关闭而不是复用未知对象；
-- XPC 请求有 2 s 回复超时；超时后客户端取消连接，不会在 `StartIO` 无限等待；
+- XPC 请求有 2 s 回复超时；超时后客户端取消连接，不阻塞 `StartIO`；
 - App `release` 失败或 broker 无响应时，连接取消由 broker invalidation 兜底；reader 最迟在心跳超时后静音。
 
 ### 8.4 安装边界
@@ -487,8 +487,7 @@ scripts/build-v2-audio-broker.sh universal
 
 # 可选：指定真实签名 requirement
 scripts/build-v2-audio-broker.sh universal \
-  --app-requirement 'anchor apple generic and certificate leaf[subject.OU] = "TEAMID" and identifier "com.deskfuse.app"' \
-  --core-requirement 'identifier "com.apple.audio.coreaudiod" and anchor apple'
+  --app-requirement 'anchor apple generic and certificate leaf[subject.OU] = "TEAMID" and identifier "com.deskfuse.app"'
 ```
 
 脚本行为：

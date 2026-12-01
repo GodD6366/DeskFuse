@@ -159,7 +159,7 @@ let preferences = try converted.activate(over: currentPreferences,
 
 | v1 | v2 | 处理 |
 |---|---|---|
-| `bindings[].button` | `MouseControlMapping.controlID` | 1...65535；v1 左键 `0` 不能成为 v2 control id，单条 unsupported |
+| `bindings[].button` | `MouseControlMapping.controlID` | v1 左键 `0` 使用 v2 标准左键保留 ID `0xFF00`，其余非保留编号维持原值 |
 | `bindings[].modifiers == 0` | 控制本身 | 可表达 |
 | `bindings[].modifiers != 0` | 无 | v2 控件没有 modifier 维度；单条 unsupported，默认映射仍保留 |
 | `action.kind=disabled` | `.none` | 原样 |

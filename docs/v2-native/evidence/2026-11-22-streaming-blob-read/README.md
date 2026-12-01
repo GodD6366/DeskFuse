@@ -14,6 +14,6 @@ git diff --check
 
 4项新增测试验证：0字节/inline/外部的64KiB以下顺序读取/EOF/保护释放；10MiB对象有界流式写入与完整hash预验证后分块读取；保留期后拒绝新token但已接纳活跃读可完成；初始损坏/符号链接/在位修改拒绝，4reader/错offset/10s超时/withdraw/close清理。
 
-读取前先beginOfferRead、完整长度/hash/文件签名校验，O_NOFOLLOW普通文件句柄保持原inode；后续每块前后检查修改签名。失败关闭并移除损坏/缺失Blob可用记录。已知BlobID不授予任意历史访问，后续网络owner仍需校验当前session/peer/公告对象。实现和边界见 [STREAMING_BLOB_POC.md](../../../../native/macos/STREAMING_BLOB_POC.md)。
+读取前先beginOfferRead、完整长度/hash/文件签名校验，O_NOFOLLOW普通文件句柄保持原inode；后续每块前后检查修改签名。失败关闭并移除损坏/缺失Blob可用记录。已知BlobID不授予任意历史访问，后续网络owner仍需校验当前session/peer/公告对象。实现和边界见 [STREAMING_BLOB_POC.md](../../poc/STREAMING_BLOB_POC.md)。
 
 既有App/剪贴板/配对/输入到自有App进程/QUIC/TCP/OCR回归保持；未启动global tap/HID，无v1/general pasteboard/Keychain访问或安装替换/推送/发布。真实磁盘满/断电/强杀、Bulk绑定/大对象网络、provider、整库预算、资源/OCR稳定性和双Mac门禁仍缺。

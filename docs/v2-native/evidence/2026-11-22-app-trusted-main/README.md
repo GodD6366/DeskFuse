@@ -23,6 +23,6 @@ git diff --check
 
 [devices-connected.png](devices-connected.png)为真实NSView渲染。配对保存、正在验证、active/closed分开；不是指针/键盘/VoiceOver验收。自检内存身份/临时私有库/loopback，不写Keychain、不读general pasteboard/v1，无发布或安装替换。
 
-owner启动和active前重读完整TrustedPeer，主动撤权同步关状态/资源，晚到读盘不能复活；外部文件变化另每1s检查，发现受IO/调度影响，不称原子即时撤权。应用业务高频输入/Blob授权不能以此轮询替代。资源/队列/未完成边界见 [MAIN_SESSION_POC.md](../../../../native/macos/MAIN_SESSION_POC.md)。
+owner启动和active前重读完整TrustedPeer，主动撤权同步关状态/资源，晚到读盘不能复活；外部文件变化另每1s检查，发现受IO/调度影响，不称原子即时撤权。应用业务高频输入/Blob授权不能以此轮询替代。资源/队列/未完成边界见 [MAIN_SESSION_POC.md](../../poc/MAIN_SESSION_POC.md)。
 
 尚无App剪贴板/输入/文件/音频业务、QUIC业务/双连接、mDNS/接口选择、自动重连或跨peer仲裁。sleep/path/permission撤权、人工OOB/持久Keychain/续证、双机/Windows、OCR冷初始化与内存候选门禁仍保持未验收。本批未重跑资源基线。

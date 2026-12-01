@@ -53,4 +53,4 @@ git diff --check
 
 ## 未验证
 
-派生 OCR payload 有 64KiB/条、32MiB 总上限，尚无完整 SQLite/FTS/WAL 磁盘预算。输入图片限制 <=40MP/每维32768、识别缩至2560，不能当 ImageIO/Vision 的硬内存或时间保证。自动扫描、多语言/复杂版式准确率、CPU/能耗、持续 OCR/音频/大文件负载、Intel/最低系统、Windows/双 Mac、持久 Keychain、真实输入、网络配对和迁移仍待验收。数据/取消边界见 [OCR_POC.md](../../../../native/macos/OCR_POC.md)。
+派生 OCR payload 有 64KiB/条、32MiB 总上限，尚无完整 SQLite/FTS/WAL 磁盘预算。输入图片限制 <=40MP/每维32768、识别缩至2560，不能当 ImageIO/Vision 的硬内存或时间保证。自动扫描、多语言/复杂版式准确率、CPU/能耗、持续 OCR/音频/大文件负载、Intel/最低系统、Windows/双 Mac、持久 Keychain、真实输入、网络配对和迁移仍待验收。数据/取消边界见 [OCR_POC.md](../../poc/OCR_POC.md)。

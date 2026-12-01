@@ -1,4 +1,0 @@
-module MicrophoneNative {
-  header "deskfuse_microphone.h"
-  export *
-}

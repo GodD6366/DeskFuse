@@ -27,4 +27,4 @@ git diff --check
 
 同一节点只接受本地显式窗口，入站配额在MainActor hop之前执行；网络/UI消息同一64项FIFO，满则停资源。角色、完整身份、nonce、context/connection ID在状态/transport两层各核对。Complete enqueue不算发出，必须来自frame contentProcessed回调。信任提交后保留受限pair资源至owner结束或原窗口到期，避免取消打断对端回执；新main仍独立双Ready。
 
-仍未实现App设备列表/原生核验UI、持久Keychain交互、QUIC pairing业务、跨机/Windows、多网卡、重启后不对称恢复UI、信任撤销所有关联业务、人工OOB和生产安装发行。探索编码/候选资源边界见 [PAIRING_POC.md](../../../../native/macos/PAIRING_POC.md)。原内存/冷OCR门禁仍保留；本批未重跑资源基线，也不靠146项回归宣称OCR初始化已解决。
+仍未实现App设备列表/原生核验UI、持久Keychain交互、QUIC pairing业务、跨机/Windows、多网卡、重启后不对称恢复UI、信任撤销所有关联业务、人工OOB和生产安装发行。探索编码/候选资源边界见 [PAIRING_POC.md](../../poc/PAIRING_POC.md)。原内存/冷OCR门禁仍保留；本批未重跑资源基线，也不靠146项回归宣称OCR初始化已解决。

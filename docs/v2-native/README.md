@@ -61,7 +61,7 @@ flowchart TB
 1. [完整开发方案与验收门禁](DEVELOPMENT_PLAN.md)
 2. [协议草案与输入状态机](PROTOCOL_SPEC.md)
 3. [统一词汇表](GLOSSARY.md)
-4. [原生界面设计稿与呈现契约](UI_DESIGN.md)（[截图索引](design/ui-v2/index.html)）
+4. 原生界面：[Liquid Glass 呈现稿](../../design/glass/README.md)；实现契约见 [历史窗口](../../DeskFuseApp/DESIGN.md) 与 [设备窗口](../../DeskFuseApp/DEVICES_DESIGN.md)
 5. 上表对应 ADR（001–007）
 
-文档中的目标不代表已经实测通过；PoC 需记录系统／硬件版本、命令、原始结果和失败边界。2026-11-22 已开始 Phase 0A，已交付独立 Swift 6 包、输入故障模型、P-256 身份/配对模型和 TCP/QUIC 单机 mTLS PoC，详见 [开发状态](IMPLEMENTATION_STATUS.md) 和 [开发入口](../../native/macos/README.md)。完整平台 PoC 尚未验收，也没有建立冻结后的 `spec/`。文档修订不授权删除旧源码、移动 tag、发布或修改生产配置。
+文档中的目标不代表已经实测通过；PoC 需记录系统／硬件版本、命令、原始结果和失败边界。2026-11-22 已开始 Phase 0A，已交付独立 Swift 6 包、输入故障模型、P-256 身份/配对模型和 TCP/QUIC 单机 mTLS PoC，详见 [开发状态](IMPLEMENTATION_STATUS.md) 和 [开发入口](MACOS_DEV_GUIDE.md)。完整平台 PoC 尚未验收，也没有建立冻结后的 `spec/`。文档修订不授权删除旧源码、移动 tag、发布或修改生产配置。

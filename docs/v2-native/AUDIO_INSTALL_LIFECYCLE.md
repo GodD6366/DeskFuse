@@ -64,7 +64,7 @@ sudo scripts/v2-audio.py recover --confirm --apply
 4. broker 是 PIE；bundle ID、可执行文件名、`CFPlugInFactories`、`CFPlugInTypes`、`sandboxSafe`、最低系统版本和 MachServices 精确匹配。
 5. LaunchDaemon plist 只允许固定 key，`Label`、program path、两个 Mach service、`Umask 077` 等值精确匹配；任何额外 key（例如环境变量注入）都拒绝。
 6. `codesign --verify --strict` 通过，签名是 `Developer ID Application`，TeamIdentifier 与 App requirement 一致；driver 的签名 identifier 必须是 `com.deskfuse.v2.audio.driver`。签名校验只针对本地结构，不是公证或 Gatekeeper 结论。
-7. App peer requirement 必须非空，并且是固定 signing team + `com.deskfuse.app` 的 canonical 形式；coreaudiod requirement 必须与固定 canonical 字符串逐字节一致（`identifier "com.apple.audio.coreaudiod" and anchor apple`），不接受宽松等价写法。
+7. App peer requirement 必须固定 signing team + `com.deskfuse.app`；reader requirement 必须与构建工具内固定的 Apple daemon / HAL 驱动宿主签名表达式一致，不接受宽松等价写法。
 8. requirement 字符串必须在 broker 的**每个** Mach-O slice 中出现；只出现在一个 slice 的 universal 二进制拒绝。build metadata 绑定 `broker_sha256` 与 `broker_archs`，metadata 与实际签名后二进制不一致时拒绝。签名后再运行 `record-build --binary <signed-broker>` 刷新 metadata。
 9. 目标路径的每个已存在祖先都不能是 symlink，且必须是 `root:wheel`、不可 group/world-writable；状态目录、备份、staging、日志和目标父目录必须在同一 volume。目标已存在但没有本工具 receipt 时拒绝覆盖。
 10. 已安装目标的内容摘要必须等于 receipt。缺失组件可以 repair；摘要不一致的组件拒绝覆盖。

@@ -55,30 +55,30 @@ def main() -> int:
         for command in [
             ["sw_vers"], ["uname", "-m"], ["xcode-select", "-p"], ["xcodebuild", "-version"],
             ["xcrun", "--sdk", "macosx", "--show-sdk-version"], ["swift", "--version"],
-            ["git", "rev-parse", "HEAD"], ["git", "status", "--short", "--", "native", "interop", "docs/v2-native"],
+            ["git", "rev-parse", "HEAD"], ["git", "status", "--short", "--", "Package.swift", "DeskFuseCore", "DeskFuseApp", "interop", "docs/v2-native"],
         ]:
             environment.write(f"$ {' '.join(command)}\n")
             environment.flush()
             subprocess.run(command, cwd=ROOT, stdout=environment, stderr=subprocess.STDOUT, check=True, timeout=30)
 
-    sources = subprocess.check_output(["rg", "--files", "native/macos", "-g", "*.swift", "-g", "*.h", "-g", "*.modulemap"], cwd=ROOT, text=True).splitlines()
+    sources = subprocess.check_output(["rg", "--files", "DeskFuseCore", "DeskFuseApp", "DeskFuseAppSupport", "DeskFuseOCR", "DeskFuseOCRWorker", "DeskFuseClipboardWorker", "DeskFuseHIDRecoveryHelper", "DeskFuseMigrationTool", "DeskFuseUpdateHelper", "AudioBroker", "AudioDriver", "CAudioRing", "COpus", "CSQLite", "Tests", "-g", "*.swift", "-g", "*.h", "-g", "*.modulemap"], cwd=ROOT, text=True).splitlines()
     sources.append("interop/run-native-auth-poc.py")
     if args.app:
         sources.append("interop/build-native-dev-app.py")
     hashes = {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in sorted(sources)}
     (output / "source-sha256.json").write_text(json.dumps(hashes, indent=2) + "\n")
     try:
-        run(["swift", "test", "--package-path", "native/macos"], "swift-test.log")
-        run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-input-poc"],
+        run(["swift", "test", "--package-path", "."], "swift-test.log")
+        run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-input-poc"],
             "input-report.json", "input-build.log")
-        run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-network-poc"],
+        run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-network-poc"],
             "network-report.json", "network-build.log")
         input_report = json.loads((output / "input-report.json").read_text())
         network = json.loads((output / "network-report.json").read_text())
         assert len(input_report["scenarios"]) == 6 and all(item["passed"] for item in input_report["scenarios"])
         assert len(network) == 12 and all(item["passed"] for item in network)
         if args.input_platform:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-input-platform-poc"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-input-platform-poc"],
                 "input-platform-report.json", "input-platform-build.log")
             platform = json.loads((output / "input-platform-report.json").read_text())
             assert platform["passed"] and len(platform["scenarios"]) == 4
@@ -96,7 +96,7 @@ def main() -> int:
             else:
                 assert not item["payloadEchoed"] and not item["serverReady"]
         if args.quic_channels:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-quic-channels-poc"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-quic-channels-poc"],
                 "quic-channels-report.json", "quic-channels-build.log")
             channels = json.loads((output / "quic-channels-report.json").read_text())
             assert channels["passed"] and channels["datagramEchoed"]
@@ -105,7 +105,7 @@ def main() -> int:
             assert channels["clientStreamIDs"] == channels["serverStreamIDs"]
             assert channels["bulkBytes"] == 1_048_576 and 25 <= channels["usableDatagramBytes"] <= 1100
         if args.tcp_mux:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-tcp-mux-poc"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-tcp-mux-poc"],
                 "tcp-mux-report.json", "tcp-mux-build.log")
             mux = json.loads((output / "tcp-mux-report.json").read_text())
             assert all(mux[key] is True for key in ["passed", "bulkHashMatches", "controlEchoed", "inputEchoed",
@@ -114,7 +114,7 @@ def main() -> int:
             assert mux["mutualCertificateChecks"] == 2 and mux["framesSent"] == mux["framesReceived"]
             assert mux["peakQueuedSendBytes"] <= 8 * 1024 * 1024 and mux["peakReceiveBytes"] <= 8 * 1024 * 1024
         if args.control:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-control-poc"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-control-poc"],
                 "control-report.json", "control-build.log")
             control = json.loads((output / "control-report.json").read_text())
             assert len(control) == 7 and all(item["passed"] for item in control)
@@ -130,7 +130,7 @@ def main() -> int:
                        for item in control if item["scenario"] != "mutualReady")
             assert all(item["peakReassemblyBytes"] <= 4 * 1024 * 1024 + 4 and item["peakOutboundBytes"] <= 8 * 1024 * 1024 + 8 for item in control)
         if args.pairing:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-pairing-poc"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-pairing-poc"],
                 "pairing-report.json", "pairing-build.log")
             pairing = json.loads((output / "pairing-report.json").read_text())
             assert len(pairing) == 5 and all(item["passed"] and item["pairingResourcesStopped"] for item in pairing)
@@ -141,14 +141,14 @@ def main() -> int:
             assert all(item["newPinnedAuthenticatedSockets"] == 0 and not item["mutualMainReady"] and not item["mainProbeDelivered"] for item in pairing if item["scenario"] != "fullPairing")
             assert all(item["maximumReassemblyBytes"] <= 512 and not item["realOutOfBandUserVerification"] and not item["keychainWritten"] and not item["usedGeneralPasteboard"] for item in pairing)
         if args.clipboard:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-clipboard-poc"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-clipboard-poc"],
                 "clipboard-report.json", "clipboard-build.log")
             clipboard = json.loads((output / "clipboard-report.json").read_text())
             assert len(clipboard["scenarios"]) == 5 and all(item["passed"] for item in clipboard["scenarios"])
             assert clipboard["usedGeneralPasteboard"] is False and clipboard["emptyFailureObserved"] is False
             assert clipboard["observedCallbacks"] >= 5
         if args.history:
-            run(["swift", "run", "--package-path", "native/macos", "--configuration", "release", "deskfuse-history-poc", "--entries", "10000"],
+            run(["swift", "run", "--package-path", ".", "--configuration", "release", "deskfuse-history-poc", "--entries", "10000"],
                 "history-report.json", "history-build.log")
             history = json.loads((output / "history-report.json").read_text())
             assert all(history[key] is True for key in ["passed", "replayDeduplicated", "oldOfferReadable", "persistedAfterReopen", "historyPublishedToProvider"])
@@ -183,10 +183,12 @@ def main() -> int:
                                                               "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening",
                                                               "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp",
                                                               "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain",
-                                                              "clipboardPermissionDefaultsOff", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite",
+                                                              "offlinePeerDoesNotAffectHealth", "localFailureStillAffectsHealth",
+                                                              "finderFileOfferIsNotPasteableText", "finderCopyPublishesOriginalFile",
+                                                              "clipboardSyncDefaultsOn", "clipboardPauseSaved", "clipboardSyncRestoredOnReconnect", "clipboardAutomaticCopyArrives", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite",
                                                               "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot",
                                                               "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly",
-                                                              "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOff", "inputDisplayAdvertised", "inputDefaultDeniedWithoutCapture", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy",
+                                                              "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOn", "inputDisplayAdvertised", "inputDeniedWhenReceiverOff", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy",
                                                               "clipboardBulkDownloadedCopiedExactly", "clipboardBulkKeptMainAndInput", "clipboardBulkExplicitReshareMergesLocally"])
                 assert all(pairing_ui[key] is False for key in ["usedGeneralPasteboard", "usedV1Data", "keychainWritten", "realOutOfBandUserVerification"])
                 for image in ["pairing-awaiting.png", "pairing-request.png", "pairing-saved.png", "devices-connected.png", "clipboard-received.png", "clipboard-dark-narrow.png"]:

@@ -18,7 +18,7 @@ git diff --check
 - 主连接接受者也能成为控制端；只有main发起者开singleton流，不把socket角色误当控制方向。
 - 无业务handler的owner收到租约消息明确失败关闭，能力本身不授予本机lease。
 
-收到有序租约Control记录后才建输入流，避免OPEN优先越过Ready。事件envelope先固定当前session/generation/leaseID/channel，只有业务层提供当前授权lease才能decode载荷。默认和App不协商input，没有网络到专用输入线程/OS的路径。详见 [INPUT_WIRE_POC.md](../../../../native/macos/INPUT_WIRE_POC.md)。
+收到有序租约Control记录后才建输入流，避免OPEN优先越过Ready。事件envelope先固定当前session/generation/leaseID/channel，只有业务层提供当前授权lease才能decode载荷。默认和App不协商input，没有网络到专用输入线程/OS的路径。详见 [INPUT_WIRE_POC.md](../../poc/INPUT_WIRE_POC.md)。
 
 前两轮统一回归在不支持流的错误分类处失败，原始结果保留在[首轮记录](../2026-11-22-input-wire-routing-rejected/README.md)与[第二轮](../2026-11-22-input-wire-routing-rejected-second/README.md)。最终把本机能力和通道白名单放到session检查前，保持严格拒绝；单独Control探针通过后，独立收集本目录完整结果。
 

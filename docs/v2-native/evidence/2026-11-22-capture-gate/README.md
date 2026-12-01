@@ -14,7 +14,7 @@ git diff --check
 
 新增7项测试：6项capture纯模型验证128条容量、千次Motion合并/不跨按键屏障、单次通知、deadline到期不晚续、溢出/异常停止抑制、左右modifier/Down/Repeat/Up/button、合成marker透传、紧急返回清队列、无start构造/close。第7项通过真实pinned主连接在Target应用入口故意丢弃全部Motion，验证Source可靠Snapshot仍结算最后累计位移和分数滚动；不是无线网络丢包实测。
 
-系统tap代码仅显式start才会预检查权限/Secure Event Input/按键已释放并建专用RunLoop；callback有独立单调deadline，有界queue和紧急返回，stop同步关抑制，close等待线程退出。实现和集成责任见 [INPUT_CAPTURE_POC.md](../../../../native/macos/INPUT_CAPTURE_POC.md)。当前普通App未接input，无调用start的入口；不能把API构建通过当TCC/硬件验收。
+系统tap代码仅显式start才会预检查权限/Secure Event Input/按键已释放并建专用RunLoop；callback有独立单调deadline，有界queue和紧急返回，stop同步关抑制，close等待线程退出。实现和集成责任见 [INPUT_CAPTURE_POC.md](../../poc/INPUT_CAPTURE_POC.md)。当前普通App未接input，无调用start的入口；不能把API构建通过当TCC/硬件验收。
 
 此前[network-input-report.json](network-input-report.json)继续验证真实pinned网络/Target执行线程/当前AppKit队列的键盘闭环和Source自动续约/Release；它固定postToPid(getpid())、无光标和全局HID，不等于实际全局捕获。App配对/剪贴板文本与PNG下载/历史/OCR、QUIC/TCP探针统一保持。
 

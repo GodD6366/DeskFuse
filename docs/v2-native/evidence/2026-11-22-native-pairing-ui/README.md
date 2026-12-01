@@ -35,4 +35,4 @@ git diff --check
 
 两个fixture在同一App里自动输入对方已知指纹，因此`realOutOfBandUserVerification=false`；未证明双Mac/Windows/多接口、真实Keychain/SecureEnclave、续证、断电/重启不对称恢复或生产权限。主会话双Ready只在独立网络probe已验证，UI没有假连接按钮；全业务撤销路径随main/Bulk/输入接入继续补。
 
-本批无新资源基线；此前空闲RSS候选值仍未通过，OCR冷初始化间歇未完成仍未消除。完整产品替换目标保持，源码/界面边界见 [PAIRING_POC.md](../../../../native/macos/PAIRING_POC.md)、[DEVICES_DESIGN.md](../../../../native/macos/DeskFuseApp/DEVICES_DESIGN.md)。
+本批无新资源基线；此前空闲RSS候选值仍未通过，OCR冷初始化间歇未完成仍未消除。完整产品替换目标保持，源码/界面边界见 [PAIRING_POC.md](../../poc/PAIRING_POC.md)、[DEVICES_DESIGN.md](../../../../DeskFuseApp/DEVICES_DESIGN.md)。

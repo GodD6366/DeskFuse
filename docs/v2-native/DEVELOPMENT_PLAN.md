@@ -142,7 +142,7 @@ Win32/DirectComposition 浮窗、WinUI 3 设置、WM_RENDERFORMAT 与文件物�
 ### Phase 7：扩展能力
 
 - Shelf：原生边缘抽屉、暂存与批量发送，复用受控的 Blob/Transfer 生命周期。
-- 手机 LAN Web：按需监听、明确传输授权与会话有效期；关闭后停止 listener/任务并测量资源回落，不承诺零内存。
+- 手机 LAN Web：按需监听；扫码或打开复制的地址时，用 URL 中的内存令牌换取会话 Cookie，不要求输入口令。关闭服务、重启应用或重新生成二维码时撤销所有旧会话；关闭后停止 listener/任务并测量资源回落，不承诺零内存。见 [局域网扫码传输](README.md)。
 - 远程应用：独立能力协商、视频/输入状态合同和权限模型；ScreenCaptureKit/VideoToolbox、DXGI/Media Foundation 候选。复用传输不代表已解决 RemoteApp 生命周期或窗口输入语义。
 
 ## 7. 收尾与证据

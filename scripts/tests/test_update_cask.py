@@ -16,7 +16,7 @@ class UpdateCaskTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "0.1.0"\n')
+        (self.root / "VERSION").write_text("0.1.0\n")
         self.zip = self.root / "DeskFuse-0.1.0-arm64.zip"
         self.zip.write_bytes(b"test fixture, not a zip")
         self.cask = self.root / "Casks" / "deskfuse.rb"
@@ -48,7 +48,7 @@ class UpdateCaskTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 update_cask.render("0.1.0", digest, "DeskFuse-0.1.0-arm64.zip")
 
-    def test_expected_cask_uses_workspace_version(self):
+    def test_expected_cask_uses_repository_version(self):
         content = update_cask.expected_cask(self.zip, root=self.root)
         self.assertIn(f'sha256 "{hashlib.sha256(self.zip.read_bytes()).hexdigest()}"', content)
         self.assertIn('version "0.1.0"', content)

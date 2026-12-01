@@ -22,6 +22,6 @@ git diff --check
 
 自检固定postToPid(getpid())、仅键盘/flagsChanged、marker-only local monitor并吞事件；没有EventTap/用户输入采集/全局HID/光标/任意PID、无权限提示。内存身份/私有临时信任和历史库/命名pasteboard，不写Keychain/v1/general pasteboard。没有安装替换、推送或发布。
 
-保守TTL以发送时间而非回执到达时间计算；Grant/Denied/Renewed/Revoked需匹配当前请求/lease，错误或超时终止main。Release等待目标回执，不自行切新Target。实现与剩余范围见 [INPUT_CONTROLLER_POC.md](../../../../native/macos/INPUT_CONTROLLER_POC.md)。
+保守TTL以发送时间而非回执到达时间计算；Grant/Denied/Renewed/Revoked需匹配当前请求/lease，错误或超时终止main。Release等待目标回执，不自行切新Target。实现与剩余范围见 [INPUT_CONTROLLER_POC.md](../../poc/INPUT_CONTROLLER_POC.md)。
 
 仍缺普通App输入UI/显示协商/系统捕获、独立紧急返回/捕获deadline、全局HID与其他应用、跨屏布局、QUIC/周期快照、跨Mac故障及性能。此次没有重测资源，冷OCR/候选内存门禁仍未通过。

@@ -76,7 +76,7 @@
 
 - 新增 `MacInputEnvironment`：非提示式读取 `AXIsProcessTrusted()`、`CGPreflightListenEventAccess()`、`CGPreflightPostEventAccess()`、`IsSecureEventInputEnabled()` 和当前 Caps Lock。没有 `AXIsProcessTrustedWithOptions`、`CGRequest...` 或任何会弹 TCC/系统设置提示的调用。
 - `MacInputCapture.start` 和 10 ms timer 使用 `captureBlocker`；Accessibility/Input Monitoring 撤回映射为 `.permissionRevoked`，Secure Event Input 映射为 `.secureInput`。capture 关闭后由既有 owner 停止 source、发送 Release 并等待 target 释放。
-- `MacCGEventSink.apply` 在批前检查 `postBlocker`，每个事件前再检查 secure input 和 `CGPreflightPostEventAccess()`；失败抛出 `MacInputError.secureInput` 或 `.permissionDenied`，由 execution thread 走 revoke + emergency release。
+- `MacCGEventSink.apply` 在批前检查辅助功能与事件投递权限。目标端进入安全输入不撤销控制；事件由 macOS 决定是否投递。
 - `NativeInputTarget.receive` 在解码/入队前检查 `canPost`；不满足时同步 `revokeLocally(.permissionRevoked)`，不把 payload 交给线程。
 - `NativeInputTarget.run` 的 Request 在创建 executor 前检查环境；不能 post 时返回 `denied(permissionDenied)`。Renew 前检查环境，目标端 10 ms monitor 也会撤回空闲 lease。
 

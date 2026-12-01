@@ -31,7 +31,7 @@ git diff --check
 
 单元测试另覆盖全部消息的每个分割点/合并、最大 4MiB body、多种非法长度、部分数据补发不延长 deadline、EOF/时钟倒退、非法 bool/tag/尾字节、错误身份/版本/角色/必需能力/接收预算、单端 Ready/未信任 Ready/旧 session/generation、未协商业务、完整消息速率限制、错误/迟到 Pong 与业务重放绑定。
 
-`peakReassemblyBytes` 和 `peakOutboundBytes` 是明确队列/单条重组计数，不是 RSS 或 physical footprint；不包含所有 Data 临时副本、系统 socket 缓冲、mux 缓冲或接收 returned bodies 总量。资源和时间候选边界见 [CONTROL_POC.md](../../../../native/macos/CONTROL_POC.md)。这里 1MiB 是控制消息重组探针，不能据此宣称大文件/Bulk 通路已实现。
+`peakReassemblyBytes` 和 `peakOutboundBytes` 是明确队列/单条重组计数，不是 RSS 或 physical footprint；不包含所有 Data 临时副本、系统 socket 缓冲、mux 缓冲或接收 returned bodies 总量。资源和时间候选边界见 [CONTROL_POC.md](../../poc/CONTROL_POC.md)。这里 1MiB 是控制消息重组探针，不能据此宣称大文件/Bulk 通路已实现。
 
 ## App 自检夹具修正
 

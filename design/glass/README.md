@@ -1,6 +1,6 @@
 # DeskFuse Mac · Liquid Glass 界面稿
 
-针对**正在使用的 Mac 应用**（`apps/deskfuse-go/frontend`，Vue 写在 WebView 里）的界面稿，不是 `docs/v2-native` 那个原生重写分支。
+针对**已发布的 v1 Mac 应用**（WebView + Vue）的界面稿，不是当前 `main` 的原生实现。v1 源码见 `v1-mygo` 分支。
 只出稿，不实现。改的是材质与层次；信息架构、13px 密度、文案和交互都不动，三处结构提案单独列在 §6 等确认。
 
 ## 1 现状（读代码得到的）

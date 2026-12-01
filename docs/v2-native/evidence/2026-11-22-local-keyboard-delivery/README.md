@@ -35,4 +35,4 @@ git diff --check
 
 这不是全局键鼠/物理按键状态、其他应用、EventTap捕获、权限撤回/锁屏/热切、远端SIGKILL、网络租约或双Mac/Windows的证据。`CGEvent.post`没有系统投递ack；这里的AppKit回执仅补当前固定进程场景。HID映射/国际键/输入法、跨屏坐标与滚动phase/加速仍未冻结。
 
-本批未重复11分钟资源测试；空闲RSS候选预算仍未通过，上一批helper对照保留其独立源码哈希。完整边界见 [输入平台说明](../../../../native/macos/INPUT_PLATFORM_POC.md)。没有替换安装、推送或发布。
+本批未重复11分钟资源测试；空闲RSS候选预算仍未通过，上一批helper对照保留其独立源码哈希。完整边界见 [输入平台说明](../../poc/INPUT_PLATFORM_POC.md)。没有替换安装、推送或发布。

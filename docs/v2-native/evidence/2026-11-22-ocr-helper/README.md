@@ -21,7 +21,7 @@ git diff --check
 
 开发 bundle 增加 ad-hoc 签名 `Contents/Helpers/DeskFuseOCRWorker`；主 App 的 [动态库清单](app-linked-libraries.txt) 不再直接链接 Vision，[worker 清单](ocr-worker-linked-libraries.txt) 保留 Vision。没有临时图片落盘，没有任意路径/命令/网络输入，没有移交 Keychain/历史库；同一用户权限下的资源隔离不等于沙箱。
 
-匿名输入管道只接受4B长度+<=8MiB已校验图片；输出单份版本化JSON<=512KiB，再检查文字<=64KiB、退出码和版本。每个会话最多一笔，结束立即wait/reap；父进程30s watchdog/取消SIGKILL并wait，worker自身30s watchdog覆盖父进程死亡后的存活上界。无隐式主App内Vision回退。细节见 [OCR_POC.md](../../../../native/macos/OCR_POC.md)。
+匿名输入管道只接受4B长度+<=8MiB已校验图片；输出单份版本化JSON<=512KiB，再检查文字<=64KiB、退出码和版本。每个会话最多一笔，结束立即wait/reap；父进程30s watchdog/取消SIGKILL并wait，worker自身30s watchdog覆盖父进程死亡后的存活上界。无隐式主App内Vision回退。细节见 [OCR_POC.md](../../poc/OCR_POC.md)。
 
 新增测试检查真实worker无效图片、缺失组件、超时/运行中取消后PID不可再找到、启动前取消不派生、空/超大/版本错误/非零退出。App动作自检确认识别/搜索/复制/原图保持和worker已回收。首轮测试使用了test runner而非测试bundle定位worker，且100ms watchdog短于冷shell启动；改为测试bundle对应的构建产品位置，并用1s watchdog检查真实kill/reap。产品30s预算未放宽。
 

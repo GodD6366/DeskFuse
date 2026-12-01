@@ -27,4 +27,4 @@ git diff --check
 
 所有自检使用内存身份、临时私有历史库、loopback和命名pasteboard，不写Keychain，不读写general pasteboard或v1数据。开发bundle仅在仓库artifacts构建/ad-hoc签名，没有安装替换、推送或发布。
 
-对象授权/内存和队列预算/撤权收尾详见 [CLIPBOARD_EXCHANGE_POC.md](../../../../native/macos/CLIPBOARD_EXCHANGE_POC.md)。主连接下载上限合计1MiB；超过上限明确需要尚未接通的Bulk。源采集/缓存仍限8MiB。自动采集/同步策略、流式大对象、文件物化、跨连接恢复、两台Mac/general pasteboard矩阵、Windows仍缺。此次未重跑资源基线；OCR冷初始化和候选内存门禁保持未通过。
+对象授权/内存和队列预算/撤权收尾详见 [CLIPBOARD_EXCHANGE_POC.md](../../poc/CLIPBOARD_EXCHANGE_POC.md)。主连接下载上限合计1MiB；超过上限明确需要尚未接通的Bulk。源采集/缓存仍限8MiB。自动采集/同步策略、流式大对象、文件物化、跨连接恢复、两台Mac/general pasteboard矩阵、Windows仍缺。此次未重跑资源基线；OCR冷初始化和候选内存门禁保持未通过。

@@ -1,11 +1,10 @@
-# 音频组件 App 管理入口
+# 虚拟麦克风 App 一键管理入口
 
-应用菜单及状态菜单“虚拟麦克风组件…”复用同一份 `v2-audio.py`，不另建安装器。开发包包含工具、固定 LaunchDaemon plist 与生命周期说明；broker 和 HAL 来源必须由用户显式选择已签名产物。只读 status/plan 运行于后台线程，双管道并行读取并各限制 2 MiB，不阻塞主线程或无限累积输出。
+团队签名与正式发布包在打包阶段（`interop/build-native-dev-app.py`）会自动编译并用与主 App 相同的证书签名 `DeskFuseAudioBroker`、`DeskFuseV2AudioDriver.driver` 与 `DeskFuseAudioBroker.build.json`，随 `manage-v2-audio.sh` 与 `com.deskfuse.v2.audio.broker.plist` 一起内置到 `Contents/Resources/AudioTools/`。
 
-安装必须先完成真实工具预检、确认来源和 activate 选项未改变，并用 Security.framework 检查当前 App 满足 broker 的 App requirement。普通 ad-hoc 开发包不能通过生产 requirement。卸载、回退和 recover 仍由工具验证 receipt、journal 与目标身份，不能绕过工具限制。
+主窗口的“麦克风共享 → 使用端”直接显示驱动状态和安装按钮；“设置 → 故障排查与维护”也进入同一页面。安装、升级和修复只出现一次 macOS 管理员授权，不另开 DeskFuse 窗口或确认。被控端弹出授权框时，DeskFuse 不会主动交还键鼠控制。卸载在页面内确认。
 
-写操作经确认后先关闭 AppRuntime，等待输入线程、HID helper、网络业务、工作流和历史库释放；关闭成功才调用 macOS 管理员授权对话框执行同一工具。App 不读取管理员密码，不调用 sudo。默认不带 apply；用户显式选择后才重启 coreaudiod。维护期间业务窗口和退出被阻止；完成或拒绝授权后创建新的 runtime，业务授权不继承。事务不因 UI Task 取消而被强杀，工具自身负责恢复和 journal。
-
-需要本机可用的 `/usr/bin/python3`；缺失时显示检查失败，不伪造可用状态。工具 status 仅证明文件/receipt 状态，App 不把它当成 HAL 已加载、broker 已通信或系统音频已验收。系统组件日志和固定路径见 AUDIO_INSTALL_LIFECYCLE.md。
-
-本批执行 `swift build --package-path native/macos --product DeskFuseNativeApp` 通过。未运行 App、工具、管理员授权、安装/卸载、launchctl、coreaudiod、helper、音频设备或测试。
+- 安装后重启系统音频服务；只有 broker 已加载、驱动声明了读取音频所需的服务且 Core Audio 能找到 v2 输入 UID，页面才显示就绪。旧版动态命名麦克风不触发 v2 音频共享；迁移后可在应用中选择 DeskFuse Mic，也可在页面内设为系统默认输入。
+- 安装、升级和修复在同一授权事务中暂存通过路径、bundle ID 和签名校验的 v1 HAL 驱动（`/Library/Audio/Plug-Ins/HAL/DeskFuseMicrophone.driver`），等新服务和 v2 输入设备都成功注册后删除备份。若服务无法加载、系统音频服务无法重启或 v2 设备未注册，则恢复原驱动和服务。身份不符的文件和符号链接不会移除；取消授权不会进行文件操作。
+- 本机键鼠、剪贴板和其他 DeskFuse 会话不需要关闭。
+- CLI 运维工具 `scripts/v2-audio.py` 仍保留在仓库中供命令行调试与 CI 检验使用。

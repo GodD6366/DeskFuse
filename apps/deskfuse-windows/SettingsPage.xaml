@@ -1,8 +1,0 @@
-<UserControl
-  x:Class="DeskFuse.Windows.SettingsPage"
-  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-  <!-- Categories are driven by the sidebar rail, matching the macOS settings
-       container: no horizontal tab bar, one retained page host. -->
-  <Grid x:Name="PageHost" />
-</UserControl>

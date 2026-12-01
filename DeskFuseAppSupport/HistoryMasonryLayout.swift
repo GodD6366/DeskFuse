@@ -1,0 +1,292 @@
+import DeskFuseCore
+import Foundation
+
+public enum HistoryCardKind: String, Equatable, Sendable {
+    case image, code, link, rich, text
+
+    public static func classify(_ entry: HistoryEntry) -> HistoryCardKind {
+        if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") {
+            return .image
+        }
+        let trimmed = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if linkURL(in: trimmed) != nil {
+            return .link
+        }
+        if looksLikeCode(trimmed) {
+            return .code
+        }
+        if entry.formats.contains("public.rtf") || entry.formats.contains("public.html") {
+            return .rich
+        }
+        return .text
+    }
+
+    public static func linkURL(in text: String) -> URL? {
+        guard !text.isEmpty,
+              !text.contains(where: \.isWhitespace),
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    public static func linkParts(in text: String) -> (host: String, path: String)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = linkURL(in: trimmed), let host = url.host else { return nil }
+        let rawPath = url.path.removingPercentEncoding ?? url.path
+        let path = rawPath == "/" ? "" : rawPath
+        return (host, path)
+    }
+
+    /// Conservative code/JSON heuristic matching v1 `ClipboardCardKind.looksLikeCode`.
+    public static func looksLikeCode(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 24 else { return false }
+        let lines = trimmed.components(separatedBy: "\n")
+        guard lines.count >= 2 else { return false }
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")) && trimmed.contains(":") {
+            return true
+        }
+        let first = lines.first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let keywords = [
+            "func ", "def ", "import ", "class ", "struct ", "enum ", "return ",
+            "const ", "let ", "var ", "function ", "#include", "public ", "private ",
+            "if let ", "for (", "await ",
+        ]
+        if keywords.contains(where: { first.hasPrefix($0) }) { return true }
+        let keyValueLines = lines.filter { line in
+            let s = line.trimmingCharacters(in: .whitespaces)
+            return s.hasPrefix("\"") && s.contains("\":")
+        }.count
+        if keyValueLines >= 2 { return true }
+        let indented = lines.filter { $0.hasPrefix("    ") || $0.hasPrefix("\t") }.count
+        return indented >= 2 && trimmed.contains("=")
+    }
+
+    public var label: String {
+        switch self {
+        case .image: "图片"
+        case .code: "代码"
+        case .link: "链接"
+        case .rich: "富文本"
+        case .text: "文本"
+        }
+    }
+
+    public var paletteKey: String {
+        switch self {
+        case .image: "image"
+        case .code: "text"
+        case .link: "link"
+        case .rich: "rich"
+        case .text: "text"
+        }
+    }
+}
+
+/// Shortest-column-first waterfall balancer matching v1 `ClipboardMasonryLayout`.
+public enum HistoryMasonryLayout {
+    public static func columns(for entries: [HistoryEntry], columnCount: Int) -> [[HistoryEntry]] {
+        let count = max(1, columnCount)
+        var cols = Array(repeating: [HistoryEntry](), count: count)
+        var heights = Array(repeating: Double.zero, count: count)
+
+        for entry in entries {
+            let target = heights.indices.min { lhs, rhs in
+                if heights[lhs] == heights[rhs] { return lhs < rhs }
+                return heights[lhs] < heights[rhs]
+            } ?? 0
+            cols[target].append(entry)
+            heights[target] += estimatedHeight(entry) + 10
+        }
+        return cols
+    }
+
+    public static func estimatedHeight(_ entry: HistoryEntry) -> Double {
+        let hasCustomTitle = !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let titleBonus = hasCustomTitle ? 28.0 : 0.0
+        switch HistoryCardKind.classify(entry) {
+        case .image:
+            return 156 + titleBonus
+        case .link:
+            return 92 + titleBonus
+        case .code:
+            let lines = min(4, max(2, entry.preview.components(separatedBy: "\n").count))
+            return 78 + Double(lines) * 16 + titleBonus
+        case .rich, .text:
+            let lines = min(4, max(1, (entry.preview.count + 24) / 28))
+            return 64 + Double(lines) * 18 + titleBonus
+        }
+    }
+
+    /// Chinese relative timestamp matching v1 `ClipboardDockCard.relativeTime`,
+    /// independent of macOS system locale.
+    public static func relativeChineseTime(milliseconds: Int64, now: Date = Date()) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1000)
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 60 { return "刚刚" }
+        if seconds < 3_600 { return "\(Int(seconds / 60)) 分钟前" }
+        if seconds < 86_400 { return "\(Int(seconds / 3_600)) 小时前" }
+        if seconds < 172_800 { return "昨天" }
+        if seconds < 2_592_000 { return "\(Int(seconds / 86_400)) 天前" }
+        return date.formatted(.dateTime.locale(Locale(identifier: "zh_CN")).month().day())
+    }
+
+    /// Shortest-column-first balancer for the floating panel's 2-column grid,
+    /// matching v1 `ClipboardMasonryLayout` (`spacing: 12`, image `128`, 1-4 text lines).
+    public static func panelColumns(for entries: [HistoryEntry], columnCount: Int) -> [[HistoryEntry]] {
+        let count = max(1, columnCount)
+        var cols = Array(repeating: [HistoryEntry](), count: count)
+        var heights = Array(repeating: Double.zero, count: count)
+
+        for entry in entries {
+            let target = heights.indices.min { lhs, rhs in
+                if heights[lhs] == heights[rhs] { return lhs < rhs }
+                return heights[lhs] < heights[rhs]
+            } ?? 0
+            cols[target].append(entry)
+            heights[target] += panelEstimatedHeight(entry) + 12
+        }
+        return cols
+    }
+
+    public static func panelEstimatedHeight(_ entry: HistoryEntry) -> Double {
+        let hasTitle = !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let titleHeader = hasTitle ? 34.0 : 0.0
+        if hasImage(entry) {
+            return 128 + titleHeader
+        }
+        let lines = min(4, max(1, entry.preview.count / 36))
+        return 70 + Double(lines) * 18 + titleHeader
+    }
+
+    public static func hasImage(_ entry: HistoryEntry) -> Bool {
+        entry.formats.contains("public.png") || entry.formats.contains("public.tiff")
+    }
+
+    /// Display title matching v1 `HistoryItem.clipboardTitle`.
+    public static func panelClipboardTitle(_ entry: HistoryEntry) -> String {
+        let trimmed = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        let image = hasImage(entry)
+        if image && ["", "图像", "图片"].contains(trimmed) {
+            return "剪贴板图片"
+        }
+        if let url = HistoryCardKind.linkURL(in: trimmed), let host = url.host {
+            let path = url.path.removingPercentEncoding ?? url.path
+            return String((host + (path == "/" ? "" : path)).prefix(160))
+        }
+        if !trimmed.isEmpty {
+            return String(trimmed.prefix(160))
+        }
+        return image ? "剪贴板图片" : "剪贴板文字"
+    }
+
+    /// Chinese size string matching v1 `ClipboardDockCard.Kind.sizeLabel`.
+    public static func chineseSizeLabel(_ bytes: Int) -> String {
+        guard bytes > 0 else { return "" }
+        if bytes < 1_000 { return "\(bytes) 字节" }
+        let units: [(String, Double)] = [("KB", 1_000), ("MB", 1_000_000), ("GB", 1_000_000_000)]
+        var chosen = units[0]
+        for unit in units where Double(bytes) >= unit.1 { chosen = unit }
+        let value = Double(bytes) / chosen.1
+        let text = value >= 100
+            ? String(format: "%.0f", value)
+            : String(format: "%.1f", value).replacingOccurrences(of: ".0", with: "")
+        return "\(text) \(chosen.0)"
+    }
+
+    /// Footer metadata pill label matching v1 `ClipboardDockCard.Kind.metaLabel`.
+    public static func dockMetaLabel(for entry: HistoryEntry) -> String {
+        if hasImage(entry) {
+            return entry.byteCount > 0 ? chineseSizeLabel(entry.byteCount) : "图片"
+        }
+        let trimmed = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if HistoryCardKind.linkURL(in: trimmed) != nil {
+            return "URL"
+        }
+        let preview = entry.preview
+        if !preview.isEmpty {
+            if entry.textByteCount == 0 || preview.utf8.count == entry.textByteCount {
+                return "\(preview.count) 字符"
+            }
+        }
+        if entry.textByteCount > 0 {
+            return chineseSizeLabel(entry.textByteCount)
+        }
+        if entry.byteCount > 0 {
+            return chineseSizeLabel(entry.byteCount)
+        }
+        return preview.isEmpty ? "" : "\(preview.count) 字符"
+    }
+
+    /// Whether the popup card's context menu should show "预览", matching v1 `ClipboardPreviewPolicy`.
+    public static func shouldPreview(_ entry: HistoryEntry, gridPresentation: Bool) -> Bool {
+        if hasImage(entry) { return true }
+        let preview = entry.preview
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if preview.count >= 160 { return true }
+        let lines = preview.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if gridPresentation {
+            return lines.count > 8
+        }
+        return lines.count > 1 || preview.count > 28
+    }
+}
+
+/// Spatial 4-direction arrow navigation across masonry columns matching v1 `ClipboardMasonryNavigation`.
+public enum HistoryMasonryNavigation {
+    public enum Direction: Equatable, Sendable {
+        case left, right, up, down
+    }
+
+    private struct Position {
+        let id: UUID
+        let column: Int
+        let centerY: Double
+    }
+
+    public static func target(
+        entries: [HistoryEntry],
+        selected: UUID?,
+        columnCount: Int,
+        direction: Direction
+    ) -> UUID? {
+        let cols = HistoryMasonryLayout.panelColumns(for: entries, columnCount: columnCount)
+        var allPositions: [Position] = []
+        for (columnIndex, column) in cols.enumerated() {
+            var currentY = 0.0
+            for entry in column {
+                let height = HistoryMasonryLayout.panelEstimatedHeight(entry)
+                allPositions.append(Position(id: entry.id, column: columnIndex, centerY: currentY + height / 2))
+                currentY += height + 12
+            }
+        }
+        guard let selected, let current = allPositions.first(where: { $0.id == selected }) else {
+            return entries.first?.id
+        }
+
+        switch direction {
+        case .left, .right:
+            let targetColumn = direction == .left ? current.column - 1 : current.column + 1
+            guard cols.indices.contains(targetColumn) else { return nil }
+            return allPositions
+                .filter { $0.column == targetColumn }
+                .min { abs($0.centerY - current.centerY) < abs($1.centerY - current.centerY) }?
+                .id
+        case .up, .down:
+            let sameColumn = allPositions.filter { $0.column == current.column }
+            let inDirection: (Position) -> Bool = { pos in
+                direction == .up ? pos.centerY < current.centerY : pos.centerY > current.centerY
+            }
+            return sameColumn
+                .filter(inDirection)
+                .min { abs($0.centerY - current.centerY) < abs($1.centerY - current.centerY) }?
+                .id
+        }
+    }
+}

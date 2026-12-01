@@ -50,7 +50,7 @@ Closed → PairingWindow → PeerObserved → LocalVerified
 | `0x02 InputControl` 双向流 | 可靠输入状态转换、快照与 Reset | 先校验绑定／长度，再解析；不可被持续 Datagram 饿死 |
 | `0x03 Data` 多条双向流 | Blob 请求／响应或文件块发送／确认 | 单个流只关联一个数据操作，响应包含状态和实际长度 |
 | Datagram `0x01 Motion` | 累计位移／平滑滚动 | 丢包后可从后续累计样本恢复净增量 |
-| Datagram `0x02 Audio` | 协商音频帧 | 有界抖动缓冲、过期丢弃、PLC |
+| `0x04 Audio` 双向流 | 协商音频帧（4B LE 长度前缀） | 有界抖动缓冲、过期丢弃、PLC；QUIC 每连接只有一个 Datagram flow，归 Motion |
 | Datagram `0x03 PathProbe` | nonce、发送时间、响应标记 | 只测当前绑定路径 RTT；不把两机时钟相减当单程延迟 |
 
 双连接不能隔离物理链路拥塞。应用层限制 Bulk 发送队列和并发，为 Datagram 与可靠输入均保留预算；系统栈内调度能力由 PoC 验证。
@@ -73,6 +73,7 @@ Closed → PairingWindow → PeerObserved → LocalVerified
 - 一个共享控制组最多一个 Target；切换到其他 Target 前必须收到旧 Target 撤权确认或确认租约已过期。单个目标拒绝第二个有效 Controller；分区时优先停止控制，不自行形成两个全局主控。
 - `control_seq` 与 `motion_seq` 是独立 u64 序号；`state_epoch` 只由可靠 Enter/Transition 推进。在同一 lease 内不归零、不允许回绕；耗尽前撤权重建 lease。
 - `ResetInputState`、租约过期、断连、权限撤回、输入代理死亡和紧急收回均释放该 lease 注入的全部键／修饰键／按钮并关闭 motion gate；迟到包不能重开。新 lease + Enter 才能再次开放。
+- Mac 的 Fn/地球键使用 Apple Top Case HID usage `0x00FF:0x0003` 作为按住型修饰键。只有双方协商 `inputAppleFn` 后发送其边沿；未协商时跳过 Fn 边沿而不结束键鼠控制。
 
 ### 3.2 累计位移与状态屏障
 

@@ -1,0 +1,251 @@
+import Foundation
+
+public struct PeerScreenLayout: Codable, Equatable, Sendable {
+    public var localDisplayID: String
+    public var remoteDisplayID: String
+    public var side: ScreenSide
+    public init(localDisplayID: String, remoteDisplayID: String, side: ScreenSide) {
+        self.localDisplayID = localDisplayID; self.remoteDisplayID = remoteDisplayID; self.side = side
+    }
+}
+public enum NativeFeature: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case clipboard
+    case input
+    case files
+    case microphone
+    case mouse
+    case workflows
+
+    public var id: Self { self }
+}
+
+public enum NativeKeepAwakeDuration: String, CaseIterable, Codable, Hashable, Sendable {
+    case thirtyMinutes
+    case oneHour
+    case twoHours
+    case untilOff
+}
+
+/// Clipboard sync choices are per trusted device. Other receive permissions
+/// and input leases are not persisted here.
+public struct NativePreferences: Codable, Equatable, Sendable {
+    public var schema = 1
+    public var automaticHistory = true
+    public var automaticImageOCR = true
+    public var historyPanelHotKeyEnabled = true
+    public var historyPanelHotKey: WorkflowHotKey? = try? WorkflowHotKey(keyCode: 0x09, modifiers: [.control, .option])
+    public var shelfHotKey: WorkflowHotKey?
+    /// nil preserves the existing count/byte-only policy until explicitly set.
+    public var historyRetentionDays: UInt32?
+    public var historyExcludedBundleIDs: [String] = []
+    public var historyEntries = 5000
+    public var historyPayloadBytes = 1_073_741_824
+    public var historyUnlimitedCapacity = false
+    public var clipboardSyncBufferBytes = HistoryLimits.defaultSyncBufferBytes
+    public var transferPayloadBytes: UInt64 = 1_073_741_824
+    public var screenLayouts: [String: PeerScreenLayout] = [:]
+    /// Explicit set of paired peer fingerprints included in the local controller's
+    /// screen sharing / KVM layout. `nil` preserves legacy configs by falling back
+    /// to peers already present in `screenLayouts`.
+    public var screenIncludedPeers: [String]? = nil
+    public var automaticPeerReconnect = true
+    public var defaultMainTransport: MainTransportMode = .automatic
+    public var peerConnections: [String: NativePeerConnectionPreference] = [:]
+    public private(set) var clipboardPausedPeers: [String] = []
+    public var networkInterfaceName: String?
+    public var lanWebEnabled = false
+    public var hideDockIcon = false
+    public var keepAwakeDuringInput = false
+    public var keepAwakeManualDuration: NativeKeepAwakeDuration = .thirtyMinutes
+    public var disabledFeatures: [NativeFeature] = []
+    /// Local controller intent for keyboard/mouse sharing (independent of per-Wi-Fi overrides).
+    public var inputControllerEnabled = false
+    /// Unix millisecond timestamp when this Mac was last explicitly claimed as input controller.
+    public var inputControllerClaimedAtMs: UInt64?
+    /// Remembered input controller device fingerprint keyed by Wi-Fi SSID (max 64 networks).
+    public var inputWifiControllerRules: [String: String] = [:]
+    public init() {}
+
+    public func isFeatureEnabled(_ feature: NativeFeature) -> Bool {
+        !disabledFeatures.contains(feature)
+    }
+
+    public func isClipboardSyncPaused(for peer: DeviceID) -> Bool {
+        clipboardPausedPeers.contains(peer.fingerprint)
+    }
+
+    public func allowsClipboardSync(for peer: DeviceID) -> Bool {
+        isFeatureEnabled(.clipboard) && !isClipboardSyncPaused(for: peer)
+    }
+
+    public mutating func setClipboardSyncPaused(_ paused: Bool, for peer: DeviceID) {
+        if paused, !isClipboardSyncPaused(for: peer) {
+            clipboardPausedPeers.append(peer.fingerprint)
+            clipboardPausedPeers.sort()
+        } else if !paused {
+            clipboardPausedPeers.removeAll { $0 == peer.fingerprint }
+        }
+    }
+
+    public mutating func setFeature(_ feature: NativeFeature, enabled: Bool) {
+        if enabled {
+            disabledFeatures.removeAll { $0 == feature }
+        } else if !disabledFeatures.contains(feature) {
+            disabledFeatures.append(feature)
+            disabledFeatures.sort { $0.rawValue < $1.rawValue }
+        }
+    }
+
+    public func isPeerIncludedInScreenLayout(_ fingerprint: String) -> Bool {
+        if let included = screenIncludedPeers {
+            return included.contains(fingerprint)
+        }
+        return screenLayouts[fingerprint] != nil
+    }
+
+    public mutating func setPeerIncludedInScreenLayout(_ included: Bool, fingerprint: String) {
+        var next = screenIncludedPeers ?? Array(screenLayouts.keys)
+        if included {
+            if !next.contains(fingerprint) {
+                next.append(fingerprint)
+            }
+        } else {
+            next.removeAll { $0 == fingerprint }
+        }
+        screenIncludedPeers = Array(Set(next)).sorted()
+    }
+
+    public mutating func removePeerFromScreenLayoutPreferences(_ fingerprint: String) {
+        screenLayouts.removeValue(forKey: fingerprint)
+        if var included = screenIncludedPeers {
+            included.removeAll { $0 == fingerprint }
+            screenIncludedPeers = included
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schema, automaticHistory, automaticImageOCR, historyPanelHotKeyEnabled, historyPanelHotKey, shelfHotKey
+        case clipboardPausedPeers
+        case historyRetentionDays, historyExcludedBundleIDs
+        case keepAwakeDuringInput, keepAwakeManualDuration
+        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, transferPayloadBytes, screenLayouts, screenIncludedPeers, networkInterfaceName, peerConnections, automaticPeerReconnect, defaultMainTransport, lanWebEnabled, hideDockIcon, disabledFeatures
+        case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
+    }
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        schema = try values.decode(Int.self, forKey: .schema)
+        automaticHistory = try values.decode(Bool.self, forKey: .automaticHistory)
+        automaticImageOCR = try values.decodeIfPresent(Bool.self, forKey: .automaticImageOCR) ?? true
+        historyPanelHotKeyEnabled = try values.decodeIfPresent(Bool.self, forKey: .historyPanelHotKeyEnabled) ?? false
+        historyPanelHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .historyPanelHotKey)
+        shelfHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .shelfHotKey)
+        historyRetentionDays = try values.decodeIfPresent(UInt32.self, forKey: .historyRetentionDays)
+        historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []
+        historyEntries = try values.decode(Int.self, forKey: .historyEntries)
+        historyPayloadBytes = try values.decode(Int.self, forKey: .historyPayloadBytes)
+        historyUnlimitedCapacity = try values.decodeIfPresent(Bool.self, forKey: .historyUnlimitedCapacity) ?? false
+        clipboardSyncBufferBytes = try values.decodeIfPresent(Int.self, forKey: .clipboardSyncBufferBytes) ?? HistoryLimits.defaultSyncBufferBytes
+        transferPayloadBytes = try values.decode(UInt64.self, forKey: .transferPayloadBytes)
+        screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
+        screenIncludedPeers = try values.decodeIfPresent([String].self, forKey: .screenIncludedPeers)
+        automaticPeerReconnect = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerReconnect) ?? false
+        defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
+        peerConnections = try values.decodeIfPresent([String: NativePeerConnectionPreference].self, forKey: .peerConnections) ?? [:]
+        clipboardPausedPeers = try values.decodeIfPresent([String].self, forKey: .clipboardPausedPeers) ?? []
+        networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
+        lanWebEnabled = try values.decodeIfPresent(Bool.self, forKey: .lanWebEnabled) ?? false
+        hideDockIcon = try values.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? false
+        keepAwakeDuringInput = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringInput) ?? false
+        keepAwakeManualDuration = try values.decodeIfPresent(NativeKeepAwakeDuration.self, forKey: .keepAwakeManualDuration) ?? .thirtyMinutes
+        disabledFeatures = try values.decodeIfPresent([NativeFeature].self, forKey: .disabledFeatures) ?? []
+        inputControllerEnabled = try values.decodeIfPresent(Bool.self, forKey: .inputControllerEnabled) ?? false
+        inputControllerClaimedAtMs = try values.decodeIfPresent(UInt64.self, forKey: .inputControllerClaimedAtMs)
+        inputWifiControllerRules = try values.decodeIfPresent([String: String].self, forKey: .inputWifiControllerRules) ?? [:]
+        self = try validated()
+    }
+    public func validated() throws -> Self {
+        guard schema == 1, (100...100_000).contains(historyEntries),
+              (8 * 1024 * 1024...HistoryDiskBudget.maximumPayloadBytes).contains(historyPayloadBytes),
+              (64 * 1024 * 1024...HistoryDiskBudget.maximumPayloadBytes).contains(clipboardSyncBufferBytes),
+              (16 * 1024 * 1024...TransferManifest.maximumTotalBytes).contains(transferPayloadBytes),
+              screenLayouts.count <= 256 else { throw HistoryError.invalidData }
+        guard historyRetentionDays.map({ $0 > 0 }) ?? true,
+              historyExcludedBundleIDs.count <= 256,
+              Set(historyExcludedBundleIDs).count == historyExcludedBundleIDs.count,
+              historyExcludedBundleIDs.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 255
+                  && !$0.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) }) else {
+            throw HistoryError.invalidData
+        }
+        guard Set(disabledFeatures).count == disabledFeatures.count else {
+            throw HistoryError.invalidData
+        }
+        if historyPanelHotKeyEnabled, historyPanelHotKey == nil {
+            throw HistoryError.invalidData
+        }
+        try historyPanelHotKey?.validate()
+        try shelfHotKey?.validate()
+        guard peerConnections.count <= 256,
+              peerConnections.values.filter(\.restoreOnLaunch).count <= 8 else { throw HistoryError.invalidData }
+        guard clipboardPausedPeers.count <= 256, Set(clipboardPausedPeers).count == clipboardPausedPeers.count else { throw HistoryError.invalidData }
+        for id in clipboardPausedPeers { _ = try DeviceID(fullFingerprint: id) }
+        for (id, connection) in peerConnections {
+            _ = try DeviceID(fullFingerprint: id)
+            try connection.validate()
+        }
+        if let name = networkInterfaceName {
+            guard !name.isEmpty, name.utf8.count <= 31, name.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) }) else { throw HistoryError.invalidData }
+        }
+        for (id, layout) in screenLayouts {
+            _ = try DeviceID(fullFingerprint: id)
+            guard layout.localDisplayID.utf8.count <= 128, layout.remoteDisplayID.utf8.count <= 128,
+                  !layout.localDisplayID.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+                  !layout.remoteDisplayID.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw HistoryError.invalidData }
+        }
+        if let included = screenIncludedPeers {
+            guard included.count <= 256, Set(included).count == included.count else {
+                throw HistoryError.invalidData
+            }
+            for id in included {
+                _ = try DeviceID(fullFingerprint: id)
+            }
+        }
+        guard inputWifiControllerRules.count <= InputSharingEnvironmentRules.maximumRules else {
+            throw HistoryError.invalidData
+        }
+        for (ssid, controller) in inputWifiControllerRules {
+            guard InputSharingEnvironmentRules.isValidSSID(ssid) else { throw HistoryError.invalidData }
+            _ = try DeviceID(fullFingerprint: controller)
+        }
+        return self
+    }
+}
+public actor NativePreferencesStore {
+    private let url: URL
+    private var directory: TransferDirectory?
+    public init(directory: URL) { url = directory }
+    private func opened() throws -> TransferDirectory {
+        if let directory { return directory }
+        let opened = try TransferDirectory(localURL: url); try opened.lease(); directory = opened; return opened
+    }
+    public func load(requiringPersisted: Bool = false) throws -> NativePreferences {
+        let directory = try opened()
+        if !requiringPersisted, try !directory.exists("preferences.json") { return NativePreferences() }
+        return try Self.decodePersisted(from: directory)
+    }
+    static func readPersisted(at url: URL) throws -> NativePreferences {
+        let directory = try MigrationPrivateDirectory.openExisting(url)
+        defer { directory.close() }
+        return try decodePersisted(from: directory)
+    }
+    private static func decodePersisted(from directory: TransferDirectory) throws -> NativePreferences {
+        try JSONDecoder().decode(NativePreferences.self, from: directory.read("preferences.json", maximum: 128 * 1024)).validated()
+    }
+    public func save(_ value: NativePreferences) throws {
+        let value = try value.validated(), directory = try opened()
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+        let data = try encoder.encode(value)
+        guard data.count <= 128 * 1024 else { throw HistoryError.invalidData }
+        try directory.atomicWrite("preferences.json", data: data)
+    }
+    public func close() { directory?.close(); directory = nil }
+}

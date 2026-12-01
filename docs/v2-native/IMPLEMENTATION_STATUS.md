@@ -140,13 +140,13 @@
 
 新增不可变 TransferManifest、相对路径/名称冲突检查、0700/0600 私有源快照及固定块读取；目录/空文件保留，形成过程中检测源变化，完成后原文件变更/删除不影响快照。读 token 完整 hash 后才开放，受4 reader/8 job/payload配额与目录独占保护。239项包回归及10项文件专项通过，含12MiB只分块生成/复制/重读。
 
-这是文件功能的发送端基础；尚未连接App、main/Bulk文件公告、接收物化或续传。详细边界见 [文件快照PoC](../../native/macos/TRANSFER_SOURCE_POC.md) 与 [原始证据](evidence/2026-11-22-transfer-source/README.md)。UI开发按用户要求暂停；一期替换门禁保持未完成。
+这是文件功能的发送端基础；尚未连接App、main/Bulk文件公告、接收物化或续传。详细边界见 [文件快照PoC](poc/TRANSFER_SOURCE_POC.md) 与 [原始证据](evidence/2026-11-22-transfer-source/README.md)。UI开发按用户要求暂停；一期替换门禁保持未完成。
 
 ## 当前执行节奏与接收端进度
 
 按用户最新要求：先实现一期所有功能，再集中测试；各阶段本地提交，不发布、不做UI美化。中间仅做必要编译检查，新实现不得沿用之前测试数量作为通过证据。
 
-文件接收端新增固定清单/source绑定、逐块数据/日志同步后确认、完整文件hash、持久位图恢复/损坏块重拉、显式retry/删除墓碑与配额。仅编译通过，**未运行测试，尚未接网络/App或文件物化**。见 [接收实现说明](../../native/macos/TRANSFER_RECEIVE_POC.md)。
+文件接收端新增固定清单/source绑定、逐块数据/日志同步后确认、完整文件hash、持久位图恢复/损坏块重拉、显式retry/删除墓碑与配额。仅编译通过，**未运行测试，尚未接网络/App或文件物化**。见 [接收实现说明](poc/TRANSFER_RECEIVE_POC.md)。
 
 ## 配对交互简化（用户修订）
 
@@ -162,43 +162,43 @@
 
 已接当前main的transfer能力/公告与Bulk文件消息路由、单块持久确认/缺块续传、取消/超时/断连清理；原生App提供文件/文件夹选取、接收开关、下载/继续/取消、完整本地文件复制、源快照重新公告和本地清理。文件marker及持久保护覆盖剪贴板所有权/退出重启，App级store独立于main重连。
 
-本批仅`swift build --package-path native/macos --product DeskFuseNativeApp`编译检查，**未运行测试，尚不宣称实际传输/Finder粘贴/双机已验收**。并发块、整库预算/空间预检、输入共存限速、拖出/QuickLook和其它一期功能仍待完成。细节见 [文件网络实现](../../native/macos/TRANSFER_NETWORK_POC.md)。
+本批仅`swift build --package-path native/macos --product DeskFuseNativeApp`编译检查，**未运行测试，尚不宣称实际传输/Finder粘贴/双机已验收**。并发块、整库预算/空间预检、输入共存限速、拖出/QuickLook和其它一期功能仍待完成。细节见 [文件网络实现](poc/TRANSFER_NETWORK_POC.md)。
 
 ## 自动剪贴板与历史记录
 
 新增显式开启的自动历史记录与每连接自动文字/图片同步，250ms generation观察、有界最新候选、敏感/自身origin跳过、新复制与同步epoch校验；下载期间本机新复制不回写。公告32项改为滚动退休/Withdraw而非永久耗尽，持久历史不跟随删掉。手动模式与文件显式传输仍独立。
 
-文件网络阶段已提交`0394643`。本批仅编译检查，未运行测试；自动监听、两端并发、回环与大对象/异常矩阵留待集中验证。详见 [自动剪贴板实现](../../native/macos/AUTOMATIC_CLIPBOARD_POC.md)。
+文件网络阶段已提交`0394643`。本批仅编译检查，未运行测试；自动监听、两端并发、回环与大对象/异常矩阵留待集中验证。详见 [自动剪贴板实现](poc/AUTOMATIC_CLIPBOARD_POC.md)。
 
 ## 局域网发现与配对后自动连接
 
 新增显式NWBrowser、pair/main DNS-SD公告、有界设备列表与手动地址回退；发现元数据仅定位，连接仍验实际pin。配对允许并保存后经原pinned连接交换context绑定main端口，发起端自动建立可信main，双Ready后关pair资源，无第二次人工连接步骤。开发bundle声明本地网络用途。
 
-自动剪贴板阶段已提交`b5b875a`。本批全部Swift产品仅构建通过，未运行测试/发现/权限请求；跨机、IPv6、权限拒绝、配对提交竞态待集中测试。详情见 [发现与连接实现](../../native/macos/DISCOVERY_POC.md)。
+自动剪贴板阶段已提交`b5b875a`。本批全部Swift产品仅构建通过，未运行测试/发现/权限请求；跨机、IPv6、权限拒绝、配对提交竞态待集中测试。详情见 [发现与连接实现](poc/DISCOVERY_POC.md)。
 
 ## 多显示器与自动跨屏
 
 NativeInputTarget扩展为最多16个display/sink映射，仍保持单lease/执行线程；App公告多显示器，按所选本机屏/对端屏与方向显式开启自动跨屏。比例入口、避免抢本机共享边缘、物理按住不切换、反向返回先释放确认再复位本机光标/冷却均已实现。默认不开启、权限撤回/拓扑变化继续撤权。
 
-发现阶段已提交`112e7d2`。本批只构建全部Swift产品，未运行全局tap/光标/测试；单peer布局、拖拽持有不自动切换、多peer和双机系统矩阵仍未完成。见 [跨屏实现说明](../../native/macos/SCREEN_CROSSING_POC.md)。
+发现阶段已提交`112e7d2`。本批只构建全部Swift产品，未运行全局tap/光标/测试；单peer布局、拖拽持有不自动切换、多peer和双机系统矩阵仍未完成。见 [跨屏实现说明](poc/SCREEN_CROSSING_POC.md)。
 
 ## 设置持久化与登录启动
 
 新增独立开发目录的原子设置存储（私有权限、独占锁、大小与字段校验），持久保存自动历史、容量上限和每个可信设备的显示器/方向选择。App启动先加载设置，再打开历史与文件库；设置写入由单个合并队列执行，退出等待写入。读取失败可显式恢复默认选项，保留业务数据；保存/范围错误有原生提示。设置窗口提供系统SMAppService登录启动入口，不在开发流程自动注册登录项。
 
-跨屏阶段已提交`000c866`。本批仅`swift build --package-path native/macos`构建全部产品通过，未运行测试、登录项注册或权限操作；持久化故障/配额恢复、实际登录启动和最低系统行为待集中测试。见 [设置说明](../../native/macos/SETTINGS_POC.md)。
+跨屏阶段已提交`000c866`。本批仅`swift build --package-path native/macos`构建全部产品通过，未运行测试、登录项注册或权限操作；持久化故障/配额恢复、实际登录启动和最低系统行为待集中测试。见 [设置说明](poc/SETTINGS_POC.md)。
 
 ## 文件分块窗口与空间预检
 
 接收端由单块往返改为最多4个16KiB块在途，仍由单FIFO处理磁盘与业务状态；每个持久块释放窗口槽，文件结束后才退休reader/request。续传只依据持久位图，取消/断连退休整个窗口并保留已写进度。源快照、接收admit、每块写入与最终物化新增基于已打开卷的可用空间预检，计入接收库尚未完成的数据/日志与新输出开销，保留64MiB恢复余量；不足有可操作提示。
 
-设置阶段已提交`74cd20a`。本批仅原生App编译通过，未跑测试/吞吐测量；预检不是操作系统空间预留，其他进程仍可能耗尽磁盘，实际写失败继续走持久恢复。全App统一预算、QUIC并行流、Bulk/input公平调度仍待完成。见 [文件网络实现](../../native/macos/TRANSFER_NETWORK_POC.md)。
+设置阶段已提交`74cd20a`。本批仅原生App编译通过，未跑测试/吞吐测量；预检不是操作系统空间预留，其他进程仍可能耗尽磁盘，实际写失败继续走持久恢复。全App统一预算、QUIC并行流、Bulk/input公平调度仍待完成。见 [文件网络实现](poc/TRANSFER_NETWORK_POC.md)。
 
 ## QUIC 业务与独立 Bulk
 
 新增MainBusinessTransport适配：现有ControlSession业务可在真实QUIC main group运行，Control/可靠输入各自独立stream、累计Motion用完整Datagram，所有flow绑定实际TLS证书。输入/剪贴板/文件公告沿用原能力、Ready、trust和lease边界；QUIC main下Bulk为另一条QUIC连接并保留当前main双路径ticket确认。App手动入口可选TCP/QUIC，状态反映实际传输。
 
-文件窗口阶段已提交`7fff3cb7`。本批全部Swift产品构建通过，未运行测试；配对自动主连接和Bonjour仍使用TCP，QUIC自动选择/回退、接口恢复、公平限速、真实输入RTT和Windows互操作仍待完成。详见 [QUIC业务说明](../../native/macos/QUIC_BUSINESS_POC.md)。
+文件窗口阶段已提交`7fff3cb7`。本批全部Swift产品构建通过，未运行测试；配对自动主连接和Bonjour仍使用TCP，QUIC自动选择/回退、接口恢复、公平限速、真实输入RTT和Windows互操作仍待完成。详见 [QUIC业务说明](poc/QUIC_BUSINESS_POC.md)。
 
 ## 自动传输选择与握手回退
 
@@ -216,25 +216,25 @@ QUIC业务阶段已提交`4b25bbe`。本批全部产品仅构建通过，未运�
 
 新增独立inputReceipts协商及当前binding/lease/可靠序号绑定的applied回执。专用线程只在sink正常返回后记录，Target由既有monitor最多20Hz合并、单任务发送；Source保留128个时间戳，记录最新/最大往返及回执样本数。撤权取消旧任务，旧lease回执不影响新lease，诊断明确区分Control RTT与输入sink回执。
 
-Bulk节流阶段已提交`7d7eed7`。本批全部Swift产品构建通过，未跑测试/捕获/注入；回执含观察/合并延迟，sink返回不等于目标应用消费，不能作为实际输入P99通过证据。详见 [输入回执说明](../../native/macos/INPUT_RECEIPTS_POC.md)。
+Bulk节流阶段已提交`7d7eed7`。本批全部Swift产品构建通过，未跑测试/捕获/注入；回执含观察/合并延迟，sink返回不等于目标应用消费，不能作为实际输入P99通过证据。详见 [输入回执说明](poc/INPUT_RECEIPTS_POC.md)。
 
 ## 有界连接恢复
 
 原生App保存当前进程内的已选端点/角色/模式/等待端口，支持一键重新连接与默认关闭的显式自动恢复；网络故障按1/2/4秒最多3次尝试，稳定Ready30秒后再重置预算。等待端复用端口，每次重读trust、创建新binding/Ready，等待旧业务收尾；不恢复lease、捕获、跨屏或接收授权。取消、窗口/解除配对/退出撤销重试意图，generation隔离旧Task收尾并等待取消任务链。修正空间不足提示被投影层覆盖。
 
-输入回执阶段已提交`9782f6c`。本批全部产品仅构建通过，未运行测试；多网卡/地址变化、安全路径切换、睡眠/重启恢复与真实断网矩阵仍未完成。见 [连接恢复说明](../../native/macos/RECONNECT_POC.md)。
+输入回执阶段已提交`9782f6c`。本批全部产品仅构建通过，未运行测试；多网卡/地址变化、安全路径切换、睡眠/重启恢复与真实断网矩阵仍未完成。见 [连接恢复说明](poc/RECONNECT_POC.md)。
 
 ## 精确网卡选择
 
 新增设备窗口按name/index选择具体网卡，Swift/C Network公开接口清单交叉匹配后生成原生binding，分别通过requiredInterface与nw_parameters_require_interface约束配对、pinned Complete、TCP/QUIC main、回退、Bulk和重连。选择可持久保存，接口消失有提示且不静默换网卡；手动重连采用新选择，自动重试保留原约束。窗口关闭停止清单monitor，连接保留不可变句柄。
 
-上一轮连接恢复已提交`f6c623a`。本批全部Swift产品构建通过，未运行测试或网络操作；路径变化主动撤权、IPv6/双机/真实拔插仍待后续实现与集中验证。见 [网络接口说明](../../native/macos/NETWORK_ROUTES_POC.md)。
+上一轮连接恢复已提交`f6c623a`。本批全部Swift产品构建通过，未运行测试或网络操作；路径变化主动撤权、IPv6/双机/真实拔插仍待后续实现与集中验证。见 [网络接口说明](poc/NETWORK_ROUTES_POC.md)。
 
 ## 路径变化的输入撤权边界
 
 TCP main与QUIC main各flow新增实际path/viability观察。TLS ready保存实际端点、使用类型和源IP对应接口；重读当前path后识别路径变化/不可用，停止旧peer/group，并沿现有main关闭路径同步关输入捕获/gate与Bulk。重连等待旧输入线程释放，每次新binding/Ready且默认不恢复控制/接收授权；诊断区分所选约束与实际连接端点/接口，用户错误说明旧会话及控制已停止。
 
-网卡选择阶段已提交`c4b357f`。本批全部Swift产品仅构建通过，未运行路径监听/网络/输入测试；OS回调前在途事件、QUIC迁移、两机保持按键/强杀与主动切换仲裁仍需实现或集中验证，未宣称安全切换验收完成。见 [网络路径说明](../../native/macos/NETWORK_ROUTES_POC.md)。
+网卡选择阶段已提交`c4b357f`。本批全部Swift产品仅构建通过，未运行路径监听/网络/输入测试；OS回调前在途事件、QUIC迁移、两机保持按键/强杀与主动切换仲裁仍需实现或集中验证，未宣称安全切换验收完成。见 [网络路径说明](poc/NETWORK_ROUTES_POC.md)。
 
 ## Phase 0A 门禁
 

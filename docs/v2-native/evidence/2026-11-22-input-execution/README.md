@@ -34,4 +34,4 @@ git diff --check
 
 CGEvent.post没有回执，OS权限撤回也可能阻止KeyUp；实际sink仅能尽力尝试并把不确定性上报。后续需要自有测试窗口接收、权限/应用矩阵、真实捕获、网络授权路由、强杀/路径切换和双机延迟/吞吐。坐标/滚动单位、CapsLock/媒体键/国际键、显示器缩放与加速也未验收。
 
-本批未重跑11分钟资源对照：没有修改OCR/helper运行路径，仍引用 [helper资源证据](../2026-11-22-ocr-helper/README.md) 的明确旧源码快照。空闲RSS候选门禁仍未通过，不能把本批常规回归当作新资源验收。完整输入所有权/队列/提交边界见 [INPUT_PLATFORM_POC.md](../../../../native/macos/INPUT_PLATFORM_POC.md)。
+本批未重跑11分钟资源对照：没有修改OCR/helper运行路径，仍引用 [helper资源证据](../2026-11-22-ocr-helper/README.md) 的明确旧源码快照。空闲RSS候选门禁仍未通过，不能把本批常规回归当作新资源验收。完整输入所有权/队列/提交边界见 [INPUT_PLATFORM_POC.md](../../poc/INPUT_PLATFORM_POC.md)。

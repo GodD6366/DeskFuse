@@ -14,6 +14,6 @@ git diff --check
 
 6项新增测试覆盖：10MiB对象按64KiB块生成、写入与增量读回hash，不创建完整Data；未完成始终referenceOnly，校验后local，prepare仍正确报cacheLimit。另覆盖hash/短块/错offset/超长/越界失败不发布，保护期后write token阻止删除，其它事务失败GC不误删活跃partial，配额失败回滚保留原内容、withdraw取消、4writer/预算、close重开/文本索引、10s无进展超时及重启孤立partial清理。
 
-实现按write token保护历史，完整hash+fsync后rename/目录fsync，再事务登记；错误清writer/保护/临时文件，已提交后GC失败只记维护失败。它不授予网络对象访问，后续owner仍须校验当前会话/peer和明确Offer。详见 [STREAMING_BLOB_POC.md](../../../../native/macos/STREAMING_BLOB_POC.md)。
+实现按write token保护历史，完整hash+fsync后rename/目录fsync，再事务登记；错误清writer/保护/临时文件，已提交后GC失败只记维护失败。它不授予网络对象访问，后续owner仍须校验当前会话/peer和明确Offer。详见 [STREAMING_BLOB_POC.md](../../poc/STREAMING_BLOB_POC.md)。
 
 未测真实磁盘满/断电/强杀、整库磁盘预算/空间预检、网络Bulk/源端流式快照、大对象provider、文件续传。测试使用临时私有目录，无v1/general pasteboard/Keychain访问，无安装替换、推送或发布；资源门禁和冷OCR仍未完成。

@@ -1,0 +1,1077 @@
+import AppKit
+import DeskFuseAppSupport
+import DeskFuseCore
+import SwiftUI
+
+enum ClipboardPresentation: String, CaseIterable {
+    case list, grid
+
+    var icon: DFLucideIcon { self == .grid ? .grid : .list }
+    var symbol: String { self == .grid ? "square.grid.2x2" : "list.bullet" }
+    var title: String { self == .grid ? "瀑布流" : "列表" }
+}
+
+struct ClipboardPageView: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var model: HistoryModel
+    let openWorkflows: () -> Void
+
+    /// Gallery-only override so `--ui-gallery` can capture both list and masonry modes.
+    static var galleryPresentationOverride: ClipboardPresentation?
+
+    @StateObject private var export: HistoryExportModel
+    @AppStorage("deskfuse.clipboard.textDisplayMode") private var textPresentationRaw = ClipboardPresentation.list.rawValue
+    @AppStorage("deskfuse.clipboard.imageDisplayMode") private var imagePresentationRaw = ClipboardPresentation.grid.rawValue
+    @State private var pendingDelete: HistoryEntry?
+    @State private var pendingListDelete: HistoryList?
+    @State private var listEditor: ListEditor?
+    @State private var titleEditor: TitleEditor?
+    @State private var searchFocus = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var presentation: ClipboardPresentation {
+        if let override = Self.galleryPresentationOverride { return override }
+        let raw = model.kind == .image ? imagePresentationRaw : textPresentationRaw
+        return ClipboardPresentation(rawValue: raw) ?? (model.kind == .image ? .grid : .list)
+    }
+
+    private func setPresentation(_ value: ClipboardPresentation) {
+        if model.kind == .image {
+            imagePresentationRaw = value.rawValue
+        } else {
+            textPresentationRaw = value.rawValue
+        }
+    }
+
+    init(runtime: AppRuntime, model: HistoryModel, openWorkflows: @escaping () -> Void) {
+        self.runtime = runtime
+        self.model = model
+        self.openWorkflows = openWorkflows
+        _export = StateObject(wrappedValue: HistoryExportModel(runtime: runtime))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            errorBanner
+            captureNotice
+            FinderPasteControls(model: runtime.finderPaste)
+                .padding(.horizontal, DFSpace.m)
+            if let startupError = runtime.startupError {
+                DFEmptyState(icon: .alert, title: "历史库未能打开", message: startupError,
+                             actionTitle: "重试", action: { runtime.start() },
+                             secondaryTitle: "反馈问题",
+                             secondaryAction: { DeskFuseSupport.feedback(error: startupError) })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !runtime.isReady {
+                VStack(spacing: DFSpace.m) {
+                    ProgressView().controlSize(.small)
+                    Text("正在打开历史库…").font(DFType.detail).dfSecondaryText()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                GeometryReader { proxy in
+                    let compact = proxy.size.width < 860
+                    let paneWidth: CGFloat = presentation == .grid
+                        ? min(440, max(320, proxy.size.width * 0.46))
+                        : min(DFMetrics.clipboardList, max(260, proxy.size.width * 0.42))
+                    HStack(spacing: 0) {
+                        if !compact {
+                            rail
+                                .frame(width: DFMetrics.clipboardRail)
+                                .frame(maxHeight: .infinity)
+                            DFVerticalDivider()
+                        }
+                        historyPane(compact: compact, paneWidth: paneWidth)
+                            .frame(width: paneWidth)
+                            .frame(maxHeight: .infinity)
+                        DFVerticalDivider()
+                        previewPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: refreshKey) {
+            guard runtime.isReady else { return }
+            await model.refresh()
+        }
+        .task(id: DetailKey(id: model.selection, availability: model.selected?.availability)) {
+            await model.loadDetail(force: true)
+        }
+        .onAppear { export.resume() }
+        .onDisappear { export.suspend() }
+        .sheet(item: $listEditor) { editor in listSheet(editor) }
+        .sheet(item: $titleEditor) { editor in titleSheet(editor) }
+        .confirmationDialog("删除这条历史记录？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        ), titleVisibility: .visible) {
+            if let entry = pendingDelete {
+                Button("删除记录", role: .destructive) {
+                    pendingDelete = nil
+                    Task { await model.remove(entry.id) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("删除后无法恢复。收藏、列表成员、当前剪贴板和正在读取的内容受保护，不能删除。")
+        }
+        .confirmationDialog("删除这个列表？", isPresented: Binding(
+            get: { pendingListDelete != nil },
+            set: { if !$0 { pendingListDelete = nil } }
+        ), titleVisibility: .visible) {
+            if let list = pendingListDelete {
+                Button("删除列表", role: .destructive) {
+                    pendingListDelete = nil
+                    Task { await model.deleteList(list.id) }
+                }
+            }
+            Button("取消", role: .cancel) { pendingListDelete = nil }
+        } message: {
+            Text("只删除列表与分组关系，历史内容仍保留在“全部”里。")
+        }
+    }
+
+    private struct RefreshKey: Equatable {
+        let isReady: Bool
+        let search: HistoryPagination.Query
+        let revision: Int
+    }
+
+    private var refreshKey: RefreshKey {
+        RefreshKey(isReady: runtime.isReady, search: model.currentSearch, revision: runtime.historyRevision)
+    }
+
+    private struct DetailKey: Equatable {
+        let id: UUID?
+        let availability: HistoryAvailability?
+    }
+
+    @ViewBuilder private var captureNotice: some View {
+        if let notice = runtime.historyCaptureNotice {
+            DFNotice(tone: .warning, title: "未自动记录", message: notice,
+                     actionTitle: "清理历史",
+                     action: {
+                         if let entry = model.selected { pendingDelete = entry }
+                         else { clearFilters() }
+                     })
+                .padding(.horizontal, DFSpace.l)
+                .padding(.top, DFSpace.s)
+        }
+    }
+
+    @ViewBuilder private var errorBanner: some View {
+        if let error = model.error {
+            DFNotice(tone: .warning, title: "操作没有完成", message: error,
+                     actionTitle: "重试",
+                     action: { model.error = nil; Task { await model.refresh(); await model.loadDetail(force: true) } },
+                     onDismiss: { model.error = nil })
+                .padding(.horizontal, DFSpace.l)
+                .padding(.top, DFSpace.s)
+        }
+    }
+
+    // MARK: - 左栏
+
+    private var rail: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("分组与列表").font(DFType.title)
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 52)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: DFSpace.xs) {
+                    railRow(title: "全部", icon: .tray, count: model.kindCounts?.total,
+                            selected: model.listID == nil && model.kind == nil && !model.favorites) {
+                        model.favorites = false
+                        model.kind = nil
+                        model.listID = nil
+                        Task { await model.refresh() }
+                    }
+
+                    DFDivider()
+                        .padding(.vertical, 4)
+
+                    railGroup("类型")
+                    ForEach(HistoryKind.allCases, id: \.self) { kind in
+                        railRow(title: kind.title, icon: HistoryDisplay.icon(kind),
+                                count: model.kindCounts?.count(kind),
+                                selected: model.kind == kind && model.listID == nil) {
+                            model.favorites = false
+                            model.listID = nil
+                            model.kind = model.kind == kind ? nil : kind
+                            Task { await model.refresh() }
+                        }
+                    }
+                    railRow(title: "收藏", icon: .star, count: nil,
+                            selected: model.favorites) {
+                        model.kind = nil
+                        model.listID = nil
+                        model.favorites.toggle()
+                        Task { await model.refresh() }
+                    }
+
+                    DFDivider()
+                        .padding(.vertical, 4)
+
+                    railGroup("我的列表")
+                    ForEach(model.lists, id: \.id) { list in
+                        railRow(title: list.name, icon: .folder, count: list.memberCount,
+                                selected: model.listID == list.id) {
+                            model.favorites = false
+                            model.kind = nil
+                            Task { await model.selectList(list.id) }
+                        }
+                        .contextMenu {
+                            Button("重命名…") { listEditor = .rename(list) }
+                            Button("删除列表…", role: .destructive) { pendingListDelete = list }
+                        }
+                    }
+
+                    DFDivider()
+                        .padding(.vertical, 4)
+
+                    Button {
+                        listEditor = .create
+                    } label: {
+                        HStack(spacing: DFSpace.s + 2) {
+                            DFIcon(.plusCircle, size: 15)
+                            Text("新建列表").font(DFType.detail)
+                            Spacer()
+                        }
+                        .foregroundStyle(DFPalette.accent)
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, DFSpace.l)
+            }
+            .scrollIndicators(.never)
+        }
+        .background(DFPalette.canvas(scheme))
+    }
+
+    @ViewBuilder private func railGroup(_ title: String) -> some View {
+        Text(title)
+            .font(DFType.caption.weight(.medium))
+            .dfSecondaryText()
+            .padding(.horizontal, DFSpace.s)
+            .padding(.top, DFSpace.xs)
+            .padding(.bottom, 2)
+    }
+
+    private func railRow(title: String, icon: DFLucideIcon, count: Int?, selected: Bool,
+                         action: @escaping () -> Void) -> some View {
+        let isEmpty = (count == 0) && !selected
+        return Button(action: action) {
+            HStack(spacing: DFSpace.s + 1) {
+                DFIcon(icon, size: 14)
+                    .foregroundStyle(selected ? Color.primary : (isEmpty ? DFPalette.secondaryText(scheme) : Color.primary.opacity(0.82)))
+                    .frame(width: 18)
+                Text(title)
+                    .font(DFType.body)
+                    .lineLimit(1)
+                Spacer(minLength: DFSpace.xs)
+                if let count {
+                    Text(count.formatted()).font(DFType.caption).monospacedDigit().dfSecondaryText()
+                }
+            }
+            .foregroundStyle(selected ? Color.primary : (isEmpty ? DFPalette.secondaryText(scheme) : Color.primary))
+            .padding(.horizontal, DFSpace.s)
+            .frame(height: 32)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .fill(DFPalette.surface(scheme))
+                        .shadow(color: DFShadow.rowColor, radius: DFShadow.rowRadius, y: DFShadow.rowY)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // MARK: - 历史列表
+
+    private func historyPane(compact: Bool, paneWidth: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            VStack(spacing: DFSpace.m) {
+                HStack(spacing: DFSpace.s) {
+                    VStack(alignment: .leading, spacing: DFSpace.xs) {
+                        Text("历史记录").font(DFType.title)
+                        Text(runtime.clipboardSyncDeviceCount > 0
+                             ? "正在与 \(runtime.clipboardSyncDeviceCount) 台设备同步" : "已暂停")
+                            .font(DFType.caption).dfSecondaryText()
+                    }
+                    Spacer()
+                    Text("\((model.kindCounts?.total ?? model.rows.count).formatted()) 条")
+                        .font(DFType.caption)
+                        .monospacedDigit()
+                        .dfSecondaryText()
+                    if compact {
+                        compactFilterMenu
+                    }
+                    Menu {
+                        Button("刷新") { Task { await model.refresh() } }
+                        Button("清除筛选") { clearFilters() }
+                            .disabled(model.kind == nil && !model.favorites && model.listID == nil && model.query.isEmpty)
+                    } label: {
+                        DFIcon(.ellipsis, size: 14)
+                            .foregroundStyle(Color.primary)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(width: 28, height: 28)
+                    .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                    .fixedSize()
+                    .accessibilityLabel("历史操作")
+                }
+
+                DFSearchField(placeholder: "搜索剪贴板", text: $model.query, shortcut: "⌘ F")
+
+                HStack(spacing: DFSpace.s) {
+                    filterChip
+                    Spacer()
+                    HStack(spacing: 2) {
+                        ForEach(ClipboardPresentation.allCases, id: \.self) { value in
+                            Button {
+                                withMotion(DFMotion.snappy) { setPresentation(value) }
+                            } label: {
+                                DFIcon(value.icon, size: 15)
+                                    .foregroundStyle(presentation == value ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                                    .frame(width: 34, height: 28)
+                                    .background {
+                                        if presentation == value {
+                                            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                                .fill(DFPalette.surface(scheme))
+                                                .shadow(color: DFShadow.rowColor, radius: 1.5, y: 1)
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(value.title)
+                            .accessibilityAddTraits(presentation == value ? .isSelected : [])
+                        }
+                    }
+                    .padding(2)
+                    .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 16)
+            .padding(.bottom, 12)
+
+            if model.loading && model.rows.isEmpty {
+                Spacer()
+                ProgressView().controlSize(.small)
+                Spacer()
+            } else if model.rows.isEmpty {
+                VStack(spacing: DFSpace.s + 2) {
+                    DFIcon(model.query.isEmpty && !filterActive ? .clipboard : .search, size: 26, lineWidth: 1.6)
+                        .dfSecondaryText()
+                        .opacity(0.75)
+                    Text(model.query.isEmpty && !filterActive ? "还没有剪贴板记录" : "没有匹配内容")
+                        .font(DFType.bodyMedium.weight(.semibold))
+                    Text(model.query.isEmpty && !filterActive
+                         ? "复制文字、图片或文件后，会显示在这里"
+                         : "试试其他关键词，或清除筛选")
+                        .font(DFType.detail)
+                        .dfSecondaryText()
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 260)
+                    Button(model.query.isEmpty && !filterActive ? "记录当前剪贴板" : "清除筛选") {
+                        if model.query.isEmpty && !filterActive { Task { await model.capture() } }
+                        else { clearFilters() }
+                    }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .padding(.top, DFSpace.xxs)
+                }
+                .padding(.top, 44)
+                .padding(.horizontal, DFSpace.m)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                ScrollView {
+                    if presentation == .grid {
+                        ClipboardMasonryGrid(
+                            entries: model.rows,
+                            columnCount: paneWidth < 300 ? 1 : 2
+                        ) { entry in
+                            ClipboardMasonryCard(
+                                entry: entry,
+                                selected: model.selection == entry.id,
+                                session: runtime.session,
+                                onSelect: { model.selection = entry.id },
+                                onCopy: {
+                                    model.selection = entry.id
+                                    Task { await model.copy() }
+                                },
+                                onDelete: { pendingDelete = entry }
+                            )
+                            .contextMenu { contextMenu(for: entry) }
+                        }
+                        .transition(.opacity)
+                        .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
+                    } else {
+                        LazyVStack(spacing: 1) {
+                            ForEach(model.rows, id: \.id) { entry in
+                                clipboardRow(entry)
+                            }
+                        }
+                        .padding(.vertical, DFSpace.xs)
+                        .transition(.opacity)
+                        .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
+                    }
+                }
+                .scrollIndicators(.never)
+                .animation(DFMotion.settle, value: presentation)
+            }
+        }
+        .background(DFPalette.surface(scheme))
+    }
+
+    private var filterChip: some View {
+        HStack(spacing: 5) {
+            DFIcon(filterIcon, size: 13)
+            Text(filterTitle).font(DFType.detail).lineLimit(1)
+            if filterActive {
+                Button { clearFilters() } label: { DFIcon(.xCircle, size: 12) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除筛选")
+            }
+        }
+        .foregroundStyle(DFPalette.accent)
+        .frame(height: 30)
+    }
+
+    private var filterTitle: String {
+        if let list = model.currentList { return list.name }
+        if let kind = model.kind { return kind.title }
+        if model.favorites { return "收藏" }
+        return "所有内容"
+    }
+
+    private var filterIcon: DFLucideIcon {
+        if model.listID != nil { return .folder }
+        if let kind = model.kind { return HistoryDisplay.icon(kind) }
+        if model.favorites { return .star }
+        return .laptop
+    }
+
+    private var filterActive: Bool {
+        model.listID != nil || model.kind != nil || model.favorites
+    }
+
+    private func clearFilters() {
+        model.query = ""
+        model.kind = nil
+        model.favorites = false
+        model.listID = nil
+        Task { await model.refresh() }
+    }
+
+    private func clipboardRow(_ entry: HistoryEntry) -> some View {
+        let selected = model.selection == entry.id
+        let kind = HistoryDisplay.kind(entry)
+        let tint = DFPalette.clipTint(kind.rawValue, scheme)
+        return Button {
+            model.selection = entry.id
+        } label: {
+            HStack(alignment: .top, spacing: DFSpace.s) {
+                DFIcon(HistoryDisplay.icon(kind), size: 13)
+                    .foregroundStyle(tint)
+                    .frame(width: 26, height: 26)
+                    .background(tint.opacity(DFOpacity.soft), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(HistoryDisplay.title(entry))
+                        .font(DFType.body)
+                        .lineLimit(2)
+                    HStack(spacing: DFSpace.xs) {
+                        Text(HistoryDisplay.time(entry)).font(DFType.tiny).dfSecondaryText()
+                        if entry.favorite {
+                            DFIcon(.star, size: 10, filled: true).foregroundStyle(DFPalette.warning)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, DFMetrics.cardPadding)
+            .padding(.vertical, DFSpace.s)
+            .background(selected ? DFPalette.selection : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu { contextMenu(for: entry) }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func contextMenu(for entry: HistoryEntry) -> some View {
+        Button("复制") { model.selection = entry.id; Task { await model.copy() } }
+            .disabled(entry.availability != .local)
+        Button(entry.favorite ? "取消收藏" : "收藏") {
+            model.selection = entry.id
+            Task { await model.favorite(entry.favorite ? .none : .reference) }
+        }
+        Menu("加入列表") {
+            if model.lists.isEmpty {
+                Button("还没有列表") {}.disabled(true)
+            } else {
+                ForEach(model.lists, id: \.id) { list in
+                    Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
+                }
+            }
+            Button("新建列表…") { listEditor = .create }
+        }
+        Button("编辑标题…") { titleEditor = TitleEditor(entry: entry) }
+        if entry.availability == .local, !export.previewOptions(for: entry).isEmpty {
+            Button("在快速查看中打开") { openQuickLook(entry) }
+        }
+        Divider()
+        Button("删除…", role: .destructive) { pendingDelete = entry }
+    }
+
+    // MARK: - 预览
+
+    @ViewBuilder private var previewPane: some View {
+        if let entry = model.selected {
+            let kind = HistoryDisplay.kind(entry)
+            VStack(spacing: 0) {
+                previewHeader(entry)
+                DFDivider()
+                previewContent(entry, kind: kind)
+                DFDivider()
+                previewFooter(entry)
+            }
+            .background(DFPalette.canvas(scheme))
+        } else {
+            DFEmptyState(icon: .clipboard, title: "选择一条历史",
+                         message: "文字、图片与富文本会在配对的电脑之间同步。")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DFPalette.canvas(scheme))
+        }
+    }
+
+    private var compactFilterMenu: some View {
+        Menu {
+            Button {
+                model.favorites = false
+                model.kind = nil
+                model.listID = nil
+                Task { await model.refresh() }
+            } label: {
+                Label("全部", systemImage: "tray.full")
+            }
+            Divider()
+            Menu("类型") {
+                ForEach(HistoryKind.allCases, id: \.self) { kind in
+                    Button {
+                        model.favorites = false
+                        model.listID = nil
+                        model.kind = model.kind == kind ? nil : kind
+                        Task { await model.refresh() }
+                    } label: {
+                        if model.kind == kind {
+                            Label(kind.title, systemImage: "checkmark")
+                        } else {
+                            Text(kind.title)
+                        }
+                    }
+                }
+            }
+            Button {
+                model.kind = nil
+                model.listID = nil
+                model.favorites.toggle()
+                Task { await model.refresh() }
+            } label: {
+                Label(model.favorites ? "取消收藏筛选" : "只看收藏", systemImage: "star")
+            }
+            if !model.lists.isEmpty {
+                Menu("我的列表") {
+                    ForEach(model.lists, id: \.id) { list in
+                        Button {
+                            model.favorites = false
+                            model.kind = nil
+                            Task { await model.selectList(list.id) }
+                        } label: {
+                            if model.listID == list.id {
+                                Label(list.name, systemImage: "checkmark")
+                            } else {
+                                Text(list.name)
+                            }
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("新建列表…") { listEditor = .create }
+        } label: {
+            DFIcon(.sliders, size: 14)
+                .foregroundStyle(hasFilter ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                .frame(width: 28, height: 28)
+                .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("筛选剪贴板")
+    }
+
+    private var hasFilter: Bool {
+        model.kind != nil || model.favorites || model.listID != nil
+    }
+
+    private func previewHeader(_ entry: HistoryEntry) -> some View {
+        HStack(spacing: DFSpace.s) {
+            Text(previewSource(entry)).font(DFType.caption).dfSecondaryText()
+            Text("·").font(DFType.caption).dfSecondaryText()
+            Text(byteCount(entry)).font(DFType.caption).monospacedDigit().dfSecondaryText()
+            Spacer()
+            DFStatusPill(text: HistoryPresentation.availability(entry.availability),
+                         tone: HistoryDisplay.tone(entry.availability))
+        }
+        .padding(.horizontal, DFMetrics.cardPadding)
+        .frame(height: 46)
+    }
+
+    private func previewSource(_ entry: HistoryEntry) -> String {
+        entry.availability == .local ? "本机历史" : "已配对的电脑"
+    }
+
+    private func byteCount(_ entry: HistoryEntry) -> String {
+        guard let detail = model.detail, detail.historyID == entry.id else { return "—" }
+        let bytes = detailByteCount(detail)
+        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
+    private func detailByteCount(_ detail: HistoryDetail) -> Int {
+        let offered = detail.prepared.offer.representations.reduce(0) { $0 + $1.byteCount }
+        return offered > 0 ? offered : detail.prepared.cachedBytes.values.reduce(0) { $0 + $1.count }
+    }
+
+    @ViewBuilder private func previewContent(_ entry: HistoryEntry, kind: HistoryKind) -> some View {
+        if model.loadingDetail {
+            VStack(spacing: DFSpace.m) {
+                ProgressView().controlSize(.small)
+                Text(model.fetchingRemote ? "正在从来源设备下载…" : "正在准备内容…")
+                    .font(DFType.detail).dfSecondaryText()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let detail = model.detail, detail.historyID == entry.id {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DFSpace.l) {
+                    if kind == .image, let image = model.thumbnail {
+                        imagePreview(image)
+                    }
+                    if kind == .image, detail.recognized == nil {
+                        HStack {
+                            Button {
+                                Task { await model.recognizeText() }
+                            } label: {
+                                Label(model.recognizingText ? "正在识别…" : "识别图片文字",
+                                      systemImage: "text.viewfinder")
+                            }
+                            .buttonStyle(.dfSecondary)
+                            .disabled(model.actionBusy || entry.availability != .local)
+                            Spacer()
+                        }
+                    }
+                    if let attributed = richText(detail) {
+                        Text(attributed)
+                            .font(DFType.body)
+                            .lineSpacing(5)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if let text = detail.text, !text.isEmpty {
+                        Text(text)
+                            .font(DFType.body)
+                            .lineSpacing(5)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else if kind != .image {
+                        Text("内容已保存在本机，复制到支持的应用中查看。")
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                    }
+                    if detail.textTruncated {
+                        Text("当前仅预览前 1 MiB 文字，复制时保留完整内容。")
+                            .font(DFType.caption).dfSecondaryText()
+                    }
+                    if let message = detail.previewMessage {
+                        DFNotice(tone: .warning, title: "预览不完整", message: message)
+                    }
+                    if let recognized = detail.recognized {
+                        recognizedCard(recognized)
+                    }
+                    metadata(entry, detail: detail, kind: kind)
+                }
+                .padding(DFMetrics.cardPadding)
+                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollIndicators(.never)
+        } else {
+            let canFetch = runtime.devices?.canFetchClipboard(historyID: entry.id) == true
+            DFEmptyState(
+                icon: .download,
+                title: "内容尚未保存在本机",
+                message: canFetch
+                    ? "可从已连接的来源设备下载后再预览或复制。"
+                    : "来源设备未连接或这条引用已失效，请在对端重新复制。",
+                actionTitle: canFetch ? "立即下载" : nil,
+                action: canFetch ? { Task { await model.downloadSelected() } } : nil
+            )
+        }
+    }
+
+    private func imagePreview(_ image: NSImage) -> some View {
+        ZStack {
+            Checkerboard()
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(maxHeight: 380)
+        }
+        .frame(maxWidth: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+        }
+        .accessibilityLabel("历史图片预览")
+    }
+
+    private func recognizedCard(_ recognized: HistoryRecognizedText) -> some View {
+        VStack(alignment: .leading, spacing: DFSpace.s) {
+            HStack {
+                Label("图片文字", systemImage: "text.viewfinder")
+                    .font(DFType.bodyMedium)
+                    .foregroundStyle(DFPalette.success)
+                Spacer()
+                if !recognized.text.isEmpty {
+                    Button("复制文字") { Task { await model.copyRecognizedText() } }
+                        .buttonStyle(.df(.secondary, compact: true))
+                }
+            }
+            if recognized.text.isEmpty {
+                Text("没有识别到文字。").font(DFType.detail).dfSecondaryText()
+            } else {
+                Text(recognized.text)
+                    .font(DFType.body)
+                    .lineSpacing(4)
+                    .textSelection(.enabled)
+            }
+            if recognized.truncated {
+                Text("文字较多，当前仅保留部分识别结果。").font(DFType.caption).dfSecondaryText()
+            }
+        }
+        .padding(DFSpace.m)
+        .background(DFPalette.success.opacity(DFOpacity.faint),
+                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                .strokeBorder(DFPalette.success.opacity(0.18), lineWidth: DFMetrics.hairline)
+        }
+    }
+
+    private func metadata(_ entry: HistoryEntry, detail: HistoryDetail, kind: HistoryKind) -> some View {
+        let bytes = detailByteCount(detail)
+        return VStack(alignment: .leading, spacing: 0) {
+            DFDivider()
+            DFValueRow(title: "类型", value: kind.title)
+            DFDivider()
+            DFValueRow(title: "大小", value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
+            if let image = model.thumbnail {
+                DFDivider()
+                DFValueRow(title: "尺寸", value: "\(Int(image.size.width)) × \(Int(image.size.height))")
+            }
+            DFDivider()
+            DFValueRow(title: "添加时间", value: HistoryDisplay.absoluteTime(entry))
+            if !detail.prepared.offer.representations.isEmpty {
+                DFDivider()
+                DFValueRow(title: "格式", value: formatNames(detail.prepared.offer.representations.map(\.type)))
+            }
+        }
+    }
+
+    private func formatNames(_ formats: [String]) -> String {
+        formats.map {
+            switch $0 {
+            case "public.utf8-plain-text": "纯文本"
+            case "public.png": "PNG"
+            case "public.tiff": "TIFF"
+            case "public.rtf": "RTF"
+            case "public.html": "HTML"
+            default: $0
+            }
+        }.joined(separator: " · ")
+    }
+
+    private func previewFooter(_ entry: HistoryEntry) -> some View {
+        HStack(spacing: DFSpace.s) {
+            if let confirmation = model.confirmation {
+                HStack(spacing: DFSpace.xs) {
+                    DFIcon(.checkCircle, size: 13)
+                    Text(confirmation).font(DFType.caption)
+                }
+                .foregroundStyle(DFPalette.success)
+            } else {
+                DFKeyboardHint(keys: "⇧⌘C", label: "复制")
+            }
+            Spacer()
+            if model.actionBusy { ProgressView().controlSize(.small) }
+            Button {
+                Task { await model.favorite(entry.favorite ? .none : .reference) }
+            } label: {
+                DFIcon(.star, size: 14, filled: entry.favorite)
+                    .foregroundStyle(entry.favorite ? DFPalette.warning : DFPalette.secondaryText(scheme))
+            }
+            .buttonStyle(.dfIcon)
+            .accessibilityLabel(entry.favorite ? "取消收藏" : "收藏")
+            quickLookButton(entry)
+            moreButton(entry)
+            let canCopy = entry.availability == .local || runtime.devices?.canFetchClipboard(historyID: entry.id) == true
+            Button {
+                Task { await model.copy() }
+            } label: {
+                HStack(spacing: 6) {
+                    DFIcon(.copy, size: 13)
+                    Text(entry.availability == .local ? "复制" : "下载并复制")
+                }
+            }
+            .buttonStyle(.dfPrimary)
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(!canCopy || model.actionBusy)
+        }
+        .padding(.horizontal, DFMetrics.cardPadding)
+        .frame(height: 56)
+        .background(DFPalette.canvas(scheme))
+    }
+
+    @ViewBuilder private func quickLookButton(_ entry: HistoryEntry) -> some View {
+        let options = export.previewOptions(for: entry)
+        if options.count == 1, let format = options.first {
+            Button { export.preview(entry, format: format) } label: { DFIcon(.eye, size: 14) }
+                .buttonStyle(.dfIcon)
+                .disabled(entry.availability == .referenceOnly || export.preparing)
+                .accessibilityLabel("快速查看")
+        } else if options.count > 1 {
+            Menu {
+                ForEach(options, id: \.rawValue) { format in
+                    Button(format.title) { export.preview(entry, format: format) }
+                }
+            } label: {
+                DFIcon(.eye, size: 14).dfSecondaryText()
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(entry.availability == .referenceOnly || export.preparing)
+            .accessibilityLabel("快速查看")
+        }
+    }
+
+    private func moreButton(_ entry: HistoryEntry) -> some View {
+        Menu {
+            Menu("加入列表") {
+                if model.lists.isEmpty {
+                    Button("还没有列表") {}.disabled(true)
+                } else {
+                    ForEach(model.lists, id: \.id) { list in
+                        Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
+                    }
+                }
+                Button("新建列表…") { listEditor = .create }
+            }
+            if let list = model.currentList {
+                Button("从“\(list.name)”移除") { Task { await model.removeHistory(entry.id, from: list.id) } }
+            }
+            Button("编辑标题…") { titleEditor = TitleEditor(entry: entry) }
+            if entry.availability == .local, !export.previewOptions(for: entry).isEmpty {
+                Button("在快速查看中打开") { openQuickLook(entry) }
+            }
+            Divider()
+            Button("删除记录…", role: .destructive) { pendingDelete = entry }
+        } label: {
+            DFIcon(.ellipsis, size: 14)
+                .dfSecondaryText()
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 28, height: 28)
+        .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .fixedSize()
+        .accessibilityLabel("更多操作")
+    }
+
+    private func openQuickLook(_ entry: HistoryEntry) {
+        guard let format = export.previewOptions(for: entry).first else { return }
+        export.preview(entry, format: format)
+    }
+
+    private func richText(_ detail: HistoryDetail) -> AttributedString? {
+        let html = detail.prepared.cachedBytes["public.html"]
+        let rtf = detail.prepared.cachedBytes["public.rtf"]
+        let documentType: NSAttributedString.DocumentType?
+        let data: Data?
+        if let html { data = html; documentType = .html }
+        else if let rtf { data = rtf; documentType = .rtf }
+        else { return nil }
+        guard let data, let type = documentType,
+              let string = try? NSAttributedString(data: data,
+                                                   options: [.documentType: type],
+                                                   documentAttributes: nil),
+              let attributed = try? AttributedString(string, including: \.appKit) else { return nil }
+        return attributed
+    }
+
+    // MARK: - 列表/标题编辑
+
+    enum ListEditor: Identifiable {
+        case create
+        case rename(HistoryList)
+
+        var id: String {
+            switch self {
+            case .create: "create"
+            case let .rename(list): "rename-\(list.id)"
+            }
+        }
+    }
+
+    struct TitleEditor: Identifiable {
+        let entry: HistoryEntry
+        var id: UUID { entry.id }
+    }
+
+    private func listSheet(_ editor: ListEditor) -> some View {
+        ListEditorSheet(editor: editor, model: model)
+    }
+
+    private func titleSheet(_ editor: TitleEditor) -> some View {
+        TitleEditorSheet(entry: editor.entry, model: model) {
+            titleEditor = nil
+        }
+    }
+}
+
+private struct ListEditorSheet: View {
+    let editor: ClipboardPageView.ListEditor
+    @ObservedObject var model: HistoryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.l) {
+            Text(title).font(DFType.title)
+            TextField("列表名称", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { save() }
+            Text("列表只改变分组，不会复制或删除历史内容。")
+                .font(DFType.detail).dfSecondaryText()
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存") { save() }
+                    .buttonStyle(.dfPrimary)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(DFSpace.xl)
+        .frame(width: 400)
+        .onAppear {
+            if case let .rename(list) = editor { name = list.name }
+        }
+    }
+
+    private var title: String {
+        if case .rename = editor { return "重命名列表" }
+        return "新建列表"
+    }
+
+    private func save() {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        dismiss()
+        Task {
+            switch editor {
+            case .create:
+                if let created = await model.createList(named: value) { await model.selectList(created.id) }
+            case let .rename(list):
+                _ = await model.renameList(list.id, to: value)
+            }
+        }
+    }
+}
+
+private struct TitleEditorSheet: View {
+    let entry: HistoryEntry
+    @ObservedObject var model: HistoryModel
+    let close: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.l) {
+            Text("编辑标题").font(DFType.title)
+            TextField("标题", text: $title)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { save() }
+            Text("留空会恢复显示内容预览。标题只用于识别，不会改变原内容。")
+                .font(DFType.detail).dfSecondaryText()
+            HStack {
+                Spacer()
+                Button("取消") { dismiss(); close() }
+                Button("保存") { save() }
+                    .buttonStyle(.dfPrimary)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(DFSpace.xl)
+        .frame(width: 420)
+        .onAppear { title = entry.title }
+    }
+
+    private func save() {
+        dismiss(); close()
+        Task { await model.setTitle(entry.id, title: title) }
+    }
+}
+
+private struct Checkerboard: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Canvas { context, size in
+            let cell: CGFloat = 12
+            let light = scheme == .dark ? Color.white.opacity(0.055) : Color.black.opacity(0.032)
+            let dark = scheme == .dark ? Color.white.opacity(0.085) : Color.black.opacity(0.055)
+            var row = 0
+            var y: CGFloat = 0
+            while y < size.height {
+                var column = 0
+                var x: CGFloat = 0
+                while x < size.width {
+                    let rect = CGRect(x: x, y: y, width: cell, height: cell)
+                    context.fill(Path(rect), with: .color((row + column).isMultiple(of: 2) ? light : dark))
+                    x += cell
+                    column += 1
+                }
+                y += cell
+                row += 1
+            }
+        }
+    }
+}

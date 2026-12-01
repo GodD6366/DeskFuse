@@ -2,11 +2,13 @@
 
 DeskFuse has its own application identity, protocol and data directory. First launch offers an optional clipboard history import, followed by a separate option to trash the previous app while preserving its data. Previous protocols are not supported. The target release repository is `GodD6366/deskfuse-release`. Until the first public release, the download and Homebrew instructions below are release preparation, not available installers.
 
-[中文](README.md) · [Contributing](CONTRIBUTING.md) · [Releasing](docs/RELEASING.md) · [TODO](TODO.md)
+[中文](README.md) · [Contributing](CONTRIBUTING.md) · [Releasing](docs/RELEASING.md) · [Native Architecture](docs/v2-native/README.md)
 
-A macOS-first native desktop collaboration app (Rust 2024 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse between trusted devices. See the current [interface and behavior conventions](design/current/README.md).
+A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse between trusted devices. The native interface contracts are the [history window](DeskFuseApp/DESIGN.md) and [devices window](DeskFuseApp/DEVICES_DESIGN.md).
 
-> Early prerelease: GitHub ships macOS arm64 and Intel installers; Windows support is Beta, and a passing build is not two-device acceptance.
+> **Repository state**: `main` is the rewritten native implementation (v2). It is under development and centralized acceptance, is not released, and cannot yet replace the installed client. The download, update and Homebrew instructions below describe the released v1 builds (latest `0.8.3`); the v1 Rust/Go/Windows sources and release entry points live on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
+
+> Released builds: GitHub ships macOS arm64 and Intel installers; Windows support is Beta, and a passing build is not two-device acceptance.
 
 ## What it does
 
@@ -20,7 +22,7 @@ A macOS-first native desktop collaboration app (Rust 2024 + SwiftUI): sync clipb
 - Workflows are an advanced feature, off by default and enabled from Settings → Advanced.
 - Beta: remote applications (macOS windows and Windows RemoteApp).
 
-Behavior is defined by the [file transfer contract](docs/FILE_TRANSFER.md), [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md).
+Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [development plan](docs/v2-native/DEVELOPMENT_PLAN.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
 
 ## Compared with macOS Continuity and Deskflow
 
@@ -40,7 +42,8 @@ Sources (2026-09-15): [Apple Universal Control](https://support.apple.com/en-us/
 
 | Platform | Status |
 | --- | --- |
-| macOS 14+, Apple Silicon | Main platform, arm64 app package (zip); DMG only for older clients |
+| macOS 15+, Apple Silicon | Development and acceptance target of `main` (v2 native implementation); not released |
+| macOS 14+, Apple Silicon | Released v1 builds: arm64 app package (zip); DMG only for older clients |
 | macOS 26+ | Native Liquid Glass for navigation and actions; standard materials on older systems |
 | Intel Mac | x86_64 app package (zip) is released; behavior and device acceptance are tracked separately from arm64 |
 | Windows x64 | Beta; Authenticode-signed installer; installation, SCM, NLA, RemoteApp and device acceptance are tracked separately |
@@ -82,37 +85,44 @@ GitHub prereleases built with Apple credentials are Developer ID signed and nota
 
 ## Build from source
 
-Requires an Apple Silicon Mac, full **Xcode 27+ (macOS 27+ SDK)**, Rustup and Python 3.11+; Command Line Tools alone are not enough. The deployment target is macOS 14, with Rust and dependencies pinned in `rust-toolchain.toml` and `Cargo.lock`.
+`main` is a single SwiftPM package at the repository root. Requires an Apple Silicon Mac, full **Xcode 27+ (macOS 27+ SDK, Swift 6.4)** and Python 3.11+; Command Line Tools alone are not enough. The runtime target is macOS 15+; the only dependencies are system frameworks and the repository-pinned libopus.
 
 ```sh
 git clone git@github.com:GodD6366/DeskFuse.git
 cd DeskFuse
-rustup show active-toolchain
-rustup target add aarch64-apple-darwin
-rustup component add rust-src
-CODESIGN_IDENTITY=- ./scripts/build_and_run.sh
+swift build
+swift test --no-parallel
+python3 interop/build-native-dev-app.py
+open "artifacts/v2-native/DeskFuse Native Dev.app"
 ```
 
-Without a signing certificate, add `CODESIGN_IDENTITY=-` explicitly; add `--build` to build without launching, and select a specific Xcode per command with `DEVELOPER_DIR=...`. For a local LAN installer, run `./scripts/package-macos.sh` (equivalent to `--lan`); output goes to `dist/{version}-build{number}/`. Homebrew/GitHub packages require explicit `--homebrew`. For an ad-hoc channel test, use `CODESIGN_IDENTITY=- ./scripts/package-macos.sh --homebrew`, which writes to `dist/homebrew/` and takes no part in LAN updates.
+`swift test` runs loopback TCP/QUIC suites that own real sockets and deadlines, so it always runs with `--no-parallel`. The development app builds an isolated `cc.godd.deskfuse.v2.development` bundle, ad-hoc signed, version `0.0.0`; it never installs or publishes and keeps data and Keychain separate from the installed v1 app. `--lan` adds a signed zip; `--auto` signs and installs to Applications for local iteration. See the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md) for every flag and the acceptance boundaries.
 
 ## Layout
 
 ```text
-apps/           SwiftUI app, Windows service, diagnostic probes
-crates/         Domain, protocol, identity, storage, network, transfer, input and platform modules
-scripts/        Development, checks, asset generation, packaging and release tools
-Casks/          Public Homebrew cask (also the tap)
-resources/      Source SVG, bundle metadata, third-party icons, public transfer guides
-design/current/ Current interface behavior and icon resources
-docs/           Architecture, feature contracts, release and support boundaries
-.github/        CI, prerelease workflow, contribution templates and dependency updates
+Package.swift      SwiftPM manifest: app, workers, helpers and PoC executables
+DeskFuseCore/      Protocol, identity, pairing, transports (TCP/QUIC), input, storage, migration
+DeskFuseAppSupport/ History, clipboard, audio, updates, Finder paste and app services
+DeskFuseApp/       SwiftUI/AppKit menu bar item and windows
+DeskFuseOCR*/      On-demand local text recognition worker
+DeskFuse*Helper/   HID recovery and update helpers
+COpus/ CSQLite/ CAudioRing/  Pinned C dependencies (libopus sources live in third-party/opus)
+Tests/             Swift Testing regressions and PoC executables
+resources/         Source SVG, bundle metadata, icons, mouse and microphone assets
+scripts/           Development, checks, asset generation and release tools
+docs/v2-native/    Native architecture, protocol draft, batch notes and acceptance records
+design/            Interface explorations and behavior conventions
+web/ Casks/        Product site (with the update mirror) and the public Homebrew cask
+.github/           CI, Pages, release workflows and dependency updates
 ```
 
-`target/`, `dist/`, `artifacts/` and historical designs are not part of the public source.
+`target/`, `dist/`, `artifacts/`, `.build/` and historical designs are not part of the public source.
 
 ## Known limitations
 
-- The Windows installer is an experimental offline desktop package; installation, SCM, session switching and cross-platform features need separate acceptance.
+- The v2 implementation on `main` has no two-device acceptance yet and cannot replace the installed client; released builds are still v1.
+- The v1 Windows installer is an experimental offline desktop package; installation, SCM, session switching and cross-platform features need separate acceptance.
 - Native Finder paste, drag-out, permission changes, Wi-Fi input crossing and real two-device behavior cannot be replaced by CI.
 - GitHub CI does not sign LAN update payloads; the coordinator build supports automatic macOS LAN updates, and older versions need one manual base install, see [RELEASING.md](docs/RELEASING.md).
 - Logs contain metadata, state and hashes only; check attachments before filing issues and never upload clipboard contents, device keys or credentials.

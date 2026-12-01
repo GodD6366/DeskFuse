@@ -1,0 +1,860 @@
+import AppKit
+import Combine
+import DeskFuseAppSupport
+import DeskFuseCore
+import SwiftUI
+
+enum NativePage: String, CaseIterable, Identifiable {
+    case clipboard, input, files, microphone, mouse, workflows, devices, settings
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .clipboard: "剪贴板"
+        case .input: "键鼠共享"
+        case .files: "局域网传输"
+        case .microphone: "麦克风共享"
+        case .mouse: "鼠标按键"
+        case .workflows: "工作流"
+        case .devices: "设备"
+        case .settings: "设置"
+        }
+    }
+
+    var icon: DFLucideIcon {
+        switch self {
+        case .clipboard: .clipboard
+        case .input: .keyboard
+        case .files: .arrowUpDown
+        case .microphone: .mic
+        case .mouse: .mouse
+        case .workflows: .workflow
+        case .devices: .laptop
+        case .settings: .settings
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .clipboard: "doc.on.clipboard"
+        case .input: "keyboard"
+        case .files: "arrow.up.arrow.down"
+        case .microphone: "mic"
+        case .mouse: "computermouse"
+        case .workflows: "point.3.connected.trianglepath.dotted"
+        case .devices: "laptopcomputer"
+        case .settings: "gearshape"
+        }
+    }
+
+    var section: String {
+        switch self {
+        case .clipboard, .input, .files: "基础"
+        case .microphone, .mouse, .workflows: "高级"
+        case .devices: "配置"
+        case .settings: "设置"
+        }
+    }
+
+    var isBeta: Bool { self == .mouse }
+    var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices].contains(self) }
+
+    var feature: NativeFeature? {
+        switch self {
+        case .clipboard: .clipboard
+        case .input: .input
+        case .files: .files
+        case .microphone: .microphone
+        case .mouse: .mouse
+        case .workflows: .workflows
+        case .devices, .settings: nil
+        }
+    }
+
+    static let primary: [NativePage] = [.clipboard, .input, .files]
+    static let extended: [NativePage] = [.microphone, .mouse, .workflows]
+}
+
+enum NativeSettingsCategory: String, CaseIterable, Identifiable {
+    case general, permissions, about
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .general: "通用"
+        case .permissions: "权限"
+        case .about: "关于"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: "switch.2"
+        case .permissions: "lock.shield"
+        case .about: "info.circle"
+        }
+    }
+}
+
+@MainActor
+final class AutoMigrationBannerState: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case migrating
+        case v1Running
+        case completed(entries: Int, settingsMigrated: Bool)
+        case failed(String)
+    }
+
+    @Published var phase: Phase = .idle
+    var retry: () -> Void = {}
+    var skip: () -> Void = {}
+    var dismiss: () -> Void = {}
+
+    /// 迁移进行中、旧版未退出或失败等待处理时全局覆盖主界面，避免期间误操作。
+    var blocksMainInterface: Bool {
+        switch phase {
+        case .migrating, .v1Running, .failed:
+            true
+        case .idle, .completed:
+            false
+        }
+    }
+}
+
+@MainActor
+final class MainWindowState: ObservableObject {
+    private static let lastPageKey = "df.native.lastPage"
+    @Published var page: NativePage {
+        didSet {
+            UserDefaults.standard.set(page.rawValue, forKey: Self.lastPageKey)
+        }
+    }
+    @Published var settingsCategory: NativeSettingsCategory = .general
+    @Published private(set) var devices: DevicesModel?
+    @Published var selectedDeviceID = "__local__"
+    @Published var helpPresented = false
+
+    let runtime: AppRuntime
+    let history: HistoryModel
+    let autoMigration: AutoMigrationBannerState
+    var audioComponents: AudioComponentsModel?
+    @Published var showAudioSetup = false
+    var openMigration: () -> Void = {}
+    private var workflowModels: (WorkflowsModel, WorkflowsAutomationModel)?
+    private var deviceStarted = false
+
+    init(runtime: AppRuntime, autoMigration: AutoMigrationBannerState = AutoMigrationBannerState()) {
+        self.runtime = runtime
+        self.autoMigration = autoMigration
+        self.history = HistoryModel(runtime: runtime)
+        let saved = UserDefaults.standard.string(forKey: Self.lastPageKey).flatMap(NativePage.init(rawValue:))
+        self.page = saved ?? .clipboard
+    }
+
+    var workflows: (WorkflowsModel, WorkflowsAutomationModel) {
+        if let workflowModels { return workflowModels }
+        let created = (WorkflowsModel(runtime: runtime), WorkflowsAutomationModel(runtime: runtime))
+        workflowModels = created
+        return created
+    }
+
+    func startDevices() -> DevicesModel? {
+        guard runtime.isReady else { return nil }
+        if let devices { return devices }
+        let model = runtime.devicesModel()
+        devices = model
+        guard !deviceStarted else { return model }
+        deviceStarted = true
+        Task { await model.start() }
+        return model
+    }
+
+    func release() {
+        history.releaseViews()
+        if let (model, automation) = workflowModels {
+            model.releaseViews()
+            automation.releaseViews()
+        }
+        workflowModels = nil
+        devices?.cancelFromWindow()
+        devices = nil
+        deviceStarted = false
+    }
+}
+
+@MainActor
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+    let state: MainWindowState
+    var model: HistoryModel { state.history }
+    var didClose: (() -> Void)?
+
+    init(runtime: AppRuntime, autoMigration: AutoMigrationBannerState = AutoMigrationBannerState(),
+         legacyCleanup: LegacyCleanupModel = LegacyCleanupModel()) {
+        state = MainWindowState(runtime: runtime, autoMigration: autoMigration)
+        let hosting = NSHostingController(rootView: MainShellView(runtime: runtime, state: state, autoMigration: autoMigration,
+                                                                 legacyCleanup: legacyCleanup))
+        hosting.sizingOptions = []
+        let window = NSWindow(contentViewController: hosting)
+        window.title = "DeskFuse"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .unifiedCompact
+        window.isMovableByWindowBackground = false
+        window.setContentSize(DFMetrics.windowDefault)
+        window.minSize = DFMetrics.windowMinimum
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.setFrameAutosaveName("DeskFuseNativeMainV2")
+        window.backgroundColor = .windowBackgroundColor
+        window.setAccessibilityIdentifier("DeskFuseMain")
+        super.init(window: window)
+        window.delegate = self
+    }
+
+    required init?(coder: NSCoder) { fatalError("Programmatic native window") }
+
+    func windowWillClose(_ notification: Notification) {
+        state.release()
+        didClose?()
+    }
+
+    func present(_ page: NativePage? = nil) {
+        if let page { state.page = page }
+        if page?.needsDevices == true { _ = state.startDevices() }
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+struct MainShellView: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var state: MainWindowState
+    @ObservedObject var autoMigration: AutoMigrationBannerState
+    @ObservedObject var legacyCleanup: LegacyCleanupModel
+    @State private var cleanupPresented = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            HStack(spacing: 0) {
+                MainSidebar(runtime: runtime, state: state)
+                    .frame(width: DFMetrics.sidebarWidth)
+                    .background(DFPalette.sidebar(scheme))
+                DFVerticalDivider()
+                VStack(spacing: 0) {
+                    DFTopBar(section: state.page.section,
+                             title: state.page == .settings ? state.settingsCategory.title : state.page.title,
+                             badge: state.page.isBeta ? "Beta" : nil)
+                    if case .completed = autoMigration.phase {
+                        AutoMigrationBannerView(state: autoMigration, openCleanup: { cleanupPresented = true })
+                        DFDivider()
+                    }
+                    page
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.clear)
+                }
+            }
+            .disabled(autoMigration.blocksMainInterface)
+            .accessibilityHidden(autoMigration.blocksMainInterface)
+
+            if autoMigration.blocksMainInterface {
+                AutoMigrationOverlayView(state: autoMigration)
+                    .transition(.opacity)
+                    .zIndex(10)
+            }
+        }
+        .dfWorkspace()
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
+        .modifier(PairingRequestAlert(devices: state.devices))
+        .sheet(isPresented: $cleanupPresented) { LegacyCleanupView(model: legacyCleanup) }
+        .onAppear { legacyCleanup.refreshPresence() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            legacyCleanup.refreshPresence()
+        }
+    }
+
+    @ViewBuilder private var page: some View {
+        if let feature = state.page.feature, !runtime.preferences.isFeatureEnabled(feature) {
+            FeatureDisabledGateView(feature: feature) {
+                state.settingsCategory = .general
+                state.page = .settings
+            }
+        } else {
+            switch state.page {
+            case .clipboard:
+                ClipboardPageView(runtime: runtime, model: state.history,
+                                  openWorkflows: { state.page = .workflows })
+            case .workflows:
+                let (model, automation) = state.workflows
+                WorkflowsPageView(runtime: runtime, model: model, automation: automation)
+            case .settings:
+                SettingsPageView(runtime: runtime, category: state.settingsCategory,
+                                 openAudioComponents: {
+                                     state.showAudioSetup = true
+                                     state.page = .microphone
+                                 },
+                                 openMigration: state.openMigration,
+                                 openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil)
+            case .input, .files, .microphone, .mouse, .devices:
+                DevicesGate(runtime: runtime, state: state) { devices in
+                    let openPermissions: () -> Void = {
+                        state.settingsCategory = .permissions
+                        state.page = .settings
+                    }
+                    switch state.page {
+                    case .input:
+                        InputPageView(model: devices, navigate: { state.page = $0 },
+                                      openPermissions: openPermissions)
+                    case .files:
+                        FilesPageView(model: devices, lanWeb: runtime.lanWeb, navigate: { state.page = $0 })
+                    case .microphone:
+                        MicrophonePageView(model: devices, navigate: { state.page = $0 },
+                                           audioComponents: state.audioComponents,
+                                           showAudioSetup: $state.showAudioSetup)
+                    case .mouse:
+                        MousePageView(model: devices, openPermissions: openPermissions)
+                    default:
+                        DevicesPageView(model: devices, selection: $state.selectedDeviceID)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct DevicesGate<Content: View>: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var state: MainWindowState
+    @ViewBuilder var content: (DevicesModel) -> Content
+
+    var body: some View {
+        if let error = runtime.startupError {
+            DFEmptyState(icon: .alert, title: "本机数据未能打开", message: error,
+                         actionTitle: "重试", action: { runtime.start() },
+                         secondaryTitle: "反馈问题", secondaryAction: { DeskFuseSupport.feedback(error: error) })
+        } else if let devices = state.devices {
+            content(devices)
+        } else {
+            VStack(spacing: DFSpace.m) {
+                ProgressView().controlSize(.small)
+                Text("正在打开本机数据…").font(DFType.detail).dfSecondaryText()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task(id: runtime.isReady) { _ = state.startDevices() }
+        }
+    }
+}
+
+struct PairingRequestAlert: ViewModifier {
+    let devices: DevicesModel?
+
+    func body(content: Content) -> some View {
+        if let devices { content.modifier(Bound(model: devices)) } else { content }
+    }
+
+    private struct Bound: ViewModifier {
+        @ObservedObject var model: DevicesModel
+
+        func body(content: Content) -> some View {
+            content.alert("配对请求", isPresented: Binding(get: { model.pairingRequest != nil }, set: { _ in }),
+                          presenting: model.pairingRequest) { request in
+                Button("允许") { model.approvePairing(request) }
+                Button("拒绝", role: .cancel) { model.rejectPairing(request) }
+            } message: { request in
+                Text("“\(request.name)”请求与这台 Mac 配对。配对后仍需分别开启剪贴板、键鼠或麦克风。")
+            }
+        }
+    }
+}
+
+// MARK: - 侧栏
+
+private struct MainSidebar: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var state: MainWindowState
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: DFSpace.s) {
+                DeskFuseBrandMark(size: 24)
+                Text("DeskFuse")
+                    .font(DFType.title)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, DFMetrics.trafficLightsInset)
+            .padding(.trailing, DFSpace.m)
+            .frame(height: DFMetrics.titlebarHeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                    group("基础", NativePage.primary)
+                    group("高级", NativePage.extended)
+                    group("配置", [.devices])
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, DFSpace.xs)
+            }
+            .scrollIndicators(.never)
+
+            SidebarFooter(runtime: runtime, state: state)
+        }
+    }
+
+    @ViewBuilder private func group(_ title: String, _ pages: [NativePage]) -> some View {
+        Text(title)
+            .font(DFType.caption)
+            .dfSecondaryText()
+            .padding(.leading, 10)
+            .padding(.top, 14)
+            .padding(.bottom, 5)
+        ForEach(pages) { page in
+            let disabled = page.feature.map { !runtime.preferences.isFeatureEnabled($0) } ?? false
+            Button { state.page = page } label: {
+                if page == .devices, let devices = state.devices {
+                    DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
+                                 trailingText: devices.peers.isEmpty ? "未添加" : "\(devices.peers.count) 台",
+                                 trailingTone: .neutral)
+                } else {
+                    DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
+                                 badge: disabled ? nil : (page.isBeta ? "Beta" : nil),
+                                 trailingText: disabled ? "已关闭" : nil,
+                                 trailingTone: .neutral)
+                }
+            }
+            .buttonStyle(.plain)
+            .opacity(disabled && state.page != page ? 0.65 : 1)
+            .accessibilityAddTraits(state.page == page ? .isSelected : [])
+        }
+    }
+}
+
+private struct SidebarFooter: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var state: MainWindowState
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.xxs) {
+            DFDivider()
+                .padding(.bottom, DFSpace.s)
+            Button { state.page = .settings } label: {
+                DFSidebarRow(title: "设置", icon: .settings, selected: state.page == .settings)
+            }
+            .buttonStyle(.plain)
+            if state.page == .settings {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(NativeSettingsCategory.allCases) { category in
+                        Button {
+                            withMotion(DFMotion.snappy) { state.settingsCategory = category }
+                        } label: {
+                            Text(category.title)
+                                .font(DFType.body)
+                                .foregroundStyle(state.settingsCategory == category ? Color.primary : DFPalette.secondaryText(scheme))
+                                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                                .padding(.horizontal, DFSpace.m)
+                                .background {
+                                    if state.settingsCategory == category {
+                                        RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                                            .fill(DFPalette.control(scheme))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(state.settingsCategory == category ? .isSelected : [])
+                    }
+                }
+                .padding(.leading, 10)
+                .overlay(alignment: .leading) {
+                    Rectangle()
+                        .fill(DFPalette.line(scheme))
+                        .frame(width: 1)
+                }
+                .padding(.leading, 10)
+                .padding(.top, DFSpace.xs)
+                .padding(.bottom, DFSpace.xs)
+            }
+            HealthRow(runtime: runtime, state: state, updates: runtime.updates)
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, DFSpace.m)
+    }
+}
+
+// MARK: - 运行状态与帮助
+
+struct HealthIssue: Identifiable {
+    let id: String
+    let tone: DFTone
+    let short: String
+    let title: String
+    var detail: String? = nil
+    var actionTitle: String? = nil
+    var action: (() -> Void)? = nil
+}
+
+private struct HealthRow: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var state: MainWindowState
+    @ObservedObject var updates: NativeUpdateModel
+    @State private var showing = false
+    @State private var devicesRevision = 0
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let _ = devicesRevision
+        let issues = state.healthIssues
+        HStack(spacing: DFSpace.xs) {
+            Button { showing.toggle() } label: {
+                HStack(spacing: DFSpace.s) {
+                    Circle()
+                        .fill(issues.first?.tone.color ?? DFPalette.success)
+                        .frame(width: 6, height: 6)
+                    Text(issues.isEmpty ? "一切正常" : (issues.count == 1 ? issues[0].short : "\(issues.count) 项需要留意"))
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, DFSpace.m)
+                .frame(height: 28)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showing, arrowEdge: .top) {
+                HealthPopover(runtime: runtime, state: state, issues: issues, close: { showing = false })
+            }
+
+            Menu {
+                Button("反馈问题…") { DeskFuseSupport.feedback() }
+                Button("复制版本与环境信息") { Task { await DeskFuseSupport.copyEnvironment(runtime: runtime) } }
+                Divider()
+                if let url = DeskFuseSupport.issuesURL {
+                    Button("已报告的问题") { NSWorkspace.shared.open(url) }
+                }
+                if let url = DeskFuseSupport.releasesURL {
+                    Button("发行说明") { NSWorkspace.shared.open(url) }
+                }
+            } label: {
+                DFIcon(.circleHelp, size: 16)
+                    .dfSecondaryText()
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 24, height: 24)
+            .fixedSize()
+            .accessibilityLabel("帮助与反馈")
+        }
+        .padding(.trailing, DFSpace.xs)
+        .padding(.top, DFSpace.xs)
+        .onReceive(state.devices?.objectWillChange.eraseToAnyPublisher() ?? Empty<Void, Never>().eraseToAnyPublisher()) {
+            devicesRevision &+= 1
+        }
+        .task(id: runtime.isReady) { _ = state.startDevices() }
+    }
+}
+
+extension MainWindowState {
+    var healthIssues: [HealthIssue] {
+        var issues: [HealthIssue] = []
+        let updates = runtime.updates
+        if let error = runtime.startupError {
+            issues.append(HealthIssue(id: "runtime", tone: .danger, short: "运行异常", title: "本机数据未能打开",
+                                      detail: error, actionTitle: "反馈问题",
+                                      action: { DeskFuseSupport.feedback(error: error) }))
+        }
+        if let error = runtime.preferencesError {
+            issues.append(HealthIssue(id: "prefs", tone: .warning, short: "设置未保存", title: "设置没有保存成功",
+                                      detail: error))
+        }
+        if let recovery = updates.recoveryError {
+            issues.append(HealthIssue(id: "update-recovery", tone: .warning, short: "更新已回滚",
+                                      title: "上次更新未完成，已保留旧版本", detail: recovery,
+                                      actionTitle: "查看更新",
+                                      action: {
+                                          self.settingsCategory = .about
+                                          self.page = .settings
+                                      }))
+        } else if updates.hasAvailableUpdate {
+            let label = updates.newerPeerOffer?.offer.release.displayLabel
+                ?? updates.githubOffer?.release.displayLabel ?? ""
+            issues.append(HealthIssue(id: "update-available", tone: .accent, short: "有新版本",
+                                      title: "发现新版本 \(label)",
+                                      detail: updates.newerPeerOffer != nil ? "已配对设备有更新的局域网版本可直接安装。" : "可在设置 → 关于中一键更新。",
+                                      actionTitle: "前往更新",
+                                      action: {
+                                          self.settingsCategory = .about
+                                          self.page = .settings
+                                      }))
+        }
+        if let devices = runtime.devices {
+            if devices.peers.isEmpty {
+                issues.append(HealthIssue(id: "no-device", tone: .accent, short: "未连接电脑",
+                                          title: "还没有添加其他电脑",
+                                          detail: "添加另一台 Mac 后，才能同步剪贴板、共享键鼠和传输文件。",
+                                          actionTitle: "添加电脑",
+                                          action: { self.page = .devices }))
+            }
+            for peer in devices.peers {
+                guard let session = devices.session(for: peer), session.mainActive,
+                      let error = session.inputError ?? session.clipboardError ?? session.transferError ?? session.audioError
+                else { continue }
+                issues.append(HealthIssue(id: peer.deviceID.fingerprint, tone: .warning,
+                                          short: "设备异常", title: "\(peer.name) 遇到问题",
+                                          detail: error,
+                                          actionTitle: "查看设备", action: { self.showDevice(peer.deviceID.fingerprint) }))
+            }
+            if let error = devices.discoveryError {
+                issues.append(HealthIssue(id: "discovery", tone: .warning, short: "设备发现异常",
+                                          title: "无法发现附近设备", detail: error,
+                                          actionTitle: "查看设备", action: { self.showDevice() }))
+            }
+            if let error = devices.inputError {
+                issues.append(HealthIssue(id: "input", tone: .warning, short: "键鼠暂不可用",
+                                          title: "键鼠共享遇到问题", detail: error,
+                                          actionTitle: "查看",
+                                          action: { self.page = .input }))
+            }
+            if let error = devices.connectionError {
+                issues.append(HealthIssue(id: "connection", tone: .warning, short: "连接异常",
+                                          title: "设备连接遇到问题", detail: error,
+                                          actionTitle: "查看",
+                                          action: { self.showDevice() }))
+            }
+        }
+        return issues
+    }
+
+    private func showDevice(_ id: String = "__local__") {
+        selectedDeviceID = id
+        page = .devices
+    }
+}
+
+private struct HealthPopover: View {
+    @ObservedObject var runtime: AppRuntime
+    @ObservedObject var state: MainWindowState
+    let issues: [HealthIssue]
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            HStack {
+                Text("运行状态").font(DFType.title)
+                Spacer()
+                Button { close() } label: { DFIcon(.x, size: 13) }
+                    .buttonStyle(.dfIcon)
+                    .accessibilityLabel("关闭运行状态")
+            }
+            if issues.isEmpty {
+                Text("当前没有需要处理的问题。").font(DFType.detail).dfSecondaryText()
+            } else {
+                ForEach(issues) { issue in
+                    HStack(alignment: .top, spacing: DFSpace.s) {
+                        Circle().fill(issue.tone.color).frame(width: 6, height: 6).padding(.top, 6)
+                        VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                            Text(issue.title).font(DFType.bodyMedium)
+                            if let detail = issue.detail {
+                                Text(detail).font(DFType.detail).dfSecondaryText()
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer(minLength: DFSpace.s)
+                        if let title = issue.actionTitle, let action = issue.action {
+                            Button(title) { action(); close() }
+                                .buttonStyle(.df(.secondary, compact: true))
+                        }
+                    }
+                }
+            }
+            Divider()
+            Button("反馈问题…") { DeskFuseSupport.feedback() }.buttonStyle(.dfPlain)
+        }
+        .padding(DFSpace.l)
+        .frame(width: 340)
+    }
+}
+
+private struct AutoMigrationOverlayView: View {
+    @ObservedObject var state: AutoMigrationBannerState
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.ultraThinMaterial)
+                .overlay(Color.black.opacity(scheme == .dark ? 0.36 : 0.14))
+                .ignoresSafeArea()
+
+            VStack(spacing: DFSpace.l) {
+                DeskFuseBrandMark(size: 52)
+
+                switch state.phase {
+                case .migrating:
+                    VStack(spacing: DFSpace.s) {
+                        Text("正在迁移旧版数据")
+                            .font(DFType.pageTitle)
+                        Text("正在从旧版 DeskFuse 自动迁入剪贴板历史与设置，原旧版数据完整保留。迁移完成后将自动进入主界面。")
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: DFSpace.s) {
+                        ProgressView().controlSize(.small)
+                        Text("迁移期间请勿退出或操作窗口…")
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                    }
+                    .padding(.horizontal, DFSpace.l)
+                    .padding(.vertical, DFSpace.s)
+                    .dfControlSurface()
+
+                case .v1Running:
+                    VStack(spacing: DFSpace.s) {
+                        HStack(spacing: DFSpace.s) {
+                            DFIcon(.alert, size: 18)
+                                .foregroundStyle(DFPalette.warning)
+                            Text("请先退出旧版 DeskFuse")
+                                .font(DFType.pageTitle)
+                        }
+                        Text("检测到旧版 DeskFuse 正在运行。请先退出旧版后再点击「重试迁移」，以避免迁入期间产生冲突；原数据不会被修改。")
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: DFSpace.m) {
+                        Button("暂不迁移", action: state.skip)
+                            .buttonStyle(.dfSecondary)
+                        Button("重试迁移", action: state.retry)
+                            .buttonStyle(.dfPrimary)
+                    }
+
+                case .failed(let message):
+                    VStack(spacing: DFSpace.s) {
+                        HStack(spacing: DFSpace.s) {
+                            DFIcon(.alert, size: 18)
+                                .foregroundStyle(DFPalette.warning)
+                            Text("自动迁移未完成")
+                                .font(DFType.pageTitle)
+                        }
+                        Text(message)
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack(spacing: DFSpace.m) {
+                        Button("先进入主界面", action: state.dismiss)
+                            .buttonStyle(.dfSecondary)
+                        Button("重试迁移", action: state.retry)
+                            .buttonStyle(.dfPrimary)
+                    }
+
+                case .idle, .completed:
+                    EmptyView()
+                }
+            }
+            .padding(DFSpace.xxl)
+            .frame(maxWidth: 460)
+            .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous)
+                    .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+            }
+            .shadow(color: DFShadow.hoverColor, radius: 24, y: 10)
+            .padding(DFSpace.xl)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .allowsHitTesting(true)
+        .accessibilityAddTraits(.isModal)
+    }
+}
+
+private struct AutoMigrationBannerView: View {
+    @ObservedObject var state: AutoMigrationBannerState
+    let openCleanup: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: DFSpace.s) {
+            switch state.phase {
+            case .idle:
+                EmptyView()
+            case .migrating:
+                ProgressView().controlSize(.small)
+                Text("正在从旧版 DeskFuse 自动迁入剪贴板历史与设置，原数据保留不变…")
+                    .font(DFType.detail)
+                    .dfSecondaryText()
+                Spacer()
+            case .v1Running:
+                DFIcon(.alert, size: 14)
+                    .foregroundStyle(DFPalette.warning)
+                Text("检测到旧版 DeskFuse 正在运行，退出旧版后可自动迁入历史与设置。")
+                    .font(DFType.detail)
+                Spacer()
+                Button("重试迁移", action: state.retry)
+                    .buttonStyle(.df(.primary, compact: true))
+                Button("暂不迁移", action: state.skip)
+                    .buttonStyle(.df(.secondary, compact: true))
+            case .completed(let entries, let settingsMigrated):
+                DFIcon(.checkCircle, size: 14)
+                    .foregroundStyle(DFPalette.success)
+                Text(completedMessage(entries: entries, settingsMigrated: settingsMigrated))
+                    .font(DFType.detail)
+                Spacer()
+                Button("释放空间", action: openCleanup)
+                    .buttonStyle(.df(.primary, compact: true))
+                Button("知道了", action: state.dismiss)
+                    .buttonStyle(.df(.secondary, compact: true))
+            case .failed(let message):
+                DFIcon(.alert, size: 14)
+                    .foregroundStyle(DFPalette.warning)
+                Text("自动迁移未完成：\(message)")
+                    .font(DFType.detail)
+                    .lineLimit(2)
+                Spacer()
+                Button("重试", action: state.retry)
+                    .buttonStyle(.df(.secondary, compact: true))
+                Button("关闭", action: state.dismiss)
+                    .buttonStyle(.dfPlain)
+            }
+        }
+        .padding(.horizontal, DFSpace.l)
+        .padding(.vertical, DFSpace.s)
+        .background(bannerTint)
+    }
+
+    private var bannerTint: Color {
+        switch state.phase {
+        case .idle:
+            Color.clear
+        case .migrating:
+            DFPalette.accent.opacity(scheme == .dark ? 0.14 : 0.08)
+        case .v1Running, .failed:
+            DFPalette.warning.opacity(scheme == .dark ? 0.14 : 0.08)
+        case .completed:
+            DFPalette.success.opacity(scheme == .dark ? 0.14 : 0.08)
+        }
+    }
+
+    private func completedMessage(entries: Int, settingsMigrated: Bool) -> String {
+        let countText = String(entries)
+        if settingsMigrated {
+            return "已自动迁入旧版数据（\(countText) 条剪贴板历史及设置）。"
+        }
+        return "已自动迁入旧版剪贴板历史（\(countText) 条）。"
+    }
+}
+

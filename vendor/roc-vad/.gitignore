@@ -1,4 +1,0 @@
-/bin/
-/compile_commands.json
-/rpc/*.pb.h
-/rpc/*.pb.cc

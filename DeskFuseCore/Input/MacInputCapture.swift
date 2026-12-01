@@ -1,0 +1,540 @@
+import ApplicationServices
+import CoreGraphics
+import Carbon.HIToolbox
+import Darwin
+import Foundation
+import Synchronization
+
+/// WindowServer background cursor opt-in so a background DeskFuse process can
+/// hide/restore the local pointer during remote control without stealing focus.
+enum MacBackgroundCursor {
+    private typealias DefaultConnectionFn = @convention(c) () -> Int32
+    private typealias SetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+
+    private static let api: (connection: DefaultConnectionFn, setProperty: SetConnectionPropertyFn)? = {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let connSym = dlsym(rtldDefault, "_CGSDefaultConnection"),
+              let setSym = dlsym(rtldDefault, "CGSSetConnectionProperty") else {
+            return nil
+        }
+        return (
+            unsafeBitCast(connSym, to: DefaultConnectionFn.self),
+            unsafeBitCast(setSym, to: SetConnectionPropertyFn.self)
+        )
+    }()
+
+    @discardableResult
+    static func enable() -> Bool {
+        guard let api else { return false }
+        let connection = api.connection()
+        guard connection > 0 else { return false }
+        return api.setProperty(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
+    }
+}
+
+/// `CGSetLocalEventsSuppressionInterval` is Swift-unavailable but still exported;
+/// the window server otherwise drops local pointer motion for 0.25 s after a warp.
+enum MacEventSuppression {
+    private typealias SetIntervalFn = @convention(c) (Double) -> Int32
+    private static let set: SetIntervalFn? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGSetLocalEventsSuppressionInterval")
+        .map { unsafeBitCast($0, to: SetIntervalFn.self) }
+    static func clear() { _ = set?(0) }
+}
+
+public enum MacCaptureError: String, Error, Sendable { case permissionDenied, keysHeld, tapUnavailable, expired, secureInput }
+public enum MacCaptureStop: String, Sendable { case localStop, expired, emergency, overflow, unsupported, tapDisabled, permissionRevoked, secureInput }
+public enum CapturedInput: Equatable, Sendable { case motion(MotionTotals), semantic(SemanticInput) }
+public struct MacCaptureBatch: Sendable {
+    public let events: [CapturedInput]
+    public let stopped: MacCaptureStop?
+}
+
+/// Callback-side gate/queue. Its own monotonic deadline prevents a busy UI from
+/// continuing to suppress local events after the source lease expires. No disk,
+/// network, MainActor wait or unbounded task creation belongs in this object.
+public final class MacCaptureBuffer: Sendable {
+    /// The consumer is the main actor, so tolerate a UI/transport stall the
+    /// same way the v1 512-slot capture queue did instead of aborting control.
+    public static let maximumEvents = 512
+    private struct State {
+        var deadline: UInt64
+        var events: [CapturedInput] = []
+        var stop: MacCaptureStop?
+        var notificationPending = false
+        var stopNotified = false
+    }
+    private let state: Mutex<State>
+    private let onReady: @Sendable () -> Void
+    public init(deadline: UInt64, onReady: @escaping @Sendable () -> Void) {
+        state = Mutex(State(deadline: deadline)); self.onReady = onReady
+    }
+    public var isActive: Bool { state.withLock { $0.stop == nil } }
+    public func updateDeadline(_ deadline: UInt64, now: UInt64) {
+        mutate { state in
+            if state.stop == nil, now >= state.deadline { state.stop = .expired; state.events.removeAll() }
+            if state.stop == nil { state.deadline = deadline }
+        }
+    }
+    @discardableResult public func check(now: UInt64) -> Bool {
+        mutate { state in
+            if state.stop == nil, now >= state.deadline { state.stop = .expired; state.events.removeAll() }
+        }
+        return isActive
+    }
+    /// false means the callback must pass the current physical event through.
+    /// Overflow clears all queued events and closes local suppression immediately;
+    /// the network/controller owner then terminates/releases the remote lease.
+    @discardableResult public func append(_ event: CapturedInput, now: UInt64) -> Bool {
+        mutate { state in
+            guard state.stop == nil else { return }
+            if now >= state.deadline { state.stop = .expired; state.events.removeAll(); return }
+            let valid: Bool
+            switch event { case let .motion(totals): valid = totals.isValid; case let .semantic(semantic): valid = semantic.isValid }
+            guard valid else { state.stop = .unsupported; state.events.removeAll(); return }
+            if case let .motion(next) = event, case let .motion(previous) = state.events.last {
+                let sum = MotionTotals(dx: previous.dx + next.dx, dy: previous.dy + next.dy, scrollX: previous.scrollX + next.scrollX, scrollY: previous.scrollY + next.scrollY)
+                guard sum.isValid else { state.stop = .overflow; state.events.removeAll(); return }
+                state.events[state.events.count - 1] = .motion(sum)
+            } else if state.events.count < Self.maximumEvents { state.events.append(event) }
+            else { state.stop = .overflow; state.events.removeAll() }
+        }
+        return isActive
+    }
+    public func stop(_ reason: MacCaptureStop = .localStop) {
+        mutate { state in
+            if state.stop == nil { state.stop = reason; state.events.removeAll() }
+        }
+    }
+    public func drain() -> MacCaptureBatch {
+        state.withLock {
+            let batch = MacCaptureBatch(events: $0.events, stopped: $0.stop)
+            $0.events.removeAll(keepingCapacity: true); $0.notificationPending = false
+            if $0.stop != nil { $0.stopNotified = true }
+            return batch
+        }
+    }
+    private func mutate(_ operation: (inout State) -> Void) {
+        let notify = state.withLock { value in
+            operation(&value)
+            if !value.notificationPending, value.stop != nil && !value.stopNotified || !value.events.isEmpty {
+                value.notificationPending = true
+                if value.stop != nil { value.stopNotified = true }
+                return true
+            }
+            return false
+        }
+        if notify { onReady() }
+    }
+}
+
+/// Physical event normalization is independent from CGEventTap lifetime so its
+/// ordering, marker filtering and emergency path can be exercised without reading
+/// user input. One capture thread owns this reducer.
+public struct MacCaptureReducer {
+    public enum Event: Sendable {
+        case key(virtualKey: UInt16, down: Bool, repeating: Bool)
+        case modifier(virtualKey: UInt16, down: Bool)
+        case capsLock(down: Bool, on: Bool)
+        case button(UInt8, down: Bool)
+        case motion(MotionTotals)
+    }
+    private static let reverseKeys: [CGKeyCode: UInt16] = {
+        var result: [CGKeyCode: UInt16] = [:]
+        for (usage, key) in MacHIDKeyMap.usageToVirtualKey.sorted(by: { $0.key < $1.key }) where result[key] == nil {
+            result[key] = usage
+        }
+        // macOS Help and PC Insert share keycode 114. Prefer the HID Help usage
+        // so a physical Help key is not mislabeled as Insert on the wire.
+        result[CGKeyCode(kVK_Help)] = 0x75
+        return result
+    }()
+    /// Left/right HID usages for the modifiers whose sides share one aggregate
+    /// CGEvent flag. Needed to tell "the other side is still down" apart from
+    /// "this side is down".
+    private static let modifierSides: [UInt16: UInt16] = [
+        225: 229, 229: 225,
+        224: 228, 228: 224,
+        226: 230, 230: 226,
+        227: 231, 231: 227,
+    ]
+    private static func otherSide(of control: InputControl) -> InputControl? {
+        guard case let .key(page, usage) = control, page == 7, let other = modifierSides[usage] else { return nil }
+        return .key(page: 7, usage: other)
+    }
+    private var held: Set<InputControl> = []
+    private var capsDown = false
+    /// The real IOHIDSystem latch. It must not follow the event's would-be
+    /// state: a HID tap may stop the OS from applying that state, and reading
+    /// the event's edge instead would drop every second press.
+    private var capsLatch = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    private let forwardsFn: Bool
+    public init(forwardsFn: Bool = true) { self.forwardsFn = forwardsFn }
+    /// A tap disable can swallow the matching Caps up edge. Re-arm the edge
+    /// tracker so the next physical press is still forwarded.
+    public mutating func resetCapsEdge() { capsDown = false }
+    /// Reconcile modifiers that were held across a tap disable. A swallowed
+    /// release would otherwise leave the peer with a stuck modifier and turn
+    /// the next press into a no-op. Session key state is current after the tap
+    /// is re-enabled; only modifiers that actually came up are released.
+    public mutating func reconcileModifiers(isDown: (UInt16) -> Bool, to buffer: MacCaptureBuffer, now: UInt64) {
+        for control in Array(held) where control.isModifier {
+            guard let key = Self.virtualKey(of: control), !isDown(key) else { continue }
+            held.remove(control)
+            _ = buffer.append(.semantic(.release(control)), now: now)
+        }
+    }
+    private static func virtualKey(of control: InputControl) -> UInt16? {
+        if control == .appleFn { return MacHIDKeyMap.fnVirtualKey }
+        guard case let .key(page, usage) = control, page == 7 else { return nil }
+        return MacHIDKeyMap.usageToVirtualKey[usage]
+    }
+
+    public mutating func append(_ event: Event, synthetic: Bool, emergency: Bool,
+                                restoreLocalCaps: ((Bool) -> Bool)? = nil,
+                                currentLocalCaps: (() -> Bool?)? = nil,
+                                to buffer: MacCaptureBuffer, now: UInt64) -> Bool {
+        if synthetic { return false } // Never consume/rebroadcast our own injected event.
+        guard buffer.check(now: now) else { return false }
+        if emergency { buffer.stop(.emergency); return true }
+        let action: CapturedInput
+        switch event {
+        case let .motion(totals):
+            guard totals.isValid else { buffer.stop(.unsupported); return false }
+            action = .motion(totals)
+        case let .key(key, down, repeating):
+            guard let usage = Self.reverseKeys[key], !(224...231).contains(usage) else { buffer.stop(.unsupported); return false }
+            let control = InputControl.key(page: 7, usage: usage)
+            if repeating {
+                guard down, held.contains(control) else { buffer.stop(.unsupported); return false }
+                action = .semantic(.keyRepeat(control))
+            } else {
+                guard down ? held.insert(control).inserted : held.remove(control) != nil else { buffer.stop(.unsupported); return false }
+                action = .semantic(down ? .press(control) : .release(control))
+            }
+        case let .modifier(key, rawDown):
+            let control: InputControl
+            if key == MacHIDKeyMap.fnVirtualKey {
+                guard forwardsFn else { return true }
+                control = .appleFn
+            } else {
+                guard let usage = Self.reverseKeys[key] else { buffer.stop(.unsupported); return false }
+                control = .key(page: 7, usage: usage)
+                guard control.isModifier else { buffer.stop(.unsupported); return false }
+            }
+            // A flagsChanged for one side can leave the aggregate modifier flag
+            // set by the other side, so "flag is on" alone cannot distinguish a
+            // second press from a release. When both sides are held, a still-set
+            // flag for the same key means that side came up.
+            var down = rawDown
+            if down, held.contains(control), let other = Self.otherSide(of: control), held.contains(other) {
+                down = false
+            }
+            if down == held.contains(control) { return true }
+            if down { held.insert(control) } else { held.remove(control) }
+            action = .semantic(down ? .press(control) : .release(control))
+        case let .capsLock(down, on):
+            // Caps is a latching modifier with two flagsChanged events per
+            // press. Count physical downs, never latch edges: a HID tap stops
+            // IOHIDSystem from applying the toggle, so every press would report
+            // the same latch value and an edge test would drop repeats.
+            guard down != capsDown else { return true }
+            capsDown = down
+            guard down else { return true }
+            // An input-source-only Caps press leaves the real latch unchanged.
+            // It must not toggle Caps Lock on the peer.
+            guard on != capsLatch else { return true }
+            let control = MacHIDKeyMap.capsLockControl
+            let pressed = buffer.append(.semantic(.press(control)), now: now)
+            let released = buffer.append(.semantic(.release(control)), now: now)
+            // Restore the real pre-press latch whether the tap ran before or
+            // after IOHIDSystem applied the toggle. Before is a no-op; after
+            // undoes the local toggle so it cannot leak to the controller.
+            let previous = capsLatch
+            if let restoreLocalCaps { _ = restoreLocalCaps(previous) }
+            if let currentLocalCaps, let live = currentLocalCaps() { capsLatch = live }
+            return pressed && released
+        case let .button(index, down):
+            let control = InputControl.button(index)
+            guard control.isValid, down ? held.insert(control).inserted : held.remove(control) != nil else { buffer.stop(.unsupported); return false }
+            action = .semantic(down ? .press(control) : .release(control))
+        }
+        return buffer.append(action, now: now)
+    }
+    /// HID-level taps run before IOHIDSystem applies the transition, so
+    /// CGEventSource.keyState still reports the pre-event state. The event's
+    /// own aggregate flags are already updated and are the only reliable
+    /// source for modifier transitions here.
+    static func modifierFlagIsOn(_ flags: CGEventFlags, key: UInt16) -> Bool {
+        switch key {
+        case 56, 60: return flags.contains(.maskShift)
+        case 59, 62: return flags.contains(.maskControl)
+        case 58, 61: return flags.contains(.maskAlternate)
+        case 54, 55: return flags.contains(.maskCommand)
+        case MacHIDKeyMap.fnVirtualKey: return flags.contains(.maskSecondaryFn)
+        default: return false
+        }
+    }
+
+    /// Normalize a macOS scrollWheel CGEvent into continuous point deltas
+    /// (for trackpads, Magic Mouse, smooth-scroll utilities) or discrete line
+    /// deltas (for stepped and HiRes mouse wheels).
+    ///
+    /// Quartz reports `scrollWheelEventPointDeltaAxis*` in pixels/points and
+    /// `scrollWheelEventFixedPtDeltaAxis*` in 16.16 fixed-point lines (1/10 of
+    /// points). Reading `fixedPtDelta` as pixels shrinks continuous scroll 10x
+    /// and truncates gentle scrolls to 0; reading only integer `deltaAxis*` for
+    /// discrete wheels drops HiRes/slow sub-line ticks to 0.
+    static func scrollInput(from event: CGEvent) -> CapturedInput? {
+        scrollInput(
+            continuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
+            deltaX: event.getIntegerValueField(.scrollWheelEventDeltaAxis2),
+            deltaY: event.getIntegerValueField(.scrollWheelEventDeltaAxis1),
+            pointDeltaX: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+            pointDeltaY: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+            fixedPtDeltaX: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+            fixedPtDeltaY: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        )
+    }
+
+    static func scrollInput(
+        continuous: Bool,
+        deltaX: Int64, deltaY: Int64,
+        pointDeltaX: Int64, pointDeltaY: Int64,
+        fixedPtDeltaX: Double, fixedPtDeltaY: Double
+    ) -> CapturedInput? {
+        if continuous {
+            func axis(point: Int64, fixed: Double, line: Int64) -> Double {
+                if point != 0 { return Double(point) }
+                if !fixed.isFinite || fixed != 0 { return fixed * 10.0 }
+                return Double(line) * 10.0
+            }
+            let x = axis(point: pointDeltaX, fixed: fixedPtDeltaX, line: deltaX)
+            let y = axis(point: pointDeltaY, fixed: fixedPtDeltaY, line: deltaY)
+            guard x != 0 || y != 0 else { return nil }
+            return .motion(.init(scrollX: x, scrollY: y))
+        } else {
+            func axis(fixed: Double, point: Int64, line: Int64) -> Double {
+                if !fixed.isFinite || fixed != 0 { return fixed }
+                if point != 0 { return Double(point) / 10.0 }
+                return Double(line)
+            }
+            let x = axis(fixed: fixedPtDeltaX, point: pointDeltaX, line: deltaX)
+            let y = axis(fixed: fixedPtDeltaY, point: pointDeltaY, line: deltaY)
+            guard x != 0 || y != 0 else { return nil }
+            return .semantic(.discreteScroll(x: x, y: y))
+        }
+    }
+}
+
+private final class MacTapContext {
+    let buffer: MacCaptureBuffer
+    var reducer: MacCaptureReducer
+    private var restoreLocalCaps: ((Bool) -> Bool)?
+    private var currentLocalCaps: (() -> Bool?)?
+    private var tap: CFMachPort?
+    init(buffer: MacCaptureBuffer, forwardsFn: Bool) {
+        self.buffer = buffer
+        reducer = MacCaptureReducer(forwardsFn: forwardsFn)
+    }
+    func attach(tap: CFMachPort) {
+        self.tap = tap
+        restoreLocalCaps = { MacCapsLockState.set($0) }
+        currentLocalCaps = { MacCapsLockState.isOn }
+    }
+    func receive(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            // A timeout or a transient secure-input transition disables the tap
+            // but does not revoke permission. Re-arm it; only a real gate
+            // change ends control.
+            if let blocker = MacInputEnvironment.cached().captureBlocker {
+                buffer.stop(blocker == .secureInput ? .secureInput : .permissionRevoked)
+            } else if let tap {
+                reducer.reconcileModifiers(
+                    isDown: { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode($0)) },
+                    to: buffer, now: Self.now)
+                reducer.resetCapsEdge()
+                CGEvent.tapEnable(tap: tap, enable: true)
+            } else {
+                buffer.stop(.tapDisabled)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        let synthetic = MacSyntheticInput.isSynthetic(
+            userData: event.getIntegerValueField(.eventSourceUserData),
+            sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID))
+        let emergencyFlags: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
+        let emergency = type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53 && event.flags.intersection(emergencyFlags) == emergencyFlags
+        let input: MacCaptureReducer.Event
+        switch type {
+        case .keyDown, .keyUp:
+            let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
+            if key == MacHIDKeyMap.fnVirtualKey {
+                input = .modifier(virtualKey: key, down: type == .keyDown)
+            } else {
+                input = .key(virtualKey: key, down: type == .keyDown,
+                             repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+            }
+        case .flagsChanged:
+            let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
+            if key == MacHIDKeyMap.capsLockVirtualKey {
+                input = .capsLock(down: !event.flags.intersection(MacHIDKeyMap.capsLockStatelessFlags).isEmpty,
+                                  on: event.flags.contains(.maskAlphaShift))
+            } else {
+                input = .modifier(virtualKey: key, down: MacCaptureReducer.modifierFlagIsOn(event.flags, key: key))
+            }
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            // The receiver integrates logical deltas and posts an absolute
+            // position. It does not run these deltas through another hardware
+            // acceleration curve, so preserve the source pointer movement.
+            input = .motion(.init(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY)))
+        case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            let button = UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber))
+            input = .button(button, down: type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown)
+        case .scrollWheel:
+            guard !synthetic, buffer.check(now: Self.now) else { return Unmanaged.passUnretained(event) }
+            guard let captured = MacCaptureReducer.scrollInput(from: event) else { return nil }
+            switch captured {
+            case let .motion(totals):
+                input = .motion(totals)
+            case let .semantic(semantic):
+                guard semantic.isValid else { buffer.stop(.unsupported); return Unmanaged.passUnretained(event) }
+                return buffer.append(.semantic(semantic), now: Self.now) ? nil : Unmanaged.passUnretained(event)
+            }
+        default: return Unmanaged.passUnretained(event)
+        }
+        let consumed = reducer.append(input, synthetic: synthetic, emergency: emergency,
+                                       restoreLocalCaps: restoreLocalCaps,
+                                       currentLocalCaps: currentLocalCaps,
+                                       to: buffer, now: Self.now)
+        return consumed ? nil : Unmanaged.passUnretained(event)
+    }
+    static var now: UInt64 { NativePairingClock.milliseconds }
+}
+
+/// Explicitly started global session event tap. Construction performs no capture
+/// and prompts for no permission. The caller may start it while a remote lease is
+/// requested or live, with a deadline no later than that lease's, and must revoke
+/// the lease when buffer.stopped becomes non-nil.
+public final class MacInputCapture: Sendable {
+    public let buffer: MacCaptureBuffer
+    private let forwardsFn: Bool
+    private final class Lifetime: Sendable {
+        struct State { var started = false; var finished = false; var returnPoint: CGPoint?; var restored = false }
+        let state = Mutex(State())
+    }
+    private let lifetime = Lifetime()
+    public init(deadline: UInt64, forwardsFn: Bool = true, onReady: @escaping @Sendable () -> Void) {
+        buffer = MacCaptureBuffer(deadline: deadline, onReady: onReady)
+        self.forwardsFn = forwardsFn
+    }
+    deinit { buffer.stop() }
+    public func start() async throws {
+        let first = lifetime.state.withLock { value in if value.started { return false }; value.started = true; return true }
+        guard first else { throw MacCaptureError.tapUnavailable }
+        let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn
+        try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
+            let thread = Thread {
+                defer {
+                    buffer.stop()
+                    // An early exit never hid the cursor; still honour a registered return point.
+                    let pending = lifetime.state.withLock { state in
+                        state.finished = true
+                        return state.restored ? nil : state.returnPoint
+                    }
+                    if let pending { _ = CGWarpMouseCursorPosition(pending); Self.recouple() }
+                }
+                if let blocker = MacInputEnvironment.current().captureBlocker {
+                    completion.resume(throwing: blocker); return
+                }
+                guard buffer.check(now: MacTapContext.now) else { completion.resume(throwing: MacCaptureError.expired); return }
+                let keysHeld = MacHIDKeyMap.usageToVirtualKey.values.contains { key in
+                    // Caps Lock is a latch, not a held key. A latched state must
+                    // not block starting control.
+                    key != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: key)
+                } || (forwardsFn && CGEventSource.flagsState(.hidSystemState).contains(.maskSecondaryFn))
+                let buttonsHeld = (0..<32).contains { index in
+                    guard let button = CGMouseButton(rawValue: UInt32(index)) else { return false }
+                    return CGEventSource.buttonState(.hidSystemState, button: button)
+                }
+                guard !keysHeld, !buttonsHeld else { completion.resume(throwing: MacCaptureError.keysHeld); return }
+                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn)
+                let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                                           .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]
+                let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
+                let callback: CGEventTapCallBack = { _, type, event, info in
+                    guard let info else { return Unmanaged.passUnretained(event) }
+                    return Unmanaged<MacTapContext>.fromOpaque(info).takeUnretainedValue().receive(type, event)
+                }
+                let userInfo = Unmanaged.passUnretained(context).toOpaque()
+                // Prefer the HID stage. A session tap runs after IOHIDSystem has
+                // already applied a physical Caps Lock latch, so consuming the
+                // event there still toggles the controller together with the
+                // peer. Fall back to the session stage, then undo Caps locally.
+                var installed = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                                  eventsOfInterest: mask, callback: callback, userInfo: userInfo)
+                let sessionFallback = installed == nil
+                if sessionFallback {
+                    installed = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                                  eventsOfInterest: mask, callback: callback, userInfo: userInfo)
+                }
+                guard let tap = installed, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+                    completion.resume(throwing: MacCaptureError.tapUnavailable); return
+                }
+                context.attach(tap: tap)
+                let loop = CFRunLoopGetCurrent()
+                CFRunLoopAddSource(loop, source, .commonModes)
+                let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+                    if let blocker = MacInputEnvironment.cached().captureBlocker {
+                        buffer.stop(blocker == .secureInput ? .secureInput : .permissionRevoked)
+                    }
+                    if !buffer.check(now: MacTapContext.now) { CFRunLoopStop(CFRunLoopGetCurrent()) }
+                }
+                RunLoop.current.add(timer, forMode: .common)
+                CGEvent.tapEnable(tap: tap, enable: true)
+                _ = MacBackgroundCursor.enable()
+                // Clear the window server's post-warp hardware suppression before the
+                // return warp arms it (Deskflow avoidHesitatingCursor; v1 CursorGuard).
+                MacEventSuppression.clear()
+                let disassociated = CGAssociateMouseAndMouseCursorPosition(0) == .success
+                let cursorHidden = CGDisplayHideCursor(CGMainDisplayID()) == .success
+                defer {
+                    // Warp first, then re-associate: re-association ends the ~250ms
+                    // post-warp suppression, so the cursor moves at once.
+                    let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint }
+                    if let point { _ = CGWarpMouseCursorPosition(point) }
+                    if disassociated || point != nil { Self.recouple() }
+                    if cursorHidden { _ = CGDisplayShowCursor(CGMainDisplayID()) }
+                }
+                completion.resume()
+                withExtendedLifetime(context) { CFRunLoopRun() }
+                CGEvent.tapEnable(tap: tap, enable: false)
+                timer.invalidate(); CFRunLoopRemoveSource(loop, source, .commonModes); CFMachPortInvalidate(tap)
+            }
+            thread.name = "DeskFuse v2 input capture"; thread.qualityOfService = .userInteractive; thread.start()
+        }
+    }
+    public func stop() { buffer.stop() }
+    /// Re-couples hardware to the cursor after a warp and drops the ~250 ms of
+    /// suppressed local motion macOS applies after one: the hitch on return.
+    public static func recouple() {
+        _ = CGAssociateMouseAndMouseCursorPosition(1)
+        MacEventSuppression.clear()
+    }
+    /// Stops capture and places the local cursor at `point` on the capture thread,
+    /// without waiting for the peer's release acknowledgement.
+    /// Returns false when the cursor was already restored (or never hidden), so the
+    /// caller must place it itself.
+    @discardableResult
+    public func stop(returningTo point: CGPoint) -> Bool {
+        let registered = lifetime.state.withLock { state in
+            guard state.started, !state.restored, !state.finished else { return false }
+            state.returnPoint = point; return true
+        }
+        buffer.stop()
+        return registered
+    }
+    public func close() async {
+        stop()
+        while lifetime.state.withLock({ $0.started && !$0.finished }) { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+}

@@ -28,7 +28,7 @@ fi
     xcrun --sdk macosx --show-sdk-version
     swift --version
     git rev-parse HEAD
-    git status --short -- native/macos interop docs/v2-native
+    git status --short -- Package.swift DeskFuseCore DeskFuseApp interop docs/v2-native
 } > "$evidence_dir/environment.txt" 2>&1
 
 python3 - "$repo_root" "$evidence_dir/source-sha256.txt" <<'PY'
@@ -39,7 +39,7 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 sources = subprocess.check_output(
-    ["rg", "--files", "native/macos", "-g", "*.swift"], cwd=root, text=True
+    ["rg", "--files", "DeskFuseCore", "DeskFuseApp", "DeskFuseAppSupport", "Tests", "-g", "*.swift"], cwd=root, text=True
 ).splitlines()
 sources.append("interop/run-native-input-poc.sh")
 with open(sys.argv[2], "w") as out:
@@ -48,13 +48,13 @@ with open(sys.argv[2], "w") as out:
 PY
 
 echo "Running Swift 6 input tests..."
-if ! swift test --package-path native/macos > "$evidence_dir/swift-test.log" 2>&1; then
+if ! swift test --package-path . > "$evidence_dir/swift-test.log" 2>&1; then
     tail -80 "$evidence_dir/swift-test.log" >&2
     exit 1
 fi
 
 echo "Running release-mode fault model..."
-if ! swift run --package-path native/macos --configuration release deskfuse-input-poc \
+if ! swift run --package-path . --configuration release deskfuse-input-poc \
     > "$evidence_dir/input-report.json" 2> "$evidence_dir/swift-build.log"; then
     cat "$evidence_dir/swift-build.log" >&2
     cat "$evidence_dir/input-report.json" >&2

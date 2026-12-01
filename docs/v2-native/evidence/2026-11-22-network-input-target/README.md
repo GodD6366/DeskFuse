@@ -22,6 +22,6 @@ git diff --check
 
 sink只postToPid(getpid())，仅键盘/flagsChanged；anchor构造但不post，无光标/全局HID、任意PID、EventTap或用户输入采集。本marker事件被local monitor吞掉，不触发文本框/菜单。自检不请求权限，缺少现有post权限时明确失败；内存身份、命名pasteboard/临时v2库，无Keychain或v1/general pasteboard访问。
 
-执行结果与OS/物理验收分开：Target等待线程受理再发Grant/Renewed，发送前在main信任IO后重验本地generation；权限关闭/断连同步关event gate，Revoked等旧线程结束并检查紧急释放失败后才发。thread receipt不等于CGEvent成功，AppKit消费也不等于真实硬件已释放。详见[输入Target边界](../../../../native/macos/INPUT_TARGET_POC.md)。
+执行结果与OS/物理验收分开：Target等待线程受理再发Grant/Renewed，发送前在main信任IO后重验本地generation；权限关闭/断连同步关event gate，Revoked等旧线程结束并检查紧急释放失败后才发。thread receipt不等于CGEvent成功，AppKit消费也不等于真实硬件已释放。详见[输入Target边界](../../poc/INPUT_TARGET_POC.md)。
 
 仍未实现普通App控制入口/源端lease owner/EventTap、全局HID与其他应用、跨屏布局、真实系统权限撤回、sleep/path变化和双机输入性能。资源未重测；冷OCR和候选内存门禁仍缺。未替换安装、未推送、未发布。

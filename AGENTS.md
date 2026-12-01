@@ -9,27 +9,30 @@
 ## 变更与验证
 
 - 保留与当前任务无关的工作树修改；只提交本次任务需要的文件。
+- 所有缺陷必须定位并彻底修复根因，排查同类隐患并补齐覆盖真实默认路径的回归测试；不以临时绕过、切配置或放宽校验替代修复。
+- 涉及传输层、Bulk 或默认连接模式（`automatic`/QUIC）的改动，测试必须同时覆盖 QUIC 与 TCP；可选子通道（Bulk、Audio、Data Stream）异常必须隔离在子通道内，不得撕毁主连接。
 - 修改后运行与改动相称的检查，并在结论中列出实际通过的命令。
-- 发布相关改动至少执行 `git diff --check`、`python3 scripts/release.py validate`、`cargo check --locked`；涉及 Rust 工作区时再执行 `./scripts/check.sh`。
+- 发布相关改动至少执行 `git diff --check`、`python3 scripts/release.py validate`、`swift build`；涉及应用代码时再执行 `./scripts/check.sh`（内含 `swift test --no-parallel`）。
 - 不把“CI 通过”表述为实机双设备验收通过；签名、公证、DMG 完整性、公开 Release、Homebrew cask 和实机功能验收是独立结论。
 
 ## 版本发布顺序（必须遵守）
 
-1. 修改 `Cargo.toml` 的 workspace version。
+1. 修改根 `VERSION`。
 2. 更新 `CHANGELOG.md`。
-3. 运行 `cargo check --locked`，确保 `Cargo.lock` 已同步。
+3. 运行 `swift build` 与 `swift test --no-parallel`，确认工作树可构建、用例通过。
 4. 删除仅用于新版本生成的旧 `release.json`，使用 `python3 scripts/release.py prepare` 生成新的 release descriptor；不要手工复制上一版本的 build number 或 release ID。
 5. 运行 `python3 scripts/release.py validate`。
 6. 提交并推送 main，等待 main CI 通过。
 7. 只从包含上述全部版本文件的最新提交创建 `vX.Y.Z` tag，再推送 tag。
 8. 等待 prerelease workflow 的 preflight、checks、双架构 DMG、publish、mirror-legacy（过渡期）、cask 和 pages jobs 全部成功。
 
-禁止先创建 tag、再提交版本 bump 或 `release.json`/`Cargo.lock`。发布 tag 必须同时满足：
+禁止先创建 tag、再提交版本 bump 或 `release.json`。发布 tag 必须同时满足：
 
 - tag 为 `vX.Y.Z`；
-- tag 所指提交中的 `Cargo.toml` workspace version 为 `X.Y.Z`；
-- tag 所指提交中的 `release.json.version` 为 `X.Y.Z`；
-- `Cargo.lock` 中所有 workspace crates 与 workspace version 一致。
+- tag 所指提交中的根 `VERSION` 为 `X.Y.Z`；
+- tag 所指提交中的 `release.json.version` 为 `X.Y.Z`。
+
+`main` 目前是尚未发布的 v2 原生实现，发行流水线尚未恢复；补齐全流程前不得创建发行 tag，见 `docs/RELEASING.md`。v1 的发行入口保留在 `v1-mygo` 分支。
 
 ## 0.4.5 发布事故记录（2026-09-24）
 
@@ -60,3 +63,27 @@
 - 公开发行版更新检查必须先读取 GitHub Releases canonical source；只有 GitHub 请求失败或返回空列表时，才读取 `release_feed_url` 的独立域名镜像。
 - `SHA256SUMS`、`release.json`、`build-info.json` 同样遵守 GitHub 资产优先、独立域名回退；最终仍必须通过哈希、版本描述、build-info、签名和公证校验。
 - Homebrew tap 的 raw cask 只提供版本号和 arm64 SHA-256，不提供完整 Release 元数据，不能单独作为更新源。发布或更新检查改动后要分别验证 GitHub Releases API、独立 feed、元数据镜像和 Homebrew cask endpoint。
+
+## Agent Team Harness（自进化协作契约）
+
+### Team Roles
+- **lead**: 规划方案、拆分任务简报（每个 brief 必须写明 `owns` / `must not touch` / `done means`），尽量不直接包揽多模块大改。
+- **workers**: 每个 worker 仅负责一个 brief，在授权路径内实现并运行对应 proof commands。
+- **critic** (`.agents/agents/critic.md`): 只读评审，独立重跑 proof commands，输出 `ACCEPT` 或带编号修复项的 `REJECT` + 一行 `LESSON:`；单任务最多返工 2 轮，仍未解决交由人类决策。
+- **scribe** (`.agents/agents/scribe.md`): 仅可写 `team/lessons.md` 和 `team/changelog.md`，在会话收尾时沉淀教训。
+- **grader** (`.agents/agents/grader.md`): 只读评分器，严格按 `evals/golden/*.md` 的客观清单打分。
+
+### Proof Commands（任何角色均可运行）
+- quick-diff: `git diff --check`
+- swift-fast: `swift build`
+- full-check: `./scripts/check.sh`（含 `swift test --no-parallel`）
+- release-validate: `python3 scripts/release.py validate`
+
+### Done Means
+- 对应改动范围的 proof commands 全部通过，并贴出最后 15 行真实输出。
+- 每个关键结论标注具体文件路径与行号。
+- 任何未实际运行或未验证的项目必须显式标注“未验证”。
+
+### Memory & Guardrails
+- 规划前先阅读 `team/lessons.md`（活跃教训优先于默认习惯）；每次任务结束后用 `/learn` + `@scribe` 沉淀经验。
+- **Never**: 禁止编辑 `evals/` 或 `team/scoreboard.md` 来刷分；禁止放宽断言或删除测试来让检查通过；禁止擅自 `git push`、部署或修改 `.env*` / `identity.key`。

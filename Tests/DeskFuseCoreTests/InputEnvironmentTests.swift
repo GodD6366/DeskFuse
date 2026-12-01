@@ -1,0 +1,621 @@
+import Foundation
+import Network
+import Testing
+@testable import DeskFuseCore
+
+@Suite("Input controller/controlled role and Wi-Fi scene memory")
+struct InputEnvironmentTests {
+    private static func makeDevice(_ byte: UInt8) -> DeviceID {
+        try! DeviceID(spkiSHA256: Array(repeating: byte, count: 32))
+    }
+
+    @Test func onlyActiveControllerCanConfigureLayout() {
+        let local = Self.makeDevice(0x11).fingerprint
+        let peer = Self.makeDevice(0x22).fingerprint
+        let trusted: Set<String> = [peer]
+        let connected: Set<String> = [peer]
+
+        // Fresh default: waiting for controller -> cannot configure layout.
+        var engine = InputEnvironmentEngine(localDevice: local)
+        engine.tick(nowMs: 1_000, trustedPeers: trusted, connectedPeers: connected, activeIncomingPeer: nil, isActivelyControlling: false)
+        var snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected)
+        #expect(snap.roleState == .waitingForController)
+        #expect(!snap.canConfigureLayout)
+
+        // Enable local controller -> becomes active controller and can configure layout.
+        _ = engine.enableLocalController(
+            wallClockMs: 10_000,
+            nowMs: 1_100,
+            trustedPeers: trusted,
+            connectedPeers: connected,
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected)
+        #expect(snap.roleState == .activeController)
+        #expect(snap.canConfigureLayout)
+
+        // Stop local controller -> back to waiting, cannot configure layout.
+        _ = engine.stopLocalController(
+            nowMs: 1_200,
+            trustedPeers: trusted,
+            connectedPeers: connected,
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected)
+        #expect(snap.roleState == .waitingForController)
+        #expect(!snap.canConfigureLayout)
+
+        // Peer announces controller -> local becomes controlled (not controller, cannot configure layout).
+        engine.receivePresence(
+            from: peer,
+            isController: true,
+            ssid: "HomeWiFi",
+            preferred: peer,
+            claimedAtMs: 12_000,
+            receiverPaused: false,
+            nowMs: 1_300,
+            trustedPeers: trusted
+        )
+        engine.tick(nowMs: 1_300, trustedPeers: trusted, connectedPeers: connected, activeIncomingPeer: nil, isActivelyControlling: false)
+        engine.tick(nowMs: 3_400, trustedPeers: trusted, connectedPeers: connected, activeIncomingPeer: nil, isActivelyControlling: false)
+        snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected)
+        #expect(snap.roleState == .controlled(controller: peer))
+        #expect(!snap.canConfigureLayout)
+        #expect(snap.controlledByPeer == peer)
+
+        // Receiver clicks "关闭控制" -> controlledPaused, still cannot configure layout.
+        _ = engine.closeIncomingControl(currentController: peer)
+        snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected)
+        #expect(snap.roleState == .controlledPaused(controller: peer))
+        #expect(!snap.canConfigureLayout)
+        #expect(snap.receiverPausedByUser)
+
+        // Receiver clicks "恢复被控" -> controlled again.
+        _ = engine.resumeIncomingControl()
+        snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected)
+        #expect(snap.roleState == .controlled(controller: peer))
+        #expect(!snap.receiverPausedByUser)
+    }
+
+    @Test func wifiRulesRememberDifferentControllersPerNetworkAndRestoreAutomatically() {
+        let macA = Self.makeDevice(0x11).fingerprint
+        let macB = Self.makeDevice(0x22).fingerprint
+
+        var engineA = InputEnvironmentEngine(localDevice: macA)
+        var engineB = InputEnvironmentEngine(localDevice: macB)
+        let trustedA: Set<String> = [macB]
+        let trustedB: Set<String> = [macA]
+
+        // 1. Both connect on HomeWiFi; user sets Mac A as controller.
+        engineA.observeLocalSSID("HomeWiFi")
+        engineB.observeLocalSSID("HomeWiFi")
+        engineA.tick(nowMs: 1_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 1_000, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let fromA = engineA.enableLocalController(
+            wallClockMs: 100_000,
+            nowMs: 1_100,
+            trustedPeers: trustedA,
+            connectedPeers: trustedA,
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        for msg in fromA {
+            switch msg {
+            case let .controllerSelection(controller, ssid, remember):
+                engineB.receiveSelection(from: macA, controller: controller, ssid: ssid, remember: remember, trustedPeers: trustedB, wallClockMs: 100_000)
+            case let .controllerPresence(isController, ssid, preferred, claimedAtMs, receiverPaused):
+                engineB.receivePresence(from: macA, isController: isController, ssid: ssid, preferred: preferred, claimedAtMs: claimedAtMs, receiverPaused: receiverPaused, nowMs: 1_100, trustedPeers: trustedB)
+            default: break
+            }
+        }
+        engineB.tick(nowMs: 1_100, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let snapAHome = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        let snapBHome = engineB.snapshot(activeIncomingPeer: nil, connectedPeers: trustedB)
+        #expect(snapAHome.canConfigureLayout)
+        #expect(snapAHome.wifiRules["HomeWiFi"] == macA)
+        #expect(snapBHome.roleState == .controlled(controller: macA))
+        #expect(snapBHome.wifiRules["HomeWiFi"] == macA)
+
+        // 2. Both move to OfficeWiFi; user switches controller to Mac B.
+        engineA.observeLocalSSID("OfficeWiFi")
+        engineB.observeLocalSSID("OfficeWiFi")
+        engineA.tick(nowMs: 5_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 5_000, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let fromB = engineB.enableLocalController(
+            wallClockMs: 200_000,
+            nowMs: 5_100,
+            trustedPeers: trustedB,
+            connectedPeers: trustedB,
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        for msg in fromB {
+            switch msg {
+            case let .controllerSelection(controller, ssid, remember):
+                engineA.receiveSelection(from: macB, controller: controller, ssid: ssid, remember: remember, trustedPeers: trustedA, wallClockMs: 200_000)
+            case let .controllerPresence(isController, ssid, preferred, claimedAtMs, receiverPaused):
+                engineA.receivePresence(from: macB, isController: isController, ssid: ssid, preferred: preferred, claimedAtMs: claimedAtMs, receiverPaused: receiverPaused, nowMs: 5_100, trustedPeers: trustedA)
+            default: break
+            }
+        }
+        engineA.tick(nowMs: 5_100, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let snapAOffice = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        let snapBOffice = engineB.snapshot(activeIncomingPeer: nil, connectedPeers: trustedB)
+        #expect(snapBOffice.canConfigureLayout)
+        #expect(snapBOffice.wifiRules["OfficeWiFi"] == macB)
+        #expect(snapBOffice.wifiRules["HomeWiFi"] == macA)
+        #expect(snapAOffice.roleState == .controlled(controller: macB))
+        #expect(snapAOffice.wifiRules["OfficeWiFi"] == macB)
+        #expect(snapAOffice.wifiRules["HomeWiFi"] == macA)
+
+        // 3. Both return to HomeWiFi -> Mac A automatically resumes controller, Mac B becomes controlled!
+        engineA.observeLocalSSID("HomeWiFi")
+        engineB.observeLocalSSID("HomeWiFi")
+        engineA.tick(nowMs: 9_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 9_000, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+        // Exchange refreshed presence on HomeWiFi.
+        if case let .controllerPresence(cA, sA, pA, clA, rA) = engineA.presenceMessage() {
+            engineB.receivePresence(from: macA, isController: cA, ssid: sA, preferred: pA, claimedAtMs: clA, receiverPaused: rA, nowMs: 9_100, trustedPeers: trustedB)
+        }
+        if case let .controllerPresence(cB, sB, pB, clB, rB) = engineB.presenceMessage() {
+            engineA.receivePresence(from: macB, isController: cB, ssid: sB, preferred: pB, claimedAtMs: clB, receiverPaused: rB, nowMs: 9_100, trustedPeers: trustedA)
+        }
+        engineA.tick(nowMs: 9_100, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 9_100, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        #expect(engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA).roleState == .activeController)
+        #expect(engineB.snapshot(activeIncomingPeer: nil, connectedPeers: trustedB).roleState == .controlled(controller: macA))
+        let layoutPending = engineA.consumeLayoutPending(activeIncomingPeer: nil, connectedPeers: trustedA, isActivelyControlling: false)
+        #expect(layoutPending)
+    }
+
+    @Test func wiredMacAdoptsUniquePeerSSIDAndDefersTransitionDuringActiveControl() {
+        let local = Self.makeDevice(0x31).fingerprint
+        let peer = Self.makeDevice(0x32).fingerprint
+        let trusted: Set<String> = [peer]
+
+        var engine = InputEnvironmentEngine(
+            localDevice: local,
+            localControllerEnabled: true,
+            localClaimedAtMs: 5_000,
+            rules: ["StudioWiFi": peer]
+        )
+        engine.observeLocalSSID(nil)
+        engine.receivePresence(
+            from: peer,
+            isController: true,
+            ssid: "StudioWiFi",
+            preferred: peer,
+            claimedAtMs: 4_000,
+            receiverPaused: false,
+            nowMs: 1_000,
+            trustedPeers: trusted
+        )
+        engine.tick(nowMs: 1_000, trustedPeers: trusted, connectedPeers: trusted, activeIncomingPeer: nil, isActivelyControlling: false)
+        // Debounce period not elapsed yet.
+        engine.tick(nowMs: 2_000, trustedPeers: trusted, connectedPeers: trusted, activeIncomingPeer: nil, isActivelyControlling: false)
+        #expect(engine.effectiveSSID == nil)
+
+        // Elapsed, but actively controlling -> must wait until control returns local.
+        engine.tick(nowMs: 3_500, trustedPeers: trusted, connectedPeers: trusted, activeIncomingPeer: nil, isActivelyControlling: true)
+        #expect(engine.effectiveSSID == nil)
+        #expect(engine.snapshot(activeIncomingPeer: nil, connectedPeers: trusted).canConfigureLayout)
+
+        // Control ends -> adopts peer SSID and applies remembered StudioWiFi rule!
+        engine.tick(nowMs: 3_600, trustedPeers: trusted, connectedPeers: trusted, activeIncomingPeer: nil, isActivelyControlling: false)
+        let snap = engine.snapshot(activeIncomingPeer: nil, connectedPeers: trusted)
+        #expect(snap.observedSSID == nil)
+        #expect(snap.effectiveSSID == "StudioWiFi")
+        #expect(snap.adoptedFromPeer)
+        #expect(snap.roleState == .controlled(controller: peer))
+        #expect(!snap.canConfigureLayout)
+    }
+
+    @Test func forgettingPeerClearsItsWifiControllerRules() {
+        let local = Self.makeDevice(0x41).fingerprint
+        let peer = Self.makeDevice(0x42).fingerprint
+        var engine = InputEnvironmentEngine(
+            localDevice: local,
+            localControllerEnabled: false,
+            rules: ["Office": peer, "Home": local]
+        )
+        engine.forgetPeer(peer)
+        #expect(engine.rules["Office"] == nil)
+        #expect(engine.rules["Home"] == local)
+        let dirty = engine.consumePreferencesDirty()
+        #expect(dirty)
+    }
+
+    @Test func environmentWireMessagesRoundTripAndRequireCapability() throws {
+        let local = Self.makeDevice(0x51)
+        let peer = Self.makeDevice(0x52)
+        let binding = ControlBinding(sessionID: UUID(), generation: 1)
+        let trust = TrustedPeer(deviceID: peer, pairingContextID: Data(repeating: 3, count: 32), trustedAt: Date())
+
+        let messages: [InputLeaseWireMessage] = [
+            .controllerPresence(isController: true, ssid: "Home Wi-Fi 5G", preferredController: local.fingerprint, claimedAtMs: 123_456_789, receiverPaused: false),
+            .controllerPresence(isController: false, ssid: nil, preferredController: nil, claimedAtMs: nil, receiverPaused: true),
+            .controllerSelection(controller: peer.fingerprint, ssid: "办公室", remember: true),
+            .controllerSelection(controller: local.fingerprint, ssid: nil, remember: false),
+            .forgetControllerEnvironment(ssid: "Home Wi-Fi 5G"),
+        ]
+        for msg in messages {
+            let encoded = try msg.encoded()
+            #expect(try InputLeaseWireMessage.decode(encoded) == msg)
+            #expect(throws: (any Error).self) { try InputLeaseWireMessage.decode(encoded + Data([0])) }
+            for count in 0..<encoded.count {
+                #expect(throws: (any Error).self) { try InputLeaseWireMessage.decode(Data(encoded.prefix(count))) }
+            }
+        }
+
+        // Invalid SSIDs (empty, >32 bytes, control char) must be rejected.
+        for badSSID in ["", String(repeating: "a", count: 33), "wifi\nname"] {
+            #expect(throws: InputWireError.invalidPayload) {
+                try InputLeaseWireMessage.forgetControllerEnvironment(ssid: badSSID).encoded()
+            }
+        }
+
+        // Capability gating: without .inputEnvironment, ControlSession must reject tags 13-15.
+        for enabled in [false, true] {
+            let caps: ControlCapabilities = enabled ? [.heartbeat, .input, .inputEnvironment] : [.heartbeat, .input]
+            var session = try ControlSession(
+                local: local,
+                authenticatedPeer: peer,
+                trust: trust,
+                initiator: true,
+                options: .init(capabilities: caps),
+                initialBinding: binding
+            )
+            _ = try session.start(now: 1)
+            _ = try session.receive(.hello(.init(device: peer, initiator: false, binding: binding, capabilities: caps, required: [.heartbeat], receiveMaximum: 256)), now: 2)
+            _ = try session.receive(.ready(binding, trusted: true), now: 3)
+
+            let sample = messages[0]
+            if enabled {
+                #expect(try session.inputLease(sample) == .inputLease(binding, sample))
+                #expect(try session.receive(.inputLease(binding, sample), now: 4).inputLease == sample)
+            } else {
+                #expect(throws: ControlProtocolError.unsupportedCapability) { try session.inputLease(sample) }
+                #expect(throws: ControlProtocolError.unsupportedCapability) { try session.receive(.inputLease(binding, sample), now: 4) }
+            }
+        }
+    }
+
+    @Test func screenLayoutStoreSeparatesLayoutsPerWifiSSID() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskfuse-wifi-layouts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let local = Self.makeDevice(0x61)
+        let peer = Self.makeDevice(0x62)
+        let localKey = try ScreenLayoutDisplayKey(device: local, displayID: "main")
+        let peerKey = try ScreenLayoutDisplayKey(device: peer, displayID: "mbp")
+        let localBounds = try InputDisplayBounds(x: 0, y: 0, width: 1920, height: 1080)
+        let peerBounds = try InputDisplayBounds(x: 0, y: 0, width: 1440, height: 900)
+
+        let homeLayout = try ScreenLayout(localDevice: local, displays: [
+            try ScreenLayoutDisplay(key: localKey, name: "Local", role: .local,
+                                    frame: try ScreenLayoutRect(x: 0, y: 0, width: 1920, height: 1080), nativeBounds: localBounds),
+            try ScreenLayoutDisplay(key: peerKey, name: "Peer", role: .remote,
+                                    frame: try ScreenLayoutRect(x: 1920, y: 180, width: 1440, height: 900), nativeBounds: peerBounds),
+        ], revision: 1)
+
+        let officeLayout = try ScreenLayout(localDevice: local, displays: [
+            try ScreenLayoutDisplay(key: localKey, name: "Local", role: .local,
+                                    frame: try ScreenLayoutRect(x: 0, y: 0, width: 1920, height: 1080), nativeBounds: localBounds),
+            try ScreenLayoutDisplay(key: peerKey, name: "Peer", role: .remote,
+                                    frame: try ScreenLayoutRect(x: -1440, y: 180, width: 1440, height: 900), nativeBounds: peerBounds),
+        ], revision: 2)
+
+        // Special characters like '/' and '..' in SSID must never escape the directory.
+        let homeStore = ScreenLayoutStore(directory: tempDir, wifiSSID: "Home/5G/../WiFi")
+        let officeStore = ScreenLayoutStore(directory: tempDir, wifiSSID: "Office-Corp")
+        let defaultStore = ScreenLayoutStore(directory: tempDir, wifiSSID: nil)
+
+        #expect(homeStore.fileURL.deletingLastPathComponent() == tempDir)
+        #expect(homeStore.fileURL != officeStore.fileURL)
+        #expect(homeStore.fileURL != defaultStore.fileURL)
+
+        try await homeStore.save(homeLayout)
+        try await officeStore.save(officeLayout)
+
+        let loadedHome = try await homeStore.load()
+        let loadedOffice = try await officeStore.load()
+        let loadedDefault = try await defaultStore.load()
+
+        #expect(loadedHome?.display(peerKey)?.frame.x == 1920)
+        #expect(loadedOffice?.display(peerKey)?.frame.x == -1440)
+        #expect(loadedDefault == nil)
+    }
+
+    @Test func nativePreferencesPersistWifiControllerRulesAndDecodeLegacyJSON() throws {
+        let controllerID = Self.makeDevice(0x71).fingerprint
+
+        var prefs = NativePreferences()
+        prefs.inputControllerEnabled = true
+        prefs.inputControllerClaimedAtMs = 999_000
+        prefs.inputWifiControllerRules = ["HomeWiFi": controllerID]
+
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(NativePreferences.self, from: encoded)
+        #expect(decoded.inputControllerEnabled)
+        #expect(decoded.inputControllerClaimedAtMs == 999_000)
+        #expect(decoded.inputWifiControllerRules == ["HomeWiFi": controllerID])
+
+        // Legacy JSON without the new fields must still decode cleanly with defaults.
+        var raw = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        raw.removeValue(forKey: "inputControllerEnabled")
+        raw.removeValue(forKey: "inputControllerClaimedAtMs")
+        raw.removeValue(forKey: "inputWifiControllerRules")
+        let legacyData = try JSONSerialization.data(withJSONObject: raw)
+        let legacyDecoded = try JSONDecoder().decode(NativePreferences.self, from: legacyData)
+        #expect(!legacyDecoded.inputControllerEnabled)
+        #expect(legacyDecoded.inputControllerClaimedAtMs == nil)
+        #expect(legacyDecoded.inputWifiControllerRules.isEmpty)
+
+        // Invalid Wi-Fi rules must fail validation.
+        var invalid = prefs
+        invalid.inputWifiControllerRules = ["": controllerID]
+        #expect(throws: HistoryError.invalidData) { _ = try invalid.validated() }
+    }
+
+    @Test func asymmetricWifiSwitchDoesNotCorruptSavedHomeRule() {
+        let macA = Self.makeDevice(0x81).fingerprint
+        let macB = Self.makeDevice(0x82).fingerprint
+        let trustedA: Set<String> = [macB]
+
+        // Mac A remembers HomeWiFi -> Mac A, OfficeWiFi -> Mac B.
+        // Currently on OfficeWiFi with Mac B holding a newer claim (200_000 > 100_000).
+        var engineA = InputEnvironmentEngine(
+            localDevice: macA,
+            localControllerEnabled: true,
+            localClaimedAtMs: 100_000,
+            rules: ["HomeWiFi": macA, "OfficeWiFi": macB]
+        )
+        engineA.observeLocalSSID("OfficeWiFi")
+        engineA.receivePresence(
+            from: macB,
+            isController: true,
+            ssid: "OfficeWiFi",
+            preferred: macB,
+            claimedAtMs: 200_000,
+            receiverPaused: false,
+            nowMs: 1_000,
+            trustedPeers: trustedA
+        )
+        engineA.tick(nowMs: 1_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        #expect(engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA).roleState == .controlled(controller: macB))
+
+        // Mac A switches to HomeWiFi *before* Mac B sends its updated HomeWiFi presence.
+        engineA.observeLocalSSID("HomeWiFi")
+        engineA.tick(nowMs: 2_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        // Must NEVER overwrite HomeWiFi's saved rule with Mac B!
+        #expect(engineA.rules["HomeWiFi"] == macA)
+        #expect(engineA.rules["OfficeWiFi"] == macB)
+
+        // Once Mac B reports HomeWiFi with the agreed rule, Mac A resumes activeController cleanly.
+        engineA.receivePresence(
+            from: macB,
+            isController: true,
+            ssid: "HomeWiFi",
+            preferred: macA,
+            claimedAtMs: 200_000,
+            receiverPaused: false,
+            nowMs: 2_500,
+            trustedPeers: trustedA
+        )
+        engineA.tick(nowMs: 2_500, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        let snap = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        #expect(snap.roleState == .activeController)
+        #expect(snap.canConfigureLayout)
+        #expect(engineA.rules["HomeWiFi"] == macA)
+    }
+
+    @MainActor
+    @Test(arguments: [NativeTransport.quic, NativeTransport.tcp])
+    func environmentMessagesTravelOverBothQUICAndTCPMainConnections(transport: NativeTransport) async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskfuse-env-transport-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let first = try NativeIdentity.ephemeral()
+        let second = try NativeIdentity.ephemeral()
+        let firstDir = dir.appendingPathComponent("first")
+        let secondDir = dir.appendingPathComponent("second")
+        var firstTrust = try PeerTrustStore(directory: firstDir)
+        var secondTrust = try PeerTrustStore(directory: secondDir)
+        try firstTrust.trust(TrustedPeer(deviceID: second.deviceID, pairingContextID: Data(repeating: 4, count: 32), trustedAt: Date()))
+        try secondTrust.trust(TrustedPeer(deviceID: first.deviceID, pairingContextID: Data(repeating: 4, count: 32), trustedAt: Date()))
+
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .input, .inputEnvironment])
+        let client = try await NativeMainNode.open(identity: first, peer: second.deviceID, directory: firstDir, options: options, transport: transport, tcpFallback: false)
+        let server = try await NativeMainNode.open(identity: second, peer: first.deviceID, directory: secondDir, options: options, transport: transport, tcpFallback: false)
+        defer { client.close(); server.close() }
+
+        var received: [InputLeaseWireMessage] = []
+        server.onInputLease = { message in
+            received.append(message)
+        }
+
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !(client.isActive && server.isActive), ContinuousClock.now < readyDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(client.isActive && server.isActive)
+        #expect(client.inputEnvironmentAvailable)
+        #expect(server.inputEnvironmentAvailable)
+
+        let expected: [InputLeaseWireMessage] = [
+            .controllerPresence(isController: true, ssid: "Office-5G", preferredController: first.deviceID.fingerprint, claimedAtMs: 55_000, receiverPaused: false),
+            .controllerSelection(controller: first.deviceID.fingerprint, ssid: "Office-5G", remember: true),
+            .forgetControllerEnvironment(ssid: "Office-5G"),
+        ]
+        for msg in expected {
+            try await client.sendInputLease(msg)
+        }
+
+        let recvDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while received.count < expected.count, ContinuousClock.now < recvDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(received == expected)
+    }
+
+    @Test func rolesConvergeCleanlyAfterProlongedDisconnectAndReconnect() {
+        let macA = Self.makeDevice(0x91).fingerprint
+        let macB = Self.makeDevice(0x92).fingerprint
+        let trustedA: Set<String> = [macB]
+        let trustedB: Set<String> = [macA]
+
+        var engineA = InputEnvironmentEngine(
+            localDevice: macA,
+            localControllerEnabled: true,
+            localClaimedAtMs: 50_000,
+            rules: ["Studio": macA]
+        )
+        var engineB = InputEnvironmentEngine(
+            localDevice: macB,
+            localControllerEnabled: false,
+            localClaimedAtMs: nil,
+            rules: ["Studio": macA]
+        )
+        engineA.observeLocalSSID("Studio")
+        engineB.observeLocalSSID("Studio")
+
+        // Initial connected sync.
+        engineB.receivePresence(
+            from: macA, isController: true, ssid: "Studio",
+            preferred: macA, claimedAtMs: 50_000, receiverPaused: false,
+            nowMs: 1_000, trustedPeers: trustedB
+        )
+        engineA.receivePresence(
+            from: macB, isController: false, ssid: "Studio",
+            preferred: macA, claimedAtMs: nil, receiverPaused: false,
+            nowMs: 1_000, trustedPeers: trustedA
+        )
+        engineA.tick(nowMs: 1_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 1_000, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+        #expect(engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA).roleState == .activeController)
+        #expect(engineB.snapshot(activeIncomingPeer: nil, connectedPeers: trustedB).roleState == .controlled(controller: macA))
+
+        // Disconnect for longer than peerPresenceTimeoutMs (12 s).
+        engineA.removeOfflinePeer(macB)
+        engineB.removeOfflinePeer(macA)
+        engineA.tick(nowMs: 25_000, trustedPeers: trustedA, connectedPeers: [], activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 25_000, trustedPeers: trustedB, connectedPeers: [], activeIncomingPeer: nil, isActivelyControlling: false)
+        #expect(engineA.snapshot(activeIncomingPeer: nil, connectedPeers: []).roleState == .activeController)
+        #expect(engineB.snapshot(activeIncomingPeer: nil, connectedPeers: []).roleState == .waitingForController)
+
+        // Background reconnect exchanges presence again without opening any UI page.
+        let fromA = engineA.presenceMessage()
+        let fromB = engineB.presenceMessage()
+        if case let .controllerPresence(isController, ssid, preferred, claimed, paused) = fromA {
+            engineB.receivePresence(
+                from: macA, isController: isController, ssid: ssid,
+                preferred: preferred, claimedAtMs: claimed, receiverPaused: paused,
+                nowMs: 26_000, trustedPeers: trustedB
+            )
+        }
+        if case let .controllerPresence(isController, ssid, preferred, claimed, paused) = fromB {
+            engineA.receivePresence(
+                from: macB, isController: isController, ssid: ssid,
+                preferred: preferred, claimedAtMs: claimed, receiverPaused: paused,
+                nowMs: 26_000, trustedPeers: trustedA
+            )
+        }
+        engineA.tick(nowMs: 26_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 26_000, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let snapA = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        let snapB = engineB.snapshot(activeIncomingPeer: nil, connectedPeers: trustedB)
+        #expect(snapA.roleState == .activeController)
+        #expect(snapA.canConfigureLayout)
+        #expect(snapB.roleState == .controlled(controller: macA))
+    }
+
+    @Test func screenIncludedPeersAllowsTwoScreensAmongTenClipboardPeers() throws {
+        let local = Self.makeDevice(0xA0)
+        let peers = (1 ... 10).map { Self.makeDevice(UInt8(0xA0 + $0)) }
+        let peer1 = peers[0]
+        let peer2 = peers[1]
+        let peer3 = peers[2]
+
+        // Legacy config without screenIncludedPeers falls back to existing screenLayouts entries.
+        var legacy = NativePreferences()
+        legacy.screenLayouts[peer1.fingerprint] = PeerScreenLayout(
+            localDisplayID: "1",
+            remoteDisplayID: "2",
+            side: .left
+        )
+        let legacyData = try JSONEncoder().encode(legacy)
+        var raw = try #require(JSONSerialization.jsonObject(with: legacyData) as? [String: Any])
+        raw.removeValue(forKey: "screenIncludedPeers")
+        let decodedLegacy = try JSONDecoder().decode(
+            NativePreferences.self,
+            from: JSONSerialization.data(withJSONObject: raw)
+        )
+        #expect(decodedLegacy.screenIncludedPeers == nil)
+        #expect(decodedLegacy.isPeerIncludedInScreenLayout(peer1.fingerprint))
+        #expect(!decodedLegacy.isPeerIncludedInScreenLayout(peer2.fingerprint))
+
+        // 10 paired devices: add only 2 to screen sharing; all 10 keep clipboard sync enabled.
+        var prefs = NativePreferences()
+        prefs.setPeerIncludedInScreenLayout(true, fingerprint: peer1.fingerprint)
+        prefs.setPeerIncludedInScreenLayout(true, fingerprint: peer2.fingerprint)
+        let roundTripped = try JSONDecoder().decode(NativePreferences.self, from: JSONEncoder().encode(prefs))
+        let included = peers.filter { roundTripped.isPeerIncludedInScreenLayout($0.fingerprint) }
+        #expect(included.map(\.fingerprint) == [peer1.fingerprint, peer2.fingerprint])
+        for peer in peers {
+            #expect(roundTripped.allowsClipboardSync(for: peer))
+        }
+
+        // Removing a peer from screen sharing filters saved ScreenLayout cleanly without touching clipboard.
+        let localDisplay = try ScreenLayoutDisplay(
+            key: ScreenLayoutDisplayKey(device: local, displayID: "main"),
+            name: "Local",
+            role: .local,
+            frame: ScreenLayoutRect(x: 0, y: 0, width: 1920, height: 1080),
+            nativeBounds: InputDisplayBounds(x: 0, y: 0, width: 1920, height: 1080)
+        )
+        let peer1Display = try ScreenLayoutDisplay(
+            key: ScreenLayoutDisplayKey(device: peer1, displayID: "p1"),
+            name: "Peer1",
+            role: .remote,
+            frame: ScreenLayoutRect(x: -1512, y: 0, width: 1512, height: 982),
+            nativeBounds: InputDisplayBounds(x: 0, y: 0, width: 1512, height: 982)
+        )
+        let peer2Display = try ScreenLayoutDisplay(
+            key: ScreenLayoutDisplayKey(device: peer2, displayID: "p2"),
+            name: "Peer2",
+            role: .remote,
+            frame: ScreenLayoutRect(x: 1920, y: 0, width: 1440, height: 900),
+            nativeBounds: InputDisplayBounds(x: 0, y: 0, width: 1440, height: 900)
+        )
+        let layout = try ScreenLayout(localDevice: local, displays: [localDisplay, peer1Display, peer2Display])
+
+        var updated = roundTripped
+        updated.setPeerIncludedInScreenLayout(false, fingerprint: peer1.fingerprint)
+        #expect(!updated.isPeerIncludedInScreenLayout(peer1.fingerprint))
+        #expect(updated.isPeerIncludedInScreenLayout(peer2.fingerprint))
+        #expect(updated.allowsClipboardSync(for: peer1))
+
+        let filtered = try layout.filteringPeers(Set(updated.screenIncludedPeers ?? []))
+        #expect(filtered.displays.map(\.deviceFingerprint).sorted() == [local.fingerprint, peer2.fingerprint].sorted())
+        #expect(!filtered.displays.contains(where: { $0.deviceFingerprint == peer3.fingerprint }))
+
+        // Validation rejects invalid fingerprints in screenIncludedPeers.
+        var invalid = updated
+        invalid.screenIncludedPeers = ["not-a-valid-fingerprint"]
+        #expect(throws: IdentityError.invalidFingerprint) { _ = try invalid.validated() }
+    }
+}

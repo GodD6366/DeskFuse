@@ -20,6 +20,6 @@ git diff --check
 
 开发中本机虚拟屏幕的NSScreen.localizedName为空，原严格显示描述初始化拒绝连接。修复为本机空名回退“显示器”、剔除控制字符和128 UTF-8字节预算，不放宽网络id/geometry。首轮完整回归通过后，发现“两端分别允许”易误导用户两端都开接收（与Source互斥），改为先在对端开接收、再在本机开始。本目录重新采集固定最终源码；[首轮记录](../2026-11-22-input-controls-before-instruction-fix/README.md)独立保留。
 
-显式控制、权限/capture/Source/Target收尾和单屏边界详见 [INPUT_CONTROLS_POC.md](../../../../native/macos/INPUT_CONTROLS_POC.md)。布局变化停止断连，未实现自动跨屏；普通启动不会自动捕获。真实tap/TCC/安全输入/紧急键/鼠标恢复、全局其它应用、双Mac、Windows、QUIC业务/性能仍未验收。
+显式控制、权限/capture/Source/Target收尾和单屏边界详见 [INPUT_CONTROLS_POC.md](../../poc/INPUT_CONTROLS_POC.md)。布局变化停止断连，未实现自动跨屏；普通启动不会自动捕获。真实tap/TCC/安全输入/紧急键/鼠标恢复、全局其它应用、双Mac、Windows、QUIC业务/性能仍未验收。
 
 本轮不请求系统权限，不读写general pasteboard/v1，不写Keychain；没有安装替换、推送或发布。资源未重测，冷OCR和内存候选门禁保留。
