@@ -2,9 +2,8 @@
 
 ## 仓库现状
 
-- `main` 是重写的原生实现（v2，单个 SwiftPM package），目前处于开发与集中验收阶段，**还不能发布**：既没有替换现用客户端，也没有双机实机验收。
-- 已发布的最新版本是 v1 的 `0.8.3`。v1 的 Rust/Go/Windows 源码、打包脚本和 `Prerelease` workflow 保留在 `v1-mygo` 分支；该分支的发行流程与本仓库当前的内容无关。
-- 因此 `main` 上暂时没有发行流水线。`scripts/release.py`、`scripts/update-cask.py`、`scripts/distribution-config.py`、`Casks/` 和 `web/` 是仍然有效的元数据契约与站点工具，已经改为读取根 `VERSION`，等待 v2 打包流程接回。
+- `main` 是重写的原生实现（v2，单个 SwiftPM package，运行目标 macOS 15+），使用 `.github/workflows/release.yml`、`scripts/package-macos.sh`、`scripts/verify-dmg.sh`、`scripts/release.py`、`scripts/update-cask.py` 与 `scripts/distribution-config.py` 完成双架构打包、签名、公证、Release 发布、Homebrew cask 更新和站点部署。
+- v1（`0.8.3` 及更早）的 Rust/Go/Windows 源码与旧发行脚本归档在 `v1-mygo` 分支。
 
 ## 资产契约（继续有效）
 
@@ -21,7 +20,7 @@
 
 约定由 `scripts/release.py`（`ASSETS`、`inventory`、`verify_inventory`、`publish`）、`scripts/distribution-config.py` 和 `DeskFuseCore/Update/NativeUpdateModels.swift` 共同实现；三处必须一起改。
 
-## 版本发布顺序（v2 流水线恢复后）
+## 版本发布顺序
 
 1. 修改根 `VERSION` 为 `X.Y.Z`。
 2. 更新 `CHANGELOG.md`。
@@ -34,18 +33,14 @@
 
 tag 必须同时满足：tag 为 `vX.Y.Z`、tag 提交内 `VERSION` 为 `X.Y.Z`、`release.json.version` 为 `X.Y.Z`。`release.py verify-ci` 会核对 tag 提交上 `macOS arm64 checks` 的结论，重命名 CI job 时必须同步修改。
 
-## v2 发行流水线待补齐
+## v2 发行流水线要点
 
-删除 v1 流水线后，以下工作必须在第一次 v2 发布前完成，缺一项就不能打 tag：
+1. **打包与签名**：`scripts/package-macos.sh --homebrew` 调用 `interop/build-native-dev-app.py --production --release --arch <arm64|x86_64>` 生成带 `release.json`、许可证、AppIntents 元数据与音频组件的 `DeskFuse.app`，清理非系统 `LC_RPATH` 并完成 Developer ID + hardened runtime 签名。
+2. **磁盘映像与校验**：打包脚本生成 `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg`，由 `scripts/verify-dmg.sh` 校验架构、最低系统 `15.0`、动态库、rpath、签名与元数据一致性。
+3. **公证与离线票据**：`scripts/notarize-macos.sh` 提交 DMG 至 Apple notarytool 并 staple，再对同一签名的 `DeskFuse.app` staple 后重建 `DeskFuse-<version>-<arch>.zip`。
+4. **发布、Cask 与站点**：`.github/workflows/release.yml` 在 `ubuntu-24.04` 上汇总双架构产物，通过 `scripts/release.py inventory --swift ... --macos-only` 与 `publish` 发布 GitHub Prerelease，更新 `Casks/deskfuse.rb` 与 `web/src/config/distribution.json`，并显式触发 `pages.yml` 部署。
+5. **实机验收**：CI 通过不等于实机双设备验收通过；签名包上的剪贴板、文件传输、输入共享与自动更新需单独验收。
 
-1. **打包**：用 `python3 interop/build-native-dev-app.py --production --release` 构建带 `release.json` 的 `DeskFuse.app`，产出两个架构的 zip。
-2. **磁盘映像**：为两个架构生成 DMG（含 `resources/generated/dmg-background.tiff` 与安装布局），并校验可挂载、可拖拽安装。
-3. **签名与公证**：用 `scripts/import-developer-id.sh`、`scripts/macos-codesign.sh`、`scripts/notarize-macos.sh` 完成 Developer ID 签名、hardened runtime、`notarytool submit --wait`、staple，并写入 `dist/.signing`（`developer-id` + `true`）。
-4. **清单**：把 zip、DMG、`release.json`、`build-info.json`、`SHA256SUMS` 交给 `python3 scripts/release.py inventory --swift "$(swift --version | head -1)"`，随后 `publish`。
-5. **workflow**：恢复 tag 触发的发行 workflow（preflight、双架构打包、publish、cask、pages），沿用 v1 的可信边界与最小权限规则，见 [参与开发](../CONTRIBUTING.md#ci-与-actions-规则)。
-6. **升级路径**：确认 v1 客户端只能通过同一 Release 的 DMG 完成一次性升级，因此首发版本必须同时提供 DMG 和 zip。
-7. **实机验收**：双机剪贴板、文件传输、输入共享在签名包上分别验收；CI 通过不等于验收通过。
+## 发行仓库合并
 
-## 发行仓库合并过渡
-
-`config/distribution.json` 仍保留 `legacy_release_repository`（`GodD6366/deskfuse-release`），用于已安装的 v0.7.0 及更早客户端；该字段只在真正发布新版本时才需要镜像与 cask 提示逻辑。v2 第一次发布前重新评估是否仍需镜像，确认旧客户端能检测到更新后再删除该字段并重新生成 `web/src/config/distribution.json`。
+自 `0.9.0` 起已移除 `config/distribution.json` 中的 `legacy_release_repository`，不再向旧仓库 `GodD6366/deskfuse-release` 镜像资产或更新旧 tap。

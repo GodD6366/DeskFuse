@@ -24,7 +24,7 @@
 5. 运行 `python3 scripts/release.py validate`。
 6. 提交并推送 main，等待 main CI 通过。
 7. 只从包含上述全部版本文件的最新提交创建 `vX.Y.Z` tag，再推送 tag。
-8. 等待 prerelease workflow 的 preflight、checks、双架构 DMG、publish、mirror-legacy（过渡期）、cask 和 pages jobs 全部成功。
+8. 等待 prerelease workflow 的 preflight、双架构打包与公证、publish、cask 和 pages jobs 全部成功。
 
 禁止先创建 tag、再提交版本 bump 或 `release.json`。发布 tag 必须同时满足：
 
@@ -32,7 +32,7 @@
 - tag 所指提交中的根 `VERSION` 为 `X.Y.Z`；
 - tag 所指提交中的 `release.json.version` 为 `X.Y.Z`。
 
-`main` 目前是尚未发布的 v2 原生实现，发行流水线尚未恢复；补齐全流程前不得创建发行 tag，见 `docs/RELEASING.md`。v1 的发行入口保留在 `v1-mygo` 分支。
+`main` 为 v2 原生实现（macOS 15+），通过 `.github/workflows/release.yml` 与 `scripts/package-macos.sh` 发布双架构应用包与 DMG，见 `docs/RELEASING.md`。v1 源码与历史发行入口保留在 `v1-mygo` 分支。
 
 ## 0.4.5 发布事故记录（2026-09-24）
 
