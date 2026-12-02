@@ -82,7 +82,7 @@ struct ClipboardMasonryCard: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background {
             RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                .fill(selected ? DFPalette.selection : DFPalette.surface(scheme))
+                .fill(selected ? DFPalette.selectedSurface(scheme) : DFPalette.surface(scheme))
                 .overlay(alignment: .bottomTrailing) { sourceAppWatermark }
         }
         .clipShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
@@ -168,7 +168,7 @@ struct ClipboardMasonryCard: View {
                 DFIcon(.link, size: 14)
                     .foregroundStyle(tint)
                     .frame(width: 26, height: 26)
-                    .background(tint.opacity(DFOpacity.soft), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                    .background(tint.opacity(scheme == .dark ? 0.18 : DFOpacity.soft), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(parts?.host ?? HistoryDisplay.title(entry))
                         .font(DFType.bodyMedium)

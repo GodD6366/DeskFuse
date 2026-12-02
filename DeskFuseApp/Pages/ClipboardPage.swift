@@ -356,6 +356,7 @@ struct ClipboardPageView: View {
                                                 .shadow(color: DFShadow.rowColor, radius: 1.5, y: 1)
                                         }
                                     }
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(value.title)
@@ -443,9 +444,13 @@ struct ClipboardPageView: View {
             DFIcon(filterIcon, size: 13)
             Text(filterTitle).font(DFType.detail).lineLimit(1)
             if filterActive {
-                Button { clearFilters() } label: { DFIcon(.xCircle, size: 12) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除筛选")
+                Button { clearFilters() } label: {
+                    DFIcon(.xCircle, size: 12)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除筛选")
             }
         }
         .foregroundStyle(DFPalette.accent)
@@ -489,7 +494,7 @@ struct ClipboardPageView: View {
                 DFIcon(HistoryDisplay.icon(kind), size: 13)
                     .foregroundStyle(tint)
                     .frame(width: 26, height: 26)
-                    .background(tint.opacity(DFOpacity.soft), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                    .background(tint.opacity(scheme == .dark ? 0.18 : DFOpacity.soft), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(HistoryDisplay.title(entry))
                         .font(DFType.body)
@@ -933,10 +938,30 @@ struct ClipboardPageView: View {
         else if let rtf { data = rtf; documentType = .rtf }
         else { return nil }
         guard let data, let type = documentType,
-              let string = try? NSAttributedString(data: data,
+              let parsed = try? NSAttributedString(data: data,
                                                    options: [.documentType: type],
-                                                   documentAttributes: nil),
-              let attributed = try? AttributedString(string, including: \.appKit) else { return nil }
+                                                   documentAttributes: nil) else { return nil }
+        let display: NSAttributedString
+        if scheme == .dark {
+            let mutable = NSMutableAttributedString(attributedString: parsed)
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            mutable.removeAttribute(.backgroundColor, range: fullRange)
+            mutable.enumerateAttribute(.foregroundColor, in: fullRange) { value, range, _ in
+                guard let color = value as? NSColor,
+                      let rgb = color.usingColorSpace(.sRGB) else {
+                    mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
+                    return
+                }
+                let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+                if luminance < 0.35 {
+                    mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
+                }
+            }
+            display = mutable
+        } else {
+            display = parsed
+        }
+        guard let attributed = try? AttributedString(display, including: \.appKit) else { return nil }
         return attributed
     }
 

@@ -26,6 +26,14 @@ public enum NativeKeepAwakeDuration: String, CaseIterable, Codable, Hashable, Se
     case untilOff
 }
 
+public enum NativeAppearanceMode: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: Self { self }
+}
+
 /// Clipboard sync choices are per trusted device. Other receive permissions
 /// and input leases are not persisted here.
 public struct NativePreferences: Codable, Equatable, Sendable {
@@ -40,8 +48,9 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var historyExcludedBundleIDs: [String] = []
     public var historyEntries = 5000
     public var historyPayloadBytes = 1_073_741_824
-    public var historyUnlimitedCapacity = false
+    public var historyUnlimitedCapacity = true
     public var clipboardSyncBufferBytes = HistoryLimits.defaultSyncBufferBytes
+    public var clipboardSyncBufferUnlimited = true
     public var transferPayloadBytes: UInt64 = 1_073_741_824
     public var screenLayouts: [String: PeerScreenLayout] = [:]
     /// Explicit set of paired peer fingerprints included in the local controller's
@@ -55,6 +64,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var networkInterfaceName: String?
     public var lanWebEnabled = false
     public var hideDockIcon = false
+    public var appearance: NativeAppearanceMode = .system
     public var keepAwakeDuringInput = false
     public var keepAwakeManualDuration: NativeKeepAwakeDuration = .thirtyMinutes
     public var disabledFeatures: [NativeFeature] = []
@@ -128,7 +138,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         case clipboardPausedPeers
         case historyRetentionDays, historyExcludedBundleIDs
         case keepAwakeDuringInput, keepAwakeManualDuration
-        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, transferPayloadBytes, screenLayouts, screenIncludedPeers, networkInterfaceName, peerConnections, automaticPeerReconnect, defaultMainTransport, lanWebEnabled, hideDockIcon, disabledFeatures
+        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, networkInterfaceName, peerConnections, automaticPeerReconnect, defaultMainTransport, lanWebEnabled, hideDockIcon, appearance, disabledFeatures
         case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
     }
     public init(from decoder: any Decoder) throws {
@@ -143,8 +153,9 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []
         historyEntries = try values.decode(Int.self, forKey: .historyEntries)
         historyPayloadBytes = try values.decode(Int.self, forKey: .historyPayloadBytes)
-        historyUnlimitedCapacity = try values.decodeIfPresent(Bool.self, forKey: .historyUnlimitedCapacity) ?? false
+        historyUnlimitedCapacity = try values.decodeIfPresent(Bool.self, forKey: .historyUnlimitedCapacity) ?? true
         clipboardSyncBufferBytes = try values.decodeIfPresent(Int.self, forKey: .clipboardSyncBufferBytes) ?? HistoryLimits.defaultSyncBufferBytes
+        clipboardSyncBufferUnlimited = try values.decodeIfPresent(Bool.self, forKey: .clipboardSyncBufferUnlimited) ?? true
         transferPayloadBytes = try values.decode(UInt64.self, forKey: .transferPayloadBytes)
         screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
         screenIncludedPeers = try values.decodeIfPresent([String].self, forKey: .screenIncludedPeers)
@@ -155,6 +166,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
         lanWebEnabled = try values.decodeIfPresent(Bool.self, forKey: .lanWebEnabled) ?? false
         hideDockIcon = try values.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? false
+        appearance = try values.decodeIfPresent(NativeAppearanceMode.self, forKey: .appearance) ?? .system
         keepAwakeDuringInput = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringInput) ?? false
         keepAwakeManualDuration = try values.decodeIfPresent(NativeKeepAwakeDuration.self, forKey: .keepAwakeManualDuration) ?? .thirtyMinutes
         disabledFeatures = try values.decodeIfPresent([NativeFeature].self, forKey: .disabledFeatures) ?? []

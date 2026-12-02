@@ -483,4 +483,36 @@ struct ClipboardHistoryTests {
         #expect(try await store.statistics().localBytes == 1_800_000)
         try await store.close()
     }
+
+    @Test func unlimitedSyncBufferSkipsSyncOfferWithdrawal() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let limits = try HistoryLimits(
+            entries: 16,
+            bytes: 2 * 1_048_576,
+            unlimitedBytes: false,
+            syncBufferBytes: 1_048_576,
+            unlimitedSyncBuffer: true
+        )
+        let store = try ClipboardHistoryStore(directory: f.directory, limits: limits, clock: { f.clock.now() })
+
+        let first = try LocalClipboardSnapshot(
+            source: historySource, bytes: ["public.png": Data(repeating: 1, count: 800_000)], retentionMilliseconds: 600_000
+        )
+        let second = try LocalClipboardSnapshot(
+            source: historySource, bytes: ["public.png": Data(repeating: 2, count: 800_000)], retentionMilliseconds: 600_000
+        )
+        let third = try LocalClipboardSnapshot(
+            source: historySource, bytes: ["public.png": Data(repeating: 3, count: 800_000)], retentionMilliseconds: 600_000
+        )
+        _ = try await store.store(prepared(first))
+        f.clock.advance(10)
+        _ = try await store.store(prepared(second))
+        f.clock.advance(10)
+        // With unlimitedSyncBuffer, first's unexpired offer stays protected even past 1 MiB, so exceeding the 2 MiB payload cap throws protectedCapacity.
+        await #expect(throws: HistoryError.protectedCapacity) {
+            _ = try await store.store(prepared(third))
+        }
+        try await store.close()
+    }
 }

@@ -578,16 +578,23 @@ struct RestoredFeaturesTests {
         return request
     }
 
-    @Test("NativePreferences feature switches and Dock icon default, persist, and decode legacy JSON")
+    @Test("NativePreferences feature switches, appearance mode, and Dock icon default, persist, and decode legacy JSON")
     func featureSwitchesAndDockPreferences() throws {
         var prefs = NativePreferences()
         #expect(prefs.hideDockIcon == false)
+        #expect(prefs.appearance == .system)
+        #expect(prefs.historyUnlimitedCapacity == true)
+        #expect(prefs.clipboardSyncBufferUnlimited == true)
         #expect(prefs.disabledFeatures.isEmpty)
         for feature in NativeFeature.allCases {
             #expect(prefs.isFeatureEnabled(feature) == true)
         }
 
         prefs.hideDockIcon = true
+        prefs.appearance = .dark
+        prefs.historyUnlimitedCapacity = false
+        prefs.clipboardSyncBufferUnlimited = false
+        prefs.clipboardSyncBufferBytes = 512 * 1_048_576
         prefs.setFeature(.mouse, enabled: false)
         prefs.setFeature(.input, enabled: false)
         prefs.setFeature(.input, enabled: false) // idempotent, no duplicates
@@ -599,13 +606,23 @@ struct RestoredFeaturesTests {
         let encoded = try JSONEncoder().encode(prefs)
         let decoded = try JSONDecoder().decode(NativePreferences.self, from: encoded)
         #expect(decoded.hideDockIcon == true)
+        #expect(decoded.appearance == .dark)
+        #expect(decoded.historyUnlimitedCapacity == false)
+        #expect(decoded.clipboardSyncBufferUnlimited == false)
+        #expect(decoded.clipboardSyncBufferBytes == 512 * 1_048_576)
         #expect(decoded.disabledFeatures == [.input, .mouse])
+
+        for mode in NativeAppearanceMode.allCases {
+            prefs.appearance = mode
+            let roundTripped = try JSONDecoder().decode(NativePreferences.self, from: JSONEncoder().encode(prefs))
+            #expect(roundTripped.appearance == mode)
+        }
 
         prefs.setFeature(.input, enabled: true)
         #expect(prefs.isFeatureEnabled(.input) == true)
         #expect(prefs.disabledFeatures == [.mouse])
 
-        // Legacy JSON without hideDockIcon / disabledFeatures decodes cleanly with Dock visible and all features enabled.
+        // Legacy JSON without hideDockIcon / appearance / disabledFeatures decodes cleanly with defaults.
         let legacyJSON = Data("""
         {
           "schema": 1,
@@ -618,6 +635,9 @@ struct RestoredFeaturesTests {
         """.utf8)
         let fromLegacy = try JSONDecoder().decode(NativePreferences.self, from: legacyJSON)
         #expect(fromLegacy.hideDockIcon == false)
+        #expect(fromLegacy.appearance == .system)
+        #expect(fromLegacy.historyUnlimitedCapacity == true)
+        #expect(fromLegacy.clipboardSyncBufferUnlimited == true)
         #expect(fromLegacy.disabledFeatures.isEmpty)
 
         // Duplicate entries in disabledFeatures are rejected by validated().
@@ -626,5 +646,109 @@ struct RestoredFeaturesTests {
         #expect(throws: Error.self) {
             _ = try invalid.validated()
         }
+    }
+
+    @Test("Audio component version check ignores rebuild/resign drift while catching content or tamper changes")
+    func audioComponentVersionEvaluation() throws {
+        let contentV1 = String(repeating: "a", count: 64)
+        let contentV2 = String(repeating: "b", count: 64)
+        let installedBroker = String(repeating: "1", count: 64)
+        let resignedBroker = String(repeating: "2", count: 64)
+        let installedDriver = String(repeating: "3", count: 64)
+        let resignedDriver = String(repeating: "4", count: 64)
+        let appReq = #"anchor apple generic and certificate leaf[subject.OU] = "UNZ234UP68" and identifier "com.deskfuse.app""#
+        let coreReq = #"anchor apple and identifier "com.apple.audio.coreaudiod""#
+
+        let installedMeta = NativeAudioBuildMetadata(
+            brokerSHA256: installedBroker,
+            driverSHA256: installedDriver,
+            contentSHA256: contentV1,
+            appRequirement: appReq,
+            coreRequirement: coreReq
+        )
+        let resignedMeta = NativeAudioBuildMetadata(
+            brokerSHA256: resignedBroker,
+            driverSHA256: resignedDriver,
+            contentSHA256: contentV1,
+            appRequirement: appReq,
+            coreRequirement: coreReq
+        )
+
+        // 1. Rebuilt/re-signed binaries with identical source content & requirements stay up to date.
+        let resignedResult = NativeAudioComponentVersion.evaluate(
+            installedBrokerSHA256: installedBroker,
+            bundledBrokerSHA256: resignedBroker,
+            installedPlistMatches: true,
+            installedDriverBinarySHA256: installedDriver,
+            bundledDriverBinarySHA256: resignedDriver,
+            installedDriverInfoMatches: true,
+            installedMetadata: installedMeta,
+            bundledMetadata: resignedMeta,
+            installedCodeSignaturesValid: true
+        )
+        #expect(resignedResult == .contentFingerprint)
+        #expect(resignedResult.isUpToDate)
+
+        // 2. Real source/config update (new content_sha256) triggers upgrade.
+        let upgradedMeta = NativeAudioBuildMetadata(
+            brokerSHA256: resignedBroker,
+            driverSHA256: resignedDriver,
+            contentSHA256: contentV2,
+            appRequirement: appReq,
+            coreRequirement: coreReq
+        )
+        let upgradedResult = NativeAudioComponentVersion.evaluate(
+            installedBrokerSHA256: installedBroker,
+            bundledBrokerSHA256: resignedBroker,
+            installedPlistMatches: true,
+            installedDriverBinarySHA256: installedDriver,
+            bundledDriverBinarySHA256: resignedDriver,
+            installedDriverInfoMatches: true,
+            installedMetadata: installedMeta,
+            bundledMetadata: upgradedMeta,
+            installedCodeSignaturesValid: true
+        )
+        #expect(!upgradedResult.isUpToDate)
+
+        // 3. Tampered installed binary (actual hash != installed.build.json hash) or invalid signature triggers upgrade.
+        let tamperedBroker = NativeAudioComponentVersion.evaluate(
+            installedBrokerSHA256: String(repeating: "9", count: 64),
+            bundledBrokerSHA256: resignedBroker,
+            installedPlistMatches: true,
+            installedDriverBinarySHA256: installedDriver,
+            bundledDriverBinarySHA256: resignedDriver,
+            installedDriverInfoMatches: true,
+            installedMetadata: installedMeta,
+            bundledMetadata: resignedMeta,
+            installedCodeSignaturesValid: true
+        )
+        #expect(!tamperedBroker.isUpToDate)
+
+        let invalidSig = NativeAudioComponentVersion.evaluate(
+            installedBrokerSHA256: installedBroker,
+            bundledBrokerSHA256: resignedBroker,
+            installedPlistMatches: true,
+            installedDriverBinarySHA256: installedDriver,
+            bundledDriverBinarySHA256: resignedDriver,
+            installedDriverInfoMatches: true,
+            installedMetadata: installedMeta,
+            bundledMetadata: resignedMeta,
+            installedCodeSignaturesValid: false
+        )
+        #expect(!invalidSig.isUpToDate)
+
+        // 4. Legacy install without installed.build.json falls back to exact byte check.
+        let legacyDifferent = NativeAudioComponentVersion.evaluate(
+            installedBrokerSHA256: installedBroker,
+            bundledBrokerSHA256: resignedBroker,
+            installedPlistMatches: true,
+            installedDriverBinarySHA256: installedDriver,
+            bundledDriverBinarySHA256: resignedDriver,
+            installedDriverInfoMatches: true,
+            installedMetadata: nil,
+            bundledMetadata: resignedMeta,
+            installedCodeSignaturesValid: true
+        )
+        #expect(!legacyDifferent.isUpToDate)
     }
 }

@@ -50,11 +50,11 @@ struct DFButtonStyle: ButtonStyle {
         private var background: Color {
             switch kind {
             case .primary:
-                hovering ? DFPalette.accent.opacity(0.88) : DFPalette.accent
+                hovering ? DFPalette.accentFill.opacity(0.88) : DFPalette.accentFill
             case .destructive:
                 hovering ? DFPalette.danger.opacity(0.88) : DFPalette.danger
             case .secondary:
-                hovering ? DFPalette.controlPressed(scheme) : DFPalette.surface(scheme)
+                hovering ? DFPalette.controlPressed(scheme) : DFPalette.elevated(scheme)
             case .plain:
                 hovering ? DFPalette.accentFaint : .clear
             }

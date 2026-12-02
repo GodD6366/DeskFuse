@@ -13,6 +13,7 @@ BROKER_DEST="$BROKER_DIR/com.deskfuse.v2.audio.broker"
 PLIST_DEST="$PLIST_DIR/com.deskfuse.v2.audio.broker.plist"
 DRIVER_DEST="$HAL_DIR/DeskFuseV2AudioDriver.driver"
 LEGACY_DRIVER_DEST="$HAL_DIR/DeskFuseMicrophone.driver"
+META_DEST="$STATE_DIR/installed.build.json"
 
 SERVICE_LABEL="com.deskfuse.v2.audio.broker"
 SERVICE_TARGET="system/$SERVICE_LABEL"
@@ -161,6 +162,7 @@ case "$ACTION" in
     reject_symlink "$BROKER_DEST"
     reject_symlink "$PLIST_DEST"
     reject_symlink "$DRIVER_DEST"
+    reject_symlink "$META_DEST"
 
     if [[ -e "$DRIVER_DEST" ]]; then verify_driver_bundle "$DRIVER_DEST"; fi
     if [[ -e "$PLIST_DEST" ]]; then verify_plist "$PLIST_DEST"; fi
@@ -171,7 +173,8 @@ case "$ACTION" in
 
     TRANSACTION=0
     BROKER_WAS_LOADED=0
-    NEW_BROKER=0 NEW_PLIST=0 NEW_DRIVER=0
+    NEW_BROKER=0 NEW_PLIST=0 NEW_DRIVER=0 NEW_META=0
+    HAS_META_SRC=0
     LEGACY_BACKED_UP=0
     AUDIO_RESTART_REQUESTED=0
     restore_item() {
@@ -191,6 +194,7 @@ case "$ACTION" in
           restore_item "$BACKUP/broker" "$BROKER_DEST" "$NEW_BROKER" || restored=0
           restore_item "$BACKUP/plist" "$PLIST_DEST" "$NEW_PLIST" || restored=0
           restore_item "$BACKUP/driver" "$DRIVER_DEST" "$NEW_DRIVER" || restored=0
+          restore_item "$BACKUP/installed.build.json" "$META_DEST" "$NEW_META" || restored=0
           if [[ "$restored" == 1 && "$BROKER_WAS_LOADED" == 1 ]]; then
             load_broker || restored=0
           fi
@@ -235,6 +239,14 @@ case "$ACTION" in
       exit 1
     }
 
+    META_SRC="$(/usr/bin/dirname "$BROKER_SRC")/DeskFuseAudioBroker.build.json"
+    if [[ -f "$META_SRC" && ! -L "$META_SRC" ]]; then
+      /bin/cp "$META_SRC" "$STAGE/installed.build.json"
+      /usr/sbin/chown root:wheel "$STAGE/installed.build.json"
+      /bin/chmod 0644 "$STAGE/installed.build.json"
+      HAS_META_SRC=1
+    fi
+
     if broker_loaded; then BROKER_WAS_LOADED=1; fi
     bootout_broker
     TRANSACTION=1
@@ -242,6 +254,7 @@ case "$ACTION" in
     if [[ -e "$BROKER_DEST" ]]; then /bin/mv "$BROKER_DEST" "$BACKUP/broker"; fi
     if [[ -e "$PLIST_DEST" ]]; then /bin/mv "$PLIST_DEST" "$BACKUP/plist"; fi
     if [[ -e "$DRIVER_DEST" ]]; then /bin/mv "$DRIVER_DEST" "$BACKUP/driver"; fi
+    if [[ -e "$META_DEST" ]]; then /bin/mv "$META_DEST" "$BACKUP/installed.build.json"; fi
     if [[ "$RESTART" == "restart-audio" && ( -e "$LEGACY_DRIVER_DEST" || -L "$LEGACY_DRIVER_DEST" ) ]]; then
       DRIVER_TEAM="$(/usr/bin/codesign -dv "$STAGE/DeskFuseV2AudioDriver.driver" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p' || true)"
       if is_legacy_driver "$DRIVER_TEAM"; then
@@ -258,6 +271,10 @@ case "$ACTION" in
     NEW_PLIST=1
     /bin/mv "$STAGE/DeskFuseV2AudioDriver.driver" "$DRIVER_DEST"
     NEW_DRIVER=1
+    if [[ "$HAS_META_SRC" == 1 ]]; then
+      /bin/mv "$STAGE/installed.build.json" "$META_DEST"
+      NEW_META=1
+    fi
 
     if ! load_broker; then
       echo "安装后无法加载 DeskFuse 音频服务。" >&2
@@ -292,6 +309,7 @@ case "$ACTION" in
     reject_symlink "$BROKER_DEST"
     reject_symlink "$PLIST_DEST"
     reject_symlink "$DRIVER_DEST"
+    reject_symlink "$META_DEST"
 
     bootout_broker
 
@@ -306,7 +324,7 @@ case "$ACTION" in
     if [[ -e "$BROKER_DEST" ]]; then
       /bin/rm -f "$BROKER_DEST"
     fi
-    /bin/rm -f "$STATE_DIR/journal.json" "$STATE_DIR/state.json"
+    /bin/rm -f "$STATE_DIR/journal.json" "$STATE_DIR/state.json" "$META_DEST"
 
     if [[ "$RESTART" == "restart-audio" ]]; then
       restart_coreaudiod

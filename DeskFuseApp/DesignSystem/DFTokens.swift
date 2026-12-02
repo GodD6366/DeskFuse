@@ -138,17 +138,19 @@ enum DFTone: Equatable {
 }
 
 enum DFPalette {
-    static let accent = Color(nsColor: NSColor(name: nil) { appearance in
-        switch appearance.bestMatch(from: [.darkAqua, .aqua]) {
-        case .darkAqua:
-            NSColor(srgbRed: 0x4E / 255.0, green: 0x89 / 255.0, blue: 0xFF / 255.0, alpha: 1)
-        default:
-            NSColor(srgbRed: 0x32 / 255.0, green: 0x76 / 255.0, blue: 0xF3 / 255.0, alpha: 1)
-        }
-    })
-    static let success = Color(nsColor: NSColor(srgbRed: 0x28 / 255.0, green: 0xA7 / 255.0, blue: 0x45 / 255.0, alpha: 1))
-    static let warning = Color(nsColor: NSColor(srgbRed: 0xED / 255.0, green: 0x8B / 255.0, blue: 0x23 / 255.0, alpha: 1))
-    static let danger = Color(nsColor: NSColor(srgbRed: 0xE5 / 255.0, green: 0x39 / 255.0, blue: 0x35 / 255.0, alpha: 1))
+    private static func dynamic(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: rgb.0 / 255.0, green: rgb.1 / 255.0, blue: rgb.2 / 255.0, alpha: 1)
+        })
+    }
+
+    static let accent = dynamic(light: (0x32, 0x76, 0xF3), dark: (0x5C, 0x96, 0xFF))
+    /// Slightly deeper accent for filled buttons and active pills carrying white foreground text.
+    static let accentFill = dynamic(light: (0x32, 0x76, 0xF3), dark: (0x36, 0x76, 0xEC))
+    static let success = dynamic(light: (0x28, 0xA7, 0x45), dark: (0x34, 0xC7, 0x59))
+    static let warning = dynamic(light: (0xED, 0x8B, 0x23), dark: (0xF5, 0x9E, 0x38))
+    static let danger = dynamic(light: (0xE5, 0x39, 0x35), dark: (0xFF, 0x5E, 0x57))
     static let beta = warning
 
     static let selection = accent.opacity(DFOpacity.medium)
@@ -157,15 +159,17 @@ enum DFPalette {
     static let accentFaint = accent.opacity(DFOpacity.faint)
 
     static func clipTint(_ kind: String, _ scheme: ColorScheme) -> Color {
-        let rgb: (Double, Double, Double)
-        switch kind {
-        case "image": rgb = (0x2B, 0x3B, 0x95)
-        case "files", "rich": rgb = (0xC0, 0x6A, 0x17)
-        case "link": rgb = (0x00, 0x89, 0x7A)
-        default: rgb = (0x3F, 0x63, 0xE2)
+        let rgb: (Double, Double, Double) = switch kind {
+        case "image":
+            scheme == .dark ? (0x96, 0xA8, 0xFF) : (0x3A, 0x4E, 0xC4)
+        case "file", "files", "rich":
+            scheme == .dark ? (0xF5, 0xA6, 0x4B) : (0xC0, 0x6A, 0x17)
+        case "link":
+            scheme == .dark ? (0x3E, 0xD8, 0xC8) : (0x00, 0x89, 0x7A)
+        default:
+            scheme == .dark ? (0x6F, 0xA8, 0xFF) : (0x32, 0x68, 0xE6)
         }
-        let boost = scheme == .dark ? 0.28 : 0
-        return Color(red: min(1, rgb.0 / 255 + boost), green: min(1, rgb.1 / 255 + boost), blue: min(1, rgb.2 / 255 + boost))
+        return Color(red: rgb.0 / 255.0, green: rgb.1 / 255.0, blue: rgb.2 / 255.0)
     }
 
     static let brandCyan = Color(nsColor: NSColor(srgbRed: 0x22 / 255.0, green: 0xC9 / 255.0, blue: 0xEA / 255.0, alpha: 1))
@@ -187,7 +191,7 @@ enum DFPalette {
 
     static let border = Color(nsColor: NSColor(name: nil) { appearance in
         switch appearance.bestMatch(from: [.darkAqua, .aqua]) {
-        case .darkAqua: NSColor(white: 1, alpha: 0.10)
+        case .darkAqua: NSColor(white: 1, alpha: 0.11)
         default: NSColor(white: 0, alpha: 0.075)
         }
     })
@@ -202,14 +206,24 @@ enum DFPalette {
     static func surface(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0x23 / 255.0, green: 0x23 / 255.0, blue: 0x27 / 255.0) : .white
     }
+    /// Opaque accent-tinted surface for selected cards so translucent backdrops never bleed through.
+    static func selectedSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0x25 / 255.0, green: 0x2E / 255.0, blue: 0x40 / 255.0)
+                        : Color(red: 0xEF / 255.0, green: 0xF5 / 255.0, blue: 0xFF / 255.0)
+    }
+    /// Scrim layered over dock material so dark mode stays deep and crisp even over bright windows.
+    static func dockBackdropTint(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x18 / 255.0).opacity(0.76)
+                        : Color(red: 0xF5 / 255.0, green: 0xF6 / 255.0, blue: 0xF8 / 255.0).opacity(0.42)
+    }
     static func elevated(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 0x29 / 255.0, green: 0x29 / 255.0, blue: 0x2E / 255.0) : .white
+        scheme == .dark ? Color(red: 0x2E / 255.0, green: 0x2E / 255.0, blue: 0x34 / 255.0) : .white
     }
     static func control(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.07) : Color.black.opacity(0.04)
+        scheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.04)
     }
     static func controlPressed(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07)
+        scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.07)
     }
     static func line(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.09)

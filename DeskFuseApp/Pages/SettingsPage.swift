@@ -72,6 +72,22 @@ struct SettingsPageView: View {
     // MARK: - 通用
 
     @ViewBuilder private var general: some View {
+        DFSection("外观", icon: .monitor) {
+            DFSettingRow(title: "外观模式", detail: "自动模式下跟随 macOS 系统深色或浅色外观。") {
+                DFSegmented(
+                    options: NativeAppearanceMode.allCases.map { ($0, $0.title) },
+                    selection: Binding(
+                        get: { runtime.preferences.appearance },
+                        set: { mode in
+                            runtime.updatePreferences { $0.appearance = mode }
+                        }
+                    )
+                )
+                .frame(width: 210)
+            }
+        }
+        .disabled(!runtime.preferencesLoaded)
+
         DFSection("功能", icon: .sliders,
                   footer: "这些开关只在这里；关闭后停止相关后台任务，对应页面会显示演示和重新开启入口。") {
             ForEach(Array(NativeFeature.allCases.enumerated()), id: \.element.id) { index, feature in
@@ -203,6 +219,7 @@ struct SettingsPageView: View {
 
     private static let historyRetentionOptions: [UInt32] = [0, 7, 14, 30, 90, 180, 365]
     private static let syncBufferOptions: [Int] = [
+        0,
         256 * 1_048_576,
         512 * 1_048_576,
         1_073_741_824,
@@ -212,7 +229,9 @@ struct SettingsPageView: View {
 
     @ViewBuilder private var clipboardHistorySection: some View {
         let currentRetention = runtime.preferences.historyRetentionDays ?? 0
-        let currentSyncBuffer = runtime.preferences.clipboardSyncBufferBytes
+        let currentSyncBuffer = runtime.preferences.clipboardSyncBufferUnlimited
+            ? 0
+            : runtime.preferences.clipboardSyncBufferBytes
 
         DFSection("剪贴板历史", icon: .clipboard,
                   footer: "保存时间与容量上限同时生效：超出时间或容量上限时，优先清理最久未使用的记录；收藏与列表不受影响。") {
@@ -279,11 +298,24 @@ struct SettingsPageView: View {
             }
             DFDivider()
             DFSettingRow(title: "自动同步缓冲区",
-                         detail: "跨设备同步保留期最多占用的空间，超出时优先释放较旧的同步保留。") {
+                         detail: runtime.preferences.clipboardSyncBufferUnlimited
+                            ? "不限制跨设备同步保留期占用的空间，仅受同步过期时间与磁盘可用空间限制。"
+                            : "跨设备同步保留期最多占用的空间，超出时优先释放较旧的同步保留。") {
                 Picker("自动同步缓冲区", selection: Binding(
-                    get: { runtime.preferences.clipboardSyncBufferBytes },
+                    get: {
+                        runtime.preferences.clipboardSyncBufferUnlimited
+                            ? 0
+                            : runtime.preferences.clipboardSyncBufferBytes
+                    },
                     set: { value in
-                        runtime.updatePreferences { $0.clipboardSyncBufferBytes = value }
+                        runtime.updatePreferences { prefs in
+                            if value == 0 {
+                                prefs.clipboardSyncBufferUnlimited = true
+                            } else {
+                                prefs.clipboardSyncBufferUnlimited = false
+                                prefs.clipboardSyncBufferBytes = value
+                            }
+                        }
                     }
                 )) {
                     ForEach(Self.syncBufferOptions, id: \.self) { bytes in
@@ -340,6 +372,9 @@ struct SettingsPageView: View {
     }
 
     private static func byteSizeLabel(_ bytes: Int) -> String {
+        if bytes == 0 {
+            return "不限"
+        }
         if bytes >= 1_073_741_824, bytes % 1_073_741_824 == 0 {
             return "\(bytes / 1_073_741_824) GB"
         }

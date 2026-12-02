@@ -24,6 +24,7 @@ public struct HistoryLimits: Sendable {
     /// Maximum logical bytes kept protected by unexpired auto-sync offers.
     /// Older offers beyond this ring are withdrawn (local history stays intact).
     public let syncBufferBytes: Int
+    public let unlimitedSyncBuffer: Bool
     /// Physical ceiling for this history directory, including SQLite/WAL/FTS,
     /// OCR/catalog metadata and staging files.
     public let disk: HistoryDiskBudget
@@ -33,6 +34,7 @@ public struct HistoryLimits: Sendable {
         bytes: Int = HistoryDiskBudget.defaultPayloadBytes,
         unlimitedBytes: Bool = false,
         syncBufferBytes: Int = HistoryLimits.defaultSyncBufferBytes,
+        unlimitedSyncBuffer: Bool = false,
         collections: HistoryCollectionLimits = .standard,
         disk: HistoryDiskBudget? = nil
     ) throws {
@@ -44,6 +46,7 @@ public struct HistoryLimits: Sendable {
         self.bytes = bytes
         self.unlimitedBytes = unlimitedBytes || resolved.isUnlimited
         self.syncBufferBytes = syncBufferBytes
+        self.unlimitedSyncBuffer = unlimitedSyncBuffer
         self.collections = collections
         self.disk = resolved
     }
@@ -256,10 +259,12 @@ public actor ClipboardHistoryStore {
             // again. Wall-clock jumps cannot expire an already promised object.
             deadlines[id] = now.uptimeMilliseconds + UInt64(retention)
         }
-        try Self.enforceSyncBufferLimit(
-            db: db, limitBytes: limits.syncBufferBytes, deadlines: deadlines,
-            activeOfferIDs: [], excludingHistoryID: nil, now: now.uptimeMilliseconds
-        )
+        if !limits.unlimitedSyncBuffer {
+            try Self.enforceSyncBufferLimit(
+                db: db, limitBytes: limits.syncBufferBytes, deadlines: deadlines,
+                activeOfferIDs: [], excludingHistoryID: nil, now: now.uptimeMilliseconds
+            )
+        }
         let liveOffers = Set(try db.rows("SELECT id FROM offers WHERE withdrawn=0").compactMap { $0["id"]?.text.flatMap(UUID.init(uuidString:)) })
         deadlines = deadlines.filter { liveOffers.contains($0.key) }
         guard try db.rows("PRAGMA quick_check").first?.values.first?.text == "ok" else { throw HistoryError.integrityFailure }
@@ -1518,7 +1523,8 @@ public actor ClipboardHistoryStore {
 
     @discardableResult
     private func enforceSyncBufferLimit(excluding incoming: String?, now: UInt64) throws -> Bool {
-        try Self.enforceSyncBufferLimit(
+        if limits.unlimitedSyncBuffer { return false }
+        return try Self.enforceSyncBufferLimit(
             db: db, limitBytes: limits.syncBufferBytes, deadlines: deadlines,
             activeOfferIDs: activeOfferIDs, excludingHistoryID: incoming, now: now
         )

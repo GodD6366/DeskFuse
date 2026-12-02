@@ -144,7 +144,8 @@ final class AppRuntime: ObservableObject {
                     entries: loaded.historyEntries,
                     bytes: loaded.historyPayloadBytes,
                     unlimitedBytes: loaded.historyUnlimitedCapacity,
-                    syncBufferBytes: loaded.clipboardSyncBufferBytes
+                    syncBufferBytes: loaded.clipboardSyncBufferBytes,
+                    unlimitedSyncBuffer: loaded.clipboardSyncBufferUnlimited
                 )
                 let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral, limits: limits)
                 session = opened
@@ -398,6 +399,7 @@ final class AppRuntime: ObservableObject {
             || previous.historyPayloadBytes != current.historyPayloadBytes
             || previous.historyUnlimitedCapacity != current.historyUnlimitedCapacity
             || previous.clipboardSyncBufferBytes != current.clipboardSyncBufferBytes
+            || previous.clipboardSyncBufferUnlimited != current.clipboardSyncBufferUnlimited
         let retentionChanged = previous.historyRetentionDays != current.historyRetentionDays
         if (limitsChanged || retentionChanged), let session {
             Task { @MainActor [weak self] in
@@ -408,7 +410,8 @@ final class AppRuntime: ObservableObject {
                             entries: current.historyEntries,
                             bytes: current.historyPayloadBytes,
                             unlimitedBytes: current.historyUnlimitedCapacity,
-                            syncBufferBytes: current.clipboardSyncBufferBytes
+                            syncBufferBytes: current.clipboardSyncBufferBytes,
+                            unlimitedSyncBuffer: current.clipboardSyncBufferUnlimited
                         )
                         try await session.updateLimits(updated)
                     }

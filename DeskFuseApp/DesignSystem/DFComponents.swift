@@ -741,15 +741,22 @@ struct DFSegmented<Value: Hashable>: View {
                         .font(DFType.caption.weight(.medium))
                         .lineLimit(1)
                         .padding(.horizontal, DFSpace.s + 2)
-                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .frame(maxWidth: .infinity, minHeight: 28)
                         .foregroundStyle(selection == option.value ? Color.primary : Color.secondary)
                         .background {
                             if selection == option.value {
                                 RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                    .fill(DFPalette.surface(scheme))
+                                    .fill(DFPalette.elevated(scheme))
+                                    .overlay {
+                                        if scheme == .dark {
+                                            RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                                                .strokeBorder(DFPalette.line(scheme).opacity(0.55), lineWidth: DFMetrics.hairline)
+                                        }
+                                    }
                                     .shadow(color: DFShadow.rowColor, radius: 1.5, y: 1)
                             }
                         }
+                        .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selection == option.value ? .isSelected : [])
@@ -884,10 +891,14 @@ struct DFSearchField: View {
                     .dfSecondaryText()
                     .opacity(0.65)
             } else if !text.isEmpty {
-                Button { text = "" } label: { DFIcon(.xCircle, size: 13) }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(DFPalette.secondaryText(scheme))
-                    .accessibilityLabel("清除搜索")
+                Button { text = "" } label: {
+                    DFIcon(.xCircle, size: 13)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+                .accessibilityLabel("清除搜索")
             }
         }
         .padding(.horizontal, DFSpace.m)
@@ -939,10 +950,11 @@ struct DFKeyboardHint: View {
 struct DFHoverCard: ViewModifier {
     var active = false
     @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         content
-            .background(DFPalette.surface(.light), in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
+            .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
                     .strokeBorder(active ? DFPalette.accent.opacity(0.8) : DFPalette.border,

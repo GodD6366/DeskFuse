@@ -30,6 +30,7 @@ final class AudioComponentsModel: ObservableObject {
     nonisolated private static let installedPlistPath = "/Library/LaunchDaemons/com.deskfuse.v2.audio.broker.plist"
     nonisolated private static let installedDriverPath = "/Library/Audio/Plug-Ins/HAL/DeskFuseV2AudioDriver.driver"
     nonisolated private static let installedDriverBinaryPath = "/Library/Audio/Plug-Ins/HAL/DeskFuseV2AudioDriver.driver/Contents/MacOS/DeskFuseV2AudioDriver"
+    nonisolated private static let installedMetadataPath = "/Library/Application Support/DeskFuseV2Audio/installed.build.json"
     nonisolated private static let driverInfoPath = "Contents/Info.plist"
     nonisolated private static let journalPath = "/Library/Application Support/DeskFuseV2Audio/journal.json"
 
@@ -208,6 +209,7 @@ final class AudioComponentsModel: ObservableObject {
         var bundledPlist: URL?
         var bundledDriverBinary: URL?
         var bundledDriverInfo: URL?
+        var bundledMeta: NativeAudioBuildMetadata?
 
         if let toolsURL {
             let script = toolsURL.appendingPathComponent("manage-v2-audio.sh")
@@ -232,7 +234,8 @@ final class AudioComponentsModel: ObservableObject {
                 bundledPlist = plist
                 bundledDriverBinary = driverBin
                 bundledDriverInfo = driverInfo
-                let requirement = readAppRequirement(from: meta)
+                bundledMeta = NativeAudioBuildMetadata.load(from: meta)
+                let requirement = bundledMeta?.appRequirement
                 if let requirement, !requirement.isEmpty {
                     if matchesApp(bundleURL: bundleURL, requirement: requirement) {
                         canInstall = true
@@ -258,14 +261,30 @@ final class AudioComponentsModel: ObservableObject {
             state = .notInstalled
         } else if hasBroker && hasPlist && hasDriver {
             if let bundledBroker, let bundledPlist, let bundledDriverBinary, let bundledDriverInfo {
-                let brokerMatches = sameContents(URL(fileURLWithPath: installedBrokerPath), bundledBroker)
-                let plistMatches = sameContents(URL(fileURLWithPath: installedPlistPath), bundledPlist)
-                let driverMatches = sameContents(URL(fileURLWithPath: installedDriverBinaryPath), bundledDriverBinary)
-                    && sameContents(installedInfo, bundledDriverInfo)
-                if brokerMatches && plistMatches && driverMatches {
+                let installedBrokerURL = URL(fileURLWithPath: installedBrokerPath)
+                let installedDriverURL = URL(fileURLWithPath: installedDriverPath)
+                let installedMeta = NativeAudioBuildMetadata.load(from: URL(fileURLWithPath: installedMetadataPath))
+                let signaturesValid = hasValidCodeSignature(at: installedBrokerURL, nested: false)
+                    && hasValidCodeSignature(at: installedDriverURL, nested: true)
+                let match = NativeAudioComponentVersion.evaluate(
+                    installedBrokerSHA256: NativeAudioComponentVersion.sha256Hex(of: installedBrokerURL),
+                    bundledBrokerSHA256: NativeAudioComponentVersion.sha256Hex(of: bundledBroker),
+                    installedPlistMatches: sameContents(URL(fileURLWithPath: installedPlistPath), bundledPlist),
+                    installedDriverBinarySHA256: NativeAudioComponentVersion.sha256Hex(of: URL(fileURLWithPath: installedDriverBinaryPath)),
+                    bundledDriverBinarySHA256: NativeAudioComponentVersion.sha256Hex(of: bundledDriverBinary),
+                    installedDriverInfoMatches: sameContents(installedInfo, bundledDriverInfo),
+                    installedMetadata: installedMeta,
+                    bundledMetadata: bundledMeta,
+                    installedCodeSignaturesValid: signaturesValid
+                )
+                switch match {
+                case .exactBytes:
                     state = currentState
                     lines.append("版本校验：系统已安装组件与当前应用版本一致")
-                } else {
+                case .contentFingerprint:
+                    state = currentState
+                    lines.append("版本校验：系统已安装组件与当前应用内容指纹一致（跳过因重签名导致的误报）")
+                case let .upgradeAvailable(brokerMatches, plistMatches, driverMatches):
                     state = .upgradeAvailable
                     lines.append("版本校验：检测到随包组件有更新（broker=\(brokerMatches), plist=\(plistMatches), driver=\(driverMatches)）")
                 }
@@ -287,12 +306,14 @@ final class AudioComponentsModel: ObservableObject {
         )
     }
 
-    nonisolated private static func readAppRequirement(from metaURL: URL) -> String? {
-        guard let data = try? Data(contentsOf: metaURL),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+    nonisolated private static func hasValidCodeSignature(at url: URL, nested: Bool) -> Bool {
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+              let code else {
+            return false
         }
-        return json["app_requirement"] as? String
+        let flags: SecCSFlags = nested ? SecCSFlags(rawValue: kSecCSCheckNestedCode) : []
+        return SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess
     }
 
     nonisolated private static func declaresReaderService(at url: URL) -> Bool {
