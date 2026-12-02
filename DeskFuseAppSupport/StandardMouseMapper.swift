@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import DeskFuseCore
 import Foundation
@@ -16,9 +17,27 @@ public final class StandardMouseMapper {
     private var source: CFRunLoopSource?
     private var held: [UInt8: Press] = [:]
     private var sink: MacCGEventSink?
+    private let foregroundBundleID: @MainActor () -> String?
     public var isActive: Bool { profile != nil && (tap.map(CGEvent.tapIsEnabled(tap:)) ?? false) }
 
-    public init() {}
+    public init(foregroundBundleID: (@MainActor () -> String?)? = nil) {
+        self.foregroundBundleID = foregroundBundleID ?? {
+            NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        }
+    }
+
+    public static func resolvedAction(
+        controlID: UInt16,
+        in profile: MouseProfile,
+        bundleID: String?
+    ) -> MouseActionIntent? {
+        if let bundleID,
+           let app = profile.applications.first(where: { $0.bundleID == bundleID }),
+           let mapping = app.controls.first(where: { $0.controlID == controlID }) {
+            return mapping.action
+        }
+        return profile.global.first(where: { $0.controlID == controlID })?.action
+    }
 
     public func update(profile: MouseProfile?, enabled: Bool, environment: MacInputEnvironment) {
         if !environment.canCapture || !environment.canPost {
@@ -80,7 +99,9 @@ public final class StandardMouseMapper {
         if phase == .down {
             held.removeValue(forKey: button)
             guard button != 0 || !event.flags.contains(.maskAlternate),
-                  let action = profile?.global.first(where: { $0.controlID == controlID })?.action else { return true }
+                  let profile,
+                  let action = Self.resolvedAction(controlID: controlID, in: profile, bundleID: foregroundBundleID())
+            else { return true }
             switch action {
             case let .mouseButton(target): held[button] = .replace(target)
             case .none: held[button] = .suppress

@@ -20,6 +20,28 @@ public enum MousePhotoModel: String, CaseIterable, Sendable {
 
     public enum Angle: String, CaseIterable, Sendable { case top, side }
 
+    public enum CanvasMode: String, CaseIterable, Hashable, Sendable {
+        case side, top, layout
+
+        public var title: String {
+            switch self {
+            case .side: "侧面"
+            case .top: "顶部"
+            case .layout: "按钮布局"
+            }
+        }
+    }
+
+    public static let schematicSize = CGSize(width: 260, height: 420)
+
+    public static func availableModes(for model: MousePhotoModel?) -> [CanvasMode] {
+        model == nil ? [.layout] : [.side, .top, .layout]
+    }
+
+    public static func defaultMode(for model: MousePhotoModel?) -> CanvasMode {
+        model == nil ? .layout : .top
+    }
+
     public enum MappingState: Equatable, Sendable {
         case original, active, disabled, waitingForInputAccess, hardwareUnavailable
 
@@ -121,6 +143,45 @@ public enum MousePhotoModel: String, CaseIterable, Sendable {
                 pin([standard[4]], 630, 515, left: true),
                 pin([.init(213, "拇指键 · G6")], 540, 620, left: true),
                 pin([standard[3]], 840, 480, left: false),
+            ]
+        }
+    }
+
+    /// Unified top-down schematic layout showing every control at once,
+    /// used both for the "按钮布局" view on recognized mice and as the
+    /// primary visual canvas for generic or disconnected mice.
+    public static func schematicPins(for model: MousePhotoModel?) -> [Pin] {
+        let standard = Self.standardControls
+        switch model {
+        case .none:
+            return [
+                Pin([standard[0]], 0.27, 0.165, left: true),
+                Pin([standard[4]], 0.125, 0.455, left: true),
+                Pin([standard[3]], 0.115, 0.585, left: true),
+                Pin([standard[1]], 0.73, 0.165, left: false),
+                Pin([standard[2]], 0.50, 0.255, left: false),
+            ]
+        case .mxMaster3, .mxMaster4:
+            return [
+                Pin([standard[0]], 0.27, 0.155, left: true),
+                Pin([standard[4]], 0.125, 0.445, left: true),
+                Pin([standard[3]], 0.115, 0.565, left: true),
+                Pin([.init(0xC3, "拇指手势键")], 0.105, 0.695, left: true),
+                Pin([standard[1]], 0.73, 0.155, left: false),
+                Pin([standard[2]], 0.50, 0.245, left: false),
+                Pin([.init(0xC4, "滚轮模式切换键")], 0.50, 0.37, left: false),
+            ]
+        case .g502Lightspeed:
+            return [
+                Pin([standard[0]], 0.27, 0.145, left: true),
+                Pin([.init(215, "DPI + · G8")], 0.17, 0.265, left: true),
+                Pin([.init(214, "DPI − · G7")], 0.155, 0.38, left: true),
+                Pin([standard[4]], 0.13, 0.495, left: true),
+                Pin([standard[3]], 0.115, 0.615, left: true),
+                Pin([.init(213, "拇指键 · G6")], 0.105, 0.74, left: true),
+                Pin([standard[1]], 0.73, 0.145, left: false),
+                Pin([standard[2], .init(217, "滚轮左拨"), .init(218, "滚轮右拨")], 0.50, 0.245, left: false),
+                Pin([.init(216, "顶部 G9")], 0.50, 0.39, left: false),
             ]
         }
     }

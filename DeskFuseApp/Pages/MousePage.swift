@@ -2,18 +2,33 @@ import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MousePageView: View {
     let openPermissions: () -> Void
     @ObservedObject private var profiles: MouseProfilesModel
     @ObservedObject private var hardware: MouseHardwareModel
     @ObservedObject private var inventory: MouseDeviceInventory
+    @StateObject private var live = MouseHardwareLiveController()
+
     @State private var deviceID: String?
-    @State private var angle: MousePhotoModel.Angle = .top
+    @State private var canvasMode: MousePhotoModel.CanvasMode = .layout
+    @State private var selectedAppBundleID: String?
     @State private var saving = false
     @State private var recording: MousePhotoModel.Control?
     @State private var primaryEdit: MouseActionIntent?
+    @State private var appPickerPresented = false
+    @State private var activeDockPopover: DockPopover?
+    @State private var ioMessage: String?
+    @State private var hoveredDockItem: DockPopover?
     @Environment(\.colorScheme) private var scheme
+
+    private enum DockPopover: Hashable {
+        case feel
+        case smartShift
+        case deviceInfo
+        case sync
+    }
 
     init(model: DevicesModel, openPermissions: @escaping () -> Void = {}) {
         self.openPermissions = openPermissions
@@ -22,228 +37,806 @@ struct MousePageView: View {
         _inventory = ObservedObject(wrappedValue: model.mouseHardware.inventory)
     }
 
-    private var mouse: MouseDeviceOption? { inventory.options.first { $0.id == deviceID } ?? inventory.options.first }
-    private var editable: Bool { profiles.loaded && !profiles.busy && !saving }
+    private var mouse: MouseDeviceOption? {
+        inventory.options.first { $0.id == deviceID } ?? inventory.options.first
+    }
+
+    private var availableModes: [MousePhotoModel.CanvasMode] {
+        MousePhotoModel.availableModes(for: mouse?.model)
+    }
+
+    private var effectiveMode: MousePhotoModel.CanvasMode {
+        availableModes.contains(canvasMode) ? canvasMode : MousePhotoModel.defaultMode(for: mouse?.model)
+    }
+
+    private var editable: Bool {
+        profiles.loaded && !profiles.busy && !saving
+    }
+
     private var acceptsMXButtons: Bool {
         mouse?.model == .mxMaster3 && mouse?.address != nil
     }
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DFSpace.l) {
-                header
-                HStack {
-                    Toggle("启用鼠标按键改键", isOn: Binding(get: { profiles.standardEnabled }, set: { value in
-                        profiles.setStandardEnabled(value)
-                        hardware.refreshMXRemap()
-                    }))
-                        .disabled(!profiles.loaded)
-                    Spacer()
-                    if profiles.standardEnabled, !profiles.standardActive {
-                        Button("检查输入权限", action: openPermissions)
-                    }
-                }
-                if mouse?.model == .mxMaster3 || hardware.mxRecoveryManifest != nil {
-                    mxRemapStatus
-                }
-                if let address = mouse?.address, mouse?.model != .g502Lightspeed {
-                    MouseWheelControl(address: address, manager: hardware.manager).id(address)
-                } else if mouse?.model == .g502Lightspeed {
-                    Text("G502 的滚轮模式由鼠标顶部的机械键切换。")
-                        .font(DFType.caption).dfSecondaryText()
-                }
-                if let error = profiles.error {
-                    DFNotice(tone: .warning, title: "鼠标配置未保存", message: error)
-                    Button("重新读取配置") { Task { await profiles.refresh() } }
-                }
-                if let model = mouse?.model {
-                    MousePhotoEditor(model: model, angle: angle, title: actionTitle,
-                                     state: mappingState, editor: photoEditor)
-                } else {
-                    standardEditor
-                }
-            }
-            .frame(maxWidth: 1040, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.l)
-            .padding(.bottom, DFMetrics.pageBottomInset)
+    private var configuredApplications: [MouseApplicationMapping] {
+        profiles.selected?.applications ?? []
+    }
+
+    private var activeAppInfo: MouseAppResolver.AppChoice? {
+        guard let bundleID = selectedAppBundleID else { return nil }
+        return MouseAppResolver.displayInfo(for: bundleID)
+    }
+
+    private var currentScopeMappingCount: Int {
+        if let bundleID = selectedAppBundleID {
+            return configuredApplications.first { $0.bundleID == bundleID }?.controls.count ?? 0
         }
-        .scrollIndicators(.never)
-        .background(DFPalette.canvas(scheme))
+        return profiles.selected?.global.count ?? 0
+    }
+
+    var body: some View {
+        ZStack {
+            stageBackground
+
+            VStack(spacing: 0) {
+                DFDivider()
+                topOverlayBar
+                    .padding(.horizontal, DFMetrics.pageInset)
+                    .padding(.top, DFSpace.m)
+                    .padding(.bottom, DFSpace.xs)
+
+                if let banner = activeStatusBanner {
+                    banner
+                        .padding(.horizontal, DFMetrics.pageInset)
+                        .padding(.bottom, DFSpace.xs)
+                        .transition(.opacity)
+                }
+
+                MouseStageCanvas(
+                    model: mouse?.model,
+                    mode: effectiveMode,
+                    title: actionTitle,
+                    state: mappingState,
+                    isInheritedFromGlobal: isInheritedFromGlobal,
+                    liveDPI: live.dpiSetting.map { Int($0.dpi) },
+                    liveWheelMode: live.smartShift?.wheelMode,
+                    actionEditor: { controls, dismiss in
+                        MouseActionPickerPopover(
+                            controls: controls,
+                            scopeName: activeAppInfo?.name,
+                            directMapping: directMapping,
+                            globalMapping: globalMapping,
+                            state: mappingState,
+                            requiresGlobalMXFirst: requiresGlobalMXFirst,
+                            enabled: editable,
+                            save: { control, action in
+                                dismiss()
+                                save(control, action: action)
+                            },
+                            record: { control in
+                                dismiss()
+                                recording = control
+                            },
+                            switchToGlobal: {
+                                dismiss()
+                                withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
+                            }
+                        )
+                    },
+                    dpiEditor: { _ in
+                        if let address = mouse?.address {
+                            MouseFeelPopover(
+                                address: address,
+                                model: mouse?.model,
+                                live: live,
+                                manager: hardware.manager
+                            )
+                        }
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                bottomFloatingDock
+                    .padding(.horizontal, DFMetrics.pageInset)
+                    .padding(.bottom, DFSpace.l)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task { hardware.startBackground() }
         .task { if !profiles.loaded { await profiles.refresh() } }
-        .onChange(of: mouse?.id) { _, _ in angle = .top }
-        .onChange(of: mouse?.model) { _, _ in angle = .top }
-        .alert("修改左键？", isPresented: Binding(get: { primaryEdit != nil }, set: { if !$0 { primaryEdit = nil } }), presenting: primaryEdit) { action in
+        .task(id: mouse?.address) {
+            await live.observe(address: mouse?.address, model: mouse?.model, hardware: hardware)
+        }
+        .onAppear {
+            canvasMode = MousePhotoModel.defaultMode(for: mouse?.model)
+        }
+        .onChange(of: mouse?.id) { _, _ in
+            canvasMode = MousePhotoModel.defaultMode(for: mouse?.model)
+            activeDockPopover = nil
+        }
+        .onChange(of: mouse?.model) { _, next in
+            if !MousePhotoModel.availableModes(for: next).contains(canvasMode) {
+                canvasMode = MousePhotoModel.defaultMode(for: next)
+            }
+        }
+        .onChange(of: configuredApplications.map(\.bundleID)) { _, ids in
+            if let current = selectedAppBundleID, !ids.contains(current) {
+                selectedAppBundleID = nil
+            }
+        }
+        .alert(
+            "修改左键？",
+            isPresented: Binding(get: { primaryEdit != nil }, set: { if !$0 { primaryEdit = nil } }),
+            presenting: primaryEdit
+        ) { action in
             Button("确认修改") { commit(MousePhotoModel.standardControls[0], action: action) }
             Button("取消", role: .cancel) {}
         } message: { _ in
             Text("启用映射后，左键将执行新动作。按住 ⌥ 再点左键，仍可正常点击。")
         }
         .sheet(item: $recording) { control in
-            MouseShortcutRecording(control: control) { intent in
-                recording = nil
-                save(control, action: intent)
-            } cancel: {
-                recording = nil
-            }
+            MouseShortcutRecordingSheet(
+                control: control,
+                scopeName: activeAppInfo?.name,
+                record: { intent in
+                    recording = nil
+                    save(control, action: intent)
+                },
+                cancel: {
+                    recording = nil
+                }
+            )
         }
     }
 
-    private var header: some View {
+    // MARK: - Stage Background
+
+    private var stageBackground: some View {
+        ZStack {
+            (scheme == .dark ? DFPalette.canvas(scheme) : DFPalette.surface(scheme))
+            DFDotGrid()
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Top Overlay Bar (Device Identity + Master Toggle + App Scope Switcher)
+
+    private var topOverlayBar: some View {
         HStack(spacing: DFSpace.m) {
-            DFIcon(.mouse, size: 23).foregroundStyle(DFPalette.accent)
-                .frame(width: 40, height: 40)
-                .background(DFPalette.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: DFRadius.control))
-            VStack(alignment: .leading, spacing: DFSpace.xxs) {
-                if inventory.options.count > 1 {
-                    Picker("已连接的鼠标", selection: Binding(get: { mouse?.id }, set: { deviceID = $0 })) {
-                        ForEach(inventory.options) { option in Text(option.name).tag(Optional(option.id)) }
-                    }
-                    .labelsHidden()
-                    .accessibilityLabel("已连接的鼠标")
-                    .frame(maxWidth: 240, alignment: .leading)
-                } else {
-                    Text(mouse?.name ?? "通用鼠标").font(DFType.bodyMedium)
-                }
-                Text(mouse == nil ? "未检测到外接鼠标 · 仍可编辑标准按键" : "已连接 · 点击按键或卡片选择动作")
-                    .font(DFType.caption).dfSecondaryText()
-            }
+            deviceIdentityCluster
             Spacer(minLength: DFSpace.s)
-            if saving {
-                ProgressView().controlSize(.small).accessibilityLabel("正在保存")
-            } else if profiles.selectionAcknowledged {
-                DFBadge(text: "配置已同步", tone: .neutral)
-            }
-            if mouse?.model != nil {
-                DFSegmented(options: [(.top, "俯视图"), (.side, "侧视图")], selection: $angle)
-                    .frame(width: 132)
-            }
-        }
-    }
-
-    private var mxRemapStatus: some View {
-        VStack(alignment: .leading, spacing: DFSpace.xs) {
             HStack(spacing: DFSpace.s) {
-                if hardware.mxRemapActive {
-                    DFStatusPill(text: "实体键改键已启用", tone: .success)
-                    if hardware.mxRemapPressCount > 0 {
-                        Text("已向系统提交 \(hardware.mxRemapPressCount) 次实体键动作")
-                            .font(DFType.caption).dfSecondaryText()
+                remapMasterToggle
+                appScopeCluster
+                overflowMenuButton
+            }
+        }
+        .frame(minHeight: 36)
+    }
+
+    private var deviceIdentityCluster: some View {
+        HStack(spacing: DFSpace.s) {
+            if inventory.options.count > 1 {
+                Menu {
+                    ForEach(inventory.options) { option in
+                        Button {
+                            deviceID = option.id
+                        } label: {
+                            if option.id == mouse?.id {
+                                Label(option.name, systemImage: "checkmark")
+                            } else {
+                                Text(option.name)
+                            }
+                        }
                     }
-                } else if hardware.mxRecoveryManifest != nil {
-                    Button("重试恢复原有功能", action: hardware.recoverMXRemap)
-                        .disabled(hardware.busy || hardware.helperRunning)
-                } else if !MacInputEnvironment.cached().canPost {
-                    Button("检查输入权限", action: openPermissions)
+                } label: {
+                    HStack(spacing: DFSpace.xs + 2) {
+                        DFIcon(.mouse, size: 15)
+                            .foregroundStyle(DFPalette.accent)
+                        Text(mouse?.name ?? "通用鼠标")
+                            .font(DFType.bodyMedium.weight(.semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                        DFIcon(.chevronDown, size: 12)
+                            .dfSecondaryText()
+                    }
+                    .padding(.horizontal, DFSpace.s + 2)
+                    .frame(height: 30)
+                    .background(
+                        DFPalette.control(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
                 }
-                Spacer()
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("切换鼠标设备")
+            } else {
+                HStack(spacing: DFSpace.xs + 2) {
+                    DFIcon(.mouse, size: 15)
+                        .foregroundStyle(mouse == nil ? DFPalette.secondaryText(scheme) : DFPalette.accent)
+                    Text(mouse?.name ?? "通用鼠标")
+                        .font(DFType.bodyMedium.weight(.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                }
             }
-            if let error = hardware.mxRemapError {
-                Text(error).font(DFType.caption).foregroundStyle(DFPalette.warning)
-            } else if let notice = hardware.mxRemapNotice, notice != "实体键改键已启用。" {
-                Text(notice).font(DFType.caption).dfSecondaryText()
-            } else if acceptsMXButtons {
-                Text(profiles.standardEnabled
-                     ? "为滚轮模式键或拇指手势键选择动作。跨屏控制时暂时恢复原有功能。"
-                     : "选择动作后，打开上方“启用鼠标按键改键”即可生效。")
-                    .font(DFType.caption).dfSecondaryText()
-            } else if mouse?.model == .mxMaster3 {
-                Text("已识别鼠标，暂时读不到实体按键。")
-                    .font(DFType.caption).dfSecondaryText()
+
+            Circle()
+                .fill(deviceStatusTone.color)
+                .frame(width: 6, height: 6)
+
+            Text(deviceStatusLabel)
+                .font(DFType.caption)
+                .dfSecondaryText()
+                .lineLimit(1)
+
+            if saving {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel("正在保存")
             }
         }
     }
 
-    private var standardEditor: some View {
-        VStack(spacing: 0) {
-            ForEach(MousePhotoModel.standardControls) { control in
-                HStack {
-                    Text(control.title).font(DFType.bodyMedium)
-                    Spacer()
-                    Menu { choices(control) } label: { Text(actionTitle(control)) }
-                        .tint(mappingState(control).reflectsAppliedMapping ? DFPalette.accent : .primary)
-                        .fixedSize()
-                        .accessibilityLabel(control.title)
-                        .accessibilityValue(actionTitle(control))
-                }
-                .padding(.vertical, DFSpace.s)
-                .frame(minHeight: 44)
-                if control != MousePhotoModel.standardControls.last { DFDivider() }
-            }
-        }
-        .padding(.horizontal, DFMetrics.cardPadding)
-        .dfCard()
+    private var deviceStatusTone: DFTone {
+        if hardware.mxRecoveryManifest != nil || hardware.mxRemapError != nil { return .warning }
+        if mouse == nil { return .neutral }
+        if hardware.mxRemapActive || (profiles.standardEnabled && profiles.standardActive) { return .success }
+        return .neutral
     }
 
-    private func mapping(_ control: MousePhotoModel.Control) -> MouseActionIntent? {
+    private var deviceStatusLabel: String {
+        if mouse == nil {
+            return "未检测到外接鼠标 · 可编辑标准按键"
+        }
+        if hardware.mxRemapActive {
+            return "已连接 · 实体键已接管"
+        }
+        return "已连接"
+    }
+
+    private var remapMasterToggle: some View {
+        HStack(spacing: DFSpace.s) {
+            Text("按键改键")
+                .font(DFType.detail)
+                .foregroundStyle(profiles.standardEnabled ? Color.primary : DFPalette.secondaryText(scheme))
+            Toggle("", isOn: Binding(
+                get: { profiles.standardEnabled },
+                set: { value in
+                    profiles.setStandardEnabled(value)
+                    hardware.refreshMXRemap()
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!profiles.loaded)
+            .accessibilityLabel("启用鼠标按键改键")
+        }
+        .padding(.horizontal, DFSpace.m - 2)
+        .frame(height: 30)
+        .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                .strokeBorder(DFPalette.line(scheme).opacity(0.75), lineWidth: DFMetrics.hairline)
+        }
+    }
+
+    private var appScopeCluster: some View {
+        HStack(spacing: DFSpace.xs) {
+            Menu {
+                Button {
+                    withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
+                } label: {
+                    let count = profiles.selected?.global.count ?? 0
+                    let label = count > 0 ? "所有 App（\(count) 项）" : "所有 App"
+                    if selectedAppBundleID == nil {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+
+                if !configuredApplications.isEmpty {
+                    Divider()
+                    ForEach(configuredApplications, id: \.bundleID) { app in
+                        let info = MouseAppResolver.displayInfo(for: app.bundleID)
+                        let label = app.controls.isEmpty ? info.name : "\(info.name)（\(app.controls.count) 项）"
+                        Button {
+                            withMotion(DFMotion.snappy) { selectedAppBundleID = app.bundleID }
+                        } label: {
+                            if selectedAppBundleID == app.bundleID {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+
+                if let bundleID = selectedAppBundleID, let info = activeAppInfo {
+                    Divider()
+                    Button("移除「\(info.name)」专属配置", role: .destructive) {
+                        Task { await profiles.removeApplication(bundleID) }
+                        withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
+                    }
+                }
+
+                Divider()
+                Button("添加应用…") {
+                    appPickerPresented = true
+                }
+            } label: {
+                HStack(spacing: DFSpace.xs + 2) {
+                    if let icon = activeAppInfo?.icon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 15, height: 15)
+                    } else {
+                        DFIcon(.grid, size: 13)
+                            .foregroundStyle(selectedAppBundleID == nil ? DFPalette.secondaryText(scheme) : DFPalette.accent)
+                    }
+                    Text(activeAppInfo?.name ?? "所有 App")
+                        .font(DFType.detail.weight(.medium))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    DFIcon(.chevronDown, size: 11)
+                        .dfSecondaryText()
+                }
+                .padding(.horizontal, DFSpace.s + 2)
+                .frame(height: 30)
+                .background(
+                    selectedAppBundleID == nil ? DFPalette.control(scheme) : DFPalette.accentSoft,
+                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .strokeBorder(
+                            selectedAppBundleID == nil
+                                ? DFPalette.line(scheme).opacity(0.65)
+                                : DFPalette.accent.opacity(0.35),
+                            lineWidth: DFMetrics.hairline
+                        )
+                }
+                .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("应用配置范围")
+
+            Button {
+                appPickerPresented.toggle()
+            } label: {
+                DFIcon(.plus, size: 14)
+                    .foregroundStyle(Color.primary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        DFPalette.control(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                            .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(!editable)
+            .accessibilityLabel("添加应用专属配置")
+            .popover(isPresented: $appPickerPresented, arrowEdge: .bottom) {
+                MouseAppPickerPopover(
+                    existingBundleIDs: Set(configuredApplications.map(\.bundleID)),
+                    onSelect: { bundleID in
+                        appPickerPresented = false
+                        addAndSelectApplication(bundleID)
+                    },
+                    onBrowse: {
+                        appPickerPresented = false
+                        browseForApplication()
+                    }
+                )
+            }
+        }
+    }
+
+    private var overflowMenuButton: some View {
+        Menu {
+            Button("重置当前范围按键") {
+                Task {
+                    await profiles.resetScope(bundleID: selectedAppBundleID)
+                    hardware.refreshMXRemap()
+                }
+            }
+            .disabled(!editable || currentScopeMappingCount == 0)
+
+            Button("重新读取配置") {
+                Task { await profiles.refresh() }
+            }
+            .disabled(profiles.busy)
+
+            Divider()
+
+            Button("导出配置…") { exportCurrentProfile() }
+                .disabled(profiles.selected == nil)
+
+            Button("导入配置…") { importProfileFromDisk() }
+                .disabled(!editable)
+
+            Divider()
+
+            Button("检查输入权限", action: openPermissions)
+        } label: {
+            DFIcon(.ellipsis, size: 14)
+                .foregroundStyle(Color.primary)
+                .frame(width: 30, height: 30)
+                .background(
+                    DFPalette.control(scheme),
+                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("更多鼠标选项")
+    }
+
+    // MARK: - Transient Inline Banner (Only when Actionable)
+
+    private var activeStatusBanner: AnyView? {
+        if let error = profiles.error {
+            return AnyView(
+                compactFloatingBanner(
+                    tone: .warning,
+                    text: "鼠标配置未保存：\(error)",
+                    actionTitle: "重新读取",
+                    action: { Task { await profiles.refresh() } }
+                )
+            )
+        }
+        if hardware.mxRecoveryManifest != nil {
+            return AnyView(
+                compactFloatingBanner(
+                    tone: .warning,
+                    text: hardware.mxRemapError ?? "鼠标实体扩展键尚未确认恢复原有功能。",
+                    actionTitle: "重试恢复",
+                    action: { hardware.recoverMXRemap() }
+                )
+            )
+        }
+        if profiles.standardEnabled, !profiles.standardActive {
+            return AnyView(
+                compactFloatingBanner(
+                    tone: .warning,
+                    text: "鼠标改键已打开，需要授予「辅助功能」和「输入监控」权限后生效。",
+                    actionTitle: "检查权限",
+                    action: openPermissions
+                )
+            )
+        }
+        if let error = hardware.mxRemapError {
+            return AnyView(
+                compactFloatingBanner(
+                    tone: .warning,
+                    text: error,
+                    actionTitle: nil,
+                    action: nil
+                )
+            )
+        }
+        if let ioMessage {
+            return AnyView(
+                compactFloatingBanner(
+                    tone: .accent,
+                    text: ioMessage,
+                    actionTitle: "知道了",
+                    action: { self.ioMessage = nil }
+                )
+            )
+        }
+        return nil
+    }
+
+    private func compactFloatingBanner(
+        tone: DFTone,
+        text: String,
+        actionTitle: String?,
+        action: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: DFSpace.s) {
+            Circle()
+                .fill(tone.color)
+                .frame(width: 6.5, height: 6.5)
+            Text(text)
+                .font(DFType.caption)
+                .foregroundStyle(Color.primary)
+                .lineLimit(2)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.df(.secondary, compact: true))
+            }
+        }
+        .padding(.leading, DFSpace.m)
+        .padding(.trailing, actionTitle == nil ? DFSpace.m : DFSpace.xs + 2)
+        .padding(.vertical, DFSpace.xs + 1)
+        .background(DFPalette.surface(scheme), in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(tone.color.opacity(0.32), lineWidth: DFMetrics.hairline)
+        }
+        .shadow(color: DFShadow.color, radius: 6, y: 2)
+    }
+
+    // MARK: - Bottom Floating Capsule Dock (Meso-inspired)
+
+    private var bottomFloatingDock: some View {
+        HStack(spacing: DFSpace.xs) {
+            dockViewSwitcher
+
+            DFVerticalDivider()
+                .frame(height: 18)
+                .padding(.horizontal, DFSpace.xs)
+
+            if let address = mouse?.address,
+               live.supportsFeelControls || mouse?.model == .g502Lightspeed {
+                dockToolButton(.feel, icon: .sliders, title: "手感") {
+                    MouseFeelPopover(
+                        address: address,
+                        model: mouse?.model,
+                        live: live,
+                        manager: hardware.manager
+                    )
+                }
+            }
+
+            if let address = mouse?.address,
+               live.supportsSmartShift,
+               mouse?.model != .g502Lightspeed {
+                dockToolButton(
+                    .smartShift,
+                    icon: .arrowUpDown,
+                    title: "SmartShift",
+                    accentDot: live.smartShift.map { $0.autoDisengage < 255 ? DFPalette.accent : nil } ?? nil
+                ) {
+                    MouseSmartShiftPopover(
+                        address: address,
+                        live: live,
+                        manager: hardware.manager
+                    )
+                }
+            }
+
+            dockToolButton(
+                .deviceInfo,
+                icon: .info,
+                title: "设备信息",
+                accentDot: (!live.driverConflictNames.isEmpty || hardware.mxRecoveryManifest != nil)
+                    ? DFPalette.warning
+                    : nil
+            ) {
+                MouseDeviceInfoPopover(
+                    mouse: mouse,
+                    profiles: profiles,
+                    hardware: hardware,
+                    live: live,
+                    openPermissions: {
+                        activeDockPopover = nil
+                        openPermissions()
+                    }
+                )
+            }
+
+            dockToolButton(
+                .sync,
+                icon: .link,
+                title: "同步",
+                accentDot: profiles.selectionAcknowledged ? DFPalette.success : nil
+            ) {
+                MouseSyncPopover(
+                    profiles: profiles,
+                    onExport: {
+                        activeDockPopover = nil
+                        exportCurrentProfile()
+                    },
+                    onImport: {
+                        activeDockPopover = nil
+                        importProfileFromDisk()
+                    }
+                )
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 44)
+        .background {
+            Capsule()
+                .fill(DFPalette.surface(scheme))
+                .shadow(color: DFShadow.hoverColor, radius: 14, y: 4)
+        }
+        .overlay {
+            Capsule()
+                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+        }
+    }
+
+    private var dockViewSwitcher: some View {
+        HStack(spacing: 2) {
+            ForEach(availableModes, id: \.self) { mode in
+                let selected = effectiveMode == mode
+                let shape = Capsule()
+                Button {
+                    withMotion(DFMotion.snappy) { canvasMode = mode }
+                } label: {
+                    Text(mode.title)
+                        .font(DFType.caption.weight(selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Color.primary : DFPalette.secondaryText(scheme))
+                        .lineLimit(1)
+                        .padding(.horizontal, DFSpace.m)
+                        .frame(height: 30)
+                        .background {
+                            if selected {
+                                shape
+                                    .fill(DFPalette.elevated(scheme))
+                                    .overlay {
+                                        if scheme == .dark {
+                                            shape.strokeBorder(
+                                                DFPalette.line(scheme).opacity(0.6),
+                                                lineWidth: DFMetrics.hairline
+                                            )
+                                        }
+                                    }
+                                    .shadow(color: DFShadow.rowColor, radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(shape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(DFPalette.control(scheme), in: Capsule())
+    }
+
+    private func dockToolButton<PopoverContent: View>(
+        _ item: DockPopover,
+        icon: DFLucideIcon,
+        title: String,
+        accentDot: Color? = nil,
+        @ViewBuilder popover: @escaping () -> PopoverContent
+    ) -> some View {
+        let isOpen = activeDockPopover == item
+        let isHovered = hoveredDockItem == item
+        let shape = Capsule()
+
+        return Button {
+            activeDockPopover = isOpen ? nil : item
+        } label: {
+            HStack(spacing: 5) {
+                ZStack(alignment: .topTrailing) {
+                    DFIcon(icon, size: 13)
+                        .foregroundStyle(isOpen ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                    if let accentDot {
+                        Circle()
+                            .fill(accentDot)
+                            .frame(width: 5, height: 5)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+                Text(title)
+                    .font(DFType.caption.weight(.medium))
+                    .foregroundStyle(isOpen ? Color.primary : Color.primary.opacity(0.88))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up")
+                    .font(DFType.tiny.weight(.semibold))
+                    .foregroundStyle(DFPalette.tertiaryText(scheme))
+                    .rotationEffect(.degrees(isOpen ? 180 : 0))
+            }
+            .padding(.horizontal, DFSpace.s + 3)
+            .frame(height: 32)
+            .background(
+                isOpen
+                    ? DFPalette.accentSoft
+                    : (isHovered ? DFPalette.control(scheme) : Color.clear),
+                in: shape
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hoveredDockItem = inside ? item : (hoveredDockItem == item ? nil : hoveredDockItem)
+        }
+        .popover(
+            isPresented: Binding(
+                get: { activeDockPopover == item },
+                set: { presented in
+                    if !presented, activeDockPopover == item { activeDockPopover = nil }
+                }
+            ),
+            arrowEdge: .top
+        ) {
+            popover()
+        }
+    }
+
+    // MARK: - Mapping State & Resolution
+
+    private func globalMapping(_ control: MousePhotoModel.Control) -> MouseActionIntent? {
         profiles.selected?.global.first { $0.controlID == control.id }?.action
     }
 
+    private func directMapping(_ control: MousePhotoModel.Control) -> MouseActionIntent? {
+        if let bundleID = selectedAppBundleID {
+            return configuredApplications
+                .first { $0.bundleID == bundleID }?
+                .controls
+                .first { $0.controlID == control.id }?
+                .action
+        }
+        return globalMapping(control)
+    }
+
+    private func effectiveMapping(_ control: MousePhotoModel.Control) -> MouseActionIntent? {
+        directMapping(control) ?? (selectedAppBundleID != nil ? globalMapping(control) : nil)
+    }
+
+    private func isInheritedFromGlobal(_ control: MousePhotoModel.Control) -> Bool {
+        selectedAppBundleID != nil && directMapping(control) == nil && globalMapping(control) != nil
+    }
+
+    private func requiresGlobalMXFirst(_ control: MousePhotoModel.Control) -> Bool {
+        selectedAppBundleID != nil
+            && acceptsMXButtons
+            && MXButtonExecution.controls.contains(control.id)
+            && globalMapping(control) == nil
+    }
+
     private func mappingState(_ control: MousePhotoModel.Control) -> MousePhotoModel.MappingState {
+        let configuredAction = effectiveMapping(control)
         if acceptsMXButtons, MXButtonExecution.controls.contains(control.id) {
-            guard let action = mapping(control) else { return .original }
+            guard let action = configuredAction else { return .original }
             guard MXButtonExecution.supports(action) else { return .hardwareUnavailable }
+            guard globalMapping(control) != nil else { return .disabled }
             guard profiles.standardEnabled else { return .disabled }
             let environment = MacInputEnvironment.cached()
             guard environment.canPost, environment.listenAccess else { return .waitingForInputAccess }
             return hardware.mxRemapActive ? .active : .disabled
         }
-        return control.mappingState(configured: mapping(control) != nil, standardEnabled: profiles.standardEnabled,
-                             standardActive: profiles.standardActive)
+        return control.mappingState(
+            configured: configuredAction != nil,
+            standardEnabled: profiles.standardEnabled,
+            standardActive: profiles.standardActive
+        )
     }
 
     private func actionTitle(_ control: MousePhotoModel.Control) -> String {
-        let action = mapping(control).map(MouseActionMenu.title)
+        let direct = directMapping(control)
+        let effective = effectiveMapping(control)
+        let actionName = effective.map(MouseActionCatalog.title)
         switch mappingState(control) {
-        case .original: return "保持原始功能"
-        case .active: return action ?? "保持原始功能"
-        case .disabled: return "\(action ?? "已保存") · 未启用"
-        case .waitingForInputAccess: return "\(action ?? "已保存") · 未生效"
-        case .hardwareUnavailable: return action.map { "\($0) · 未生效" } ?? "暂不支持改键"
-        }
-    }
-
-    private func photoEditor(_ controls: [MousePhotoModel.Control], dismiss: @escaping () -> Void) -> some View {
-        PhotoActionEditor(controls: controls, mapping: mapping, state: mappingState,
-                          enabled: editable) { control, action in
-            dismiss()
-            save(control, action: action)
-        } record: { control in
-            dismiss()
-            recording = control
-        }
-    }
-
-    @ViewBuilder private func choices(_ control: MousePhotoModel.Control) -> some View {
-        if !editable {
-            Text(profiles.loaded ? "正在保存…" : "正在读取配置…")
-        } else {
-            Button { save(control, action: nil) } label: {
-                choiceLabel("保持原始功能", selected: mapping(control) == nil)
+        case .original:
+            return "跟随默认"
+        case .active:
+            if selectedAppBundleID != nil, direct == nil, let actionName {
+                return "跟随默认 · \(actionName)"
             }
-            Button { save(control, action: MouseActionIntent.none) } label: {
-                choiceLabel("停用此按键", selected: mapping(control) == MouseActionIntent.none)
-            }
-            Divider()
-            ForEach(MouseActionMenu.buttons) { choice in choiceButton(choice, control: control) }
-            Divider()
-            ForEach(MouseActionMenu.presets) { choice in choiceButton(choice, control: control) }
-            Divider()
-            Button("录制快捷键…") { recording = control }
+            return actionName ?? "跟随默认"
+        case .disabled:
+            return "\(actionName ?? "已保存") · 未启用"
+        case .waitingForInputAccess:
+            return "\(actionName ?? "已保存") · 待授权"
+        case .hardwareUnavailable:
+            return actionName.map { "\($0) · 未生效" } ?? "暂不支持改键"
         }
     }
 
-    private func choiceButton(_ choice: MouseActionMenu.Choice, control: MousePhotoModel.Control) -> some View {
-        Button { save(control, action: choice.intent) } label: {
-            choiceLabel(choice.title, selected: mapping(control) == choice.intent)
-        }
-    }
-
-    @ViewBuilder private func choiceLabel(_ title: String, selected: Bool) -> some View {
-        if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
-    }
+    // MARK: - Actions & Persistence
 
     private func save(_ control: MousePhotoModel.Control, action: MouseActionIntent?) {
         if control.id == StandardMouseControl.primaryID, let action, action != .mouseButton(0) {
@@ -254,389 +847,74 @@ struct MousePageView: View {
     }
 
     private func commit(_ control: MousePhotoModel.Control, action: MouseActionIntent?) {
-        guard editable, mapping(control) != action, action == nil || mappingState(control).allowsNewMapping else { return }
+        guard editable, directMapping(control) != action,
+              action == nil || mappingState(control).allowsNewMapping else { return }
+        let targetScope = selectedAppBundleID
         saving = true
         Task {
             defer { saving = false }
-            await profiles.setButton(control.id, action: action)
+            await profiles.setButton(control.id, action: action, bundleID: targetScope)
             hardware.refreshMXRemap()
         }
     }
-}
 
-private struct MouseWheelControl: View {
-    let address: MouseDeviceOption.Address
-    let manager: HIDPPManager
-    @State private var mode: HIDPPWheelMode?
-    @State private var applyError: String?
-    @State private var writing = false
-    @State private var revision = 0
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.xs) {
-            if let mode {
-                HStack(spacing: DFSpace.s) {
-                    Text("滚轮模式").font(DFType.bodyMedium)
-                    DFSegmented(options: [(.freeSpin, "自由滚动"), (.ratchet, "棘轮")],
-                                selection: Binding(get: { mode }, set: setMode))
-                        .frame(width: 155)
-                        .disabled(writing)
-                    if writing { ProgressView().controlSize(.small).accessibilityLabel("正在更改滚轮模式") }
-                }
-            }
-            if let applyError {
-                Text(applyError).font(DFType.caption).foregroundStyle(DFPalette.warning)
-            }
-        }
-        .task {
-            while !Task.isCancelled {
-                let expected = revision
-                if !writing {
-                    do {
-                        let readback = try await manager.mouseWheelMode(endpointID: address.endpoint,
-                            deviceIndex: address.index, deviceName: address.name)
-                        guard !Task.isCancelled else { return }
-                        if revision == expected, !writing { mode = readback }
-                        if readback == nil { return }
-                    } catch {
-                        guard !Task.isCancelled else { return }
-                        if revision == expected, mode != nil, !writing {
-                            applyError = "暂时读不到滚轮模式，请确认鼠标已连接。"
-                        }
-                    }
-                }
-                try? await Task.sleep(for: .seconds(3))
-            }
-        }
-    }
-
-    private func setMode(_ selection: HIDPPWheelMode) {
-        guard !writing, selection != mode else { return }
-        revision += 1
-        writing = true
-        applyError = nil
+    private func addAndSelectApplication(_ bundleID: String) {
+        guard editable else { return }
+        saving = true
         Task {
-            defer { writing = false }
+            defer { saving = false }
+            await profiles.addApplication(bundleID)
+            if profiles.selected?.applications.contains(where: { $0.bundleID == bundleID }) == true {
+                withMotion(DFMotion.snappy) { selectedAppBundleID = bundleID }
+            }
+        }
+    }
+
+    private func browseForApplication() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要单独配置鼠标按键的应用"
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        guard panel.runModal() == .OK, let url = panel.url,
+              let bundleID = Bundle(url: url)?.bundleIdentifier, !bundleID.isEmpty else { return }
+        addAndSelectApplication(bundleID)
+    }
+
+    private func exportCurrentProfile() {
+        guard let profile = profiles.selected else { return }
+        do {
+            let data = try profiles.exportProfile(profile)
+            let panel = NSSavePanel()
+            panel.title = "导出鼠标按键配置"
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "deskfuse-mouse-profile.json"
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            try data.write(to: url, options: .atomic)
+            ioMessage = "配置已导出至 \(url.lastPathComponent)。"
+        } catch {
+            ioMessage = "导出配置失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importProfileFromDisk() {
+        let panel = NSOpenPanel()
+        panel.title = "导入鼠标按键配置"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
             do {
-                mode = try await manager.mouseWheelMode(endpointID: address.endpoint, deviceIndex: address.index,
-                                                        deviceName: address.name, setting: selection)
-            } catch HIDPPManagerError.officialDriverConflict {
-                applyError = "Logitech 驱动正在管理滚轮，请在驱动中切换模式，或退出驱动后重试。"
+                let data = try Data(contentsOf: url)
+                let ok = await profiles.importProfile(data)
+                if ok {
+                    hardware.refreshMXRemap()
+                    ioMessage = "已导入配置，按需检查并确认启用状态。"
+                }
             } catch {
-                applyError = "滚轮模式未能确认，请确认鼠标已连接后重试。"
+                ioMessage = "读取配置文件失败：\(error.localizedDescription)"
             }
         }
-    }
-}
-
-private struct MouseShortcutRecording: View {
-    let control: MousePhotoModel.Control
-    let record: (MouseActionIntent) -> Void
-    let cancel: () -> Void
-    @State private var monitor: Any?
-    @State private var invalid = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.m) {
-            Text("录制快捷键 · \(control.title)").font(DFType.title)
-            Text(invalid ? "无法识别这个按键，请换一组。" : "按下要绑定的快捷键，或按 Esc 取消。")
-                .font(DFType.body).dfSecondaryText()
-            Button("取消", action: cancel)
-        }
-        .padding(DFSpace.xl)
-        .frame(width: 370, alignment: .leading)
-        .onAppear {
-            NativeHistoryPanelHotKey.shared.setSuspended(true)
-            NativeHistoryPanelHotKey.shelf.setSuspended(true)
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                MainActor.assumeIsolated {
-                    if !event.isARepeat { handle(event) }
-                }
-                return nil
-            }
-        }
-        .onDisappear {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
-            NativeHistoryPanelHotKey.shared.setSuspended(false)
-            NativeHistoryPanelHotKey.shelf.setSuspended(false)
-        }
-    }
-
-    private func handle(_ event: NSEvent) {
-        let flags = event.modifierFlags
-        let modifiers: [(NSEvent.ModifierFlags, UInt16)] = [(.control, 224), (.shift, 225), (.option, 226), (.command, 227)]
-        let keys = modifiers.compactMap { flags.contains($0.0) ? $0.1 : nil }
-        if event.keyCode == 53 && keys.isEmpty { cancel(); return }
-        guard let key = MacHIDKeyMap.usageToVirtualKey.keys.sorted().first(where: {
-            $0 < 224 && MacHIDKeyMap.usageToVirtualKey[$0] == event.keyCode
-        }) else { invalid = true; return }
-        record(.keyChord(keys + [key]))
-    }
-}
-
-private enum MouseActionMenu {
-    struct Choice: Identifiable {
-        let title: String
-        let intent: MouseActionIntent
-        var id: String { title }
-        init(_ title: String, _ intent: MouseActionIntent) { self.title = title; self.intent = intent }
-    }
-
-    static let buttons: [Choice] = [
-        .init("主键点击", .mouseButton(0)), .init("副键点击", .mouseButton(1)), .init("中键点击", .mouseButton(2)),
-    ]
-    static let presets: [Choice] = [
-        .init("后退", .back), .init("前进", .forward),
-        .init("向左切换桌面", .switchDesktopLeft), .init("向右切换桌面", .switchDesktopRight),
-        .init("调度中心", .missionControl), .init("应用窗口", .keyChord([224, 81])),
-        .init("显示桌面（F11）", .keyChord([68])), .init("复制", .copy), .init("粘贴", .paste),
-        .init("剪切", .cut), .init("全选", .selectAll), .init("撤销", .undo), .init("重做", .redo),
-        .init("查找", .find), .init("保存", .save), .init("关闭窗口", .keyChord([227, 26])),
-    ]
-
-    static func title(_ action: MouseActionIntent) -> String {
-        if let choice = (buttons + presets).first(where: { $0.intent == action }) { return choice.title }
-        switch action {
-        case .none: return "停用此按键"
-        case .scroll: return "滚动"
-        case .workflow: return "运行工作流"
-        case let .mouseButton(button): return "按钮 \(Int(button) + 1)"
-        case let .keyChord(keys): return shortcutTitle(keys)
-        default: return "自定义动作"
-        }
-    }
-
-    private static func shortcutTitle(_ keys: [UInt16]) -> String {
-        let symbols: [UInt16: String] = [40: "↩", 41: "Esc", 42: "⌫", 43: "⇥", 44: "空格",
-            79: "→", 80: "←", 81: "↓", 82: "↑", 224: "⌃", 225: "⇧", 226: "⌥", 227: "⌘",
-            228: "⌃", 229: "⇧", 230: "⌥", 231: "⌘"]
-        return keys.map { key in
-            if let symbol = symbols[key] { return symbol }
-            if (4...29).contains(key), let letter = UnicodeScalar(Int(key) + 61) { return String(letter) }
-            if (30...39).contains(key) { return String((Int(key) - 29) % 10) }
-            if (58...69).contains(key) { return "F\(key - 57)" }
-            return "键 \(key)"
-        }.joined()
-    }
-}
-
-private struct MousePhotoEditor<ActionMenu: View>: View {
-    let model: MousePhotoModel
-    let angle: MousePhotoModel.Angle
-    let title: (MousePhotoModel.Control) -> String
-    let state: (MousePhotoModel.Control) -> MousePhotoModel.MappingState
-    @ViewBuilder let editor: ([MousePhotoModel.Control], @escaping () -> Void) -> ActionMenu
-    @State private var hovered: UInt16?
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        GeometryReader { geometry in
-            let pins = model.pins(angle)
-            let size = geometry.size
-            let cardWidth = min(188, size.width * 0.24)
-            let inset = DFSpace.m
-            let photo = MousePhotoModel.fittedPhoto(in: CGRect(x: cardWidth + inset, y: inset,
-                width: max(1, size.width - 2 * (cardWidth + inset)), height: size.height - 2 * inset), source: model.photoSize)
-            let cards = cardFrames(for: pins, photo: photo, width: cardWidth, size: size)
-            ZStack(alignment: .topLeading) {
-                DFDotGrid().allowsHitTesting(false)
-                if let url = Bundle.module.resourceURL?.appendingPathComponent("Resources/Mice/\(model.imageName(angle)).png"),
-                   let image = NSImage(contentsOf: url) {
-                    Image(nsImage: image).resizable().interpolation(.high)
-                        .frame(width: photo.width, height: photo.height)
-                        .position(x: photo.midX, y: photo.midY)
-                        .accessibilityHidden(true).allowsHitTesting(false)
-                }
-                Canvas { context, _ in
-                    for pin in pins {
-                        guard let card = cards[pin.id] else { continue }
-                        let point = pin.point(in: photo)
-                        let startX = pin.left ? card.maxX : card.minX
-                        let elbowX = startX + (point.x - startX) * 0.42
-                        let active = hovered == pin.id
-                        var path = Path()
-                        path.move(to: CGPoint(x: startX, y: card.midY))
-                        path.addLine(to: CGPoint(x: elbowX, y: card.midY))
-                        path.addLine(to: point)
-                        context.stroke(path, with: .color(active ? DFPalette.accent : DFPalette.secondaryText(scheme).opacity(0.4)),
-                                       style: StrokeStyle(lineWidth: active ? 2 : 1, lineCap: .round, lineJoin: .round))
-                    }
-                }.allowsHitTesting(false)
-                ForEach(Array(pins.enumerated()), id: \.element.id) { index, pin in
-                    if let card = cards[pin.id] {
-                        actionButton(pin, location: "按键卡片") {
-                            HStack(spacing: DFSpace.s) {
-                                number(index, active: hovered == pin.id, available: pin.controls.contains { state($0).allowsNewMapping })
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(pin.controls.count == 1 ? pin.controls[0].title : "滚轮")
-                                        .font(DFType.bodyMedium).lineLimit(1)
-                                    Text(summary(pin))
-                                        .font(DFType.caption)
-                                        .foregroundStyle(pin.controls.contains { state($0).reflectsAppliedMapping } ? DFPalette.accent : DFPalette.secondaryText(scheme))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
-                                Image(systemName: "chevron.down").font(DFType.tiny).dfSecondaryText()
-                            }
-                            .padding(.horizontal, DFSpace.s)
-                            .frame(width: card.width, height: card.height, alignment: .leading)
-                            .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: DFRadius.control).strokeBorder(
-                                    hovered == pin.id ? DFPalette.accent : DFPalette.line(scheme), lineWidth: DFMetrics.hairline
-                                ).allowsHitTesting(false)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .position(x: card.midX, y: card.midY)
-                    }
-                    actionButton(pin, location: "照片热点") {
-                        number(index, active: true, available: pin.controls.contains { state($0).allowsNewMapping })
-                    }.position(pin.point(in: photo))
-                }
-            }.frame(width: size.width, height: size.height)
-        }
-        .frame(height: 390)
-        .dfCard()
-        .onChange(of: angle) { _, _ in hovered = nil }
-        .onChange(of: model) { _, _ in hovered = nil }
-    }
-
-    private func summary(_ pin: MousePhotoModel.Pin) -> String {
-        if pin.controls.count == 1 { return title(pin.controls[0]) }
-        guard let standard = pin.controls.first(where: { state($0).allowsNewMapping }) else { return "暂不支持改键" }
-        return "按下：\(title(standard))"
-    }
-
-    private func actionButton<Label: View>(_ pin: MousePhotoModel.Pin, location: String, @ViewBuilder label: () -> Label) -> some View {
-        PhotoActionButton(label: label(), accessibilityTitle: "\(pin.controls.map(\.title).joined(separator: "、"))，\(location)",
-                          accessibilitySummary: summary(pin)) { dismiss in
-            editor(pin.controls, dismiss)
-        }
-            .onHover { inside in
-                if inside { hovered = pin.id }
-                else if hovered == pin.id { hovered = nil }
-            }
-    }
-
-    private func number(_ index: Int, active: Bool, available: Bool) -> some View {
-        Text(index + 1, format: .number)
-            .font(DFType.tiny.weight(.semibold)).monospacedDigit()
-            .foregroundStyle(available ? (active ? Color.white : DFPalette.accent) : DFPalette.secondaryText(scheme))
-            .frame(width: 24, height: 24)
-            .background(active && available ? DFPalette.accent : DFPalette.control(scheme), in: Circle())
-            .contentShape(Circle())
-    }
-
-    private func cardFrames(for pins: [MousePhotoModel.Pin], photo: CGRect, width: CGFloat, size: CGSize) -> [UInt16: CGRect] {
-        let height: CGFloat = 52
-        var frames: [UInt16: CGRect] = [:]
-        for left in [true, false] {
-            let column = pins.filter { $0.left == left }.sorted { $0.anchor.y < $1.anchor.y }
-            let spacing = height + DFSpace.s
-            var previous = DFSpace.m - spacing
-            for (index, pin) in column.enumerated() {
-                let remaining = CGFloat(column.count - index - 1)
-                let idealY = pin.point(in: photo).y - height / 2
-                let y = max(previous + spacing, min(idealY, size.height - DFSpace.m - height - remaining * spacing))
-                frames[pin.id] = CGRect(x: left ? DFSpace.m : size.width - width - DFSpace.m,
-                                        y: y, width: width, height: height)
-                previous = y
-            }
-        }
-        return frames
-    }
-}
-
-private struct PhotoActionButton<Label: View, Editor: View>: View {
-    let label: Label
-    let accessibilityTitle: String
-    let accessibilitySummary: String
-    @ViewBuilder let editor: (@escaping () -> Void) -> Editor
-    @State private var presented = false
-
-    var body: some View {
-        Button { presented = true } label: { label }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .accessibilityLabel(accessibilityTitle)
-            .accessibilityValue(accessibilitySummary)
-            .popover(isPresented: $presented, arrowEdge: .bottom) { editor { presented = false } }
-    }
-}
-
-private struct PhotoActionEditor: View {
-    let controls: [MousePhotoModel.Control]
-    let mapping: (MousePhotoModel.Control) -> MouseActionIntent?
-    let state: (MousePhotoModel.Control) -> MousePhotoModel.MappingState
-    let enabled: Bool
-    let save: (MousePhotoModel.Control, MouseActionIntent?) -> Void
-    let record: (MousePhotoModel.Control) -> Void
-    @State private var selected: UInt16?
-    @Environment(\.colorScheme) private var scheme
-
-    private var control: MousePhotoModel.Control { controls.first { $0.id == selected } ?? controls[0] }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            if controls.count > 1 {
-                DFSegmented(options: controls.map { (value: $0.id, title: $0.title) },
-                            selection: Binding(get: { control.id }, set: { selected = $0 }))
-            } else {
-                Text(control.title).font(DFType.bodyMedium)
-            }
-            if !enabled {
-                Text("正在读取或保存配置…").font(DFType.caption).dfSecondaryText()
-            } else if !state(control).allowsNewMapping {
-                Text("暂不支持改键。按下这颗键仍执行鼠标原有功能。")
-                    .font(DFType.caption).dfSecondaryText().fixedSize(horizontal: false, vertical: true)
-                if let action = mapping(control) {
-                    Text("已保存但未生效：\(MouseActionMenu.title(action))").font(DFType.caption).dfSecondaryText()
-                    Button("清除已保存的动作", role: .destructive) { save(control, nil) }
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: DFSpace.xxs) {
-                        row("保持原始功能", action: nil)
-                        row("停用此按键", action: MouseActionIntent.none)
-                        DFDivider()
-                        if control.standard {
-                            ForEach(MouseActionMenu.buttons) { row($0.title, action: $0.intent) }
-                            DFDivider()
-                        }
-                        ForEach(MouseActionMenu.presets) { row($0.title, action: $0.intent) }
-                    }
-                }
-                .frame(height: 260)
-                DFDivider()
-                Button { record(control) } label: {
-                    Label("录制快捷键…", systemImage: "keyboard")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(DFSpace.s)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(DFSpace.m)
-        .frame(width: controls.count > 1 ? 300 : 225)
-    }
-
-    private func row(_ label: String, action: MouseActionIntent?) -> some View {
-        let active = mapping(control) == action
-        return Button { save(control, action) } label: {
-            HStack {
-                Text(label)
-                Spacer()
-                if active { Image(systemName: "checkmark").foregroundStyle(DFPalette.accent) }
-            }
-            .font(DFType.body)
-            .padding(.horizontal, DFSpace.s)
-            .frame(height: 26)
-            .background(active ? DFPalette.control(scheme) : Color.clear, in: RoundedRectangle(cornerRadius: DFRadius.badge))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }

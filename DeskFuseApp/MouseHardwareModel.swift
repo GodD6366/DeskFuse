@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CoreGraphics
 import DeskFuseAppSupport
@@ -376,7 +377,8 @@ final class MouseHardwareModel: ObservableObject {
             }
             let hotKeys = CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, "com.apple.symbolichotkeys" as CFString)
                 as? [String: Any] ?? [:]
-            if let batch = try mxExecution?.next(event, hotKeys: hotKeys) {
+            let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            if let batch = try mxExecution?.next(event, hotKeys: hotKeys, targetBundleID: frontmostBundleID) {
                 try sink.apply(batch)
                 if event.phase == .down { mxRemapPressCount += 1 }
             }

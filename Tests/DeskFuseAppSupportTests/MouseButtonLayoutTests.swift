@@ -84,4 +84,48 @@ import Testing
         #expect(MouseControlMapping.setting(id, to: nil, in: changed.global) == original.global)
         await reopened.close()
     }
+
+    @Test func schematicLayoutCoversAllControlsAndRespectsAvailableModes() {
+        #expect(MousePhotoModel.availableModes(for: nil) == [.layout])
+        #expect(MousePhotoModel.defaultMode(for: nil) == .layout)
+        #expect(MousePhotoModel.availableModes(for: .mxMaster3) == [.side, .top, .layout])
+        #expect(MousePhotoModel.defaultMode(for: .mxMaster3) == .top)
+
+        let generic = MousePhotoModel.schematicPins(for: nil)
+        #expect(Set(generic.flatMap(\.controls).map(\.id)) == Set(MousePhotoModel.standardControls.map(\.id)))
+
+        for model in MousePhotoModel.allCases {
+            let photoControlIDs = Set(MousePhotoModel.Angle.allCases.flatMap { model.pins($0).flatMap(\.controls).map(\.id) })
+            let schematic = MousePhotoModel.schematicPins(for: model)
+            let schematicControlIDs = schematic.flatMap(\.controls).map(\.id)
+            #expect(Set(schematicControlIDs) == photoControlIDs)
+            #expect(schematicControlIDs.count == photoControlIDs.count)
+            for pin in schematic {
+                #expect((0.0...1.0).contains(pin.anchor.x))
+                #expect((0.0...1.0).contains(pin.anchor.y))
+            }
+        }
+    }
+
+    @Test @MainActor func standardMouseMapperResolvesPerAppOverrideBeforeGlobal() throws {
+        let profile = try MouseProfile(
+            version: 1,
+            name: "Per-App",
+            global: [
+                .init(controlID: 3, action: .back),
+                .init(controlID: 4, action: .forward),
+            ],
+            applications: [
+                .init(bundleID: "com.apple.Safari", controls: [
+                    .init(controlID: 4, action: .copy),
+                    .init(controlID: 3, action: .none),
+                ]),
+            ]
+        )
+        #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: profile, bundleID: "com.apple.Safari") == .copy)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 3, in: profile, bundleID: "com.apple.Safari") == MouseActionIntent.none)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: profile, bundleID: "com.apple.finder") == .forward)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: profile, bundleID: nil) == .forward)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 2, in: profile, bundleID: "com.apple.Safari") == nil)
+    }
 }

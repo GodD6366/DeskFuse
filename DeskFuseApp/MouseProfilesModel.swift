@@ -91,12 +91,70 @@ final class MouseProfilesModel: ObservableObject {
         } catch { report(error) }
     }
 
-    func setButton(_ controlID: UInt16, action: MouseActionIntent?) async {
+    func setButton(_ controlID: UInt16, action: MouseActionIntent?, bundleID: String? = nil) async {
         let previous = selected
-        let global = MouseControlMapping.setting(controlID, to: action, in: previous?.global ?? [])
+        let global: [MouseControlMapping]
+        var applications = previous?.applications ?? []
+        if let bundleID {
+            global = previous?.global ?? []
+            if let index = applications.firstIndex(where: { $0.bundleID == bundleID }) {
+                let updatedControls = MouseControlMapping.setting(controlID, to: action, in: applications[index].controls)
+                applications[index] = MouseApplicationMapping(bundleID: bundleID, controls: updatedControls)
+            } else {
+                let updatedControls = MouseControlMapping.setting(controlID, to: action, in: [])
+                applications.append(MouseApplicationMapping(bundleID: bundleID, controls: updatedControls))
+            }
+        } else {
+            global = MouseControlMapping.setting(controlID, to: action, in: previous?.global ?? [])
+        }
         if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: global,
-                      applications: previous?.applications ?? []), let profile = selected, canPublish {
+                      applications: applications), let profile = selected, canPublish {
             publish(profile)
+        }
+    }
+
+    func addApplication(_ bundleID: String) async {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return }
+        let previous = selected
+        var applications = previous?.applications ?? []
+        guard !applications.contains(where: { $0.bundleID == trimmed }) else { return }
+        applications.append(MouseApplicationMapping(bundleID: trimmed, controls: []))
+        if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
+                      applications: applications), let profile = selected, canPublish {
+            publish(profile)
+        }
+    }
+
+    func removeApplication(_ bundleID: String) async {
+        let previous = selected
+        var applications = previous?.applications ?? []
+        let beforeCount = applications.count
+        applications.removeAll { $0.bundleID == bundleID }
+        guard applications.count != beforeCount else { return }
+        if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
+                      applications: applications), let profile = selected, canPublish {
+            publish(profile)
+        }
+    }
+
+    func resetScope(bundleID: String?) async {
+        let previous = selected
+        if let bundleID {
+            var applications = previous?.applications ?? []
+            guard let index = applications.firstIndex(where: { $0.bundleID == bundleID }),
+                  !applications[index].controls.isEmpty else { return }
+            applications[index] = MouseApplicationMapping(bundleID: bundleID, controls: [])
+            if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
+                          applications: applications), let profile = selected, canPublish {
+                publish(profile)
+            }
+        } else {
+            guard !(previous?.global.isEmpty ?? true) else { return }
+            if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: [],
+                          applications: previous?.applications ?? []), let profile = selected, canPublish {
+                publish(profile)
+            }
         }
     }
 
