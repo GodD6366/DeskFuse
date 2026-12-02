@@ -33,6 +33,7 @@ public final class NativeInputTarget {
     private let main: NativeMainNode
     private let session: InputSession
     private let clock: @Sendable () -> UInt64
+    private let environment: @Sendable () -> MacInputEnvironment
     private var displaySinks: [String: InputSinkFactory]
     private var topologyGeneration: UInt64
     private var executor: InputExecutionThread?
@@ -55,16 +56,19 @@ public final class NativeInputTarget {
     }
     public convenience init(main: NativeMainNode, local: DeviceID, displaySinks: [String: InputSinkFactory], topologyGeneration: UInt64) throws {
         try self.init(main: main, local: local, displaySinks: displaySinks, topologyGeneration: topologyGeneration,
-                      clock: { NativePairingClock.milliseconds })
+                      clock: { NativePairingClock.milliseconds },
+                      environment: { MacInputEnvironment.cached() })
     }
 
     init(main: NativeMainNode, local: DeviceID, displaySinks: [String: InputSinkFactory], topologyGeneration: UInt64,
-         clock: @escaping @Sendable () -> UInt64) throws {
+         clock: @escaping @Sendable () -> UInt64,
+         environment: @escaping @Sendable () -> MacInputEnvironment = { MacInputEnvironment.cached() }) throws {
         guard main.isActive, let binding = main.snapshot.binding, local == main.localDeviceID, local != main.snapshot.peer,
               (1...16).contains(displaySinks.count) else { throw InputTargetError.unavailable }
         for id in displaySinks.keys { _ = try InputLeaseWireMessage.request(requestID: UUID(), displayID: id, topologyGeneration: topologyGeneration, ttl: 1).encoded() }
         self.main = main; self.displaySinks = displaySinks; self.topologyGeneration = topologyGeneration
         self.clock = clock
+        self.environment = environment
         session = InputSession(id: binding.sessionID, generation: binding.generation, controller: main.snapshot.peer, target: local)
     }
 
@@ -121,7 +125,7 @@ public final class NativeInputTarget {
             monitor()
             return
         }
-        let environment = MacInputEnvironment.cached()
+        let environment = self.environment()
         guard environment.canPost else {
             revokeLocally(.permissionRevoked)
             return
@@ -179,7 +183,7 @@ public final class NativeInputTarget {
                     guard requestIDs.count < 1_024, requestIDs.insert(request).inserted else { throw InputTargetError.protocolViolation }
                     if !allowed { try await main.sendInputLease(.denied(requestID: request, reason: .permissionDenied)); continue }
                     if lease != nil { try await main.sendInputLease(.denied(requestID: request, reason: .busy)); continue }
-                    let environment = MacInputEnvironment.cached()
+                    let environment = self.environment()
                     if !environment.canPost {
                         try await main.sendInputLease(.denied(requestID: request,
                             reason: .permissionDenied)); continue
@@ -220,7 +224,7 @@ public final class NativeInputTarget {
                     if retiredLeaseIDs.contains(id) { continue }
                     guard allowed, let lease, lease.id == id, let executor else { throw InputTargetError.protocolViolation }
                     guard executor.activeLeaseSnapshot?.lease == lease else { monitor(); continue }
-                    let renewEnvironment = MacInputEnvironment.cached()
+                    let renewEnvironment = self.environment()
                     guard renewEnvironment.canPost else {
                         revokeLocally(.permissionRevoked); continue
                     }
@@ -258,7 +262,7 @@ public final class NativeInputTarget {
         retired.removeAll { $0.isStopped }
         guard main.isActive else { stop(); return }
         if lease != nil {
-            let environment = MacInputEnvironment.cached()
+            let environment = self.environment()
             if !environment.canPost {
                 revokeLocally(.permissionRevoked)
                 return
