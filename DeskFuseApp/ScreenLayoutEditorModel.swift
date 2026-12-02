@@ -11,7 +11,9 @@ final class ScreenLayoutEditorModel: ObservableObject {
     @Published private(set) var layout: ScreenLayout?
     @Published private(set) var busy = false
     @Published private(set) var status = ""
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("screen-layout", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published private(set) var unavailable: Set<ScreenLayoutDisplayKey> = []
     @Published private(set) var deviceNames: [String: String] = [:]
     @Published var selected: ScreenLayoutDisplayKey? {

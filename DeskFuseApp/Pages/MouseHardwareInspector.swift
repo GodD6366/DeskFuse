@@ -15,7 +15,9 @@ final class MouseHardwareLiveController: ObservableObject {
     @Published private(set) var hiResCapability: HIDPPHiResWheelCapability?
     @Published private(set) var hiResMode: HIDPPHiResWheelMode?
     @Published private(set) var writing = false
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("mouse-inspector", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published private(set) var driverConflictNames: [String] = []
 
     private var activeAddress: MouseDeviceOption.Address?

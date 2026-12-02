@@ -61,8 +61,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
         runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure,
                              requiredHistoryCapacity: requiredHistoryCapacity)
+        DeskFuseSupport.runtime = runtime
         configureUpdateSafety()
         if !selfChecking {
+            observeSystemEvents()
             startupMigrationCheckInProgress = true
             legacyCleanup.context = { [weak self] in
                 guard let self else { return .init(activeDirectory: nil, migrationInProgress: true) }
@@ -144,6 +146,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         diagnostics.target = self; helpMenu.addItem(diagnostics)
         let feedback = NSMenuItem(title: "反馈问题…", action: #selector(feedback), keyEquivalent: "")
         feedback.target = self; helpMenu.addItem(feedback)
+        helpMenu.addItem(.separator())
+        let exportLogs = NSMenuItem(title: "导出诊断日志…", action: #selector(exportDiagnostics), keyEquivalent: "")
+        exportLogs.target = self; helpMenu.addItem(exportLogs)
+        let openLogs = NSMenuItem(title: "打开日志文件夹", action: #selector(openLogsFolder), keyEquivalent: "")
+        openLogs.target = self; helpMenu.addItem(openLogs)
         help.submenu = helpMenu; main.addItem(help); NSApp.helpMenu = helpMenu
         NSApp.mainMenu = main
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -309,8 +316,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func beginLocalMaintenance() async throws {
         guard !maintenanceActive, !audioComponents.busy, legacyCleanup.removing == nil else { throw CocoaError(.fileLocking) }
         maintenanceActive = true
+        DFLog.info("app", "进入本地维护（迁移），关闭运行时")
         do { try await runtime.close() }
-        catch { maintenanceActive = false; throw error }
+        catch { maintenanceActive = false; DFLog.error("app", "进入本地维护失败", error: error); throw error }
         teardownHistoryPanel()
         controller?.close(); controller = nil
     }
@@ -329,6 +337,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         catch { selected = runtime.directory; locationFailure = "迁移数据选择未能读取：\(error.localizedDescription)" }
         runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure,
                              requiredHistoryCapacity: requiredHistoryCapacity)
+        DeskFuseSupport.runtime = runtime
+        DFLog.info("app", "结束本地维护，重新打开运行时")
         configureUpdateSafety()
         WorkflowIntentBridge.shared.attach(runtime)
         maintenanceActive = false
@@ -338,6 +348,25 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc private func feedback() { DeskFuseSupport.feedback() }
+    @objc private func exportDiagnostics() { DeskFuseSupport.exportDiagnostics() }
+    @objc private func openLogsFolder() { DeskFuseSupport.openLogsFolder() }
+    private var systemEventObservers: [NSObjectProtocol] = []
+    /// Sleep, wake and fast-user-switch events explain most dropped sessions.
+    private func observeSystemEvents() {
+        guard systemEventObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        let events: [(Notification.Name, String)] = [
+            (NSWorkspace.willSleepNotification, "系统即将睡眠"),
+            (NSWorkspace.didWakeNotification, "系统已唤醒"),
+            (NSWorkspace.screensDidSleepNotification, "显示器已睡眠"),
+            (NSWorkspace.screensDidWakeNotification, "显示器已唤醒"),
+            (NSWorkspace.sessionDidResignActiveNotification, "用户会话已切出"),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "用户会话已恢复"),
+        ]
+        systemEventObservers = events.map { name, message in
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in DFLog.info("system", message) }
+        }
+    }
     @objc private func copyEnvironment() { Task { await DeskFuseSupport.copyEnvironment(runtime: runtime) } }
     private func observeHistoryPanelPreferences() {
         preferencesObserver = runtime.$preferences
@@ -579,7 +608,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             Task { try? await Task.sleep(for: .seconds(10)); finish() }
             return .terminateLater
         }
-        if maintenanceActive || autoMigration.phase == .migrating || audioComponents.busy || migrationController?.model.busy == true { return .terminateCancel }
+        if maintenanceActive || autoMigration.phase == .migrating || audioComponents.busy || migrationController?.model.busy == true {
+            DFLog.info("app", "退出被推迟：维护、迁移或音频组件安装正在进行")
+            return .terminateCancel
+        }
+        DFLog.info("app", "开始退出，关闭运行时")
         Task {
             do {
                 try await runtime.close()
@@ -587,6 +620,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 sender.reply(toApplicationShouldTerminate: true)
             }
             catch {
+                DFLog.error("app", "退出前关闭运行时失败，已取消退出", error: error)
                 showHistory()
                 controller?.model.error = "剪贴板内容尚未保存，窗口已保留。请重试退出，或在帮助菜单复制版本与环境信息后反馈。"
                 sender.reply(toApplicationShouldTerminate: false)
@@ -597,6 +631,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     func applicationWillTerminate(_ notification: Notification) {
         runtime?.keepAwake.select(.off)
         teardownHistoryPanel()
+        DFLog.info("app", "正常退出")
+        DiagnosticLog.shared.markCleanExit()
     }
 
     private func networkInputCheck() async {
@@ -1583,6 +1619,9 @@ struct DeskFuseNativeApp {
             || CommandLine.arguments.contains("--pairing-ui-check")
             || CommandLine.arguments.contains("--network-input-check")
             || CommandLine.arguments.contains("--ui-gallery")
+        if !headlessCheck, !CommandLine.arguments.contains("--ui-preview") {
+            DeskFuseSupport.startLogging()
+        }
         if !headlessCheck, !CommandLine.arguments.contains("--ui-preview"),
            NativeAppInstallation.requiresInstallation(bundleURL: Bundle.main.bundleURL,
                                                        bundleIdentifier: Bundle.main.bundleIdentifier) {

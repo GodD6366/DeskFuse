@@ -10,7 +10,9 @@ import Foundation
 @MainActor
 final class HistoryExportModel: ObservableObject {
     @Published private(set) var preparing = false
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("history-export", "error", from: oldValue, to: error, level: .warning) }
+    }
 
     private let runtime: AppRuntime
     private let staging: NativeHistoryExportStaging

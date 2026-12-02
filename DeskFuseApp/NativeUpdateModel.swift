@@ -55,9 +55,15 @@ final class NativeUpdateModel: ObservableObject {
     private(set) var localPackage: NativeUpdateConnection.LocalPackage?
     @Published private(set) var githubOffer: GitHubReleaseParser.VerifiedGitHubOffer?
     @Published private(set) var lastCheckedAt: Date?
-    @Published private(set) var statusNote: String?
-    @Published private(set) var recoveryError: String?
-    @Published private(set) var updatedNotice: String?
+    @Published private(set) var statusNote: String? {
+        didSet { DFLog.change("update", "statusNote", from: oldValue, to: statusNote, level: .info) }
+    }
+    @Published private(set) var recoveryError: String? {
+        didSet { DFLog.change("update", "recoveryError", from: oldValue, to: recoveryError, level: .warning) }
+    }
+    @Published private(set) var updatedNotice: String? {
+        didSet { DFLog.change("update", "updatedNotice", from: oldValue, to: updatedNotice, level: .info) }
+    }
     @Published private(set) var peerStates: [String: PeerUpdateState] = [:]
     @Published private var peerVersions: [String: PeerUpdateVersion] = [:]
     @Published private(set) var pushMessages: [String: String] = [:]

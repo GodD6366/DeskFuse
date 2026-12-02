@@ -15,10 +15,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     weak var coordinator: DevicesModel?
     private var coordinatorObservation: AnyCancellable?
 
-    @Published private(set) var mainSnapshot: MainConnectionSnapshot?
+    @Published private(set) var mainSnapshot: MainConnectionSnapshot? {
+        didSet { logMainTransition(from: oldValue, to: mainSnapshot) }
+    }
     @Published private(set) var busy = false
-    @Published private(set) var mainError: String?
-    @Published private(set) var recoveryMessage: String?
+    @Published private(set) var mainError: String? {
+        didSet { DFLog.change("peer", "\(logTag) mainError", from: oldValue, to: mainError, level: .warning) }
+    }
+    @Published private(set) var recoveryMessage: String? {
+        didSet { DFLog.change("peer", "\(logTag) recoveryMessage", from: oldValue, to: recoveryMessage, level: .info) }
+    }
     @Published private(set) var restoreOnLaunch = true
     @Published private(set) var automaticReconnect: Bool
     @Published private(set) var reconnecting = false
@@ -79,26 +85,34 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     @Published private(set) var outgoingFileStatus: [UUID: OutgoingTransferState] = [:]
     @Published private(set) var receiveFiles = false
     @Published private(set) var transferBusy = false
-    @Published private(set) var transferError: String?
+    @Published private(set) var transferError: String? {
+        didSet { DFLog.change("peer", "\(logTag) transferError", from: oldValue, to: transferError, level: .warning) }
+    }
     @Published private(set) var transferStatus = ""
     @Published private(set) var clipboardItems: [IncomingClipboardItem] = []
     @Published private(set) var clipboardBusy = false
     @Published private(set) var automaticClipboardSync = false
     @Published private(set) var clipboardStatus = ""
-    @Published private(set) var clipboardError: String?
+    @Published private(set) var clipboardError: String? {
+        didSet { DFLog.change("peer", "\(logTag) clipboardError", from: oldValue, to: clipboardError, level: .warning) }
+    }
     @Published private(set) var workflowSyncStatus = ""
     @Published private(set) var remoteWorkflowSnapshot: NativeWorkflowRemoteConnection.Snapshot?
     @Published var remoteWorkflowRuleID = ""
     @Published private(set) var remoteWorkflowBusy = false
     @Published private(set) var remoteWorkflowStatus = ""
     @Published private(set) var audioSnapshot: NativeAudioConnectionSnapshot?
-    @Published private(set) var audioError: String?
+    @Published private(set) var audioError: String? {
+        didSet { DFLog.change("peer", "\(logTag) audioError", from: oldValue, to: audioError, level: .warning) }
+    }
     @Published private(set) var updatesAvailable = false
     @Published private(set) var inputReceiving = false
     @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputRemoteWallpapers: [String: NSImage] = [:]
     @Published private(set) var inputRemoteTopology: UInt64 = 0
-    @Published private(set) var inputError: String?
+    @Published private(set) var inputError: String? {
+        didSet { DFLog.change("peer", "\(logTag) inputError", from: oldValue, to: inputError, level: .warning) }
+    }
     @Published var inputRemoteDisplayID = "" { didSet { persistScreenLayout() } }
     @Published var remoteScreenSide = ScreenSide.right { didSet { persistScreenLayout() } }
 
@@ -1969,6 +1983,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func recordMain(_ value: String) {
+        DFLog.warning("peer", "\(logTag) main session failure: \(value)")
         coordinator?.recordDiagnostic(value)
         if value.contains("network-path-changed") || value.contains("network-unavailable") {
             mainError = "网络路径已变化或不可用，旧会话已关闭，控制和传输已停止。"
@@ -1977,5 +1992,21 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         } else {
             mainError = "连接未能保持。请确认对端正在等待连接，然后重新连接、更改地址或重新发现。"
         }
+    }
+
+    /// Non-reversible short peer tag used in logs instead of the fingerprint.
+    var logTag: String { "peer#" + DFLog.tag(id.spkiSHA256) }
+
+    private func logMainTransition(from old: MainConnectionSnapshot?, to new: MainConnectionSnapshot?) {
+        guard old?.phase != new?.phase || old?.transport != new?.transport || old?.reason != new?.reason else { return }
+        guard let new else {
+            if old != nil { DFLog.info("peer", "\(logTag) main session released") }
+            return
+        }
+        var message = "\(logTag) main \(old?.phase.rawValue ?? "none")→\(new.phase.rawValue) transport=\(new.transport.rawValue)"
+        if let port = new.listeningPort { message += " port=\(port)" }
+        if let reason = new.reason { message += " reason=\(reason)" }
+        let level: DiagnosticLevel = new.phase == .closed && new.reason != nil ? .warning : .info
+        DiagnosticLog.shared.log(level, "peer", message)
     }
 }

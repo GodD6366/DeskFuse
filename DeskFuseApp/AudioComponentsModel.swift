@@ -2,6 +2,7 @@ import AppKit
 import CoreAudio
 import CryptoKit
 import DeskFuseAppSupport
+import DeskFuseCore
 import Foundation
 import Security
 
@@ -41,7 +42,9 @@ final class AudioComponentsModel: ObservableObject {
     @Published private(set) var installBlockReason: String?
     @Published private(set) var successMessage: String?
     @Published private(set) var errorMessage: String?
-    @Published private(set) var errorDetail: String?
+    @Published private(set) var errorDetail: String? {
+        didSet { DFLog.change("audio-components", "errorDetail", from: oldValue, to: errorDetail, level: .warning) }
+    }
     @Published private(set) var diagnostics = "正在检测本机虚拟麦克风组件状态…"
     @Published private(set) var ready = false
     @Published private(set) var usesDefaultInput = false

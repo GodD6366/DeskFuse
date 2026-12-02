@@ -2,17 +2,151 @@ import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
+import UniformTypeIdentifiers
 
 @MainActor
 enum DeskFuseSupport {
     static weak var devices: DevicesModel?
+    static weak var runtime: AppRuntime?
 
+    /// Window of logs attached to a feedback report.
+    static let feedbackLogWindow: TimeInterval = 30 * 60
+    private static var feedbackInFlight = false
+    private static var exportInFlight = false
+
+    static var logsDirectory: URL { DiagnosticLog.shared.logDirectory ?? NativeAppIdentity.logsDirectory() }
+    static var feedbackDirectory: URL { logsDirectory.appendingPathComponent("Feedback", isDirectory: true) }
+
+    /// Opens a prefilled GitHub issue and prepares a zip with the diagnostic
+    /// summary, the last 30 minutes of logs and recent crash reports. The zip is
+    /// selected in Finder so it can be dragged into the issue.
     static func feedback(error: String? = nil) {
-        var components = URLComponents(string: "https://github.com/GodD6366/DeskFuse/issues/new")
-        let summary = devices?.diagnostics(includeDetails: false) ?? environment(includePID: false) + "\n" + permissionSummary
-        let prompt = error == nil ? "" : "\n请描述看到的错误提示。\n"
-        components?.queryItems = [URLQueryItem(name: "body", value: "问题描述：\n\n\(prompt)\n诊断摘要：\n\(summary)")]
-        if let url = components?.url { NSWorkspace.shared.open(url) }
+        DFLog.info("feedback", "用户发起反馈" + (error.map { "；界面提示：\($0)" } ?? ""))
+        guard !feedbackInFlight else { return }
+        feedbackInFlight = true
+        Task { @MainActor in
+            defer { feedbackInFlight = false }
+            let summary = await diagnosticSummary(error: error, includeDetails: true)
+            let destination = feedbackDirectory.appendingPathComponent(NativeDiagnosticBundle.archiveName(kind: .feedback))
+            let request = NativeDiagnosticBundle.Request(kind: .feedback, recentWindow: feedbackLogWindow, summary: summary)
+            let logs = logsDirectory
+            let feedbackDirectory = feedbackDirectory
+            let window = feedbackLogWindow
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (NativeDiagnosticBundle.Result?, String?, [String]) in
+                var result: NativeDiagnosticBundle.Result?
+                var failure: String?
+                do {
+                    result = try NativeDiagnosticBundle.build(request, logDirectory: logs,
+                                                              crashDirectories: NativeDiagnosticBundle.defaultCrashDirectories(),
+                                                              destination: destination)
+                    NativeDiagnosticBundle.prune(directory: feedbackDirectory, keep: 5)
+                } catch {
+                    failure = error.localizedDescription
+                    DFLog.error("feedback", "反馈诊断包生成失败", error: error)
+                }
+                let problems = DiagnosticLogReader.entries(in: logs, since: Date().addingTimeInterval(-window),
+                                                           minimumLevel: .warning, maxBytes: 64 << 10)
+                return (result, failure, problems.entries.map(\.text))
+            }.value
+            let (result, failure, problems) = prepared
+            if let result {
+                DFLog.info("feedback", "反馈诊断包已生成：\(result.archive.lastPathComponent)，日志 \(result.recentEntryCount) 条，崩溃报告 \(result.crashReports.count) 份")
+                NSWorkspace.shared.activateFileViewerSelecting([result.archive])
+            }
+            let draft = NativeFeedbackIssue.Draft(
+                error: error,
+                summary: (devices?.diagnostics(includeDetails: false)
+                    ?? environment(includePID: false) + "\n" + permissionSummary) + "\n" + logSummary,
+                minimalSummary: environment(includePID: false),
+                archiveName: result?.archive.lastPathComponent,
+                archiveFailure: failure,
+                windowMinutes: Int(window / 60),
+                recentProblems: problems)
+            if let url = NativeFeedbackIssue.url(for: draft) { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    /// Lets the user save a zip with every retained log file, the last 30
+    /// minutes merged into one file, the full diagnostic summary and crash reports.
+    static func exportDiagnostics() {
+        guard !exportInFlight else { return }
+        let panel = NSSavePanel()
+        panel.title = "导出诊断日志"
+        panel.message = "包含近 7 天日志、最近 30 分钟日志汇总、诊断摘要和崩溃报告，不含剪贴板与文件内容。"
+        panel.nameFieldStringValue = NativeDiagnosticBundle.archiveName(kind: .export)
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        panel.directoryURL = .downloadsDirectory
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        exportInFlight = true
+        DFLog.info("diagnostics", "用户导出诊断日志")
+        Task { @MainActor in
+            defer { exportInFlight = false }
+            let summary = await diagnosticSummary(error: nil, includeDetails: true)
+            let request = NativeDiagnosticBundle.Request(kind: .export, recentWindow: feedbackLogWindow, summary: summary)
+            let logs = logsDirectory
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try NativeDiagnosticBundle.build(request, logDirectory: logs,
+                                                     crashDirectories: NativeDiagnosticBundle.defaultCrashDirectories(),
+                                                     destination: destination)
+                }.value
+                DFLog.info("diagnostics", "诊断日志已导出：\(result.archive.lastPathComponent)")
+                NSWorkspace.shared.activateFileViewerSelecting([result.archive])
+            } catch {
+                DFLog.error("diagnostics", "诊断日志导出失败", error: error)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "诊断日志没有导出"
+                alert.informativeText = "\(error.localizedDescription)\n可以改选其他保存位置重试，或打开日志文件夹手动附上。"
+                alert.addButton(withTitle: "好")
+                alert.addButton(withTitle: "打开日志文件夹")
+                if alert.runModal() == .alertSecondButtonReturn { openLogsFolder() }
+            }
+        }
+    }
+
+    /// Opens the durable log as early as possible in `main()`, before any window
+    /// or runtime exists, so startup failures are captured too.
+    static func startLogging() {
+        do {
+            try DiagnosticLog.shared.configure(directory: NativeAppIdentity.logsDirectory(), process: "app",
+                                               trackSession: true, version: version)
+        } catch {
+            DFLog.error("app", "日志文件不可写，只写入系统日志", error: error)
+        }
+        DiagnosticCrashCapture.install()
+        DFLog.info("app", "启动 \(environment().replacingOccurrences(of: "\n", with: "；"))；bundle=\(Bundle.main.bundlePath)")
+        if let previous = DiagnosticLog.shared.previousSession {
+            DFLog.warning("app", "上次运行未正常退出（pid \(previous.pid)，启动于 \(previous.startedAt.formatted(.iso8601))，版本 \(previous.version)）；可能是崩溃、强制退出或断电，导出诊断时会附上系统崩溃报告")
+        }
+    }
+
+    static func openLogsFolder() {
+        let directory = logsDirectory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(directory)
+    }
+
+    /// Full summary for diagnostic bundles (never sent in a URL).
+    static func diagnosticSummary(error: String?, includeDetails: Bool) async -> String {
+        var text = "# \(NativeAppIdentity.displayName) 诊断摘要\n"
+        text += devices?.diagnostics(includeDetails: includeDetails) ?? environment(includePID: includeDetails) + "\n" + permissionSummary + "\n\n"
+        if let runtime { text += await runtime.diagnostics(error: error) + "\n" }
+        else if let error { text += "error=\(error)\n" }
+        text += logSummary
+        return text
+    }
+
+    static var logSummary: String {
+        var lines = ["log_directory=\((logsDirectory.path as NSString).abbreviatingWithTildeInPath)"]
+        if let previous = DiagnosticLog.shared.previousSession {
+            lines.append("previous_unclean_exit=pid \(previous.pid), started \(previous.startedAt.formatted(.iso8601)), version \(previous.version)")
+        } else {
+            lines.append("previous_unclean_exit=none")
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     static var version: String {
@@ -38,7 +172,7 @@ enum DeskFuseSupport {
     static func copyEnvironment(runtime: AppRuntime) async {
         let deviceReport = devices?.diagnostics() ?? environment() + "\n" + permissionSummary
         let historyReport = await runtime.diagnostics(error: nil)
-        copy(deviceReport + "\n" + historyReport)
+        copy(deviceReport + "\n" + historyReport + "\n" + logSummary)
     }
 
     @discardableResult
