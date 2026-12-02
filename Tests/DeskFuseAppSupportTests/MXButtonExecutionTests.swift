@@ -60,6 +60,32 @@ import Testing
         }
     }
 
+    @Test func perAppOverrideTakesPrecedenceAndReleasesOriginalActionAcrossAppSwitch() throws {
+        let profile = try MouseProfile(
+            version: 3,
+            name: "MX Apps",
+            global: [.init(controlID: 0xC3, action: .missionControl)],
+            applications: [
+                .init(bundleID: "com.apple.Safari", controls: [.init(controlID: 0xC3, action: .mouseButton(1))]),
+            ]
+        )
+        var execution = MXButtonExecution(profile: profile)
+        #expect(try execution.next(event(profile, phase: .down, id: 0xC3), targetBundleID: "com.apple.Safari") == [
+            .semantic(.press(.button(1))),
+        ])
+        // Even if the foreground app changes before button release, release matches the pressed button.
+        #expect(try execution.next(event(profile, phase: .up, id: 0xC3), targetBundleID: "com.apple.finder") == [
+            .semantic(.release(.button(1))),
+        ])
+        // Other apps fall back to the global mapping.
+        let control = InputControl.key(page: 7, usage: 224)
+        let arrow = InputControl.key(page: 7, usage: 82)
+        #expect(try execution.next(event(profile, phase: .down, id: 0xC3), targetBundleID: "com.apple.finder") == [
+            .semantic(.press(control)), .semantic(.press(arrow)),
+            .semantic(.release(arrow)), .semantic(.release(control)),
+        ])
+    }
+
     private func event(_ profile: MouseProfile, phase: MouseIntentPhase, id: UInt16 = 0xC4, version: UInt64? = nil) throws -> MouseIntentEvent {
         try MouseIntentEvent(profileID: profile.id, profileVersion: version ?? profile.version, controlID: id, phase: phase)
     }

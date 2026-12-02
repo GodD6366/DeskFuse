@@ -33,8 +33,11 @@ not a browser or WebView wrapper, and it does not revive the old v2-native pages
   a central radial sound-pressure ring with live dB readout during active streams,
   and a compact bottom driver dock whose maintenance popover keeps service actions,
   system paths, and diagnostics out of the primary canvas.
-- Mouse: physical G502/MX Master photos on the dotted canvas, numbered hotspots,
-  leader lines, and per-button action popovers. No white photo plate.
+- Mouse: full-bleed dotted stage with physical G502/MX Master photos (`侧面` / `顶部`)
+  plus a unified top-down schematic (`按钮布局`, also the primary canvas for generic mice),
+  floating callout cards with hairline leader lines and minimalist white anchor dots,
+  a per-app profile scope switcher (`所有 App` + `+`), and a bottom floating capsule dock
+  for perspective switching, feel/DPI, SmartShift, device info, and profile sync.
 - Workflows: list plus step pipeline and run panel; auto rules use a
   trigger → conditions → actions strip. Empty libraries use one full-width
   empty state, not two competing ones.

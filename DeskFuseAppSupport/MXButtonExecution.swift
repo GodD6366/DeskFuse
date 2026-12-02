@@ -26,7 +26,24 @@ public struct MXButtonExecution {
         Set(profile.global.filter { controls.contains($0.controlID) && supports($0.action) }.map(\.controlID))
     }
 
-    public mutating func next(_ event: MouseIntentEvent, hotKeys: [String: Any] = [:]) throws -> [InputInjection]? {
+    public static func resolvedAction(
+        controlID: UInt16,
+        in profile: MouseProfile,
+        targetBundleID: String?
+    ) -> MouseActionIntent? {
+        if let targetBundleID,
+           let app = profile.applications.first(where: { $0.bundleID == targetBundleID }),
+           let mapping = app.controls.first(where: { $0.controlID == controlID }) {
+            return mapping.action
+        }
+        return profile.global.first(where: { $0.controlID == controlID })?.action
+    }
+
+    public mutating func next(
+        _ event: MouseIntentEvent,
+        hotKeys: [String: Any] = [:],
+        targetBundleID: String? = nil
+    ) throws -> [InputInjection]? {
         guard event.profileID == profile.id, event.profileVersion == profile.version,
               Self.controls.contains(event.controlID) else { return nil }
         switch event.phase {
@@ -38,7 +55,7 @@ public struct MXButtonExecution {
             return nil
         case .gesture: return nil
         case .down:
-            guard let action = profile.global.first(where: { $0.controlID == event.controlID })?.action,
+            guard let action = Self.resolvedAction(controlID: event.controlID, in: profile, targetBundleID: targetBundleID),
                   Self.supports(action), held[event.controlID] == nil else { return nil }
             let alreadyHeld = held.values.contains(action)
             held[event.controlID] = action
