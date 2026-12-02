@@ -317,6 +317,7 @@ struct MicrophonePageView: View {
             isCurrent ? DFPalette.accent.opacity(scheme == .dark ? 0.18 : 0.10) : Color.clear,
             in: Capsule()
         )
+        .contentShape(Capsule())
     }
 
     // MARK: - Status Model (Concise, Zero Protocol Chatter)
@@ -899,6 +900,7 @@ struct MicrophonePageView: View {
                     } badge: {
                         DFIcon(isMuted ? .micOff : .mic, size: 12)
                     }
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("切换声音来源，当前为 \(titleText)")
@@ -1360,6 +1362,7 @@ struct MicrophonePageView: View {
                     Capsule()
                         .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
                 }
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("驱动维护")

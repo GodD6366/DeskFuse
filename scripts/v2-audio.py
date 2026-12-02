@@ -3882,6 +3882,42 @@ def cmd_recover(args: argparse.Namespace) -> int:
     return 0 if result["activation"].get("ok") is not False else 2
 
 
+def _audio_content_fingerprint(app_requirement: str, core_requirement: str) -> str:
+    """Deterministic SHA-256 of audio component sources, plists, and code-signing requirements.
+
+    Excludes build timestamps, codesign timestamps, and random Mach-O LC_UUIDs so
+    rebuilding or re-signing DeskFuse without audio component changes does not
+    falsely prompt users to upgrade the virtual microphone driver.
+    """
+    hasher = hashlib.sha256()
+    hasher.update(b"deskfuse-v2-audio-content-v1\0")
+    hasher.update(f"app_requirement={app_requirement}\0".encode("utf-8"))
+    hasher.update(f"core_requirement={core_requirement}\0".encode("utf-8"))
+    source_roots = (
+        ROOT / "AudioBroker",
+        ROOT / "AudioDriver",
+        ROOT / "CAudioRing",
+    )
+    entries: list[tuple[str, Path]] = []
+    for directory in source_roots:
+        if not directory.is_dir():
+            continue
+        for file_path in sorted(directory.rglob("*")):
+            if not file_path.is_file() or file_path.is_symlink():
+                continue
+            rel = file_path.relative_to(ROOT).as_posix()
+            if any(part.startswith(".") for part in Path(rel).parts):
+                continue
+            entries.append((rel, file_path))
+    entries.sort(key=lambda item: item[0])
+    for rel, file_path in entries:
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(file_path.read_bytes())
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
 def cmd_record_build(args: argparse.Namespace) -> int:
     architecture = args.architecture
     if architecture not in ("arm64", "x86_64", "universal"):
@@ -3918,6 +3954,12 @@ def cmd_record_build(args: argparse.Namespace) -> int:
         raise LifecycleError(
             f"coreaudiod peer requirement is missing from broker slice(s) {missing_core}"
         )
+    driver_sha256: Optional[str] = None
+    if getattr(args, "driver", None):
+        driver_bundle = _safe_absolute_path(args.driver, "driver bundle")
+        driver_binary = driver_bundle / "Contents" / "MacOS" / DRIVER_EXECUTABLE
+        _assert_file_security(driver_binary, executable=True)
+        driver_sha256 = _component_meta(driver_binary, "file")["sha256"]
     output = _safe_absolute_path(args.output, "build metadata output")
     _assert_no_symlink_components(output.parent)
     data = {
@@ -3926,11 +3968,14 @@ def cmd_record_build(args: argparse.Namespace) -> int:
         "architecture": architecture,
         "broker_sha256": meta["sha256"],
         "broker_archs": macho["archs"],
+        "content_sha256": _audio_content_fingerprint(app_requirement, core_requirement),
         "app_requirement": app_requirement,
         "core_requirement": core_requirement,
         "generated_by": "scripts/build-v2-audio-broker.sh",
         "generated_at": _now(),
     }
+    if driver_sha256 is not None:
+        data["driver_sha256"] = driver_sha256
     _write_json(output, data, 0o644, owner_root=False)
     print(f"Wrote build metadata: {output}")
     if not app_requirement:
@@ -4003,6 +4048,7 @@ def _build_parser() -> argparse.ArgumentParser:
     record = subparsers.add_parser("record-build", help=argparse.SUPPRESS)
     record.add_argument("--output", required=True)
     record.add_argument("--binary", required=True)
+    record.add_argument("--driver", default=None)
     record.add_argument("--architecture", required=True)
     record.add_argument("--app-requirement", default="")
     record.add_argument("--core-requirement", default=DEFAULT_CORE_REQUIREMENT)

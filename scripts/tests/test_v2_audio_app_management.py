@@ -250,3 +250,70 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(legacy_info.read_bytes(), previous)
         self.assertFalse((self.root / "probes").exists())
+
+    def test_install_persists_restores_and_uninstalls_build_metadata(self):
+        meta_dest = self.root / "state" / "installed.build.json"
+        meta_src = self.sources[0].with_name("DeskFuseAudioBroker.build.json")
+        meta_src.write_text('{"schema":1,"content_sha256":"' + ('a' * 64) + '"}\n')
+
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(meta_dest.is_file())
+        self.assertEqual(meta_dest.read_text(), meta_src.read_text())
+
+        # Failed upgrade rolls installed.build.json back to the prior content.
+        old_meta = meta_dest.read_text()
+        meta_src.write_text('{"schema":1,"content_sha256":"' + ('b' * 64) + '"}\n')
+        (self.root / "fail-new").touch()
+        failed = self.install()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(meta_dest.read_text(), old_meta)
+
+        # Uninstall removes installed.build.json.
+        (self.root / "fail-new").unlink()
+        uninstall = subprocess.run(["/bin/bash", self.script, "uninstall", "no-restart"],
+                                   capture_output=True, text=True, timeout=8)
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertFalse(meta_dest.exists())
+
+    def test_record_build_content_fingerprint_is_deterministic_across_rebuilds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = pathlib.Path(directory).resolve()
+            driver_out = workspace / "driver"
+            broker_a = workspace / "broker-a"
+            broker_b = workspace / "broker-b"
+            req_a = 'anchor apple generic and certificate leaf[subject.OU] = "UNZ234UP68" and identifier "com.deskfuse.app"'
+            req_b = 'anchor apple generic and certificate leaf[subject.OU] = "OTHER12345" and identifier "com.deskfuse.app"'
+            subprocess.run([ROOT / "scripts/build-v2-audio-driver.sh", "arm64", "--out", driver_out],
+                           check=True, capture_output=True, timeout=30)
+            subprocess.run([ROOT / "scripts/build-v2-audio-broker.sh", "arm64", "--out", broker_a,
+                            "--app-requirement", req_a],
+                           check=True, capture_output=True, timeout=30)
+            subprocess.run([ROOT / "scripts/build-v2-audio-broker.sh", "arm64", "--out", broker_b,
+                            "--app-requirement", req_a],
+                           check=True, capture_output=True, timeout=30)
+            import json
+            meta_a = json.loads((broker_a / "DeskFuseAudioBroker.build.json").read_text())
+            meta_b = json.loads((broker_b / "DeskFuseAudioBroker.build.json").read_text())
+            self.assertEqual(len(meta_a["content_sha256"]), 64)
+            self.assertEqual(meta_a["content_sha256"], meta_b["content_sha256"])
+
+            # Recording with --driver captures driver_sha256 and keeps content_sha256 stable; changing app_requirement changes it.
+            recorded = workspace / "recorded.build.json"
+            subprocess.run([sys.executable, ROOT / "scripts/v2-audio.py", "record-build",
+                            "--output", recorded,
+                            "--binary", broker_a / "DeskFuseAudioBroker",
+                            "--driver", driver_out / "DeskFuseV2AudioDriver.driver",
+                            "--architecture", "arm64",
+                            "--app-requirement", req_a],
+                           check=True, capture_output=True, timeout=30)
+            meta_with_driver = json.loads(recorded.read_text())
+            self.assertEqual(meta_with_driver["content_sha256"], meta_a["content_sha256"])
+            self.assertEqual(len(meta_with_driver["driver_sha256"]), 64)
+
+            broker_other = workspace / "broker-other"
+            subprocess.run([ROOT / "scripts/build-v2-audio-broker.sh", "arm64", "--out", broker_other,
+                            "--app-requirement", req_b],
+                           check=True, capture_output=True, timeout=30)
+            meta_other = json.loads((broker_other / "DeskFuseAudioBroker.build.json").read_text())
+            self.assertNotEqual(meta_other["content_sha256"], meta_a["content_sha256"])

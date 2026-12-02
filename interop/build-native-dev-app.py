@@ -542,6 +542,8 @@ def bundle_v2_audio_components(
                 str(broker_meta),
                 "--binary",
                 str(broker_bin),
+                "--driver",
+                str(driver_bundle),
                 "--architecture",
                 audio_arch,
                 "--app-requirement",

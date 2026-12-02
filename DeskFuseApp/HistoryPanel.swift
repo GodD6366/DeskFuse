@@ -31,6 +31,7 @@ final class HistoryPanelModel: ObservableObject {
     @Published var pasteTargetName: String?
     @Published var editingTitleEntry: HistoryEntry?
     @Published private(set) var previewingID: UUID?
+    @Published private(set) var appearance: NativeAppearanceMode
 
     let previewAnchor = HistoryPanelQuickLookAnchor()
 
@@ -69,6 +70,7 @@ final class HistoryPanelModel: ObservableObject {
 
     init(runtime: AppRuntime) {
         self.runtime = runtime
+        self.appearance = runtime.preferences.appearance
         runtime.$isReady
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.reload(immediate: true) }
@@ -82,6 +84,16 @@ final class HistoryPanelModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.reloadWorkflows() }
             .store(in: &cancellables)
+        runtime.$preferences
+            .map(\.appearance)
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in self?.appearance = $0 }
+            .store(in: &cancellables)
+    }
+
+    func setAppearance(_ mode: NativeAppearanceMode) {
+        runtime.updatePreferences { $0.appearance = mode }
     }
 
     var selectedEntry: HistoryEntry? {
@@ -808,7 +820,7 @@ struct HistoryPanelView: View {
                         .frame(width: 34, height: 30)
                         .foregroundStyle(active ? DFPalette.accent : DFPalette.secondaryText(scheme))
                         .background(
-                            active ? DFPalette.accent.opacity(0.16) : Color.clear,
+                            active ? DFPalette.elevated(scheme) : Color.clear,
                             in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
                         )
                         .contentShape(Rectangle())
@@ -1035,12 +1047,13 @@ struct HistoryPanelView: View {
                 Text(message)
                     .font(DFType.caption)
                     .lineLimit(1)
-                    .foregroundStyle(scheme == .dark ? Color.white.opacity(0.9) : Color.primary.opacity(0.86))
+                    .foregroundStyle(Color.primary)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
-            .background(.regularMaterial, in: Capsule())
-            .overlay { Capsule().strokeBorder(DFPalette.border, lineWidth: DFMetrics.hairline) }
+            .background(DFPalette.elevated(scheme), in: Capsule())
+            .overlay { Capsule().strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
+            .shadow(color: DFShadow.hoverColor, radius: 10, y: 4)
             .padding(.top, 50)
             .transition(.opacity)
             .allowsHitTesting(false)
@@ -1115,6 +1128,8 @@ struct HistoryPanelView: View {
             } else {
                 Button { model.query = "" } label: {
                     DFIcon(.xCircle, size: 13)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(DFPalette.secondaryText(scheme))
@@ -1128,6 +1143,13 @@ struct HistoryPanelView: View {
             DFPalette.control(scheme),
             in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
         )
+        .overlay {
+            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                .strokeBorder(
+                    searchFocused ? DFPalette.accent : DFPalette.border,
+                    lineWidth: searchFocused ? 1.25 : DFMetrics.hairline
+                )
+        }
     }
 
     private var filterTabs: some View {
@@ -1166,14 +1188,20 @@ struct HistoryPanelView: View {
         Button(action: action) {
             Text(title)
                 .font(active ? DFType.caption.weight(.semibold) : DFType.caption)
-                .foregroundStyle(active ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                .foregroundStyle(active ? Color.white : DFPalette.secondaryText(scheme))
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
-                    active ? DFPalette.selection : DFPalette.control(scheme),
+                    active ? DFPalette.accentFill : DFPalette.control(scheme),
                     in: Capsule()
                 )
+                .overlay {
+                    if !active {
+                        Capsule().strokeBorder(DFPalette.border, lineWidth: DFMetrics.hairline)
+                    }
+                }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
@@ -1188,6 +1216,19 @@ struct HistoryPanelView: View {
             Divider()
             Button(model.isDockMode ? "切换为竖版面板" : "切换为横版面板") {
                 onToggleLayout()
+            }
+            Menu("外观") {
+                ForEach(NativeAppearanceMode.allCases) { mode in
+                    Button {
+                        model.setAppearance(mode)
+                    } label: {
+                        if model.appearance == mode {
+                            Label(mode.title, systemImage: "checkmark")
+                        } else {
+                            Text(mode.title)
+                        }
+                    }
+                }
             }
             Divider()
             Button("打开 DeskFuse") {
@@ -1459,6 +1500,7 @@ private struct HistoryPanelGridCard: View {
 
     @State private var thumbnail: NSImage?
     @State private var loading = false
+    @Environment(\.colorScheme) private var scheme
 
     private static let maxContentHeight: CGFloat = 160
 
@@ -1473,7 +1515,7 @@ private struct HistoryPanelGridCard: View {
         let shape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
         ZStack(alignment: .topLeading) {
             shape
-                .fill(selected ? DFPalette.selection : Color(nsColor: .quaternaryLabelColor).opacity(0.22))
+                .fill(selected ? DFPalette.selectedSurface(scheme) : DFPalette.surface(scheme))
                 .overlay(alignment: .bottomTrailing) { watermark }
                 .clipShape(shape)
 
@@ -1488,7 +1530,7 @@ private struct HistoryPanelGridCard: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                        .background(selected ? DFPalette.accent.opacity(0.08) : Color.primary.opacity(0.04))
+                        .background(selected ? DFPalette.accent.opacity(0.12) : DFPalette.control(scheme))
                         .overlay(alignment: .bottom) { Divider().opacity(0.5) }
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2, perform: onEditTitle)
@@ -1521,8 +1563,8 @@ private struct HistoryPanelGridCard: View {
         .clipShape(shape)
         .overlay {
             shape.strokeBorder(
-                selected ? DFPalette.accent.opacity(0.25) : Color(nsColor: .separatorColor).opacity(0.6),
-                lineWidth: 1
+                selected ? DFPalette.accent : DFPalette.border,
+                lineWidth: selected ? DFMetrics.selectionStroke : DFMetrics.hairline + 0.25
             )
         }
         .contentShape(shape)
@@ -1693,7 +1735,7 @@ private struct HistoryDockCard: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(
-                tint.opacity(scheme == .dark ? 0.26 : 0.15),
+                tint.opacity(scheme == .dark ? 0.18 : 0.14),
                 in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
             )
 
@@ -1797,15 +1839,12 @@ private struct HistoryDockCard: View {
     }
 
     private var cardBackground: some ShapeStyle {
-        if selected {
-            return AnyShapeStyle(DFPalette.accent.opacity(scheme == .dark ? 0.16 : 0.08))
-        }
-        return AnyShapeStyle(DFPalette.surface(scheme))
+        AnyShapeStyle(selected ? DFPalette.selectedSurface(scheme) : DFPalette.surface(scheme))
     }
 
     private var borderColor: Color {
         if selected { return DFPalette.accent }
-        if hovering { return DFPalette.accent.opacity(0.45) }
+        if hovering { return DFPalette.accent.opacity(0.55) }
         return DFPalette.border
     }
 
@@ -1814,9 +1853,9 @@ private struct HistoryDockCard: View {
     }
 
     private var shadow: (color: Color, radius: CGFloat, y: CGFloat) {
-        if selected { return (DFPalette.accent.opacity(0.22), 12, 5) }
-        if hovering { return (Color.black.opacity(0.16), 12, 4) }
-        return (Color.black.opacity(0.07), 3, 1)
+        if selected { return (DFPalette.accent.opacity(scheme == .dark ? 0.28 : 0.20), 10, 4) }
+        if hovering { return (Color.black.opacity(scheme == .dark ? 0.34 : 0.14), 10, 4) }
+        return (Color.black.opacity(scheme == .dark ? 0.22 : 0.06), 3, 1)
     }
 
     @MainActor
@@ -1905,9 +1944,14 @@ private struct HistoryPanelChrome: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: dock ? DFRadius.card : DFRadius.panel, style: .continuous)
         if dock {
             content
-                .background(.regularMaterial, in: shape)
+                .background {
+                    ZStack {
+                        shape.fill(scheme == .dark ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.regularMaterial))
+                        shape.fill(DFPalette.dockBackdropTint(scheme))
+                    }
+                }
                 .clipShape(shape)
-                .overlay { shape.strokeBorder(DFPalette.border, lineWidth: DFMetrics.hairline) }
+                .overlay { shape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
         } else {
             content
                 .background(DFPalette.canvas(scheme), in: shape)

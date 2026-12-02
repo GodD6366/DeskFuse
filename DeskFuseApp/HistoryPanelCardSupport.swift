@@ -745,6 +745,10 @@ final class HistoryPanelQuickLookBubbleController: NSObject, NSPopoverDelegate {
 
     func isAnchored(to view: NSView) -> Bool { isShown && positioningView === view }
 
+    func syncAppearance(_ appearance: NSAppearance?) {
+        popover?.appearance = appearance
+    }
+
     func present(
         entryID: UUID,
         from anchor: NSView,
@@ -783,6 +787,7 @@ final class HistoryPanelQuickLookBubbleController: NSObject, NSPopoverDelegate {
         positioningView = anchor
         presentedEntryID = entryID
         presented = true
+        popover.appearance = NSApp.appearance
         if !popover.isShown {
             let parentWasKey = parent.isKeyWindow
             let rect = anchor.convert(anchor.historyPreviewVisibleRect, to: container)

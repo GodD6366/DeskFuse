@@ -169,6 +169,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         let keepAwake = NSMenuItem(title: "保持唤醒", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwake.target = self
         menu.addItem(keepAwake)
+        let appearanceItem = NSMenuItem(title: "外观", action: nil, keyEquivalent: "")
+        let appearanceMenu = NSMenu(title: "外观")
+        for mode in NativeAppearanceMode.allCases {
+            let modeItem = NSMenuItem(title: mode.title, action: #selector(selectAppearance(_:)), keyEquivalent: "")
+            modeItem.target = self
+            modeItem.representedObject = mode.rawValue
+            appearanceMenu.addItem(modeItem)
+        }
+        appearanceItem.submenu = appearanceMenu
+        menu.addItem(appearanceItem)
         let settingsMenu = NSMenuItem(title: "设置…", action: #selector(showSettings), keyEquivalent: ",")
         settingsMenu.target = self
         menu.addItem(settingsMenu)
@@ -180,6 +190,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleFileShelf) { return !maintenanceActive && !autoMigration.blocksMainInterface }
+        if item.action == #selector(selectAppearance(_:)) {
+            let raw = item.representedObject as? String
+            let current = runtime?.preferences.appearance.rawValue ?? NativeAppearanceMode.system.rawValue
+            item.state = raw == current ? .on : .off
+            return !maintenanceActive && runtime?.preferencesLoaded == true
+        }
         guard item.action == #selector(toggleKeepAwake) else { return true }
         item.title = runtime?.keepAwake.unavailable == true ? "保持唤醒（未生效）" : "保持唤醒"
         item.state = (runtime?.keepAwake.mode ?? .off) == .off ? .off : .on
@@ -189,6 +205,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func toggleKeepAwake() {
         guard !maintenanceActive, let runtime else { return }
         runtime.setKeepAwake(runtime.keepAwake.mode == .off ? .manual(runtime.preferences.keepAwakeManualDuration) : .off)
+    }
+
+    @objc private func selectAppearance(_ sender: NSMenuItem) {
+        guard !maintenanceActive,
+              let raw = sender.representedObject as? String,
+              let mode = NativeAppearanceMode(rawValue: raw) else { return }
+        runtime?.updatePreferences { $0.appearance = mode }
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -324,8 +347,19 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                     self?.applyHistoryPanelHotKey(preferences)
                     self?.applyShelfHotKey(preferences)
                     self?.applyDockIconPolicy(preferences)
+                    self?.applyAppearancePolicy(preferences)
                 }
             }
+    }
+    private func applyAppearancePolicy(_ preferences: NativePreferences) {
+        guard !selfChecking, runtime.preferencesLoaded, preferences == runtime.preferences else { return }
+        UserDefaults.standard.set(preferences.appearance.rawValue, forKey: NativeAppearanceMode.defaultsKey)
+        let target = preferences.appearance.nsAppearance
+        if NSApp.appearance != target {
+            NSApp.appearance = target
+        }
+        historyPanelController?.panelWindow?.appearance = target
+        HistoryPanelQuickLookBubbleController.shared.syncAppearance(target)
     }
     private func applyDockIconPolicy(_ preferences: NativePreferences) {
         guard !selfChecking, runtime.preferencesLoaded, preferences == runtime.preferences else { return }
@@ -1560,6 +1594,11 @@ struct DeskFuseNativeApp {
         }
         let hideDock = headlessCheck || UserDefaults.standard.bool(forKey: "deskfuse.hideDockIcon")
         application.setActivationPolicy(hideDock ? .accessory : .regular)
+        if !headlessCheck,
+           let rawAppearance = UserDefaults.standard.string(forKey: NativeAppearanceMode.defaultsKey),
+           let appearance = NativeAppearanceMode(rawValue: rawAppearance) {
+            application.appearance = appearance.nsAppearance
+        }
         let delegate = ApplicationDelegate()
         application.delegate = delegate
         withExtendedLifetime(delegate) { application.run() }
@@ -1568,3 +1607,23 @@ struct DeskFuseNativeApp {
 
 /// One-shot guard for the update-handoff quit reply (close finished or deadline hit).
 @MainActor private final class UpdateQuitReply { var done = false }
+
+extension NativeAppearanceMode {
+    static let defaultsKey = "deskfuse.appearance"
+
+    var title: String {
+        switch self {
+        case .system: "自动"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+}

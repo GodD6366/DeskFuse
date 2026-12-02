@@ -477,6 +477,7 @@ struct WorkflowsAutomationPanel: View {
                     RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
                         .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
                 }
+                .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -591,6 +592,7 @@ struct WorkflowsAutomationPanel: View {
                     .strokeBorder(active ? DFPalette.accent.opacity(0.4) : DFPalette.line(scheme),
                                   lineWidth: DFMetrics.hairline)
             }
+            .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
