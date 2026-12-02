@@ -1,0 +1,309 @@
+name: Prerelease
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: read
+
+# 发行版与源码在同一个公开仓库。顶层 GITHUB_TOKEN 只读；只有 publish（创建 Release）、
+# cask（提交 Casks/ 与站点配置）和 pages（触发站点部署）三个 job 单独声明写权限。
+# 签名与发行凭据存放在 `release` environment，只对 `v*` tag 开放（tag 由 ruleset
+# 限定管理员创建）；读取 secrets 的 job 必须声明 environment: release。
+# 自托管 runner 不执行未审阅代码（见 ci.yml）。
+
+concurrency:
+  group: prerelease-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    environment: release
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
+    timeout-minutes: 10
+    outputs:
+      exists: ${{ steps.probe.outputs.exists }}
+      release_repository: ${{ steps.distribution.outputs.release_repository }}
+      arm64_asset: ${{ steps.distribution.outputs.arm64_asset }}
+      x86_64_asset: ${{ steps.distribution.outputs.x86_64_asset }}
+      arm64_zip: ${{ steps.distribution.outputs.arm64_zip }}
+      x86_64_zip: ${{ steps.distribution.outputs.x86_64_zip }}
+      cask_path: ${{ steps.distribution.outputs.cask_path }}
+    steps:
+      - name: Require an existing version tag
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          if [[ ! "$RELEASE_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Select an existing vX.Y.Z tag when running this workflow manually; branches cannot be released. Use gh workflow run release.yml --ref vX.Y.Z."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: distribution
+        run: python3 scripts/distribution-config.py --github-output "$GITHUB_OUTPUT"
+      - name: Verify the release commit passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKFUSE_RELEASE_REPOSITORY: ${{ steps.distribution.outputs.release_repository }}
+        run: python3 scripts/release.py verify-ci --commit "$GITHUB_SHA"
+      - id: probe
+        name: Validate tag and immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          DESKFUSE_RELEASE_REPOSITORY: ${{ steps.distribution.outputs.release_repository }}
+        run: python3 scripts/release.py probe --tag "$RELEASE_TAG" --macos-only
+
+  macos-arm64:
+    environment: release
+    needs: [preflight]
+    env:
+      ARM64_ASSET: ${{ needs.preflight.outputs.arm64_asset }}
+      ARM64_ZIP: ${{ needs.preflight.outputs.arm64_zip }}
+    if: needs.preflight.outputs.exists != 'true'
+    name: macOS arm64 package
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Apple Silicon Swift toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          swift --version
+          xcodebuild -version
+      - name: Import Developer ID
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: ./scripts/import-developer-id.sh
+      - name: Build Developer ID arm64 app zip, DMG and notarize
+        env:
+          RELEASE_METADATA: ${{ github.workspace }}/release.json
+          DESKFUSE_MACOS_ARCH: arm64
+          DESKFUSE_DMG_FINDER_LAYOUT: '0'
+          DESKFUSE_REQUIRE_NOTARIZE: '1'
+          DESKFUSE_BUILD_CACHE_ROOT: ${{ runner.temp }}/deskfuse-release-cache-arm64
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          ./scripts/package-macos.sh --homebrew
+          ./scripts/verify-dmg.sh "dist/$ARM64_ASSET"
+          unzip -t "dist/$ARM64_ZIP" >/dev/null
+          cp dist/.signing dist/signing-arm64.txt
+          swift --version | head -n 1 > dist/swift.txt
+      - name: Remove signing material
+        if: always()
+        run: ./scripts/cleanup-developer-id.sh
+      - name: Store release-macos-arm64 for publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-arm64
+          path: |
+            dist/${{ env.ARM64_ASSET }}
+            dist/${{ env.ARM64_ZIP }}
+            dist/release.json
+            dist/signing-arm64.txt
+            dist/swift.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  macos-x86_64:
+    environment: release
+    needs: [preflight]
+    env:
+      X86_64_ASSET: ${{ needs.preflight.outputs.x86_64_asset }}
+      X86_64_ZIP: ${{ needs.preflight.outputs.x86_64_zip }}
+    if: needs.preflight.outputs.exists != 'true'
+    name: macOS Intel x86_64 package
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify Swift toolchain for Intel cross-compilation
+        run: |
+          test "$(uname -m)" = arm64
+          swift --version
+          xcodebuild -version
+      - name: Import Developer ID
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+        run: ./scripts/import-developer-id.sh
+      - name: Build Developer ID x86_64 app zip, DMG and notarize
+        env:
+          RELEASE_METADATA: ${{ github.workspace }}/release.json
+          DESKFUSE_MACOS_ARCH: x86_64
+          DESKFUSE_DMG_FINDER_LAYOUT: '0'
+          DESKFUSE_REQUIRE_NOTARIZE: '1'
+          DESKFUSE_BUILD_CACHE_ROOT: ${{ runner.temp }}/deskfuse-release-cache-x86_64
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          ./scripts/package-macos.sh --homebrew
+          ./scripts/verify-dmg.sh "dist/$X86_64_ASSET"
+          unzip -t "dist/$X86_64_ZIP" >/dev/null
+          cp dist/.signing dist/signing-x86_64.txt
+      - name: Remove signing material
+        if: always()
+        run: ./scripts/cleanup-developer-id.sh
+      - name: Store release-macos-x86_64 for publish
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-x86_64
+          path: |
+            dist/${{ env.X86_64_ASSET }}
+            dist/${{ env.X86_64_ZIP }}
+            dist/release.json
+            dist/signing-x86_64.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    environment: release
+    needs: [preflight, macos-arm64, macos-x86_64]
+    if: >-
+      always() &&
+      needs.preflight.outputs.exists != 'true' &&
+      needs.macos-arm64.result == 'success' &&
+      needs.macos-x86_64.result == 'success'
+    env:
+      DESKFUSE_RELEASE_REPOSITORY: ${{ needs.preflight.outputs.release_repository }}
+      ARM64_ASSET: ${{ needs.preflight.outputs.arm64_asset }}
+      X86_64_ASSET: ${{ needs.preflight.outputs.x86_64_asset }}
+      ARM64_ZIP: ${{ needs.preflight.outputs.arm64_zip }}
+      X86_64_ZIP: ${{ needs.preflight.outputs.x86_64_zip }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Apple Silicon release archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-arm64
+          path: dist/arm64
+      - name: Download Intel release archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-x86_64
+          path: dist/x86_64
+      - name: Check downloaded archives
+        run: |
+          test -s "dist/arm64/$ARM64_ASSET"
+          test -s "dist/arm64/$ARM64_ZIP"
+          test -s dist/arm64/signing-arm64.txt
+          test -s dist/arm64/swift.txt
+          test -s "dist/x86_64/$X86_64_ASSET"
+          test -s "dist/x86_64/$X86_64_ZIP"
+          test -s dist/x86_64/signing-x86_64.txt
+      - name: Assemble and verify the complete release inventory
+        run: |
+          set -euo pipefail
+          cp "dist/arm64/$ARM64_ASSET" dist/
+          cp "dist/arm64/$ARM64_ZIP" dist/
+          cp "dist/x86_64/$X86_64_ASSET" dist/
+          cp "dist/x86_64/$X86_64_ZIP" dist/
+          cmp dist/arm64/release.json dist/x86_64/release.json
+          cp dist/arm64/release.json dist/release.json
+          cp dist/arm64/signing-arm64.txt dist/.signing-arm64
+          cp dist/x86_64/signing-x86_64.txt dist/.signing-x86_64
+          python3 scripts/release.py inventory --directory dist --commit "$GITHUB_SHA" \
+            --swift "$(cat dist/arm64/swift.txt)" --macos-only
+      - name: Verify, upload draft, then publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py publish --tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --macos-only
+
+  cask:
+    environment: release
+    needs: [preflight, publish]
+    if: >-
+      always() &&
+      needs.preflight.result == 'success' &&
+      needs.publish.result == 'success' &&
+      needs.preflight.outputs.exists != 'true'
+    env:
+      DESKFUSE_RELEASE_REPOSITORY: ${{ needs.preflight.outputs.release_repository }}
+      ARM64_ZIP: ${{ needs.preflight.outputs.arm64_zip }}
+      CASK_PATH: ${{ needs.preflight.outputs.cask_path }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: source
+      - name: Download the published arm64 app package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "${RELEASE_TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "error: unexpected release tag: $RELEASE_TAG" >&2; exit 1; }
+          mkdir -p dist
+          gh release download "$RELEASE_TAG" --repo "$DESKFUSE_RELEASE_REPOSITORY" --pattern "$ARM64_ZIP" --dir dist --clobber
+      - name: Commit refreshed cask and website config
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd source
+          python3 scripts/update-cask.py --zip "../dist/$ARM64_ZIP" --version "${RELEASE_TAG#v}" --cask "$CASK_PATH"
+          git fetch --quiet --depth 1 origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          git show "$RELEASE_TAG:release.json" > /tmp/deskfuse-release-descriptor.json
+          cp /tmp/deskfuse-release-descriptor.json release.json
+          python3 scripts/distribution-config.py --website-output web/src/config/distribution.json
+          git checkout -- release.json
+          if git diff --quiet -- "$CASK_PATH" web/src/config/distribution.json; then
+            echo "Homebrew cask already current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CASK_PATH" web/src/config/distribution.json
+          git commit -m "chore(cask): pin $RELEASE_TAG app package checksum"
+          for attempt in 1 2 3; do
+            git pull --rebase --quiet origin main && git push origin HEAD:main && exit 0
+            sleep $((attempt * 5))
+          done
+          echo "error: failed to push the refreshed cask" >&2
+          exit 1
+
+  pages:
+    needs: [cask]
+    if: always() && needs.cask.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch the Pages deployment on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main

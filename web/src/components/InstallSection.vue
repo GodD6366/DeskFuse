@@ -16,7 +16,7 @@ const releasesUrl = `${REPOSITORY_URL}/releases`
         <h2>安装</h2>
         <p>
           两台电脑都要装。当前版本
-          <a class="link" :href="releaseUrl" target="_blank" rel="noopener">{{ tag }}</a>{{ prerelease ? '（预发行）' : '' }}，需要 macOS 14 或更新。
+          <a class="link" :href="releaseUrl" target="_blank" rel="noopener">{{ tag }}</a>{{ prerelease ? '（预发行）' : '' }}，需要 macOS 15 或更新。
         </p>
       </div>
 

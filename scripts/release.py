@@ -478,7 +478,7 @@ def publish(directory: Path, repo: str, tag: str, commit: str, include_windows: 
         signing_note = "**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP."
     else:
         signing_note = "**Experimental prerelease: ad-hoc signed, not notarized.** macOS may block launch; see README installation limitations."
-    notes = (f"macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
+    notes = (f"macOS 15+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
              "Website download: open the app zip and follow the install window. "
              "Homebrew also installs the app zip. An installed Developer ID build replaces itself from "
              f"`{ARM64_APP_ZIP}` and does not show that window. "

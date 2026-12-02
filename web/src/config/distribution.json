@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "release_repository": "GodD6366/DeskFuse",
-  "legacy_release_repository": "GodD6366/deskfuse-release",
-  "fallback_release_repository": "GodD6366/deskfuse-release",
+  "legacy_release_repository": "",
+  "fallback_release_repository": "GodD6366/DeskFuse",
   "homebrew_tap": "godd6366/deskfuse",
   "cask_token": "deskfuse",
   "assets": {
@@ -10,6 +10,6 @@
     "x86_64": "DeskFuse-x86_64.dmg",
     "windows_x64": "DeskFuse-windows-x64-setup.exe"
   },
-  "fallback_release_tag": "v0.8.3",
+  "fallback_release_tag": "v0.9.0",
   "fallback_app_package": true
 }

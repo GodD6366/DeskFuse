@@ -16,7 +16,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-CACHE_ROOT = (ROOT / ".build/native-dev-app").resolve()
+CACHE_ROOT = Path(os.environ.get("DESKFUSE_BUILD_CACHE_ROOT", str(ROOT / ".build/native-dev-app"))).resolve()
 BUNDLE_ID = "cc.godd.deskfuse.v2.development"
 PRODUCTION_BUNDLE_ID = "com.deskfuse.app"
 # v2 native version file at repository root.
@@ -231,6 +231,7 @@ def prepare_signed_helper(
             sha256_file(source_bin),
             " ".join(sign_cmd),
             "dsym" if dsym_dir is not None else "nodsym",
+            "rpath-fixed-v1",
         ]).encode("utf-8")
     ).hexdigest()[:24]
     entry = CACHE_ROOT / "helpers" / f"{helper_name}-{cache_key}"
@@ -250,6 +251,7 @@ def prepare_signed_helper(
     shutil.copy2(source_bin, dest_bin)
     os.chmod(dest_bin, 0o755)
     strip_executable(dest_bin, dsym_dir)
+    subprocess.run(["python3", str(ROOT / "scripts/macos-rpaths.py"), "--fix", str(dest_bin)], check=True)
     subprocess.run([*sign_cmd, str(dest_bin)], check=True)
 
     entry.parent.mkdir(parents=True, exist_ok=True)
@@ -390,9 +392,9 @@ def resolve_codesign_command(sign_identity: str) -> tuple[list[str], str]:
             matched_name = name
             break
     if matched_name.startswith("Developer ID Application:"):
-        return ["codesign", "--force", "--sign", sign_identity, "--timestamp", "--options", "runtime"], "developer-id"
+        return ["codesign", "--force", "--strict", "--sign", sign_identity, "--timestamp", "--options", "runtime"], "developer-id"
     if matched_name.startswith("Apple Development:"):
-        return ["codesign", "--force", "--sign", sign_identity, "--timestamp=none"], "apple-development"
+        return ["codesign", "--force", "--strict", "--sign", sign_identity, "--timestamp=none"], "apple-development"
     raise SystemExit(
         f"Unrecognized codesign identity: {matched_name or sign_identity}. "
         "Expected an Apple Development or Developer ID Application identity."
@@ -885,6 +887,18 @@ def main() -> None:
     scratch_path.mkdir(parents=True, exist_ok=True)
     # Keep C audio codecs (COpus/CAudioRing) optimized at -O2 even during fast incremental debug Swift builds.
     extra_cc_flags = ["-Xcc", "-O2"] if configuration == "debug" else []
+    # Swift Build can stamp the deployment target as the linked SDK version; pass
+    # the real macOS SDK version so AppKit/SwiftUI opt into macOS 26+ Liquid Glass
+    # while keeping LSMinimumSystemVersion / minos at 15.0.
+    sdk_version = subprocess.check_output(
+        ["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True
+    ).strip()
+    linker_version_flags = [
+        "-Xlinker", "-platform_version",
+        "-Xlinker", "macos",
+        "-Xlinker", APP_INTENTS_DEPLOYMENT_TARGET,
+        "-Xlinker", sdk_version,
+    ]
     base_swift_cmd = [
         "swift", "build",
         "--package-path", ".",
@@ -892,6 +906,7 @@ def main() -> None:
         "--configuration", configuration,
         *build_flags,
         *extra_cc_flags,
+        *linker_version_flags,
     ]
     swiftbuild_bin_path = scratch_path / "out/Products" / ("Release" if configuration == "release" else "Debug")
     bin_path = swiftbuild_bin_path if (swiftbuild_bin_path / "DeskFuseNativeApp").is_file() else Path(
@@ -947,6 +962,16 @@ def main() -> None:
         icns = ROOT / "resources/generated/DeskFuse.icns"
         if icns.is_file():
             shutil.copy2(icns, contents / "Resources/DeskFuse.icns")
+        for license_name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
+            license_src = ROOT / license_name
+            if license_src.is_file():
+                shutil.copy2(license_src, contents / "Resources" / license_name)
+        lucide_license = ROOT / "resources/icons/LICENSE"
+        if lucide_license.is_file():
+            shutil.copy2(lucide_license, contents / "Resources/LICENSE-LUCIDE")
+        prev_install = ROOT / "config/previous-installation.json"
+        if prev_install.is_file():
+            shutil.copy2(prev_install, contents / "Resources/previous-installation.json")
         if release_descriptor is not None:
             (contents / "Resources/release.json").write_text(
                 json.dumps(release_descriptor, indent=2) + "\n",
@@ -976,6 +1001,7 @@ def main() -> None:
             contents / "Resources",
         )
         strip_executable(main_executable, dsym_dir)  # after App Intents extraction, which reads the unstripped binary
+        subprocess.run(["python3", str(ROOT / "scripts/macos-rpaths.py"), "--fix", str(main_executable)], check=True)
         subprocess.run([*sign, "--entitlements", str(ROOT / "resources/DeskFuse.entitlements"), str(staging)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(staging)], check=True)
         if output.exists():

@@ -43,9 +43,14 @@ import shutil, sys
 sys.path.insert(0, str(Path("scripts").resolve()))
 from repository_files import source_files
 out = Path(sys.argv[1])
+allowed_symlinks = {"COpus/vendor"}
 for name in sorted(source_files(worktree=True)):
     path = Path(name)
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink():
+        if name in allowed_symlinks and path.resolve().is_relative_to(Path.cwd().resolve()) and path.resolve().exists():
+            continue
+        raise SystemExit(f"error: cannot scan non-regular source: {name}")
+    if not path.is_file():
         raise SystemExit(f"error: cannot scan non-regular source: {name}")
     dest = out / path
     dest.parent.mkdir(parents=True, exist_ok=True)
