@@ -6,7 +6,20 @@ import Synchronization
 /// events; it reports each cursor move as it happens, so a crossing is decided
 /// on the event that reaches the edge instead of on the next poll.
 public final class MacPointerMonitor: Sendable {
+    public struct PointerSample: Equatable, Sendable {
+        public let location: CGPoint
+        public let deltaX: Double
+        public let deltaY: Double
+
+        public init(location: CGPoint, deltaX: Double, deltaY: Double) {
+            self.location = location
+            self.deltaX = deltaX
+            self.deltaY = deltaY
+        }
+    }
+
     public let locations: AsyncStream<CGPoint>
+    public let samples: AsyncStream<PointerSample>
     /// CFRunLoopStop is safe from any thread.
     private struct Loop: @unchecked Sendable { let value: CFRunLoop }
     private struct State { var stopped = false; var loop: Loop? }
@@ -15,17 +28,29 @@ public final class MacPointerMonitor: Sendable {
 
     private final class Context {
         let continuation: AsyncStream<CGPoint>.Continuation
+        let sampleContinuation: AsyncStream<PointerSample>.Continuation
         var tap: CFMachPort?
-        init(_ continuation: AsyncStream<CGPoint>.Continuation) { self.continuation = continuation }
+        init(
+            _ continuation: AsyncStream<CGPoint>.Continuation,
+            _ sampleContinuation: AsyncStream<PointerSample>.Continuation
+        ) {
+            self.continuation = continuation
+            self.sampleContinuation = sampleContinuation
+        }
     }
 
     public init() {
         let (stream, continuation) = AsyncStream.makeStream(of: CGPoint.self, bufferingPolicy: .bufferingNewest(1))
+        let (sampleStream, sampleContinuation) = AsyncStream.makeStream(of: PointerSample.self, bufferingPolicy: .bufferingNewest(1))
         locations = stream
+        samples = sampleStream
         let shared = shared
         let thread = Thread {
-            defer { continuation.finish() }
-            let context = Context(continuation)
+            defer {
+                continuation.finish()
+                sampleContinuation.finish()
+            }
+            let context = Context(continuation, sampleContinuation)
             guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
                                               eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue,
                                               callback: { _, type, event, info in
@@ -34,7 +59,11 @@ public final class MacPointerMonitor: Sendable {
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     if let tap = context.tap { CGEvent.tapEnable(tap: tap, enable: true) }
                 } else {
-                    context.continuation.yield(event.location)
+                    let location = event.location
+                    let dx = event.getDoubleValueField(.mouseEventDeltaX)
+                    let dy = event.getDoubleValueField(.mouseEventDeltaY)
+                    context.continuation.yield(location)
+                    context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy))
                 }
                 return Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(context).toOpaque()),

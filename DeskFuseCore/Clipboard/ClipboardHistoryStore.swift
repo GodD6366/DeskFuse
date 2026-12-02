@@ -54,7 +54,7 @@ public enum HistoryFavorite: Sendable { case none, reference, offline }
 /// Clipboard presentation kinds. They are derived from immutable formats and
 /// never change copy, retention or network semantics.
 public enum HistoryKind: String, CaseIterable, Sendable {
-    case text, image, rich, link
+    case text, image, rich, link, file
 
     public var title: String {
         switch self {
@@ -62,8 +62,16 @@ public enum HistoryKind: String, CaseIterable, Sendable {
         case .image: "图片"
         case .rich: "富文本"
         case .link: "链接"
+        case .file: "文件"
         }
     }
+}
+
+public enum FinderHistoryReference: Codable, Equatable, Sendable {
+    case local([URL])
+    case remote(transferID: UUID, source: Data, manifestHash: Data)
+
+    public static let format = "public.file-url"
 }
 
 public struct HistoryKindCounts: Sendable, Equatable {
@@ -408,9 +416,9 @@ public actor ClipboardHistoryStore {
         let ocrHitColumn = query.isEmpty ? "0 AS ocr_hit" : "CASE WHEN ocr.text IS NOT NULL AND history_contains(ocr.text, ?) THEN 1 ELSE 0 END AS ocr_hit"
         let outerArguments: [SQLiteValue] = query.isEmpty ? arguments : [.text(query)] + arguments
         let rows = try db.rows("""
-            SELECT page.*,substr(ocr.text,1,120) AS ocr_preview,\(ocrHitColumn) FROM (
+            SELECT page.*,f.local AS finder_local,f.source AS finder_source,substr(ocr.text,1,120) AS ocr_preview,\(ocrHitColumn) FROM (
                 SELECT h.*\(position) FROM history h\(membershipJoin)\(filter) ORDER BY \(order) LIMIT ? OFFSET ?
-            ) page LEFT JOIN history_ocr ocr ON ocr.history_id=page.id
+            ) page LEFT JOIN history_ocr ocr ON ocr.history_id=page.id LEFT JOIN finder_history f ON f.history_id=page.id
             ORDER BY \(pageOrder)
             """, outerArguments)
         guard !rows.isEmpty else { return [] }
@@ -453,12 +461,12 @@ public actor ClipboardHistoryStore {
                 : (textBytes > 0 ? textBytes : Int(types.compactMap { $0["byte_count"]?.int }.max() ?? 0))
             let listIDs = (memberships[text] ?? []).compactMap { $0["list_id"]?.text }
             return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", title: row["title"]?.text ?? "", favorite: row["favorite"]?.int == 1,
-                                offlineFavorite: row["offline_favorite"]?.int == 1, availability: availability,
+                                offlineFavorite: row["offline_favorite"]?.int == 1, availability: row["finder_local"]?.int == 1 ? .local : availability,
                                 lastUsedMilliseconds: row["last_used"]?.int ?? 0,
-                                formats: types.compactMap { $0["type"]?.text },
+                                formats: row["finder_local"]?.int != nil ? [FinderHistoryReference.format] : types.compactMap { $0["type"]?.text },
                                 recognizedPreview: row["ocr_preview"]?.text,
                                 sourceAppID: rawSourceApp.isEmpty ? nil : rawSourceApp,
-                                sourceDeviceFingerprint: sourceFingerprints[text],
+                                sourceDeviceFingerprint: row["finder_source"]?.bytes.flatMap { try? DeviceID(spkiSHA256: Array($0)).fingerprint } ?? sourceFingerprints[text],
                                 byteCount: primaryBytes,
                                 textByteCount: textBytes,
                                 listIDs: listIDs,
@@ -513,13 +521,59 @@ public actor ClipboardHistoryStore {
         return result
     }
 
+    public func recordFiles(_ reference: FinderHistoryReference, names: [String], sourceAppID: String? = nil) throws -> UUID {
+        let now = try instant()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let payload = try encoder.encode(reference)
+        guard !names.isEmpty, payload.count <= 1_048_576,
+              names.allSatisfy({ !$0.isEmpty && !$0.contains("/") }) else { throw HistoryError.invalidData }
+        let preview = String(names.joined(separator: "、").prefix(16_384))
+        let hash = "files:" + Data(SHA256.hash(data: payload)).hex
+        let local: Int64
+        let source: Data?
+        switch reference {
+        case .local(let urls):
+            guard urls.map(\.lastPathComponent) == names, urls.allSatisfy(\.isFileURL) else { throw HistoryError.invalidData }
+            local = 1; source = nil
+        case .remote(_, let fingerprint, let digest):
+            guard fingerprint.count == 32, digest.count == 32 else { throw HistoryError.invalidData }
+            local = 1; source = fingerprint
+        }
+        if let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text,
+           let id = UUID(uuidString: existing) {
+            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(existing)])
+            return id
+        }
+        let id = UUID()
+        let trimmed = try db.transaction {
+            let evicted = try ensurePhysicalHeadroom(additionalDatabaseBytes: payload.count + preview.utf8.count * 4 + 16384,
+                                                     evicting: (nil, now.uptimeMilliseconds))
+            let key = SQLiteValue.text(id.uuidString)
+            try db.execute("INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,source_app_id) VALUES(?,?,?,?,0,0,?)",
+                           [key,.text(hash),.integer(now.wallMilliseconds),.text(preview),.text(sourceAppID ?? "")])
+            try db.execute("INSERT INTO finder_history(history_id,reference,local,source) VALUES(?,?,?,?)", [key,.blob(payload),.integer(local),source.map(SQLiteValue.blob) ?? .null])
+            try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [key,.text(preview)])
+            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,'')", [key])
+            return try trim(excluding: id.uuidString, now: now.uptimeMilliseconds) || evicted
+        }
+        if trimmed { try reconcileDeadlines(); try sweepFiles() }
+        try finishWriteMaintenance()
+        return id
+    }
+
+    public func fileReference(_ id: UUID) throws -> FinderHistoryReference? {
+        guard let bytes = try db.rows("SELECT reference FROM finder_history WHERE history_id=?", [.text(id.uuidString)]).first?["reference"]?.bytes else { return nil }
+        return try JSONDecoder().decode(FinderHistoryReference.self, from: bytes)
+    }
+
     /// Global counts for the clipboard sidebar. They intentionally do not
     /// depend on the current search or list filter, matching a library index
     /// rather than pretending the filtered page is the whole library.
     public func kindCounts() throws -> HistoryKindCounts {
         let total = Int(try db.scalar("SELECT COUNT(*) FROM history"))
         var values: [HistoryKind: Int] = [:]
-        for kind in [HistoryKind.image, .rich, .link] {
+        for kind in [HistoryKind.image, .rich, .link, .file] {
             values[kind] = Int(try db.scalar("SELECT COUNT(*) FROM history h WHERE \(Self.kindPredicate(kind))"))
         }
         let classified = values.values.reduce(0, +)
@@ -532,10 +586,11 @@ public actor ClipboardHistoryStore {
         let rich = "EXISTS (SELECT 1 FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=h.id AND r.type IN ('public.rtf','public.html'))"
         let link = "(ltrim(h.preview) LIKE 'http://%' OR ltrim(h.preview) LIKE 'https://%')"
         switch kind {
+        case .file: return "EXISTS (SELECT 1 FROM finder_history f WHERE f.history_id=h.id)"
         case .image: return image
         case .rich: return rich
-        case .link: return "NOT \(image) AND NOT \(rich) AND \(link)"
-        case .text: return "NOT \(image) AND NOT \(rich) AND NOT \(link)"
+        case .link: return "NOT \(kindPredicate(.file)) AND NOT \(image) AND NOT \(rich) AND \(link)"
+        case .text: return "NOT \(kindPredicate(.file)) AND NOT \(image) AND NOT \(rich) AND NOT \(link)"
         }
     }
 
@@ -1885,6 +1940,7 @@ public actor ClipboardHistoryStore {
             try db.execute("CREATE TABLE IF NOT EXISTS blobs(hash TEXT PRIMARY KEY,size INTEGER NOT NULL,inline_data BLOB)")
             try db.execute("CREATE TABLE IF NOT EXISTS protections(token TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,kind TEXT NOT NULL)")
             try db.execute("CREATE TABLE IF NOT EXISTS history_ocr(history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,image_hash BLOB NOT NULL,text TEXT NOT NULL,truncated INTEGER NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS finder_history(history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,reference BLOB NOT NULL,local INTEGER NOT NULL,source BLOB)")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_ocr_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
             try db.execute("CREATE TABLE IF NOT EXISTS history_lists(id TEXT PRIMARY KEY,name TEXT NOT NULL,position INTEGER NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)")
             try db.execute("CREATE TABLE IF NOT EXISTS history_list_members(list_id TEXT NOT NULL REFERENCES history_lists(id) ON DELETE CASCADE,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,position INTEGER NOT NULL CHECK(position>=0),added_at INTEGER NOT NULL,PRIMARY KEY(list_id,history_id))")

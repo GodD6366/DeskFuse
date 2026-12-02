@@ -54,8 +54,6 @@ struct ClipboardPageView: View {
         VStack(spacing: 0) {
             errorBanner
             captureNotice
-            FinderPasteControls(model: runtime.finderPaste)
-                .padding(.horizontal, DFSpace.m)
             if let startupError = runtime.startupError {
                 DFEmptyState(icon: .alert, title: "历史库未能打开", message: startupError,
                              actionTitle: "重试", action: { runtime.start() },
@@ -555,7 +553,7 @@ struct ClipboardPageView: View {
             .background(DFPalette.canvas(scheme))
         } else {
             DFEmptyState(icon: .clipboard, title: "选择一条历史",
-                         message: "文字、图片与富文本会在配对的电脑之间同步。")
+                         message: "选择文字、图片、富文本或文件，即可查看并再次复制。")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(DFPalette.canvas(scheme))
         }
@@ -634,8 +632,10 @@ struct ClipboardPageView: View {
     private func previewHeader(_ entry: HistoryEntry) -> some View {
         HStack(spacing: DFSpace.s) {
             Text(previewSource(entry)).font(DFType.caption).dfSecondaryText()
-            Text("·").font(DFType.caption).dfSecondaryText()
-            Text(byteCount(entry)).font(DFType.caption).monospacedDigit().dfSecondaryText()
+            if !entry.formats.contains(FinderHistoryReference.format) {
+                Text("·").font(DFType.caption).dfSecondaryText()
+                Text(byteCount(entry)).font(DFType.caption).monospacedDigit().dfSecondaryText()
+            }
             Spacer()
             DFStatusPill(text: HistoryPresentation.availability(entry.availability),
                          tone: HistoryDisplay.tone(entry.availability))
@@ -645,7 +645,8 @@ struct ClipboardPageView: View {
     }
 
     private func previewSource(_ entry: HistoryEntry) -> String {
-        entry.availability == .local ? "本机历史" : "已配对的电脑"
+        if entry.formats.contains(FinderHistoryReference.format), entry.sourceDeviceFingerprint != nil { return "已配对的电脑" }
+        return entry.availability == .local ? "本机历史" : "已配对的电脑"
     }
 
     private func byteCount(_ entry: HistoryEntry) -> String {
@@ -660,7 +661,10 @@ struct ClipboardPageView: View {
     }
 
     @ViewBuilder private func previewContent(_ entry: HistoryEntry, kind: HistoryKind) -> some View {
-        if model.loadingDetail {
+        if kind == .file {
+            Label(entry.preview, systemImage: "doc").textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(DFMetrics.cardPadding)
+        } else if model.loadingDetail {
             VStack(spacing: DFSpace.m) {
                 ProgressView().controlSize(.small)
                 Text(model.fetchingRemote ? "正在从来源设备下载…" : "正在准备内容…")
@@ -847,7 +851,7 @@ struct ClipboardPageView: View {
             } label: {
                 HStack(spacing: 6) {
                     DFIcon(.copy, size: 13)
-                    Text(entry.availability == .local ? "复制" : "下载并复制")
+                    Text("复制")
                 }
             }
             .buttonStyle(.dfPrimary)

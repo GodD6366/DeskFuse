@@ -184,7 +184,7 @@ struct ClipboardMasonryCard: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        case .rich, .text:
+        case .rich, .text, .file:
             Text(previewBody)
                 .font(DFType.body)
                 .lineSpacing(3)

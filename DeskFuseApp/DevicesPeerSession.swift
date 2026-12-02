@@ -121,6 +121,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
     var inputAvailable: Bool { mainActive && inputTarget != nil }
     var inputAppleFnAvailable: Bool { main?.inputAppleFnAvailable == true }
+    var inputMacAuxAvailable: Bool { main?.inputMacAuxAvailable == true }
     var inputCanDeliverMouseIntent: Bool {
         mainActive && inputTarget != nil && inputSource?.canCapture == true
     }
@@ -180,6 +181,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var syncEpoch: UInt64 = 0
     private struct AutomaticIncoming { let offer: UUID; let generation: Int; let epoch: UInt64 }
     private var automaticIncoming: AutomaticIncoming?
+    private var clipboardFileReceiver: Task<Void, Never>?
     private var automaticReceiver: Task<Void, Never>?
     private(set) var mouseProfiles: MouseProfileConnection?
     private var mouseForeground: MouseForegroundObserver?
@@ -280,7 +282,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
+            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
             if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles]) }
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)
@@ -600,8 +602,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
         let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
         clipboardBulk = bulk
-        if let library = runtime?.transfers {
-            let files = TransferConnection(main: opened, bulk: bulk, library: library)
+        if let runtime, let library = runtime.transfers {
+            let files = TransferConnection(main: opened, bulk: bulk, library: library, downloadsDirectory: runtime.downloadsDirectory)
             transfer = files; transferItems = []; transferError = nil; transferStatus = ""
             try? files.setReceiveAllowed(true)
             receiveFiles = files.receiveAllowed
@@ -610,24 +612,19 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             files.clipboardGeneration = { [weak self, weak files] in
                 guard let self, self.transfer === files, self.clipboardFileSyncActive else { return nil }
-                return self.runtime?.finderPaste.incomingGeneration
+                return self.runtime?.remoteClipboardPaste.incomingGeneration
             }
             files.onClipboardOffer = { [weak self, weak files] item, generation in
                 guard let self, let files, self.transfer === files, self.canShareClipboardFiles else { return }
-                self.runtime?.finderPaste.publish(.init(
-                    manifest: item.manifest,
-                    source: self.id,
-                    online: { [weak self, weak files] in
-                        guard let self, let files else { return false }
-                        return self.transfer === files && !files.isStopped && files.peerAllowsClipboardFiles
-                            && files.items.contains(where: { $0.id == item.id && $0.isOffered })
-                            && self.clipboardFileSyncActive
-                    },
-                    download: { [weak self, weak files] report in
-                        guard let self, let files, self.transfer === files else { throw FinderPasteFailure.offline }
-                        try await self.downloadClipboardFile(item.id, using: files, report: report)
-                    }
-                ), expectedGeneration: generation)
+                self.receiveClipboardFile(item, using: files, expectedGeneration: generation)
+            }
+            files.onVerifiedClipboardFiles = { [weak runtime, id] manifest in
+                guard let runtime, let session = runtime.session, let transfers = runtime.transfers else { return }
+                do {
+                    let historyID = try await session.recordRemoteFiles(manifest, source: id)
+                    try await transfers.receiver.retainForHistory(transferID: manifest.transferID, source: id, manifestHash: manifest.sha256, historyID: historyID)
+                    runtime.historyChanged()
+                } catch { runtime.recordFailure(error) }
             }
             files.onOutgoing = { [weak self, weak files] manifests in
                 guard let self, self.transfer === files else { return }; self.outgoingFiles = manifests
@@ -669,8 +666,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         bridge.onFailure = { [weak self, weak bridge] failure in
             guard let self, self.clipboard === bridge else { return }
             self.coordinator?.recordDiagnostic(String(String(describing: failure).prefix(1024)))
-            self.clipboardError = "剪贴板连接已关闭，本机剪贴板没有被覆盖。请重新连接后再试。"
-            self.disconnect(reason: "clipboard-failed")
+            self.receiveClipboard = false
+            self.automaticClipboardSync = false
+            self.clipboardStatus = "剪贴板同步已暂停"
+            self.clipboardError = "剪贴板同步异常已暂停，本机剪贴板没有被覆盖；主连接与键鼠控制仍可正常使用。"
+            self.stateChanged()
         }
         bridge.onUpdate = { [weak self, weak bridge] items, effects in
             guard let self, self.clipboard === bridge else { return }
@@ -757,6 +757,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         clipboardConfiguration += 1
         automaticClipboardSync = false; syncEpoch += 1
         automaticIncoming = nil
+        clipboardFileReceiver?.cancel()
         automaticReceiver?.cancel()
         automaticReceiver = nil
         if let activeOfferID = runtime?.remoteClipboardPaste.activeOfferID,
@@ -791,8 +792,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     /// Explicit drag-and-drop path. It uses the same immutable snapshot and
-    /// announcement path as the file picker; dropping never auto-accepts on the
-    /// receiving Mac.
+    /// announcement path as the file picker.
     func shareFiles(_ urls: [URL]) async {
         guard filesAvailable, !transferBusy, !urls.isEmpty else { return }
         do { try await sendFiles(urls) } catch { recordFile(error) }
@@ -930,14 +930,52 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func recordClipboardFileFailure(_ error: any Error, epoch: UInt64) {
         guard clipboardSyncActive, syncEpoch == epoch, !Task.isCancelled else { return }
-        if let capture = error as? ClipboardCaptureError, [.empty, .sensitive, .ownPublication, .unsupported, .changedDuringRead, .timeout].contains(capture) { return }
+        if let capture = error as? ClipboardCaptureError, [.empty, .sensitive, .universalClipboard, .ownPublication, .unsupported, .changedDuringRead, .timeout].contains(capture) { return }
         clipboardError = FinderPasteFailure.message(error)
+    }
+
+    private func receiveClipboardFile(_ item: IncomingTransfer, using files: TransferConnection, expectedGeneration: Int) {
+        guard let runtime else { return }
+        let paste = runtime.remoteClipboardPaste
+        let total = Int(item.manifest.totalBytes)
+        let title = item.manifest.entries.filter { !$0.path.contains("/") }.prefix(3).map(\.path).joined(separator: "、")
+        guard let generation = paste.publish(.init(offerID: item.id, historyID: item.id, title: title,
+            sourceName: peer.name, totalBytes: total, online: { [weak self, weak files] in
+                guard let self, let files else { return false }
+                return self.transfer === files && !files.isStopped && self.clipboardFileSyncActive
+            }, ensureDownload: {}, cancelDownload: { [weak self] in self?.clipboardFileReceiver?.cancel() }),
+            expectedGeneration: expectedGeneration) else { return }
+        let previous = clipboardFileReceiver
+        previous?.cancel()
+        clipboardFileReceiver = Task {
+            await previous?.value
+            do {
+                try Task.checkCancellation()
+                try await downloadClipboardFile(item.id, using: files) { fraction in
+                    paste.updateProgress(offerID: item.id, receivedBytes: Int(fraction * Double(total)), totalBytes: total)
+                }
+                try Task.checkCancellation()
+                guard paste.activeOfferID == item.id, clipboardFileSyncActive else { return }
+                try await runtime.copyFiles(item.manifest, source: id, expectedGeneration: generation)
+                paste.didPublish(offerID: item.id, copiedGeneration: runtime.board.changeCount)
+            } catch {
+                guard paste.activeOfferID == item.id else { return }
+                let message = FinderPasteFailure.message(error)
+                if !Task.isCancelled && runtime.board.changeCount == generation { clipboardError = message }
+                paste.didFail(offerID: item.id, message: message)
+            }
+        }
+        runtime.monitorOwnership()
     }
 
     private func downloadClipboardFile(_ id: UUID, using files: TransferConnection,
                                        report: @MainActor (Double) -> Void) async throws {
         guard clipboardFileSyncActive, transfer === files else { throw FinderPasteFailure.offline }
-        guard !transferBusy, files.items.first(where: { $0.id == id })?.active != true else { throw TransferError.inUse }
+        while transferBusy || files.items.contains(where: \.active) {
+            try Task.checkCancellation()
+            guard clipboardFileSyncActive, transfer === files else { throw FinderPasteFailure.offline }
+            try await Task.sleep(for: .milliseconds(100))
+        }
         transferBusy = true
         defer {
             if Task.isCancelled, files.items.contains(where: { $0.id == id && $0.active }) { try? files.cancel(id) }
@@ -953,7 +991,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard clipboardFileSyncActive, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
             guard let item = files.items.first(where: { $0.id == id }) else { throw FinderPasteFailure.withdrawn }
             if let failure = item.failure { throw FinderPasteFailure.transfer(failure) }
-            if item.progress?.phase == .verified { return }
+            if item.progress?.phase == .verified {
+                if item.clipboardHistoryProcessed { return }
+                try await Task.sleep(for: .milliseconds(100)); continue
+            }
             if let progress = item.progress, progress.totalBytes > 0 {
                 report(Double(progress.receivedBytes) / Double(progress.totalBytes))
             }
@@ -965,7 +1006,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func recordAutomaticCaptureFailure(_ error: any Error, epoch: UInt64) {
         guard clipboardSyncActive, syncEpoch == epoch, !Task.isCancelled else { return }
         if let capture = error as? ClipboardCaptureError,
-           [.empty, .sensitive, .ownPublication, .multipleItems, .fileTransferRequired, .unsupported, .changedDuringRead, .timeout].contains(capture) {
+           [.empty, .sensitive, .universalClipboard, .ownPublication, .multipleItems, .fileTransferRequired, .unsupported, .changedDuringRead, .timeout].contains(capture) {
             // A background read timeout is a local, transient capture miss (already in
             // diagnostics); it is not a device problem and the next copy retries.
             return
@@ -1389,6 +1430,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 connection.onChanged = { [weak self, weak connection] state in
                     guard let self, self.audio === connection else { return }
                     self.audioSnapshot = state
+                    if state.capture == .active || state.playback == .active {
+                        self.audioError = nil
+                    }
                     self.coordinator?.audioStateChanged(self)
                 }
                 self.coordinator?.microphoneDemandChanged()

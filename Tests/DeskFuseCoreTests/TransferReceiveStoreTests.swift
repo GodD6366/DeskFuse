@@ -5,6 +5,28 @@ import Testing
 
 @Suite
 struct TransferReceiveStoreTests {
+    @Test func finderHistoryRetainsVerifiedFilesAcrossRestartUntilBothHistoryAndPasteboardRelease() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = Data([7, 8])
+        let manifest = try TransferManifest(entries: [TransferEntry(path: "document.pdf", kind: .file, byteCount: 2, sha256: Data(SHA256.hash(data: data)))])
+        let peer = try DeviceID(spkiSHA256: Array(repeating: 7, count: 32)), historyID = UUID()
+        let store = try TransferReceiveStore(directory: root)
+        _ = try await store.admit(manifest, source: peer)
+        _ = try await store.appendChunk(transferID: manifest.transferID, source: peer, manifestHash: manifest.sha256, fileIndex: 0, chunkIndex: 0, bytes: data)
+        try await store.retainForHistory(transferID: manifest.transferID, source: peer, manifestHash: manifest.sha256, historyID: historyID)
+        await store.close()
+        let reopened = try TransferReceiveStore(directory: root)
+        #expect(await reopened.historyReferences() == [manifest.transferID: historyID])
+        await #expect(throws: TransferError.inUse) { try await reopened.remove(manifest.transferID, allowMaterialized: true) }
+        let result = try await reopened.materialize(transferID: manifest.transferID, source: peer, manifestHash: manifest.sha256)
+        try await reopened.removeExpiredHistory(transferID: manifest.transferID, historyID: historyID)
+        #expect(try Data(contentsOf: result.roots[0]) == data)
+        try await reopened.releaseMaterialization(transferID: manifest.transferID, protection: result.protection)
+        try await reopened.removeExpiredHistory(transferID: manifest.transferID, historyID: historyID)
+        #expect(try await reopened.list().isEmpty)
+        await reopened.close()
+    }
     @Test func aFailedVerificationCannotPublishAFileForFinder() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-receive-failed-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }

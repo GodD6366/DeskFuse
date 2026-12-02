@@ -2,9 +2,10 @@ import DeskFuseCore
 import Foundation
 
 public enum HistoryCardKind: String, Equatable, Sendable {
-    case image, code, link, rich, text
+    case image, code, link, rich, text, file
 
     public static func classify(_ entry: HistoryEntry) -> HistoryCardKind {
+        if entry.formats.contains(FinderHistoryReference.format) { return .file }
         if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") {
             return .image
         }
@@ -74,6 +75,7 @@ public enum HistoryCardKind: String, Equatable, Sendable {
         case .link: "链接"
         case .rich: "富文本"
         case .text: "文本"
+        case .file: "文件"
         }
     }
 
@@ -84,6 +86,7 @@ public enum HistoryCardKind: String, Equatable, Sendable {
         case .link: "link"
         case .rich: "rich"
         case .text: "text"
+        case .file: "file"
         }
     }
 }
@@ -117,7 +120,7 @@ public enum HistoryMasonryLayout {
         case .code:
             let lines = min(4, max(2, entry.preview.components(separatedBy: "\n").count))
             return 78 + Double(lines) * 16 + titleBonus
-        case .rich, .text:
+        case .rich, .text, .file:
             let lines = min(4, max(1, (entry.preview.count + 24) / 28))
             return 64 + Double(lines) * 18 + titleBonus
         }
@@ -201,6 +204,7 @@ public enum HistoryMasonryLayout {
 
     /// Footer metadata pill label matching v1 `ClipboardDockCard.Kind.metaLabel`.
     public static func dockMetaLabel(for entry: HistoryEntry) -> String {
+        if entry.formats.contains(FinderHistoryReference.format) { return "文件" }
         if hasImage(entry) {
             return entry.byteCount > 0 ? chineseSizeLabel(entry.byteCount) : "图片"
         }

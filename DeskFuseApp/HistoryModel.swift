@@ -68,6 +68,7 @@ final class AppRuntime: ObservableObject {
     private var fileGeneration: Int?
     private var retiredFiles: Set<FileReference> = []
     let directory: URL
+    let downloadsDirectory: URL
     let board: NSPasteboard
     var canResetPreferences: Bool { locationFailure == nil && requiredHistoryCapacity == nil }
     var legacyInputInUse: Bool { devices?.inputStackLease != nil }
@@ -99,20 +100,10 @@ final class AppRuntime: ObservableObject {
     private(set) var manualWorkflowRunActive = false
     lazy var lanWeb = LanWebSharingModel(runtime: self)
     lazy var updates = NativeUpdateModel(runtime: self)
-    lazy var finderPaste = makeFinderPaste()
-    lazy var remoteClipboardPaste = RemoteClipboardPasteController(board: board)
-
-    private func makeFinderPaste() -> FinderPasteController {
-        FinderPasteController(board: board, resolve: { try await FinderPasteDestination.currentDirectory() },
-                              save: { [weak self] offer, destination in
-            guard let self, let transfers = self.transfers else { throw AppActionError.sessionUnavailable }
-            try await transfers.receiver.deliver(transferID: offer.manifest.transferID, source: offer.source,
-                                                 manifestHash: offer.manifest.sha256, to: destination)
-        }, copy: { [weak self] offer, generation in
-            guard let self else { throw AppActionError.sessionUnavailable }
-            try await self.copyFiles(offer.manifest, source: offer.source, expectedGeneration: generation)
-        })
-    }
+    lazy var remoteClipboardPaste = RemoteClipboardPasteController(
+        board: board,
+        isInputControlling: { [weak self] in self?.devices?.inputControlling == true }
+    )
 
     struct AutomationRunContext {
         let generation: Int
@@ -120,8 +111,9 @@ final class AppRuntime: ObservableObject {
     }
 
     init(directory: URL, board: NSPasteboard, ephemeral: Bool, locationFailure: String? = nil,
-         requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity? = nil) {
+         requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity? = nil, downloadsDirectory: URL = .downloadsDirectory) {
         self.directory = directory
+        self.downloadsDirectory = downloadsDirectory
         self.locationFailure = locationFailure
         self.requiredHistoryCapacity = requiredHistoryCapacity
         self.board = board
@@ -574,6 +566,15 @@ final class AppRuntime: ObservableObject {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 guard let self, !self.stopping, let session = self.session else { return }
+                if let receiver = await self.transfers?.receiver {
+                    do {
+                        for (transferID, historyID) in await receiver.historyReferences() {
+                            if try await session.fileReference(historyID) == nil {
+                                try await receiver.removeExpiredHistory(transferID: transferID, historyID: historyID)
+                            }
+                        }
+                    } catch { self.recordFailure(error) }
+                }
                 // Wait for durable preferences; a failed save must not make an
                 // uncommitted age policy delete history.
                 guard !self.preferencesSaving, self.preferencesError == nil,
@@ -617,6 +618,30 @@ final class AppRuntime: ObservableObject {
             guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
         }
         guard admitted() else { throw AppActionError.clipboardChanged }
+        let fileCopyGeneration = board.changeCount
+        if let reference = try await session.fileReference(id) {
+            try Task.checkCancellation()
+            guard !stopping, sequence == copySequence, admitted(), board.changeCount == fileCopyGeneration else { throw AppActionError.clipboardChanged }
+            switch reference {
+            case .local(let urls):
+                guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else { throw FinderHistoryError.missingOriginal }
+                let items = urls.map { url in
+                    let item = NSPasteboardItem()
+                    item.setString(url.absoluteString, forType: .fileURL)
+                    item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardCaptureWire.originType))
+                    return item
+                }
+                board.prepareLocalContents()
+                guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
+            case .remote(let transferID, let fingerprint, let hash):
+                guard let transfers else { throw AppActionError.sessionUnavailable }
+                let manifest = try await transfers.receiver.manifest(transferID)
+                guard manifest.sha256 == hash else { throw HistoryError.integrityFailure }
+                guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
+                try await copyFiles(manifest, source: DeviceID(spkiSHA256: Array(fingerprint)), expectedGeneration: fileCopyGeneration)
+            }
+            return
+        }
         let payload = try await session.publication(id)
         try Task.checkCancellation()
         guard !stopping else { throw AppActionError.sessionUnavailable }
@@ -653,12 +678,6 @@ final class AppRuntime: ObservableObject {
                 }
             }
         }
-    }
-    func prepareClipboardFiles(generation: Int) async throws -> TransferManifest? {
-        guard !stopping, let transfers, !finderPaste.ownsClipboard, !remoteClipboardPaste.ownsClipboard, board.changeCount == generation else { return nil }
-        let snapshot = try await clipboardReader.readFileReferences(name: board.name.rawValue, expectedChangeCount: generation, allowOwnPublication: false)
-        guard !stopping, board.changeCount == snapshot.generation, !snapshot.fileURLs.isEmpty else { return nil }
-        return try await transfers.clipboardSource.prepareClipboard(snapshot.fileURLs)
     }
 
     func copyFiles(_ manifest: TransferManifest, source: DeviceID, expectedGeneration: Int? = nil) async throws {
@@ -846,7 +865,6 @@ final class AppRuntime: ObservableObject {
     }
     func close() async throws {
         stopping = true
-        await finderPaste.stop()
         await remoteClipboardPaste.stop()
         // Quit can arrive before Keychain/SQLite opening has returned. Settle
         // that owner before closing so it cannot publish a live session later.
@@ -896,7 +914,6 @@ final class AppRuntime: ObservableObject {
             isReady = false
         } catch {
             stopping = false
-            finderPaste.resumeAfterCancelledQuit()
             remoteClipboardPaste.resumeAfterCancelledQuit()
             // Device resources have already closed. A cancelled quit may open
             // a fresh Devices model instead of reusing its terminal owner.
@@ -988,8 +1005,10 @@ final class AppRuntime: ObservableObject {
         localClipboardRetryAttempt = 0
         guard !initial, !stopping else { return }
         guard generation != ownedGeneration, generation != fileGeneration,
-              !finderPaste.ownsClipboard, !remoteClipboardPaste.ownsClipboard,
+              !remoteClipboardPaste.ownsClipboard,
               automaticHistory || automaticClipboardSyncActive else { return }
+        let types = Set((board.types ?? []).map(\.rawValue))
+        guard !ClipboardCaptureWire.isUniversalClipboard(types: types) else { return }
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) { return }
         dispatchObservedClipboard(ObservedClipboard(generation: generation, bundleID: bundleID, retryAttempt: 0))
@@ -1013,7 +1032,6 @@ final class AppRuntime: ObservableObject {
                   self.board.changeCount == observation.generation,
                   observation.generation != self.ownedGeneration,
                   observation.generation != self.fileGeneration,
-                  !self.finderPaste.ownsClipboard,
                   !self.remoteClipboardPaste.ownsClipboard,
                   self.automaticHistory || self.automaticClipboardSyncActive else { return }
             self.dispatchObservedClipboard(
@@ -1041,7 +1059,7 @@ final class AppRuntime: ObservableObject {
                     _ = try await self.capture(input)
                     self.historyChanged()
                 } catch {
-                    if ![.empty,.sensitive,.ownPublication,.multipleItems,.fileTransferRequired,.unsupported,.changedDuringRead].contains(error as? ClipboardCaptureError ?? .tooLarge) { self.recordFailure(error) }
+                    if ![.empty,.sensitive,.universalClipboard,.ownPublication,.multipleItems,.fileTransferRequired,.unsupported,.changedDuringRead].contains(error as? ClipboardCaptureError ?? .tooLarge) { self.recordFailure(error) }
                     await self.showHistoryCapacityFailure(error)
                 }
             }
@@ -1053,7 +1071,7 @@ final class AppRuntime: ObservableObject {
 
     private var needsClipboardMonitor: Bool {
         !stopping && (automaticHistory || automaticClipboardSyncActive || fileGeneration != nil || ownedGeneration != nil
-                      || finderPaste.summary != nil || remoteClipboardPaste.ownsClipboard || remoteClipboardPaste.active
+                      || remoteClipboardPaste.ownsClipboard || remoteClipboardPaste.active
                       || !retiredFiles.isEmpty || !retiredProtections.isEmpty)
     }
 
@@ -1082,7 +1100,6 @@ final class AppRuntime: ObservableObject {
                 guard let self, self.needsClipboardMonitor else { return }
                 let currentGeneration = self.board.changeCount
                 self.observeLocalClipboard(currentGeneration)
-                self.finderPaste.refresh()
                 self.remoteClipboardPaste.refresh()
                 if let generation = self.fileGeneration, currentGeneration != generation {
                     if let reference = self.fileReference { self.retiredFiles.insert(reference) }
@@ -1242,6 +1259,9 @@ final class HistoryModel: ObservableObject {
             thumbnail = nil
         }
         guard let selection, let session = runtime.session else { loadingDetail = false; fetchingRemote = false; return }
+        if rows.first(where: { $0.id == selection })?.formats.contains(FinderHistoryReference.format) == true {
+            loadingDetail = false; fetchingRemote = false; return
+        }
         loadingDetail = true
         fetchingRemote = false
         defer {
@@ -1337,7 +1357,7 @@ final class HistoryModel: ObservableObject {
                     try await runtime.copy(targetID)
                     await refresh()
                     await loadDetail(force: false)
-                    showNotice("已下载并复制")
+                    showNotice("已复制")
                 } catch is CancellationError {
                 } catch AppActionError.clipboardChanged {
                 } catch {

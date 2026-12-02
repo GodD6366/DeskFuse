@@ -1118,7 +1118,7 @@ public final class NativeWorkflowAutomationController {
             case .timeout: return "读取剪贴板超过 500 毫秒，已终止采集。"
             case .tooLarge: return "剪贴板内容超过工作流输入上限，未读取。"
             case .changedDuringRead: return "读取期间剪贴板已变化，本次没有使用不完整的内容。"
-            case .empty, .unsupported, .sensitive, .ownPublication, .multipleItems,
+            case .empty, .unsupported, .sensitive, .universalClipboard, .ownPublication, .multipleItems,
                  .fileTransferRequired:
                 return "当前剪贴板没有可用的文字、文件或图片。"
             }

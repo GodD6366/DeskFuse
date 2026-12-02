@@ -8,6 +8,35 @@ import Testing
 
 @Suite("Native history session and capture")
 struct HistorySessionTests {
+    @Test @MainActor func finderHistoryKeepsMultiFileReferencesPrivateAndDeduplicatesAcrossCaptureAndRestart() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
+        let urls = ["notes.pdf", "archive.zip"].map { directory.appendingPathComponent($0) }
+        for url in urls { try Data([1, 2, 3]).write(to: url) }
+        let board = NSPasteboard(name: .init("FinderHistory-\(UUID())"))
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        #expect(board.writeObjects(urls as [NSURL]))
+        let generation = board.changeCount, name = board.name.rawValue
+        async let first = session.capture(pasteboardName: name, expectedChangeCount: generation, sourceAppID: "com.apple.finder")
+        async let second = session.capture(pasteboardName: name, expectedChangeCount: generation, sourceAppID: "com.apple.finder")
+        let (id, duplicate) = try await (first, second)
+        #expect(id == duplicate)
+        try await session.close()
+        let reopened = try await HistorySession.open(directory: directory, ephemeralIdentity: true)
+        let rows = try await reopened.rows(query: "archive", favorites: false, kind: .file)
+        #expect(rows.map(\.id) == [id])
+        #expect(rows.first?.preview == "notes.pdf、archive.zip")
+        #expect(rows.first.map(HistoryCardKind.classify) == .file)
+        #expect(try await reopened.kindCounts().count(.text) == 0)
+        #expect(try await reopened.fileReference(id) == .local(urls))
+        await #expect(throws: HistoryError.missingEntry) { try await reopened.publication(id) }
+        try await reopened.remove(id)
+        #expect(try await reopened.fileReference(id) == nil)
+        #expect(FileManager.default.fileExists(atPath: urls[0].path))
+        try await reopened.close()
+    }
     private var workerExecutable: URL {
         testOCRWorkerExecutable()
     }
@@ -208,17 +237,57 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
             try await session.capture(pasteboardName: board.name.rawValue)
         }
 
-        // Case 3: Real user file-url + Finder icon TIFF still requires file transfer.
-        let realUserURL = URL(fileURLWithPath: "/Users/shared/QuarterlyReport.pdf")
+        let realUserURL = directory.appendingPathComponent("QuarterlyReport.pdf")
+        try Data([1, 2, 3]).write(to: realUserURL)
         board.prepareLocalContents()
         let fileItem = NSPasteboardItem()
         fileItem.setData(rawTIFF, forType: .tiff)
         fileItem.setString(realUserURL.absoluteString, forType: .fileURL)
         #expect(board.writeObjects([fileItem]))
-        await #expect(throws: ClipboardCaptureError.fileTransferRequired) {
-            try await session.capture(pasteboardName: board.name.rawValue)
-        }
+        let fileID = try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: board.changeCount, sourceAppID: "com.apple.finder")
+        #expect(try await session.fileReference(fileID) == .local([realUserURL]))
+        #expect(try await session.rows(query: "QuarterlyReport", favorites: false, kind: .file).map(\.id) == [fileID])
 
+        try await session.close()
+    }
+
+    @Test @MainActor func feishuJPEGBitmapAndImageFileURLProduceImageHistoryButFinderKeepsFile() async throws {
+        let fixture = WorkerFixture()
+        defer { fixture.remove() }
+        let directory = fixture.directory.appendingPathComponent("history")
+        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true,
+            workerExecutable: workerExecutable, clipboardWorkerExecutable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable))
+        let board = NSPasteboard(name: .init("DeskFuse-Lark-\(UUID())"))
+        defer { board.releaseGlobally() }
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 19, pixelsHigh: 7,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let jpeg = try #require(bitmap.representation(using: .jpeg, properties: [:]))
+        let file = fixture.directory.appendingPathComponent("飞书 图片.jpg")
+        try jpeg.write(to: file)
+        let source = try DeviceID(spkiSHA256: Array(repeating: 4, count: 32))
+        let reference = LocalClipboardCapture()
+        for inline in [true, false] {
+            board.prepareLocalContents()
+            let item = NSPasteboardItem()
+            if inline {
+                item.setData(jpeg, forType: .init("public.jpeg"))
+                item.setString("<img>", forType: .html)
+            } else {
+                item.setString(file.absoluteString, forType: .fileURL)
+            }
+            #expect(board.writeObjects([item]))
+            let id = try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: board.changeCount, sourceAppID: "com.electron.lark")
+            let downloaded = try await session.downloadPayload(for: id)
+            #expect(downloaded.contentType == "image/png")
+            #expect(NSBitmapImageRep(data: downloaded.data)?.pixelsWide == 19)
+            let local = try await reference.capture(name: board.name.rawValue, source: source, sourceAppID: "com.electron.lark")
+            #expect(local.bytes == ["public.png": downloaded.data])
+        }
+        let client = ClipboardCaptureWorkerClient(executable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable))
+        await #expect(throws: ClipboardCaptureError.fileTransferRequired) {
+            try await client.capture(name: board.name.rawValue, source: source, sourceAppID: "com.apple.finder")
+        }
+        await client.close()
         try await session.close()
     }
 
@@ -268,5 +337,53 @@ printf '%s' '{"version":1,"text":"done","truncated":false,"error":null,"resident
         #expect(try await session.detail(textID).text == "粘贴历史不等待后台 OCR")
         #expect(try await ocrTask.value.text == "done")
         try await session.close()
+    }
+
+    @Test @MainActor func universalClipboardAndHandoffTemporaryFilesAreSuppressed() async throws {
+        let capture = LocalClipboardCapture()
+        let source = try DeviceID(spkiSHA256: Array(repeating: 6, count: 32))
+        let name = "DeskFuse-v2-handoff-test-\(UUID())"
+        let board = NSPasteboard(name: .init(name))
+        defer { board.releaseGlobally() }
+
+        // 1. Text marked by Apple Universal Clipboard is rejected by LocalClipboardCapture and worker.
+        board.prepareLocalContents()
+        let textItem = NSPasteboardItem()
+        textItem.setString("from-handoff", forType: .string)
+        textItem.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardCaptureWire.universalClipboardType))
+        #expect(board.writeObjects([textItem]))
+        await #expect(throws: ClipboardCaptureError.universalClipboard) {
+            try await capture.capture(name: name, source: source)
+        }
+
+        let workerClient = ClipboardCaptureWorkerClient(
+            executable: ClipboardCaptureWorkerClient.resolveExecutable(near: testOCRWorkerExecutable())
+        )
+        await #expect(throws: ClipboardCaptureError.universalClipboard) {
+            try await workerClient.capture(name: name, source: source)
+        }
+        await #expect(throws: ClipboardCaptureError.universalClipboard) {
+            try await workerClient.readFileReferences(name: name, allowOwnPublication: false)
+        }
+
+        // 2. File URL marked with com.apple.is-remote-clipboard is rejected without reading/materializing.
+        board.prepareLocalContents()
+        let fileItem = NSPasteboardItem()
+        fileItem.setString("file:///Users/shared/HandoffDoc.pdf", forType: .fileURL)
+        fileItem.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardCaptureWire.universalClipboardType))
+        #expect(board.writeObjects([fileItem]))
+        await #expect(throws: ClipboardCaptureError.universalClipboard) {
+            try await workerClient.readFileReferences(name: name, allowOwnPublication: false)
+        }
+
+        // 3. Handoff shared-pasteboard temporary file URL without marker is also suppressed in .references.
+        let handoffTempURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Group Containers/group.com.apple.coreservices.useractivityd/shared-pasteboard/doc.pdf")
+        board.prepareLocalContents()
+        board.setString(handoffTempURL.absoluteString, forType: .fileURL)
+        await #expect(throws: ClipboardCaptureError.universalClipboard) {
+            try await workerClient.readFileReferences(name: name, allowOwnPublication: false)
+        }
+        await workerClient.close()
     }
 }

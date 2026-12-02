@@ -40,11 +40,18 @@ struct TransferConnectionTests {
         let board = NSPasteboard(name: .init("cc.godd.deskfuse.test.clipboard-file-link.\(UUID())"))
         defer { board.releaseGlobally() }
         var published: UUID?
-        var marker: FinderPasteMarker?
+        let history = try await HistorySession.open(directory: root.appendingPathComponent("history"), ephemeralIdentity: true)
+        var historyID: UUID?
+        incoming.onVerifiedClipboardFiles = { manifest in
+            historyID = try? await history.recordRemoteFiles(manifest, source: receiver.peer)
+        }
+        var download: Task<Void, Error>?
         outgoing.clipboardGeneration = { 100 }
         incoming.onClipboardOffer = { item, generation in
             guard generation == board.changeCount else { return }
-            marker = FinderPasteMarker.writePlaceholder(to: board)
+            board.clearContents()
+            board.setString("new local copy", forType: .string)
+            download = Task { try await incoming.download(item.id) }
             published = item.id
         }
         try incoming.setReceiveAllowed(true)
@@ -57,22 +64,18 @@ struct TransferConnectionTests {
         try await incoming.setClipboardAvailability(true)
         try await outgoing.announceClipboard(manifest, admitted: { true })
         try await wait { published == manifest.transferID }
-        #expect(localBulk.pullCount == 0)
-        #expect(board.string(forType: .string) == nil)
-        #expect(board.string(forType: .fileURL) == nil)
-        let pending = try #require(marker)
-        #expect(pending.shouldIntercept(frontmost: FinderPasteMarker.bundleID, changeCount: board.changeCount,
-                                        marker: FinderPasteMarker.readPlaceholder(from: board), online: true))
+        try await download?.value
+        try await wait { incoming.items.first?.clipboardHistoryProcessed == true }
+        let stored = try #require(historyID)
+        #expect(try await history.fileReference(stored) == .remote(transferID: manifest.transferID, source: Data(receiver.peer.spkiSHA256), manifestHash: manifest.sha256))
+        #expect(try await history.rows(query: "installer", favorites: false, kind: .file).map(\.id) == [stored])
+        #expect(board.string(forType: .string) == "new local copy")
+        try await history.close()
         let destination = root.appendingPathComponent("finder", isDirectory: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
-        let outcome = try await FinderPasteWorkflow.run(resolve: { destination }) { target in
-            let delivery = try TransferDeliveryTarget(target, for: manifest)
-            try await incoming.download(manifest.transferID)
-            try await wait { incoming.items.first?.progress?.phase == .verified }
-            try await receiverLibrary.receiver.deliver(transferID: manifest.transferID, source: receiver.peer,
-                manifestHash: manifest.sha256, to: delivery)
-        }
-        #expect(outcome == .delivered)
+        let delivery = try TransferDeliveryTarget(destination, for: manifest)
+        try await receiverLibrary.receiver.deliver(transferID: manifest.transferID, source: receiver.peer,
+            manifestHash: manifest.sha256, to: delivery)
         #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path) == ["installer.dmg"])
         #expect(try Data(contentsOf: destination.appendingPathComponent("installer.dmg")) == bytes)
         await outgoing.close(); await incoming.close()
@@ -122,7 +125,6 @@ struct TransferConnectionTests {
         try localFiles.setReceiveAllowed(true)
         try await sender.sendTransfer(.offer(offer))
         try await wait { localFiles.items.first?.id == offer.transferID }
-        try await localFiles.download(offer.transferID)
 
         for index in 0..<2 {
             try await wait { requests[UInt64(index)] != nil }
@@ -153,7 +155,8 @@ struct TransferConnectionTests {
         let senderLibrary = try await TransferLibrary.open(directory: root.appendingPathComponent("outgoing"))
         let receiverLibrary = try await TransferLibrary.open(directory: root.appendingPathComponent("incoming"))
         let outgoing = TransferConnection(main: sender, bulk: remoteBulk, library: senderLibrary)
-        let incoming = TransferConnection(main: receiver, bulk: localBulk, library: receiverLibrary)
+        let downloads = root.appendingPathComponent("Downloads")
+        let incoming = TransferConnection(main: receiver, bulk: localBulk, library: receiverLibrary, downloadsDirectory: downloads)
         defer { outgoing.stop(); incoming.stop() }
         var statuses: [UUID: OutgoingTransferState] = [:]
         outgoing.onOutgoingStatus = { statuses = $0 }
@@ -161,27 +164,75 @@ struct TransferConnectionTests {
         let document = root.appendingPathComponent("document.txt")
         try Data("hello".utf8).write(to: document)
         try await outgoing.share([document])
-        try await wait { incoming.items.count == 1 && statuses.values.contains(.receipt(.accepted)) }
+        try await wait { statuses.values.contains(.receipt(.failed)) }
         let offer = try #require(incoming.items.first?.manifest)
-        #expect(offer.entries.map(\.path) == ["document.txt"])
-        #expect(incoming.items.first?.progress == nil && incoming.items.first?.active == false)
-        #expect(localBulk.pullCount == 0)
+        #expect(incoming.items.first?.progress?.phase == .verified)
+        #expect(incoming.items.first?.progress?.savedToDownloads == false)
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: false)
         try await incoming.download(offer.transferID)
+        #expect(offer.entries.map(\.path) == ["document.txt"])
+        #expect(incoming.items.first?.progress?.savedToDownloads == true)
         try await wait { statuses[offer.transferID] == .receipt(.complete) && incoming.items.first?.progress?.phase == .verified }
         #expect(localBulk.pullCount == 1)
         try await incoming.removeReceived(offer.transferID)
+        #expect(try Data(contentsOf: downloads.appendingPathComponent("document.txt")) == Data("hello".utf8))
         try await outgoing.removeSource(offer.transferID)
         try await sender.sendTransfer(.withdraw(transferID: offer.transferID, manifestHash: offer.sha256))
         try await outgoing.share([document])
         try await wait { incoming.items.count == 1 && incoming.items.first?.id != offer.transferID }
         #expect(sender.isActive && receiver.isActive)
 
-        let undownloaded = try #require(incoming.items.first)
-        try await incoming.removeReceived(undownloaded.id)
-        try await wait { statuses[undownloaded.id] == .receipt(.cancelled) }
+        let second = try #require(incoming.items.first)
+        try await wait { statuses[second.id] == .receipt(.complete) }
+        try await incoming.removeReceived(second.id)
         #expect(incoming.items.isEmpty)
         #expect(sender.isActive && receiver.isActive)
         await incoming.close(); await outgoing.close(); await receiverLibrary.close(); await senderLibrary.close()
+    }
+
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func explicitSendAutomaticallySavesWithoutReplacingOrUsingClipboard(mode: MainTransportMode) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = try NativeIdentity.ephemeral(), remote = try NativeIdentity.ephemeral()
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        var firstTrust = try PeerTrustStore(directory: first), secondTrust = try PeerTrustStore(directory: second)
+        let context = Data(repeating: 7, count: 32)
+        try firstTrust.trust(.init(deviceID: remote.deviceID, pairingContextID: context, trustedAt: Date()))
+        try secondTrust.trust(.init(deviceID: local.deviceID, pairingContextID: context, trustedAt: Date()))
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles], receiveMaximum: 2 * 1024 * 1024)
+        let transport: NativeTransport = mode == .automatic ? .quic : .tcp
+        let client = try await NativeMainNode.open(identity: local, peer: remote.deviceID, directory: first, options: options, transport: transport, tcpFallback: mode == .automatic)
+        let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: options, transport: transport, tcpFallback: mode == .automatic)
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await wait { client.isActive && server.isActive }
+        #expect(client.snapshot.transport == transport && server.snapshot.transport == transport)
+        let sendingBulk = ClipboardBulkTransport(main: client, bindHost: .ipv4(.loopback)), receivingBulk = ClipboardBulkTransport(main: server, bindHost: .ipv4(.loopback))
+        defer { sendingBulk.stop(); receivingBulk.stop() }
+        let sender = TransferConnection(main: client, bulk: sendingBulk, library: try await .open(directory: first.appendingPathComponent("cache")))
+        let downloads = second.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let receiver = TransferConnection(main: server, bulk: receivingBulk, library: try await .open(directory: second.appendingPathComponent("cache")), downloadsDirectory: downloads)
+        defer { sender.stop(); receiver.stop() }
+        receiver.clipboardGeneration = { Issue.record("显式发送不应读取剪贴板"); return nil }
+        receiver.onClipboardOffer = { _, _ in Issue.record("显式发送不应发布剪贴板引用") }
+        try receiver.setReceiveAllowed(true)
+        let stem = "deskfuse-test-\(UUID())"
+        let source = root.appendingPathComponent(stem + ".bin")
+        let existing = downloads.appendingPathComponent(source.lastPathComponent)
+        let copy = downloads.appendingPathComponent(stem + " 副本.bin")
+        let original = Data([11]), payload = Data(repeating: 123, count: TransferManifest.chunkBytes * 2 + 1)
+        try original.write(to: existing, options: .withoutOverwriting)
+        try payload.write(to: source)
+        var statuses: [UUID: OutgoingTransferState] = [:]
+        sender.onOutgoingStatus = { statuses = $0 }
+        try await sender.share([source])
+        try await wait { statuses.values.contains(.receipt(.complete)) }
+        #expect(try Data(contentsOf: existing) == original)
+        #expect(try Data(contentsOf: copy) == payload)
+        #expect(receiver.items.first?.progress?.savedToDownloads == true)
     }
 
     @Test func withdrawalFreesAnnouncementSlotAndQuotaFailureIsTaskScoped() async throws {
@@ -204,11 +255,38 @@ struct TransferConnectionTests {
         #expect(files.items.count == 8)
         for _ in 0..<2 { try await sender.sendTransfer(.withdraw(transferID: withdrawn.transferID, manifestHash: withdrawn.sha256)) }
         try await sender.sendTransfer(.offer(rejected))
-        try await wait { receipts[rejected.transferID] == .accepted }
-        await #expect(throws: TransferError.receiveQuotaExceeded) { try await files.download(rejected.transferID) }
         try await wait { receipts[rejected.transferID] == .failed }
         #expect(files.items.first(where: { $0.id == rejected.transferID })?.failure?.contains("可用容量") == true)
         #expect(sender.isActive && receiver.isActive)
+        await files.close(); await library.close()
+    }
+
+    @Test func protocolFaultStopsTransferConnectionWithoutClosingMain() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try await TransferLibrary.open(directory: root)
+        let (sender, receiver) = try TestMainLink.pair()
+        let (sendBulk, receiveBulk) = TestBulkLink.pair()
+        let files = TransferConnection(main: receiver, bulk: receiveBulk, library: library)
+        var errors: [String] = []
+        files.onError = { errors.append($0) }
+        try files.setReceiveAllowed(true)
+
+        let id = UUID()
+        let first = try TransferManifest(
+            transferID: id,
+            entries: [try TransferEntry(path: "a.bin", kind: .file, byteCount: 1, sha256: Data(repeating: 1, count: 32))]
+        )
+        let conflicting = try TransferManifest(
+            transferID: id,
+            entries: [try TransferEntry(path: "b.bin", kind: .file, byteCount: 2, sha256: Data(repeating: 2, count: 32))]
+        )
+        try await sender.sendTransfer(.offer(first))
+        try await wait { files.items.count == 1 }
+        try await sender.sendTransfer(.offer(conflicting))
+        try await wait { files.isStopped && !errors.isEmpty }
+        #expect(sender.isActive && receiver.isActive)
+        _ = sendBulk
         await files.close(); await library.close()
     }
 }

@@ -71,7 +71,7 @@ struct FilesPageView: View {
             }
             Button("取消", role: .cancel) { clearing = nil }
         } message: {
-            Text(clearing?.progress == nil ? "只移除任务记录，不影响对方的文件。" : "将删除从这台设备下载的文件和进度。仍被本机剪贴板引用时无法清理。")
+            Text(clearing?.progress?.savedToDownloads == true ? "只清理记录和缓存，下载文件夹中的文件会保留。" : clearing?.progress == nil ? "只移除任务记录，不影响对方的文件。" : "将删除从这台设备下载的文件和进度。仍被本机剪贴板引用时无法清理。")
         }
     }
 
@@ -296,7 +296,7 @@ struct FilesPageView: View {
                     .font(DFType.caption)
                     .foregroundStyle(DFPalette.success)
                 } else {
-                    Text("发送的是不可变快照，发送后由对方决定何时下载")
+                    Text("文件会自动保存到对方的下载文件夹")
                         .font(DFType.caption)
                         .dfSecondaryText()
                 }
@@ -456,7 +456,7 @@ struct FilesPageView: View {
                                 .dfSecondaryText()
                             Text("还没有传输任务")
                                 .font(DFType.title)
-                            Text("开启剪贴板同步后，在另一台 Mac 复制文件，再到本机 Finder 按 ⌘V，即可下载到当前文件夹。也可在「剪贴板」页点「下载并复制」。")
+                            Text("开启剪贴板同步后，在另一台 Mac 复制文件，即可在本机 Finder 直接粘贴。")
                                 .font(DFType.detail)
                                 .dfSecondaryText()
                                 .multilineTextAlignment(.center)
@@ -600,12 +600,12 @@ struct FilesPageView: View {
         case .none: "未向对方发送"
         case .awaitingReceipt: "等待对方确认"
         case .transferring: "对方已开始下载"
-        case .receipt(.accepted): "等待对方下载"
+        case .receipt(.accepted): "等待开始传输"
         case .receipt(.complete): "对方已下载"
         case .receipt(.denied): "对方未允许接收，请让对方开启后重发"
         case .receipt(.unavailable): "对方待处理任务已满，请让对方清理后重发"
         case .receipt(.cancelled): "对方已清理任务，可重发"
-        case .receipt(.failed): "对方下载空间不足，请让对方清理后继续"
+        case .receipt(.failed): "对方未能保存文件，请在接收端查看原因"
         }
     }
 
@@ -630,7 +630,7 @@ struct FilesPageView: View {
                     if progress.phase == .verified {
                         HStack(spacing: 4) {
                             DFIcon(.checkCircle, size: 13)
-                            Text("已完成 · \(ByteCountFormatter.string(fromByteCount: Int64(progress.totalBytes), countStyle: .file))")
+                            Text(progress.savedToDownloads ? "已保存到下载文件夹" : "已校验 · \(ByteCountFormatter.string(fromByteCount: Int64(progress.totalBytes), countStyle: .file))")
                         }
                         .font(DFType.detail)
                         .foregroundStyle(DFPalette.success)
@@ -666,11 +666,14 @@ struct FilesPageView: View {
                     if item.active {
                         Button("暂停") { session.cancelFiles(item) }
                             .buttonStyle(.df(.plain, compact: true))
-                    } else if item.progress?.phase == .verified {
+                    } else if item.progress?.savedToDownloads == true {
+                        Button("打开下载文件夹") { NSWorkspace.shared.open(.downloadsDirectory) }
+                            .buttonStyle(.df(.plain, compact: true))
+                    } else if item.isClipboard && item.progress?.phase == .verified {
                         Button("复制文件") { Task { await session.copyFiles(item) } }
                             .buttonStyle(.df(.plain, compact: true))
                     } else if item.isOffered && item.progress?.materialized != true {
-                        Button(item.progress == nil ? "下载" : "继续下载") {
+                        Button(item.progress?.phase == .verified ? "重试保存" : item.progress == nil ? "下载" : "继续下载") {
                             Task {
                                 if !session.receiveFiles { session.setFileReceiving(true) }
                                 await session.downloadFiles(item)

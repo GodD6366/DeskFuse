@@ -156,4 +156,33 @@ struct ScreenLayoutSnapTests {
         #expect(online.frame.maxX == 0)
         #expect(moved.display(offlineKey) == nil)
     }
+
+    @Test func clampedEdgeDeltaSynthesizesPreviousAnchorAndCrosses() throws {
+        let (layout, local, peers) = try Self.makeLayout(
+            localFrames: [(id: "local-1", x: 0, y: 0, w: 1920, h: 1080)],
+            peerFrames: [(seed: 0x22, id: "remote-1", x: 1920, y: 0, w: 1920, h: 1080)]
+        )
+        let localKey = try ScreenLayoutDisplayKey(device: local, displayID: "local-1")
+        let remoteFP = try #require(peers[0x22]?.fingerprint)
+        let clampedEdge = InputAnchor(x: 1919.5, y: 540)
+
+        let previous = try #require(ScreenLayout.effectivePreviousAnchor(
+            previous: clampedEdge,
+            current: clampedEdge,
+            deltaX: 6,
+            deltaY: 0
+        ))
+        let decision = layout.decision(
+            active: localKey,
+            previous: previous,
+            current: clampedEdge,
+            pointerIsClamped: true
+        )
+        guard case let .cross(crossing) = decision else {
+            Issue.record("Expected .cross, got \(decision)")
+            return
+        }
+        #expect(crossing.intent == .enterRemote)
+        #expect(crossing.target.deviceFingerprint == remoteFP)
+    }
 }

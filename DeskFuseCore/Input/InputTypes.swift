@@ -81,12 +81,13 @@ public enum InputControl: Hashable, Sendable {
     case key(page: UInt16, usage: UInt16)
     case button(UInt8)
 
+    static let macAuxPage: UInt16 = 0xFF01
     static let appleFn = Self.key(page: 0xFF, usage: 0x03)
 
     var isValid: Bool {
         if self == Self.appleFn { return true }
         switch self {
-        case let .key(page, usage): return page == 0x07 && (0x04...0xE7).contains(usage)
+        case let .key(page, usage): return (page == Self.macAuxPage && usage <= 23) || page == 0x07 && (0x04...0xE7).contains(usage)
         case let .button(index): return index < 32
         }
     }

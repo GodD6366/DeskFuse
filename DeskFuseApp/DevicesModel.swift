@@ -378,17 +378,11 @@ final class DevicesModel: ObservableObject {
                 do {
                     let id = try await runtime.capture(candidate.observation)
                     runtime.historyChanged()
-                    for recipient in candidate.recipients {
-                        guard !self.stopping, !Task.isCancelled,
-                              runtime.board.changeCount == generation else { break }
-                        await recipient.session.shareAutomaticCapture(id, generation: generation, epoch: recipient.epoch)
-                    }
-                } catch {
-                    if let capture = error as? ClipboardCaptureError, [.fileTransferRequired, .multipleItems].contains(capture) {
+                    if case let .local(urls) = try await runtime.session?.fileReference(id) {
                         let recipients = candidate.recipients.filter { $0.session.canShareClipboardFiles }
-                        guard !recipients.isEmpty else { continue }
+                        guard !recipients.isEmpty, let transfers = runtime.transfers else { continue }
                         do {
-                            guard let manifest = try await runtime.prepareClipboardFiles(generation: generation) else { continue }
+                            let manifest = try await transfers.clipboardSource.prepareClipboard(urls)
                             for recipient in recipients {
                                 guard !self.stopping, !Task.isCancelled, runtime.board.changeCount == generation else { break }
                                 await recipient.session.shareClipboardFiles(manifest, generation: generation, epoch: recipient.epoch)
@@ -398,6 +392,12 @@ final class DevicesModel: ObservableObject {
                         }
                         continue
                     }
+                    for recipient in candidate.recipients {
+                        guard !self.stopping, !Task.isCancelled,
+                              runtime.board.changeCount == generation else { break }
+                        await recipient.session.shareAutomaticCapture(id, generation: generation, epoch: recipient.epoch)
+                    }
+                } catch {
                     for recipient in candidate.recipients {
                         recipient.session.recordAutomaticCaptureFailure(error, epoch: recipient.epoch)
                     }

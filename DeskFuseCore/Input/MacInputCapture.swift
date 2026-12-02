@@ -133,6 +133,7 @@ public final class MacCaptureBuffer: Sendable {
 public struct MacCaptureReducer {
     public enum Event: Sendable {
         case key(virtualKey: UInt16, down: Bool, repeating: Bool)
+        case auxiliary(UInt16, down: Bool, repeating: Bool)
         case modifier(virtualKey: UInt16, down: Bool)
         case capsLock(down: Bool, on: Bool)
         case button(UInt8, down: Bool)
@@ -163,21 +164,32 @@ public struct MacCaptureReducer {
     }
     private var held: Set<InputControl> = []
     private var capsDown = false
+    private var capsToggleSent = false
     /// The real IOHIDSystem latch. It must not follow the event's would-be
     /// state: a HID tap may stop the OS from applying that state, and reading
     /// the event's edge instead would drop every second press.
-    private var capsLatch = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    private var capsLatch = MacCapsLockState.currentLatch
     private let forwardsFn: Bool
-    public init(forwardsFn: Bool = true) { self.forwardsFn = forwardsFn }
+    private let forwardsAux: Bool
+    public init(forwardsFn: Bool = true, forwardsAux: Bool = false) {
+        self.forwardsFn = forwardsFn
+        self.forwardsAux = forwardsAux
+    }
     /// A tap disable can swallow the matching Caps up edge. Re-arm the edge
     /// tracker so the next physical press is still forwarded.
-    public mutating func resetCapsEdge() { capsDown = false }
+    public mutating func resetCapsEdge() { capsDown = false; capsToggleSent = false }
     /// Reconcile modifiers that were held across a tap disable. A swallowed
     /// release would otherwise leave the peer with a stuck modifier and turn
     /// the next press into a no-op. Session key state is current after the tap
     /// is re-enabled; only modifiers that actually came up are released.
     public mutating func reconcileModifiers(isDown: (UInt16) -> Bool, to buffer: MacCaptureBuffer, now: UInt64) {
-        for control in Array(held) where control.isModifier {
+        for control in Array(held) {
+            if case let .key(page, _) = control, page == InputControl.macAuxPage {
+                held.remove(control)
+                _ = buffer.append(.semantic(.release(control)), now: now)
+                continue
+            }
+            guard control.isModifier else { continue }
             guard let key = Self.virtualKey(of: control), !isDown(key) else { continue }
             held.remove(control)
             _ = buffer.append(.semantic(.release(control)), now: now)
@@ -189,26 +201,31 @@ public struct MacCaptureReducer {
         return MacHIDKeyMap.usageToVirtualKey[usage]
     }
 
-    public mutating func append(_ event: Event, synthetic: Bool, emergency: Bool,
+    public mutating func append(_ event: Event, synthetic: Bool,
                                 restoreLocalCaps: ((Bool) -> Bool)? = nil,
                                 currentLocalCaps: (() -> Bool?)? = nil,
                                 to buffer: MacCaptureBuffer, now: UInt64) -> Bool {
         if synthetic { return false } // Never consume/rebroadcast our own injected event.
         guard buffer.check(now: now) else { return false }
-        if emergency { buffer.stop(.emergency); return true }
         let action: CapturedInput
         switch event {
         case let .motion(totals):
             guard totals.isValid else { buffer.stop(.unsupported); return false }
             action = .motion(totals)
-        case let .key(key, down, repeating):
-            guard let usage = Self.reverseKeys[key], !(224...231).contains(usage) else { buffer.stop(.unsupported); return false }
-            let control = InputControl.key(page: 7, usage: usage)
+        case let .key(key, down, repeating), let .auxiliary(key, down, repeating):
+            let control: InputControl
+            if case .auxiliary = event {
+                control = .key(page: InputControl.macAuxPage, usage: key)
+                guard forwardsAux, control.isValid else { return true }
+            } else {
+                guard let usage = Self.reverseKeys[key], !(224...231).contains(usage) else { return true }
+                control = .key(page: 7, usage: usage)
+            }
             if repeating {
-                guard down, held.contains(control) else { buffer.stop(.unsupported); return false }
+                guard down, held.contains(control) else { return true }
                 action = .semantic(.keyRepeat(control))
             } else {
-                guard down ? held.insert(control).inserted : held.remove(control) != nil else { buffer.stop(.unsupported); return false }
+                guard down ? held.insert(control).inserted : held.remove(control) != nil else { return true }
                 action = .semantic(down ? .press(control) : .release(control))
             }
         case let .modifier(key, rawDown):
@@ -217,9 +234,9 @@ public struct MacCaptureReducer {
                 guard forwardsFn else { return true }
                 control = .appleFn
             } else {
-                guard let usage = Self.reverseKeys[key] else { buffer.stop(.unsupported); return false }
+                guard let usage = Self.reverseKeys[key] else { return true }
                 control = .key(page: 7, usage: usage)
-                guard control.isModifier else { buffer.stop(.unsupported); return false }
+                guard control.isModifier else { return true }
             }
             // A flagsChanged for one side can leave the aggregate modifier flag
             // set by the other side, so "flag is on" alone cannot distinguish a
@@ -233,16 +250,20 @@ public struct MacCaptureReducer {
             if down { held.insert(control) } else { held.remove(control) }
             action = .semantic(down ? .press(control) : .release(control))
         case let .capsLock(down, on):
-            // Caps is a latching modifier with two flagsChanged events per
-            // press. Count physical downs, never latch edges: a HID tap stops
-            // IOHIDSystem from applying the toggle, so every press would report
-            // the same latch value and an edge test would drop repeats.
-            guard down != capsDown else { return true }
+            let wasDown = capsDown
+            if down && !wasDown { capsToggleSent = false }
             capsDown = down
-            guard down else { return true }
-            // An input-source-only Caps press leaves the real latch unchanged.
-            // It must not toggle Caps Lock on the peer.
+            let specialty = InputControl.key(page: InputControl.macAuxPage, usage: 4)
+            if down, !wasDown, forwardsAux, held.insert(specialty).inserted {
+                guard buffer.append(.semantic(.press(specialty)), now: now) else { return false }
+            }
+            if !down, held.remove(specialty) != nil {
+                guard buffer.append(.semantic(.release(specialty)), now: now) else { return false }
+            }
+            defer { if !down { capsToggleSent = false } }
             guard on != capsLatch else { return true }
+            guard !capsToggleSent else { return true }
+            capsToggleSent = true
             let control = MacHIDKeyMap.capsLockControl
             let pressed = buffer.append(.semantic(.press(control)), now: now)
             let released = buffer.append(.semantic(.release(control)), now: now)
@@ -332,9 +353,9 @@ private final class MacTapContext {
     private var restoreLocalCaps: ((Bool) -> Bool)?
     private var currentLocalCaps: (() -> Bool?)?
     private var tap: CFMachPort?
-    init(buffer: MacCaptureBuffer, forwardsFn: Bool) {
+    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool) {
         self.buffer = buffer
-        reducer = MacCaptureReducer(forwardsFn: forwardsFn)
+        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux)
     }
     func attach(tap: CFMachPort) {
         self.tap = tap
@@ -362,13 +383,16 @@ private final class MacTapContext {
         let synthetic = MacSyntheticInput.isSynthetic(
             userData: event.getIntegerValueField(.eventSourceUserData),
             sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID))
-        let emergencyFlags: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
-        let emergency = type == .keyDown && event.getIntegerValueField(.keyboardEventKeycode) == 53 && event.flags.intersection(emergencyFlags) == emergencyFlags
         let input: MacCaptureReducer.Event
         switch type {
+        case MacAuxiliaryKey.type:
+            guard let auxiliary = MacAuxiliaryKey.decode(event) else { return Unmanaged.passUnretained(event) }
+            input = auxiliary
         case .keyDown, .keyUp:
             let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
-            if key == MacHIDKeyMap.fnVirtualKey {
+            if key == MacHIDKeyMap.capsLockVirtualKey {
+                input = .capsLock(down: type == .keyDown, on: event.flags.contains(.maskAlphaShift))
+            } else if key == MacHIDKeyMap.fnVirtualKey {
                 input = .modifier(virtualKey: key, down: type == .keyDown)
             } else {
                 input = .key(virtualKey: key, down: type == .keyDown,
@@ -402,7 +426,7 @@ private final class MacTapContext {
             }
         default: return Unmanaged.passUnretained(event)
         }
-        let consumed = reducer.append(input, synthetic: synthetic, emergency: emergency,
+        let consumed = reducer.append(input, synthetic: synthetic,
                                        restoreLocalCaps: restoreLocalCaps,
                                        currentLocalCaps: currentLocalCaps,
                                        to: buffer, now: Self.now)
@@ -418,20 +442,22 @@ private final class MacTapContext {
 public final class MacInputCapture: Sendable {
     public let buffer: MacCaptureBuffer
     private let forwardsFn: Bool
+    private let forwardsAux: Bool
     private final class Lifetime: Sendable {
         struct State { var started = false; var finished = false; var returnPoint: CGPoint?; var restored = false }
         let state = Mutex(State())
     }
     private let lifetime = Lifetime()
-    public init(deadline: UInt64, forwardsFn: Bool = true, onReady: @escaping @Sendable () -> Void) {
+    public init(deadline: UInt64, forwardsFn: Bool = true, forwardsAux: Bool = false, onReady: @escaping @Sendable () -> Void) {
         buffer = MacCaptureBuffer(deadline: deadline, onReady: onReady)
         self.forwardsFn = forwardsFn
+        self.forwardsAux = forwardsAux
     }
     deinit { buffer.stop() }
     public func start() async throws {
         let first = lifetime.state.withLock { value in if value.started { return false }; value.started = true; return true }
         guard first else { throw MacCaptureError.tapUnavailable }
-        let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn
+        let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn, forwardsAux = forwardsAux
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             let thread = Thread {
                 defer {
@@ -457,8 +483,8 @@ public final class MacInputCapture: Sendable {
                     return CGEventSource.buttonState(.hidSystemState, button: button)
                 }
                 guard !keysHeld, !buttonsHeld else { completion.resume(throwing: MacCaptureError.keysHeld); return }
-                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn)
-                let types: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux)
+                let types: [CGEventType] = [MacAuxiliaryKey.type, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
                                            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]
                 let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
                 let callback: CGEventTapCallBack = { _, type, event, info in

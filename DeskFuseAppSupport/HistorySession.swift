@@ -3,6 +3,8 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+public enum FinderHistoryError: Error { case missingOriginal }
+
 public struct HistoryDetail: Sendable {
     public let historyID: UUID
     public let prepared: PreparedClipboard
@@ -93,7 +95,16 @@ public actor HistorySession {
         guard !closed else { throw HistoryError.cancelled }
         // The provider read happens in a disposable helper with a hard deadline;
         // the app never waits on a pasteboard provider in this process.
-        let snapshot = try await captureService.capture(name: pasteboardName, source: source, expectedChangeCount: expectedChangeCount)
+        let snapshot: MaterializedClipboard
+        do {
+            snapshot = try await captureService.capture(name: pasteboardName, source: source, expectedChangeCount: expectedChangeCount, sourceAppID: sourceAppID)
+        } catch let error as ClipboardCaptureError where error == .fileTransferRequired || error == .multipleItems {
+            let result = try await captureService.readFileReferences(name: pasteboardName, expectedChangeCount: expectedChangeCount, allowOwnPublication: false, sourceAppID: sourceAppID)
+            guard !result.fileURLs.isEmpty else { throw error }
+            try Task.checkCancellation()
+            try requireOpen()
+            return try await store.recordFiles(.local(result.fileURLs), names: result.fileURLs.map(\.lastPathComponent), sourceAppID: sourceAppID)
+        }
         try Task.checkCancellation()
         guard !closed else { throw HistoryError.cancelled }
         return try await store.storeMaterialized(snapshot, sourceAppID: sourceAppID)
@@ -101,6 +112,17 @@ public actor HistorySession {
     public func insertFixture(text: String, sourceAppID: String? = nil) async throws -> UUID {
         let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])
         return try await store.store(PreparedClipboard(offer: snapshot.offer, downloaded: snapshot.bytes), sourceAppID: sourceAppID)
+    }
+
+    public func fileReference(_ id: UUID) async throws -> FinderHistoryReference? {
+        try requireOpen()
+        return try await store.fileReference(id)
+    }
+
+    public func recordRemoteFiles(_ manifest: TransferManifest, source: DeviceID) async throws -> UUID {
+        try requireOpen()
+        return try await store.recordFiles(.remote(transferID: manifest.transferID, source: Data(source.spkiSHA256), manifestHash: manifest.sha256),
+                                           names: manifest.entries.map(\.path).filter { !$0.contains("/") })
     }
 
     /// Inserts plain UTF-8 text (e.g. from LAN Web sharing) directly into history.
@@ -480,6 +502,7 @@ public enum HistoryPresentation {
     }
 
     public static func kind(_ entry: HistoryEntry) -> Kind {
+        if entry.formats.contains(FinderHistoryReference.format) { return Kind(id: "file", title: "文件", symbol: "doc") }
         if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") {
             return Kind(id: "image", title: "图片", symbol: "photo")
         }
@@ -497,6 +520,7 @@ public enum HistoryPresentation {
         switch value { case .local: "本机可用"; case .partial: "部分内容未下载"; case .referenceOnly: "尚未下载" }
     }
     public static func recovery(_ error: any Error) -> String {
+        if error is FinderHistoryError { return "找不到原文件。请在 Finder 中重新复制文件。" }
         if error as? ClipboardError == .cacheLimit { return "这份内容超过当前 128MiB 本机准备上限，可改用文件传输。原内容仍保留。" }
         if let error = error as? LocalOCRError {
             switch error {
@@ -514,8 +538,9 @@ public enum HistoryPresentation {
             switch error {
             case .empty: return "剪贴板为空。复制一些文字或图片后再试。"
             case .sensitive: return "这份内容标记为敏感或临时内容，未记录。"
+            case .universalClipboard: return "这条内容来自苹果接力（通用剪贴板），已忽略以避免与 DeskFuse 冲突。"
             case .ownPublication: return "这份内容已从 DeskFuse 历史复制，无需重复记录。"
-            case .multipleItems: return "这次复制包含多个项目。当前入口支持单份文字、图片或富文本。"
+            case .multipleItems: return "这次复制包含多份不同内容。请复制一组文件，或单独复制文字、图片或富文本。"
             case .fileTransferRequired: return "文件需要先通过文件传输物化到本机，当前未记录文件路径。"
             case .unsupported: return "这份内容没有可记录的文字、图片或富文本格式。"
             case .changedDuringRead: return "读取时剪贴板发生变化。请重新记录。"

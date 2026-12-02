@@ -82,6 +82,7 @@ public final class NativeMainNode {
     public var clipboardFilesAvailable: Bool { isActive && socket?.clipboardFilesAvailable == true }
     public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     public var inputAppleFnAvailable: Bool { isActive && socket?.inputAppleFnAvailable == true }
+    public var inputMacAuxAvailable: Bool { isActive && socket?.inputMacAuxAvailable == true }
     public var screenLayoutSyncAvailable: Bool { isActive && socket?.screenLayoutSyncAvailable == true }
     public var wallpaperPullAvailable: Bool { isActive && socket?.wallpaperPullAvailable == true }
     public var inputEnvironmentAvailable: Bool { isActive && socket?.inputEnvironmentAvailable == true }
@@ -465,9 +466,9 @@ public final class NativeMainNode {
                         guard self.isActive else { return }
                         switch delivery {
                         case let .probe(bytes): try self.onDeliveryProbe(bytes)
-                        case let .clipboard(message): try self.onClipboard(message)
+                        case let .clipboard(message): do { try self.onClipboard(message) } catch { }
                         case let .inputLease(message): try self.onInputLease(message)
-                        case let .transfer(message): try self.onTransfer(message)
+                        case let .transfer(message): do { try self.onTransfer(message) } catch { }
                         case let .bulk(message): try self.onBulk(message)
                         case let .mouseProfile(message): try self.onMouseProfile(message)
                         case let .workflow(message): try self.onWorkflow(message)
@@ -509,13 +510,13 @@ public final class NativeMainNode {
                 return
             }
             guard self.isActive else { throw ControlProtocolError.notReady }
-            try self.onClipboard(message)
+            do { try self.onClipboard(message) } catch { }
         }
         peer.onTransfer = { [weak self] message in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
             if self.snapshot.phase == .checkingTrust { try self.queue(.transfer(message), bytes: message.encoded().count); return }
             guard self.isActive else { throw ControlProtocolError.notReady }
-            try self.onTransfer(message)
+            do { try self.onTransfer(message) } catch { }
         }
         peer.onMouseProfile = { [weak self] message in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }

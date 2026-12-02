@@ -9,6 +9,8 @@ public struct IncomingTransfer: Sendable, Identifiable {
     public var active = false
     public var isOffered = false
     public var isClipboard = false
+    public fileprivate(set) var clipboardHistoryProcessed = false
+    fileprivate var awaitingAutomaticDownload = false
     public var failure: String?
     public var title: String { manifest.entries.filter { !$0.path.contains("/") }.map(\.path).joined(separator: "、") }
 }
@@ -67,6 +69,7 @@ public final class TransferConnection {
     public var onError: @MainActor (String) -> Void = { _ in }
     public var clipboardGeneration: @MainActor () -> Int? = { nil }
     public var onClipboardOffer: @MainActor (IncomingTransfer, Int) -> Void = { _, _ in }
+    public var onVerifiedClipboardFiles: @MainActor (TransferManifest) async -> Void = { _ in }
     public private(set) var peerAllowsClipboardFiles = false
     public private(set) var isStopped = false
     public private(set) var receiveAllowed = false
@@ -123,6 +126,7 @@ public final class TransferConnection {
     private let main: any TransferMainLink
     private let bulk: any TransferBulkLink
     private let library: TransferLibrary
+    private let downloadsDirectory: URL
     private var outgoing: [UUID: TransferManifest] = [:]
     private var outgoingClipboard: [UUID] = []
     private var outgoingStatus: [UUID: OutgoingTransferState] = [:]
@@ -162,11 +166,12 @@ public final class TransferConnection {
     private static let bulkByteLimit = 256 * 1024
     private static let maximumDataStreams = 8
     private let now: @MainActor () -> UInt64
-    public convenience init(main: NativeMainNode, bulk: ClipboardBulkTransport, library: TransferLibrary) {
-        self.init(main: main, bulk: bulk, library: library, now: { NativePairingClock.milliseconds })
+    public convenience init(main: NativeMainNode, bulk: ClipboardBulkTransport, library: TransferLibrary, downloadsDirectory: URL = .downloadsDirectory) {
+        self.init(main: main, bulk: bulk, library: library, downloadsDirectory: downloadsDirectory, now: { NativePairingClock.milliseconds })
     }
-    init(main: any TransferMainLink, bulk: any TransferBulkLink, library: TransferLibrary, now: @escaping @MainActor () -> UInt64 = { NativePairingClock.milliseconds }) {
+    init(main: any TransferMainLink, bulk: any TransferBulkLink, library: TransferLibrary, downloadsDirectory: URL = .downloadsDirectory, now: @escaping @MainActor () -> UInt64 = { NativePairingClock.milliseconds }) {
         self.main = main; self.bulk = bulk; self.library = library
+        self.downloadsDirectory = downloadsDirectory
         self.now = now
         main.onTransfer = { [weak self] message in guard let self else { throw TransferError.closed }; try self.receive(message) }
         main.onDataStream = { [weak self] event in guard let self else { throw TransferError.closed }; try self.receive(event) }
@@ -258,7 +263,9 @@ public final class TransferConnection {
             bulkQueue.append(Pending(work: work, cost: cost, completion: completion)); bulkBytes += cost
         } else {
             guard reliableQueue.count < Self.reliableQueueLimit, cost <= Self.reliableByteLimit - reliableBytes else {
-                stop(); main.close(reason: "file-queue-overflow"); throw TransferError.tooLarge
+                stop()
+                onError(Self.recovery(TransferError.tooLarge))
+                throw TransferError.tooLarge
             }
             reliableQueue.append(Pending(work: work, cost: cost, completion: completion)); reliableBytes += cost
         }
@@ -359,6 +366,9 @@ public final class TransferConnection {
                 pending = reliableQueue.removeFirst(); reliableBytes -= pending.cost
             } else if !bulkQueue.isEmpty {
                 pending = bulkQueue.removeFirst(); bulkBytes -= pending.cost
+            } else if receiveAllowed, receiving == nil, let index = items.firstIndex(where: { $0.isOffered && $0.awaitingAutomaticDownload }) {
+                items[index].awaitingAutomaticDownload = false
+                pending = Pending(work: .start(items[index].id), cost: 0, completion: nil)
             } else { break }
             do { try await perform(pending.work); try live(); publish(); pending.completion?.resume() }
             catch {
@@ -367,13 +377,14 @@ public final class TransferConnection {
                 if pending.completion == nil {
                     let reason = Self.recovery(error)
                     onError(reason)
+                    if case .start = pending.work { publish(); continue }
                     await pauseDownloads(reason: reason)
                 }
                 // A malformed/unauthorized object request is a protocol fault;
-                // ordinary disk/Bulk failures preserve the independent main.
+                // isolate it to TransferConnection without tearing down main or input.
                 if let error = error as? TransferError, [.bindingMismatch,.invalidChunk,.invalidManifest].contains(error) {
-                    if case .control = pending.work { main.close(reason: "file-protocol") }
-                    if case .bulk = pending.work { main.close(reason: "file-protocol") }
+                    if case .control = pending.work { stop(); break }
+                    if case .bulk = pending.work { stop(); break }
                 }
                 publish()
             }
@@ -446,7 +457,9 @@ public final class TransferConnection {
                 if outgoingClipboard.contains(id) { outgoingClipboard.removeAll { $0 == id } }
                 else { updateOutgoingStatus(.receipt(.cancelled), for: id) }
             }
-        case .revoke: try await cancelReceiving(reason: "本机已关闭文件接收")
+        case .revoke:
+            for index in items.indices { items[index].awaitingAutomaticDownload = false }
+            try await cancelReceiving(reason: "本机已关闭文件接收")
         case .bulkClosed:
             for pending in bulkQueue { pending.completion?.resume(throwing: TransferError.closed) }
             bulkQueue.removeAll(); bulkBytes = 0
@@ -503,13 +516,17 @@ public final class TransferConnection {
                     if items[index].isOffered, items[index].isClipboard != fromClipboard { throw TransferError.bindingMismatch }
                     items[index].isOffered = true; items[index].failure = nil
                     items[index].isClipboard = fromClipboard
-                    status = items[index].progress?.phase == .verified ? .complete : .accepted
+                    let completed = fromClipboard ? items[index].progress?.phase == .verified : items[index].progress?.savedToDownloads == true
+                    status = completed ? .complete : .accepted
                 } else {
                     items.append(IncomingTransfer(manifest: manifest, isOffered: true, isClipboard: fromClipboard))
                     status = .accepted
                 }
             }
             try await control(.receipt(transferID: id, manifestHash: manifest.sha256, status: status))
+            if !fromClipboard, status == .accepted, receiving?.transfer != id, let index = items.firstIndex(where: { $0.id == id }) {
+                items[index].awaitingAutomaticDownload = true
+            }
             if fromClipboard, peerAllowsClipboardFiles, [.accepted, .complete].contains(status), let generation, clipboardGeneration() == generation,
                let item = items.first(where: { $0.id == id }) { onClipboardOffer(item, generation) }
         case let .clipboardAvailability(allowed):
@@ -548,12 +565,13 @@ public final class TransferConnection {
         guard !items[index].isClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
         let generation = epoch, manifest = items[index].manifest
         let fromClipboard = items[index].isClipboard
+        items[index].awaitingAutomaticDownload = false
         let progress = try await library.receiver.admit(manifest, source: main.peer)
         try receiveLive(generation)
         guard !fromClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
         items[index].progress = progress; items[index].failure = nil
         if progress.phase == .verified {
-            try await control(.receipt(transferID: id, manifestHash: manifest.sha256, status: .complete)); return
+            try await finishDownload(index, generation: generation); return
         }
         let restored = try await library.receiver.retry(transferID: id, source: main.peer, manifestHash: manifest.sha256)
         try receiveLive(generation); items[index].progress = restored
@@ -685,12 +703,28 @@ public final class TransferConnection {
     private func finishIfComplete(generation: UInt64) async throws {
         guard let job = receiving, job.files.isEmpty,
               let index = items.firstIndex(where: { $0.id == job.transfer }) else { return }
-        let manifest = items[index].manifest
         let progress = try await library.receiver.status(job.transfer)
         try receiveLive(generation)
         guard progress.phase == .verified else { throw TransferError.integrityFailure }
         items[index].progress = progress; items[index].active = false; receiving = nil
-        try await control(.receipt(transferID: job.transfer, manifestHash: manifest.sha256, status: .complete))
+        try await finishDownload(index, generation: generation)
+    }
+    private func finishDownload(_ index: Int, generation: UInt64) async throws {
+        let manifest = items[index].manifest
+        if items[index].isClipboard {
+            await onVerifiedClipboardFiles(manifest)
+            items[index].clipboardHistoryProcessed = true
+        } else {
+            do {
+                items[index].progress = try await library.receiver.saveToDownloads(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256, directory: downloadsDirectory)
+            } catch {
+                items[index].failure = "未能保存到下载文件夹。请检查文件夹权限和可用空间后重试。"
+                try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .failed))
+                return
+            }
+            try receiveLive(generation)
+        }
+        try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .complete))
     }
     private func missingPage(_ job: Receiving, manifest: TransferManifest, file: Int, start: UInt64,
                              limit: Int, generation: UInt64) async throws -> [UInt64] {
@@ -963,7 +997,7 @@ public final class TransferConnection {
         case .receiveCacheFull: return "已保存的下载任务达到上限。请清理不再需要的任务后重试。"
         case .receiveQuotaExceeded: return "文件超出传输缓存的可用容量。请清理已下载的文件，或让对方拆分后重发。"
         case .announcementLimit: return "待对方处理的文件任务已达上限。请移除不再需要的任务后重试。"
-        case .inUse: return "文件仍被剪贴板引用，或有其他下载正在进行。请先粘贴文件或等待当前下载完成。"
+        case .inUse: return "文件仍在使用中。请等待下载结束；如要清理缓存，请先从历史中移除该文件并复制其他内容。"
         case .integrityFailure: return "文件未通过校验。请重试，或让发送方重新发送。"
         case .paused: return "文件接收已暂停。请恢复同步或重新开启文件接收后重试。"
         case .tooLarge: return "文件过大或文件数量过多。请减少文件数量或分批发送。"

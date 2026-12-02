@@ -107,6 +107,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
             value.onSelect()
 
             let hasImage = HistoryMasonryLayout.hasImage(entry)
+            let hasFiles = entry.formats.contains(FinderHistoryReference.format)
             let menu = NSMenu()
             menu.autoenablesItems = false
             var targets: [MenuAction] = []
@@ -156,7 +157,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 add("粘贴至“\(targetName)”", to: menu, image: "arrow.uturn.forward") {
                     value.onPaste()
                 }
-                if !hasImage {
+                if !hasImage && !hasFiles {
                     add("粘贴为纯文本", to: menu) {
                         value.onPastePlainText()
                     }
@@ -181,9 +182,11 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                     recognizeImageText()
                 }
             }
-            add(hasImage ? "保存图片" : "保存文本", to: menu, key: "s", action: value.onSave)
-            add(hasImage ? "编辑图片" : "编辑文本", to: menu, key: "e") {
-                value.onEditContent(clickPoint)
+            if !hasFiles {
+                add(hasImage ? "保存图片" : "保存文本", to: menu, key: "s", action: value.onSave)
+                add(hasImage ? "编辑图片" : "编辑文本", to: menu, key: "e") {
+                    value.onEditContent(clickPoint)
+                }
             }
             if hasImage {
                 add("在“预览”中打开", to: menu, key: "o", action: value.onOpenInPreview)
@@ -209,7 +212,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 add("预览", to: menu, action: value.onPreview)
             }
 
-            submenu("发送到设备") { child in
+            submenu("发送到设备", enabled: !hasFiles) { child in
                 if value.peers.isEmpty {
                     add("请先添加一台设备", to: child, enabled: false, action: {})
                 } else {
@@ -221,7 +224,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 }
             }
 
-            if value.workflowsEnabled {
+            if value.workflowsEnabled && !hasFiles {
                 submenu("使用工作流") { child in
                     let compatible = value.workflows.filter { flow in
                         guard flow.enabled else { return false }

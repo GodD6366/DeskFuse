@@ -1395,7 +1395,7 @@ private struct HistoryPanelRow: View {
                         .scaledToFit()
                         .padding(6)
                 } else {
-                    Image(systemName: hasImage ? "photo" : "text.alignleft")
+                    Image(systemName: HistoryDisplay.symbol(HistoryDisplay.kind(entry)))
                         .font(DFType.pageTitle.weight(.regular))
                         .dfSecondaryText()
                 }
@@ -1733,7 +1733,7 @@ private struct HistoryDockCard: View {
                         .truncationMode(.middle)
                 }
             }
-        case .text:
+        case .text, .file:
             let bodyText = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? HistoryMasonryLayout.panelClipboardTitle(entry)
                 : entry.preview
@@ -1838,9 +1838,10 @@ private struct HistoryDockCard: View {
 
     /// 内容类型与 v1 `ClipboardDockCard.Kind` 对齐：仅分文本、图片与链接，不额外切出代码盒。
     private enum DockKind {
-        case text, image, link
+        case text, image, link, file
 
         init(entry: HistoryEntry) {
+            if entry.formats.contains(FinderHistoryReference.format) { self = .file; return }
             if HistoryMasonryLayout.hasImage(entry) {
                 self = .image
                 return
@@ -1856,6 +1857,7 @@ private struct HistoryDockCard: View {
         var paletteKey: String {
             switch self {
             case .text: "text"
+            case .file: "file"
             case .image: "image"
             case .link: "link"
             }
@@ -1864,6 +1866,7 @@ private struct HistoryDockCard: View {
         var label: String {
             switch self {
             case .text: "文本"
+            case .file: "文件"
             case .image: "图片"
             case .link: "链接"
             }
@@ -1872,6 +1875,7 @@ private struct HistoryDockCard: View {
         var symbol: String {
             switch self {
             case .text: "text.alignleft"
+            case .file: "doc"
             case .image: "photo"
             case .link: "link"
             }
