@@ -14,8 +14,11 @@ enum DFLucideIcon: String, CaseIterable, Sendable {
     case laptop
     case monitor
     case settings
+    case bell
+    case panelLeft
     case circleHelp
     case refreshCw
+    case chevronLeft
     case chevronRight
     case chevronDown
     case x
@@ -71,6 +74,11 @@ enum DFLucideIcon: String, CaseIterable, Sendable {
     case sparkle
     case unlink
     case qr
+    case sun
+    case moon
+    case sunMoon
+    case zap
+    case cable
 }
 
 struct DFIcon: View {
@@ -177,11 +185,18 @@ private enum LucideVectorCatalog {
         case .settings:
             SVGPathParser.append("M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z", to: &path)
             path.addEllipse(in: CGRect(x: 9, y: 9, width: 6, height: 6))
+        case .bell:
+            SVGPathParser.append("M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9 M10.3 21a1.94 1.94 0 0 0 3.4 0", to: &path)
+        case .panelLeft:
+            path.addRoundedRect(in: CGRect(x: 3, y: 3, width: 18, height: 18), cornerSize: CGSize(width: 2, height: 2))
+            SVGPathParser.append("M9 3v18", to: &path)
         case .circleHelp:
             path.addEllipse(in: CGRect(x: 2, y: 2, width: 20, height: 20))
             SVGPathParser.append("M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3 M12 17h.01", to: &path)
         case .refreshCw:
             SVGPathParser.append("M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8 M21 3v5h-5 M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16 M8 16H3v5", to: &path)
+        case .chevronLeft:
+            SVGPathParser.append("m15 18-6-6 6-6", to: &path)
         case .chevronRight:
             SVGPathParser.append("m9 18 6-6-6-6", to: &path)
         case .chevronDown:
@@ -302,6 +317,20 @@ private enum LucideVectorCatalog {
             path.addRoundedRect(in: CGRect(x: 14, y: 3, width: 7, height: 7), cornerSize: CGSize(width: 1, height: 1))
             path.addRoundedRect(in: CGRect(x: 3, y: 14, width: 7, height: 7), cornerSize: CGSize(width: 1, height: 1))
             SVGPathParser.append("M14 14h3v3h-3Z M20 14v.01 M14 20h.01 M17 17h4v4", to: &path)
+        case .sun:
+            path.addEllipse(in: CGRect(x: 8, y: 8, width: 8, height: 8))
+            SVGPathParser.append("M12 2v2 M12 20v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M2 12h2 M20 12h2 M6.34 17.66l-1.41 1.41 M19.07 4.93l-1.41 1.41", to: &path)
+        case .moon:
+            SVGPathParser.append("M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z", to: &path)
+        case .sunMoon:
+            SVGPathParser.append(
+                "M12 2v2 M14.837 16.385a6 6 0 1 1 -7.223 -7.222c.624 -.147 .97 .66 .715 1.248a4 4 0 0 0 5.26 5.259c.589 -.255 1.396 .09 1.248 .715Z M16 12a4 4 0 0 0 -4 -4 M19 5l-1.256 1.256 M20 12h2",
+                to: &path
+            )
+        case .zap:
+            SVGPathParser.append("M13 2 3 14h9l-1 8 10-12h-9l1-8Z", to: &path)
+        case .cable:
+            SVGPathParser.append("M17 21v-2a1 1 0 0 1-1-1v-1a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1a1 1 0 0 1-1 1 M19 15V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V9 M21 21v-2h-4 M3 5h4V3 M7 5a1 1 0 0 1 1 1v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1V3", to: &path)
         }
         return path
     }

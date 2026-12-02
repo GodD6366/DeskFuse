@@ -106,6 +106,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         didSet { DFLog.change("peer", "\(logTag) audioError", from: oldValue, to: audioError, level: .warning) }
     }
     @Published private(set) var updatesAvailable = false
+    @Published private(set) var peerRouteAdvertisement: PeerRouteAdvertisement?
+    @Published private(set) var probedRoutes: [PeerRouteProbeResult] = []
+    @Published private(set) var probingRoutes = false
     @Published private(set) var inputReceiving = false
     @Published private(set) var inputRemoteDisplays: [InputDisplayDescriptor] = []
     @Published private(set) var inputRemoteWallpapers: [String: NSImage] = [:]
@@ -176,6 +179,25 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var reconnectGeneration = 0
     private var reconnectTask: Task<Void, Never>?
     private var reconnectCleanup: Task<Void, Never>?
+    /// Automatic upgrade attempts keyed by `name:index` with the attempt time (ms).
+    /// Entries expire after `MainRouteUpgradePolicy.attemptCooldownMilliseconds`, and a
+    /// confirmed landing on the target removes the entry immediately.
+    private var attemptedAutoUpgradeRoutes: [String: UInt64] = [:]
+    private var pendingAutoUpgradeTarget: String?
+    private var routeReevaluationTask: Task<Void, Never>?
+    private var suppressedAutoUpgradeTokens: Set<String> {
+        MainRouteUpgradePolicy.suppressedTokens(attemptedAutoUpgradeRoutes, now: NativePairingClock.milliseconds)
+    }
+    private var autoRouteUpgradeTask: Task<Void, Never>?
+    private var routeProbeServer: NativeRouteProbeServer?
+    private var routeProbeTask: Task<Void, Never>?
+    private var preferredNextInterface: String?
+    /// Probe-verified direct dial target for an explicit route switch: the peer address
+    /// that answered the route probe on that interface plus the peer's main port. Dialing
+    /// it with the interface binding avoids Bonjour re-resolution silently landing on the
+    /// system default route (seen as "auto-upgrade to bridge0 landed on en0").
+    private struct DirectRoute { let interfaceName: String; let host: String; let port: UInt16 }
+    private var preferredDirectRoute: DirectRoute?
     private var mainReadyAt: UInt64?
     private var mainPreparing: Task<NativeMainNode, any Error>?
     private var main: NativeMainNode?
@@ -281,10 +303,34 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard operation == mainGeneration, !stopping, !Task.isCancelled else { return }
             routeInterface = binding?.name
             routeKind = binding.flatMap { coordinator?.interfaceKind($0.name) }
-            if binding == nil, !accepting, let coordinator, case .service? = discovered ?? endpoint,
-               let route = coordinator.automaticRoute(seenOn: found?.interfaces ?? coordinator.interfacesSeen(for: id),
-                                                      attempt: reconnectAttempts) {
-                binding = route.binding; routeKind = route.kind; routeInterface = route.binding.name
+            if binding == nil, !accepting, let coordinator, let direct = preferredDirectRoute,
+               let directBinding = try? coordinator.interfaceInventory.binding(named: direct.interfaceName) {
+                binding = directBinding
+                routeKind = coordinator.interfaceKind(direct.interfaceName)
+                routeInterface = directBinding.name
+                preferredNextInterface = nil
+            } else if binding == nil, !accepting, let coordinator, case .service? = discovered ?? endpoint {
+                preferredDirectRoute = nil
+                if let target = preferredNextInterface,
+                   let direct = try? coordinator.interfaceInventory.binding(named: target) {
+                    binding = direct
+                    routeKind = coordinator.interfaceKind(target)
+                    routeInterface = direct.name
+                    preferredNextInterface = nil
+                } else {
+                    preferredNextInterface = nil
+                    let lowestLatencyNames = probedRoutes
+                        .filter { $0.reachable && $0.rttMilliseconds != nil }
+                        .sorted { ($0.rttMilliseconds ?? UInt64.max, $0.rank) < ($1.rttMilliseconds ?? UInt64.max, $1.rank) }
+                        .map(\.interfaceName)
+                    if let route = coordinator.automaticRoute(
+                        seenOn: found?.interfaces ?? coordinator.interfacesSeen(for: id),
+                        attempt: reconnectAttempts,
+                        preferredInterfaces: lowestLatencyNames
+                    ) {
+                        binding = route.binding; routeKind = route.kind; routeInterface = route.binding.name
+                    }
+                }
             }
             if discoverOnly, discovered == nil {
                 mainError = "未发现这台已配对的设备。请在对端开启等待连接，或手动更改地址。"
@@ -294,6 +340,14 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             case let .service(name, type, domain, _): NWEndpoint.service(name: name, type: type, domain: domain, interface: binding?.interface)
             case let other: other
             }
+            // The direct probe-verified address is used for this dial only; the reconnect
+            // plan keeps the Bonjour identity so later recoveries stay automatic.
+            let dialEndpoint: NWEndpoint? = preferredDirectRoute.flatMap { direct -> NWEndpoint? in
+                guard direct.interfaceName == binding?.name, let port = NWEndpoint.Port(rawValue: direct.port) else { return nil }
+                return NWEndpoint.hostPort(host: NWEndpoint.Host(direct.host), port: port)
+            } ?? endpoint
+            preferredDirectRoute = nil
+            DFLog.info("peer", "\(logTag) dialing via \(routeInterface ?? "system-route") attempt=\(reconnectAttempts) direct=\(dialEndpoint.map { "\($0)" } ?? "none")")
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
@@ -301,6 +355,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)
             capabilities.insert([.updates, .updateVersion, .updatePull])
+            capabilities.insert(.routeProbe)
             let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let preparation = Task {
                 try await NativeMainNode.open(
@@ -366,6 +421,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     }
                     self.coordinator?.sessionDidActivate(self)
                     self.coordinator?.remoteTopologyChanged(self)
+                    self.attachRouteProbing(to: opened)
+                    self.confirmAutoUpgradeLanding()
+                    self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
                 }
                 if let reason = snapshot.reason, snapshot.phase == .closed,
                    !reason.hasPrefix("environment:"),
@@ -376,8 +434,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             if accepting {
                 let value = try await opened.startAccepting(bindHost: bindHost, port: listenPort)
                 if operation == mainGeneration { reconnectPlan?.port = value; port = value; persistConnection() }
-            } else if let endpoint {
-                try opened.connect(endpoint: endpoint)
+            } else if let dialEndpoint {
+                try opened.connect(endpoint: dialEndpoint)
             } else {
                 throw PairingError.invalidState
             }
@@ -396,6 +454,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func disconnect(reason: String = "local-disconnected") {
+        autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
+        if reason == "local-disconnected" { attemptedAutoUpgradeRoutes.removeAll() }
         reconnectArmed = false; recoveryMessage = nil; cancelReconnect()
         mainGeneration += 1
         coordinator?.sessionWillCloseInput(self)
@@ -405,14 +465,32 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     /// Reconnects so the saved interface choice takes effect. Only the dialing side can
     /// pick the outgoing route; returns false when this side cannot reconnect.
-    func reconnectOnSelectedRoute() async -> Bool {
+    func reconnectOnSelectedRoute(manual: Bool = true, targetInterface: String? = nil) async -> Bool {
         guard mainActive, !busy, let plan = reconnectPlan, !plan.accepting else { return false }
+        if manual {
+            autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
+            attemptedAutoUpgradeRoutes.removeAll()
+            pendingAutoUpgradeTarget = nil
+        }
+        preferredNextInterface = targetInterface
+        preferredDirectRoute = targetInterface.flatMap { name -> DirectRoute? in
+            guard let probe = probedRoutes.first(where: { $0.interfaceName == name && $0.reachable }),
+                  let host = probe.remoteAddress,
+                  let raw = main?.connectionRoute?.remoteEndpoint,
+                  let portText = raw.split(separator: ":").last,
+                  let port = UInt16(portText), port > 0 else { return nil }
+            return DirectRoute(interfaceName: name, host: host, port: port)
+        }
         disconnect(reason: "route-changed")
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !canReconnect, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
         guard canReconnect else { mainError = "暂时无法重新连接，请稍后在设备页点“重新连接”。"; return false }
         await reconnect()
         return true
+    }
+
+    func switchToInterface(_ interfaceName: String) async -> Bool {
+        await reconnectOnSelectedRoute(manual: true, targetInterface: interfaceName)
     }
 
     func setAutomaticReconnect(_ enabled: Bool) {
@@ -499,6 +577,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func suspend() {
+        autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
         cancelReconnect()
         mainGeneration += 1
         coordinator?.sessionWillCloseInput(self)
@@ -525,6 +604,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func retire(reason: String = "local-unpaired") async {
         stopping = true
+        autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
         disconnect(reason: reason)
         if let mainPreparing, let opened = try? await mainPreparing.value {
             opened.close(reason: reason)
@@ -544,6 +624,278 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             reconnectTask = nil; task.cancel()
             let previous = reconnectCleanup
             reconnectCleanup = Task { await previous?.value; await task.value }
+        }
+    }
+
+    private var isBusyForAutoRouteUpgrade: Bool {
+        if busy || transferBusy { return true }
+        if transferItems.contains(where: \.active) { return true }
+        if outgoingFileStatus.values.contains(where: {
+            $0 == .awaitingReceipt || $0 == .transferring || $0 == .receipt(.accepted)
+        }) { return true }
+        if [audioSnapshot?.capture, audioSnapshot?.playback].contains(where: { $0 != nil && $0 != .closed }) {
+            return true
+        }
+        if inputReceiving || controlPhase == .controlling || controlPhase == .requesting || controlPhase == .granted {
+            return true
+        }
+        return false
+    }
+
+    func networkInterfacesDidChange(_ interfaces: [NativeNetworkInterface]) {
+        attemptedAutoUpgradeRoutes = MainRouteUpgradePolicy.pruneAttemptedTokens(
+            attemptedAutoUpgradeRoutes,
+            availableInterfaces: interfaces
+        )
+        retryReconnectNow()
+        if mainActive {
+            advertiseLocalRouteEndpoints()
+            probeAllIPv4Routes(autoUpgrade: true)
+        } else {
+            scheduleAutoRouteUpgradeIfNeeded(interfaces: interfaces)
+        }
+    }
+
+    private func attachRouteProbing(to opened: NativeMainNode) {
+        opened.onRouteEndpoints = { [weak self] advertisement in
+            guard let self, self.main === opened else { return }
+            self.peerRouteAdvertisement = advertisement
+            self.probeAllIPv4Routes(autoUpgrade: true)
+        }
+        if opened.routeProbeAvailable, let sessionID = opened.snapshot.binding?.sessionID {
+            let server = routeProbeServer ?? NativeRouteProbeServer(sessionID: sessionID)
+            routeProbeServer = server
+            Task { @MainActor [weak self, weak opened] in
+                guard let self, let opened, self.main === opened else { return }
+                if let port = try? await server.start(), port > 0, self.main === opened {
+                    self.advertiseLocalRouteEndpoints()
+                }
+            }
+        }
+        probeAllIPv4Routes(autoUpgrade: true)
+    }
+
+    private func advertiseLocalRouteEndpoints() {
+        guard let main, main.isActive, main.routeProbeAvailable, let port = routeProbeServer?.port, port > 0 else { return }
+        let localIPs = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: coordinator?.networkInterfaces ?? [])
+            .map(\.address)
+        guard !localIPs.isEmpty else { return }
+        let ad = PeerRouteAdvertisement(probePort: port, addresses: localIPs)
+        Task { @MainActor [weak main] in
+            try? await main?.sendRouteEndpoints(ad)
+        }
+    }
+
+    func probeAllIPv4Routes(autoUpgrade: Bool = true) {
+        routeProbeTask?.cancel()
+        routeProbeTask = nil
+        guard let coordinator, mainActive else {
+            probedRoutes = []
+            probingRoutes = false
+            return
+        }
+        let localIPv4s = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: coordinator.networkInterfaces)
+        let activeIface = activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
+        let activeEndpointIP = activeRemoteEndpoint?.split(separator: ":").first.map(String.init)
+        let activeRTT = controlRoundTripMilliseconds
+
+        guard let advertisement = peerRouteAdvertisement,
+              advertisement.probePort > 0,
+              let sessionID = main?.snapshot.binding?.sessionID else {
+            probedRoutes = localIPv4s.map { iface in
+                let isCurrent = iface.name == activeIface
+                return PeerRouteProbeResult(
+                    interfaceName: iface.name,
+                    interfaceIndex: iface.index,
+                    kind: iface.kind,
+                    rank: iface.rank,
+                    localAddress: iface.address,
+                    remoteAddress: isCurrent ? activeEndpointIP : nil,
+                    rttMilliseconds: isCurrent ? activeRTT : nil,
+                    reachable: isCurrent
+                )
+            }
+            probingRoutes = false
+            if autoUpgrade {
+                scheduleAutoRouteUpgradeIfNeeded(interfaces: coordinator.networkInterfaces)
+            }
+            return
+        }
+
+        probingRoutes = true
+        let probePort = advertisement.probePort
+        let peerAddresses = advertisement.addresses
+        var bindings: [String: NativeInterfaceBinding] = [:]
+        for iface in localIPv4s {
+            if let binding = try? coordinator.interfaceInventory.binding(named: iface.name) {
+                bindings[iface.name] = binding
+            }
+        }
+
+        routeProbeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.probingRoutes = false }
+            let results = await withTaskGroup(of: PeerRouteProbeResult.self) { group in
+                for iface in localIPv4s {
+                    let remoteIP = peerAddresses.first {
+                        NativeNetworkInterfaces.ipv4SubnetMatches(iface.address, netmask: iface.netmask, $0)
+                    }
+                    let binding = bindings[iface.name]
+                    group.addTask {
+                        if let remoteIP, let binding {
+                            let rtt = await NativeRouteProber.probe(
+                                sessionID: sessionID,
+                                remoteAddress: remoteIP,
+                                remotePort: probePort,
+                                binding: binding
+                            )
+                            return PeerRouteProbeResult(
+                                interfaceName: iface.name,
+                                interfaceIndex: iface.index,
+                                kind: iface.kind,
+                                rank: iface.rank,
+                                localAddress: iface.address,
+                                remoteAddress: remoteIP,
+                                rttMilliseconds: rtt,
+                                reachable: rtt != nil
+                            )
+                        }
+                        return PeerRouteProbeResult(
+                            interfaceName: iface.name,
+                            interfaceIndex: iface.index,
+                            kind: iface.kind,
+                            rank: iface.rank,
+                            localAddress: iface.address,
+                            remoteAddress: remoteIP,
+                            rttMilliseconds: nil,
+                            reachable: false
+                        )
+                    }
+                }
+                var collected: [PeerRouteProbeResult] = []
+                for await result in group {
+                    collected.append(result)
+                }
+                return collected
+            }
+            guard !Task.isCancelled, self.mainActive else { return }
+            self.probedRoutes = results.sorted {
+                ($0.reachable ? 0 : 1, $0.rttMilliseconds ?? UInt64.max, $0.rank, $0.interfaceName)
+                < ($1.reachable ? 0 : 1, $1.rttMilliseconds ?? UInt64.max, $1.rank, $1.interfaceName)
+            }
+            if autoUpgrade {
+                self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
+            }
+        }
+    }
+
+    private func scheduleAutoRouteUpgradeIfNeeded(interfaces: [NativeNetworkInterface]) {
+        let activeName = activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
+        let hasProbedReachable = probedRoutes.contains(where: { $0.reachable && $0.rttMilliseconds != nil })
+        let targetInterfaceName: String? = {
+            if hasProbedReachable {
+                return MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+                    activeInterfaceName: activeName,
+                    activeRTTMilliseconds: controlRoundTripMilliseconds,
+                    selectedInterfaceName: coordinator?.selectedNetworkInterface ?? "",
+                    canSwitchRoute: canSwitchRoute,
+                    isManualEndpoint: manualAddress != nil,
+                    isBusyOrStreaming: isBusyForAutoRouteUpgrade,
+                    probedRoutes: probedRoutes,
+                    availableInterfaces: interfaces,
+                    attemptedTokens: suppressedAutoUpgradeTokens
+                )?.interfaceName
+            }
+            return MainRouteUpgradePolicy.preferredUpgradeCandidate(
+                activeInterfaceName: activeName,
+                selectedInterfaceName: coordinator?.selectedNetworkInterface ?? "",
+                canSwitchRoute: canSwitchRoute,
+                isManualEndpoint: manualAddress != nil,
+                isBusyOrStreaming: isBusyForAutoRouteUpgrade,
+                availableInterfaces: interfaces,
+                attemptedTokens: suppressedAutoUpgradeTokens
+            )?.name
+        }()
+        guard targetInterfaceName != nil else {
+            autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
+            scheduleRouteReevaluationAfterCooldown()
+            return
+        }
+        guard autoRouteUpgradeTask == nil else { return }
+        autoRouteUpgradeTask = Task { @MainActor [weak self] in
+            defer { self?.autoRouteUpgradeTask = nil }
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled, let self, !self.stopping, let coordinator = self.coordinator else { return }
+            let latestActive = self.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
+            let hasProbed = self.probedRoutes.contains(where: { $0.reachable && $0.rttMilliseconds != nil })
+            let target: (name: String, index: Int, kind: String)? = {
+                if hasProbed,
+                   let lowest = MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+                       activeInterfaceName: latestActive,
+                       activeRTTMilliseconds: self.controlRoundTripMilliseconds,
+                       selectedInterfaceName: coordinator.selectedNetworkInterface,
+                       canSwitchRoute: self.canSwitchRoute,
+                       isManualEndpoint: self.manualAddress != nil,
+                       isBusyOrStreaming: self.isBusyForAutoRouteUpgrade,
+                       probedRoutes: self.probedRoutes,
+                       availableInterfaces: coordinator.networkInterfaces,
+                       attemptedTokens: self.suppressedAutoUpgradeTokens
+                   ) {
+                    return (lowest.interfaceName, lowest.interfaceIndex, lowest.kind)
+                }
+                if !hasProbed,
+                   let fallback = MainRouteUpgradePolicy.preferredUpgradeCandidate(
+                       activeInterfaceName: latestActive,
+                       selectedInterfaceName: coordinator.selectedNetworkInterface,
+                       canSwitchRoute: self.canSwitchRoute,
+                       isManualEndpoint: self.manualAddress != nil,
+                       isBusyOrStreaming: self.isBusyForAutoRouteUpgrade,
+                       availableInterfaces: coordinator.networkInterfaces,
+                       attemptedTokens: self.suppressedAutoUpgradeTokens
+                   ) {
+                    return (fallback.name, fallback.index, fallback.kind)
+                }
+                return nil
+            }()
+            guard let target else { return }
+            let token = "\(target.name):\(target.index)"
+            self.attemptedAutoUpgradeRoutes[token] = NativePairingClock.milliseconds
+            self.pendingAutoUpgradeTarget = token
+            DFLog.info("peer", "\(self.logTag) auto-upgrading route from \(latestActive ?? "unknown") to \(target.name) (\(target.kind))")
+            _ = await self.reconnectOnSelectedRoute(manual: false, targetInterface: target.name)
+        }
+    }
+
+    /// After an automatic upgrade reconnects, record whether the new session really
+    /// landed on the target. Success clears the suppression; a miss keeps it for the
+    /// cooldown so a failing route cannot cause reconnect loops.
+    private func confirmAutoUpgradeLanding() {
+        guard let pending = pendingAutoUpgradeTarget else { return }
+        pendingAutoUpgradeTarget = nil
+        let active = activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
+        let activeToken = active.flatMap { name in
+            coordinator?.networkInterfaces.first(where: { $0.name == name }).map(MainRouteUpgradePolicy.attemptToken(for:))
+        }
+        if activeToken == pending {
+            attemptedAutoUpgradeRoutes.removeValue(forKey: pending)
+            DFLog.info("peer", "\(logTag) auto-upgrade landed on \(pending)")
+        } else {
+            DFLog.warning("peer", "\(logTag) auto-upgrade to \(pending) landed on \(active ?? "system-route"); retry after cooldown")
+        }
+    }
+
+    /// Re-probe once the earliest suppressed route leaves its cooldown, so a route that
+    /// recovers is picked up without waiting for an interface change or manual refresh.
+    private func scheduleRouteReevaluationAfterCooldown() {
+        routeReevaluationTask?.cancel(); routeReevaluationTask = nil
+        guard mainActive, canSwitchRoute,
+              let delay = MainRouteUpgradePolicy.nextCooldownExpiry(attemptedAutoUpgradeRoutes, now: NativePairingClock.milliseconds)
+        else { return }
+        routeReevaluationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(delay) + 250))
+            guard !Task.isCancelled, let self, !self.stopping, self.mainActive else { return }
+            self.routeReevaluationTask = nil
+            self.probeAllIPv4Routes(autoUpgrade: true)
         }
     }
 
@@ -1634,7 +1986,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         var displays = coordinator.inputLocalDisplays
         if displays.isEmpty, let refreshed = try? DevicesModel.localInputDisplays(), !refreshed.isEmpty {
             coordinator.inputLocalDisplays = refreshed
-            if coordinator.inputLocalDisplayID.isEmpty {
+            if coordinator.inputLocalDisplayID.isEmpty || !refreshed.contains(where: { $0.id == coordinator.inputLocalDisplayID }) {
                 coordinator.inputLocalDisplayID = refreshed.first?.id ?? ""
             }
             displays = refreshed
@@ -1941,6 +2293,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopBusinessOwners() {
+        routeReevaluationTask?.cancel(); routeReevaluationTask = nil
+        routeProbeTask?.cancel(); routeProbeTask = nil
+        routeProbeServer?.stop(); routeProbeServer = nil
+        peerRouteAdvertisement = nil
+        probedRoutes = []
+        probingRoutes = false
         stopUpdateConnection()
         stopAudioConnection()
         workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""

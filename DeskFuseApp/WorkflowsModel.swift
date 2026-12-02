@@ -4,6 +4,90 @@ import DeskFuseCore
 import Foundation
 import SwiftUI
 
+enum WorkflowTemplate: String, CaseIterable, Identifiable {
+    case blank
+    case compressImage
+    case cleanText
+    case zipFiles
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .blank: "空白工作流"
+        case .compressImage: "图片压缩转 JPEG"
+        case .cleanText: "清理文字首尾空白"
+        case .zipFiles: "文件打包为 ZIP"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .blank: "从零自由组合步骤"
+        case .compressImage: "图片 → 转 JPEG → 压缩 85% → 复制"
+        case .cleanText: "文字 → 去首尾空白 → 复制"
+        case .zipFiles: "文件 → 打包 ZIP → 复制"
+        }
+    }
+
+    var icon: DFLucideIcon {
+        switch self {
+        case .blank: .plus
+        case .compressImage: .photo
+        case .cleanText: .text
+        case .zipFiles: .folder
+        }
+    }
+
+    func makeDefinition() -> WorkflowDefinition {
+        let id = UUID().uuidString.lowercased()
+        switch self {
+        case .blank:
+            return WorkflowDefinition(
+                id: id,
+                name: "新建工作流",
+                enabled: true,
+                inputType: .any,
+                steps: [WorkflowStep(kind: .copy)]
+            )
+        case .compressImage:
+            return WorkflowDefinition(
+                id: id,
+                name: "图片压缩转 JPEG",
+                enabled: true,
+                inputType: .image,
+                steps: [
+                    WorkflowStep(kind: .convert, format: .jpeg),
+                    WorkflowStep(kind: .compress, quality: 85),
+                    WorkflowStep(kind: .copy),
+                ]
+            )
+        case .cleanText:
+            return WorkflowDefinition(
+                id: id,
+                name: "清理文字空白",
+                enabled: true,
+                inputType: .text,
+                steps: [
+                    WorkflowStep(kind: .textTrim),
+                    WorkflowStep(kind: .copy),
+                ]
+            )
+        case .zipFiles:
+            return WorkflowDefinition(
+                id: id,
+                name: "打包为 ZIP",
+                enabled: true,
+                inputType: .files,
+                steps: [
+                    WorkflowStep(kind: .zip),
+                    WorkflowStep(kind: .copy),
+                ]
+            )
+        }
+    }
+}
+
 enum WorkflowInputMode: String, CaseIterable, Identifiable {
     case clipboard
     case files
@@ -66,8 +150,7 @@ final class WorkflowsModel: ObservableObject {
         runtime.workflowReady
             && !running
             && !saving
-            && !isDirty
-            && savedDefinition?.enabled == true
+            && (draft?.enabled ?? savedDefinition?.enabled) == true
             && (inputMode == .clipboard || !inputFiles.isEmpty)
     }
 
@@ -137,6 +220,40 @@ final class WorkflowsModel: ObservableObject {
         )
     }
 
+    func setEnabled(_ enabled: Bool) async {
+        guard !running, !saving, var value = draft else { return }
+        value.enabled = enabled
+        draft = value
+        await save()
+        if error == nil {
+            notice = enabled ? "已启用" : "已停用"
+        }
+    }
+
+    func setInputType(_ inputType: WorkflowContentType) async {
+        guard !running, !saving, var value = draft, value.inputType != inputType else { return }
+        value.inputType = inputType
+        draft = value
+        await save()
+    }
+
+    func setOutputKind(_ kind: WorkflowStepKind) async {
+        guard !running, !saving, kind == .copy || kind == .paste,
+              var value = draft, !value.steps.isEmpty else { return }
+        if value.steps[value.steps.count - 1].kind == kind { return }
+        value.steps[value.steps.count - 1] = WorkflowStep(kind: kind)
+        draft = value
+        await save()
+    }
+
+    func updateStep(at index: Int, to step: WorkflowStep) async {
+        guard !running, !saving, var value = draft,
+              value.steps.indices.contains(index) else { return }
+        value.steps[index] = step
+        draft = value
+        await save()
+    }
+
     func save() async {
         guard !saving, !running, let draft, draft != savedDefinition else { return }
         guard let session = runtime.workflows else {
@@ -145,10 +262,11 @@ final class WorkflowsModel: ObservableObject {
         }
         saving = true
         defer { saving = false }
+        error = nil
         do {
             try await session.save(draft)
             selection = draft.id
-            await load(preserveDraft: true)
+            await load(preserveDraft: false)
             notice = "已保存"
         } catch {
             self.error = WorkflowPresentation.message(error)
@@ -161,25 +279,19 @@ final class WorkflowsModel: ObservableObject {
         error = nil
     }
 
-    func createWorkflow() async {
+    func createWorkflow(template: WorkflowTemplate = .blank) async {
         guard !running, let session = runtime.workflows else { return }
         if isDirty {
             await save()
             guard !isDirty else { return }
         }
-        let definition = WorkflowDefinition(
-            id: UUID().uuidString.lowercased(),
-            name: "新建工作流",
-            enabled: false,
-            inputType: .any,
-            steps: [WorkflowStep(kind: .copy)]
-        )
+        let definition = template.makeDefinition()
         do {
             try await session.save(definition)
             await load()
             selection = definition.id
             draft = definitions.first { $0.id == definition.id } ?? definition
-            notice = "已新建；保存后可从“启用”打开"
+            notice = "已创建，可直接运行"
         } catch {
             self.error = WorkflowPresentation.message(error)
         }
@@ -195,7 +307,7 @@ final class WorkflowsModel: ObservableObject {
         let copy = WorkflowDefinition(
             id: UUID().uuidString.lowercased(),
             name: WorkflowPresentation.copyName(source.name),
-            enabled: false,
+            enabled: source.enabled,
             inputType: source.inputType,
             steps: source.steps
         )
@@ -224,20 +336,34 @@ final class WorkflowsModel: ObservableObject {
     }
 
     func addStep(_ kind: WorkflowStepKind) async {
-        guard !running, var definition = draft, definition.steps.last?.kind == .copy || definition.steps.last?.kind == .paste else {
+        guard !running, kind != .copy, kind != .paste,
+              var definition = draft,
+              definition.steps.count < WorkflowLimits.maximumStepCount else {
             return
         }
-        let output = definition.steps.removeLast()
-        definition.steps.append(WorkflowPresentation.defaultStep(kind))
-        definition.steps.append(output)
+        definition.steps.insert(WorkflowPresentation.defaultStep(kind), at: definition.processingStepCount)
+        draft = definition
+        await save()
+    }
+
+    /// 结果去向是可选的末尾步骤：复制 / 粘贴各占一个步骤，“只保留结果”则没有。
+    func setOutput(_ target: WorkflowResultTarget) async {
+        guard !running, var definition = draft, definition.resultTarget != target else { return }
+        let processing = Array(definition.steps.prefix(definition.processingStepCount))
+        guard target != .keep || !processing.isEmpty else {
+            notice = "至少需要一个处理步骤，才能只保留结果。"
+            return
+        }
+        definition.steps = processing
+        if let kind = target.stepKind { definition.steps.append(WorkflowStep(kind: kind)) }
         draft = definition
         await save()
     }
 
     func removeStep(at index: Int) async {
         guard !running, var definition = draft,
-              definition.steps.indices.contains(index),
-              index < definition.steps.count - 1 else { return }
+              index >= 0, index < definition.processingStepCount,
+              definition.steps.count > 1 else { return }
         definition.steps.remove(at: index)
         draft = definition
         await save()
@@ -245,10 +371,9 @@ final class WorkflowsModel: ObservableObject {
 
     func moveStep(at index: Int, by delta: Int) async {
         guard !running, var definition = draft,
-              definition.steps.indices.contains(index),
-              index < definition.steps.count - 1 else { return }
+              index >= 0, index < definition.processingStepCount else { return }
         let target = index + delta
-        guard target >= 0, target < definition.steps.count - 1 else { return }
+        guard target >= 0, target < definition.processingStepCount else { return }
         definition.steps.swapAt(index, target)
         draft = definition
         await save()
@@ -370,12 +495,17 @@ final class WorkflowsModel: ObservableObject {
     }
 
     private func performRun() async {
-        guard !running, !saving, !isDirty, let definition = savedDefinition else {
-            error = isDirty ? "请先保存当前修改，再运行。" : "请选择一个工作流。"
+        guard !running, !saving else { return }
+        if isDirty {
+            await save()
+            guard !isDirty else { return }
+        }
+        guard let definition = savedDefinition else {
+            error = "请选择一个工作流。"
             return
         }
         guard definition.enabled else {
-            error = "这个工作流已停用。启用并保存后再运行。"
+            error = "这个工作流已停用。请打开右上角开关后再运行。"
             return
         }
         guard let session = runtime.workflows else {
@@ -525,7 +655,56 @@ final class WorkflowsModel: ObservableObject {
 
 }
 
+/// 流水线末端的结果去向。`keep` 表示不写剪贴板、也不粘贴，结果只保留在工作流里。
+enum WorkflowResultTarget: Hashable, CaseIterable {
+    case keep
+    case copy
+    case paste
+
+    var stepKind: WorkflowStepKind? {
+        switch self {
+        case .keep: nil
+        case .copy: .copy
+        case .paste: .paste
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .keep: "只保留结果"
+        case .copy: "复制到剪贴板"
+        case .paste: "粘贴到当前应用"
+        }
+    }
+}
+
+extension WorkflowDefinition {
+    var resultTarget: WorkflowResultTarget {
+        switch steps.last?.kind {
+        case .copy: .copy
+        case .paste: .paste
+        default: .keep
+        }
+    }
+
+    /// 不含末尾复制 / 粘贴的处理步骤数量。
+    var processingStepCount: Int {
+        resultTarget == .keep ? steps.count : steps.count - 1
+    }
+}
+
 enum WorkflowPresentation {
+    static let outputTargets: [(value: WorkflowResultTarget, title: String)] =
+        WorkflowResultTarget.allCases.map { (value: $0, title: $0.title) }
+
+    static func outputHint(_ target: WorkflowResultTarget) -> String {
+        switch target {
+        case .keep: "结果只显示在这里，不写入剪贴板。适合手动运行后先看一眼。"
+        case .copy: "结果写入剪贴板，需要时自己按 ⌘V 粘贴。"
+        case .paste: "结果会写入剪贴板，并粘贴到运行时最前面的应用。"
+        }
+    }
+
     static let pasteUnavailable = "“粘贴”只在能确认原前台应用、该应用仍是当前最前应用、不是 DeskFuse，且已授予辅助功能权限时执行；不会自动请求权限。窗口打开前的前台应用会作为候选；发布时目标不在最前或无法确认时，结果会复制到剪贴板并保留为文件，不会把 DeskFuse 当作粘贴目标。"
 
     static func pasteFailure(_ failure: NativeWorkflowPasteFailure) -> String {
@@ -546,6 +725,36 @@ enum WorkflowPresentation {
             return "当前不是系统通用剪贴板，未发送粘贴。结果已保留为文件；正式运行会使用系统剪贴板。"
         case .eventInjectionFailed:
             return "系统没有接受粘贴事件，未粘贴。结果已复制到剪贴板并保留为结果文件。"
+        }
+    }
+
+    static let processingStepKinds: [WorkflowStepKind] = [
+        .compress, .resize, .convert,
+        .textReplace, .textTrim,
+        .rename, .zip,
+        .systemShortcut,
+    ]
+
+    static func stepCategory(_ kind: WorkflowStepKind) -> String {
+        switch kind {
+        case .compress, .resize, .convert: "图片处理"
+        case .textReplace, .textTrim: "文字处理"
+        case .rename, .zip: "文件处理"
+        case .systemShortcut: "系统集成"
+        case .copy, .paste: "输出"
+        }
+    }
+
+    static func isStepCompatible(_ kind: WorkflowStepKind, with inputType: WorkflowContentType) -> Bool {
+        switch kind {
+        case .compress, .resize, .convert:
+            inputType == .any || inputType == .image || inputType == .files
+        case .textReplace, .textTrim:
+            inputType == .any || inputType == .text
+        case .rename, .zip:
+            inputType == .any || inputType == .files
+        case .systemShortcut, .copy, .paste:
+            true
         }
     }
 
@@ -666,8 +875,8 @@ enum WorkflowPresentation {
         if let error = error as? WorkflowError {
             switch error {
             case .invalidName: return "名称不能为空，且不能超过 80 个字符。"
-            case .invalidStepCount: return "工作流需要 1–32 个步骤，并且最后一个步骤必须是复制或粘贴。"
-            case .invalidOutput: return "最后一个步骤必须且只能是“复制”或“粘贴”。"
+            case .invalidStepCount: return "工作流需要 1–32 个步骤。"
+            case .invalidOutput: return "“复制”或“粘贴”只能作为最后一个步骤，且只能有一个。"
             case .workflowDisabled: return "这个工作流已停用。"
             case .workflowNotFound: return "工作流不存在，可能已被删除。"
             case .emptyFind: return "文字替换的“查找内容”不能为空。"

@@ -344,6 +344,6 @@ public struct WorkflowDefinition: Codable, Equatable, Sendable {
                 outputIndex = index
             }
         }
-        guard outputIndex != nil else { throw WorkflowError.invalidOutput }
+        // 结尾的“复制 / 粘贴”是可选的结果去向：缺省时结果只保留给宿主。
     }
 }

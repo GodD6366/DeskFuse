@@ -107,6 +107,21 @@ extension ButtonStyle where Self == DFIconButtonStyle {
     static func dfIcon(size: CGFloat) -> DFIconButtonStyle { DFIconButtonStyle(size: size) }
 }
 
+struct DFPressScaleButtonStyle: ButtonStyle {
+    var pressedScale: CGFloat = 0.985
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1)
+            .animation(reduceMotion ? nil : DFMotion.snappy, value: configuration.isPressed)
+    }
+}
+
+extension ButtonStyle where Self == DFPressScaleButtonStyle {
+    static var dfPressScale: DFPressScaleButtonStyle { DFPressScaleButtonStyle() }
+}
+
 struct DFActionButton: View {
     let title: String
     var symbol: String? = nil

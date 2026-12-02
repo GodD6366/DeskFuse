@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import DeskFuseAppSupport
 import DeskFuseCore
+import QuickLookUI
 import SwiftUI
 
 enum NativePage: String, CaseIterable, Identifiable {
@@ -59,6 +60,7 @@ enum NativePage: String, CaseIterable, Identifiable {
 
     var isBeta: Bool { self == .mouse }
     var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices].contains(self) }
+    var usesSplitPanes: Bool { [.clipboard, .workflows].contains(self) }
 
     var feature: NativeFeature? {
         switch self {
@@ -126,13 +128,28 @@ final class AutoMigrationBannerState: ObservableObject {
 
 @MainActor
 final class MainWindowState: ObservableObject {
+    struct NavigationLocation: Equatable {
+        let page: NativePage
+        let settingsCategory: NativeSettingsCategory
+    }
+
     private static let lastPageKey = "df.native.lastPage"
     @Published var page: NativePage {
         didSet {
             UserDefaults.standard.set(page.rawValue, forKey: Self.lastPageKey)
+            recordNavigationIfNeeded()
         }
     }
-    @Published var settingsCategory: NativeSettingsCategory = .general
+    @Published var settingsCategory: NativeSettingsCategory = .general {
+        didSet {
+            if page == .settings {
+                recordNavigationIfNeeded()
+            }
+        }
+    }
+    @Published var sidebarVisible = true
+    @Published private(set) var backStack: [NavigationLocation] = []
+    @Published private(set) var forwardStack: [NavigationLocation] = []
     @Published private(set) var devices: DevicesModel?
     @Published var selectedDeviceID = "__local__"
     @Published var helpPresented = false
@@ -145,13 +162,52 @@ final class MainWindowState: ObservableObject {
     var openMigration: () -> Void = {}
     private var workflowModels: (WorkflowsModel, WorkflowsAutomationModel)?
     private var deviceStarted = false
+    private var currentLocation: NavigationLocation
+    private var isNavigatingHistory = false
 
     init(runtime: AppRuntime, autoMigration: AutoMigrationBannerState = AutoMigrationBannerState()) {
         self.runtime = runtime
         self.autoMigration = autoMigration
         self.history = HistoryModel(runtime: runtime)
         let saved = UserDefaults.standard.string(forKey: Self.lastPageKey).flatMap(NativePage.init(rawValue:))
-        self.page = saved ?? .clipboard
+        let initialPage = saved ?? .clipboard
+        self.currentLocation = NavigationLocation(page: initialPage, settingsCategory: .general)
+        self.page = initialPage
+    }
+
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+
+    func goBack() {
+        guard let target = backStack.popLast() else { return }
+        isNavigatingHistory = true
+        defer { isNavigatingHistory = false }
+        forwardStack.append(currentLocation)
+        currentLocation = target
+        settingsCategory = target.settingsCategory
+        page = target.page
+    }
+
+    func goForward() {
+        guard let target = forwardStack.popLast() else { return }
+        isNavigatingHistory = true
+        defer { isNavigatingHistory = false }
+        backStack.append(currentLocation)
+        currentLocation = target
+        settingsCategory = target.settingsCategory
+        page = target.page
+    }
+
+    private func recordNavigationIfNeeded() {
+        guard !isNavigatingHistory else { return }
+        let next = NavigationLocation(page: page, settingsCategory: settingsCategory)
+        guard next != currentLocation else { return }
+        backStack.append(currentLocation)
+        if backStack.count > 50 {
+            backStack.removeFirst(backStack.count - 50)
+        }
+        forwardStack.removeAll()
+        currentLocation = next
     }
 
     var workflows: (WorkflowsModel, WorkflowsAutomationModel) {
@@ -185,6 +241,26 @@ final class MainWindowState: ObservableObject {
     }
 }
 
+private final class MainWindow: NSWindow {
+    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
+        MainActor.assumeIsolated {
+            HistoryPanelSystemQuickLook.shared.acceptsControl()
+        }
+    }
+
+    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            HistoryPanelSystemQuickLook.shared.beginControl(panel)
+        }
+    }
+
+    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
+        MainActor.assumeIsolated {
+            HistoryPanelSystemQuickLook.shared.endControl(panel)
+        }
+    }
+}
+
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let state: MainWindowState
@@ -197,7 +273,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let hosting = NSHostingController(rootView: MainShellView(runtime: runtime, state: state, autoMigration: autoMigration,
                                                                  legacyCleanup: legacyCleanup))
         hosting.sizingOptions = []
-        let window = NSWindow(contentViewController: hosting)
+        let window = MainWindow(contentViewController: hosting)
         window.title = "DeskFuse"
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
@@ -238,27 +314,56 @@ struct MainShellView: View {
     @ObservedObject var legacyCleanup: LegacyCleanupModel
     @State private var cleanupPresented = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
             HStack(spacing: 0) {
-                MainSidebar(runtime: runtime, state: state)
-                    .frame(width: DFMetrics.sidebarWidth)
-                    .background(DFPalette.sidebar(scheme))
-                DFVerticalDivider()
+                if state.sidebarVisible {
+                    MainSidebar(runtime: runtime, state: state)
+                        .frame(width: DFMetrics.sidebarWidth)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 VStack(spacing: 0) {
-                    DFTopBar(section: state.page.section,
-                             title: state.page == .settings ? state.settingsCategory.title : state.page.title,
-                             badge: state.page.isBeta ? "Beta" : nil)
+                    DFTopBar(
+                        icon: state.page.icon,
+                        title: state.page.title,
+                        subtitle: state.page == .settings ? state.settingsCategory.title : nil,
+                        badge: state.page.isBeta ? "Beta" : nil,
+                        showSidebarToggle: !state.sidebarVisible,
+                        onToggleSidebar: { withMotion(DFMotion.snappy) { state.sidebarVisible = true } },
+                        canGoBack: state.canGoBack,
+                        canGoForward: state.canGoForward,
+                        onBack: { withMotion(DFMotion.page) { state.goBack() } },
+                        onForward: { withMotion(DFMotion.page) { state.goForward() } },
+                        trailing: AnyView(topBarOverflowMenu)
+                    )
+                    if state.page.usesSplitPanes {
+                        DFDivider().opacity(0.75)
+                    }
                     if case .completed = autoMigration.phase {
                         AutoMigrationBannerView(state: autoMigration, openCleanup: { cleanupPresented = true })
                         DFDivider()
                     }
-                    page
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.clear)
+                    ZStack {
+                        page
+                            .id(state.page)
+                            .transition(reduceMotion ? .opacity : .asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.992, anchor: .center)),
+                                removal: .opacity
+                            ))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.clear)
+                    .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: state.page)
                 }
+                .dfContentSheet()
+                .padding(.top, DFMetrics.shellInset)
+                .padding(.trailing, DFMetrics.shellInset)
+                .padding(.bottom, DFMetrics.shellInset)
+                .padding(.leading, state.sidebarVisible ? 0 : DFMetrics.shellInset)
             }
+            .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.snappy, value: state.sidebarVisible)
             .disabled(autoMigration.blocksMainInterface)
             .accessibilityHidden(autoMigration.blocksMainInterface)
 
@@ -268,7 +373,7 @@ struct MainShellView: View {
                     .zIndex(10)
             }
         }
-        .dfWorkspace()
+        .background(DFPalette.sidebar(scheme))
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
         .modifier(PairingRequestAlert(devices: state.devices))
@@ -277,6 +382,34 @@ struct MainShellView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             legacyCleanup.refreshPresence()
         }
+    }
+
+    private var topBarOverflowMenu: some View {
+        Menu {
+            Button(state.sidebarVisible ? "隐藏侧栏" : "显示侧栏") {
+                withMotion(DFMotion.snappy) { state.sidebarVisible.toggle() }
+            }
+            Divider()
+            Button("复制版本与环境信息") {
+                Task { await DeskFuseSupport.copyEnvironment(runtime: runtime) }
+            }
+            Button("反馈问题…") {
+                DeskFuseSupport.feedback()
+            }
+            Button("导出诊断日志…") {
+                DeskFuseSupport.exportDiagnostics()
+            }
+        } label: {
+            DFIcon(.ellipsis, size: 15)
+                .dfSecondaryText()
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 26, height: 26)
+        .fixedSize()
+        .accessibilityLabel("更多操作")
     }
 
     @ViewBuilder private var page: some View {
@@ -379,30 +512,43 @@ private struct MainSidebar: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var state: MainWindowState
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var sidebarNavNamespace
+    @Namespace private var settingsCategoryNamespace
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: DFSpace.s) {
-                DeskFuseBrandMark(size: 24)
-                Text("DeskFuse")
-                    .font(DFType.title)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: DFSpace.xs) {
                 Spacer(minLength: 0)
+                SidebarHealthButton(runtime: runtime, state: state, updates: runtime.updates)
+                Button {
+                    withMotion(DFMotion.snappy) { state.sidebarVisible = false }
+                } label: {
+                    DFIcon(.panelLeft, size: 15, lineWidth: 1.7)
+                }
+                .buttonStyle(.dfIcon(size: 26))
+                .accessibilityLabel("隐藏侧栏")
             }
             .padding(.leading, DFMetrics.trafficLightsInset)
-            .padding(.trailing, DFSpace.m)
+            .padding(.trailing, DFSpace.s + 2)
             .frame(height: DFMetrics.titlebarHeight)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .trailing)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: DFSpace.xxs) {
-                    group("基础", NativePage.primary)
-                    group("高级", NativePage.extended)
-                    group("配置", [.devices])
+                    ForEach(NativePage.primary) { pageRow($0) }
+
+                    sectionHeader("高级")
+                    ForEach(NativePage.extended) { pageRow($0) }
+
+                    sectionHeader("配置")
+                    pageRow(.devices)
+                    settingsSection
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, DFSpace.xs)
+                .padding(.bottom, DFSpace.s)
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: state.page)
             }
             .scrollIndicators(.never)
 
@@ -410,30 +556,82 @@ private struct MainSidebar: View {
         }
     }
 
-    @ViewBuilder private func group(_ title: String, _ pages: [NativePage]) -> some View {
+    private func sectionHeader(_ title: String) -> some View {
         Text(title)
             .font(DFType.caption)
-            .dfSecondaryText()
+            .foregroundStyle(DFPalette.tertiaryText(scheme))
             .padding(.leading, 10)
-            .padding(.top, 14)
-            .padding(.bottom, 5)
-        ForEach(pages) { page in
-            let disabled = page.feature.map { !runtime.preferences.isFeatureEnabled($0) } ?? false
-            Button { state.page = page } label: {
-                if page == .devices, let devices = state.devices {
-                    DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
-                                 trailingText: devices.peers.isEmpty ? "未添加" : "\(devices.peers.count) 台",
-                                 trailingTone: .neutral)
-                } else {
-                    DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
-                                 badge: disabled ? nil : (page.isBeta ? "Beta" : nil),
-                                 trailingText: disabled ? "已关闭" : nil,
-                                 trailingTone: .neutral)
+            .padding(.top, 16)
+            .padding(.bottom, 4)
+    }
+
+    @ViewBuilder private func pageRow(_ page: NativePage) -> some View {
+        let disabled = page.feature.map { !runtime.preferences.isFeatureEnabled($0) } ?? false
+        Button {
+            withMotion(DFMotion.snappy) { state.page = page }
+        } label: {
+            if page == .devices, let devices = state.devices {
+                DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
+                             trailingText: devices.peers.isEmpty ? "未添加" : "\(devices.peers.count) 台",
+                             trailingTone: .neutral,
+                             selectionNamespace: sidebarNavNamespace)
+            } else {
+                DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
+                             badge: disabled ? nil : (page.isBeta ? "Beta" : nil),
+                             trailingText: disabled ? "已关闭" : nil,
+                             trailingTone: .neutral,
+                             selectionNamespace: sidebarNavNamespace)
+            }
+        }
+        .buttonStyle(.dfPressScale)
+        .opacity(disabled && state.page != page ? 0.65 : 1)
+        .accessibilityAddTraits(state.page == page ? .isSelected : [])
+    }
+
+    @ViewBuilder private var settingsSection: some View {
+        Button {
+            withMotion(DFMotion.snappy) { state.page = .settings }
+        } label: {
+            DFSidebarRow(title: "设置", icon: .settings, selected: state.page == .settings,
+                         selectionNamespace: sidebarNavNamespace)
+        }
+        .buttonStyle(.dfPressScale)
+        .accessibilityAddTraits(state.page == .settings ? .isSelected : [])
+
+        if state.page == .settings {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(NativeSettingsCategory.allCases) { category in
+                    Button {
+                        withMotion(DFMotion.snappy) { state.settingsCategory = category }
+                    } label: {
+                        Text(category.title)
+                            .font(state.settingsCategory == category ? DFType.bodyMedium : DFType.body)
+                            .foregroundStyle(state.settingsCategory == category ? Color.primary : DFPalette.secondaryText(scheme))
+                            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                            .padding(.horizontal, DFSpace.m)
+                            .background {
+                                if state.settingsCategory == category {
+                                    RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                                        .fill(DFPalette.sidebarSelection(scheme))
+                                        .matchedGeometryEffect(id: "settings-sub-pill", in: settingsCategoryNamespace)
+                                }
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                    }
+                    .buttonStyle(.dfPressScale)
+                    .accessibilityAddTraits(state.settingsCategory == category ? .isSelected : [])
                 }
             }
-            .buttonStyle(.plain)
-            .opacity(disabled && state.page != page ? 0.65 : 1)
-            .accessibilityAddTraits(state.page == page ? .isSelected : [])
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(DFPalette.line(scheme))
+                    .frame(width: 1)
+            }
+            .padding(.leading, 10)
+            .padding(.top, DFSpace.xs)
+            .padding(.bottom, DFSpace.xs)
+            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
         }
     }
 }
@@ -441,53 +639,69 @@ private struct MainSidebar: View {
 private struct SidebarFooter: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var state: MainWindowState
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.xxs) {
-            DFDivider()
-                .padding(.bottom, DFSpace.s)
-            Button { state.page = .settings } label: {
-                DFSidebarRow(title: "设置", icon: .settings, selected: state.page == .settings)
-            }
-            .buttonStyle(.plain)
-            if state.page == .settings {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(NativeSettingsCategory.allCases) { category in
-                        Button {
-                            withMotion(DFMotion.snappy) { state.settingsCategory = category }
-                        } label: {
-                            Text(category.title)
-                                .font(DFType.body)
-                                .foregroundStyle(state.settingsCategory == category ? Color.primary : DFPalette.secondaryText(scheme))
-                                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                                .padding(.horizontal, DFSpace.m)
-                                .background {
-                                    if state.settingsCategory == category {
-                                        RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                            .fill(DFPalette.control(scheme))
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(state.settingsCategory == category ? .isSelected : [])
+        HStack(spacing: DFSpace.s) {
+            DeskFuseBrandMark(size: 18)
+            Text("DeskFuse")
+                .font(DFType.bodyMedium.weight(.semibold))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Menu {
+                Picker("外观", selection: Binding(
+                    get: { runtime.preferences.appearance },
+                    set: { mode in runtime.updatePreferences { $0.appearance = mode } }
+                )) {
+                    ForEach(NativeAppearanceMode.allCases) { mode in
+                        Label(mode.title, systemImage: mode.symbol)
+                            .tag(mode)
                     }
                 }
-                .padding(.leading, 10)
-                .overlay(alignment: .leading) {
-                    Rectangle()
-                        .fill(DFPalette.line(scheme))
-                        .frame(width: 1)
-                }
-                .padding(.leading, 10)
-                .padding(.top, DFSpace.xs)
-                .padding(.bottom, DFSpace.xs)
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                DFIcon(runtime.preferences.appearance.icon, size: 15, lineWidth: 1.7)
+                    .dfSecondaryText()
+                    .contentTransition(.opacity)
+                    .animation(reduceMotion ? nil : DFMotion.snappy, value: runtime.preferences.appearance)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
             }
-            HealthRow(runtime: runtime, state: state, updates: runtime.updates)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 26, height: 26)
+            .fixedSize()
+            .accessibilityLabel("外观切换")
+
+            Menu {
+                Button("反馈问题…") { DeskFuseSupport.feedback() }
+                Button("导出诊断日志…") { DeskFuseSupport.exportDiagnostics() }
+                Button("复制版本与环境信息") { Task { await DeskFuseSupport.copyEnvironment(runtime: runtime) } }
+                Divider()
+                if let url = DeskFuseSupport.websiteURL {
+                    Button("官方网站") { NSWorkspace.shared.open(url) }
+                }
+                if let url = DeskFuseSupport.issuesURL {
+                    Button("已报告的问题") { NSWorkspace.shared.open(url) }
+                }
+                if let url = DeskFuseSupport.releasesURL {
+                    Button("发行说明") { NSWorkspace.shared.open(url) }
+                }
+            } label: {
+                DFIcon(.circleHelp, size: 15, lineWidth: 1.7)
+                    .dfSecondaryText()
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 26, height: 26)
+            .fixedSize()
+            .accessibilityLabel("帮助与反馈")
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, DFSpace.m)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 }
 
@@ -503,59 +717,32 @@ struct HealthIssue: Identifiable {
     var action: (() -> Void)? = nil
 }
 
-private struct HealthRow: View {
+private struct SidebarHealthButton: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var state: MainWindowState
     @ObservedObject var updates: NativeUpdateModel
     @State private var showing = false
     @State private var devicesRevision = 0
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let _ = devicesRevision
         let issues = state.healthIssues
-        HStack(spacing: DFSpace.xs) {
-            Button { showing.toggle() } label: {
-                HStack(spacing: DFSpace.s) {
+        Button { showing.toggle() } label: {
+            ZStack(alignment: .topTrailing) {
+                DFIcon(.bell, size: 15, lineWidth: 1.7)
+                if let first = issues.first {
                     Circle()
-                        .fill(issues.first?.tone.color ?? DFPalette.success)
+                        .fill(first.tone.color)
                         .frame(width: 6, height: 6)
-                    Text(issues.isEmpty ? "一切正常" : (issues.count == 1 ? issues[0].short : "\(issues.count) 项需要留意"))
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                    Spacer(minLength: 0)
+                        .offset(x: 2, y: -1)
                 }
-                .padding(.horizontal, DFSpace.m)
-                .frame(height: 28)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .popover(isPresented: $showing, arrowEdge: .top) {
-                HealthPopover(runtime: runtime, state: state, issues: issues, close: { showing = false })
-            }
-
-            Menu {
-                Button("反馈问题…") { DeskFuseSupport.feedback() }
-                Button("复制版本与环境信息") { Task { await DeskFuseSupport.copyEnvironment(runtime: runtime) } }
-                Divider()
-                if let url = DeskFuseSupport.issuesURL {
-                    Button("已报告的问题") { NSWorkspace.shared.open(url) }
-                }
-                if let url = DeskFuseSupport.releasesURL {
-                    Button("发行说明") { NSWorkspace.shared.open(url) }
-                }
-            } label: {
-                DFIcon(.circleHelp, size: 16)
-                    .dfSecondaryText()
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(width: 24, height: 24)
-            .fixedSize()
-            .accessibilityLabel("帮助与反馈")
         }
-        .padding(.trailing, DFSpace.xs)
-        .padding(.top, DFSpace.xs)
+        .buttonStyle(.dfIcon(size: 26))
+        .accessibilityLabel(issues.isEmpty ? "运行状态：一切正常" : (issues.count == 1 ? "运行状态：\(issues[0].short)" : "运行状态：\(issues.count) 项需要留意"))
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            HealthPopover(runtime: runtime, state: state, issues: issues, close: { showing = false })
+        }
         .onReceive(state.devices?.objectWillChange.eraseToAnyPublisher() ?? Empty<Void, Never>().eraseToAnyPublisher()) {
             devicesRevision &+= 1
         }

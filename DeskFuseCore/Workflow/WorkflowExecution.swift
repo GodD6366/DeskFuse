@@ -72,7 +72,7 @@ public struct WorkflowExecutionPlan: Equatable, Sendable {
             switch definition.steps.last?.kind {
             case .copy: output = .copy
             case .paste: output = .paste
-            default: throw WorkflowError.invalidOutput
+            default: output = .returnResult
             }
         case .returnResult:
             output = .returnResult
@@ -602,9 +602,7 @@ public struct WorkflowExecutor: Sendable {
         lease: WorkflowResultLease?,
         executed: Int
     ) throws -> WorkflowExecutionResult {
-        guard executed == plan.definition.steps.count,
-              let last = plan.definition.steps.last,
-              last.kind == .copy || last.kind == .paste else {
+        guard executed == plan.definition.steps.count else {
             throw WorkflowError.invalidOutput
         }
         return WorkflowExecutionResult(

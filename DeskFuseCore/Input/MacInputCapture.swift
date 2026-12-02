@@ -453,6 +453,39 @@ public final class MacInputCapture: Sendable {
         self.forwardsFn = forwardsFn
         self.forwardsAux = forwardsAux
     }
+
+    /// Returns true when a physical mouse button or active modifier key is held,
+    /// blocking screen-edge crossing and capture start so drags/shortcuts are not stolen.
+    ///
+    /// Does not poll `CGEventSource.keyState` for arbitrary non-modifier keys (such as
+    /// keycode 0 / `kVK_ANSI_A`), because macOS WindowServer can leave stale non-modifier
+    /// bits latched `true` indefinitely across IME, tap, or Bluetooth transitions.
+    public static func hasBlockingHeldControls(
+        modifierFlags: CGEventFlags,
+        forwardsFn: Bool = true,
+        buttonIsDown: (UInt32) -> Bool
+    ) -> Bool {
+        var blockingModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
+        if forwardsFn {
+            blockingModifiers.insert(.maskSecondaryFn)
+        }
+        if !modifierFlags.intersection(blockingModifiers).isEmpty {
+            return true
+        }
+        return (0..<32).contains(where: buttonIsDown)
+    }
+
+    public static func hasBlockingHeldControls(forwardsFn: Bool = true) -> Bool {
+        hasBlockingHeldControls(
+            modifierFlags: CGEventSource.flagsState(.hidSystemState),
+            forwardsFn: forwardsFn,
+            buttonIsDown: { index in
+                guard let button = CGMouseButton(rawValue: index) else { return false }
+                return CGEventSource.buttonState(.hidSystemState, button: button)
+            }
+        )
+    }
+
     deinit { buffer.stop() }
     public func start() async throws {
         let first = lifetime.state.withLock { value in if value.started { return false }; value.started = true; return true }
@@ -473,16 +506,10 @@ public final class MacInputCapture: Sendable {
                     completion.resume(throwing: blocker); return
                 }
                 guard buffer.check(now: MacTapContext.now) else { completion.resume(throwing: MacCaptureError.expired); return }
-                let keysHeld = MacHIDKeyMap.usageToVirtualKey.values.contains { key in
-                    // Caps Lock is a latch, not a held key. A latched state must
-                    // not block starting control.
-                    key != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: key)
-                } || (forwardsFn && CGEventSource.flagsState(.hidSystemState).contains(.maskSecondaryFn))
-                let buttonsHeld = (0..<32).contains { index in
-                    guard let button = CGMouseButton(rawValue: UInt32(index)) else { return false }
-                    return CGEventSource.buttonState(.hidSystemState, button: button)
+                guard !Self.hasBlockingHeldControls(forwardsFn: forwardsFn) else {
+                    completion.resume(throwing: MacCaptureError.keysHeld)
+                    return
                 }
-                guard !keysHeld, !buttonsHeld else { completion.resume(throwing: MacCaptureError.keysHeld); return }
                 let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux)
                 let types: [CGEventType] = [MacAuxiliaryKey.type, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
                                            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]

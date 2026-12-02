@@ -70,7 +70,9 @@ enum DFMetrics {
     static let rowHeight: CGFloat = 34
     static let cardRowHeight: CGFloat = 48
     static let sidebarWidth: CGFloat = 212
-    static let titlebarHeight: CGFloat = 52
+    static let titlebarHeight: CGFloat = 46
+    static let topBarHeight: CGFloat = 44
+    static let shellInset: CGFloat = 8
     static let trafficLightsInset: CGFloat = 84
     static let pageInset: CGFloat = 24
     static let pageTopInset: CGFloat = 8
@@ -109,6 +111,10 @@ enum DFShadow {
     static let rowColor = Color.black.opacity(0.07)
     static let rowRadius: CGFloat = 2
     static let rowY: CGFloat = 1
+
+    static func sheetShadowColor(_ scheme: ColorScheme) -> Color {
+        Color.black.opacity(scheme == .dark ? 0.28 : 0.045)
+    }
 }
 
 enum DFTone: Equatable {
@@ -201,10 +207,21 @@ enum DFPalette {
                         : Color(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0)
     }
     static func sidebar(_ scheme: ColorScheme) -> Color {
-        canvas(scheme)
+        scheme == .dark ? Color(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x19 / 255.0)
+                        : Color(red: 0xF3 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0)
+    }
+    static func contentCanvas(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0x1F / 255.0, green: 0x1F / 255.0, blue: 0x23 / 255.0)
+                        : .white
     }
     static func surface(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color(red: 0x23 / 255.0, green: 0x23 / 255.0, blue: 0x27 / 255.0) : .white
+        scheme == .dark ? Color(red: 0x26 / 255.0, green: 0x26 / 255.0, blue: 0x2B / 255.0) : .white
+    }
+    static func sidebarSelection(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.065)
+    }
+    static func sidebarHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.06) : Color.black.opacity(0.035)
     }
     /// Opaque accent-tinted surface for selected cards so translucent backdrops never bleed through.
     static func selectedSurface(_ scheme: ColorScheme) -> Color {

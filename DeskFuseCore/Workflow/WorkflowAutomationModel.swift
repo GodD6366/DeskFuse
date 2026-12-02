@@ -247,7 +247,11 @@ public struct WorkflowAutomationConditions: Codable, Equatable, Sendable {
         if !contentTypes.isEmpty,
            !contentTypes.contains(.any),
            !contentTypes.contains(input.contentType) {
-            return false
+            // Finder 里复制的图片文件按“图片”处理，让图片工作流也能自动触发。
+            let imageFiles = input.contentType == .files
+                && input.isImageOnly
+                && contentTypes.contains(.image)
+            guard imageFiles else { return false }
         }
         if let maximumInputBytes, input.byteCount > maximumInputBytes {
             return false
@@ -646,11 +650,40 @@ public struct WorkflowAutomationInput: Codable, Equatable, Sendable {
     /// Optional SHA-256 of the exact input. It is used only for short-lived
     /// echo detection, never as an authorization or content-integrity claim.
     public var digest: String?
+    /// 仅对 `.files` 有意义：复制的全是图片文件（例如在 Finder 里复制了一张图片）。
+    /// 这类输入与“图片”规则等价，但仍保持 `.files` 类型，不影响文件类工作流。
+    public var isImageOnly: Bool
 
-    public init(contentType: WorkflowContentType, byteCount: Int, digest: String? = nil) {
+    public init(
+        contentType: WorkflowContentType,
+        byteCount: Int,
+        digest: String? = nil,
+        isImageOnly: Bool = false
+    ) {
         self.contentType = contentType
         self.byteCount = byteCount
         self.digest = digest
+        self.isImageOnly = isImageOnly
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            contentType: try container.decode(WorkflowContentType.self, forKey: .contentType),
+            byteCount: try container.decode(Int.self, forKey: .byteCount),
+            digest: try container.decodeIfPresent(String.self, forKey: .digest),
+            isImageOnly: try container.decodeIfPresent(Bool.self, forKey: .isImageOnly) ?? false
+        )
+    }
+
+    /// 全部是普通图片文件（不含文件夹）时为 true。
+    public static func areAllImageFiles(_ urls: [URL]) -> Bool {
+        guard !urls.isEmpty else { return false }
+        return urls.allSatisfy { url in
+            guard WorkflowNames.isImageExtension(url.lastPathComponent) else { return false }
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory
+            return isDirectory != true
+        }
     }
 
     func validate() throws {

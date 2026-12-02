@@ -70,11 +70,11 @@ struct WorkflowsAutomationPanel: View {
             DFIconTile(symbol: "bolt.badge.automatic", tone: .accent, size: 38)
             VStack(alignment: .leading, spacing: DFSpace.xxs) {
                 HStack(spacing: DFSpace.s) {
-                    Text("自动规则").font(DFType.pageTitle)
+                    Text("高级规则").font(DFType.pageTitle)
                     DFStatusPill(text: model.isStarted ? "观察中" : "未启动",
                                  tone: model.isStarted ? .success : .neutral)
                 }
-                Text("规则只运行本机已保存的工作流，不携带脚本或任意命令。")
+                Text("多步骤串联、导入导出与活动日志。只想让单个工作流自动运行？在工作流页的「自动运行」里直接选。")
                     .font(DFType.detail)
                     .dfSecondaryText()
             }

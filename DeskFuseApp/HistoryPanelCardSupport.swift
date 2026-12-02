@@ -978,10 +978,44 @@ private final class HistoryPanelQLItem: NSObject, QLPreviewItem {
 final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     static let shared = HistoryPanelSystemQuickLook()
 
+    private enum PreviewPayload {
+        case staged(NativeHistoryExportArtifact)
+        case localFiles([URL], title: String)
+
+        var itemCount: Int {
+            switch self {
+            case .staged: 1
+            case .localFiles(let urls, _): urls.count
+            }
+        }
+
+        var stagedToken: UUID? {
+            if case .staged(let artifact) = self { return artifact.token }
+            return nil
+        }
+
+        func item(at index: Int) -> HistoryPanelQLItem? {
+            switch self {
+            case .staged(let artifact):
+                guard index == 0 else { return nil }
+                return HistoryPanelQLItem(url: artifact.url, title: artifact.title)
+            case .localFiles(let urls, let title):
+                guard urls.indices.contains(index) else { return nil }
+                let url = urls[index]
+                let itemTitle = urls.count == 1 ? title : url.lastPathComponent
+                return HistoryPanelQLItem(url: url, title: itemTitle)
+            }
+        }
+    }
+
     private let staging = NativeHistoryExportStaging()
-    private var currentArtifact: NativeHistoryExportArtifact?
+    private var currentPayload: PreviewPayload?
+    /// QLPreviewPanel 会反复向数据源取条目，必须返回同一批实例，否则面板会误判为空。
+    private var currentItems: [HistoryPanelQLItem] = []
     private var currentEntryID: UUID?
+    private var teardownTask: Task<Void, Never>?
     private var active = false
+    private var elevated = true
     private var requestToken: UUID?
 
     var isVisible: Bool {
@@ -992,17 +1026,17 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
         isVisible ? QLPreviewPanel.shared() : nil
     }
 
-    func toggle(entry: HistoryEntry, runtime: AppRuntime, onError: @escaping @MainActor (String) -> Void) {
-        if active, currentEntryID == entry.id {
+    func toggle(entry: HistoryEntry, runtime: AppRuntime, elevated: Bool = true, onError: @escaping @MainActor (String) -> Void) {
+        if active, isVisible, currentEntryID == entry.id {
             close()
         } else {
-            show(entry: entry, runtime: runtime, onError: onError)
+            show(entry: entry, runtime: runtime, elevated: elevated, onError: onError)
         }
     }
 
-    func follow(entry: HistoryEntry, runtime: AppRuntime, onError: @escaping @MainActor (String) -> Void) {
-        guard active, currentEntryID != entry.id else { return }
-        show(entry: entry, runtime: runtime, onError: onError)
+    func follow(entry: HistoryEntry, runtime: AppRuntime, elevated: Bool = true, onError: @escaping @MainActor (String) -> Void) {
+        guard active, isVisible, currentEntryID != entry.id else { return }
+        show(entry: entry, runtime: runtime, elevated: elevated, onError: onError)
     }
 
     @discardableResult
@@ -1012,33 +1046,55 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
         requestToken = nil
         currentEntryID = nil
         if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
+            // 关闭动画期间面板仍会向数据源取条目；条目被立刻清空就会闪出 “No items selected”。
+            panel.animationBehavior = .none
             panel.orderOut(nil)
         }
-        let old = currentArtifact
-        currentArtifact = nil
-        if let old {
-            Task { await staging.remove(old.token) }
-        }
+        scheduleTeardown()
         return wasOpen
     }
 
-    private func show(entry: HistoryEntry, runtime: AppRuntime, onError: @escaping @MainActor (String) -> Void) {
+    /// 面板完全消失后再释放条目和暂存文件；期间若重新打开则保留。
+    private func scheduleTeardown() {
+        teardownTask?.cancel()
+        teardownTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !Task.isCancelled, !self.active else { return }
+            self.releasePayload()
+        }
+    }
+
+    private func releasePayload() {
+        let oldToken = currentPayload?.stagedToken
+        currentPayload = nil
+        currentItems = []
+        if let oldToken {
+            Task { await staging.remove(oldToken) }
+        }
+    }
+
+    private func show(entry: HistoryEntry, runtime: AppRuntime, elevated: Bool, onError: @escaping @MainActor (String) -> Void) {
+        teardownTask?.cancel()
         active = true
+        self.elevated = elevated
         currentEntryID = entry.id
         let token = UUID()
         requestToken = token
         Task { @MainActor in
             do {
-                let artifact = try await stagePreview(entry: entry, runtime: runtime)
+                let payload = try await preparePreview(entry: entry, runtime: runtime)
                 guard requestToken == token, active else {
-                    await staging.remove(artifact.token)
+                    if let stagedToken = payload.stagedToken {
+                        await staging.remove(stagedToken)
+                    }
                     return
                 }
-                let previous = currentArtifact
-                currentArtifact = artifact
+                let previousToken = currentPayload?.stagedToken
+                currentPayload = payload
+                currentItems = (0..<payload.itemCount).compactMap { payload.item(at: $0) }
                 present()
-                if let previous, previous.token != artifact.token {
-                    await staging.remove(previous.token)
+                if let previousToken, previousToken != payload.stagedToken {
+                    await staging.remove(previousToken)
                 }
             } catch {
                 guard requestToken == token else { return }
@@ -1048,8 +1104,19 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
         }
     }
 
-    private func stagePreview(entry: HistoryEntry, runtime: AppRuntime) async throws -> NativeHistoryExportArtifact {
+    private func preparePreview(entry: HistoryEntry, runtime: AppRuntime) async throws -> PreviewPayload {
         guard let session = runtime.session else { throw AppActionError.sessionUnavailable }
+        let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = custom.isEmpty ? HistoryMasonryLayout.panelClipboardTitle(entry) : custom
+        if entry.formats.contains(FinderHistoryReference.format) {
+            if case .local(let urls) = try await session.fileReference(entry.id) {
+                let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+                if !existing.isEmpty {
+                    return .localFiles(existing, title: title)
+                }
+            }
+            throw NativeHistoryExportError.unsupportedFormat
+        }
         let materialized: MaterializedClipboard
         do {
             materialized = try await session.publication(entry.id)
@@ -1064,32 +1131,40 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
               let bytes = materialized.bytes[format.uti] else {
             throw NativeHistoryExportError.unsupportedFormat
         }
-        let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = custom.isEmpty ? HistoryMasonryLayout.panelClipboardTitle(entry) : custom
-        return try await staging.stage(bytes, format: format, historyID: entry.id, title: title)
+        let artifact = try await staging.stage(bytes, format: format, historyID: entry.id, title: title)
+        return .staged(artifact)
     }
 
     private func present() {
         guard let panel = QLPreviewPanel.shared() else { return }
+        // 先挂数据源再显示，避免面板在无数据状态下先闪出 “No items selected”。
+        attach(panel)
+        panel.reloadData()
+        panel.currentPreviewItemIndex = 0
+        panel.animationBehavior = .default
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
         panel.updateController()
-        if panel.dataSource == nil {
+        if panel.dataSource !== self {
             attach(panel)
+            panel.reloadData()
         }
-        panel.reloadData()
-        panel.currentPreviewItemIndex = 0
-        raise(panel)
+        applyLevel(to: panel)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.active, panel.isVisible else { return }
-            self.raise(panel)
+            self.applyLevel(to: panel)
         }
     }
 
-    private func raise(_ panel: QLPreviewPanel) {
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
-        panel.collectionBehavior.formUnion([.canJoinAllSpaces, .fullScreenAuxiliary])
+    private func applyLevel(to panel: QLPreviewPanel) {
+        if elevated {
+            panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+            panel.collectionBehavior.formUnion([.canJoinAllSpaces, .fullScreenAuxiliary])
+        } else {
+            panel.level = .floating
+            panel.collectionBehavior.remove([.canJoinAllSpaces, .fullScreenAuxiliary])
+        }
     }
 
     func acceptsControl() -> Bool { active }
@@ -1105,16 +1180,16 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        currentArtifact == nil ? 0 : 1
+        currentItems.count
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        guard index == 0, let currentArtifact else { return nil }
-        return HistoryPanelQLItem(url: currentArtifact.url, title: currentArtifact.title)
+        currentItems.indices.contains(index) ? currentItems[index] : nil
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        guard event.type == .keyDown, event.keyCode == 49,
+        guard event.type == .keyDown,
+              event.keyCode == 49 || event.keyCode == 53,
               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
         else { return false }
         close()
@@ -1125,10 +1200,6 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
         active = false
         requestToken = nil
         currentEntryID = nil
-        let old = currentArtifact
-        currentArtifact = nil
-        if let old {
-            Task { await staging.remove(old.token) }
-        }
+        scheduleTeardown()
     }
 }

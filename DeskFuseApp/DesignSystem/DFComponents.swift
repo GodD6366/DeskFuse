@@ -92,11 +92,27 @@ private struct DFFloatingStyle: ViewModifier {
     }
 }
 
+private struct DFContentSheet: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .background(DFPalette.contentCanvas(scheme))
+            .clipShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                    .strokeBorder(DFPalette.line(scheme).opacity(scheme == .dark ? 0.8 : 0.65), lineWidth: DFMetrics.hairline)
+            }
+            .shadow(color: DFShadow.sheetShadowColor(scheme), radius: 5, y: 1)
+    }
+}
+
 extension View {
     func dfWorkspace() -> some View { modifier(DFWorkspaceStyle()) }
     func dfCanvas() -> some View { modifier(DFCanvas()) }
     func dfSecondaryText() -> some View { modifier(DFSecondaryText()) }
     func dfCard(radius: CGFloat = DFRadius.card) -> some View { modifier(DFCardSurface(radius: radius)) }
+    func dfContentSheet() -> some View { modifier(DFContentSheet()) }
     func dfControlSurface(radius: CGFloat = DFRadius.control) -> some View { modifier(DFControlSurface(radius: radius)) }
     func dfFloating(opaque: Bool = false) -> some View { modifier(DFFloatingStyle(opaque: opaque)) }
 }
@@ -126,30 +142,82 @@ struct DFVerticalDivider: View {
 }
 
 struct DFTopBar: View {
-    let section: String
+    let icon: DFLucideIcon
     let title: String
+    var subtitle: String? = nil
     var badge: String? = nil
+    var showSidebarToggle: Bool = false
+    var onToggleSidebar: (() -> Void)? = nil
+    var canGoBack: Bool = false
+    var canGoForward: Bool = false
+    var onBack: (() -> Void)? = nil
+    var onForward: (() -> Void)? = nil
     var trailing: AnyView? = nil
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: DFSpace.s + 2) {
-            Text(section)
-                .font(DFType.body)
-                .dfSecondaryText()
-            DFIcon(.chevronRight, size: 13)
-                .dfSecondaryText()
-                .opacity(0.65)
-            Text(title)
-                .font(DFType.bodyMedium.weight(.semibold))
-                .foregroundStyle(.primary)
-            if let badge {
-                DFBadge(text: badge, tone: .beta)
+        HStack(spacing: DFSpace.s) {
+            if showSidebarToggle {
+                Button {
+                    onToggleSidebar?()
+                } label: {
+                    DFIcon(.panelLeft, size: 15, lineWidth: 1.7)
+                }
+                .buttonStyle(.dfIcon(size: 26))
+                .accessibilityLabel("显示侧栏")
             }
+
+            HStack(spacing: 2) {
+                Button {
+                    onBack?()
+                } label: {
+                    DFIcon(.chevronLeft, size: 14)
+                }
+                .buttonStyle(.dfIcon(size: 26))
+                .disabled(!canGoBack)
+                .accessibilityLabel("后退")
+
+                Button {
+                    onForward?()
+                } label: {
+                    DFIcon(.chevronRight, size: 14)
+                }
+                .buttonStyle(.dfIcon(size: 26))
+                .disabled(!canGoForward)
+                .accessibilityLabel("前进")
+            }
+
+            HStack(spacing: DFSpace.s - 1) {
+                DFIcon(icon, size: 15, lineWidth: 1.75)
+                    .foregroundStyle(DFPalette.secondaryText(scheme))
+                Text(title)
+                    .font(DFType.bodyMedium)
+                    .foregroundStyle(.primary)
+                    .contentTransition(.opacity)
+                if let subtitle {
+                    DFIcon(.chevronRight, size: 11)
+                        .dfSecondaryText()
+                        .opacity(0.6)
+                    Text(subtitle)
+                        .font(DFType.body)
+                        .dfSecondaryText()
+                        .contentTransition(.opacity)
+                }
+                if let badge {
+                    DFBadge(text: badge, tone: .beta)
+                }
+            }
+            .padding(.leading, 4)
+            .animation(reduceMotion ? nil : DFMotion.page, value: title)
+            .animation(reduceMotion ? nil : DFMotion.page, value: subtitle)
+
             Spacer(minLength: DFSpace.s)
             if let trailing { trailing }
         }
-        .padding(.horizontal, DFMetrics.pageInset)
-        .frame(height: DFMetrics.titlebarHeight)
+        .padding(.leading, showSidebarToggle ? DFMetrics.trafficLightsInset : DFSpace.m)
+        .padding(.trailing, DFSpace.m)
+        .frame(height: DFMetrics.topBarHeight)
         .contentShape(Rectangle())
     }
 }
@@ -462,50 +530,55 @@ struct DFSidebarRow: View {
     var badge: String? = nil
     var trailingText: String? = nil
     var trailingTone: DFTone? = nil
+    var selectionNamespace: Namespace.ID? = nil
+    var selectionID: String = "sidebar-selection"
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: DFSpace.s + 1) {
+        HStack(spacing: 9) {
             if let icon {
-                DFIcon(icon, size: 16, lineWidth: 1.8)
-                    .foregroundStyle(selected ? DFPalette.accent : Color.primary.opacity(0.82))
+                DFIcon(icon, size: 15, lineWidth: 1.7)
+                    .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.66))
                     .frame(width: 18)
             } else if let symbol {
                 Image(systemName: symbol)
                     .font(DFType.icon(.regular, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? DFPalette.accent : Color.secondary)
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
                     .frame(width: 18)
             }
             Text(title)
                 .font(selected ? DFType.bodyMedium : DFType.body)
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.86))
                 .lineLimit(1)
             Spacer(minLength: DFSpace.xs)
             if let badge { DFBadge(text: badge, tone: .beta) }
             if let trailingText {
                 Text(trailingText)
-                    .font(DFType.caption)
-                    .foregroundStyle(trailingTone?.color ?? DFPalette.secondaryText(scheme))
+                    .font(DFType.caption.monospacedDigit())
+                    .foregroundStyle(trailingTone == nil || trailingTone == .neutral ? DFPalette.tertiaryText(scheme) : (trailingTone?.color ?? DFPalette.tertiaryText(scheme)))
             }
         }
-        .padding(.horizontal, DFSpace.m)
-        .frame(height: 32)
+        .padding(.horizontal, 10)
+        .frame(height: 31)
         .background {
-            RoundedRectangle(cornerRadius: DFRadius.control - 1, style: .continuous)
-                .fill(selected ? DFPalette.surface(scheme) : (hovering ? DFPalette.control(scheme) : .clear))
-                .shadow(color: selected ? Color.black.opacity(0.07) : .clear, radius: 2, y: 1)
-        }
-        .overlay(alignment: .leading) {
             if selected {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(DFPalette.accent)
-                    .frame(width: 3, height: 22)
-                    .offset(x: -6)
+                if let selectionNamespace {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .fill(DFPalette.sidebarSelection(scheme))
+                        .matchedGeometryEffect(id: selectionID, in: selectionNamespace)
+                } else {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .fill(DFPalette.sidebarSelection(scheme))
+                }
+            } else if hovering {
+                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    .fill(DFPalette.sidebarHover(scheme))
             }
         }
-        .contentShape(Rectangle())
-        .animation(DFMotion.snappy, value: hovering)
+        .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .onHover { hovering = $0 }
     }
 }
@@ -730,6 +803,8 @@ struct DFSegmented<Value: Hashable>: View {
     var options: [(value: Value, title: String)]
     @Binding var selection: Value
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var segmentNamespace
 
     var body: some View {
         HStack(spacing: 2) {
@@ -754,6 +829,7 @@ struct DFSegmented<Value: Hashable>: View {
                                         }
                                     }
                                     .shadow(color: DFShadow.rowColor, radius: 1.5, y: 1)
+                                    .matchedGeometryEffect(id: "df-segmented-pill", in: segmentNamespace)
                             }
                         }
                         .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
@@ -762,6 +838,7 @@ struct DFSegmented<Value: Hashable>: View {
                 .accessibilityAddTraits(selection == option.value ? .isSelected : [])
             }
         }
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: selection)
         .padding(2)
         .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
         .overlay {
@@ -942,8 +1019,10 @@ struct DFKeyboardHint: View {
             Text(keys)
                 .font(DFType.keycap)
                 .dfSecondaryText()
-            Text(label).font(DFType.caption).dfSecondaryText()
+                .lineLimit(1)
+            Text(label).font(DFType.caption).dfSecondaryText().lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 

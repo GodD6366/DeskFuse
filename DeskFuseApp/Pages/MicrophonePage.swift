@@ -130,7 +130,7 @@ struct MicrophonePageView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DFPalette.canvas(scheme))
+        .background(Color.clear)
         .task {
             if let audioComponents {
                 await audioComponents.refresh()
@@ -216,8 +216,8 @@ struct MicrophonePageView: View {
     private var stageBackground: some View {
         RadialGradient(
             colors: [
-                DFPalette.surface(scheme).opacity(scheme == .dark ? 0.55 : 0.92),
-                DFPalette.canvas(scheme),
+                DFPalette.control(scheme).opacity(scheme == .dark ? 0.5 : 0.45),
+                Color.clear,
             ],
             center: .init(x: 0.5, y: 0.44),
             startRadius: 24,

@@ -49,6 +49,7 @@ public final class NativeMainNode {
     /// authenticated session, and the requester then reports a timeout.
     public var onWorkflowRemote: @MainActor (WorkflowRemoteMessage) throws -> Void = { _ in }
     public var onUpdate: @MainActor (UpdateWireMessage) -> Void = { _ in }
+    public var onRouteEndpoints: @MainActor (PeerRouteAdvertisement) -> Void = { _ in }
     /// Independent bounded file streams on the authenticated main. A stream
     /// failure is delivered here and never closes Control/Input by itself.
     public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
@@ -90,6 +91,7 @@ public final class NativeMainNode {
     public var workflowsAvailable: Bool { isActive && socket?.workflowsAvailable == true }
     public var workflowRemoteAvailable: Bool { isActive && socket?.workflowRemoteAvailable == true }
     public var updatesAvailable: Bool { isActive && socket?.updatesAvailable == true }
+    public var routeProbeAvailable: Bool { isActive && socket?.routeProbeAvailable == true }
     public var updateVersionAvailable: Bool { isActive && socket?.updateVersionAvailable == true }
     public var updatePullAvailable: Bool { isActive && socket?.updatePullAvailable == true }
     public var updateSendChunkMaximum: Int { socket?.updateSendChunkMaximum ?? 0 }
@@ -134,7 +136,7 @@ public final class NativeMainNode {
     private var finalPongs = 0
     private var started = false
     private var closeObservers: [UUID: @MainActor (String) -> Void] = [:]
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), workflowRemote(WorkflowRemoteMessage), audio(AudioControlMessage), update(UpdateWireMessage) }
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), workflowRemote(WorkflowRemoteMessage), audio(AudioControlMessage), update(UpdateWireMessage), routeEndpoints(PeerRouteAdvertisement) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
     /// A peer can open its first file stream immediately after Ready while
@@ -333,6 +335,12 @@ public final class NativeMainNode {
         guard isActive, let socket, admitted(), socket.updatesAvailable else { throw ControlProtocolError.notReady }
         try socket.sendUpdate(message)
     }
+    public func sendRouteEndpoints(_ ad: PeerRouteAdvertisement, admitted: @MainActor () -> Bool = { true }) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket, admitted(), socket.routeProbeAvailable else { throw ControlProtocolError.notReady }
+        try socket.sendRouteEndpoints(ad)
+    }
     /// Audio Control is carried on the same authenticated Control stream. The
     /// caller still owns the local `AudioAuthorization` grant; sending a
     /// request does not enable media by itself.
@@ -475,6 +483,7 @@ public final class NativeMainNode {
                         case let .workflowRemote(message): try self.onWorkflowRemote(message)
                         case let .audio(message): self.onAudioControl(message)
                         case let .update(message): self.onUpdate(message)
+                        case let .routeEndpoints(ad): self.onRouteEndpoints(ad)
                         }
                     }
                     let streamEvents = self.pendingDataStreamEvents
@@ -545,6 +554,16 @@ public final class NativeMainNode {
             }
             guard self.isActive else { return }
             self.onUpdate(message)
+        }
+        peer.onRouteEndpoints = { [weak self] ad in
+            guard let self, !self.isStopped else { return }
+            if self.snapshot.phase == .checkingTrust {
+                let bytes = (try? ad.encoded().count) ?? 0
+                try? self.queue(.routeEndpoints(ad), bytes: bytes)
+                return
+            }
+            guard self.isActive else { return }
+            self.onRouteEndpoints(ad)
         }
         peer.onDataStream = { [weak self] event in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }

@@ -730,7 +730,9 @@ struct HistoryPanelView: View {
 
     @AppStorage("deskfuse.clipboard.displayMode") private var displayModeRaw = ClipboardPresentation.list.rawValue
     @FocusState private var searchFocused: Bool
+    @Namespace private var panelMotionNamespace
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var displayMode: ClipboardPresentation {
         if let override = Self.galleryDisplayModeOverride { return override }
@@ -819,15 +821,27 @@ struct HistoryPanelView: View {
                     withMotion(DFMotion.snappy) { setDisplayMode(value) }
                 } label: {
                     DFIcon(value == .list ? .list : .grid, size: 14)
-                        .frame(width: 34, height: 30)
+                        .frame(width: 32, height: 28)
                         .foregroundStyle(active ? DFPalette.accent : DFPalette.secondaryText(scheme))
-                        .background(
-                            active ? DFPalette.elevated(scheme) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
+                        .background {
+                            if active {
+                                let indicator = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                indicator
+                                    .fill(DFPalette.elevated(scheme))
+                                    .overlay {
+                                        indicator.strokeBorder(DFPalette.line(scheme).opacity(0.55), lineWidth: DFMetrics.hairline)
+                                    }
+                                    .shadow(color: DFShadow.rowColor, radius: DFShadow.rowRadius, y: DFShadow.rowY)
+                                    .modifier(PanelOptionalMatchedGeometry(
+                                        id: "displayMode",
+                                        namespace: panelMotionNamespace,
+                                        enabled: !reduceMotion
+                                    ))
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.dfPressScale)
                 .accessibilityLabel(value.title)
                 .accessibilityAddTraits(active ? .isSelected : [])
             }
@@ -963,6 +977,7 @@ struct HistoryPanelView: View {
     private var dockLayout: some View {
         VStack(spacing: 0) {
             dockNavigation
+            DFDivider()
             dockRail
         }
     }
@@ -972,7 +987,7 @@ struct HistoryPanelView: View {
             searchField(width: 236, height: 28)
             Rectangle()
                 .fill(DFPalette.line(scheme))
-                .frame(width: 1, height: 20)
+                .frame(width: 1, height: 18)
             filterTabs
             Spacer(minLength: 8)
             moreMenu
@@ -989,7 +1004,7 @@ struct HistoryPanelView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView(.horizontal) {
-                        LazyHStack(alignment: .top, spacing: 8) {
+                        LazyHStack(alignment: .top, spacing: 10) {
                             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, entry in
                                 let selected = model.selection == entry.id
                                 HistoryDockCard(
@@ -1008,6 +1023,9 @@ struct HistoryPanelView: View {
                                         searchFocused = false
                                         model.select(entry.id, followPreview: false)
                                         onPaste(entry.id)
+                                    },
+                                    onEditTitle: {
+                                        model.requestTitleEdit(entry)
                                     }
                                 )
                                 .frame(width: 264, height: 228)
@@ -1021,6 +1039,7 @@ struct HistoryPanelView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.top, 10)
+                        .padding(.bottom, 12)
                         .historyInfiniteScroll(model.nextPage, axis: .horizontal, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -1123,8 +1142,14 @@ struct HistoryPanelView: View {
                 }
             if model.query.isEmpty {
                 Text("⌘ F")
-                    .font(DFType.caption)
+                    .font(DFType.tiny.weight(.medium))
                     .foregroundStyle(DFPalette.tertiaryText(scheme))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(
+                        DFPalette.control(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.small, style: .continuous)
+                    )
                     .opacity(model.commandHeld ? 1 : 0)
                     .accessibilityHidden(!model.commandHeld)
             } else {
@@ -1142,41 +1167,54 @@ struct HistoryPanelView: View {
         .frame(width: width, height: height)
         .frame(maxWidth: width == nil ? .infinity : nil)
         .background(
-            DFPalette.control(scheme),
+            model.isDockMode ? DFPalette.control(scheme) : DFPalette.surface(scheme),
             in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
                 .strokeBorder(
-                    searchFocused ? DFPalette.accent : DFPalette.border,
+                    searchFocused ? DFPalette.accent : DFPalette.line(scheme),
                     lineWidth: searchFocused ? 1.25 : DFMetrics.hairline
                 )
         }
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: searchFocused)
+    }
+
+    private var activeFilterKey: String {
+        if let listID = model.listID { return "list:\(listID)" }
+        if model.favoritesOnly { return "favorites" }
+        if model.selectedKind == .image { return "image" }
+        return "all"
     }
 
     private var filterTabs: some View {
         ScrollView(.horizontal) {
             HStack(spacing: 6) {
                 tabPill(
+                    key: "all",
                     title: "全部",
-                    active: !model.favoritesOnly && model.selectedKind == nil && model.listID == nil,
-                    action: { model.selectFilter() }
+                    active: activeFilterKey == "all",
+                    action: { withMotion(DFMotion.snappy) { model.selectFilter() } }
                 )
                 tabPill(
+                    key: "image",
                     title: "图片",
-                    active: !model.favoritesOnly && model.selectedKind == .image && model.listID == nil,
-                    action: { model.selectFilter(kind: .image) }
+                    active: activeFilterKey == "image",
+                    action: { withMotion(DFMotion.snappy) { model.selectFilter(kind: .image) } }
                 )
                 tabPill(
+                    key: "favorites",
                     title: "收藏",
-                    active: model.favoritesOnly && model.selectedKind == nil && model.listID == nil,
-                    action: { model.selectFilter(favorites: true) }
+                    active: activeFilterKey == "favorites",
+                    action: { withMotion(DFMotion.snappy) { model.selectFilter(favorites: true) } }
                 )
                 ForEach(model.lists, id: \.id) { list in
+                    let key = "list:\(list.id)"
                     tabPill(
+                        key: key,
                         title: list.name,
-                        active: model.listID == list.id,
-                        action: { model.selectFilter(listID: list.id) }
+                        active: activeFilterKey == key,
+                        action: { withMotion(DFMotion.snappy) { model.selectFilter(listID: list.id) } }
                     )
                 }
             }
@@ -1186,27 +1224,14 @@ struct HistoryPanelView: View {
         .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 30, alignment: .leading)
     }
 
-    private func tabPill(title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(active ? DFType.caption.weight(.semibold) : DFType.caption)
-                .foregroundStyle(active ? Color.white : DFPalette.secondaryText(scheme))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    active ? DFPalette.accentFill : DFPalette.control(scheme),
-                    in: Capsule()
-                )
-                .overlay {
-                    if !active {
-                        Capsule().strokeBorder(DFPalette.border, lineWidth: DFMetrics.hairline)
-                    }
-                }
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(active ? .isSelected : [])
+    private func tabPill(key: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+        HistoryPanelTabPill(
+            title: title,
+            active: active,
+            reduceMotion: reduceMotion,
+            namespace: panelMotionNamespace,
+            action: action
+        )
     }
 
     private var moreMenu: some View {
@@ -1220,17 +1245,17 @@ struct HistoryPanelView: View {
                 onToggleLayout()
             }
             Menu("外观") {
-                ForEach(NativeAppearanceMode.allCases) { mode in
-                    Button {
-                        model.setAppearance(mode)
-                    } label: {
-                        if model.appearance == mode {
-                            Label(mode.title, systemImage: "checkmark")
-                        } else {
-                            Text(mode.title)
-                        }
+                Picker("外观", selection: Binding(
+                    get: { model.appearance },
+                    set: { model.setAppearance($0) }
+                )) {
+                    ForEach(NativeAppearanceMode.allCases) { mode in
+                        Label(mode.title, systemImage: mode.symbol)
+                            .tag(mode)
                     }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
             }
             Divider()
             Button("打开 DeskFuse") {
@@ -1250,11 +1275,7 @@ struct HistoryPanelView: View {
                 onQuit()
             }
         } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(DFType.icon(.medium, weight: .medium))
-                .foregroundStyle(DFPalette.secondaryText(scheme))
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
+            HistoryPanelMoreIcon()
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
@@ -1342,11 +1363,18 @@ private struct HistoryPanelRow: View {
     let onPaste: () -> Void
 
     @State private var thumbnail: NSImage?
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var hasImage: Bool { HistoryMasonryLayout.hasImage(entry) }
     private var remoteUnavailable: Bool { entry.availability != .local }
     private var customTitle: String? {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+    private var previewSnippet: String? {
+        let trimmed = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
@@ -1357,13 +1385,22 @@ private struct HistoryPanelRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
                 .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(customTitle ?? HistoryMasonryLayout.panelClipboardTitle(entry))
-                    .font(DFType.bodyMedium)
+                    .font(customTitle != nil ? DFType.bodyMedium.weight(.semibold) : DFType.bodyMedium)
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(customTitle != nil ? 1 : 2)
                     .truncationMode(.tail)
                     .multilineTextAlignment(.leading)
+
+                if customTitle != nil, let previewSnippet, previewSnippet != customTitle {
+                    Text(previewSnippet)
+                        .font(DFType.detail)
+                        .dfSecondaryText()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
                 Text("来自 \(originDeviceName)")
                     .font(DFType.caption)
                     .dfSecondaryText()
@@ -1371,7 +1408,7 @@ private struct HistoryPanelRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 15) {
+            VStack(alignment: .trailing, spacing: 14) {
                 HStack(spacing: 4) {
                     if entry.ocrMatched {
                         Image(systemName: "text.viewfinder")
@@ -1390,8 +1427,15 @@ private struct HistoryPanelRow: View {
                 }
                 if index < 9 {
                     Text("⌘ \(index + 1)")
-                        .font(DFType.detail)
+                        .font(DFType.caption.weight(.medium))
                         .monospacedDigit()
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            DFPalette.control(scheme),
+                            in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                        )
                         .opacity(showShortcut ? 1 : 0)
                         .accessibilityHidden(!showShortcut)
                 }
@@ -1403,14 +1447,20 @@ private struct HistoryPanelRow: View {
         .padding(.vertical, 10)
         .frame(minHeight: 64)
         .background(
-            selected ? DFPalette.selection : Color.clear,
+            selected ? DFPalette.selectedSurface(scheme) : (hovering ? DFPalette.surface(scheme).opacity(0.85) : Color.clear),
             in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(selected ? DFPalette.accent.opacity(0.25) : Color.clear, lineWidth: 1)
+                .strokeBorder(
+                    selected ? DFPalette.accent.opacity(0.55) : (hovering ? DFPalette.line(scheme).opacity(0.6) : Color.clear),
+                    lineWidth: selected ? 1.25 : DFMetrics.hairline
+                )
         }
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .onTapGesture(perform: onSelect)
         .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
         .historyPanelContextMenu(menuContext)
@@ -1502,7 +1552,9 @@ private struct HistoryPanelGridCard: View {
 
     @State private var thumbnail: NSImage?
     @State private var loading = false
+    @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let maxContentHeight: CGFloat = 160
 
@@ -1511,6 +1563,20 @@ private struct HistoryPanelGridCard: View {
     private var customTitle: String? {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+    private var gridKindKey: String {
+        if entry.formats.contains(FinderHistoryReference.format) { return "file" }
+        if hasImage { return "image" }
+        if HistoryCardKind.linkURL(in: entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)) != nil { return "link" }
+        return "text"
+    }
+    private var gridKindSymbol: String {
+        switch gridKindKey {
+        case "file": "doc"
+        case "image": "photo"
+        case "link": "link"
+        default: "text.alignleft"
+        }
     }
 
     var body: some View {
@@ -1532,10 +1598,15 @@ private struct HistoryPanelGridCard: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                        .background(selected ? DFPalette.accent.opacity(0.12) : DFPalette.control(scheme))
-                        .overlay(alignment: .bottom) { Divider().opacity(0.5) }
+                        .background(selected ? DFPalette.accent.opacity(scheme == .dark ? 0.22 : 0.12) : DFPalette.control(scheme))
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(selected ? DFPalette.accent.opacity(0.24) : DFPalette.line(scheme).opacity(0.65))
+                                .frame(height: DFMetrics.hairline)
+                        }
                         .contentShape(Rectangle())
-                        .onTapGesture(count: 2, perform: onEditTitle)
+                        .onTapGesture(perform: onSelect)
+                        .highPriorityGesture(TapGesture(count: 2).onEnded { onEditTitle() })
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -1546,32 +1617,31 @@ private struct HistoryPanelGridCard: View {
                             .foregroundStyle(.secondary)
                     }
                     metadata
-                        .frame(maxWidth: .infinity)
-                        .overlay(alignment: .trailing) {
-                            if index < 9 {
-                                Text("⌘ \(index + 1)")
-                                    .font(DFType.caption)
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .opacity(showShortcut ? 1 : 0)
-                                    .accessibilityHidden(!showShortcut)
-                            }
-                        }
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onSelect)
+                .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
             }
         }
         .clipShape(shape)
         .overlay {
             shape.strokeBorder(
-                selected ? DFPalette.accent : DFPalette.border,
-                lineWidth: selected ? DFMetrics.selectionStroke : DFMetrics.hairline + 0.25
+                selected ? DFPalette.accent : (hovering ? DFPalette.accent.opacity(0.45) : DFPalette.border),
+                lineWidth: selected ? DFMetrics.selectionStroke : (hovering ? 1.0 : DFMetrics.hairline + 0.25)
             )
         }
+        .shadow(
+            color: hovering && !selected ? DFShadow.hoverColor : DFShadow.color,
+            radius: hovering && !selected ? DFShadow.hoverRadius : DFShadow.radius,
+            y: hovering && !selected ? DFShadow.hoverY : DFShadow.y
+        )
+        .offset(y: hovering && !selected && !reduceMotion ? -1 : 0)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
         .contentShape(shape)
-        .onTapGesture(perform: onSelect)
-        .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
+        .onHover { hovering = $0 }
         .historyPanelContextMenu(menuContext)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(customTitle ?? HistoryMasonryLayout.panelClipboardTitle(entry))
@@ -1593,6 +1663,7 @@ private struct HistoryPanelGridCard: View {
         } else {
             Text(HistoryMasonryLayout.panelClipboardTitle(entry))
                 .font(DFType.body)
+                .lineSpacing(2)
                 .lineLimit(4)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
@@ -1602,23 +1673,38 @@ private struct HistoryPanelGridCard: View {
     }
 
     private var metadata: some View {
-        ZStack {
+        HStack(spacing: 5) {
+            Image(systemName: gridKindSymbol)
+                .font(DFType.tiny.weight(.semibold))
+                .foregroundStyle(DFPalette.clipTint(gridKindKey, scheme))
+            if entry.ocrMatched {
+                Image(systemName: "text.viewfinder")
+                    .font(DFType.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if remoteUnavailable {
+                Image(systemName: "arrow.down.circle")
+                    .font(DFType.caption)
+                    .foregroundStyle(.secondary)
+            }
             Text(HistoryPanelClock.format(milliseconds: entry.lastUsedMilliseconds))
                 .font(DFType.caption)
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
-            HStack(spacing: 4) {
-                if entry.ocrMatched {
-                    Image(systemName: "text.viewfinder")
-                        .font(DFType.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if remoteUnavailable {
-                    Image(systemName: "arrow.down.circle")
-                        .font(DFType.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            if index < 9 {
+                Text("⌘ \(index + 1)")
+                    .font(DFType.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(DFPalette.secondaryText(scheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        DFPalette.control(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                    )
+                    .opacity(showShortcut ? 1 : 0)
+                    .accessibilityHidden(!showShortcut)
             }
         }
         .frame(maxWidth: .infinity)
@@ -1668,6 +1754,7 @@ private struct HistoryDockCard: View {
     let menuContext: HistoryPanelMenuContext
     let onSelect: () -> Void
     let onPaste: () -> Void
+    let onEditTitle: () -> Void
 
     @State private var thumbnail: NSImage?
     @State private var loadingThumbnail = false
@@ -1683,20 +1770,33 @@ private struct HistoryDockCard: View {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
-    private var badgeLabel: String { customTitle ?? kind.label }
     private var metaLabel: String { HistoryMasonryLayout.dockMetaLabel(for: entry) }
     private var cardShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            cardHeader
-            cardContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            cardFooter
+        VStack(alignment: .leading, spacing: 0) {
+            if let customTitle {
+                fusedTitleHeader(customTitle)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                if customTitle == nil {
+                    typeHeader
+                }
+                cardContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                cardFooter(showKindBadge: customTitle != nil)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, customTitle != nil ? 9 : 12)
+            .padding(.bottom, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+            .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
         }
-        .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(cardBackground, in: cardShape)
         .overlay(alignment: .bottomTrailing) { sourceAppWatermark }
@@ -1707,12 +1807,10 @@ private struct HistoryDockCard: View {
         .shadow(color: shadow.color, radius: shadow.radius, y: shadow.y)
         .scaleEffect(hovering && !selected && !reduceMotion ? 1.012 : 1)
         .offset(y: hovering && !selected && !reduceMotion ? -2 : 0)
-        .animation(.easeOut(duration: 0.16), value: hovering)
-        .animation(.easeInOut(duration: 0.14), value: selected)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
         .contentShape(cardShape)
         .onHover { hovering = $0 }
-        .onTapGesture(perform: onSelect)
-        .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
         .historyPanelContextMenu(menuContext)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(customTitle ?? HistoryMasonryLayout.panelClipboardTitle(entry))
@@ -1723,23 +1821,13 @@ private struct HistoryDockCard: View {
         .onDisappear { thumbnail = nil; loadingThumbnail = false }
     }
 
-    private var cardHeader: some View {
+    private func fusedTitleHeader(_ title: String) -> some View {
         HStack(spacing: 6) {
-            HStack(spacing: 4) {
-                Image(systemName: kind.symbol)
-                    .font(DFType.caption.weight(.semibold))
-                Text(badgeLabel)
-                    .font(DFType.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                tint.opacity(scheme == .dark ? 0.18 : 0.14),
-                in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-            )
+            Text(title)
+                .font(DFType.bodyMedium.weight(.semibold))
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
 
             Spacer(minLength: 6)
 
@@ -1749,7 +1837,47 @@ private struct HistoryDockCard: View {
                 .lineLimit(1)
                 .fixedSize()
         }
-        .frame(height: 24)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(selected ? DFPalette.accent.opacity(scheme == .dark ? 0.22 : 0.12) : DFPalette.control(scheme))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(selected ? DFPalette.accent.opacity(0.24) : DFPalette.line(scheme).opacity(0.65))
+                .frame(height: DFMetrics.hairline)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .highPriorityGesture(TapGesture(count: 2).onEnded { onEditTitle() })
+    }
+
+    private var typeHeader: some View {
+        HStack(spacing: 6) {
+            kindBadge
+            Spacer(minLength: 6)
+            Text(HistoryMasonryLayout.relativeChineseTime(milliseconds: entry.lastUsedMilliseconds))
+                .font(DFType.caption)
+                .foregroundStyle(secondary)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .frame(height: 22)
+    }
+
+    private var kindBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: kind.symbol)
+                .font(DFType.caption.weight(.semibold))
+            Text(kind.label)
+                .font(DFType.caption.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(
+            tint.opacity(scheme == .dark ? 0.18 : 0.13),
+            in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+        )
     }
 
     @ViewBuilder private var cardContent: some View {
@@ -1758,7 +1886,7 @@ private struct HistoryDockCard: View {
             HistoryPanelCardImage(
                 image: thumbnail,
                 loading: loadingThumbnail,
-                maxHeight: 150,
+                maxHeight: customTitle != nil ? 132 : 148,
                 unavailable: remoteUnavailable ? "待获取图片" : "图片不可用"
             )
         case .link:
@@ -1783,7 +1911,8 @@ private struct HistoryDockCard: View {
                 : entry.preview
             Text(bodyText)
                 .font(DFType.body)
-                .lineLimit(6)
+                .lineSpacing(2)
+                .lineLimit(customTitle != nil ? 5 : 6)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
                 .foregroundStyle(Color(nsColor: .labelColor))
@@ -1791,8 +1920,11 @@ private struct HistoryDockCard: View {
         }
     }
 
-    private var cardFooter: some View {
+    private func cardFooter(showKindBadge: Bool) -> some View {
         HStack(spacing: 5) {
+            if showKindBadge {
+                kindBadge
+            }
             if entry.ocrMatched {
                 Image(systemName: "text.viewfinder")
                     .font(DFType.caption)
@@ -1812,15 +1944,21 @@ private struct HistoryDockCard: View {
                     .padding(.vertical, 2)
                     .background(
                         DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
                     )
             }
             Spacer(minLength: 2)
             if showShortcut, index < 9 {
                 Text("⌘ \(index + 1)")
-                    .font(DFType.caption)
+                    .font(DFType.caption.weight(.medium))
                     .monospacedDigit()
                     .foregroundStyle(secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        DFPalette.control(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                    )
             }
         }
         .frame(height: 22)
@@ -1851,7 +1989,7 @@ private struct HistoryDockCard: View {
     }
 
     private var borderWidth: CGFloat {
-        selected ? 2 : (hovering ? 1.25 : DFMetrics.hairline + 0.25)
+        selected ? 1.75 : (hovering ? 1.0 : DFMetrics.hairline + 0.25)
     }
 
     private var shadow: (color: Color, radius: CGFloat, y: CGFloat) {
@@ -1943,7 +2081,7 @@ private struct HistoryPanelChrome: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: dock ? DFRadius.card : DFRadius.panel, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous)
         if dock {
             content
                 .background {
@@ -1956,9 +2094,86 @@ private struct HistoryPanelChrome: ViewModifier {
                 .overlay { shape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
         } else {
             content
-                .background(DFPalette.canvas(scheme), in: shape)
+                .background(DFPalette.sidebar(scheme), in: shape)
                 .clipShape(shape)
                 .overlay { shape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
+        }
+    }
+}
+
+private struct HistoryPanelTabPill: View {
+    let title: String
+    let active: Bool
+    let reduceMotion: Bool
+    let namespace: Namespace.ID
+    let action: () -> Void
+
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(active ? DFType.caption.weight(.semibold) : DFType.caption)
+                .foregroundStyle(active ? Color.white : DFPalette.secondaryText(scheme))
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background {
+                    if active {
+                        Capsule()
+                            .fill(DFPalette.accentFill)
+                            .modifier(PanelOptionalMatchedGeometry(
+                                id: "filterTab",
+                                namespace: namespace,
+                                enabled: !reduceMotion
+                            ))
+                    } else {
+                        Capsule()
+                            .fill(hovering ? DFPalette.sidebarHover(scheme) : DFPalette.control(scheme))
+                            .overlay {
+                                Capsule().strokeBorder(
+                                    DFPalette.line(scheme).opacity(hovering ? 0.9 : 0.55),
+                                    lineWidth: DFMetrics.hairline
+                                )
+                            }
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.dfPressScale)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+private struct HistoryPanelMoreIcon: View {
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        DFIcon(.ellipsis, size: 15)
+            .foregroundStyle(hovering ? Color.primary : DFPalette.secondaryText(scheme))
+            .frame(width: 28, height: 28)
+            .background(
+                hovering ? DFPalette.sidebarHover(scheme) : Color.clear,
+                in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct PanelOptionalMatchedGeometry: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.matchedGeometryEffect(id: id, in: namespace)
+        } else {
+            content
         }
     }
 }
