@@ -315,12 +315,42 @@ def remote_release(repo: str, tag: str, *, missing_ok: bool = False) -> dict | N
     return api(f"repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}", missing_ok=missing_ok)
 
 
+def draft_release_via_gh(repo: str, tag: str) -> dict | None:
+    """Resolve an unpublished draft release via GraphQL (`gh release view`) + REST ID.
+
+    GitHub's REST `GET /repos/{owner}/{repo}/releases` can omit newly created
+    prerelease drafts even minutes after creation, whereas GraphQL resolves the
+    draft's `databaseId` immediately and `GET /repos/{owner}/{repo}/releases/{id}`
+    returns the full REST payload (including `upload_url` and asset digests).
+    """
+    try:
+        completed = subprocess.run(
+            ["gh", "release", "view", tag, "--repo", repo, "--json", "databaseId,isDraft"],
+            capture_output=True, text=True, check=False,
+        )
+    except FileNotFoundError:
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        viewed = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return None
+    database_id = viewed.get("databaseId")
+    if not viewed.get("isDraft") or not isinstance(database_id, int):
+        return None
+    record = api(f"repos/{repo}/releases/{database_id}", missing_ok=True)
+    if record is not None and record.get("draft"):
+        return record
+    return None
+
+
 def draft_release(repo: str, tag: str) -> dict | None:
     """The unpublished draft for `tag`, if one exists."""
     for item in api(f"repos/{repo}/releases?per_page=100") or []:
         if item.get("tag_name") == tag and item.get("draft"):
             return item
-    return None
+    return draft_release_via_gh(repo, tag)
 
 
 def release_record(repo: str, tag: str, attempts: int = 20, interval: float = 0.5) -> dict:
@@ -367,9 +397,7 @@ def download_assets(repo: str, tag: str, directory: Path, names: set[str] | None
     `gh release download` moves the same bytes at a fraction of the speed on this
     route, and the metadata-only verification path should not pay for it at all.
     """
-    remote = remote_release(repo, tag)
-    if remote is None:
-        raise ValueError("release is missing")
+    remote = release_record(repo, tag)
     for item in remote["assets"]:
         if names is not None and item["name"] not in names:
             continue

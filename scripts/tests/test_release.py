@@ -350,6 +350,33 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(verify.call_args.kwargs["digests"],
                              {name: "a" * 64 for name in release.MACOS_ASSETS})
 
+    def test_draft_release_falls_back_to_gh_view_when_rest_list_omits_draft(self):
+        draft_record = {
+            "id": 466666796,
+            "tag_name": "v0.9.1",
+            "draft": True,
+            "upload_url": self.upload_url,
+        }
+        completed = release.subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=json.dumps({"databaseId": 466666796, "isDraft": True}), stderr=""
+        )
+        with patch.object(release, "api", side_effect=[[], draft_record]) as api_mock, \
+                patch.object(release.subprocess, "run", return_value=completed) as run_mock:
+            found = release.draft_release("owner/repo", "v0.9.1")
+            self.assertEqual(found, draft_record)
+            self.assertEqual(api_mock.call_args_list[0].args[0], "repos/owner/repo/releases?per_page=100")
+            self.assertEqual(api_mock.call_args_list[1].args[0], "repos/owner/repo/releases/466666796")
+            self.assertEqual(run_mock.call_args.args[0][:4], ["gh", "release", "view", "v0.9.1"])
+
+    def test_draft_release_ignores_published_release_in_gh_view_fallback(self):
+        completed = release.subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=json.dumps({"databaseId": 123, "isDraft": False}), stderr=""
+        )
+        with patch.object(release, "api", return_value=[]) as api_mock, \
+                patch.object(release.subprocess, "run", return_value=completed):
+            self.assertIsNone(release.draft_release("owner/repo", "v0.9.1"))
+            self.assertEqual(api_mock.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
