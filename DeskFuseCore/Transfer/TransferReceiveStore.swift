@@ -18,6 +18,7 @@ public struct TransferReceiveStatus: Sendable {
     public let totalChunks: Int
     public let lastFailure: String?
     public let materialized: Bool
+    public let savedToDownloads: Bool
     public let protectedReferences: Int
 }
 /// Durable, flat private staging for an explicitly admitted immutable manifest.
@@ -234,6 +235,17 @@ public actor TransferReceiveStore {
         }
     }
 
+    public func saveToDownloads(transferID: UUID, source: DeviceID, manifestHash: Data, directory: URL) throws -> TransferReceiveStatus {
+        let job = try authorized(transferID, source: source, hash: manifestHash)
+        if !job.savedToDownloads {
+            let target = try TransferDeliveryTarget(directory, for: job.manifest)
+            try deliver(transferID: transferID, source: source, manifestHash: manifestHash, to: target)
+            try job.directory.atomicWrite("downloads.saved", data: Data())
+            job.savedToDownloads = true
+        }
+        return job.status
+    }
+
     /// Startup-only reconciliation after reading this app's current file marker.
     /// Persistent URLs remain protected across quit; stale markers cannot pin
     /// arbitrary tokens that were never created by materialize.
@@ -296,10 +308,26 @@ public actor TransferReceiveStore {
     /// Closing the owner preserves acknowledged blocks for a later authorized
     /// session. Explicit removal uses a tombstone so restart never loads half a
     /// deleted job. No pasteboard URLs have been published by this store.
+    public func retainForHistory(transferID: UUID, source: DeviceID, manifestHash: Data, historyID: UUID) throws {
+        let job = try authorized(transferID, source: source, hash: manifestHash)
+        guard job.status.phase == .verified else { throw TransferError.integrityFailure }
+        try job.directory.atomicWrite("history.json", data: JSONEncoder().encode(historyID))
+        job.historyID = historyID
+    }
+
+    public func historyReferences() -> [UUID: UUID] { jobs.compactMapValues(\.historyID) }
+
+    public func removeExpiredHistory(transferID: UUID, historyID: UUID) throws {
+        guard let job = jobs[transferID], job.historyID == historyID, job.protections.isEmpty else { return }
+        job.historyID = nil
+        do { try remove(transferID, allowMaterialized: true) }
+        catch { job.historyID = historyID; throw error }
+    }
+
     public func remove(_ transferID: UUID, binding: (source: DeviceID, manifestHash: Data)? = nil, allowMaterialized: Bool = false) throws {
         try live(); guard let job = jobs[transferID] else { throw TransferError.missingTransfer }
         if let binding { try job.authorize(source: binding.source, hash: binding.manifestHash) }
-        guard job.protections.isEmpty, !job.materialized || allowMaterialized else { throw TransferError.inUse }
+        guard job.historyID == nil, job.protections.isEmpty, !job.materialized || allowMaterialized else { throw TransferError.inUse }
         let tombstone = ".\(transferID).deleting"
         job.closeLog()
         var renamed = false
@@ -347,7 +375,7 @@ public actor TransferReceiveStore {
     }
     private static func load(manifest: TransferManifest, directory: TransferDirectory) throws -> ReceiveJob {
         let payloadNames = Set(manifest.entries.indices.filter { manifest.entries[$0].kind == .file }.map { "\($0).part" })
-        let expected = payloadNames.union(["manifest.json","chunks.log","failure.json","files","references.json", publicationStaging])
+        let expected = payloadNames.union(["manifest.json","chunks.log","failure.json","files","references.json","downloads.saved","history.json", publicationStaging])
         let existing = Set(try directory.names(limit: TransferManifest.maximumEntries + 132))
         for name in existing {
             if ownedTemporary(name, suffix: ".atomic") { try directory.removeFile(name) }
@@ -370,6 +398,10 @@ public actor TransferReceiveStore {
             }
             let job = try ReceiveJob(manifest: manifest, source: source, directory: directory, log: log)
             job.materialized = existing.contains("files")
+            job.savedToDownloads = existing.contains("downloads.saved")
+            if existing.contains("history.json") {
+                job.historyID = try JSONDecoder().decode(UUID.self, from: directory.read("history.json", maximum: 64))
+            }
             if existing.contains("references.json") {
                 let references = try JSONDecoder().decode([UUID].self, from: directory.read("references.json", maximum: 4096))
                 guard references.count <= 32, Set(references).count == references.count else { throw TransferError.integrityFailure }
@@ -489,6 +521,8 @@ private final class ReceiveJob {
     var log: FileHandle?
     var blocked = false
     var materialized = false
+    var savedToDownloads = false
+    var historyID: UUID?
     var hasLegacyParts = false
     var protections: Set<UUID> = []
     var lastFailure: String?
@@ -517,7 +551,7 @@ private final class ReceiveJob {
                               phase: blocked ? .failed : progress.values.allSatisfy(\.verified) ? .verified : .receiving,
                               receivedBytes: progress.values.reduce(0) { $0 + $1.bytes }, totalBytes: manifest.totalBytes,
                               receivedChunks: progress.values.reduce(0) { $0 + $1.received }, totalChunks: progress.values.reduce(0) { $0 + $1.count }, lastFailure: lastFailure,
-                              materialized: materialized, protectedReferences: protections.count)
+                              materialized: materialized, savedToDownloads: savedToDownloads, protectedReferences: protections.count)
     }
     func closeLog() { try? log?.close(); log = nil }
     func remember(_ error: any Error) {

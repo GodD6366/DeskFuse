@@ -964,7 +964,6 @@ def main() -> None:
             "NSLocationWhenInUseUsageDescription": "DeskFuse 需要读取当前 Wi-Fi 名称，以应用你保存的家里或公司主控规则与屏幕排布；不会收集地理位置。",
             "NSLocationUsageDescription": "读取当前 Wi-Fi 名称以记住键鼠主控与屏幕排布，不收集地理位置。",
             "NSMicrophoneUsageDescription": "仅在你允许并启动音频会话后，采集所选麦克风发送到已配对设备的虚拟麦克风。",
-            "NSAppleEventsUsageDescription": "在 Finder 粘贴其他设备复制的文件时，DeskFuse 需要读取当前文件夹的位置，才能把下载的文件保存到这里。",
             "NSBonjourServices": ["_deskfuse2._tcp"],
         }
         with (contents / "Info.plist").open("wb") as target:

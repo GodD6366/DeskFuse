@@ -315,7 +315,7 @@ final class WorkflowIntentBridge {
             throw CancellationError()
         } catch let error as ClipboardCaptureError {
             switch error {
-            case .empty, .unsupported, .sensitive, .ownPublication,
+            case .empty, .unsupported, .sensitive, .universalClipboard, .ownPublication,
                  .multipleItems, .fileTransferRequired:
                 throw WorkflowIntentError.noClipboardInput
             case .changedDuringRead:

@@ -814,7 +814,7 @@ extension DevicesModel {
     }
 
     func startCapture(deadline: UInt64, session: DevicesPeerSession, operation: Int) {
-        let capture = MacInputCapture(deadline: deadline, forwardsFn: session.inputAppleFnAvailable) { [weak self] in
+        let capture = MacInputCapture(deadline: deadline, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable) { [weak self] in
             Task { @MainActor in self?.drainInputCapture() }
         }
         inputCapture?.stop()
@@ -1078,7 +1078,7 @@ extension DevicesModel {
         let pointer = MacPointerMonitor()
         boundaryMonitor = Task { [weak self] in
             defer { pointer.stop() }
-            for await location in pointer.locations {
+            for await sample in pointer.samples {
                 guard let self else { return }
                 guard self.screenCrossing, !Task.isCancelled else { return }
                 let permissions = MacInputEnvironment.cached()
@@ -1093,8 +1093,13 @@ extension DevicesModel {
                     self.boundaryPoint = nil; continue
                 }
                 guard let local = self.inputLocalDisplays.first(where: { $0.id == self.inputLocalDisplayID }) else { continue }
-                let current = InputAnchor(x: location.x, y: location.y)
-                let previous = self.boundaryPoint
+                let current = InputAnchor(x: sample.location.x, y: sample.location.y)
+                let previous = ScreenLayout.effectivePreviousAnchor(
+                    previous: self.boundaryPoint,
+                    current: current,
+                    deltaX: sample.deltaX,
+                    deltaY: sample.deltaY
+                )
                 self.boundaryPoint = current
                 if let layout = self.routingLayout {
                     guard let previous, let localDisplay = layout.localDisplay(containing: current),
@@ -1128,6 +1133,10 @@ extension DevicesModel {
                 self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
                 await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id)
             }
+            guard let self, self.screenCrossing, !self.stopping, !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard self.screenCrossing, !self.stopping, !Task.isCancelled else { return }
+            self.startBoundaryMonitor()
         }
     }
 

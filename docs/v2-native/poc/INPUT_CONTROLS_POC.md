@@ -8,7 +8,7 @@ Phase 0A。设备窗口已连接真实InputController/Target和显式MacInputCap
 
 “开始控制对端”先检查本机辅助功能/输入监控，不自动弹TCC提示；发送显式Request并等待Target实际线程Grant。随后Source Enter、创建独立deadline的capture tap，事件经有界batch进入Source累计Motion/可靠Transition。原生窗口提供两个系统设置入口；权限不足、按键未释放、安全输入、对端拒绝、连接失败各有可操作中文反馈，底部诊断/反馈保持可达。
 
-Ctrl+Option+Command+Esc或“返回本机”先同步停止本地捕获，再等远端线程释放的Revoked。请求中取消直接关main；不会开始未知状态的输入。关设备窗口继续持有已active的main/控制，紧急返回仍由capture侧处理。断连/unpair/退出同步停capture/source/target，再await tap线程/Target执行线程；之后才关历史库或改信任。
+“返回本机”先同步停止本地捕获，再等远端线程释放的Revoked。请求中取消直接关main；不会开始未知状态的输入。关设备窗口继续持有已active的main/控制，键盘组合不触发交还。断连/unpair/退出同步停capture/source/target，再await tap线程/Target执行线程；之后才关历史库或改信任。
 
 本机显示列表/geometry变化每250ms检测后停止并断main，提示确认布局后重连；不会带旧generation偷偷继续拖动。当前显示器选择在连接期间禁用，变更需断开选择后重连。接收权限每批sink preflight并有250ms后台补充检查；权限丢失时释放可能被系统拒绝，仍按Target失败回报，不声称物理键已释放。
 

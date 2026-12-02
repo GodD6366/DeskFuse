@@ -472,6 +472,18 @@ struct MicrophonePageView: View {
             )
         }
 
+        if phase == .negotiating {
+            return StageStatus(
+                visual: .negotiating,
+                coreLabel: "连接中",
+                title: "正在连接麦克风",
+                detail: nil,
+                tone: .accent,
+                leftBroken: false,
+                rightBroken: false
+            )
+        }
+
         if let error = snapshot?.error ?? session?.audioError {
             return StageStatus(
                 visual: .warning,
@@ -496,7 +508,7 @@ struct MicrophonePageView: View {
             )
         }
 
-        if phase == .negotiating || (side == .receiver && model.microphoneInUse) {
+        if side == .receiver && model.microphoneInUse {
             return StageStatus(
                 visual: .negotiating,
                 coreLabel: "连接中",

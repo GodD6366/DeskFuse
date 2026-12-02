@@ -1,8 +1,25 @@
+import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
-public enum MacInputError: String, Error { case permissionDenied, secureInput, unsupportedKey, invalidButton, eventCreation, invalidCoordinates, batchTooLarge, unsupportedProbeEvent }
+struct MacAuxiliaryKey {
+    static let type = CGEventType(rawValue: UInt32(NSEvent.EventType.systemDefined.rawValue))!
+    static func decode(_ event: CGEvent) -> MacCaptureReducer.Event? {
+        guard event.type == type, let native = NSEvent(cgEvent: event), native.subtype.rawValue == 8 else { return nil }
+        let state = (native.data1 >> 8) & 255
+        guard state == 10 || state == 11 else { return nil }
+        return .auxiliary(UInt16(truncatingIfNeeded: native.data1 >> 16), down: state == 10, repeating: native.data1 & 1 != 0)
+    }
+    static func event(_ key: UInt16, down: Bool, repeating: Bool) -> CGEvent? {
+        let state = down ? 10 : 11
+        let data = Int(key) << 16 | state << 8 | (repeating ? 1 : 0)
+        return NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                  windowNumber: 0, context: nil, subtype: 8, data1: data, data2: -1)?.cgEvent
+    }
+}
+
+public enum MacInputError: String, Error { case permissionDenied, secureInput, unsupportedKey, invalidButton, eventCreation, invalidCoordinates, batchTooLarge, unsupportedProbeEvent, capsDeliveryFailed }
 
 public enum MacInputDestination: Sendable {
     case hid
@@ -97,7 +114,7 @@ public final class MacInputEventBuilder {
         source.userData = Self.syntheticMarker
         if let combined = CGEventSource(stateID: .combinedSessionState) { source.keyboardType = combined.keyboardType }
         self.source = source; self.bounds = bounds
-        capsLockOn = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        capsLockOn = MacCapsLockState.currentLatch
         doubleClickInterval = Self.systemDoubleClickInterval()
         location = CGPoint(x: min(max(initialLocation.x, bounds.minX), bounds.maxX - 1), y: min(max(initialLocation.y, bounds.minY), bounds.maxY - 1))
     }
@@ -254,6 +271,12 @@ public final class MacInputEventBuilder {
                 if down { controls.insert(control) } else { controls.remove(control) }
                 switch control {
                 case let .key(page, usage):
+                    if page == InputControl.macAuxPage, usage <= 23 {
+                        let event = MacAuxiliaryKey.event(usage, down: down, repeating: repeating)
+                        event?.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)
+                        try append(event, mutation: semantic, extraFlags: CGEventFlags(rawValue: down ? 0xA00 : 0xB00))
+                        continue
+                    }
                     let key = try MacHIDKeyMap.virtualKey(page: page, usage: usage)
                     let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
                     if control.isModifier { event?.type = .flagsChanged }
@@ -307,7 +330,7 @@ public final class MacInputEventBuilder {
         // Re-read the target's latch at an owner boundary. A local Caps Lock
         // change outside the remote stream must not leave every later key event
         // with the old alphaShift flag.
-        capsLockOn = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        capsLockOn = MacCapsLockState.currentLatch
     }
     func resetForEmergency(held: Set<InputControl>) {
         fenceMotion()
@@ -377,7 +400,7 @@ public final class MacCGEventSink: InputBatchSink {
         let events = try builder.prepare(injections)
         for prepared in events {
             if case let .press(control) = prepared.mutation { submittedHeld.insert(control) }
-            post(prepared)
+            try post(prepared)
             if case let .release(control) = prepared.mutation { submittedHeld.remove(control) }
         }
     }
@@ -394,16 +417,24 @@ public final class MacCGEventSink: InputBatchSink {
                 // Try releases even after preflight denial; posting can still be
                 // denied by the OS. Keep/report uncertainty for that condition.
                 let authorized = MacInputEnvironment.current().canPost
-                for event in events { post(event) }
+                for event in events { try post(event) }
                 if authorized { submittedHeld.remove(control) } else { failures += 1 }
             } catch { failures += 1 }
         }
         return failures == 0 ? nil : "OS release submission uncertain for \(failures) controls"
     }
     public func fenceMotion() { builder.fenceMotion() }
-    private func post(_ prepared: MacPreparedEvent) {
-        if case .hid = destination, let latched = prepared.capsLockState {
-            MacCapsLockState.set(latched)
+    private func post(_ prepared: MacPreparedEvent) throws {
+        if case .hid = destination {
+            if let latched = prepared.capsLockState, !MacCapsLockState.set(latched) { throw MacInputError.capsDeliveryFailed }
+            let specialty = InputControl.key(page: InputControl.macAuxPage, usage: 4)
+            switch prepared.mutation {
+            case .press(specialty), .release(specialty):
+                guard MacCapsLockState.postPhysicalEdge(down: prepared.mutation == .press(specialty)) else { throw MacInputError.capsDeliveryFailed }
+                return
+            case .keyRepeat(specialty): return
+            default: break
+            }
         }
         let event = prepared.event
         switch destination {

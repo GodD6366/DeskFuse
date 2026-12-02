@@ -474,4 +474,93 @@ struct NativeMainNodeTests {
         #expect(client2.isActive && server2.isActive)
     }
 
+    @Test(arguments: [NativeTransport.quic, .tcp])
+    func inputLeaseTakesPriorityOverClipboardAndTransferOnControlStream(transport: NativeTransport) async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        try fixture.trust(); try fixture.trust(firstSide: false)
+
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .input, .clipboard, .bulk, .transfer])
+        let server = try await NativeMainNode.open(
+            identity: fixture.second, peer: fixture.first.deviceID,
+            directory: fixture.secondDirectory, options: options,
+            transport: transport, tcpFallback: false
+        )
+        let client = try await NativeMainNode.open(
+            identity: fixture.first, peer: fixture.second.deviceID,
+            directory: fixture.firstDirectory, options: options,
+            transport: transport, tcpFallback: false
+        )
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await fixture.wait { client.isActive && server.isActive }
+
+        var receivedLeases: [InputLeaseWireMessage] = []
+        var receivedTransfers: [TransferControlMessage] = []
+        server.onInputLease = { receivedLeases.append($0) }
+        server.onTransfer = { receivedTransfers.append($0) }
+
+        // Flood the normal control queue up to its 16-message capacity with transfer offers.
+        for index in 0 ..< 16 {
+            let entry = try TransferEntry(
+                path: "file-\(index).bin",
+                kind: .file,
+                byteCount: 1024,
+                sha256: Data(repeating: UInt8(index + 1), count: 32)
+            )
+            let manifest = try TransferManifest(transferID: UUID(), entries: [entry])
+            try? await client.sendTransfer(.offer(manifest))
+        }
+
+        // Priority InputLease must still be accepted and delivered without hitting normal queue backpressure.
+        let requestID = UUID()
+        try await client.sendInputLease(.request(requestID: requestID, displayID: "display-1", topologyGeneration: 1, ttl: 500))
+        try await fixture.wait {
+            receivedLeases.contains { if case let .request(id, _, _, _) = $0 { return id == requestID }; return false }
+        }
+        #expect(client.isActive && server.isActive)
+        _ = receivedTransfers
+    }
+
+    @Test(arguments: [NativeTransport.quic, .tcp])
+    func clipboardAndTransferHandlerFailureDoesNotTearDownMainOrInput(transport: NativeTransport) async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        try fixture.trust(); try fixture.trust(firstSide: false)
+
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .input, .clipboard, .bulk, .transfer])
+        let server = try await NativeMainNode.open(
+            identity: fixture.second, peer: fixture.first.deviceID,
+            directory: fixture.secondDirectory, options: options,
+            transport: transport, tcpFallback: false
+        )
+        let client = try await NativeMainNode.open(
+            identity: fixture.first, peer: fixture.second.deviceID,
+            directory: fixture.firstDirectory, options: options,
+            transport: transport, tcpFallback: false
+        )
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await fixture.wait { client.isActive && server.isActive }
+
+        server.onClipboard = { _ in throw ClipboardWireError.notAllowed }
+        server.onTransfer = { _ in throw TransferError.bindingMismatch }
+
+        let snapshot = try LocalClipboardSnapshot(source: fixture.first.deviceID, bytes: ["public.utf8-plain-text": Data("test".utf8)])
+        try await client.sendClipboard(.offer(snapshot.offer))
+        let entry = try TransferEntry(path: "bad.bin", kind: .file, byteCount: 4, sha256: Data(repeating: 2, count: 32))
+        let manifest = try TransferManifest(transferID: UUID(), entries: [entry])
+        try await client.sendTransfer(.offer(manifest))
+
+        // Give the peer time to process both failing optional handlers, then verify input still works.
+        var receivedLease: InputLeaseWireMessage?
+        server.onInputLease = { receivedLease = $0 }
+        let requestID = UUID()
+        try await client.sendInputLease(.request(requestID: requestID, displayID: "display-1", topologyGeneration: 1, ttl: 500))
+        try await fixture.wait { receivedLease != nil }
+        #expect(client.isActive && server.isActive)
+    }
+
 }

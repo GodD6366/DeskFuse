@@ -89,6 +89,10 @@ public final class NativeInputController {
         do {
             try await main.sendInputLease(message) { self.phase == .requesting && self.requestID == id && self.clock() < self.deadline }
         } catch {
+            if let protocolError = error as? ControlProtocolError, protocolError == .backpressure {
+                if requestID == id { expire() }
+                throw InputControllerError.expired
+            }
             if expiredRequests.contains(id) { throw InputControllerError.expired }
             if requestID == id, clock() >= deadline { expire(); throw InputControllerError.expired }
             if !isStopped { fail(error) }

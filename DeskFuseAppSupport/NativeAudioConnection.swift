@@ -115,6 +115,7 @@ public final class NativeAudioConnection {
     private var captureAllowed = false
     private var receivingAllowed = false
     private var muted = false
+    private static let mediaClosedErrorMessage = "音频通道已关闭，可重新发起音频；主连接仍保留。"
     private var lastError: String?
     private var lastMediaClosedSessions: Set<AudioSessionID> = []
     private var captureLevel: Float = 0
@@ -179,10 +180,13 @@ public final class NativeAudioConnection {
         main.onAudioControl = { [weak self] message in self?.enqueue(message) }
         main.onAudioPacket = { [weak self] bytes, time in self?.receiveMedia(bytes, arrival: time) }
         main.onAudioMediaClosed = { [weak self] _ in
-            guard let self else { return }
-            self.lastMediaClosedSessions = Set(self.runs.values.map(\.request.mediaSessionID))
+            guard let self, !self.runs.isEmpty else { return }
+            if self.lastMediaClosedSessions.count >= 16 {
+                self.lastMediaClosedSessions.removeAll()
+            }
+            self.lastMediaClosedSessions.formUnion(self.runs.values.map(\.request.mediaSessionID))
             self.stopAll(reason: .transportLost)
-            self.lastError = "音频通道已关闭，可重新发起音频；主连接仍保留。"
+            self.lastError = Self.mediaClosedErrorMessage
             self.changed()
         }
         let observer = NativeAudioEnvironmentObserver { [weak self] _ in
@@ -352,6 +356,8 @@ public final class NativeAudioConnection {
                 try requirePermission(direction)
                 guard runs[direction] == nil else { throw NativeAudioConnectionError.busy }
                 runs[direction] = Run(request: request, locallyRequested: false, startedAt: now())
+                lastError = nil
+                changed()
                 try await prepare(direction, request: request)
                 let response = try AudioControlMessage.accepting(request)
                 remember(request, response: response)
@@ -399,9 +405,12 @@ public final class NativeAudioConnection {
                     lastError = remoteError
                 }
             }
-            if !matched, lastMediaClosedSessions.remove(message.mediaSessionID) != nil,
-               let remoteError = Self.remoteStopError(for: message.reason) {
-                lastError = remoteError
+            if !matched, lastMediaClosedSessions.remove(message.mediaSessionID) != nil {
+                if let remoteError = Self.remoteStopError(for: message.reason) {
+                    lastError = remoteError
+                } else if lastError == Self.mediaClosedErrorMessage {
+                    lastError = nil
+                }
             }
         case .duplicateState: break
         case .expiredResponse: throw NativeAudioConnectionError.timeout
@@ -558,7 +567,7 @@ public final class NativeAudioConnection {
         environment?.stop(); environment = nil
         timer?.cancel(); timer = nil
         controlWorker?.cancel(); mediaWorker?.cancel()
-        controlQueue.removeAll(); mediaQueue.removeAll(); responses.removeAll(); tracker.reset()
+        controlQueue.removeAll(); mediaQueue.removeAll(); responses.removeAll(); lastMediaClosedSessions.removeAll(); tracker.reset()
         main.onAudioControl = { _ in }; main.onAudioPacket = { _, _ in }; main.onAudioMediaClosed = { _ in }
         if let closeToken { main.removeCloseObserver(closeToken) }; closeToken = nil
         let pipeline = self.pipeline

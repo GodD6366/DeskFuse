@@ -40,6 +40,7 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     /// Lets a peer request fresh display wallpaper thumbnails on demand (e.g. when opening InputPage).
     public static let wallpaperPull = Self(rawValue: 131072)
     public static let inputAppleFn = Self(rawValue: 262144)
+    public static let inputMacAux = Self(rawValue: 1048576)
     /// Exchanges controller role presence, Wi-Fi scene SSID, and handover selections.
     public static let inputEnvironment = Self(rawValue: 524288)
 }

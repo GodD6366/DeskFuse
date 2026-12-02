@@ -43,6 +43,7 @@ public final class NativeControlPeer {
     public var clipboardFilesAvailable: Bool { isActive && session?.negotiated.contains([.clipboard, .clipboardFiles, .transfer, .bulk]) == true }
     public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public var inputAppleFnAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputAppleFn]) == true }
+    public var inputMacAuxAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputMacAux]) == true }
     public var screenLayoutSyncAvailable: Bool { isActive && session?.negotiated.contains([.input, .screenLayoutSync]) == true }
     public var wallpaperPullAvailable: Bool { isActive && session?.negotiated.contains([.input, .screenLayoutSync, .wallpaperPull]) == true }
     public var inputEnvironmentAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputEnvironment]) == true }
@@ -106,6 +107,8 @@ public final class NativeControlPeer {
     private var inputReceivedCount = 0
     private var pending: [Pending] = []
     private var pendingBytes = 0
+    private var priorityPending: [Pending] = []
+    private var priorityPendingBytes = 0
     private var audioID: UInt32?
     private var audioOpenedNanos: UInt64?
     private var audioArmedNanos: UInt64?
@@ -296,7 +299,13 @@ public final class NativeControlPeer {
     }
     public func sendInputLease(_ message: InputLeaseWireMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
-        try enqueue(session.inputLease(message))
+        let packet = try session.inputLease(message)
+        switch message {
+        case .displayWallpaper, .layoutSync:
+            try enqueue(packet)
+        default:
+            try enqueuePriority(packet)
+        }
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
     public func sendInput(_ packet: InputWirePacket) throws {
@@ -328,8 +337,16 @@ public final class NativeControlPeer {
             try validateOutboundAudioStop(message)
         }
         try enqueue(session.audio(message))
-        commitSentAudioControl(message, nowNanos: now)
-        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+        if message.kind == .stop {
+            let closeReason = commitSentAudioStopBeforePump(message)
+            do { try pump() } catch { close(reason: String(describing: error)); throw error }
+            if let closeReason, audioSend == nil, audioReceive == nil {
+                closeAudioChannel(reason: String(describing: closeReason), notify: false)
+            }
+        } else {
+            commitSentAudioControl(message, nowNanos: now)
+            do { try pump() } catch { close(reason: String(describing: error)); throw error }
+        }
     }
 
     /// Arms exactly one direction. Both the local grant and the authenticated
@@ -404,6 +421,10 @@ public final class NativeControlPeer {
     /// Stops one direction without touching Control or Input. The shared audio
     /// channel closes only after both directions are disarmed.
     public func disarmAudio(direction: AudioDirection, reason: AudioClosureReason = .manualStop) {
+        disarmAudio(direction: direction, reason: reason, closeChannelIfIdle: true)
+    }
+
+    private func disarmAudio(direction: AudioDirection, reason: AudioClosureReason, closeChannelIfIdle: Bool) {
         switch direction {
         case .capture:
             audioSend = nil
@@ -416,7 +437,7 @@ public final class NativeControlPeer {
         audioStatus.receiveArmed = audioReceive != nil
         audioStatus.queuedPackets = audioQueue.count
         audioStatus.queuedBytes = audioQueueBytes
-        if audioSend == nil, audioReceive == nil {
+        if closeChannelIfIdle, audioSend == nil, audioReceive == nil {
             closeAudioChannel(reason: String(describing: reason), notify: false)
         }
     }
@@ -458,10 +479,12 @@ public final class NativeControlPeer {
         decoder.close(); inputDecoder.close(); motionDecoder.close()
         inputPending.removeAll(); motionPending.removeAll(); inputPendingBytes = 0
         pending.removeAll()
+        priorityPending.removeAll()
         dataStreamIDs.removeAll()
         retiredDataStreamIDs.removeAll()
         retiredDataOrder.removeAll()
         pendingBytes = 0
+        priorityPendingBytes = 0
         audioID = nil
         audioOpenedNanos = nil
         audioArmedNanos = nil
@@ -601,7 +624,7 @@ public final class NativeControlPeer {
         }
     }
     private func apply(_ effects: ControlEffects) throws {
-        for message in effects.outbound { try enqueue(message) }
+        for message in effects.outbound { try enqueuePriority(message) }
         try pump()
         if effects.activated { try onActive() }
         if let bytes = effects.delivered { deliveredMessages += 1; try onDeliveryProbe(bytes) }
@@ -652,7 +675,15 @@ public final class NativeControlPeer {
         guard pending.count < 16, pendingBytes + packet.count <= Self.outboundLimit else { throw ControlProtocolError.backpressure }
         pending.append(Pending(bytes: packet))
         pendingBytes += packet.count
-        peakOutboundBytes = max(peakOutboundBytes, pendingBytes)
+        peakOutboundBytes = max(peakOutboundBytes, pendingBytes + priorityPendingBytes)
+    }
+
+    private func enqueuePriority(_ message: ControlMessage) throws {
+        let packet = try message.framed(maximum: session?.sendMaximum ?? ControlMessage.minimumReceiveMaximum)
+        guard priorityPending.count < 32, priorityPendingBytes + packet.count <= Self.outboundLimit else { throw ControlProtocolError.backpressure }
+        priorityPending.append(Pending(bytes: packet))
+        priorityPendingBytes += packet.count
+        peakOutboundBytes = max(peakOutboundBytes, pendingBytes + priorityPendingBytes)
     }
     private var actualAudioTransport: AudioTransportKind { .tcp }
 
@@ -901,6 +932,20 @@ public final class NativeControlPeer {
               usage.transport == message.transport else {
             throw AudioControlError.malformedState
         }
+    }
+
+    private func commitSentAudioStopBeforePump(_ message: AudioControlMessage) -> AudioClosureReason? {
+        guard let usage = audioMediaUsage[message.mediaSessionID],
+              usage.requestID == message.requestID,
+              usage.sessionDirection == message.direction,
+              usage.endpoint == message.endpoint,
+              usage.transport == message.transport else { return nil }
+        clearAudioApproval(mediaSessionID: message.mediaSessionID, sessionDirection: message.direction)
+        audioOutboundRequests.removeValue(forKey: usage.requestID)
+        audioInboundRequests.removeValue(forKey: usage.requestID)
+        let reason = closureReason(for: message.reason)
+        disarmAudio(direction: usage.localDirection, reason: reason, closeChannelIfIdle: false)
+        return reason
     }
 
     private func commitSentAudioControl(_ message: AudioControlMessage, nowNanos: UInt64) {
@@ -1294,12 +1339,26 @@ public final class NativeControlPeer {
                 inputPendingBytes -= first.count; motionPending.removeFirst()
             }
         }
+        if let first = pending.first, first.offset > 0 {
+            let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
+            do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
+            catch TCPMuxError.backpressure { return }
+            if end == first.bytes.count { pendingBytes -= first.bytes.count; pending.removeFirst() }
+            else { pending[0].offset = end; return }
+        }
+        while let first = priorityPending.first {
+            let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
+            do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
+            catch TCPMuxError.backpressure { return }
+            if end == first.bytes.count { priorityPendingBytes -= first.bytes.count; priorityPending.removeFirst() }
+            else { priorityPending[0].offset = end; return }
+        }
         while let first = pending.first {
             let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
             do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
             catch TCPMuxError.backpressure { return }
             if end == first.bytes.count { pendingBytes -= first.bytes.count; pending.removeFirst() }
-            else { pending[0].offset = end }
+            else { pending[0].offset = end; return }
         }
     }
 }

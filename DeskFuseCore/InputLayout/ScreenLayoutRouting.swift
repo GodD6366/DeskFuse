@@ -1,6 +1,23 @@
 import Foundation
 
 extension ScreenLayout {
+    /// Synthesizes a pre-edge anchor from raw mouse delta when the OS pointer
+    /// is already clamped against a screen border so pushing outward still crosses.
+    public static func effectivePreviousAnchor(
+        previous: InputAnchor?,
+        current: InputAnchor,
+        deltaX: Double,
+        deltaY: Double
+    ) -> InputAnchor? {
+        if let previous, previous != current {
+            return previous
+        }
+        guard deltaX.isFinite, deltaY.isFinite, deltaX != 0 || deltaY != 0 else {
+            return previous
+        }
+        return InputAnchor(x: current.x - deltaX, y: current.y - deltaY)
+    }
+
     /// Decides which display owns a pointer movement.
     ///
     /// `pointerIsClamped` is true for a local CG pointer, which macOS keeps

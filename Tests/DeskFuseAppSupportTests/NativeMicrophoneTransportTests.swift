@@ -39,8 +39,60 @@ struct NativeMicrophoneTransportTests {
         #expect(receiver.snapshot.playback == .active)
         #expect(provider.snapshot.capture == .active)
         receiver.stop(.playback)
-        try await wait { provider.snapshot.capture == nil }
+        try await wait { provider.snapshot.capture == nil && provider.snapshot.error == nil }
+        #expect(provider.snapshot.error == nil)
+        #expect(receiver.snapshot.error == nil)
         #expect(client.isActive && server.isActive)
+        await receiver.close()
+        await provider.close()
+    }
+
+    @Test(arguments: [NativeTransport.quic, .tcp], [true, false])
+    func providerLocalStopLeavesReceiverCleanWithoutError(transport: NativeTransport, receiverInitiatesMain: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = try NativeIdentity.ephemeral(), second = try NativeIdentity.ephemeral()
+        let firstRoot = root.appendingPathComponent("first"), secondRoot = root.appendingPathComponent("second")
+        var firstStore = try PeerTrustStore(directory: firstRoot), secondStore = try PeerTrustStore(directory: secondRoot)
+        let context = Data(repeating: 6, count: 32)
+        try firstStore.trust(.init(deviceID: second.deviceID, pairingContextID: context, trustedAt: Date()))
+        try secondStore.trust(.init(deviceID: first.deviceID, pairingContextID: context, trustedAt: Date()))
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .audio])
+        let client = try await NativeMainNode.open(identity: first, peer: second.deviceID, directory: firstRoot,
+                                                   options: options, transport: transport)
+        let server = try await NativeMainNode.open(identity: second, peer: first.deviceID, directory: secondRoot,
+                                                   options: options, transport: transport)
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await wait { client.isActive && server.isActive }
+
+        let sink = SignalSink()
+        let receiver = try await NativeAudioConnection.open(main: receiverInitiatesMain ? client : server,
+            playbackDevice: .init(open: { _ in sink }, close: {}))
+        let provider = try await NativeAudioConnection.open(main: receiverInitiatesMain ? server : client,
+            capturePermission: { .authorized }, makeCapture: { ToneCapture(configuration: $0) })
+        receiver.setReceivingAllowed(true)
+        provider.setCaptureAllowed(true)
+
+        try await receiver.request(.playback)
+        try await wait { sink.audibleFrames >= 5 || receiver.snapshot.error != nil || provider.snapshot.error != nil }
+        #expect(sink.audibleFrames >= 5)
+        let framesBeforeStop = sink.audibleFrames
+
+        provider.stop(.capture)
+        try await wait { receiver.snapshot.playback == nil && receiver.snapshot.error == nil }
+        #expect(receiver.snapshot.error == nil)
+        #expect(provider.snapshot.error == nil)
+        #expect(client.isActive && server.isActive)
+
+        try await receiver.request(.playback)
+        try await wait { sink.audibleFrames >= framesBeforeStop + 5 || receiver.snapshot.error != nil || provider.snapshot.error != nil }
+        #expect(sink.audibleFrames >= framesBeforeStop + 5, "Receiver: \(receiver.snapshot.error ?? "none"); provider: \(provider.snapshot.error ?? "none")")
+        #expect(receiver.snapshot.error == nil)
+        #expect(provider.snapshot.error == nil)
+        #expect(client.isActive && server.isActive)
+
         await receiver.close()
         await provider.close()
     }

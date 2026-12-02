@@ -1,6 +1,8 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import IOKit
+import IOKit.hidsystem
 import Synchronization
 
 /// IOHIDSystem owns the Caps Lock latch. A Quartz `.flagsChanged` event updates
@@ -16,10 +18,19 @@ public enum MacCapsLockState {
         connection.flatMap { api in lock.withLock { _ in api.read() } }
     }
 
+    static var currentLatch: Bool {
+        isOn ?? CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+    }
+
     @discardableResult
     public static func set(_ on: Bool) -> Bool {
         guard let connection else { return false }
         return lock.withLock { _ in connection.write(on) }
+    }
+
+    static func postPhysicalEdge(down: Bool) -> Bool {
+        guard let connection else { return false }
+        return lock.withLock { _ in connection.postPhysicalEdge(down: down) }
     }
 }
 
@@ -55,4 +66,12 @@ private final class Connection: @unchecked Sendable {
     func write(_ on: Bool) -> Bool {
         setLock(connect, Self.capsLockSelector, DarwinBoolean(on)) == KERN_SUCCESS
     }
+
+    func postPhysicalEdge(down: Bool) -> Bool {
+        var data = NXEventData()
+        data.compound.subType = Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS)
+        data.compound.misc.L.0 = Int32(NX_KEYTYPE_CAPS_LOCK << 16 | (down ? NX_KEYDOWN : NX_KEYUP) << 8)
+        return IOHIDPostEvent(connect, UInt32(NX_SYSDEFINED), IOGPoint(), &data, UInt32(kNXEventDataVersion), 0, 0) == KERN_SUCCESS
+    }
+
 }

@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 import Synchronization
@@ -43,7 +44,7 @@ struct MacInputCaptureTests {
                                                 .modifier(virtualKey: 56, down: false), .key(virtualKey: 0, down: true, repeating: false),
                                                 .key(virtualKey: 0, down: true, repeating: true), .key(virtualKey: 0, down: false, repeating: false),
                                                 .modifier(virtualKey: 60, down: false), .button(0, down: true), .button(0, down: false)]
-        for event in events { let consumed = reducer.append(event, synthetic: false, emergency: false, to: buffer, now: 1); #expect(consumed) }
+        for event in events { let consumed = reducer.append(event, synthetic: false, to: buffer, now: 1); #expect(consumed) }
         #expect(buffer.drain().events == [.semantic(.press(.key(page: 7, usage: 225))), .semantic(.press(.key(page: 7, usage: 229))),
                                          .semantic(.release(.key(page: 7, usage: 225))), .semantic(.press(.key(page: 7, usage: 4))),
                                          .semantic(.keyRepeat(.key(page: 7, usage: 4))), .semantic(.release(.key(page: 7, usage: 4))),
@@ -58,7 +59,7 @@ struct MacInputCaptureTests {
             .modifier(virtualKey: 63, down: false),
         ]
         for event in events {
-            let consumed = reducer.append(event, synthetic: false, emergency: false, to: buffer, now: 1)
+            let consumed = reducer.append(event, synthetic: false, to: buffer, now: 1)
             #expect(consumed)
         }
         let letter = InputControl.key(page: 7, usage: 4)
@@ -68,26 +69,53 @@ struct MacInputCaptureTests {
         #expect(batch.events == expected)
         #expect(batch.stopped == nil)
     }
-    @Test func syntheticInputPassesThroughAndEmergencyStopsWithoutQueueingChord() {
+    @Test func syntheticInputPassesThroughAndEscapeStaysRemote() {
         let buffer = MacCaptureBuffer(deadline: 1_000) { }
         var reducer = MacCaptureReducer()
-        let consumed1 = reducer.append(.key(virtualKey: 0, down: true, repeating: false), synthetic: true, emergency: false, to: buffer, now: 1)
+        let consumed1 = reducer.append(.key(virtualKey: 0, down: true, repeating: false), synthetic: true, to: buffer, now: 1)
         #expect(!consumed1)
         #expect(buffer.drain().events.isEmpty && buffer.isActive)
-        let emergencyConsumed = reducer.append(.key(virtualKey: 53, down: true, repeating: false), synthetic: false, emergency: true, to: buffer, now: 2)
-        #expect(emergencyConsumed)
-        let batch = buffer.drain()
-        #expect(batch.events.isEmpty && batch.stopped == .emergency)
-        let consumed2 = reducer.append(.motion(.init(dx: 1)), synthetic: false, emergency: false, to: buffer, now: 3)
-        #expect(!consumed2)
+        let escape = reducer.append(.key(virtualKey: 53, down: true, repeating: false), synthetic: false, to: buffer, now: 2)
+        #expect(escape && buffer.isActive)
+        #expect(buffer.drain().events == [.semantic(.press(.key(page: 7, usage: 41)))])
     }
-    @Test func unsupportedOrInconsistentPhysicalEventsFailOpenLocallyAndClearRemoteQueue() {
-        for event: MacCaptureReducer.Event in [.key(virtualKey: 65535, down: true, repeating: false), .key(virtualKey: 0, down: false, repeating: false),
-                                               .key(virtualKey: 0, down: true, repeating: true), .button(32, down: true), .motion(.init(dx: .nan))] {
+    @Test func unusualKeyboardEdgesStayCaptured() {
+        let buffer = MacCaptureBuffer(deadline: 1_000) { }
+        var reducer = MacCaptureReducer()
+        for event: MacCaptureReducer.Event in [.key(virtualKey: 65535, down: true, repeating: false), .key(virtualKey: 0, down: false, repeating: false), .modifier(virtualKey: 0, down: true), .key(virtualKey: 0, down: true, repeating: true)] {
+            let consumed = reducer.append(event, synthetic: false, to: buffer, now: 1)
+            #expect(consumed && buffer.isActive)
+        }
+    }
+    @Test(arguments: [UInt16(2), 3, 0, 1, 16], [true, false]) func systemKeysRetainControl(key: UInt16, supported: Bool) throws {
+        let buffer = MacCaptureBuffer(deadline: 100) { }
+        var reducer = MacCaptureReducer(forwardsAux: supported)
+        for (down, repeating) in [(true, false), (true, true), (false, false)] {
+            let event = try #require(MacAuxiliaryKey.event(key, down: down, repeating: repeating))
+            let physical = try #require(MacAuxiliaryKey.decode(event))
+            let consumed = reducer.append(physical, synthetic: false, to: buffer, now: 1)
+            #expect(consumed && buffer.isActive)
+        }
+        let control = InputControl.key(page: InputControl.macAuxPage, usage: key)
+        let expected: [CapturedInput] = supported ? [.semantic(.press(control)), .semantic(.keyRepeat(control)), .semantic(.release(control))] : []
+        #expect(buffer.drain().events == expected)
+        let builder = try MacInputEventBuilder(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), initialLocation: .zero)
+        for case let .semantic(action) in expected {
+            let prepared = try #require(builder.prepare([.semantic(action)]).first)
+            #expect(prepared.mutation == action)
+            #expect(prepared.event.getIntegerValueField(.eventSourceUserData) == MacSyntheticInput.marker)
+            guard case let .auxiliary(code, down, repeating) = MacAuxiliaryKey.decode(prepared.event) else {
+                Issue.record("Target injection did not generate a system key"); return
+            }
+            #expect(code == key && down == (action != .release(control)) && repeating == (action == .keyRepeat(control)))
+        }
+    }
+    @Test func invalidPointerInputStopsCapture() {
+        for event: MacCaptureReducer.Event in [.button(32, down: true), .motion(.init(dx: .nan))] {
             let buffer = MacCaptureBuffer(deadline: 1_000) { }
             var reducer = MacCaptureReducer()
             _ = buffer.append(.motion(.init(dx: 1)), now: 1)
-            let consumed3 = reducer.append(event, synthetic: false, emergency: false, to: buffer, now: 2)
+            let consumed3 = reducer.append(event, synthetic: false, to: buffer, now: 2)
             #expect(!consumed3)
             let batch = buffer.drain()
             #expect(batch.events.isEmpty && batch.stopped == .unsupported)
@@ -102,7 +130,7 @@ struct MacInputCaptureTests {
     @Test func capsTracksTheRealLatchAndRestoresEveryPhysicalPress() {
         let caps = InputControl.key(page: 7, usage: MacHIDKeyMap.capsLockUsage)
         let press = CapturedInput.semantic(.press(caps)), release = CapturedInput.semantic(.release(caps))
-        let initial = CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
+        let initial = MacCapsLockState.currentLatch
         let flipped = !initial
 
         // HID tap: the event reports the would-be latch, the real latch must not
@@ -112,15 +140,15 @@ struct MacInputCaptureTests {
         var live = initial
         let restore: (Bool) -> Bool = { live = $0; return true }
         let current: () -> Bool? = { live }
-        let down1 = hid.append(.capsLock(down: true, on: flipped), synthetic: false, emergency: false,
+        let down1 = hid.append(.capsLock(down: true, on: flipped), synthetic: false,
                                restoreLocalCaps: restore, currentLocalCaps: current, to: hidBuffer, now: 1)
-        let up1 = hid.append(.capsLock(down: false, on: flipped), synthetic: false, emergency: false,
+        let up1 = hid.append(.capsLock(down: false, on: flipped), synthetic: false,
                              restoreLocalCaps: restore, currentLocalCaps: current, to: hidBuffer, now: 2)
-        let down2 = hid.append(.capsLock(down: true, on: flipped), synthetic: false, emergency: false,
+        let down2 = hid.append(.capsLock(down: true, on: flipped), synthetic: false,
                                restoreLocalCaps: restore, currentLocalCaps: current, to: hidBuffer, now: 3)
-        let dup = hid.append(.capsLock(down: true, on: flipped), synthetic: false, emergency: false,
+        let dup = hid.append(.capsLock(down: true, on: flipped), synthetic: false,
                              restoreLocalCaps: restore, currentLocalCaps: current, to: hidBuffer, now: 4)
-        let up2 = hid.append(.capsLock(down: false, on: flipped), synthetic: false, emergency: false,
+        let up2 = hid.append(.capsLock(down: false, on: flipped), synthetic: false,
                              restoreLocalCaps: restore, currentLocalCaps: current, to: hidBuffer, now: 5)
         #expect(down1 && up1 && down2 && dup && up2)
         #expect(live == initial)
@@ -129,13 +157,14 @@ struct MacInputCaptureTests {
         // An input-source-only Caps press reports the real latch and must not
         // toggle Caps Lock on the peer.
         let imeBuffer = MacCaptureBuffer(deadline: 1_000) { }
-        var ime = MacCaptureReducer()
-        let imeDown = ime.append(.capsLock(down: true, on: initial), synthetic: false, emergency: false,
+        var ime = MacCaptureReducer(forwardsAux: true)
+        let imeDown = ime.append(.capsLock(down: true, on: initial), synthetic: false,
                                  restoreLocalCaps: restore, currentLocalCaps: current, to: imeBuffer, now: 6)
-        let imeUp = ime.append(.capsLock(down: false, on: initial), synthetic: false, emergency: false,
+        let imeUp = ime.append(.capsLock(down: false, on: initial), synthetic: false,
                                restoreLocalCaps: restore, currentLocalCaps: current, to: imeBuffer, now: 7)
         #expect(imeDown && imeUp)
-        #expect(imeBuffer.drain().events.isEmpty)
+        let specialty = InputControl.key(page: InputControl.macAuxPage, usage: 4)
+        #expect(imeBuffer.drain().events == [.semantic(.press(specialty)), .semantic(.release(specialty))])
 
         // A failed restore leaves the real latch flipped; the next physical
         // press must still be forwarded instead of being mistaken for an IME
@@ -145,15 +174,69 @@ struct MacInputCaptureTests {
         var failedLive = initial
         let failRestore: (Bool) -> Bool = { _ in failedLive = flipped; return false }
         let failCurrent: () -> Bool? = { failedLive }
-        let failDown1 = failed.append(.capsLock(down: true, on: flipped), synthetic: false, emergency: false,
+        let failDown1 = failed.append(.capsLock(down: true, on: flipped), synthetic: false,
                                       restoreLocalCaps: failRestore, currentLocalCaps: failCurrent, to: failedBuffer, now: 8)
-        let failUp1 = failed.append(.capsLock(down: false, on: flipped), synthetic: false, emergency: false,
+        let failUp1 = failed.append(.capsLock(down: false, on: flipped), synthetic: false,
                                     restoreLocalCaps: failRestore, currentLocalCaps: failCurrent, to: failedBuffer, now: 9)
-        let failDown2 = failed.append(.capsLock(down: true, on: initial), synthetic: false, emergency: false,
+        let failDown2 = failed.append(.capsLock(down: true, on: initial), synthetic: false,
                                       restoreLocalCaps: restore, currentLocalCaps: failCurrent, to: failedBuffer, now: 10)
         #expect(failDown1 && failUp1 && failDown2)
         #expect(failedBuffer.drain().events == [press, release, press, release])
     }
+    @Test func capsForwardsLatchOnlyAndDelayedLatchOnceWithoutGivingBackControl() {
+        let initial = MacCapsLockState.currentLatch
+        let control = MacHIDKeyMap.capsLockControl
+        let toggle: [CapturedInput] = [.semantic(.press(control)), .semantic(.release(control))]
+        let buffer = MacCaptureBuffer(deadline: 100) { }
+        var reducer = MacCaptureReducer(forwardsAux: true)
+        for _ in 0..<2 {
+            let consumed = reducer.append(.capsLock(down: false, on: !initial), synthetic: false, to: buffer, now: 1)
+            #expect(consumed && buffer.drain().events == toggle)
+        }
+        for event in [MacCaptureReducer.Event.capsLock(down: true, on: initial), .capsLock(down: true, on: !initial),
+                      .capsLock(down: true, on: !initial), .capsLock(down: false, on: !initial)] {
+            let consumed = reducer.append(event, synthetic: false, to: buffer, now: 2)
+            #expect(consumed && buffer.isActive)
+        }
+        let specialty = InputControl.key(page: InputControl.macAuxPage, usage: 4)
+        #expect(buffer.drain().events == [.semantic(.press(specialty))] + toggle + [.semantic(.release(specialty))])
+        for down in [true, true, false] {
+            let consumed = reducer.append(.capsLock(down: down, on: !initial), synthetic: false, to: buffer, now: 3)
+            #expect(consumed && buffer.isActive)
+        }
+        #expect(buffer.drain().events == [.semantic(.press(specialty))] + toggle + [.semantic(.release(specialty))])
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["DESKFUSE_TEST_LIVE_CAPS"] == "1"))
+    func liveCapsTogglesTargetSystemLatchAndRestoresIt() throws {
+        let initial = try #require(MacCapsLockState.isOn, "The system latch must be readable")
+        defer { _ = MacCapsLockState.set(initial) }
+        let sink = try MacCGEventSink(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), initialLocation: .zero)
+        let key = MacHIDKeyMap.capsLockControl
+        for expected in [!initial, initial] {
+            try sink.apply([.semantic(.press(key)), .semantic(.release(key))])
+            #expect(MacCapsLockState.isOn == expected)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["DESKFUSE_TEST_LIVE_CAPS_IME"] == "1"))
+    @MainActor func liveShortCapsSwitchesTargetInputSource() async throws {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        try #require(session?["CGSSessionScreenIsLocked"] as? Bool != true, "Unlock this Mac before testing the user session input source")
+        let original = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+        defer { TISSelectInputSource(original) }
+        let sink = try MacCGEventSink(bounds: CGRect(x: 0, y: 0, width: 100, height: 100), initialLocation: .zero)
+        let key = InputControl.key(page: InputControl.macAuxPage, usage: 4)
+        try sink.apply([.semantic(.press(key))])
+        try await Task.sleep(for: .milliseconds(80))
+        try sink.apply([.semantic(.release(key))])
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(50))
+            if !CFEqual(TISCopyCurrentKeyboardInputSource().takeRetainedValue(), original) { return }
+        }
+        Issue.record("Caps did not change the active macOS input source")
+    }
+
     @Test func hidFlagsChangedPostsTheModifierThatKeyStateHasNotAppliedYet() {
         // A HID tap runs before IOHIDSystem updates keyState. The event's own
         // flags are authoritative; reading keyState would drop the modifier and
@@ -173,7 +256,7 @@ struct MacInputCaptureTests {
             .modifier(virtualKey: commandKey, down: MacCaptureReducer.modifierFlagIsOn([], key: commandKey)),
         ]
         for event in events {
-            let consumed = reducer.append(event, synthetic: false, emergency: false, to: buffer, now: 1)
+            let consumed = reducer.append(event, synthetic: false, to: buffer, now: 1)
             #expect(consumed)
         }
         let command = InputControl.key(page: 7, usage: 227)
@@ -191,7 +274,7 @@ struct MacInputCaptureTests {
         let rightUp = MacCaptureReducer.Event.modifier(virtualKey: 60, down: MacCaptureReducer.modifierFlagIsOn([.maskShift], key: 60))
         let leftUp = MacCaptureReducer.Event.modifier(virtualKey: 56, down: MacCaptureReducer.modifierFlagIsOn([], key: 56))
         for event in [left, rightDown, rightUp, leftUp] {
-            let consumed = reducer.append(event, synthetic: false, emergency: false, to: buffer, now: 1)
+            let consumed = reducer.append(event, synthetic: false, to: buffer, now: 1)
             #expect(consumed)
         }
         let l = InputControl.key(page: 7, usage: 225), r = InputControl.key(page: 7, usage: 229)
@@ -203,14 +286,14 @@ struct MacInputCaptureTests {
         var reducer = MacCaptureReducer()
         let shift = InputControl.key(page: 7, usage: 225)
         let command = InputControl.key(page: 7, usage: 227)
-        _ = reducer.append(.modifier(virtualKey: 56, down: true), synthetic: false, emergency: false, to: buffer, now: 1)
-        _ = reducer.append(.modifier(virtualKey: 55, down: true), synthetic: false, emergency: false, to: buffer, now: 2)
+        _ = reducer.append(.modifier(virtualKey: 56, down: true), synthetic: false, to: buffer, now: 1)
+        _ = reducer.append(.modifier(virtualKey: 55, down: true), synthetic: false, to: buffer, now: 2)
         _ = buffer.drain()
         // Shift is still physically down; Command came up while the tap was off.
         reducer.reconcileModifiers(isDown: { $0 == 56 }, to: buffer, now: 3)
         #expect(buffer.drain().events == [.semantic(.release(command))])
         // The retained shift must still release exactly once.
-        _ = reducer.append(.modifier(virtualKey: 56, down: false), synthetic: false, emergency: false, to: buffer, now: 4)
+        _ = reducer.append(.modifier(virtualKey: 56, down: false), synthetic: false, to: buffer, now: 4)
         #expect(buffer.drain().events == [.semantic(.release(shift))])
     }
     @Test func scrollCapturePreservesContinuousPointsAndHiResDiscreteWheelTicks() throws {

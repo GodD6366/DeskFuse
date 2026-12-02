@@ -616,8 +616,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func pairingUICheck() async {
         var report: [String: Any] = ["scope": "native-pairing-main-clipboard-ui-loopback", "usedGeneralPasteboard": false,
                                      "usedV1Data": false, "keychainWritten": false, "realOutOfBandUserVerification": false]
-        let firstRuntime = AppRuntime(directory: runtime.directory.appendingPathExtension("clipboard-first"), board: NSPasteboard(name: .init("DeskFuse-clipboard-first-\(UUID())")), ephemeral: true)
-        let secondRuntime = AppRuntime(directory: runtime.directory.appendingPathExtension("clipboard-second"), board: NSPasteboard(name: .init("DeskFuse-clipboard-second-\(UUID())")), ephemeral: true)
+        let firstDirectory = runtime.directory.appendingPathExtension("clipboard-first")
+        let secondDirectory = runtime.directory.appendingPathExtension("clipboard-second")
+        let firstRuntime = AppRuntime(directory: firstDirectory, board: NSPasteboard(name: .init("DeskFuse-clipboard-first-\(UUID())")), ephemeral: true, downloadsDirectory: firstDirectory.appendingPathComponent("Downloads"))
+        let secondRuntime = AppRuntime(directory: secondDirectory, board: NSPasteboard(name: .init("DeskFuse-clipboard-second-\(UUID())")), ephemeral: true, downloadsDirectory: secondDirectory.appendingPathComponent("Downloads"))
         let first = firstRuntime.devicesModel()
         let second = secondRuntime.devicesModel()
         let earlyClose = DevicesModel(directory: runtime.directory.appendingPathExtension("pair-early-close"), ephemeral: true)
@@ -693,6 +695,20 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 throw AppActionError.sessionUnavailable
             }
             report["clipboardSyncDefaultsOn"] = firstSession.clipboardSyncActive && secondSession.clipboardSyncActive
+            report["step"] = "explicit-lan-file"
+            try await waitForPairing { firstSession.filesAvailable && secondSession.filesAvailable }
+            try FileManager.default.createDirectory(at: secondRuntime.downloadsDirectory, withIntermediateDirectories: true)
+            let explicitSource = firstDirectory.appendingPathComponent("LAN 文件.bin")
+            let existing = secondRuntime.downloadsDirectory.appendingPathComponent(explicitSource.lastPathComponent)
+            let received = secondRuntime.downloadsDirectory.appendingPathComponent("LAN 文件 副本.bin")
+            let payload = Data([0, 42, 255]), original = Data([7])
+            try payload.write(to: explicitSource)
+            try original.write(to: existing, options: .withoutOverwriting)
+            let boardGeneration = secondRuntime.board.changeCount
+            try await firstSession.sendFiles([explicitSource])
+            try await waitForPairing { firstSession.outgoingFileStatus.values.contains(.receipt(.complete)) }
+            report["explicitSendSavedWithoutOverwriteOrClipboard"] = try Data(contentsOf: existing) == original
+                && Data(contentsOf: received) == payload && secondRuntime.board.changeCount == boardGeneration
             report["step"] = "finder-file-clipboard"
             try await waitForPairing { firstSession.canShareClipboardFiles && secondSession.canShareClipboardFiles }
             let finderFixture = FileManager.default.homeDirectoryForCurrentUser
@@ -705,12 +721,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             try finderBytes.write(to: finderSource)
             firstRuntime.board.clearContents()
             guard firstRuntime.board.writeObjects([finderSource as NSURL]) else { throw AppActionError.sessionUnavailable }
-            try await waitForPairing { secondRuntime.finderPaste.canDownload }
-            report["finderFileOfferIsNotPasteableText"] = secondRuntime.finderPaste.summary == finderSource.lastPathComponent
-                && secondRuntime.board.types == [NSPasteboard.PasteboardType(FinderPasteMarker.pasteboardType)]
-                && secondSession.transferItems.first(where: \.isClipboard)?.progress == nil
-            secondRuntime.finderPaste.downloadAndCopy()
-            try await waitForPairing { !secondRuntime.finderPaste.active }
+            try await waitForPairing { secondRuntime.board.types?.contains(.fileURL) == true }
+            report["finderFileSyncNeedsNoManualAction"] = secondRuntime.board.string(forType: .string) == nil
             let copiedFinderURL = secondRuntime.board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL
             report["finderCopyPublishesOriginalFile"] = copiedFinderURL?.lastPathComponent == finderSource.lastPathComponent
                 && copiedFinderURL.flatMap { try? Data(contentsOf: $0) } == finderBytes
@@ -719,13 +731,27 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             try await waitForPairing { !first.receiveClipboard && !second.receiveClipboard && !secondRuntime.preferencesSaving }
             report["clipboardPauseSaved"] = secondRuntime.preferences.isClipboardSyncPaused(for: secondSession.id)
                 && secondRuntime.preferencesError == nil
+            report["step"] = "recopy-file-history"
+            for testRuntime in [firstRuntime, secondRuntime] {
+                guard let entry = try await testRuntime.session?.rows(query: finderSource.lastPathComponent, favorites: false, kind: .file).first else {
+                    throw AppActionError.sessionUnavailable
+                }
+                testRuntime.board.clearContents()
+                try await testRuntime.copy(entry.id)
+                let restored = testRuntime.board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])?.first as? URL
+                guard restored?.lastPathComponent == finderSource.lastPathComponent,
+                      restored.flatMap({ try? Data(contentsOf: $0) }) == finderBytes else { throw ClipboardError.publicationFailed }
+            }
+            report["finderHistoryRestoresBothCopies"] = true
+            report.removeValue(forKey: "step")
+            let entriesBeforeDenied = try await secondRuntime.session?.statistics().entries
             let inline = "跨设备剪贴板 · 手动接收"
             secondRuntime.board.clearContents(); secondRuntime.board.setString("本机已有内容", forType: .string)
             let unchangedGeneration = secondRuntime.board.changeCount
             firstRuntime.board.clearContents(); firstRuntime.board.setString(inline, forType: .string)
             await first.sendCurrentClipboard()
             try await waitForPairing { first.clipboardStatus.contains("未接收") }
-            report["clipboardDeniedWithoutStore"] = try await secondRuntime.session?.statistics().entries == 0 && second.clipboardItems.isEmpty
+            report["clipboardDeniedWithoutStore"] = try await secondRuntime.session?.statistics().entries == entriesBeforeDenied && second.clipboardItems.isEmpty
             await second.setClipboardReceiving(true)
             await first.sendCurrentClipboard()
             try await waitForPairing { second.clipboardItems.first?.locallyAvailable == true }
@@ -866,8 +892,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 && second.peers.first?.pairingContextID != staleRecord.pairingContextID
             let checks = ["preparationSettledOnClose", "receiverConsentPending", "requestWaitsForReceiver", "bothSaved", "trustReloaded", "localForgetPersisted", "remoteTrustNotSilentlyRemoved", "windowWasListening", "closedWindowStopsPairing", "diagnosticsOmitIdentity", "mutualMainReadyInApp", "activeSessionSurvivesWindowClose", "localUnpairStopsMain", "remoteEOFStopsMain", "clipboardSyncDefaultsOn", "clipboardPauseSaved", "clipboardSyncRestoredOnReconnect", "clipboardAutomaticCopyArrives", "clipboardDeniedWithoutStore", "remoteArrivalDoesNotOverwrite", "clipboardInlineCopiedExactly", "clipboardReferenceNotPrematurelyLocal", "clipboardDownloadPreservesSourceSnapshot", "clipboardDownloadedCopiedExactly", "clipboardDownloadDoesNotOverwriteLocalCopy", "clipboardPNGDownloadedCopiedExactly", "clipboardExplicitReshareMergesLocally", "clipboardHistoryRefreshPublished", "unpairRevokesClipboard", "remoteEOFRevokesClipboard", "inputPermissionDefaultsOn", "inputDisplayAdvertised", "inputDeniedWhenReceiverOff", "clipboardBulkReferenceNotLocal", "clipboardBulkDownloadDoesNotOverwriteLocalCopy", "clipboardBulkDownloadedCopiedExactly", "clipboardBulkKeptMainAndInput", "clipboardBulkExplicitReshareMergesLocally"]
             report["passed"] = (checks + ["oneSidedRecordVisible", "repairRequiresReceiverApproval", "oneSidedPairingRepaired",
-                                          "offlinePeerDoesNotAffectHealth", "localFailureStillAffectsHealth",
-                                          "finderFileOfferIsNotPasteableText", "finderCopyPublishesOriginalFile"])
+                                          "offlinePeerDoesNotAffectHealth", "localFailureStillAffectsHealth", "explicitSendSavedWithoutOverwriteOrClipboard",
+                                          "finderFileSyncNeedsNoManualAction", "finderCopyPublishesOriginalFile", "finderHistoryRestoresBothCopies"])
                 .allSatisfy { report[$0] as? Bool == true }
         } catch { report["passed"] = false; report["error"] = String(describing: error); report["firstDiagnostic"] = first.diagnostics(); report["secondDiagnostic"] = second.diagnostics() }
         await first.close(); await second.close(); await earlyClose.close()

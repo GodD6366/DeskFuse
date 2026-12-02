@@ -74,6 +74,8 @@ Closed → PairingWindow → PeerObserved → LocalVerified
 - `control_seq` 与 `motion_seq` 是独立 u64 序号；`state_epoch` 只由可靠 Enter/Transition 推进。在同一 lease 内不归零、不允许回绕；耗尽前撤权重建 lease。
 - `ResetInputState`、租约过期、断连、权限撤回、输入代理死亡和紧急收回均释放该 lease 注入的全部键／修饰键／按钮并关闭 motion gate；迟到包不能重开。新 lease + Enter 才能再次开放。
 - Mac 的 Fn/地球键使用 Apple Top Case HID usage `0x00FF:0x0003` 作为按住型修饰键。只有双方协商 `inputAppleFn` 后发送其边沿；未协商时跳过 Fn 边沿而不结束键鼠控制。
+- 双方协商 inputMacAux 后，使用厂商页 0xFF01、usage 0–23 转发 macOS 系统功能键（NX aux key type）。旧端不支持时主控消费该键，不交还控制。
+- Caps 的物理按下和松开（0xFF01:4）与大写锁定切换（0x07:0x39）是两个独立信号。锁定状态可能在按住期间或松开时才改变；同一次按压不重复切换，只有锁定状态变化而没有物理按下标志时也要转发。
 
 ### 3.2 累计位移与状态屏障
 

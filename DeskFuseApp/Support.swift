@@ -79,6 +79,7 @@ enum HistoryDisplay {
     }
 
     static func kind(_ entry: HistoryEntry) -> HistoryKind {
+        if entry.formats.contains(FinderHistoryReference.format) { return .file }
         if entry.formats.contains("public.png") || entry.formats.contains("public.tiff") { return .image }
         if entry.formats.contains("public.rtf") || entry.formats.contains("public.html") { return .rich }
         let text = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -91,6 +92,7 @@ enum HistoryDisplay {
         case .text: "text.alignleft"
         case .image: "photo"
         case .rich: "doc.richtext"
+        case .file: "doc"
         case .link: "link"
         }
     }
@@ -99,7 +101,7 @@ enum HistoryDisplay {
         switch kind {
         case .text: .text
         case .image: .photo
-        case .rich: .doc
+        case .rich, .file: .doc
         case .link: .link
         }
     }

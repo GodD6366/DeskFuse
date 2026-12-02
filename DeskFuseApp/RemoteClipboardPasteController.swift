@@ -37,6 +37,7 @@ final class RemoteClipboardPasteController: ObservableObject {
     @Published private(set) var failed = false
 
     private let board: NSPasteboard
+    private let isInputControlling: @MainActor () -> Bool
     private var placeholder: Placeholder?
     private var pendingPasteTarget: NativeWorkflowPasteTarget?
     private var panel: NSPanel?
@@ -45,8 +46,9 @@ final class RemoteClipboardPasteController: ObservableObject {
     private var tapSource: CFRunLoopSource?
     private var stopped = false
 
-    init(board: NSPasteboard) {
+    init(board: NSPasteboard, isInputControlling: @escaping @MainActor () -> Bool = { false }) {
         self.board = board
+        self.isInputControlling = isInputControlling
     }
 
     var ownsClipboard: Bool {
@@ -201,7 +203,7 @@ final class RemoteClipboardPasteController: ObservableObject {
             didFail(offerID: current.offer.offerID, message: "来源设备已离线或暂停同步，未能完成传输。")
             return
         }
-        guard MacInputEnvironment.current().canCapture else {
+        guard MacInputEnvironment.cached().canCapture else {
             stopTap()
             return
         }
@@ -328,12 +330,12 @@ final class RemoteClipboardPasteController: ObservableObject {
 
     private func intercepts(_ type: CGEventType, intendedPaste: Bool, targetPID: Int64) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap, MacInputEnvironment.current().canCapture {
+            if let tap, MacInputEnvironment.cached().canCapture {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return false
         }
-        guard intendedPaste, !stopped, let placeholder else { return false }
+        guard intendedPaste, !isInputControlling(), !stopped, let placeholder else { return false }
         guard let target = NativeWorkflowPasteController.captureFrontmost(),
               !NativeWorkflowPasteController.isDeskFuse(target),
               targetPID <= 0 || targetPID == Int64(target.processIdentifier) else {
