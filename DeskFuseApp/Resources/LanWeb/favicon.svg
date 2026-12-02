@@ -1,6 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect width="32" height="32" rx="8" fill="#f3f0e8"/>
-  <rect x="5" y="8" width="11" height="8" rx="2" fill="#ef5a24"/>
-  <rect x="17" y="10" width="10" height="8" rx="2" fill="#2d2f35"/>
-  <rect x="10" y="18" width="9" height="7" rx="2" fill="#2d2f35"/>
+  <defs>
+    <linearGradient id="df-tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f7f6f2"/>
+      <stop offset="100%" stop-color="#eae8e1"/>
+    </linearGradient>
+    <linearGradient id="df-orange" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff693b"/>
+      <stop offset="100%" stop-color="#ea4a22"/>
+    </linearGradient>
+    <linearGradient id="df-dark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#353941"/>
+      <stop offset="100%" stop-color="#1e2126"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" fill="url(#df-tile)" stroke="#dcdad3"/>
+  <rect x="4.5" y="8.8" width="11.2" height="7.6" rx="1.6" fill="url(#df-orange)"/>
+  <rect x="4.5" y="8.8" width="11.2" height="1.1" rx="0.55" fill="#ff8c66" fill-opacity="0.55"/>
+  <rect x="16.8" y="10.2" width="10.7" height="7.4" rx="1.6" fill="url(#df-dark)"/>
+  <rect x="16.8" y="10.2" width="10.7" height="1.0" rx="0.5" fill="#525864" fill-opacity="0.45"/>
+  <rect x="7.3" y="17.5" width="8.4" height="6.0" rx="1.4" fill="url(#df-dark)"/>
+  <rect x="7.3" y="17.5" width="8.4" height="0.9" rx="0.45" fill="#4c525e" fill-opacity="0.45"/>
 </svg>

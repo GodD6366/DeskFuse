@@ -1,7 +1,10 @@
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const ui = Object.fromEntries(['connection', 'device-name', 'text-form', 'text-input', 'text-count', 'send-text', 'send-message', 'photo-input', 'queue-section', 'upload-queue', 'items', 'item-count', 'list-message', 'page-sentinel', 'page-error', 'retry-list', 'search', 'list-filter'].map((id) => [id, $(id)]));
+  const ui = Object.fromEntries(['connection', 'host-name', 'device-name', 'sidebar-groups', 'text-form', 'text-input', 'text-count', 'send-text', 'send-message', 'photo-dropzone', 'photo-input', 'queue-section', 'upload-queue', 'items', 'item-count', 'list-message', 'page-sentinel', 'page-error', 'retry-list', 'search', 'list-filter'].map((id) => [id, $(id)]));
+  const desktopMedia = typeof window.matchMedia === 'function' ? window.matchMedia('(min-width: 960px)') : null;
+  function isDesktop() { return Boolean(desktopMedia?.matches); }
+  function browseVisible() { return isDesktop() || activeTab === 'browse'; }
   let revision = null;
   let items = [];
   let nextOffset = null;
@@ -107,6 +110,24 @@
     select.value = options.some((value) => String(value.id) === previous) ? previous : '';
     return select.value !== previous;
   }
+  function renderSidebarGroups(lists) {
+    const container = ui['sidebar-groups'];
+    if (!container) return;
+    const current = ui['list-filter']?.value ?? '';
+    const options = [{ id: '', name: '全部分组' }, ...(Array.isArray(lists) ? lists.filter((value) => String(value.id) !== '') : [])];
+    container.replaceChildren(...options.map(({ id, name }) => {
+      const button = node('button', 'sidebar-group', name);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', String(String(id) === current));
+      button.addEventListener('click', () => {
+        if (!ui['list-filter']) return;
+        ui['list-filter'].value = String(id);
+        renderSidebarGroups(lists);
+        changeFilter();
+      });
+      return button;
+    }));
+  }
   async function pollState() {
     if (document.hidden || polling || sessionExpired) return;
     polling = true;
@@ -114,15 +135,17 @@
       const state = await api('/api/state');
       if (document.hidden || sessionExpired) return;
       setConnected(true);
+      if (ui['host-name']) ui['host-name'].textContent = state.name || '这台 Mac';
       ui['device-name'].textContent = state.name ? `连接到 ${state.name}，照片与文字随手传。` : '照片与文字，在同一局域网轻松接力。';
       deviceNames.clear();
       const devices = Array.isArray(state.devices) ? state.devices : [];
       devices.forEach((device) => deviceNames.set(String(device.id), device.name));
       const groupChanged = updateSelect(ui['list-filter'], state.lists || [], '全部分组');
+      renderSidebarGroups(state.lists || []);
       if (revision !== state.revision || groupChanged) refreshNeeded = true;
       revision = state.revision;
       if (groupChanged) resetListRequest();
-      if (refreshNeeded && activeTab === 'browse' && !listLoading && !failedListRequest && searchTimer === null) {
+      if (refreshNeeded && browseVisible() && !listLoading && !failedListRequest && searchTimer === null) {
         refreshNeeded = false;
         await loadItems();
       }
@@ -262,7 +285,7 @@
   }
   function watchNextPage() {
     stopWatchingPages();
-    if (nextOffset === null || listLoading || failedListRequest || sessionExpired || document.hidden || activeTab !== 'browse') return;
+    if (nextOffset === null || listLoading || failedListRequest || sessionExpired || document.hidden || !browseVisible()) return;
     const observer = new IntersectionObserver((entries) => {
       if (pageObserver === observer && entries.at(-1)?.isIntersecting) void loadItems({ append: true });
     }, { rootMargin: '0px 0px 240px 0px' });
@@ -479,10 +502,67 @@
   });
   function updateTextCount() { ui['text-count'].textContent = ui['text-input'].value.length ? `${ui['text-input'].value.length.toLocaleString()} 个字符` : '文字会加入 Mac 的剪贴板列表'; }
   ui['text-input'].addEventListener('input', updateTextCount);
+  function enqueuePhotoFiles(fileList) {
+    const files = [...(fileList || [])].filter((file) => {
+      if (!file) return false;
+      return file.type?.startsWith('image/') || /\.(heic|heif|png|jpe?g|webp|gif)$/i.test(file.name || '');
+    });
+    if (!files.length) return false;
+    files.forEach((file, idx) => {
+      const name = file.name && file.name.trim() ? file.name : `粘贴图片-${Date.now()}-${idx + 1}.png`;
+      uploads.push({ name, file, requestId: uuid(), state: 'queued', progress: 0, message: '' });
+    });
+    renderUploads();
+    void runPhotos();
+    return true;
+  }
+  ui['text-input'].addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      if (typeof ui['text-form'].requestSubmit === 'function') ui['text-form'].requestSubmit();
+      else ui['send-text'].click();
+    }
+  });
   $('choose-photos').addEventListener('click', () => ui['photo-input'].click());
   ui['photo-input'].addEventListener('change', () => {
     [...ui['photo-input'].files].forEach((file) => uploads.push({ name: file.name, file, requestId: uuid(), state: 'queued', progress: 0, message: '' }));
     ui['photo-input'].value = ''; renderUploads(); void runPhotos();
+  });
+  const dropzone = ui['photo-dropzone'];
+  if (dropzone) {
+    ['dragenter', 'dragover'].forEach((type) => dropzone.addEventListener(type, (event) => {
+      event.preventDefault();
+      dropzone.classList.toggle('is-dragover', true);
+    }));
+    dropzone.addEventListener('dragleave', (event) => {
+      if (!dropzone.contains?.(event.relatedTarget)) dropzone.classList.toggle('is-dragover', false);
+    });
+    dropzone.addEventListener('drop', (event) => {
+      event.preventDefault();
+      dropzone.classList.toggle('is-dragover', false);
+      if (!enqueuePhotoFiles(event.dataTransfer?.files)) toast('请拖入图片文件');
+    });
+  }
+  document.addEventListener('paste', (event) => {
+    const files = [...(event.clipboardData?.files || [])];
+    if (!files.length && event.clipboardData?.items) {
+      for (const item of event.clipboardData.items) {
+        if (item.kind === 'file') {
+          const file = item.getAsFile?.();
+          if (file) files.push(file);
+        }
+      }
+    }
+    if (enqueuePhotoFiles(files)) {
+      event.preventDefault();
+      toast('正在上传粘贴的图片…');
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key?.toLowerCase() === 'k' && browseVisible()) {
+      event.preventDefault();
+      ui.search?.focus();
+    }
   });
   $('clear-completed').addEventListener('click', () => { for (let index = uploads.length - 1; index >= 0; index--) if (uploads[index].state === 'done') uploads.splice(index, 1); renderUploads(); });
   const clearSearch = $('clear-search');
@@ -501,7 +581,14 @@
     ui.search.focus();
   });
   syncSearchClear();
-  ui['list-filter'].addEventListener('change', changeFilter);
+  ui['list-filter'].addEventListener('change', () => {
+    renderSidebarGroups(
+      [...((ui['list-filter'].options) || [])]
+        .filter((opt) => opt.value !== '')
+        .map((opt) => ({ id: opt.value, name: opt.textContent }))
+    );
+    changeFilter();
+  });
   ui['retry-list'].addEventListener('click', () => {
     if (sessionExpired || listLoading || searchTimer !== null) return;
     const request = failedListRequest;
@@ -542,10 +629,34 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopWatchingPages();
     else refreshNeeded = true;
-    schedulePoll();
+    function syncLayoutMode() {
+    if (isDesktop()) {
+      $('panel-transfer').hidden = false;
+      $('panel-browse').hidden = false;
+      refreshNeeded = true;
+      void pollState();
+    } else {
+      selectTab(activeTab);
+    }
+  }
+  desktopMedia?.addEventListener?.('change', syncLayoutMode);
+  syncLayoutMode();
+  schedulePoll();
   });
   window.addEventListener('online', () => { refreshNeeded = true; void pollState(); });
   window.addEventListener('offline', () => setConnected(false));
   window.addEventListener('beforeunload', (event) => { if (photoRunning || textSending || uploads.some((upload) => upload.state === 'error')) { event.preventDefault(); event.returnValue = ''; } });
+  function syncLayoutMode() {
+    if (isDesktop()) {
+      $('panel-transfer').hidden = false;
+      $('panel-browse').hidden = false;
+      refreshNeeded = true;
+      void pollState();
+    } else {
+      selectTab(activeTab);
+    }
+  }
+  desktopMedia?.addEventListener?.('change', syncLayoutMode);
+  syncLayoutMode();
   schedulePoll();
 })();
