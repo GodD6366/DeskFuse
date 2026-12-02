@@ -274,6 +274,16 @@ public final class NativeHistoryQuickLookController: NSObject, @MainActor QLPrev
         return NativeHistoryPreviewItem(url: artifact.url, title: artifact.title)
     }
 
+    public func previewPanel(_ panel: QLPreviewPanel, handle event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+              event.keyCode == 49 || event.keyCode == 53 else {
+            return false
+        }
+        dismiss()
+        return true
+    }
+
     public func windowWillClose(_ notification: Notification) {
         guard let panel = notification.object as? QLPreviewPanel,
               (panel.dataSource as AnyObject?) === self else { return }

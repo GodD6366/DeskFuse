@@ -4,6 +4,26 @@ import Foundation
 import Synchronization
 
 public enum NetworkInterfaceError: String, Error, Sendable { case unavailable }
+public struct NativeIPv4Interface: Identifiable, Equatable, Sendable {
+    public let name: String
+    public let index: Int
+    public let address: String
+    public let netmask: String
+    public let kind: String
+    public let rank: Int
+    public var id: String { "\(name):\(address)" }
+    public var title: String { "\(kind) · \(name)" }
+
+    public init(name: String, index: Int, address: String, netmask: String, kind: String, rank: Int) {
+        self.name = name
+        self.index = index
+        self.address = address
+        self.netmask = netmask
+        self.kind = kind
+        self.rank = rank
+    }
+}
+
 public struct NativeNetworkInterface: Identifiable, Equatable, Sendable {
     public let name: String
     public let index: Int
@@ -81,6 +101,8 @@ public final class NativeNetworkInterfaces {
     private var activeRawProbes: [nw_connection_t] = []
     private var generation = 0
     private var lastRawUpdate: UInt64 = 0
+    private var lastSupplementalCandidates: [SupplementalCandidate] = []
+    private var supplementalWatchTask: Task<Void, Never>?
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.interface-inventory")
     public init() {}
     public func start() {
@@ -115,6 +137,24 @@ public final class NativeNetworkInterfaces {
         }
         nw_path_monitor_set_queue(raw, queue); nw_path_monitor_start(raw)
         probeSupplementalInterfaces()
+        supplementalWatchTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled, let self, self.generation == token else { break }
+                let current = Self.supplementalCandidates()
+                let monitorSwiftNames = Set(self.swiftInterfaces.map(\.name))
+                let monitorRawNames = Set(self.rawInterfaces.map { String(cString: nw_interface_get_name($0)) })
+                let missingProbe = current.contains { candidate in
+                    (!monitorSwiftNames.contains(candidate.name) && self.probedSwift[candidate.name] == nil)
+                    || (!monitorRawNames.contains(candidate.name) && self.probedRaw[candidate.name] == nil)
+                }
+                if current != self.lastSupplementalCandidates || missingProbe {
+                    self.lastSupplementalCandidates = current
+                    self.probeSupplementalInterfaces()
+                    self.publish()
+                }
+            }
+        }
     }
     /// Re-scans local non-default-route interfaces (such as Thunderbolt Bridge `bridge0`)
     /// that `NWPathMonitor` omits because they have no default gateway.
@@ -124,7 +164,10 @@ public final class NativeNetworkInterfaces {
         publish()
     }
     public func stop() {
-        generation += 1; swiftMonitor?.cancel(); swiftMonitor = nil
+        generation += 1
+        supplementalWatchTask?.cancel(); supplementalWatchTask = nil
+        lastSupplementalCandidates.removeAll()
+        swiftMonitor?.cancel(); swiftMonitor = nil
         if let rawMonitor { nw_path_monitor_cancel(rawMonitor); self.rawMonitor = nil }
         cancelProbes()
         swiftInterfaces.removeAll(); rawInterfaces.removeAll()
@@ -143,7 +186,7 @@ public final class NativeNetworkInterfaces {
     private static func matches(_ raw: nw_interface_t, _ swift: NWInterface) -> Bool {
         nw_interface_get_index(raw) == UInt32(swift.index) && String(cString: nw_interface_get_name(raw)) == swift.name
     }
-    public static func isSystemVirtualInterface(_ name: String) -> Bool {
+    public nonisolated static func isSystemVirtualInterface(_ name: String) -> Bool {
         let prefixes = ["utun", "awdl", "llw", "anpi", "anri", "ap", "gif", "stf", "ipsec", "ppp", "lo"]
         return prefixes.contains { name.hasPrefix($0) }
     }
@@ -160,7 +203,87 @@ public final class NativeNetworkInterfaces {
         activeRawProbes.removeAll()
     }
 
-    private struct SupplementalCandidate {
+    public nonisolated static func isMediaActive(for interfaceName: String) -> Bool {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return true }
+        defer { close(fd) }
+        var req = ifmediareq()
+        withUnsafeMutableBytes(of: &req.ifm_name) { rawBuffer in
+            let utf8 = Array(interfaceName.utf8)
+            let count = min(utf8.count, max(0, rawBuffer.count - 1))
+            for i in 0..<count {
+                rawBuffer[i] = utf8[i]
+            }
+        }
+        let siocgifmedia: UInt = 0xC000_0000 | (UInt(MemoryLayout<ifmediareq>.size) << 16) | (UInt(UInt8(ascii: "i")) << 8) | 56
+        guard ioctl(fd, siocgifmedia, &req) == 0 else { return true }
+        if (req.ifm_status & IFM_AVALID) != 0 {
+            return (req.ifm_status & IFM_ACTIVE) != 0
+        }
+        return true
+    }
+
+    public nonisolated static func ipv4SubnetMatches(_ firstIP: String, netmask: String, _ secondIP: String) -> Bool {
+        var addrA = in_addr()
+        var addrB = in_addr()
+        var mask = in_addr()
+        guard inet_pton(AF_INET, firstIP, &addrA) == 1,
+              inet_pton(AF_INET, secondIP, &addrB) == 1,
+              inet_pton(AF_INET, netmask, &mask) == 1 else {
+            return false
+        }
+        return (addrA.s_addr & mask.s_addr) == (addrB.s_addr & mask.s_addr)
+    }
+
+    public nonisolated static func activeIPv4Interfaces(knownInterfaces: [NativeNetworkInterface]) -> [NativeIPv4Interface] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0 else { return [] }
+        defer { freeifaddrs(interfaces) }
+
+        let knownByName = Dictionary(uniqueKeysWithValues: knownInterfaces.map { ($0.name, $0) })
+        var seen = Set<String>()
+        var result: [NativeIPv4Interface] = []
+        var cursor = interfaces
+        while let item = cursor {
+            let value = item.pointee; cursor = value.ifa_next
+            let flags = Int32(value.ifa_flags)
+            guard flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
+                  let addr = value.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            let name = String(cString: value.ifa_name)
+            guard !isSystemVirtualInterface(name), isMediaActive(for: name) else { continue }
+
+            var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = host.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            guard ip != "0.0.0.0" else { continue }
+
+            var maskString = "255.255.255.0"
+            if let netmask = value.ifa_netmask, netmask.pointee.sa_family == sa_family_t(AF_INET) {
+                var maskBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if getnameinfo(netmask, socklen_t(netmask.pointee.sa_len), &maskBuf, socklen_t(maskBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    maskString = maskBuf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+                }
+            }
+
+            let key = "\(name):\(ip)"
+            guard seen.insert(key).inserted else { continue }
+            let known = knownByName[name]
+            let kind = known?.kind ?? (name.hasPrefix("bridge") ? "雷电" : "局域网")
+            let rank = known?.rank ?? (name.hasPrefix("bridge") ? 0 : 3)
+            let index = known?.index ?? Int(if_nametoindex(name))
+            result.append(NativeIPv4Interface(
+                name: name,
+                index: index,
+                address: ip,
+                netmask: maskString,
+                kind: kind,
+                rank: rank
+            ))
+        }
+        return result.sorted { ($0.rank, $0.name, $0.address) < ($1.rank, $1.name, $1.address) }
+    }
+
+    private struct SupplementalCandidate: Equatable {
         let name: String
         let index: UInt32
         let probeHost: String
@@ -184,6 +307,7 @@ public final class NativeNetworkInterfaces {
                   let addr = value.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
             let name = String(cString: value.ifa_name)
             guard !isSystemVirtualInterface(name) else { continue }
+            guard isMediaActive(for: name) else { continue }
             var host = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
             let ip = host.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
@@ -234,6 +358,7 @@ public final class NativeNetworkInterfaces {
 
     private func probeSupplementalInterfaces() {
         let candidates = Self.supplementalCandidates()
+        lastSupplementalCandidates = candidates
         let activeByName = Dictionary(uniqueKeysWithValues: candidates.map { ($0.name, $0.index) })
         // Drop stale probed handles when an interface goes down or changes index.
         probedSwift = probedSwift.filter { name, iface in

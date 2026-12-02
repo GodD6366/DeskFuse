@@ -23,6 +23,7 @@ public struct ControlEffects: Sendable {
     public var workflowRemote: WorkflowRemoteMessage?
     public var audio: AudioControlMessage?
     public var update: UpdateWireMessage?
+    public var routeEndpoints: PeerRouteAdvertisement?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -163,6 +164,11 @@ public struct ControlSession: Sendable {
                 try requireUpdateCapability(for: message)
                 guard try message.encoded().count <= options.receiveMaximum - ControlMessage.updateEnvelopeBytes else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(update: message)
+            case let .routeEndpoints(remote, ad):
+                try requireActive(remote)
+                guard negotiated.contains(.routeProbe) else { throw ControlProtocolError.unsupportedCapability }
+                guard try ad.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(routeEndpoints: ad)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -240,6 +246,12 @@ public struct ControlSession: Sendable {
         try requireUpdateCapability(for: message)
         guard try message.encoded().count <= sendMaximum - ControlMessage.updateEnvelopeBytes else { throw ControlProtocolError.tooLarge }
         return .update(binding, message)
+    }
+    public func routeEndpoints(_ ad: PeerRouteAdvertisement) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.routeProbe) else { throw ControlProtocolError.unsupportedCapability }
+        guard try ad.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .routeEndpoints(binding, ad)
     }
     private func requireUpdateCapability(for message: UpdateWireMessage) throws {
         guard negotiated.contains(.updates) else { throw ControlProtocolError.unsupportedCapability }

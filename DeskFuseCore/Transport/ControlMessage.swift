@@ -43,6 +43,8 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let inputMacAux = Self(rawValue: 1048576)
     /// Exchanges controller role presence, Wi-Fi scene SSID, and handover selections.
     public static let inputEnvironment = Self(rawValue: 524288)
+    /// Exchanges peer IPv4 addresses and UDP echo probe port for lowest-latency link selection.
+    public static let routeProbe = Self(rawValue: 2_097_152)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -92,6 +94,7 @@ public enum ControlMessage: Equatable, Sendable {
     case audio(ControlBinding, AudioControlMessage)
     case workflowRemote(ControlBinding, WorkflowRemoteMessage)
     case update(ControlBinding, UpdateWireMessage)
+    case routeEndpoints(ControlBinding, PeerRouteAdvertisement)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -119,6 +122,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .audio(binding, message): body = Data([12]) + binding.encoded + (try message.encoded())
         case let .workflowRemote(binding, message): body = Data([13]) + binding.encoded + (try message.encoded())
         case let .update(binding, message): body = Data([14]) + binding.encoded + (try message.encoded())
+        case let .routeEndpoints(binding, ad): body = Data([15]) + binding.encoded + (try ad.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -165,6 +169,9 @@ public enum ControlMessage: Equatable, Sendable {
         case 14:
             guard data.count <= 25 + UpdateWireMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
             return .update(binding, try UpdateWireMessage.decode(Data(data.dropFirst(25))))
+        case 15:
+            guard data.count <= 25 + PeerRouteAdvertisement.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
+            return .routeEndpoints(binding, try PeerRouteAdvertisement.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }

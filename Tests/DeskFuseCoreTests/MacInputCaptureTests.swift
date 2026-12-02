@@ -347,6 +347,19 @@ struct MacInputCaptureTests {
         ) == nil)
     }
 
+    @Test func heldControlGateBlocksModifiersAndMouseButtonsWhileIgnoringCapsLock() {
+        #expect(!MacInputCapture.hasBlockingHeldControls(modifierFlags: [], forwardsFn: true, buttonIsDown: { _ in false }))
+        #expect(!MacInputCapture.hasBlockingHeldControls(modifierFlags: [.maskAlphaShift], forwardsFn: true, buttonIsDown: { _ in false }))
+        for flag: CGEventFlags in [.maskShift, .maskControl, .maskAlternate, .maskCommand] {
+            #expect(MacInputCapture.hasBlockingHeldControls(modifierFlags: flag, forwardsFn: true, buttonIsDown: { _ in false }))
+        }
+        #expect(MacInputCapture.hasBlockingHeldControls(modifierFlags: [.maskSecondaryFn], forwardsFn: true, buttonIsDown: { _ in false }))
+        #expect(!MacInputCapture.hasBlockingHeldControls(modifierFlags: [.maskSecondaryFn], forwardsFn: false, buttonIsDown: { _ in false }))
+        for button: UInt32 in [0, 1, 2, 31] {
+            #expect(MacInputCapture.hasBlockingHeldControls(modifierFlags: [], forwardsFn: true, buttonIsDown: { $0 == button }))
+        }
+    }
+
     @Test func constructorAndCloseDoNotStartTapOrReadGlobalInput() async {
         let capture = MacInputCapture(deadline: 100) { }
         await capture.close()

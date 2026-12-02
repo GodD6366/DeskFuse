@@ -10,7 +10,10 @@ struct WorkflowsPageView: View {
     @State private var editingStep: StepEditor?
     @State private var shortcutStep: Int?
     @State private var showingAutomation = false
+    @State private var hoveredWorkflowID: AnyHashable?
+    @Namespace private var workflowListNS
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -30,6 +33,17 @@ struct WorkflowsPageView: View {
         .task {
             await model.load()
             await model.loadShortcuts()
+        }
+        .task(id: runtime.workflowReady) {
+            guard runtime.workflowReady else { return }
+            automation.bind()
+            await automation.refresh()
+        }
+        .onChange(of: model.selection) { _, _ in
+            automation.notice = nil
+        }
+        .onChange(of: showingAutomation) { _, showing in
+            if !showing { Task { await automation.refresh() } }
         }
         .sheet(item: $editingStep) { editor in
             WorkflowStepSheet(step: editor.step, index: editor.index, model: model)
@@ -53,7 +67,7 @@ struct WorkflowsPageView: View {
                          message: "工作流按顺序处理当前输入，运行一次即可完成压缩、转换、重命名或复制。",
                          actionTitle: "新建工作流",
                          action: { Task { await model.createWorkflow() } },
-                         secondaryTitle: "设置自动规则",
+                         secondaryTitle: "高级规则",
                          secondaryAction: { showingAutomation = true })
             HStack(spacing: DFSpace.l) {
                 emptyCapability("输入来自剪贴板", icon: .clipboard)
@@ -63,7 +77,7 @@ struct WorkflowsPageView: View {
             .padding(.bottom, DFSpace.xl)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DFPalette.canvas(scheme))
+        .background(Color.clear)
     }
 
     private func emptyCapability(_ title: String, icon: DFLucideIcon) -> some View {
@@ -105,7 +119,7 @@ struct WorkflowsPageView: View {
             Button { showingAutomation = true } label: {
                 HStack(spacing: DFSpace.s) {
                     DFIcon(.sparkle, size: 14).dfSecondaryText()
-                    Text("自动规则").font(DFType.body)
+                    Text("高级规则").font(DFType.body)
                     Spacer()
                     DFIcon(.chevronRight, size: 12).dfSecondaryText()
                 }
@@ -115,13 +129,16 @@ struct WorkflowsPageView: View {
             }
             .buttonStyle(.plain)
         }
-        .background(DFPalette.canvas(scheme))
+        .background(Color.clear)
     }
 
     private func workflowRow(_ definition: WorkflowDefinition) -> some View {
         let selected = model.selection == definition.id
+        let hovering = hoveredWorkflowID == AnyHashable(definition.id)
         return Button {
-            Task { await model.select(definition.id) }
+            _ = withMotion(DFMotion.snappy) {
+                Task { await model.select(definition.id) }
+            }
         } label: {
             HStack(alignment: .top, spacing: DFSpace.s) {
                 DFIcon(.workflow, size: 14)
@@ -137,17 +154,27 @@ struct WorkflowsPageView: View {
             }
             .padding(.horizontal, DFSpace.m)
             .padding(.vertical, DFSpace.s)
-            .background(selected ? DFPalette.surface(scheme) : .clear,
-                        in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .fill(DFPalette.sidebarSelection(scheme))
+                        .matchedGeometryEffect(id: "workflow-list-pill", in: workflowListNS)
+                } else if hovering {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .fill(DFPalette.sidebarHover(scheme))
+                }
+            }
             .overlay {
                 if selected {
                     RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                        .strokeBorder(DFPalette.line(scheme).opacity(0.45), lineWidth: DFMetrics.hairline)
                 }
             }
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.dfPressScale)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .onHover { hoveredWorkflowID = $0 ? AnyHashable(definition.id) : (hoveredWorkflowID == AnyHashable(definition.id) ? nil : hoveredWorkflowID) }
         .contextMenu {
             Button("复制") { Task { await model.duplicateSelected() } }
             Button("删除…", role: .destructive) { Task { await model.deleteSelected() } }
@@ -155,31 +182,45 @@ struct WorkflowsPageView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    @ViewBuilder private var editor: some View {
-        if let draft = model.draft {
-            ScrollView {
-                VStack(alignment: .leading, spacing: DFSpace.l) {
-                    editorHeader(draft)
-                    pipeline(draft)
-                    runPanel(draft)
-                    if let error = model.error {
-                        DFNotice(tone: .warning, title: "工作流没有完成", message: error,
-                                 actionTitle: "反馈问题", action: { DeskFuseSupport.feedback(error: error) })
+    private var editor: some View {
+        ZStack {
+            if let draft = model.draft {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: DFSpace.l) {
+                        editorHeader(draft)
+                        pipeline(draft)
+                        if let saved = model.savedDefinition {
+                            WorkflowAutoRunCard(
+                                automation: automation,
+                                definition: saved,
+                                isDirty: model.isDirty,
+                                onOpenAdvanced: { showingAutomation = true }
+                            )
+                        }
+                        runPanel(draft)
+                        if let error = model.error {
+                            DFNotice(tone: .warning, title: "工作流没有完成", message: error,
+                                     actionTitle: "反馈问题", action: { DeskFuseSupport.feedback(error: error) })
+                        }
                     }
+                    .frame(maxWidth: 800, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(DFMetrics.pageInset)
                 }
-                .frame(maxWidth: 800, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(DFMetrics.pageInset)
+                .scrollIndicators(.never)
+                .id(draft.id)
+                .transition(.opacity)
+                .background(Color.clear)
+            } else {
+                DFEmptyState(icon: .workflow, title: "选择或新建一个工作流",
+                             message: "把常用操作串成一条流水线，运行一次即可完成。",
+                             actionTitle: "新建工作流", action: { Task { await model.createWorkflow() } })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+                    .background(Color.clear)
             }
-            .scrollIndicators(.never)
-            .background(DFPalette.canvas(scheme))
-        } else {
-            DFEmptyState(icon: .workflow, title: "选择或新建一个工作流",
-                         message: "把常用操作串成一条流水线，运行一次即可完成。",
-                         actionTitle: "新建工作流", action: { Task { await model.createWorkflow() } })
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(DFPalette.canvas(scheme))
         }
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: model.selection)
     }
 
     private func editorHeader(_ draft: WorkflowDefinition) -> some View {
@@ -192,21 +233,29 @@ struct WorkflowsPageView: View {
                 .textFieldStyle(.plain)
                 .font(DFType.pageTitle)
                 .frame(maxWidth: 420)
+                Spacer(minLength: DFSpace.m)
+                if model.saving { ProgressView().controlSize(.small) }
+                if model.isDirty {
+                    Button("撤销修改") { model.revert() }
+                        .buttonStyle(.dfSecondary)
+                }
+                Button("保存") {
+                    Task {
+                        await model.save()
+                        // 名称或输入类型变化后，同步该工作流的自动规则，避免规则条件滞后。
+                        if !model.isDirty, let saved = model.savedDefinition {
+                            await automation.syncPrimaryRuleMetadata(for: saved)
+                        }
+                    }
+                }
+                .buttonStyle(.dfPrimary)
+                .disabled(!model.isDirty || model.saving || model.running)
                 Toggle("启用", isOn: Binding(
                     get: { model.draft?.enabled ?? false },
                     set: { value in model.mutateDraft { $0.enabled = value } }
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                Spacer()
-                if model.saving { ProgressView().controlSize(.small) }
-                if model.isDirty {
-                    Button("撤销修改") { model.revert() }
-                        .buttonStyle(.dfSecondary)
-                }
-                Button("保存") { Task { await model.save() } }
-                    .buttonStyle(.dfPrimary)
-                    .disabled(!model.isDirty || model.saving || model.running)
             }
             HStack(spacing: DFSpace.s) {
                 Text("输入").font(DFType.caption).dfSecondaryText()
@@ -229,12 +278,13 @@ struct WorkflowsPageView: View {
     }
 
     private func pipeline(_ draft: WorkflowDefinition) -> some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
+        let processing = Array(draft.steps.prefix(draft.processingStepCount))
+        return VStack(alignment: .leading, spacing: DFSpace.s) {
             HStack {
                 DFSectionLabel("步骤", icon: .workflow)
                 Spacer()
                 Menu {
-                    ForEach(WorkflowStepKind.allCases, id: \.self) { kind in
+                    ForEach(WorkflowStepKind.allCases.filter { $0 != .copy && $0 != .paste }, id: \.self) { kind in
                         Button(WorkflowPresentation.stepKind(kind)) {
                             Task { await model.addStep(kind) }
                         }
@@ -249,88 +299,134 @@ struct WorkflowsPageView: View {
                 .fixedSize()
                 .disabled(model.running)
             }
-            ScrollView(.horizontal) {
-                HStack(spacing: DFSpace.s) {
-                    inputNode(draft)
-                    ForEach(Array(draft.steps.enumerated()), id: \.offset) { index, step in
-                        connector
-                        stepCard(step, index: index, count: draft.steps.count)
-                    }
+            VStack(alignment: .leading, spacing: 0) {
+                inputRow(draft)
+                ForEach(Array(processing.enumerated()), id: \.offset) { index, step in
+                    connector
+                    stepRow(step, index: index, processingCount: processing.count)
                 }
-                .padding(.vertical, DFSpace.xs)
+                connector
+                outputRow(draft.resultTarget)
             }
-            .scrollIndicators(.never)
+            .animation(reduceMotion ? nil : DFMotion.snappy, value: draft.steps.count)
         }
     }
 
-    private func inputNode(_ draft: WorkflowDefinition) -> some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            DFIcon(.inbox, size: 18)
+    private func inputRow(_ draft: WorkflowDefinition) -> some View {
+        HStack(spacing: DFSpace.m) {
+            DFIcon(.inbox, size: 16)
                 .foregroundStyle(DFPalette.accent)
+                .frame(width: 28)
             Text("输入").font(DFType.bodyMedium)
             Text(WorkflowPresentation.contentType(draft.inputType))
-                .font(DFType.tiny).dfSecondaryText()
+                .font(DFType.caption).dfSecondaryText()
+            Spacer()
         }
-        .padding(DFSpace.m)
-        .frame(width: 126, height: 118, alignment: .topLeading)
+        .padding(.horizontal, DFSpace.m)
+        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
         .dfCard(radius: DFRadius.control)
     }
 
+    /// 竖向连接线，对齐到序号列的中心。
     private var connector: some View {
-        DFIcon(.arrowRight, size: 13)
-            .dfSecondaryText()
-            .frame(width: 18)
+        Rectangle()
+            .fill(DFPalette.line(scheme))
+            .frame(width: DFMetrics.hairline * 2, height: 12)
+            .padding(.leading, DFSpace.m + 13)
     }
 
-    private func stepCard(_ step: WorkflowStep, index: Int, count: Int) -> some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            HStack {
-                Text(String(format: "%02d", index + 1))
-                    .font(DFType.tiny.weight(.semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(DFPalette.accent)
-                Spacer()
-                Menu {
-                    Button("编辑…") { editingStep = StepEditor(index: index, step: step) }
-                    if step.kind == .systemShortcut {
-                        Button("绑定快捷键…") { shortcutStep = index }
-                    }
-                    Divider()
-                    Button("上移") { Task { await model.moveStep(at: index, by: -1) } }
-                        .disabled(index == 0)
-                    Button("下移") { Task { await model.moveStep(at: index, by: 1) } }
-                        .disabled(index == count - 1)
-                    Button("删除", role: .destructive) { Task { await model.removeStep(at: index) } }
-                } label: {
-                    DFIcon(.ellipsis, size: 13).dfSecondaryText()
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            }
-            DFIcon(stepIcon(step.kind), size: 17)
+    private func stepRow(_ step: WorkflowStep, index: Int, processingCount: Int) -> some View {
+        HStack(spacing: DFSpace.m) {
+            Text(String(format: "%02d", index + 1))
+                .font(DFType.tiny.weight(.semibold))
+                .monospacedDigit()
                 .foregroundStyle(DFPalette.accent)
-            Text(WorkflowPresentation.stepKind(step.kind))
-                .font(DFType.bodyMedium)
-            Text(summary(step))
-                .font(DFType.tiny).dfSecondaryText().lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Spacer(minLength: 0)
-            if step.kind == .systemShortcut {
-                Text(shortcutName(step))
-                    .font(DFType.tiny)
-                    .foregroundStyle(DFPalette.accent)
-                    .lineLimit(1)
+                .frame(width: 28)
+            DFIcon(stepIcon(step.kind), size: 16)
+                .foregroundStyle(DFPalette.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(WorkflowPresentation.stepKind(step.kind)).font(DFType.bodyMedium)
+                Text(summary(step))
+                    .font(DFType.caption).dfSecondaryText().lineLimit(1)
             }
+            Spacer(minLength: DFSpace.s)
+            if step.kind == .systemShortcut {
+                Button("绑定快捷键…") { shortcutStep = index }
+                    .buttonStyle(.df(.plain, compact: true))
+            }
+            Button {
+                Task { await model.moveStep(at: index, by: -1) }
+            } label: {
+                DFIcon(.chevronRight, size: 12)
+                    .rotationEffect(.degrees(-90))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .dfSecondaryText()
+            .disabled(index == 0 || model.running)
+            .accessibilityLabel("上移")
+            Button {
+                Task { await model.moveStep(at: index, by: 1) }
+            } label: {
+                DFIcon(.chevronRight, size: 12)
+                    .rotationEffect(.degrees(90))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .dfSecondaryText()
+            .disabled(index >= processingCount - 1 || model.running)
+            .accessibilityLabel("下移")
+            Menu {
+                Button("编辑…") { editingStep = StepEditor(index: index, step: step) }
+                if step.kind == .systemShortcut {
+                    Button("绑定快捷键…") { shortcutStep = index }
+                }
+                Divider()
+                Button("删除", role: .destructive) { Task { await model.removeStep(at: index) } }
+            } label: {
+                DFIcon(.ellipsis, size: 14)
+                    .dfSecondaryText()
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
         }
-        .padding(DFSpace.m)
-        .frame(width: 156, height: 118, alignment: .topLeading)
-        .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-        }
+        .padding(.horizontal, DFSpace.m)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .modifier(DFHoverCard())
+        .contentShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
         .onTapGesture { editingStep = StepEditor(index: index, step: step) }
+    }
+
+    /// 流水线末端：结果去向（只保留 / 复制 / 粘贴，三选一）；自动运行共用这一设置。
+    private func outputRow(_ target: WorkflowResultTarget) -> some View {
+        HStack(spacing: DFSpace.m) {
+            DFIcon(target == .paste ? .clipboard : (target == .copy ? .copy : .eye), size: 16)
+                .foregroundStyle(DFPalette.accent)
+                .frame(width: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("结果去向").font(DFType.bodyMedium)
+                Text(WorkflowPresentation.outputHint(target))
+                    .font(DFType.caption).dfSecondaryText().lineLimit(2)
+            }
+            Spacer(minLength: DFSpace.s)
+            DFSegmented(
+                options: WorkflowPresentation.outputTargets,
+                selection: Binding(
+                    get: { target },
+                    set: { value in Task { await model.setOutput(value) } }
+                )
+            )
+            .frame(width: 330)
+            .disabled(model.running)
+        }
+        .padding(.horizontal, DFSpace.m)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .dfCard(radius: DFRadius.control)
     }
 
     private func stepIcon(_ kind: WorkflowStepKind) -> DFLucideIcon {

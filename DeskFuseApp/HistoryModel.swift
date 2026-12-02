@@ -302,15 +302,26 @@ final class AppRuntime: ObservableObject {
             workflows = opened
             let bridge = WorkflowAutomationBridge(runtime: self)
             automationBridge = bridge
-            automation = NativeWorkflowAutomationController(
+            let controller = NativeWorkflowAutomationController(
                 directory: directory.appendingPathComponent("Workflows/Automation", isDirectory: true),
                 hooks: bridge.hooks(),
                 pasteboard: board
             )
+            automation = controller
             automationContexts.removeAll()
             automationContextOrder.removeAll()
             workflowReady = true
             workflowError = nil
+            if !ephemeral {
+                Task { @MainActor [weak self, weak controller] in
+                    guard let self, let controller, !self.stopping else { return }
+                    try? await controller.loadDocument()
+                    let snapshot = await controller.snapshot()
+                    if snapshot.rules.contains(where: { $0.isEnabled }), !snapshot.isStarted {
+                        try? await controller.start()
+                    }
+                }
+            }
         } catch {
             automation = nil
             automationBridge = nil

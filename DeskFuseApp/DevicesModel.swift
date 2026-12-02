@@ -26,6 +26,7 @@ final class DevicesModel: ObservableObject {
     }
     var discovery: NativeDiscovery?
     @Published var networkInterfaces: [NativeNetworkInterface] = []
+    @Published private(set) var ipv4Interfaces: [NativeIPv4Interface] = []
     @Published var selectedNetworkInterface = ""
     let interfaceInventory = NativeNetworkInterfaces()
     var connectionEnvironment: NativeConnectionEnvironmentObserver?
@@ -299,12 +300,14 @@ final class DevicesModel: ObservableObject {
         if !mouseProfilesModel.loaded { await mouseProfilesModel.refresh() }
         mouseHardware.startBackground()
         observeConnectionEnvironment()
-        interfaceInventory.onInterfaces = { [weak self] in
+        interfaceInventory.onInterfaces = { [weak self] interfaces in
             guard let self else { return }
-            self.networkInterfaces = $0
+            self.networkInterfaces = interfaces
+            self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: interfaces)
             self.wifiEnvironmentObserver?.refreshNow()
-            for session in self.sessions { session.retryReconnectNow() }
+            for session in self.sessions { session.networkInterfacesDidChange(interfaces) }
         }
+        self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: [])
         interfaceInventory.start()
         installClipboardObserver()
         startInputEnvironmentMonitor()
@@ -321,7 +324,9 @@ final class DevicesModel: ObservableObject {
                 localFingerprint = loaded.deviceID.displayFingerprint
                 peers = try await PeerTrustAdministration.list(directory: directory)
                 inputLocalDisplays = try Self.localInputDisplays()
-                if inputLocalDisplayID.isEmpty { inputLocalDisplayID = inputLocalDisplays.first?.id ?? "" }
+                if inputLocalDisplayID.isEmpty || !inputLocalDisplays.contains(where: { $0.id == inputLocalDisplayID }) {
+                    inputLocalDisplayID = inputLocalDisplays.first?.id ?? ""
+                }
                 initializeInputEnvironment(localDevice: loaded.deviceID)
             } catch { record(error) }
         }
@@ -524,23 +529,56 @@ final class DevicesModel: ObservableObject {
         browser.onFailure = { _ in failed = true }
         browser.start()
         defer { browser.stop() }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
         while found == nil, !failed, !Task.isCancelled, !stopping, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(50))
         }
-        // Per-interface results of the same service arrive in separate batches.
-        if found != nil { try? await Task.sleep(for: .milliseconds(300)) }
+        // Per-interface results of the same service arrive in separate batches;
+        // keep collecting briefly until the highest-priority local interface appears.
+        if found != nil {
+            let preferredLocalName = networkInterfaces
+                .filter { !NativeNetworkInterfaces.isSystemVirtualInterface($0.name) }
+                .sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }
+                .first?.name
+            let collectDeadline = ContinuousClock.now.advanced(by: .milliseconds(800))
+            while !Task.isCancelled, !stopping, ContinuousClock.now < collectDeadline {
+                if let preferredLocalName, found?.interfaces.contains(preferredLocalName) == true {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
         return Task.isCancelled || stopping ? nil : found
     }
 
-    /// Automatic route: rank the interfaces the peer was seen on and rotate on each retry;
-    /// after every candidate, one slot lets the system pick the route.
-    func automaticRoute(seenOn names: [String], attempt: Int) -> (binding: NativeInterfaceBinding, kind: String)? {
-        let ranked = networkInterfaces.filter { names.contains($0.name) }.sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }
-        guard !ranked.isEmpty else { return nil }
-        let slot = max(0, attempt - 1) % (ranked.count + 1)
-        guard slot < ranked.count else { return nil }
-        let choice = ranked[slot]
+    /// Automatic route: prefer lowest-latency probed interfaces first, then rank all
+    /// candidate interfaces (including active Thunderbolt `bridge*` even when omitted
+    /// by Bonjour), rotating on each retry with a system-route fallback slot.
+    func automaticRoute(
+        seenOn names: [String],
+        attempt: Int,
+        preferredInterfaces: [String] = []
+    ) -> (binding: NativeInterfaceBinding, kind: String)? {
+        var ordered: [NativeNetworkInterface] = []
+        var seenOrder = Set<String>()
+        for name in preferredInterfaces {
+            if let matched = networkInterfaces.first(where: { $0.name == name }), seenOrder.insert(matched.name).inserted {
+                ordered.append(matched)
+            }
+        }
+        let discoveredPool = networkInterfaces
+            .filter { names.contains($0.name) || $0.name.hasPrefix("bridge") }
+            .sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }
+        let fallbackPool = discoveredPool.isEmpty
+            ? networkInterfaces.sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }
+            : discoveredPool
+        for iface in fallbackPool where seenOrder.insert(iface.name).inserted {
+            ordered.append(iface)
+        }
+        guard !ordered.isEmpty else { return nil }
+        let slot = max(0, attempt) % (ordered.count + 1)
+        guard slot < ordered.count else { return nil }
+        let choice = ordered[slot]
         guard let binding = try? interfaceInventory.binding(named: choice.name) else { return nil }
         return (binding, choice.kind)
     }

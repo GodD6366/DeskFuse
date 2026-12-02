@@ -265,7 +265,8 @@ private extension ClipboardCaptureWorkerClient {
                 descriptor: WorkflowAutomationInput(
                     contentType: .files,
                     byteCount: payload.fileByteCount,
-                    digest: digest
+                    digest: digest,
+                    isImageOnly: WorkflowAutomationInput.areAllImageFiles(payload.fileURLs)
                 ),
                 content: .files(payload.fileURLs),
                 isOwnPublication: payload.isOwnPublication

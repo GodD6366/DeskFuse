@@ -181,6 +181,7 @@ enum DeskFuseSupport {
         return NSPasteboard.general.setString(text, forType: .string)
     }
 
+    static var websiteURL: URL? { URL(string: "https://deskfuse.godd.cc") }
     static var releasesURL: URL? { URL(string: "https://github.com/GodD6366/DeskFuse/releases") }
     static var issuesURL: URL? { URL(string: "https://github.com/GodD6366/DeskFuse/issues") }
 }

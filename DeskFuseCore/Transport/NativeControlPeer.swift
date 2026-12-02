@@ -20,6 +20,7 @@ public final class NativeControlPeer {
     /// surfaces as an explicit admission timeout on the requester.
     public var onWorkflowRemote: @MainActor (WorkflowRemoteMessage) throws -> Void = { _ in }
     public var onUpdate: @MainActor (UpdateWireMessage) -> Void = { _ in }
+    public var onRouteEndpoints: @MainActor (PeerRouteAdvertisement) -> Void = { _ in }
     /// Independent bounded main `.data` stream events. A stream failure is
     /// reported here and never closes Control, Input or the authenticated main.
     public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
@@ -51,6 +52,7 @@ public final class NativeControlPeer {
     public var workflowsAvailable: Bool { isActive && session?.negotiated.contains(.workflows) == true }
     public var workflowRemoteAvailable: Bool { isActive && session?.negotiated.contains(.workflowRemote) == true }
     public var updatesAvailable: Bool { isActive && session?.negotiated.contains(.updates) == true }
+    public var routeProbeAvailable: Bool { isActive && session?.negotiated.contains(.routeProbe) == true }
     var updateVersionAvailable: Bool { isActive && session?.negotiated.contains([.updates, .updateVersion]) == true }
     var updatePullAvailable: Bool { isActive && session?.negotiated.contains([.updates, .updatePull]) == true }
     var updateSendChunkMaximum: Int { updateChunkMaximum(session?.sendMaximum) }
@@ -260,6 +262,11 @@ public final class NativeControlPeer {
     public func sendUpdate(_ message: UpdateWireMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         try enqueue(session.update(message))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+    public func sendRouteEndpoints(_ ad: PeerRouteAdvertisement) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueue(session.routeEndpoints(ad))
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
     public func sendBulk(_ message: BulkControlMessage) throws {
@@ -634,6 +641,7 @@ public final class NativeControlPeer {
         if let message = effects.workflow { try onWorkflow(message) }
         if let message = effects.workflowRemote { try onWorkflowRemote(message) }
         if let message = effects.update { onUpdate(message) }
+        if let ad = effects.routeEndpoints { onRouteEndpoints(ad) }
         if let message = effects.audio {
             synchronizeAudioBinding()
             let now = Self.nowNanos

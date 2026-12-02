@@ -13,6 +13,7 @@ struct SettingsPageView: View {
     @ObservedObject private var hotKeyRegistration = NativeHistoryPanelHotKey.shared
     @ObservedObject private var shelfHotKeyRegistration = NativeHistoryPanelHotKey.shelf
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var historyPanelHotKeyEnabled = true
     @State private var historyPanelHotKeyCode: UInt32 = NativeHistoryPanelHotKeyDefaults.binding.keyCode
@@ -39,12 +40,17 @@ struct SettingsPageView: View {
                              actionTitle: "恢复默认并重试", action: { runtime.resetPreferencesAndRetry() })
                         .disabled(runtime.preferencesSaving)
                 }
-                switch category {
-                case .general: general
-                case .permissions: PermissionsPage()
-                case .about: about
+                Group {
+                    switch category {
+                    case .general: general
+                    case .permissions: PermissionsPage()
+                    case .about: about
+                    }
                 }
+                .id(category)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
             }
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: category)
             .frame(maxWidth: 660, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DFMetrics.pageInset)
@@ -52,7 +58,7 @@ struct SettingsPageView: View {
             .padding(.bottom, DFMetrics.pageBottomInset)
         }
         .scrollIndicators(.never)
-        .background(DFPalette.canvas(scheme))
+        .background(Color.clear)
         .task {
             loadFields()
             refreshLogin()
@@ -406,12 +412,6 @@ struct SettingsPageView: View {
                 Button("反馈问题…") { DeskFuseSupport.feedback() }
                     .buttonStyle(.df(.secondary, compact: true))
             }
-            if DeskFuseSupport.releasesURL != nil || DeskFuseSupport.issuesURL != nil {
-                DFDivider()
-                DFSettingRow(title: "发行说明与问题追踪") {
-                    HStack(spacing: DFSpace.s) {
-                        if let url = DeskFuseSupport.releasesURL {
-                            Button("发行说明") { NSWorkspace.shared.open(url) }
             DFDivider()
             DFSettingRow(title: "诊断日志", detail: "保留近 7 天，不含剪贴板与文件内容。导出包含崩溃报告。") {
                 HStack(spacing: DFSpace.s) {
@@ -421,6 +421,16 @@ struct SettingsPageView: View {
                         .buttonStyle(.df(.secondary, compact: true))
                 }
             }
+            if DeskFuseSupport.websiteURL != nil || DeskFuseSupport.releasesURL != nil || DeskFuseSupport.issuesURL != nil {
+                DFDivider()
+                DFSettingRow(title: "相关链接") {
+                    HStack(spacing: DFSpace.s) {
+                        if let url = DeskFuseSupport.websiteURL {
+                            Button("官方网站") { NSWorkspace.shared.open(url) }
+                                .buttonStyle(.df(.secondary, compact: true))
+                        }
+                        if let url = DeskFuseSupport.releasesURL {
+                            Button("发行说明") { NSWorkspace.shared.open(url) }
                                 .buttonStyle(.df(.secondary, compact: true))
                         }
                         if let url = DeskFuseSupport.issuesURL {

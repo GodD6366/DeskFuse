@@ -142,6 +142,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         main.addItem(edit)
         let help = NSMenuItem()
         let helpMenu = NSMenu(title: "帮助")
+        let website = NSMenuItem(title: "官方网站", action: #selector(openWebsite), keyEquivalent: "")
+        website.target = self; helpMenu.addItem(website)
+        helpMenu.addItem(.separator())
         let diagnostics = NSMenuItem(title: "复制版本与环境信息", action: #selector(copyEnvironment), keyEquivalent: "")
         diagnostics.target = self; helpMenu.addItem(diagnostics)
         let feedback = NSMenuItem(title: "反馈问题…", action: #selector(feedback), keyEquivalent: "")
@@ -182,6 +185,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             let modeItem = NSMenuItem(title: mode.title, action: #selector(selectAppearance(_:)), keyEquivalent: "")
             modeItem.target = self
             modeItem.representedObject = mode.rawValue
+            modeItem.image = NSImage(systemSymbolName: mode.symbol, accessibilityDescription: mode.title)
             appearanceMenu.addItem(modeItem)
         }
         appearanceItem.submenu = appearanceMenu
@@ -347,6 +351,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         HistoryPanelTargetTracker.shared.start()
     }
 
+    @objc private func openWebsite() {
+        if let url = DeskFuseSupport.websiteURL { NSWorkspace.shared.open(url) }
+    }
     @objc private func feedback() { DeskFuseSupport.feedback() }
     @objc private func exportDiagnostics() { DeskFuseSupport.exportDiagnostics() }
     @objc private func openLogsFolder() { DeskFuseSupport.openLogsFolder() }
@@ -1655,6 +1662,22 @@ extension NativeAppearanceMode {
         case .system: "自动"
         case .light: "浅色"
         case .dark: "深色"
+        }
+    }
+
+    var icon: DFLucideIcon {
+        switch self {
+        case .system: .sunMoon
+        case .light: .sun
+        case .dark: .moon
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon"
         }
     }
 

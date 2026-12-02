@@ -168,7 +168,7 @@ struct FeatureDisabledGateView: View {
             .frame(maxWidth: .infinity, minHeight: 460)
         }
         .scrollIndicators(.never)
-        .background(DFPalette.canvas(scheme))
+        .background(Color.clear)
         .task(id: feature) {
             permissionGranted = feature.isPermissionGranted()
             while !Task.isCancelled {

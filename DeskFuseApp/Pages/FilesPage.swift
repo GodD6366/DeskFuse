@@ -15,6 +15,7 @@ struct FilesPageView: View {
     @State private var copyFeedbackTask: Task<Void, Never>?
     @State private var lanActionError: String?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var onlinePeers: [TrustedPeer] {
         model.peers.filter { model.session(for: $0)?.mainActive == true }
@@ -37,9 +38,12 @@ struct FilesPageView: View {
         session?.filesAvailable == true && session?.transferBusy != true
     }
 
-    private var hasTasks: Bool {
-        guard let session else { return false }
-        return !session.outgoingFiles.isEmpty || !session.transferItems.isEmpty
+    private var totalTaskCount: Int {
+        (session?.outgoingFiles.count ?? 0) + (session?.transferItems.count ?? 0) + lanWeb.tasks.count
+    }
+
+    private var hasAnyTasks: Bool {
+        totalTaskCount > 0
     }
 
     var body: some View {
@@ -49,17 +53,30 @@ struct FilesPageView: View {
     }
 
     private var page: some View {
-        HStack(spacing: 0) {
-            leftPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            DFVerticalDivider()
-            rightPane
-                .frame(width: 360)
-                .frame(maxHeight: .infinity)
+        ScrollView {
+            VStack(alignment: .leading, spacing: DFSpace.m) {
+                if let runtime = model.runtime { TransferCacheNotice(runtime: runtime) }
+                if let error = session?.transferError {
+                    DFNotice(tone: .warning, title: "传输未完成", message: error,
+                             actionTitle: "反馈问题", action: { DeskFuseSupport.feedback(error: error) })
+                }
+                if let lanNotice = lanActionError ?? lanWeb.error {
+                    DFNotice(tone: .warning, title: "局域网传输", message: lanNotice)
+                }
+
+                transferHubCard
+            }
+            .frame(maxWidth: DFMetrics.focusMaxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, DFMetrics.pageInset)
+            .padding(.top, DFSpace.l)
+            .padding(.bottom, DFMetrics.pageBottomInset)
         }
-        .background(DFPalette.canvas(scheme))
+        .scrollIndicators(.never)
+        .background(Color.clear)
         .onAppear { selectDefaultPeer() }
         .onChange(of: model.peers.count) { _, _ in selectDefaultPeer() }
+        .onChange(of: lanWeb.liveAddress) { _, _ in addressCopied = false }
         .confirmationDialog("清理这条传输任务？", isPresented: Binding(
             get: { clearing != nil },
             set: { if !$0 { clearing = nil } }
@@ -75,177 +92,261 @@ struct FilesPageView: View {
         }
     }
 
-    // MARK: - 左侧发送区
+    // MARK: - 统一传输中心卡片
 
-    private var leftPane: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DFSpace.l) {
-                if let runtime = model.runtime { TransferCacheNotice(runtime: runtime) }
-                if let error = session?.transferError {
-                    DFNotice(tone: .warning, title: "传输未完成", message: error,
-                             actionTitle: "反馈问题", action: { DeskFuseSupport.feedback(error: error) })
-                }
-                if let lanNotice = lanActionError ?? lanWeb.error {
-                    DFNotice(tone: .warning, title: "局域网传输", message: lanNotice)
-                }
+    private var transferHubCard: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                sendColumn
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(DFMetrics.cardPadding)
 
-                lanWebSection
+                DFVerticalDivider()
 
-                sendSection
+                lanWebColumn
+                    .frame(width: 348, alignment: .topLeading)
+                    .padding(DFMetrics.cardPadding)
             }
-            .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.l)
-            .padding(.bottom, DFMetrics.pageBottomInset)
+
+            DFDivider()
+
+            tasksSection
+                .padding(DFMetrics.cardPadding)
         }
-        .scrollIndicators(.never)
-        .onChange(of: lanWeb.liveAddress) { _, _ in addressCopied = false }
+        .dfCard()
     }
 
-    private var lanWebSection: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            Text("手机扫码传输")
-                .font(DFType.caption.weight(.semibold))
-                .dfSecondaryText()
+    // MARK: - 左上：发送文件给 Mac
 
-            VStack(spacing: 0) {
-                HStack(spacing: DFSpace.m) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("允许局域网访问")
-                            .font(DFType.section)
-                        Text("同一局域网内的手机扫码即可发送照片或文字。")
-                            .font(DFType.detail)
-                            .dfSecondaryText()
+    private var sendColumn: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            HStack(spacing: DFSpace.s) {
+                DFIcon(.send, size: 13)
+                    .foregroundStyle(DFPalette.accent)
+                Text("发送文件给 Mac")
+                    .font(DFType.section)
+                Spacer(minLength: DFSpace.xs)
+                if onlinePeers.count > 1 {
+                    DFMenuPicker(
+                        accessibilityLabel: "发送到",
+                        options: onlinePeers.map { ($0.deviceID.fingerprint, $0.name) },
+                        selection: Binding(
+                            get: { selectedPeer?.deviceID.fingerprint ?? "" },
+                            set: { selectedPeerID = $0 }
+                        ),
+                        width: 164
+                    )
+                } else if let peer = selectedPeer, !onlinePeers.isEmpty {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(DFPalette.success)
+                            .frame(width: 6, height: 6)
+                        Text(peer.name)
+                            .font(DFType.detail.weight(.medium))
+                            .lineLimit(1)
                     }
-                    Spacer(minLength: DFSpace.s)
-                    if lanWeb.configuring {
-                        ProgressView().controlSize(.small)
-                    }
-                    Toggle("", isOn: Binding(
-                        get: { lanWeb.effectiveEnabled },
-                        set: { lanWeb.setEnabled($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(lanWeb.configuring)
-                    .accessibilityLabel("允许局域网访问")
+                    .padding(.horizontal, DFSpace.s)
+                    .frame(height: DFMetrics.compactControlHeight)
+                    .background(DFPalette.control(scheme),
+                                in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                } else {
+                    Button("前往设备") { navigate(.devices) }
+                        .buttonStyle(.df(.plain, compact: true))
                 }
-                .padding(DFMetrics.cardPadding)
+            }
 
-                DFDivider()
+            dropArea
 
-                if let address = lanWeb.liveAddress {
-                    HStack(alignment: .center, spacing: DFSpace.l) {
-                        if let qr = lanWeb.effectiveQRImage {
-                            Image(nsImage: qr)
-                                .interpolation(.none)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: 128, height: 128)
-                                .padding(DFSpace.s)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                                        .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-                                }
-                                .accessibilityLabel("用手机相机扫描二维码打开局域网传输网页")
-                        } else {
-                            VStack(spacing: DFSpace.xs) {
-                                DFIcon(.qr, size: 36, lineWidth: 1.3).dfSecondaryText()
-                                Text("二维码不可用").font(DFType.detail)
-                                Text("仍可使用访问地址打开网页。").font(DFType.caption).dfSecondaryText()
-                            }
-                            .frame(width: 144, height: 144)
-                        }
-
-                        VStack(alignment: .leading, spacing: DFSpace.s) {
-                            Text("用手机相机扫码")
-                                .font(DFType.section)
-                            Text("发送照片或文字，也可取用 Mac 列表内容。")
-                                .font(DFType.detail)
-                                .dfSecondaryText()
-
-                            if lanWeb.addresses.count > 1 {
-                                DFMenuPicker(
-                                    accessibilityLabel: "访问地址",
-                                    options: lanWeb.addresses.map { (value: $0, title: $0) },
-                                    selection: $lanWeb.selectedAddress,
-                                    width: 240
-                                )
-                            } else {
-                                Text(address)
-                                    .font(DFType.monoStrong)
-                                    .padding(.horizontal, DFSpace.s)
-                                    .padding(.vertical, DFSpace.xs)
-                                    .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
-                            }
-
-                            HStack(spacing: DFSpace.s) {
-                                Button {
-                                    if let entry = lanWeb.entryAddress { copyLanAddress(entry) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        DFIcon(addressCopied ? .check : .copy, size: 13)
-                                        Text(addressCopied ? "已复制地址" : "复制地址")
-                                    }
-                                }
-                                .buttonStyle(.df(.secondary, compact: true))
-
-                                Button {
-                                    if let entry = lanWeb.entryAddress { openLanAddress(entry) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        DFIcon(.external, size: 13)
-                                        Text("打开网页")
-                                    }
-                                }
-                                .buttonStyle(.df(.secondary, compact: true))
-                            }
-                            .disabled(lanWeb.configuring || lanWeb.entryAddress == nil)
-
-                            Button("重新生成二维码") {
-                                lanActionError = nil
-                                addressCopied = false
-                                copyFeedbackTask?.cancel()
-                                Task { await lanWeb.regenerateQRCode() }
-                            }
-                            .buttonStyle(.df(.plain, compact: true))
-                            .disabled(!lanWeb.canRegenerateQRCode)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: DFSpace.s) {
+                if let status = session?.transferStatus, !status.isEmpty {
+                    HStack(spacing: 4) {
+                        DFIcon(.checkCircle, size: 12)
+                        Text(status)
+                            .lineLimit(1)
                     }
-                    .padding(DFMetrics.cardPadding)
+                    .font(DFType.caption)
+                    .foregroundStyle(DFPalette.success)
+                } else {
+                    Text(onlinePeers.isEmpty
+                         ? (model.peers.isEmpty ? "尚未配对其他 Mac" : "已配对电脑当前离线")
+                         : "发送后修改原文件不影响已传内容")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                    .lineLimit(1)
+                }
+                Spacer(minLength: DFSpace.xs)
+                Button("选择文件") {
+                    Task { await session?.chooseFiles() }
+                }
+                .buttonStyle(.df(.primary, compact: true))
+                .disabled(!canSend)
+            }
+        }
+    }
+
+    // MARK: - 右上：手机扫码传输
+
+    private var lanWebColumn: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            HStack(spacing: DFSpace.s) {
+                DFIcon(.qr, size: 13)
+                    .foregroundStyle(lanWeb.liveAddress != nil ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                Text("手机扫码传输")
+                    .font(DFType.section)
+                if lanWeb.liveAddress != nil {
+                    Circle()
+                        .fill(DFPalette.success)
+                        .frame(width: 6, height: 6)
+                }
+                Spacer(minLength: DFSpace.xs)
+                if lanWeb.configuring {
+                    ProgressView().controlSize(.small)
+                }
+                Toggle("", isOn: Binding(
+                    get: { lanWeb.effectiveEnabled },
+                    set: { lanWeb.setEnabled($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(lanWeb.configuring)
+                .accessibilityLabel("允许局域网访问")
+            }
+
+            Group {
+                if let address = lanWeb.liveAddress {
+                    VStack(alignment: .leading, spacing: DFSpace.s) {
+                        HStack(alignment: .center, spacing: DFSpace.m) {
+                            if let qr = lanWeb.effectiveQRImage {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 112, height: 112)
+                                    .padding(6)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                            .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                                    }
+                                    .accessibilityLabel("用手机相机扫描二维码打开局域网传输网页")
+                            } else {
+                                VStack(spacing: DFSpace.xs) {
+                                    DFIcon(.qr, size: 32, lineWidth: 1.3).dfSecondaryText()
+                                    Text("二维码不可用").font(DFType.caption).dfSecondaryText()
+                                }
+                                .frame(width: 124, height: 124)
+                                .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                            }
+
+                            VStack(alignment: .leading, spacing: DFSpace.s) {
+                                Text("扫码互传照片与文字")
+                                    .font(DFType.detail)
+                                    .dfSecondaryText()
+
+                                if lanWeb.addresses.count > 1 {
+                                    DFMenuPicker(
+                                        accessibilityLabel: "访问地址",
+                                        options: lanWeb.addresses.map { (value: $0, title: $0) },
+                                        selection: $lanWeb.selectedAddress,
+                                        width: 184
+                                    )
+                                } else {
+                                    Text(address)
+                                        .font(DFType.monoStrong)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .padding(.horizontal, DFSpace.s)
+                                        .padding(.vertical, DFSpace.xs)
+                                        .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                                }
+
+                                HStack(spacing: DFSpace.xs) {
+                                    Button {
+                                        if let entry = lanWeb.entryAddress { copyLanAddress(entry) }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            DFIcon(addressCopied ? .check : .copy, size: 12)
+                                            Text(addressCopied ? "已复制" : "复制")
+                                        }
+                                        .contentTransition(.opacity)
+                                        .animation(reduceMotion ? nil : DFMotion.snappy, value: addressCopied)
+                                    }
+                                    .buttonStyle(.df(.secondary, compact: true))
+                                    .disabled(lanWeb.configuring || lanWeb.entryAddress == nil)
+
+                                    Button {
+                                        if let entry = lanWeb.entryAddress { openLanAddress(entry) }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            DFIcon(.external, size: 12)
+                                            Text("打开")
+                                        }
+                                    }
+                                    .buttonStyle(.df(.secondary, compact: true))
+                                    .disabled(lanWeb.configuring || lanWeb.entryAddress == nil)
+
+                                    Button {
+                                        lanActionError = nil
+                                        addressCopied = false
+                                        copyFeedbackTask?.cancel()
+                                        Task { await lanWeb.regenerateQRCode() }
+                                    } label: {
+                                        DFIcon(.refreshCw, size: 13)
+                                            .frame(width: DFMetrics.compactControlHeight, height: DFMetrics.compactControlHeight)
+                                            .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                                    .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                                            }
+                                            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                                    }
+                                    .buttonStyle(.dfPressScale)
+                                    .accessibilityLabel("重新生成二维码")
+                                    .disabled(!lanWeb.canRegenerateQRCode)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 164, alignment: .center)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985)))
                 } else {
                     VStack(spacing: DFSpace.s) {
-                        DFIcon(.qr, size: 36, lineWidth: 1.2)
-                            .dfSecondaryText()
-                        Text(lanWeb.effectiveEnabled ? "等待可访问地址" : "开启后扫码传输")
-                            .font(DFType.title)
+                        ZStack {
+                            Circle()
+                                .fill(DFPalette.control(scheme))
+                                .frame(width: 44, height: 44)
+                            DFIcon(.qr, size: 20, lineWidth: 1.4)
+                                .dfSecondaryText()
+                        }
+                        Text(lanWeb.effectiveEnabled ? "等待局域网地址" : "扫码传输照片与文字")
+                            .font(DFType.bodyMedium)
                         Text(lanWeb.effectiveEnabled
-                             ? "服务成功监听局域网后，二维码和地址会显示在这里。"
-                             : "开启开关后，二维码和访问地址会显示在这里。")
-                            .font(DFType.detail)
-                            .dfSecondaryText()
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 340)
+                             ? "服务监听成功后会在此显示二维码。"
+                             : "开启后，同一局域网手机扫码即可互传。")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .multilineTextAlignment(.center)
                         if !lanWeb.effectiveEnabled {
-                            Button("开启") { lanWeb.setEnabled(true) }
-                                .buttonStyle(.dfPrimary)
+                            Button("开启局域网访问") { lanWeb.setEnabled(true) }
+                                .buttonStyle(.df(.secondary, compact: true))
                                 .disabled(lanWeb.configuring)
                                 .padding(.top, DFSpace.xxs)
                         }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, DFSpace.l)
-                    .padding(.horizontal, DFMetrics.cardPadding)
+                    .frame(maxWidth: .infinity, minHeight: 164, alignment: .center)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985)))
                 }
             }
-            .dfCard()
 
-            Text("离开此页仍保持可用；重启后自动恢复上次的开关。")
+            Text("离开此页仍保持开启，重启后自动恢复。")
                 .font(DFType.caption)
                 .dfSecondaryText()
-                .padding(.horizontal, DFSpace.xs)
+                .lineLimit(1)
         }
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: lanWeb.effectiveEnabled)
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: lanWeb.liveAddress == nil)
     }
 
     private func copyLanAddress(_ address: String) {
@@ -281,46 +382,6 @@ struct FilesPageView: View {
         lanActionError = nil
     }
 
-    private var sendSection: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("发送文件")
-                    .font(DFType.caption.weight(.semibold))
-                    .dfSecondaryText()
-                Spacer()
-                if let status = session?.transferStatus, !status.isEmpty {
-                    HStack(spacing: 4) {
-                        DFIcon(.checkCircle, size: 12)
-                        Text(status)
-                    }
-                    .font(DFType.caption)
-                    .foregroundStyle(DFPalette.success)
-                } else {
-                    Text("文件会自动保存到对方的下载文件夹")
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                }
-            }
-
-            VStack(spacing: 0) {
-                dropArea
-                    .padding(DFSpace.m)
-
-                DFDivider()
-
-                sendFooterBar
-                    .padding(.horizontal, DFMetrics.cardPadding)
-                    .padding(.vertical, DFSpace.m)
-            }
-            .dfCard()
-
-            Text("文件只发送给下方选中的在线电脑；发送后继续修改原文件不会影响已发送内容。")
-                .font(DFType.caption)
-                .dfSecondaryText()
-                .padding(.horizontal, DFSpace.xs)
-        }
-    }
-
     private var dropArea: some View {
         Button {
             if canSend {
@@ -330,13 +391,14 @@ struct FilesPageView: View {
             }
         } label: {
             VStack(spacing: DFSpace.s) {
-                DFIcon(.tray, size: 40, lineWidth: 1.2)
+                DFIcon(.tray, size: 32, lineWidth: 1.3)
                     .foregroundStyle(dropTargeted ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                    .scaleEffect(dropTargeted && !reduceMotion ? 1.08 : 1)
                 Text(dropTargeted ? "松开即可发送" : "拖入文件或文件夹")
                     .font(DFType.section)
                     .foregroundStyle(.primary)
                 Text(canSend
-                     ? "或点击选择 · 只会发送给下方选中的在线电脑"
+                     ? "点击或拖入 · 自动保存到对方下载文件夹"
                      : (model.peers.isEmpty
                         ? "请先在设备页添加并连接另一台 Mac"
                         : "当前选中的电脑离线或未开启文件传输"))
@@ -344,8 +406,8 @@ struct FilesPageView: View {
                     .dfSecondaryText()
                     .multilineTextAlignment(.center)
             }
-            .frame(maxWidth: .infinity, minHeight: 240)
-            .padding(DFSpace.l)
+            .frame(maxWidth: .infinity, minHeight: 164)
+            .padding(DFSpace.m)
             .background {
                 RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
                     .fill(dropTargeted ? DFPalette.accent.opacity(0.10) : DFPalette.control(scheme))
@@ -359,7 +421,9 @@ struct FilesPageView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.dfPressScale)
+        .scaleEffect(dropTargeted && !reduceMotion ? 1.012 : 1)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: dropTargeted)
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in
             guard canSend, let session else { return false }
             for provider in providers {
@@ -374,72 +438,33 @@ struct FilesPageView: View {
         }
     }
 
-    private var sendFooterBar: some View {
-        HStack(spacing: DFSpace.s) {
-            if onlinePeers.isEmpty {
-                Text(model.peers.isEmpty ? "还没有在线电脑" : "已配对电脑目前离线")
-                    .font(DFType.detail)
-                    .dfSecondaryText()
-                Button("前往设备") { navigate(.devices) }
-                    .buttonStyle(.df(.plain, compact: true))
-                Spacer()
-                Button("发送") {}
-                    .buttonStyle(.dfPrimary)
-                    .disabled(true)
-            } else {
-                Text("发送到")
-                    .font(DFType.detail)
-                    .dfSecondaryText()
-                if onlinePeers.count > 1 {
-                    DFMenuPicker(
-                        accessibilityLabel: "发送到",
-                        options: onlinePeers.map { ($0.deviceID.fingerprint, $0.name) },
-                        selection: Binding(
-                            get: { selectedPeer?.deviceID.fingerprint ?? "" },
-                            set: { selectedPeerID = $0 }
-                        ),
-                        width: 180
-                    )
-                } else if let peer = selectedPeer {
-                    HStack(spacing: 6) {
-                        Circle().fill(DFPalette.success).frame(width: 6, height: 6)
-                        Text(peer.name).font(DFType.bodyMedium).lineLimit(1)
-                    }
-                    .padding(.horizontal, DFSpace.s)
-                    .frame(height: 28)
-                    .background(DFPalette.control(scheme),
-                                in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
-                }
-                Spacer()
-                Button("选择文件发送") {
-                    Task { await session?.chooseFiles() }
-                }
-                .buttonStyle(.dfPrimary)
-                .disabled(!canSend)
-            }
-        }
-    }
+    // MARK: - 底部：统一传输任务
 
-    // MARK: - 右侧传输任务
-
-    private var rightPane: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DFSpace.s) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("传输任务")
-                        .font(DFType.caption.weight(.semibold))
+    private var tasksSection: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            HStack(spacing: DFSpace.s) {
+                DFIcon(.arrowUpDown, size: 13)
+                    .foregroundStyle(DFPalette.secondaryText(scheme))
+                Text("传输任务")
+                    .font(DFType.section)
+                if totalTaskCount > 0 {
+                    Text("\(totalTaskCount)")
+                        .font(DFType.caption.weight(.medium))
+                        .monospacedDigit()
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(DFPalette.control(scheme), in: Capsule())
                         .dfSecondaryText()
-                    Spacer()
-                    if let session, hasTasks {
-                        Text("\(session.outgoingFiles.count + session.transferItems.count)")
-                            .font(DFType.caption)
-                            .monospacedDigit()
-                            .dfSecondaryText()
-                    }
                 }
+                Spacer(minLength: DFSpace.s)
+                Text("跨 Mac 复制文件时，粘贴即自动传输")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+            }
 
+            if hasAnyTasks {
                 VStack(spacing: 0) {
-                    if let session, hasTasks {
+                    if let session {
                         let outgoing = session.outgoingFiles
                         let incoming = session.transferItems
                         ForEach(Array(outgoing.enumerated()), id: \.element.transferID) { index, manifest in
@@ -450,118 +475,103 @@ struct FilesPageView: View {
                             if index > 0 || !outgoing.isEmpty { DFDivider() }
                             incomingRow(item, session: session)
                         }
-                    } else {
-                        VStack(spacing: DFSpace.m) {
-                            DFIcon(.arrowUpDown, size: 40, lineWidth: 1.2)
-                                .dfSecondaryText()
-                            Text("还没有传输任务")
-                                .font(DFType.title)
-                            Text("开启剪贴板同步后，在另一台 Mac 复制文件，即可在本机 Finder 直接粘贴。")
-                                .font(DFType.detail)
-                                .dfSecondaryText()
-                                .multilineTextAlignment(.center)
-                            Button("选择文件发送") {
-                                if canSend {
-                                    Task { await session?.chooseFiles() }
-                                } else {
-                                    navigate(.devices)
-                                }
-                            }
-                            .buttonStyle(.dfPrimary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 32)
-                        .padding(.horizontal, DFSpace.m)
+                    }
+                    let macTaskCount = (session?.outgoingFiles.count ?? 0) + (session?.transferItems.count ?? 0)
+                    ForEach(Array(lanWeb.tasks.enumerated()), id: \.element.id) { index, task in
+                        if index > 0 || macTaskCount > 0 { DFDivider() }
+                        lanUploadRow(task)
                     }
                 }
-                .padding(.horizontal, DFMetrics.cardPadding)
-                .padding(.vertical, hasTasks ? DFSpace.xs : 0)
-                .dfCard()
+            } else {
+                HStack(spacing: DFSpace.m) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                            .fill(DFPalette.control(scheme))
+                        DFIcon(.arrowUpDown, size: 16, lineWidth: 1.5)
+                            .dfSecondaryText()
+                    }
+                    .frame(width: 36, height: 36)
 
-                if !hasTasks {
-                    Text("在另一台电脑粘贴文件时会自动开始传输。")
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                        .padding(.horizontal, DFSpace.xs)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("暂无传输任务")
+                            .font(DFType.bodyMedium)
+                        Text("拖入文件、在其他 Mac 复制文件或用手机扫码发送后，会显示在这里。")
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                    }
+                    Spacer(minLength: 0)
                 }
-
-                if !lanWeb.tasks.isEmpty {
-                    lanUploadTasksSection
-                }
+                .padding(.vertical, DFSpace.xs)
             }
-            .padding(.horizontal, DFSpace.l)
-            .padding(.top, DFSpace.l)
-            .padding(.bottom, DFMetrics.pageBottomInset)
         }
-        .scrollIndicators(.never)
-    }
-
-    private var lanUploadTasksSection: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            Text("手机发送记录")
-                .font(DFType.caption.weight(.semibold))
-                .dfSecondaryText()
-
-            VStack(spacing: 0) {
-                ForEach(Array(lanWeb.tasks.enumerated()), id: \.element.id) { index, task in
-                    if index > 0 { DFDivider() }
-                    lanUploadRow(task)
-                }
-            }
-            .padding(.horizontal, DFMetrics.cardPadding)
-            .padding(.vertical, DFSpace.xs)
-            .dfCard()
-        }
-        .padding(.top, DFSpace.s)
     }
 
     private func lanUploadRow(_ task: LanWebUploadTask) -> some View {
-        VStack(alignment: .leading, spacing: DFSpace.xs) {
-            HStack(alignment: .firstTextBaseline, spacing: DFSpace.s) {
-                Text(task.name)
-                    .font(DFType.bodyMedium)
-                    .lineLimit(2)
-                Spacer(minLength: DFSpace.xs)
-                Text(task.stateTitle)
-                    .font(DFType.caption)
-                    .foregroundStyle(task.state == "error" ? DFPalette.warning : DFPalette.secondaryText(scheme))
+        HStack(alignment: .top, spacing: DFSpace.m) {
+            let tint = task.state == "error" ? DFPalette.warning : DFPalette.accent
+            ZStack {
+                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    .fill(tint.opacity(0.12))
+                DFIcon(.qr, size: 16, lineWidth: 1.7)
+                    .foregroundStyle(tint)
             }
+            .frame(width: 36, height: 36)
 
-            if task.isActive {
-                if task.state == "receiving", let total = task.totalBytes, total > 0 {
-                    let ratio = min(1.0, Double(task.receivedBytes) / Double(total))
-                    ProgressView(value: ratio)
-                        .tint(DFPalette.accent)
-                    Text("\(ByteCountFormatter.string(fromByteCount: Int64(task.receivedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))")
-                        .font(DFType.caption)
-                        .monospacedDigit()
+            VStack(alignment: .leading, spacing: DFSpace.xs) {
+                HStack(alignment: .firstTextBaseline, spacing: DFSpace.s) {
+                    Text(task.name)
+                        .font(DFType.bodyMedium)
+                        .lineLimit(2)
+                    Text("手机")
+                        .font(DFType.tiny.weight(.medium))
                         .dfSecondaryText()
-                } else {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text(task.state == "committing" ? "正在保存到列表…" : "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(task.receivedBytes), countStyle: .file))")
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(DFPalette.control(scheme),
+                                    in: RoundedRectangle(cornerRadius: DFRadius.small, style: .continuous))
+                    Spacer(minLength: DFSpace.xs)
+                    Text(task.stateTitle)
+                        .font(DFType.caption)
+                        .foregroundStyle(task.state == "error" ? DFPalette.warning : DFPalette.secondaryText(scheme))
+                }
+
+                if task.isActive {
+                    if task.state == "receiving", let total = task.totalBytes, total > 0 {
+                        let ratio = min(1.0, Double(task.receivedBytes) / Double(total))
+                        ProgressView(value: ratio)
+                            .tint(DFPalette.accent)
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(task.receivedBytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))")
                             .font(DFType.caption)
+                            .monospacedDigit()
                             .dfSecondaryText()
+                    } else {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(task.state == "committing" ? "正在保存到列表…" : "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(task.receivedBytes), countStyle: .file))")
+                                .font(DFType.caption)
+                                .dfSecondaryText()
+                        }
                     }
                 }
-            }
 
-            if !task.message.isEmpty {
-                Text(task.message)
-                    .font(DFType.caption)
-                    .dfSecondaryText()
-            }
-
-            if let written = task.clipboardWritten {
-                HStack(spacing: 4) {
-                    DFIcon(written ? .checkCircle : .copy, size: 12)
-                    Text(written ? "已写入 Mac 剪贴板" : "未覆盖 Mac 当前剪贴板")
+                if !task.message.isEmpty {
+                    Text(task.message)
+                        .font(DFType.caption)
+                        .dfSecondaryText()
                 }
-                .font(DFType.caption)
-                .foregroundStyle(written ? DFPalette.success : DFPalette.secondaryText(scheme))
+
+                if let written = task.clipboardWritten {
+                    HStack(spacing: 4) {
+                        DFIcon(written ? .checkCircle : .copy, size: 12)
+                        Text(written ? "已写入 Mac 剪贴板" : "未覆盖 Mac 当前剪贴板")
+                    }
+                    .font(DFType.caption)
+                    .foregroundStyle(written ? DFPalette.success : DFPalette.secondaryText(scheme))
+                }
             }
+            Spacer(minLength: 0)
         }
-        .padding(.vertical, DFSpace.s)
+        .padding(.vertical, DFSpace.m)
     }
 
     private func outgoingRow(_ manifest: TransferManifest, session: DevicesPeerSession) -> some View {

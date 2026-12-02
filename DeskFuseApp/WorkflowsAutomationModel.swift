@@ -240,6 +240,22 @@ final class WorkflowAutomationBridge {
     }
 }
 
+enum WorkflowQuickTriggerMode: String, CaseIterable, Identifiable {
+    case manual
+    case clipboard
+    case hotKey
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .manual: "仅手动"
+        case .clipboard: "复制时自动"
+        case .hotKey: "快捷键"
+        }
+    }
+}
+
 struct WorkflowAutomationActivityEntry: Identifiable, Equatable {
     let id: UUID
     let date: Date
@@ -434,17 +450,17 @@ final class WorkflowsAutomationModel: ObservableObject {
 
     func newRule(workflowID: String) {
         guard hasLoadedDocument || isStarted else {
-            error = "先打开一次“启用自动规则”以加载本机规则；新规则本身仍保持停用。"
+            error = "正在加载本机规则，请稍后再试。"
             return
         }
         guard !workflowID.isEmpty else {
-            error = "先创建并保存一个工作流，再添加自动规则。"
+            error = "先创建一个工作流，再添加自动规则。"
             return
         }
         let rule = WorkflowAutomationRule(
             id: UUID().uuidString.lowercased(),
             name: "新自动规则",
-            trigger: .manual,
+            trigger: .clipboardChange,
             conditions: WorkflowAutomationConditions(),
             actions: [WorkflowAutomationAction(workflowID: workflowID)],
             isEnabled: false,
@@ -456,7 +472,163 @@ final class WorkflowsAutomationModel: ObservableObject {
         hotKeyKeyCode = 0x0B
         hotKeyModifiers = [.command, .shift]
         error = nil
-        notice = "新规则默认停用；保存后按需启用。"
+        notice = "编辑好条件与动作后点保存即可生效。"
+    }
+
+    // MARK: - 工作流内联触发方式（简化路径）
+
+    func primaryRule(for workflowID: String) -> WorkflowAutomationRule? {
+        let singleAction = rules.filter {
+            $0.trigger != .remote
+                && $0.actions.count == 1
+                && $0.actions.first?.workflowID == workflowID
+        }
+        return singleAction.first(where: { $0.isEnabled }) ?? singleAction.first
+    }
+
+    func extraRules(for workflowID: String) -> [WorkflowAutomationRule] {
+        let primaryID = primaryRule(for: workflowID)?.id
+        return rules.filter { rule in
+            rule.id != primaryID && rule.actions.contains(where: { $0.workflowID == workflowID })
+        }
+    }
+
+    func quickTriggerMode(for workflowID: String) -> WorkflowQuickTriggerMode {
+        guard let rule = primaryRule(for: workflowID), rule.isEnabled else { return .manual }
+        switch rule.trigger {
+        case .clipboardChange: return .clipboard
+        case .hotKey: return .hotKey
+        case .manual, .remote: return .manual
+        }
+    }
+
+    func quickHotKey(for workflowID: String) -> WorkflowHotKey? {
+        guard let rule = primaryRule(for: workflowID) else { return nil }
+        return hotKeys.first { $0.ruleID == rule.id }?.hotKey
+    }
+
+    func quickHotKeyFailure(for workflowID: String) -> NativeWorkflowHotKeyRegistrationFailure? {
+        guard let rule = primaryRule(for: workflowID) else { return nil }
+        return hotKeyFailures.first { $0.ruleID == rule.id }
+    }
+
+    func defaultAvailableHotKey(excludingRuleID: String?) -> WorkflowHotKey? {
+        let used = Set(
+            hotKeys
+                .filter { $0.ruleID != excludingRuleID }
+                .map { "\($0.hotKey.modifiers.rawValue):\($0.hotKey.keyCode)" }
+        )
+        let preferredCodes: [UInt32] = [0x28, 0x0B, 0x2D, 0x1F, 0x25, 0x2E, 0x12, 0x13, 0x14, 0x15]
+        let candidates = preferredCodes.compactMap {
+            try? WorkflowHotKey(keyCode: $0, modifiers: [.command, .shift])
+        }
+        return candidates.first { !used.contains("\($0.modifiers.rawValue):\($0.keyCode)") }
+            ?? candidates.first
+    }
+
+    func applyQuickTrigger(
+        for definition: WorkflowDefinition,
+        mode: WorkflowQuickTriggerMode,
+        hotKey: WorkflowHotKey? = nil,
+        frontmostBundleIDs: [String]? = nil,
+        excludedBundleIDs: [String]? = nil,
+        cooldownSeconds: Int? = nil
+    ) async {
+        guard let controller, !saving else { return }
+        saving = true
+        defer { saving = false }
+        error = nil
+        do {
+            try await controller.loadDocument()
+            hasLoadedDocument = true
+            let currentSnapshot = await controller.snapshot()
+            rules = currentSnapshot.rules.sorted {
+                $0.order == $1.order ? $0.id < $1.id : $0.order < $1.order
+            }
+            hotKeys = currentSnapshot.hotKeys
+
+            let existing = primaryRule(for: definition.id)
+            if mode == .manual {
+                if let existing, existing.isEnabled {
+                    try await controller.setRuleEnabled(existing.id, enabled: false)
+                }
+                await refresh()
+                notice = "已切换为仅手动运行"
+                return
+            }
+
+            var conditions = existing?.conditions ?? WorkflowAutomationConditions()
+            conditions.contentTypes = definition.inputType == .any ? [] : [definition.inputType]
+            if let frontmostBundleIDs {
+                conditions.frontmostBundleIDs = frontmostBundleIDs
+            }
+            if let excludedBundleIDs {
+                conditions.excludedFrontmostBundleIDs = excludedBundleIDs
+            }
+            let cooldownMs: UInt32
+            if let cooldownSeconds {
+                cooldownMs = UInt32(max(0, min(600, cooldownSeconds)) * 1_000)
+            } else {
+                cooldownMs = existing?.cooldownMilliseconds ?? WorkflowAutomationLimits.defaultCooldownMilliseconds
+            }
+            let ruleID = existing?.id ?? UUID().uuidString.lowercased()
+            let ruleName = String(definition.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+            let trigger: WorkflowAutomationTrigger = mode == .clipboard ? .clipboardChange : .hotKey
+            let rule = WorkflowAutomationRule(
+                id: ruleID,
+                name: ruleName.isEmpty ? "自动工作流" : ruleName,
+                trigger: trigger,
+                conditions: conditions,
+                actions: [WorkflowAutomationAction(workflowID: definition.id, outputMode: .configured)],
+                isEnabled: true,
+                cooldownMilliseconds: cooldownMs,
+                order: existing?.order ?? UInt32(rules.count)
+            )
+            try rule.validate()
+            try await controller.upsertRule(rule)
+
+            var activeHotKey: WorkflowHotKey?
+            if mode == .hotKey {
+                guard let targetHotKey = hotKey
+                    ?? quickHotKey(for: definition.id)
+                    ?? defaultAvailableHotKey(excludingRuleID: ruleID) else {
+                    throw WorkflowAutomationError.invalidHotKey
+                }
+                _ = try await controller.bindHotKey(ruleID: ruleID, hotKey: targetHotKey)
+                activeHotKey = targetHotKey
+            }
+
+            if !controller.isStarted {
+                try await controller.start()
+            }
+            await refresh()
+            if mode == .clipboard {
+                notice = "已开启：复制\(definition.inputType == .any ? "内容" : WorkflowPresentation.contentType(definition.inputType))时自动运行"
+            } else if let activeHotKey {
+                notice = "已开启：按 \(activeHotKey.displayName) 运行"
+            }
+        } catch {
+            self.error = WorkflowAutomationPresentation.message(error)
+        }
+    }
+
+    func syncPrimaryRuleMetadata(for definition: WorkflowDefinition) async {
+        guard let controller, !saving, let existing = primaryRule(for: definition.id) else { return }
+        let targetTypes: [WorkflowContentType] = definition.inputType == .any ? [] : [definition.inputType]
+        let trimmed = String(definition.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        let targetName = trimmed.isEmpty ? existing.name : trimmed
+        guard existing.conditions.contentTypes != targetTypes || existing.name != targetName else { return }
+        var updated = existing
+        updated.name = targetName
+        updated.conditions.contentTypes = targetTypes
+        saving = true
+        defer { saving = false }
+        do {
+            try await controller.upsertRule(updated)
+            await refresh()
+        } catch {
+            self.error = WorkflowAutomationPresentation.message(error)
+        }
     }
 
     func revert() {
@@ -526,12 +698,15 @@ final class WorkflowsAutomationModel: ObservableObject {
                     hotKey: hotKey
                 )
             }
+            if draft.isEnabled, !controller.isStarted {
+                try await controller.start()
+            }
             selection = draft.id
             await refresh()
             self.draft = rules.first { $0.id == draft.id } ?? draft
             notice = draft.isEnabled
                 ? "已保存并启用"
-                : "已保存；规则保持停用"
+                : "已保存（已停用）"
         } catch {
             self.error = WorkflowAutomationPresentation.message(error)
         }
@@ -548,6 +723,9 @@ final class WorkflowsAutomationModel: ObservableObject {
         defer { saving = false }
         do {
             try await controller.setRuleEnabled(rule.id, enabled: enabled)
+            if enabled, !controller.isStarted {
+                try await controller.start()
+            }
             await refresh()
             notice = enabled ? "已启用" : "已停用"
         } catch {

@@ -1092,7 +1092,6 @@ extension DevicesModel {
                       NativePairingClock.milliseconds >= self.boundaryCooldown else {
                     self.boundaryPoint = nil; continue
                 }
-                guard let local = self.inputLocalDisplays.first(where: { $0.id == self.inputLocalDisplayID }) else { continue }
                 let current = InputAnchor(x: sample.location.x, y: sample.location.y)
                 let previous = ScreenLayout.effectivePreviousAnchor(
                     previous: self.boundaryPoint,
@@ -1107,29 +1106,22 @@ extension DevicesModel {
                             active: localDisplay.key, previous: previous, current: current,
                             pointerIsClamped: true, unavailable: self.unavailableLayoutDisplays(layout)
                           ), crossing.intent == .enterRemote || crossing.intent == .switchRemote,
-                          !MacHIDKeyMap.usageToVirtualKey.values.contains(where: {
-                              $0 != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: $0)
-                          }),
-                          !(0..<32).contains(where: {
-                              CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!)
-                          }) else { continue }
-                    guard let target = self.sessionForFingerprint(crossing.target.deviceFingerprint) else { continue }
+                          let target = self.sessionForFingerprint(crossing.target.deviceFingerprint),
+                          !MacInputCapture.hasBlockingHeldControls(forwardsFn: target.inputAppleFnAvailable) else { continue }
                     self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
                     await self.beginInputControl(session: target, entry: crossing.entry, crossing: crossing)
                     if !self.inputControlling { self.activeLayoutDisplay = nil }
                     continue
                 }
+                guard let local = self.inputLocalDisplays.first(where: { $0.id == self.inputLocalDisplayID })
+                    ?? self.inputLocalDisplays.first else { continue }
                 guard let session = self.onlineIncludedScreenSessions.first(where: { !$0.inputRemoteDisplays.isEmpty }),
                       let remote = session.inputRemoteDisplays.first(where: { $0.id == session.inputRemoteDisplayID })
                         ?? session.inputRemoteDisplays.first else { continue }
                 let boundary = ScreenBoundary(local: local.bounds, remote: remote.bounds, side: session.remoteScreenSide)
                 let others = self.inputLocalDisplays.filter { $0.id != local.id }.map(\.bounds)
-                guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others) else { continue }
-                guard !MacHIDKeyMap.usageToVirtualKey.values.contains(where: {
-                    $0 != MacHIDKeyMap.capsLockVirtualKey && CGEventSource.keyState(.hidSystemState, key: $0)
-                }), !(0..<32).contains(where: {
-                    CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!)
-                }) else { continue }
+                guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others),
+                      !MacInputCapture.hasBlockingHeldControls(forwardsFn: session.inputAppleFnAvailable) else { continue }
                 self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
                 await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id)
             }
