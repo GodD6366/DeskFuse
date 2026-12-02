@@ -12,7 +12,11 @@
 - 所有缺陷必须定位并彻底修复根因，排查同类隐患并补齐覆盖真实默认路径的回归测试；不以临时绕过、切配置或放宽校验替代修复。
 - **UI 交互热区必须符合直觉**：可点击区域必须覆盖整个可见视觉边界（分段开关的整个分格、胶囊/标签、整行按钮、图标按钮等），不得只响应文字或图标像素本身。使用 `.buttonStyle(.plain)` 或无背景态控件时，必须在最终 `padding` / `frame` 之后显式补齐 `.contentShape(...)`（如 `Rectangle()` / `Capsule()` / `RoundedRectangle(...)`），图标型按钮最小热区不低于 `22–28pt`。
 - 涉及传输层、Bulk 或默认连接模式（`automatic`/QUIC）的改动，测试必须同时覆盖 QUIC 与 TCP；可选子通道（Bulk、Audio、Data Stream）异常必须隔离在子通道内，不得撕毁主连接。
-- 修改后运行与改动相称的检查，并在结论中列出实际通过的命令。
+- 修改后运行与改动相称的检查，并在结论中列出实际通过的命令。按分级执行，**小任务禁止跑全量测试**：
+  - **L0 纯 UI / 文案 / 布局**（仅 `DeskFuseApp/Pages`、`DesignSystem` 视图代码）：`git diff --check -- <改动文件>` + `swift build`，不跑测试。
+  - **L1 局部逻辑**（单个策略、模型、协议消息）：L0 + `swift test --no-parallel --filter "<相关测试名或套件>"`，只跑新增/受影响的用例。
+  - **L2 跨模块 / 传输层 / 默认连接路径 / 准备提交**：`./scripts/check.sh`（全量）。一次任务内多轮迭代时只在最后跑一次，不要每轮都跑。
+  - 发布相关改动按下一条执行。
 - 发布相关改动至少执行 `git diff --check`、`python3 scripts/release.py validate`、`swift build`；涉及应用代码时再执行 `./scripts/check.sh`（内含 `swift test --no-parallel`）。
 - 不把“CI 通过”表述为实机双设备验收通过；签名、公证、DMG 完整性、公开 Release、Homebrew cask 和实机功能验收是独立结论。
 
@@ -77,7 +81,8 @@
 ### Proof Commands（任何角色均可运行）
 - quick-diff: `git diff --check`
 - swift-fast: `swift build`
-- full-check: `./scripts/check.sh`（含 `swift test --no-parallel`）
+- swift-targeted: `swift test --no-parallel --filter "<pattern>"`（L1 默认验证方式）
+- full-check: `./scripts/check.sh`（含 `swift test --no-parallel`，仅 L2 / 提交前）
 - release-validate: `python3 scripts/release.py validate`
 
 ### Done Means
