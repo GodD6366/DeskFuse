@@ -12,7 +12,9 @@ final class MouseProfilesModel: ObservableObject {
     @Published private(set) var profiles: [MouseProfile] = []
     @Published private(set) var busy = false
     @Published private(set) var loaded = false
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("mouse-profiles", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published private(set) var status = ""
     @Published private(set) var selectionAcknowledged = false
     @Published private(set) var standardEnabled = MouseProfilesModel.storedStandardEnabled

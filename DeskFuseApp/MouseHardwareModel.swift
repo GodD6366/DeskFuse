@@ -113,21 +113,31 @@ final class MouseHardwareModel: ObservableObject {
     let inventory = MouseDeviceInventory()
     @Published private(set) var revision = 0
     @Published private(set) var busy = false
-    @Published private(set) var message: String?
+    @Published private(set) var message: String? {
+        didSet { DFLog.change("mouse-hardware", "message", from: oldValue, to: message, level: .warning) }
+    }
     @Published var deviceIndex = "255"
     @Published var sensorIndex = "0"
     @Published var dpi = "1200"
     @Published var smartShiftThreshold = "50"
-    @Published private(set) var helperNotice: String?
-    @Published private(set) var helperError: String?
+    @Published private(set) var helperNotice: String? {
+        didSet { DFLog.change("mouse-hardware", "helperNotice", from: oldValue, to: helperNotice, level: .info) }
+    }
+    @Published private(set) var helperError: String? {
+        didSet { DFLog.change("mouse-hardware", "helperError", from: oldValue, to: helperError, level: .warning) }
+    }
     @Published private(set) var restoreSummary: String?
     @Published private(set) var controlRows: [MouseControlRow] = []
     @Published var selectedControlIDs: Set<UInt16> = []
     @Published private(set) var helperTarget: MouseHardwareTarget?
     @Published private(set) var mxRemapActive = false
-    @Published private(set) var mxRemapNotice: String?
+    @Published private(set) var mxRemapNotice: String? {
+        didSet { DFLog.change("mouse-hardware", "mxRemapNotice", from: oldValue, to: mxRemapNotice, level: .info) }
+    }
     @Published private(set) var mxRemapPressCount = 0
-    @Published private(set) var mxRemapError: String?
+    @Published private(set) var mxRemapError: String? {
+        didSet { DFLog.change("mouse-hardware", "mxRemapError", from: oldValue, to: mxRemapError, level: .warning) }
+    }
     @Published private(set) var mxRecoveryManifest: String?
     var canAcceptLocalMXButtons: () -> Bool = { false }
     /// Local profile and master switch, supplied by DevicesModel. They stay

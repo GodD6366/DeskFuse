@@ -402,7 +402,7 @@ struct SettingsPageView: View {
         AboutUpdateSection(runtime: runtime, updates: runtime.updates)
 
         DFSection("帮助与反馈", icon: .circleHelp) {
-            DFSettingRow(title: "反馈问题", detail: "附上版本、系统和当前页面，能更快定位。") {
+            DFSettingRow(title: "反馈问题", detail: "自动生成最近 30 分钟日志的诊断包并在访达中选中，拖入 Issue 即可。") {
                 Button("反馈问题…") { DeskFuseSupport.feedback() }
                     .buttonStyle(.df(.secondary, compact: true))
             }
@@ -412,6 +412,15 @@ struct SettingsPageView: View {
                     HStack(spacing: DFSpace.s) {
                         if let url = DeskFuseSupport.releasesURL {
                             Button("发行说明") { NSWorkspace.shared.open(url) }
+            DFDivider()
+            DFSettingRow(title: "诊断日志", detail: "保留近 7 天，不含剪贴板与文件内容。导出包含崩溃报告。") {
+                HStack(spacing: DFSpace.s) {
+                    Button("打开文件夹") { DeskFuseSupport.openLogsFolder() }
+                        .buttonStyle(.df(.secondary, compact: true))
+                    Button("导出…") { DeskFuseSupport.exportDiagnostics() }
+                        .buttonStyle(.df(.secondary, compact: true))
+                }
+            }
                                 .buttonStyle(.df(.secondary, compact: true))
                         }
                         if let url = DeskFuseSupport.issuesURL {

@@ -1,7 +1,6 @@
 import CryptoKit
 import DeskFuseCore
 import Foundation
-import OSLog
 
 @MainActor
 protocol NativeUpdateTransport: AnyObject {
@@ -38,7 +37,6 @@ public final class NativeUpdateConnection {
     private weak var main: (any NativeUpdateTransport)?
     private let localPackageProvider: @MainActor () -> LocalPackage?
     private var stopped = false
-    private static let logger = Logger(subsystem: "com.deskfuse.app", category: "LANUpdate")
 
     struct DownloadTimeouts {
         var firstChunk: Duration = .seconds(10)
@@ -144,7 +142,7 @@ public final class NativeUpdateConnection {
             try await main.sendUpdate(message) { !self.stopped && !Task.isCancelled && main.updateBinding == binding }
         } catch {
             try Task.checkCancellation()
-            Self.logger.error("LAN update control send failed: \(String(describing: error), privacy: .public)")
+            DFLog.error("lan-update", "LAN update control send failed", error: error)
             throw NativeUpdateError.message("无法向对端发送更新消息，请检查连接后重试")
         }
     }
@@ -248,7 +246,7 @@ public final class NativeUpdateConnection {
                 do {
                     try await self.send(.triggerAck(releaseID: releaseID, accepted: reply.accepted, message: reply.message))
                 } catch {
-                    Self.logger.error("LAN update acknowledgement failed: \(error.localizedDescription, privacy: .public)")
+                    DFLog.error("lan-update", "LAN update acknowledgement failed", error: error)
                 }
             }
         case let .triggerAck(releaseID, accepted, message):
@@ -429,7 +427,7 @@ public final class NativeUpdateConnection {
     private func sendCancel(releaseID: UUID, reason: String) {
         Task { @MainActor [weak self] in
             do { try await self?.send(.cancel(releaseID: releaseID, reason: reason)) }
-            catch { Self.logger.error("LAN update cancellation failed: \(error.localizedDescription, privacy: .public)") }
+            catch { DFLog.error("lan-update", "LAN update cancellation failed", error: error) }
         }
     }
 }

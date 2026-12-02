@@ -7,7 +7,9 @@ import Foundation
 final class MigrationModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var report = "选择旧数据源创建计划，或打开已有计划。没有操作会在打开窗口时自动执行。"
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("migration", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published private(set) var bundle: URL?
     @Published private(set) var snapshot: NativeMigrationAppSnapshot?
     @Published private(set) var source: URL?

@@ -19,11 +19,15 @@ struct ObservedClipboard {
 @MainActor
 final class AppRuntime: ObservableObject {
     @Published var isReady = false
-    @Published var startupError: String?
+    @Published var startupError: String? {
+        didSet { DFLog.change("runtime", "startupError", from: oldValue, to: startupError, level: .error) }
+    }
     @Published private(set) var historyRevision = 0
     @Published private(set) var automaticHistory = false
     @Published private(set) var clipboardSyncDeviceCount = 0
-    @Published private(set) var historyCaptureNotice: String?
+    @Published private(set) var historyCaptureNotice: String? {
+        didSet { DFLog.change("runtime", "historyCaptureNotice", from: oldValue, to: historyCaptureNotice, level: .info) }
+    }
     @Published private(set) var preferences = NativePreferences() {
         didSet {
             if preferences.keepAwakeDuringInput != oldValue.keepAwakeDuringInput {
@@ -31,11 +35,15 @@ final class AppRuntime: ObservableObject {
             }
         }
     }
-    @Published private(set) var preferencesError: String?
+    @Published private(set) var preferencesError: String? {
+        didSet { DFLog.change("runtime", "preferencesError", from: oldValue, to: preferencesError, level: .warning) }
+    }
     @Published private(set) var preferencesLoaded = false
     @Published private(set) var preferencesSaving = false
     @Published private(set) var workflowReady = false
-    @Published private(set) var workflowError: String?
+    @Published private(set) var workflowError: String? {
+        didSet { DFLog.change("runtime", "workflowError", from: oldValue, to: workflowError, level: .warning) }
+    }
     let keepAwake = NativeKeepAwake()
     private let preferencesStore: NativePreferencesStore
     private var preferencesWriter: Task<Void, Never>?
@@ -59,7 +67,9 @@ final class AppRuntime: ObservableObject {
     private var automaticOCRSkippedIDs: Set<UUID> = []
     private(set) var session: HistorySession?
     @Published private(set) var transfers: TransferLibrary?
-    @Published private(set) var transferLibraryError: String?
+    @Published private(set) var transferLibraryError: String? {
+        didSet { DFLog.change("runtime", "transferLibraryError", from: oldValue, to: transferLibraryError, level: .warning) }
+    }
     @Published private(set) var transferLibraryCanReset = false
     private var transferDirectory: URL { directory.appendingPathComponent("Transfers", isDirectory: true) }
     private static let fileMarker = NSPasteboard.PasteboardType(ClipboardCaptureWire.fileReferenceType)
@@ -87,7 +97,9 @@ final class AppRuntime: ObservableObject {
     private var ownedGeneration: Int?
     private var retiredProtections: Set<UUID> = []
     private var generationMonitor: Task<Void, Never>?
-    private var diagnosticError: String?
+    private var diagnosticError: String? {
+        didSet { DFLog.change("runtime", "diagnosticError", from: oldValue, to: diagnosticError, level: .error) }
+    }
     private(set) var devices: DevicesModel?
     private(set) var workflows: NativeWorkflowSession?
     private var localWorkflowFingerprint: String?
@@ -174,6 +186,7 @@ final class AppRuntime: ObservableObject {
                     recordFailure(ClipboardCaptureError.changedDuringRead)
                 }
                 isReady = true
+                DFLog.info("runtime", "运行时已就绪：ephemeral=\(ephemeral)，功能=\(NativeFeature.allCases.filter { loaded.isFeatureEnabled($0) }.map { String(describing: $0) }.joined(separator: ","))")
                 updates.start(ephemeral: ephemeral)
                 if !ephemeral, loaded.isFeatureEnabled(.files) {
                     lanWeb.restoreIfEnabled(loaded.lanWebEnabled)
@@ -1149,7 +1162,9 @@ final class HistoryModel: ObservableObject {
     @Published var fetchingRemote = false
     @Published var actionBusy = false
     @Published var recognizingText = false
-    @Published var error: String?
+    @Published var error: String? {
+        didSet { DFLog.change("history", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published var confirmation: String?
     let runtime: AppRuntime
     private var searchGeneration = 0

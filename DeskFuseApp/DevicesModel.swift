@@ -21,7 +21,9 @@ final class DevicesModel: ObservableObject {
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var discovering = false
     @Published var discoveryReady = false
-    @Published var discoveryError: String?
+    @Published var discoveryError: String? {
+        didSet { DFLog.change("devices", "discoveryError", from: oldValue, to: discoveryError, level: .warning) }
+    }
     var discovery: NativeDiscovery?
     @Published var networkInterfaces: [NativeNetworkInterface] = []
     @Published var selectedNetworkInterface = ""
@@ -33,7 +35,9 @@ final class DevicesModel: ObservableObject {
     @Published var port: UInt16?
     @Published var busy = false
     @Published var status = ""
-    @Published var error: String?
+    @Published var error: String? {
+        didSet { DFLog.change("devices", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published var host = ""
     @Published var remotePort = ""
     @Published var pairingRequest: PairingRequest?
@@ -43,7 +47,9 @@ final class DevicesModel: ObservableObject {
     @Published var mainRemotePort = ""
     @Published var mainTransport: MainTransportMode = .automatic
     @Published var automaticReconnect = true
-    @Published var connectionError: String?
+    @Published var connectionError: String? {
+        didSet { DFLog.change("devices", "connectionError", from: oldValue, to: connectionError, level: .warning) }
+    }
     @Published var lastClosedMainSnapshot: MainConnectionSnapshot?
     @Published var sessions: [DevicesPeerSession] = [] { didSet { updateLatencyActivity() } }
     private var latencyActivity: NSObjectProtocol?
@@ -84,7 +90,9 @@ final class DevicesModel: ObservableObject {
     @Published var inputLocalDisplays: [InputDisplayDescriptor] = []
     @Published var inputPhase: InputControllerPhase = .idle { didSet { publishInputActivity() } }
     @Published var inputStatus = ""
-    @Published var inputError: String?
+    @Published var inputError: String? {
+        didSet { DFLog.change("devices", "inputError", from: oldValue, to: inputError, level: .warning) }
+    }
     var inputRetryDisplay: ScreenLayoutDisplayKey?
     @Published var screenCrossing = false
     @Published var userPausedCrossing = false
@@ -148,7 +156,9 @@ final class DevicesModel: ObservableObject {
     var preparing: Task<NativePairingNode, any Error>?
     var generation = 0
     var stopping = false
-    var diagnosticError: String?
+    var diagnosticError: String? {
+        didSet { DFLog.change("devices", "diagnosticError", from: oldValue, to: diagnosticError, level: .error) }
+    }
 
     var awaitingPeer: Bool { pairingRole == .acceptor && node != nil && snapshot?.phase == .pairingWindow }
     var hasAttempt: Bool { node != nil }

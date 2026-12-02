@@ -22,7 +22,9 @@ final class HistoryPanelModel: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var copying = false
     @Published private(set) var status = ""
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("history-panel", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published private(set) var focusToken = 0
     @Published private(set) var sessionID = UUID()
     @Published var isDockMode = false

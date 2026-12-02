@@ -297,7 +297,9 @@ final class WorkflowsAutomationModel: ObservableObject {
     @Published private(set) var saving = false
     @Published var selection: String?
     @Published var draft: WorkflowAutomationRule?
-    @Published var error: String?
+    @Published var error: String? {
+        didSet { DFLog.change("workflow-automation", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published var notice: String?
     @Published var hotKeyKeyCode: UInt32 = 0x0B
     @Published var hotKeyModifiers: WorkflowHotKeyModifiers = [.command, .shift]

@@ -28,7 +28,9 @@ final class WorkflowsModel: ObservableObject {
     @Published var loading = false
     @Published var saving = false
     @Published var running = false
-    @Published var error: String?
+    @Published var error: String? {
+        didSet { DFLog.change("workflows", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published var notice: String?
     @Published var inputMode: WorkflowInputMode = .clipboard
     @Published var inputFiles: [URL] = []

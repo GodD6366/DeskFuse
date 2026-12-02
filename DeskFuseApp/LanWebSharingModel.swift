@@ -202,7 +202,9 @@ final class LanWebSharingModel: ObservableObject {
         }
     }
     @Published private(set) var qrImage: NSImage?
-    @Published private(set) var error: String?
+    @Published private(set) var error: String? {
+        didSet { DFLog.change("lan-web", "error", from: oldValue, to: error, level: .warning) }
+    }
     @Published private(set) var tasks: [LanWebUploadTask] = []
 
     /// Gallery-only preview override so `--ui-gallery` can render the active QR state reliably.
