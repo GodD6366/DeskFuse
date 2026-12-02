@@ -75,10 +75,14 @@ private struct TargetFixture {
         try #require(condition())
     }
     func remove() { try? FileManager.default.removeItem(at: directory) }
+    nonisolated static let postingAllowedEnvironment = MacInputEnvironment(
+        accessibilityTrusted: true, listenAccess: true, postAccess: true, secureInput: false, capsLock: false
+    )
     func target(_ server: NativeMainNode, log: TargetSinkLog, clock: @escaping @Sendable () -> UInt64 = { NativePairingClock.milliseconds },
-                displayIDs: [String] = ["test-display"]) throws -> NativeInputTarget {
+                displayIDs: [String] = ["test-display"],
+                environment: @escaping @Sendable () -> MacInputEnvironment = { TargetFixture.postingAllowedEnvironment }) throws -> NativeInputTarget {
         let sinks = Dictionary(uniqueKeysWithValues: displayIDs.map { id -> (String, InputSinkFactory) in (id, { TargetSink(log) }) })
-        let target = try NativeInputTarget(main: server, local: local.deviceID, displaySinks: sinks, topologyGeneration: 1, clock: clock)
+        let target = try NativeInputTarget(main: server, local: local.deviceID, displaySinks: sinks, topologyGeneration: 1, clock: clock, environment: environment)
         server.onInputLease = { [weak target] message in try target?.receiveLease(message) }
         server.onInputEnvelope = { [weak target] message in try target?.receive(message) }
         server.onClosed = { [weak target] _ in target?.stop() }
@@ -118,6 +122,35 @@ struct NativeInputTargetTests {
                 }
             }
         }
+    }
+
+    @Test func missingPostingPermissionDeniesRequestAndRevokesActiveLeaseWithoutClosingMain() async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(); defer { client.close(); server.close() }
+        let canPost = Mutex(false)
+        let log = TargetSinkLog()
+        let target = try f.target(server, log: log, environment: {
+            let allowed = canPost.withLock { $0 }
+            return MacInputEnvironment(accessibilityTrusted: allowed, listenAccess: true, postAccess: allowed, secureInput: false, capsLock: false)
+        })
+        var replies: [InputLeaseWireMessage] = []
+        client.onInputLease = { replies.append($0) }
+        try target.setAllowed(true)
+        try await f.request(client)
+        try await f.wait { replies.contains { if case .denied(_, .permissionDenied) = $0 { true } else { false } } }
+        #expect(target.lease == nil && client.isActive && server.isActive)
+
+        canPost.withLock { $0 = true }
+        try await f.request(client)
+        try await f.wait { target.lease != nil && client.inputChannelsReady && server.inputChannelsReady }
+        let activeLease = try #require(target.lease)
+        try f.press(client, target: target)
+        try await f.wait { log.value.withLock { $0.presses == 1 } }
+
+        canPost.withLock { $0 = false }
+        try await f.wait { replies.contains(.revoked(leaseID: activeLease.id, reason: .permissionRevoked)) }
+        #expect(target.lease == nil && client.isActive && server.isActive && target.failure == nil)
+        await target.close()
     }
 
     @Test func secureInputSinkRejectionEndsTheLeaseWithoutClosingTheDeviceSession() async throws {
@@ -327,11 +360,17 @@ struct NativeInputTargetTests {
         let f = TargetFixture(); defer { f.remove() }
         let (client, server) = try await f.connect(); defer { client.close(); server.close() }
         let started = Mutex(false), gate = DispatchSemaphore(value: 0), log = TargetSinkLog()
-        let target = try NativeInputTarget(main: server, local: f.local.deviceID, displayID: "test-display", topologyGeneration: 1) {
-            started.withLock { $0 = true }
-            _ = gate.wait(timeout: .now() + .seconds(2))
-            return TargetSink(log)
-        }
+        let target = try NativeInputTarget(
+            main: server, local: f.local.deviceID,
+            displaySinks: ["test-display": {
+                started.withLock { $0 = true }
+                _ = gate.wait(timeout: .now() + .seconds(2))
+                return TargetSink(log)
+            }],
+            topologyGeneration: 1,
+            clock: { NativePairingClock.milliseconds },
+            environment: { TargetFixture.postingAllowedEnvironment }
+        )
         var replies: [InputLeaseWireMessage] = []
         client.onInputLease = { replies.append($0) }
         server.onInputLease = { try target.receiveLease($0) }
