@@ -1,8 +1,14 @@
 # Changelog
 
-版本来自根 `VERSION`；源码变化不代表真实设备验收通过。`main` 为 v2 macOS 原生实现（macOS 15+），v1 历史实现归档在 `v1-mygo` 分支。
+版本来自根 `VERSION`；源码变化不代表真实设备验收通过。`main` 为 v2 macOS 原生实现（macOS 14+），v1 历史实现归档在 `v1-mygo` 分支。
 
 ## [Unreleased]
+
+## [0.9.2] — 2026-12-03 · 兼容 macOS 14（Sonoma）
+
+- 最低系统版本降至 macOS 14.0（Sonoma）：`Package.swift`、`Info.plist`、全部 Helper、虚拟麦克风 HAL 驱动与 AudioBroker 均改为以 macOS 14.0 为部署目标，同时保留 macOS 26+ Liquid Glass 链接与回退行为。
+- 移除 macOS 15 专属运行时依赖：以基于 `OSAllocatedUnfairLock` 的 `DeskFuseCore.Mutex` 替代 `Synchronization.Mutex`（不再链接 `libswiftSynchronization.dylib`），并为证书有效期校验补充基于 `SecCertificateCopyValues` 的 macOS 14 回退路径与单元测试。
+- 发布与校验链路同步适配：更新 `scripts/verify-dmg.sh`、`scripts/v2-audio.py`、`scripts/release.py`（`minimum_macos: 14.0`）与 Homebrew Cask 模板（`depends_on macos: :sonoma`）。
 
 ## [0.9.1] — 2026-12-03 · 路由探测自动升级、诊断日志、鼠标舞台与工作流自动运行
 
