@@ -181,7 +181,7 @@ struct DevicesPageView: View {
                             Text(device.name)
                                 .font(DFType.detail.weight(.medium))
                                 .lineLimit(1)
-                            Text("同一网络 · 可配对")
+                            Text(device.purpose == .pairing ? "同一网络 · 可配对" : "同一网络 · 在线")
                                 .font(DFType.tiny)
                                 .dfSecondaryText()
                         }
@@ -189,7 +189,7 @@ struct DevicesPageView: View {
                             Task { await model.connectDiscovered(device) }
                         }
                         .buttonStyle(.df(.primary, compact: true))
-                        .disabled(model.busy || model.hasAttempt)
+                        .disabled(!model.canInitiatePairing)
                     }
                     .padding(.horizontal, DFSpace.m)
                     .padding(.vertical, DFSpace.xs + 2)
@@ -257,6 +257,9 @@ struct DevicesPageView: View {
 
     private var localDetailContent: some View {
         VStack(alignment: .leading, spacing: DFSpace.l) {
+            if let error = model.error {
+                DFNotice(tone: .warning, title: "配对未完成", message: error)
+            }
             if let error = model.connectionError {
                 DFNotice(tone: .warning, title: "连接未建立", message: error)
             }
@@ -756,6 +759,7 @@ struct DevicesPageView: View {
     private func refresh() async {
         model.refreshSessions()
         if !model.identityReady { await model.start() }
+        await model.startDiscovery(restart: true)
     }
 }
 
@@ -1493,7 +1497,7 @@ struct AddDeviceSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: DFSpace.xs) {
                     Text("添加电脑").font(DFType.pageTitle)
-                    Text("在另一台 Mac 上也打开「添加电脑」。点「添加」后，在对端允许请求。")
+                    Text("在另一台 Mac 上打开 DeskFuse 即可发现。点「添加」后，在对端允许请求。")
                         .font(DFType.detail).dfSecondaryText()
                 }
                 Spacer()
@@ -1527,6 +1531,28 @@ struct AddDeviceSheet: View {
             .padding(.horizontal, DFSpace.m)
             .padding(.vertical, DFSpace.s)
             .dfControlSurface()
+
+            if let request = model.pairingRequest {
+                HStack(spacing: DFSpace.m) {
+                    DFIcon(.shield, size: 18)
+                        .foregroundStyle(DFPalette.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("「\(request.name)」请求配对").font(DFType.bodyMedium)
+                        Text("允许后将保存互信并建立连接。").font(DFType.caption).dfSecondaryText()
+                    }
+                    Spacer()
+                    Button("拒绝") { model.rejectPairing(request) }
+                        .buttonStyle(.df(.secondary, compact: true))
+                    Button("允许") { model.approvePairing(request) }
+                        .buttonStyle(.df(.primary, compact: true))
+                }
+                .padding(DFSpace.m)
+                .background(DFPalette.accentFaint, in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                        .strokeBorder(DFPalette.accent.opacity(0.28), lineWidth: DFMetrics.hairline)
+                }
+            }
 
             nearbyCard
 
@@ -1654,7 +1680,7 @@ struct AddDeviceSheet: View {
                             DeviceProductIconView(displayName: name, size: 36)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(name).font(DFType.bodyMedium)
-                                Text(connected ? "已连接" : peer == nil ? "可配对" : "本机已有配对记录")
+                                Text(connected ? "已连接" : peer == nil ? (device.purpose == .pairing ? "可配对" : "在线 · 可配对") : "本机已有配对记录")
                                     .font(DFType.tiny).dfSecondaryText()
                             }
                             Spacer()
