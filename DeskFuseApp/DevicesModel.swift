@@ -264,7 +264,7 @@ final class DevicesModel: ObservableObject {
         }
         mouseHardware.acknowledgedProfile = { [weak self] in
             guard let self,
-                  let session = (self.mouseProfileSession?.mainActive == true ? self.mouseProfileSession : nil)
+                  let session = self.controlSession ?? (self.mouseProfileSession?.mainActive == true ? self.mouseProfileSession : nil)
                     ?? self.primarySession,
                   let connection = session.mouseProfiles,
                   !connection.isStopped,
@@ -279,6 +279,10 @@ final class DevicesModel: ObservableObject {
         }
         mouseHardware.canDeliverIntents = { [weak self] in
             self?.inputCanDeliverMouseIntent == true
+        }
+        mouseHardware.remoteMXLease = { [weak self] in
+            guard let self, !self.stopping, !self.startingInput, self.inputCanDeliverMouseIntent else { return nil }
+            return self.controlSession?.inputSource?.lease?.id
         }
         mouseHardware.canAcceptLocalMXButtons = { [weak self] in
             guard let self else { return false }
@@ -1286,6 +1290,7 @@ final class DevicesModel: ObservableObject {
     }
 
     func attachMouseProfiles(_ session: DevicesPeerSession) {
+        if let profiles = session.mouseProfiles { mouseProfilesModel.register(profiles) }
         if mouseProfileSession == nil || mouseProfileSession?.mainActive != true || mouseProfileSession === session {
             mouseProfileSession = session
             mouseProfilesModel.attach(session.mouseProfiles)
@@ -1293,9 +1298,10 @@ final class DevicesModel: ObservableObject {
     }
 
     func detachMouseProfiles(_ session: DevicesPeerSession) {
+        if let profiles = session.mouseProfiles { mouseProfilesModel.unregister(profiles) }
         guard mouseProfileSession === session else { return }
-        mouseProfileSession = nil
-        mouseProfilesModel.attach(nil)
+        mouseProfileSession = sessions.first { $0 !== session && $0.mouseProfiles?.isStopped == false }
+        mouseProfilesModel.attach(mouseProfileSession?.mouseProfiles)
     }
 
     func focus(_ session: DevicesPeerSession?) {

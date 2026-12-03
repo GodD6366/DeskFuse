@@ -139,6 +139,8 @@ final class MouseHardwareModel: ObservableObject {
         didSet { DFLog.change("mouse-hardware", "mxRemapError", from: oldValue, to: mxRemapError, level: .warning) }
     }
     @Published private(set) var mxRecoveryManifest: String?
+    var remoteMXLease: () -> UUID? = { nil }
+    private var remoteMXPresses = MouseIntentState()
     var canAcceptLocalMXButtons: () -> Bool = { false }
     /// Local profile and master switch, supplied by DevicesModel. They stay
     /// valid while the window is closed so remapping is not page-scoped.
@@ -146,6 +148,7 @@ final class MouseHardwareModel: ObservableObject {
     var localMXMappingEnabled: (@MainActor () -> Bool)?
     private struct MXRemapDesired: Equatable {
         let address: MouseDeviceOption.Address
+        let remoteLease: UUID?
         let profileID: UUID
         let profileVersion: UInt64
         let controls: Set<UInt16>
@@ -300,9 +303,10 @@ final class MouseHardwareModel: ObservableObject {
     }
 
     private func localMXConfiguration() -> (MXRemapDesired, MouseProfile)? {
+        let lease = remoteMXLease()
         guard mxBackground != nil, running, !helper.isRunning, mxRecoveryManifest == nil,
-              localMXMappingEnabled?() == true, canAcceptLocalMXButtons(),
-              let profile = localMXProfile?(),
+              localMXMappingEnabled?() == true, lease != nil || canAcceptLocalMXButtons(),
+              let profile = lease == nil ? localMXProfile?() : acknowledgedProfile?(),
               let address = inventory.options.first(where: { $0.model == .mxMaster3 && $0.address != nil })?.address,
               manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen })
         else { return nil }
@@ -310,7 +314,7 @@ final class MouseHardwareModel: ObservableObject {
         let controls = MXButtonExecution.configuredControls(profile)
         guard !controls.isEmpty, environment.canCapture, environment.canPost,
               HIDPPOfficialDriverDetector().detect().isEmpty else { return nil }
-        return (MXRemapDesired(address: address, profileID: profile.id, profileVersion: profile.version,
+        return (MXRemapDesired(address: address, remoteLease: lease, profileID: profile.id, profileVersion: profile.version,
                                controls: controls), profile)
     }
 
@@ -480,6 +484,22 @@ final class MouseHardwareModel: ObservableObject {
     private func receiveLocalMXIntent(_ event: MouseIntentEvent) {
         guard let sink = mxSink, mxExecution != nil else { return }
         do {
+            if let lease = mxDesired?.remoteLease {
+                guard lease == remoteMXLease(), let deliverIntent, localMXMappingEnabled?() == true else {
+                    requestLocalMXStop(); return
+                }
+                if event.phase == .down {
+                    guard let profile = acknowledgedProfile?(), profile.id == event.profileID, profile.version == event.profileVersion else {
+                        requestLocalMXStop(); return
+                    }
+                }
+                var next = remoteMXPresses
+                try next.apply(event)
+                try deliverIntent(event)
+                remoteMXPresses = next
+                if event.phase == .down { mxRemapPressCount += 1 }
+                return
+            }
             guard canAcceptLocalMXButtons(), MacInputEnvironment.cached().canPost else {
                 throw MouseProfileError.permissionDenied
             }
@@ -510,6 +530,10 @@ final class MouseHardwareModel: ObservableObject {
     func requestLocalMXStop() {
         guard mxToken != nil, mxStopTask == nil else { return }
         mxRemapActive = false
+        let releases = remoteMXPresses.cancelAll()
+        if let lease = mxDesired?.remoteLease, lease == remoteMXLease() {
+            for release in releases { try? deliverIntent?(release) }
+        }
         mxDesired = nil
         mxIntentContinuation?.finish()
         mxIntentContinuation = nil

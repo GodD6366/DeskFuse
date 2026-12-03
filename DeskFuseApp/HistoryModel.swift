@@ -194,10 +194,8 @@ final class AppRuntime: ObservableObject {
                 }
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 await openWorkflows(deviceID: source.fingerprint)
-                if !stopping, !ephemeral, loaded.isFeatureEnabled(.mouse), MouseProfilesModel.storedStandardEnabled {
-                    devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
-                }
                 if !stopping, !ephemeral {
+                    devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
                     await devicesModel().start()
                 }
             } catch {
@@ -420,7 +418,7 @@ final class AppRuntime: ObservableObject {
         if previous.isFeatureEnabled(.mouse), !current.isFeatureEnabled(.mouse) {
             devices?.mouseHardware.stop()
             devices?.mouseProfilesModel.setFeatureAllowsMapping(false)
-        } else if !previous.isFeatureEnabled(.mouse), current.isFeatureEnabled(.mouse), MouseProfilesModel.storedStandardEnabled {
+        } else if !previous.isFeatureEnabled(.mouse), current.isFeatureEnabled(.mouse) {
             devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
         }
         let limitsChanged = previous.historyEntries != current.historyEntries

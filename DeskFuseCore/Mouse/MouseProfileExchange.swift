@@ -79,8 +79,8 @@ public struct MouseProfileExchange: Sendable {
         }
     }
     public func isAcknowledged(_ profile: MouseProfile) -> Bool {
-        guard let expected = try? MouseProfileAcknowledgement(profile: profile) else { return false }
-        return outgoing[profile.id] == profile && acknowledged[profile.id] == expected
+        guard acknowledged[profile.id]?.version == profile.version else { return false }
+        return outgoing[profile.id] == profile
     }
     public func admitOutgoing(_ event: MouseIntentEvent) throws {
         try event.validate()

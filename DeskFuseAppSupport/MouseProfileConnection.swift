@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 public final class MouseProfileConnection {
     public var onChanged: @MainActor () -> Void = {}
+    public var onProfile: @MainActor (MouseProfile) -> Void = { _ in }
     public var onFailure: @MainActor (any Error) -> Void = { _ in }
     public private(set) var isStopped = false
     private let main: NativeMainNode
@@ -24,7 +25,10 @@ public final class MouseProfileConnection {
         main.onMouseProfile = { [weak self] message in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
             let response = try self.exchange.receive(message)
-            if case let .sync(profile) = message { try self.context.install(profile) }
+            if case let .sync(profile) = message {
+                try self.context.install(profile)
+                self.onProfile(profile)
+            }
             if let response { try self.enqueue(response) }
             self.onChanged()
         }
