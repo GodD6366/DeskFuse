@@ -90,7 +90,9 @@ public struct MXButtonExecution {
               let keyCode = UInt16(exactly: values[1].intValue),
               let usage = MacHIDKeyMap.usageToVirtualKey.keys.sorted().first(where: {
                   $0 < 224 && MacHIDKeyMap.usageToVirtualKey[$0] == keyCode
-              }), values[2].uint64Value & 0x800000 == 0 else { throw MXButtonExecutionError.unsupportedSystemShortcut }
+              }), values[2].uint64Value & 0x800000 == 0 || (79...82).contains(usage) else {
+            throw MXButtonExecutionError.unsupportedSystemShortcut
+        }
         let flags = values[2].uint64Value
         let modifierUsages: [(UInt64, UInt16)] = [(0x40000, 224), (0x20000, 225), (0x80000, 226), (0x100000, 227)]
         return (modifierUsages.compactMap { flags & $0.0 != 0 ? $0.1 : nil } + [usage]).map { .key(page: 7, usage: $0) }

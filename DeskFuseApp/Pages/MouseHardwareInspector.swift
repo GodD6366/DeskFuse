@@ -555,7 +555,7 @@ struct MouseShortcutRecordingSheet: View {
     let scopeName: String?
     let record: (MouseActionIntent) -> Void
     let cancel: () -> Void
-    @State private var monitor: Any?
+    @State private var capture = ForegroundShortcutCapture()
     @State private var invalid = false
 
     var body: some View {
@@ -579,20 +579,14 @@ struct MouseShortcutRecordingSheet: View {
         .padding(DFSpace.xl)
         .frame(width: 380, alignment: .leading)
         .onAppear {
-            NativeHistoryPanelHotKey.shared.setSuspended(true)
-            NativeHistoryPanelHotKey.shelf.setSuspended(true)
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                MainActor.assumeIsolated {
-                    if !event.isARepeat { handle(event) }
-                }
-                return nil
-            }
+            capture.start(handle)
         }
         .onDisappear {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            monitor = nil
-            NativeHistoryPanelHotKey.shared.setSuspended(false)
-            NativeHistoryPanelHotKey.shelf.setSuspended(false)
+            capture.stop()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            capture.stop()
+            cancel()
         }
     }
 

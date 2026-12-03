@@ -11,6 +11,7 @@ final class HistoryPanelModel: ObservableObject {
         didSet { if query != oldValue { reload(immediate: false) } }
     }
     @Published private(set) var rows: [HistoryEntry] = []
+    @Published private(set) var totalCount = 0
     @Published private(set) var lists: [HistoryList] = []
     @Published private(set) var workflows: [WorkflowDefinition] = []
     @Published private(set) var localDeviceFingerprint: String?
@@ -35,6 +36,7 @@ final class HistoryPanelModel: ObservableObject {
     @Published private(set) var previewingID: UUID?
     @Published private(set) var appearance: NativeAppearanceMode
 
+    var onQuickPreviewPaste: ((UUID) -> Void)?
     let previewAnchor = HistoryPanelQuickLookAnchor()
 
     private var searchTask: Task<Void, Never>?
@@ -127,22 +129,13 @@ final class HistoryPanelModel: ObservableObject {
         copying = false
         editingTitleEntry = nil
         dismissBubblePreview()
+        HistoryPanelQuickPreviewController.shared.close()
         HistoryPanelSystemQuickLook.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
         sessionID = UUID()
         reloadWorkflows()
         reload(immediate: true)
-
-        if !dockMode || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            dockRevealed = true
-        } else {
-            dockRevealed = false
-            DispatchQueue.main.async { [weak self] in
-                withMotion(.easeOut(duration: 0.25)) {
-                    self?.dockRevealed = true
-                }
-            }
-        }
+        dockRevealed = true
     }
 
     func requestFocus() {
@@ -274,6 +267,7 @@ final class HistoryPanelModel: ObservableObject {
 
         guard runtime.isReady, let session = runtime.session else {
             rows = []
+            totalCount = 0
             selection = nil
             loading = false
             status = runtime.startupError ?? "历史库正在打开…"
@@ -300,6 +294,12 @@ final class HistoryPanelModel: ObservableObject {
                     try await Task.sleep(for: .milliseconds(90))
                 }
                 async let fetchedLists = session.lists()
+                async let fetchedTotal = session.rowCount(
+                    query: filters.text,
+                    favorites: filters.favorites,
+                    listID: filters.listID,
+                    kind: filters.kind
+                )
                 async let localSource = session.source
                 var found: [HistoryEntry] = []
                 var nextOffset: Int? = 0
@@ -312,6 +312,7 @@ final class HistoryPanelModel: ObservableObject {
                     pageCount += 1
                 }
                 let loadedLists = (try? await fetchedLists) ?? self.lists
+                let resolvedTotal = try? await fetchedTotal
                 let resolvedLocal = await localSource.fingerprint
                 try Task.checkCancellation()
                 guard self.search.current == requestGeneration, filters == self.currentSearch,
@@ -331,6 +332,7 @@ final class HistoryPanelModel: ObservableObject {
                 var unique = Set<UUID>()
                 found = found.filter { unique.insert($0.id).inserted }
                 self.rows = found
+                self.totalCount = resolvedTotal ?? found.count
                 if let previewing = self.previewingID, !found.contains(where: { $0.id == previewing }) {
                     self.dismissBubblePreview()
                 }
@@ -352,6 +354,7 @@ final class HistoryPanelModel: ObservableObject {
                     return
                 }
                 self.rows = []
+                self.totalCount = 0
                 self.selection = nil
                 let message = HistoryPresentation.recovery(error)
                 self.error = message
@@ -395,9 +398,22 @@ final class HistoryPanelModel: ObservableObject {
                 if previewingID != nil {
                     followBubbleSelection(id)
                 }
-                HistoryPanelSystemQuickLook.shared.follow(entry: entry, runtime: runtime) { [weak self] msg in
-                    self?.showStatus(msg, error: true)
-                }
+                let displayMode = HistoryPanelView.currentDisplayMode()
+                HistoryPanelQuickPreviewController.shared.follow(
+                    entry: entry,
+                    runtime: runtime,
+                    isDockMode: isDockMode,
+                    navigate: { [weak self] keyCode in
+                        self?.handleQuickPreviewNavigation(keyCode, displayMode: displayMode)
+                    },
+                    onPaste: { [weak self] in
+                        guard let self, let current = self.selectedEntry else { return }
+                        self.onQuickPreviewPaste?(current.id)
+                    },
+                    onError: { [weak self] msg in
+                        self?.showStatus(msg, error: true)
+                    }
+                )
             }
         }
     }
@@ -514,8 +530,31 @@ final class HistoryPanelModel: ObservableObject {
     func toggleSystemQuickLook() {
         guard let entry = selectedEntry else { return }
         dismissBubblePreview()
-        HistoryPanelSystemQuickLook.shared.toggle(entry: entry, runtime: runtime) { [weak self] msg in
-            self?.showStatus(msg, error: true)
+        let displayMode = HistoryPanelView.currentDisplayMode()
+        HistoryPanelQuickPreviewController.shared.toggle(
+            entry: entry,
+            runtime: runtime,
+            isDockMode: isDockMode,
+            navigate: { [weak self] keyCode in
+                self?.handleQuickPreviewNavigation(keyCode, displayMode: displayMode)
+            },
+            onPaste: { [weak self] in
+                guard let self, let current = self.selectedEntry else { return }
+                self.onQuickPreviewPaste?(current.id)
+            },
+            onError: { [weak self] msg in
+                self?.showStatus(msg, error: true)
+            }
+        )
+    }
+
+    private func handleQuickPreviewNavigation(_ keyCode: UInt16, displayMode: ClipboardPresentation) {
+        switch keyCode {
+        case 123: move(.left, displayMode: displayMode)
+        case 124: move(.right, displayMode: displayMode)
+        case 125: move(.down, displayMode: displayMode)
+        case 126: move(.up, displayMode: displayMode)
+        default: break
         }
     }
 
@@ -682,6 +721,7 @@ final class HistoryPanelModel: ObservableObject {
         searchTask = nil
         retryTask = nil
         dismissBubblePreview()
+        HistoryPanelQuickPreviewController.shared.close()
         HistoryPanelSystemQuickLook.shared.close()
         editingTitleEntry = nil
         loading = false
@@ -754,7 +794,6 @@ struct HistoryPanelView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .modifier(HistoryPanelChrome(dock: model.isDockMode))
-            .offset(y: model.isDockMode && !model.dockRevealed ? 320 : 0)
 
             dockStatusToast
         }
@@ -779,78 +818,82 @@ struct HistoryPanelView: View {
         var id: UUID { entry.id }
     }
 
-    // MARK: - 竖版浮窗（与 v1 MenuBarClipboardView columnLayout 对齐）
+    // MARK: - 竖版浮窗（柔雾瓷块：微液态玻璃外框 + 纯白大圆角块 + 两列瀑布流/单列列表）
 
     private var columnLayout: some View {
         VStack(spacing: 0) {
             columnHeader
-            DFDivider()
             columnBody
-            if model.error != nil || model.copying {
-                DFDivider()
-                columnStatusBanner
-            }
+            columnFooter
         }
     }
 
     private var columnHeader: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                DFIcon(.clipboard, size: 17, lineWidth: 1.8)
-                Text("最近剪贴板")
-                    .font(DFType.title)
-                Spacer(minLength: 4)
-                displayModePicker
-                moreMenu
+        VStack(spacing: 9) {
+            HStack(spacing: 8) {
+                filterTabs(compact: true)
+                columnToolCluster
             }
 
-            searchField(width: nil, height: DFMetrics.controlHeight)
-
-            filterTabs
+            searchField(width: nil, height: 34)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.top, 14)
-        .padding(.bottom, 12)
+        .padding(.bottom, 10)
     }
 
-    private var displayModePicker: some View {
-        HStack(spacing: 2) {
-            ForEach(ClipboardPresentation.allCases, id: \.self) { value in
-                let active = displayMode == value
-                Button {
-                    withMotion(DFMotion.snappy) { setDisplayMode(value) }
-                } label: {
-                    DFIcon(value == .list ? .list : .grid, size: 14)
-                        .frame(width: 32, height: 28)
-                        .foregroundStyle(active ? DFPalette.accent : DFPalette.secondaryText(scheme))
-                        .background {
-                            if active {
-                                let indicator = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                                indicator
-                                    .fill(DFPalette.elevated(scheme))
-                                    .overlay {
-                                        indicator.strokeBorder(DFPalette.line(scheme).opacity(0.55), lineWidth: DFMetrics.hairline)
-                                    }
-                                    .shadow(color: DFShadow.rowColor, radius: DFShadow.rowRadius, y: DFShadow.rowY)
-                                    .modifier(PanelOptionalMatchedGeometry(
-                                        id: "displayMode",
-                                        namespace: panelMotionNamespace,
-                                        enabled: !reduceMotion
-                                    ))
+    private var columnToolCluster: some View {
+        DFGlassCapsuleTrack(padding: 3) {
+            HStack(spacing: 2) {
+                ForEach(ClipboardPresentation.allCases, id: \.self) { value in
+                    let active = displayMode == value
+                    Button {
+                        withMotion(DFMotion.snappy) { setDisplayMode(value) }
+                    } label: {
+                        DFIcon(value == .list ? .list : .grid, size: 13)
+                            .frame(width: 28, height: 26)
+                            .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+                            .background {
+                                if active {
+                                    Capsule()
+                                        .fill(DFPalette.glassActivePill(scheme))
+                                        .shadow(color: DFShadow.rowColor, radius: 3, y: 1)
+                                        .modifier(PanelOptionalMatchedGeometry(
+                                            id: "displayMode",
+                                            namespace: panelMotionNamespace,
+                                            enabled: !reduceMotion
+                                        ))
+                                }
                             }
-                        }
-                        .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.dfPressScale)
+                    .accessibilityLabel(value.title)
+                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
-                .buttonStyle(.dfPressScale)
-                .accessibilityLabel(value.title)
-                .accessibilityAddTraits(active ? .isSelected : [])
+
+                Rectangle()
+                    .fill(DFPalette.line(scheme).opacity(0.65))
+                    .frame(width: DFMetrics.hairline, height: 14)
+                    .padding(.horizontal, 2)
+
+                layoutToggleButton
+                moreMenu
             }
         }
-        .padding(2)
-        .background(
-            DFPalette.control(scheme),
-            in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-        )
+        .fixedSize()
+    }
+
+    private var layoutToggleButton: some View {
+        Button(action: onToggleLayout) {
+            Image(systemName: model.isDockMode ? "rectangle.split.1x2" : "rectangle.split.3x1")
+                .font(DFType.scaledIcon(12.5, weight: .medium))
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+                .frame(width: 28, height: 26)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.dfPressScale)
+        .accessibilityLabel(model.isDockMode ? "切换为竖版面板" : "切换为横版面板")
     }
 
     private var columnBody: some View {
@@ -873,6 +916,8 @@ struct HistoryPanelView: View {
                             let selected = model.selection == entry.id
                             HistoryPanelGridCard(
                                 entry: entry,
+                                originDeviceName: model.originDeviceName(for: entry),
+                                isRemote: model.isRemote(entry),
                                 selected: selected,
                                 index: positions[entry.id] ?? 99,
                                 showShortcut: model.commandHeld,
@@ -903,12 +948,13 @@ struct HistoryPanelView: View {
                     .scrollIndicators(.never)
                 } else {
                     ScrollView {
-                        LazyVStack(spacing: 3) {
+                        LazyVStack(spacing: 8) {
                             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, entry in
                                 let selected = model.selection == entry.id
                                 HistoryPanelRow(
                                     entry: entry,
                                     originDeviceName: model.originDeviceName(for: entry),
+                                    isRemote: model.isRemote(entry),
                                     index: index,
                                     selected: selected,
                                     showShortcut: model.commandHeld,
@@ -933,8 +979,9 @@ struct HistoryPanelView: View {
                                 .id(entry.id)
                             }
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 2)
+                        .padding(.bottom, 8)
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -950,50 +997,102 @@ struct HistoryPanelView: View {
         }
     }
 
-    private var columnStatusBanner: some View {
-        HStack(spacing: DFSpace.s) {
-            if let error = model.error {
-                DFIcon(.alert, size: 12)
-                    .foregroundStyle(DFPalette.warning)
-                Text(error)
-                    .font(DFType.caption)
-                    .foregroundStyle(DFPalette.warning)
-                    .lineLimit(2)
-            } else if model.copying {
-                ProgressView().controlSize(.mini)
-                Text(model.status)
-                    .font(DFType.caption)
-                    .dfSecondaryText()
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+    private var connectedPeerCount: Int {
+        model.peerOptions.filter(\.connected).count
     }
 
-    // MARK: - 底部横版浮窗（与 v1 MenuBarClipboardView dockLayout / ClipboardDockCard 对齐）
+    private var primaryPeerName: String? {
+        model.peerOptions.first(where: \.connected)?.name
+    }
+
+    private var columnFooter: some View {
+        HStack(spacing: 8) {
+            if let error = model.error {
+                HStack(spacing: 6) {
+                    DFIcon(.alert, size: 12)
+                        .foregroundStyle(DFPalette.warning)
+                    Text(error)
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.warning)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(DFPalette.warning.opacity(DFOpacity.soft), in: Capsule())
+            } else if model.copying {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(model.status.isEmpty ? "正在粘贴…" : model.status)
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(DFPalette.glassPill(scheme), in: Capsule())
+            } else {
+                DFGlassStatPill(label: "记录", value: "\(model.totalCount)")
+                if connectedPeerCount > 0 {
+                    DFGlassStatPill(label: "同步", value: "\(connectedPeerCount) 台")
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            DFGlassPrimaryActionPill(
+                "粘贴",
+                keycap: "↵",
+                disabled: model.selectedEntry == nil || model.copying
+            ) {
+                if let entry = model.selectedEntry {
+                    searchFocused = false
+                    onPaste(entry.id)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+    }
+
+    // MARK: - 底部横版浮窗（柔雾瓷块：微液态玻璃底部条 + 顶栏胶囊 + 横向纯白大圆角 Bento 卡片）
 
     private var dockLayout: some View {
         VStack(spacing: 0) {
             dockNavigation
-            DFDivider()
             dockRail
         }
     }
 
     private var dockNavigation: some View {
         HStack(spacing: 10) {
-            searchField(width: 236, height: 28)
-            Rectangle()
-                .fill(DFPalette.line(scheme))
-                .frame(width: 1, height: 18)
-            filterTabs
+            searchField(width: 232, height: 32)
+            filterTabs(compact: false)
             Spacer(minLength: 8)
-            moreMenu
+            if let peerName = primaryPeerName {
+                DFGlassStatPill(label: "已同步", value: peerName)
+            }
+            DFGlassCapsuleTrack(padding: 3) {
+                HStack(spacing: 2) {
+                    layoutToggleButton
+                    moreMenu
+                }
+            }
+            .fixedSize()
+            DFGlassPrimaryActionPill(
+                "粘贴",
+                keycap: "↵",
+                disabled: model.selectedEntry == nil || model.copying
+            ) {
+                if let entry = model.selectedEntry {
+                    searchFocused = false
+                    onPaste(entry.id)
+                }
+            }
         }
         .padding(.horizontal, 14)
-        .frame(height: 44)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
     }
 
     private var dockRail: some View {
@@ -1009,6 +1108,8 @@ struct HistoryPanelView: View {
                                 let selected = model.selection == entry.id
                                 HistoryDockCard(
                                     entry: entry,
+                                    originDeviceName: model.originDeviceName(for: entry),
+                                    isRemote: model.isRemote(entry),
                                     index: index,
                                     selected: selected,
                                     showShortcut: model.commandHeld,
@@ -1028,7 +1129,7 @@ struct HistoryPanelView: View {
                                         model.requestTitleEdit(entry)
                                     }
                                 )
-                                .frame(width: 264, height: 228)
+                                .frame(width: 252, height: 234)
                                 .background {
                                     if selected {
                                         HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
@@ -1037,9 +1138,9 @@ struct HistoryPanelView: View {
                                 .id(entry.id)
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
-                        .padding(.bottom, 12)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 4)
+                        .padding(.bottom, 14)
                         .historyInfiniteScroll(model.nextPage, axis: .horizontal, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -1130,8 +1231,8 @@ struct HistoryPanelView: View {
     private func searchField(width: CGFloat?, height: CGFloat) -> some View {
         HStack(spacing: 7) {
             DFIcon(.search, size: 13)
-                .dfSecondaryText()
-            TextField("搜索最近内容", text: $model.query)
+                .foregroundStyle(DFPalette.tertiaryText(scheme))
+            TextField("搜索最近剪贴板…", text: $model.query)
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
                 .font(DFType.body)
@@ -1142,41 +1243,39 @@ struct HistoryPanelView: View {
                 }
             if model.query.isEmpty {
                 Text("⌘ F")
-                    .font(DFType.tiny.weight(.medium))
+                    .font(DFType.tiny.weight(.semibold))
                     .foregroundStyle(DFPalette.tertiaryText(scheme))
-                    .padding(.horizontal, 5)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(
-                        DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.small, style: .continuous)
+                        DFPalette.glassPill(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
                     )
-                    .opacity(model.commandHeld ? 1 : 0)
+                    .opacity(model.commandHeld ? 1 : 0.72)
                     .accessibilityHidden(!model.commandHeld)
             } else {
                 Button { model.query = "" } label: {
                     DFIcon(.xCircle, size: 13)
                         .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(DFPalette.secondaryText(scheme))
                 .accessibilityLabel("清除搜索")
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .frame(width: width, height: height)
         .frame(maxWidth: width == nil ? .infinity : nil)
-        .background(
-            model.isDockMode ? DFPalette.control(scheme) : DFPalette.surface(scheme),
-            in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-        )
+        .background(DFPalette.glassBlockFill(scheme), in: Capsule())
         .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+            Capsule()
                 .strokeBorder(
-                    searchFocused ? DFPalette.accent : DFPalette.line(scheme),
+                    searchFocused ? DFPalette.glassSelectionBorder(scheme) : DFPalette.glassBlockBorder(scheme),
                     lineWidth: searchFocused ? 1.25 : DFMetrics.hairline
                 )
         }
+        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 5, y: 1.5)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: searchFocused)
     }
 
@@ -1187,46 +1286,64 @@ struct HistoryPanelView: View {
         return "all"
     }
 
-    private var filterTabs: some View {
+    private func filterTabs(compact: Bool) -> some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                tabPill(
-                    key: "all",
-                    title: "全部",
-                    active: activeFilterKey == "all",
-                    action: { withMotion(DFMotion.snappy) { model.selectFilter() } }
-                )
-                tabPill(
-                    key: "image",
-                    title: "图片",
-                    active: activeFilterKey == "image",
-                    action: { withMotion(DFMotion.snappy) { model.selectFilter(kind: .image) } }
-                )
-                tabPill(
-                    key: "favorites",
-                    title: "收藏",
-                    active: activeFilterKey == "favorites",
-                    action: { withMotion(DFMotion.snappy) { model.selectFilter(favorites: true) } }
-                )
-                ForEach(model.lists, id: \.id) { list in
-                    let key = "list:\(list.id)"
+            DFGlassCapsuleTrack(padding: 3) {
+                HStack(spacing: 2) {
                     tabPill(
-                        key: key,
-                        title: list.name,
-                        active: activeFilterKey == key,
-                        action: { withMotion(DFMotion.snappy) { model.selectFilter(listID: list.id) } }
+                        key: "all",
+                        title: "全部",
+                        symbol: "square.grid.2x2",
+                        compact: compact,
+                        active: activeFilterKey == "all",
+                        action: { withMotion(DFMotion.snappy) { model.selectFilter() } }
                     )
+                    tabPill(
+                        key: "image",
+                        title: "图片",
+                        symbol: "photo",
+                        compact: compact,
+                        active: activeFilterKey == "image",
+                        action: { withMotion(DFMotion.snappy) { model.selectFilter(kind: .image) } }
+                    )
+                    tabPill(
+                        key: "favorites",
+                        title: "收藏",
+                        symbol: "star",
+                        compact: compact,
+                        active: activeFilterKey == "favorites",
+                        action: { withMotion(DFMotion.snappy) { model.selectFilter(favorites: true) } }
+                    )
+                    ForEach(model.lists, id: \.id) { list in
+                        let key = "list:\(list.id)"
+                        tabPill(
+                            key: key,
+                            title: list.name,
+                            symbol: "folder",
+                            compact: false,
+                            active: activeFilterKey == key,
+                            action: { withMotion(DFMotion.snappy) { model.selectFilter(listID: list.id) } }
+                        )
+                    }
                 }
             }
-            .padding(.vertical, 2)
         }
         .scrollIndicators(.never)
-        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 30, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 34, alignment: .leading)
     }
 
-    private func tabPill(key: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func tabPill(
+        key: String,
+        title: String,
+        symbol: String,
+        compact: Bool,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         HistoryPanelTabPill(
             title: title,
+            symbol: symbol,
+            compact: compact,
             active: active,
             reduceMotion: reduceMotion,
             namespace: panelMotionNamespace,
@@ -1348,11 +1465,12 @@ private struct HistoryPanelCardImage: View {
     }
 }
 
-// MARK: - 竖版列表行（与 v1 MenuBarClipboardRow + ClipboardRecordLabel 完全一致）
+// MARK: - 竖版单列独立瓷块（柔雾瓷块风格：纯白大圆角 Block + 语义微点 + 底部元数据微胶囊）
 
 private struct HistoryPanelRow: View {
     let entry: HistoryEntry
     let originDeviceName: String
+    let isRemote: Bool
     let index: Int
     let selected: Bool
     let showShortcut: Bool
@@ -1373,93 +1491,111 @@ private struct HistoryPanelRow: View {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
-    private var previewSnippet: String? {
-        let trimmed = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    private var kindKey: String {
+        if entry.formats.contains(FinderHistoryReference.format) { return "file" }
+        if hasImage { return "image" }
+        if HistoryCardKind.linkURL(in: entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)) != nil { return "link" }
+        return "text"
+    }
+    private var kindSymbol: String {
+        switch kindKey {
+        case "file": "doc"
+        case "image": "photo"
+        case "link": "link"
+        default: "text.alignleft"
+        }
+    }
+    private var metaLabel: String { HistoryMasonryLayout.dockMetaLabel(for: entry) }
+    private var cardShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            leadingVisual
-                .frame(width: 42, height: 42)
-                .clipShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text(customTitle ?? HistoryMasonryLayout.panelClipboardTitle(entry))
-                    .font(customTitle != nil ? DFType.bodyMedium.weight(.semibold) : DFType.bodyMedium)
-                    .foregroundStyle(.primary)
-                    .lineLimit(customTitle != nil ? 1 : 2)
-                    .truncationMode(.tail)
-                    .multilineTextAlignment(.leading)
-
-                if customTitle != nil, let previewSnippet, previewSnippet != customTitle {
-                    Text(previewSnippet)
-                        .font(DFType.detail)
-                        .dfSecondaryText()
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Text("来自 \(originDeviceName)")
-                    .font(DFType.caption)
-                    .dfSecondaryText()
+        VStack(alignment: .leading, spacing: 0) {
+            if let customTitle {
+                Text(customTitle)
+                    .font(DFType.bodyMedium.weight(.semibold))
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(DFPalette.glassBlockSubtle(scheme), in: Rectangle())
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(DFPalette.line(scheme).opacity(0.65))
+                            .frame(height: DFMetrics.hairline)
+                    }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 14) {
-                HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
+                // 内容主体
+                rowContent
+
+                // 底行：类型 icon · 时间 · 大小 · 来源(设备) · 快捷键（右下角保留源软件水印）
+                HStack(spacing: 6) {
+                    Image(systemName: kindSymbol)
+                        .font(DFType.scaledIcon(11.5, weight: .semibold))
+                        .foregroundStyle(DFPalette.clipTint(kindKey, scheme))
+                    Text(HistoryMasonryLayout.relativeChineseTime(milliseconds: entry.lastUsedMilliseconds))
+                        .font(DFType.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(DFPalette.tertiaryText(scheme))
+                        .lineLimit(1)
+                        .fixedSize()
+                    if !metaLabel.isEmpty {
+                        DFGlassMicroBadge(metaLabel)
+                    }
+                    DFGlassMicroBadge(isRemote ? originDeviceName : "本机")
                     if entry.ocrMatched {
-                        Image(systemName: "text.viewfinder")
-                            .font(DFType.caption)
-                            .foregroundStyle(.secondary)
+                        DFGlassMicroBadge("OCR", tint: DFPalette.success)
                     }
                     if remoteUnavailable {
                         Image(systemName: "arrow.down.circle")
                             .font(DFType.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
                     }
-                    Text(HistoryPanelClock.format(milliseconds: entry.lastUsedMilliseconds))
-                        .font(DFType.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                if index < 9 {
-                    Text("⌘ \(index + 1)")
-                        .font(DFType.caption.weight(.medium))
-                        .monospacedDigit()
-                        .foregroundStyle(DFPalette.secondaryText(scheme))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            DFPalette.control(scheme),
-                            in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                        )
-                        .opacity(showShortcut ? 1 : 0)
-                        .accessibilityHidden(!showShortcut)
+
+                    Spacer(minLength: 4)
+
+                    if index < 9 {
+                        DFGlassMicroBadge("⌘ \(index + 1)", inverted: selected)
+                            .opacity(showShortcut || selected ? 1 : 0.72)
+                    }
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 12)
+            .padding(.top, customTitle != nil ? 9 : 11)
+            .padding(.bottom, 10)
         }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 10)
-        .frame(minHeight: 64)
-        .background(
-            selected ? DFPalette.selectedSurface(scheme) : (hovering ? DFPalette.surface(scheme).opacity(0.85) : Color.clear),
-            in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-        )
+        .background {
+            ZStack {
+                cardShape.fill(selected ? DFPalette.glassSelectedBlockFill(scheme) : DFPalette.glassBlockFill(scheme))
+                if selected {
+                    cardShape.fill(DFPalette.glassSelectionWash(scheme))
+                }
+            }
+        }
+        .overlay(alignment: .bottomTrailing) { rowWatermark }
+        .clipShape(cardShape)
         .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(
-                    selected ? DFPalette.accent.opacity(0.55) : (hovering ? DFPalette.line(scheme).opacity(0.6) : Color.clear),
-                    lineWidth: selected ? 1.25 : DFMetrics.hairline
-                )
+            cardShape.strokeBorder(
+                selected ? DFPalette.glassSelectionBorder(scheme)
+                    : (hovering ? DFPalette.line(scheme) : DFPalette.glassBlockBorder(scheme)),
+                lineWidth: selected ? 2.0 : 0.75
+            )
         }
+        .shadow(
+            color: selected ? DFPalette.glassSelectionShadow(scheme)
+                : (hovering ? DFPalette.glassHoverShadow(scheme) : DFPalette.glassAmbientShadow(scheme)),
+            radius: selected ? 12 : (hovering ? 9 : 7),
+            y: selected ? 4 : 2
+        )
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
-        .contentShape(Rectangle())
+        .contentShape(cardShape)
         .onHover { hovering = $0 }
         .onTapGesture(perform: onSelect)
         .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
@@ -1473,26 +1609,56 @@ private struct HistoryPanelRow: View {
         .onDisappear { thumbnail = nil }
     }
 
-    @ViewBuilder private var leadingVisual: some View {
-        if hasImage, let thumbnail {
-            Image(nsImage: thumbnail)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
-                if let icon = ClipboardAppInfoCache.shared.icon(for: entry.sourceAppID) {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(6)
-                } else {
-                    Image(systemName: HistoryDisplay.symbol(HistoryDisplay.kind(entry)))
-                        .font(DFType.pageTitle.weight(.regular))
-                        .dfSecondaryText()
+    @ViewBuilder private var rowContent: some View {
+        if hasImage {
+            HistoryPanelCardImage(
+                image: thumbnail,
+                loading: false,
+                maxHeight: 96,
+                unavailable: remoteUnavailable ? "待获取图片" : "图片不可用"
+            )
+        } else if kindKey == "link" {
+            let parts = HistoryCardKind.linkParts(in: entry.preview)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(parts?.host ?? HistoryMasonryLayout.panelClipboardTitle(entry))
+                    .font(DFType.bodyMedium.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                if let path = parts?.path, !path.isEmpty {
+                    Text(path)
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let bodyText = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? HistoryMasonryLayout.panelClipboardTitle(entry)
+                : entry.preview
+            Text(bodyText)
+                .font(DFType.body)
+                .lineSpacing(2)
+                .foregroundStyle(Color.primary)
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var rowWatermark: some View {
+        if let icon = ClipboardAppInfoCache.shared.icon(for: entry.sourceAppID) {
+            Image(nsImage: icon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 68, height: 68)
+                .rotationEffect(.degrees(-35))
+                .offset(x: 16, y: 16)
+                .opacity(scheme == .dark ? 0.10 : 0.08)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 
@@ -1511,7 +1677,7 @@ private struct HistoryPanelRow: View {
     }
 }
 
-// MARK: - 竖版瀑布流网格与卡片（与 v1 ClipboardMasonryGrid + MenuBarClipboardCard 完全一致）
+// MARK: - 竖版两列瀑布流网格与「柔雾瓷块」卡片
 
 private struct HistoryPanelMasonryGrid<Card: View>: View {
     let entries: [HistoryEntry]
@@ -1520,9 +1686,9 @@ private struct HistoryPanelMasonryGrid<Card: View>: View {
 
     var body: some View {
         let columns = HistoryMasonryLayout.panelColumns(for: entries, columnCount: columnCount)
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .top, spacing: 9) {
             ForEach(columns.indices, id: \.self) { index in
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: 9) {
                     ForEach(columns[index], id: \.id) { entry in
                         card(entry)
                             .id(entry.id)
@@ -1532,14 +1698,17 @@ private struct HistoryPanelMasonryGrid<Card: View>: View {
                 .frame(maxWidth: .infinity, alignment: .top)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.top, 2)
+        .padding(.bottom, 8)
         .animation(DFMotion.snappy, value: entries.map(\.id))
     }
 }
 
 private struct HistoryPanelGridCard: View {
     let entry: HistoryEntry
+    let originDeviceName: String
+    let isRemote: Bool
     let selected: Bool
     let index: Int
     let showShortcut: Bool
@@ -1556,7 +1725,7 @@ private struct HistoryPanelGridCard: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let maxContentHeight: CGFloat = 160
+    private static let maxContentHeight: CGFloat = 148
 
     private var hasImage: Bool { HistoryMasonryLayout.hasImage(entry) }
     private var remoteUnavailable: Bool { entry.availability != .local }
@@ -1578,30 +1747,35 @@ private struct HistoryPanelGridCard: View {
         default: "text.alignleft"
         }
     }
+    private var metaLabel: String { HistoryMasonryLayout.dockMetaLabel(for: entry) }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
         ZStack(alignment: .topLeading) {
-            shape
-                .fill(selected ? DFPalette.selectedSurface(scheme) : DFPalette.surface(scheme))
-                .overlay(alignment: .bottomTrailing) { watermark }
-                .clipShape(shape)
+            ZStack {
+                shape.fill(selected ? DFPalette.glassSelectedBlockFill(scheme) : DFPalette.glassBlockFill(scheme))
+                if selected {
+                    shape.fill(DFPalette.glassSelectionWash(scheme))
+                }
+            }
+            .overlay(alignment: .bottomTrailing) { watermark }
+            .clipShape(shape)
 
             VStack(spacing: 0) {
                 if let customTitle {
                     Text(customTitle)
-                        .font(DFType.bodyMedium.weight(.semibold))
+                        .font(DFType.section)
                         .foregroundStyle(Color.primary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .center)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 8)
-                        .background(selected ? DFPalette.accent.opacity(scheme == .dark ? 0.22 : 0.12) : DFPalette.control(scheme))
+                        .background(DFPalette.glassBlockSubtle(scheme), in: Rectangle())
                         .overlay(alignment: .bottom) {
                             Rectangle()
-                                .fill(selected ? DFPalette.accent.opacity(0.24) : DFPalette.line(scheme).opacity(0.65))
+                                .fill(DFPalette.line(scheme).opacity(0.65))
                                 .frame(height: DFMetrics.hairline)
                         }
                         .contentShape(Rectangle())
@@ -1609,16 +1783,18 @@ private struct HistoryPanelGridCard: View {
                         .highPriorityGesture(TapGesture(count: 2).onEnded { onEditTitle() })
                 }
 
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     content
+
                     if remoteUnavailable && !hasImage {
                         Text("使用时从来源设备获取")
-                            .font(DFType.caption)
-                            .foregroundStyle(.secondary)
+                            .font(DFType.tiny)
+                            .foregroundStyle(DFPalette.tertiaryText(scheme))
                     }
+
                     metadata
                 }
-                .padding(10)
+                .padding(11)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onSelect)
@@ -1628,14 +1804,16 @@ private struct HistoryPanelGridCard: View {
         .clipShape(shape)
         .overlay {
             shape.strokeBorder(
-                selected ? DFPalette.accent : (hovering ? DFPalette.accent.opacity(0.45) : DFPalette.border),
-                lineWidth: selected ? DFMetrics.selectionStroke : (hovering ? 1.0 : DFMetrics.hairline + 0.25)
+                selected ? DFPalette.glassSelectionBorder(scheme)
+                    : (hovering ? DFPalette.line(scheme) : DFPalette.glassBlockBorder(scheme)),
+                lineWidth: selected ? 2.0 : 0.75
             )
         }
         .shadow(
-            color: hovering && !selected ? DFShadow.hoverColor : DFShadow.color,
-            radius: hovering && !selected ? DFShadow.hoverRadius : DFShadow.radius,
-            y: hovering && !selected ? DFShadow.hoverY : DFShadow.y
+            color: selected ? DFPalette.glassSelectionShadow(scheme)
+                : (hovering ? DFPalette.glassHoverShadow(scheme) : DFPalette.glassAmbientShadow(scheme)),
+            radius: selected ? 12 : (hovering ? 9 : 7),
+            y: selected ? 4 : 2
         )
         .offset(y: hovering && !selected && !reduceMotion ? -1 : 0)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
@@ -1660,51 +1838,66 @@ private struct HistoryPanelGridCard: View {
                 maxHeight: Self.maxContentHeight,
                 unavailable: remoteUnavailable ? "待获取图片" : "图片不可用"
             )
+        } else if gridKindKey == "link" {
+            let parts = HistoryCardKind.linkParts(in: entry.preview)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(parts?.host ?? HistoryMasonryLayout.panelClipboardTitle(entry))
+                    .font(DFType.bodyMedium.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let path = parts?.path, !path.isEmpty {
+                    Text(path)
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Text(HistoryMasonryLayout.panelClipboardTitle(entry))
-                .font(DFType.body)
+                .font(DFType.detail)
                 .lineSpacing(2)
                 .lineLimit(4)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
-                .foregroundStyle(Color(nsColor: .labelColor))
+                .foregroundStyle(Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private var metadata: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Image(systemName: gridKindSymbol)
-                .font(DFType.tiny.weight(.semibold))
+                .font(DFType.scaledIcon(10.5, weight: .semibold))
                 .foregroundStyle(DFPalette.clipTint(gridKindKey, scheme))
+            Text(HistoryPanelClock.format(milliseconds: entry.lastUsedMilliseconds))
+                .font(DFType.tiny)
+                .monospacedDigit()
+                .foregroundStyle(DFPalette.tertiaryText(scheme))
+                .lineLimit(1)
+                .fixedSize()
+            if !metaLabel.isEmpty {
+                DFGlassMicroBadge(metaLabel)
+            }
+            if isRemote {
+                DFGlassMicroBadge(originDeviceName)
+            }
             if entry.ocrMatched {
                 Image(systemName: "text.viewfinder")
-                    .font(DFType.caption)
-                    .foregroundStyle(.secondary)
+                    .font(DFType.tiny)
+                    .foregroundStyle(DFPalette.success)
             }
             if remoteUnavailable {
                 Image(systemName: "arrow.down.circle")
-                    .font(DFType.caption)
-                    .foregroundStyle(.secondary)
+                    .font(DFType.tiny)
+                    .foregroundStyle(DFPalette.tertiaryText(scheme))
             }
-            Text(HistoryPanelClock.format(milliseconds: entry.lastUsedMilliseconds))
-                .font(DFType.caption)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
             if index < 9 {
-                Text("⌘ \(index + 1)")
-                    .font(DFType.caption.weight(.medium))
-                    .monospacedDigit()
-                    .foregroundStyle(DFPalette.secondaryText(scheme))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                    )
-                    .opacity(showShortcut ? 1 : 0)
-                    .accessibilityHidden(!showShortcut)
+                DFGlassMicroBadge("⌘\(index + 1)", inverted: selected)
+                    .opacity(showShortcut || selected ? 1 : 0.72)
             }
         }
         .frame(maxWidth: .infinity)
@@ -1715,10 +1908,10 @@ private struct HistoryPanelGridCard: View {
             Image(nsImage: icon)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 88, height: 88)
+                .frame(width: 72, height: 72)
                 .rotationEffect(.degrees(-45))
-                .offset(x: 22, y: 22)
-                .opacity(0.05)
+                .offset(x: 18, y: 18)
+                .opacity(scheme == .dark ? 0.10 : 0.08)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -1742,10 +1935,12 @@ private struct HistoryPanelGridCard: View {
     }
 }
 
-// MARK: - 底部横版卡片（与 v1 ClipboardDockCard 完全一致：264×228pt）
+// MARK: - 底部横版「柔雾瓷块」卡片（252×234pt 纯白大圆角 Bento 卡片）
 
 private struct HistoryDockCard: View {
     let entry: HistoryEntry
+    let originDeviceName: String
+    let isRemote: Bool
     let index: Int
     let selected: Bool
     let showShortcut: Bool
@@ -1765,6 +1960,7 @@ private struct HistoryDockCard: View {
     private var kind: DockKind { DockKind(entry: entry) }
     private var tint: Color { DFPalette.clipTint(kind.paletteKey, scheme) }
     private var secondary: Color { DFPalette.secondaryText(scheme) }
+    private var tertiary: Color { DFPalette.tertiaryText(scheme) }
     private var remoteUnavailable: Bool { entry.availability != .local }
     private var customTitle: String? {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1772,7 +1968,7 @@ private struct HistoryDockCard: View {
     }
     private var metaLabel: String { HistoryMasonryLayout.dockMetaLabel(for: entry) }
     private var cardShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+        RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
     }
 
     var body: some View {
@@ -1781,31 +1977,35 @@ private struct HistoryDockCard: View {
                 fusedTitleHeader(customTitle)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                if customTitle == nil {
-                    typeHeader
-                }
+            VStack(alignment: .leading, spacing: 9) {
                 cardContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                cardFooter(showKindBadge: customTitle != nil)
+                cardFooter
             }
-            .padding(.horizontal, 12)
-            .padding(.top, customTitle != nil ? 9 : 12)
-            .padding(.bottom, 10)
+            .padding(.horizontal, 13)
+            .padding(.top, customTitle != nil ? 10 : 12)
+            .padding(.bottom, 11)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .contentShape(Rectangle())
             .onTapGesture(perform: onSelect)
             .simultaneousGesture(TapGesture(count: 2).onEnded { onPaste() })
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(cardBackground, in: cardShape)
+        .background {
+            ZStack {
+                cardShape.fill(selected ? DFPalette.glassSelectedBlockFill(scheme) : DFPalette.glassBlockFill(scheme))
+                if selected {
+                    cardShape.fill(DFPalette.glassSelectionWash(scheme))
+                }
+            }
+        }
         .overlay(alignment: .bottomTrailing) { sourceAppWatermark }
         .clipShape(cardShape)
         .overlay {
             cardShape.strokeBorder(borderColor, lineWidth: borderWidth)
         }
         .shadow(color: shadow.color, radius: shadow.radius, y: shadow.y)
-        .scaleEffect(hovering && !selected && !reduceMotion ? 1.012 : 1)
+        .scaleEffect(hovering && !selected && !reduceMotion ? 1.01 : 1)
         .offset(y: hovering && !selected && !reduceMotion ? -2 : 0)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
@@ -1822,62 +2022,24 @@ private struct HistoryDockCard: View {
     }
 
     private func fusedTitleHeader(_ title: String) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-                .font(DFType.bodyMedium.weight(.semibold))
-                .foregroundStyle(Color.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 6)
-
-            Text(HistoryMasonryLayout.relativeChineseTime(milliseconds: entry.lastUsedMilliseconds))
-                .font(DFType.caption)
-                .foregroundStyle(secondary)
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(selected ? DFPalette.accent.opacity(scheme == .dark ? 0.22 : 0.12) : DFPalette.control(scheme))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(selected ? DFPalette.accent.opacity(0.24) : DFPalette.line(scheme).opacity(0.65))
-                .frame(height: DFMetrics.hairline)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .highPriorityGesture(TapGesture(count: 2).onEnded { onEditTitle() })
-    }
-
-    private var typeHeader: some View {
-        HStack(spacing: 6) {
-            kindBadge
-            Spacer(minLength: 6)
-            Text(HistoryMasonryLayout.relativeChineseTime(milliseconds: entry.lastUsedMilliseconds))
-                .font(DFType.caption)
-                .foregroundStyle(secondary)
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .frame(height: 22)
-    }
-
-    private var kindBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: kind.symbol)
-                .font(DFType.caption.weight(.semibold))
-            Text(kind.label)
-                .font(DFType.caption.weight(.semibold))
-                .lineLimit(1)
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(
-            tint.opacity(scheme == .dark ? 0.18 : 0.13),
-            in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-        )
+        Text(title)
+            .font(DFType.bodyMedium.weight(.semibold))
+            .foregroundStyle(Color.primary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 9)
+            .background(DFPalette.glassBlockSubtle(scheme), in: Rectangle())
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(DFPalette.line(scheme).opacity(0.65))
+                    .frame(height: DFMetrics.hairline)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+            .highPriorityGesture(TapGesture(count: 2).onEnded { onEditTitle() })
     }
 
     @ViewBuilder private var cardContent: some View {
@@ -1891,74 +2053,89 @@ private struct HistoryDockCard: View {
             )
         case .link:
             let parts = HistoryCardKind.linkParts(in: entry.preview)
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    .fill(tint.opacity(scheme == .dark ? 0.18 : 0.10))
+                    .frame(width: 34, height: 34)
+                    .overlay {
+                        Image(systemName: "link")
+                            .font(DFType.scaledIcon(14, weight: .semibold))
+                            .foregroundStyle(tint)
+                    }
                 Text(parts?.host ?? HistoryMasonryLayout.panelClipboardTitle(entry))
-                    .font(DFType.body.weight(.semibold))
-                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .font(DFType.title)
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if let path = parts?.path, !path.isEmpty {
                     Text(path)
                         .font(DFType.caption)
                         .foregroundStyle(secondary)
-                        .lineLimit(2)
+                        .lineLimit(3)
                         .truncationMode(.middle)
                 }
             }
-        case .text, .file:
+            .padding(.top, 2)
+        case .file:
+            let name = HistoryMasonryLayout.panelClipboardTitle(entry)
+            VStack(alignment: .leading, spacing: 8) {
+                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                    .fill(tint.opacity(scheme == .dark ? 0.18 : 0.11))
+                    .frame(width: 42, height: 42)
+                    .overlay {
+                        Image(systemName: "doc.fill")
+                            .font(DFType.scaledIcon(18, weight: .semibold))
+                            .foregroundStyle(tint)
+                    }
+                Text(name)
+                    .font(DFType.bodyMedium.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+            .padding(.top, 4)
+        case .text:
             let bodyText = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? HistoryMasonryLayout.panelClipboardTitle(entry)
                 : entry.preview
             Text(bodyText)
                 .font(DFType.body)
-                .lineSpacing(2)
+                .lineSpacing(2.5)
                 .lineLimit(customTitle != nil ? 5 : 6)
                 .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
-                .foregroundStyle(Color(nsColor: .labelColor))
+                .foregroundStyle(Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func cardFooter(showKindBadge: Bool) -> some View {
+    private var cardFooter: some View {
         HStack(spacing: 5) {
-            if showKindBadge {
-                kindBadge
+            Image(systemName: kind.symbol)
+                .font(DFType.scaledIcon(11.5, weight: .semibold))
+                .foregroundStyle(tint)
+            Text(HistoryMasonryLayout.relativeChineseTime(milliseconds: entry.lastUsedMilliseconds))
+                .font(DFType.caption)
+                .monospacedDigit()
+                .foregroundStyle(tertiary)
+                .lineLimit(1)
+                .fixedSize()
+            if !metaLabel.isEmpty {
+                DFGlassMicroBadge(metaLabel)
             }
+            DFGlassMicroBadge(isRemote ? originDeviceName : "本机")
             if entry.ocrMatched {
-                Image(systemName: "text.viewfinder")
-                    .font(DFType.caption)
-                    .foregroundStyle(secondary)
+                DFGlassMicroBadge("OCR", tint: DFPalette.success)
             }
             if remoteUnavailable {
                 Image(systemName: "arrow.down.circle")
                     .font(DFType.caption)
                     .foregroundStyle(secondary)
             }
-            if !metaLabel.isEmpty {
-                Text(metaLabel)
-                    .font(DFType.caption)
-                    .foregroundStyle(secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                    )
-            }
             Spacer(minLength: 2)
-            if showShortcut, index < 9 {
-                Text("⌘ \(index + 1)")
-                    .font(DFType.caption.weight(.medium))
-                    .monospacedDigit()
-                    .foregroundStyle(secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                    )
+            if index < 9 {
+                DFGlassMicroBadge("⌘ \(index + 1)", inverted: selected)
+                    .opacity(showShortcut || selected ? 1 : 0.72)
             }
         }
         .frame(height: 22)
@@ -1969,33 +2146,29 @@ private struct HistoryDockCard: View {
             Image(nsImage: icon)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 88, height: 88)
+                .frame(width: 84, height: 84)
                 .rotationEffect(.degrees(-45))
-                .offset(x: 22, y: 22)
-                .opacity(0.05)
+                .offset(x: 20, y: 20)
+                .opacity(scheme == .dark ? 0.10 : 0.08)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
     }
 
-    private var cardBackground: some ShapeStyle {
-        AnyShapeStyle(selected ? DFPalette.selectedSurface(scheme) : DFPalette.surface(scheme))
-    }
-
     private var borderColor: Color {
-        if selected { return DFPalette.accent }
-        if hovering { return DFPalette.accent.opacity(0.55) }
-        return DFPalette.border
+        if selected { return DFPalette.glassSelectionBorder(scheme) }
+        if hovering { return DFPalette.line(scheme) }
+        return DFPalette.glassBlockBorder(scheme)
     }
 
     private var borderWidth: CGFloat {
-        selected ? 1.75 : (hovering ? 1.0 : DFMetrics.hairline + 0.25)
+        selected ? 2.0 : (hovering ? 0.9 : 0.75)
     }
 
     private var shadow: (color: Color, radius: CGFloat, y: CGFloat) {
-        if selected { return (DFPalette.accent.opacity(scheme == .dark ? 0.28 : 0.20), 10, 4) }
-        if hovering { return (Color.black.opacity(scheme == .dark ? 0.34 : 0.14), 10, 4) }
-        return (Color.black.opacity(scheme == .dark ? 0.22 : 0.06), 3, 1)
+        if selected { return (DFPalette.glassSelectionShadow(scheme), 12, 4) }
+        if hovering { return (DFPalette.glassHoverShadow(scheme), 10, 3) }
+        return (DFPalette.glassAmbientShadow(scheme), 7, 2)
     }
 
     @MainActor
@@ -2015,7 +2188,6 @@ private struct HistoryDockCard: View {
         thumbnail = loaded
     }
 
-    /// 内容类型与 v1 `ClipboardDockCard.Kind` 对齐：仅分文本、图片与链接，不额外切出代码盒。
     private enum DockKind {
         case text, image, link, file
 
@@ -2075,34 +2247,20 @@ private enum HistoryPanelClock {
     }
 }
 
-/// v1 `ClipboardPanelChrome`: the vertical panel is an opaque popup surface; only the bottom dock is translucent.
+/// 苹果原生液态玻璃外框：竖屏与横屏统一由 `DFGlassPanelChrome`（macOS 26+ 为 `NSGlassEffectView`）呈现。
 private struct HistoryPanelChrome: ViewModifier {
     let dock: Bool
-    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous)
-        if dock {
-            content
-                .background {
-                    ZStack {
-                        shape.fill(scheme == .dark ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.regularMaterial))
-                        shape.fill(DFPalette.dockBackdropTint(scheme))
-                    }
-                }
-                .clipShape(shape)
-                .overlay { shape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
-        } else {
-            content
-                .background(DFPalette.sidebar(scheme), in: shape)
-                .clipShape(shape)
-                .overlay { shape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
-        }
+        content
+            .modifier(DFGlassPanelChrome(cornerRadius: DFRadius.glassShell))
     }
 }
 
 private struct HistoryPanelTabPill: View {
     let title: String
+    let symbol: String
+    let compact: Bool
     let active: Bool
     let reduceMotion: Bool
     let namespace: Namespace.ID
@@ -2113,36 +2271,41 @@ private struct HistoryPanelTabPill: View {
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(active ? DFType.caption.weight(.semibold) : DFType.caption)
-                .foregroundStyle(active ? Color.white : DFPalette.secondaryText(scheme))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background {
-                    if active {
-                        Capsule()
-                            .fill(DFPalette.accentFill)
-                            .modifier(PanelOptionalMatchedGeometry(
-                                id: "filterTab",
-                                namespace: namespace,
-                                enabled: !reduceMotion
-                            ))
-                    } else {
-                        Capsule()
-                            .fill(hovering ? DFPalette.sidebarHover(scheme) : DFPalette.control(scheme))
-                            .overlay {
-                                Capsule().strokeBorder(
-                                    DFPalette.line(scheme).opacity(hovering ? 0.9 : 0.55),
-                                    lineWidth: DFMetrics.hairline
-                                )
-                            }
-                    }
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(DFType.scaledIcon(compact ? 11 : 12, weight: active ? .semibold : .medium))
+                if active || !compact {
+                    Text(title)
+                        .font(active ? DFType.caption.weight(.semibold) : DFType.caption.weight(.medium))
+                        .lineLimit(1)
                 }
-                .contentShape(Capsule())
+            }
+            .foregroundStyle(active ? Color.primary : (hovering ? Color.primary : DFPalette.secondaryText(scheme)))
+            .padding(.horizontal, active ? (compact ? 10 : 11) : (compact ? 8 : 9))
+            .frame(height: 26)
+            .background {
+                if active {
+                    Capsule()
+                        .fill(DFPalette.glassActivePill(scheme))
+                        .overlay {
+                            Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .shadow(color: DFShadow.rowColor, radius: 4, y: 1.5)
+                        .modifier(PanelOptionalMatchedGeometry(
+                            id: "filterTab",
+                            namespace: namespace,
+                            enabled: !reduceMotion
+                        ))
+                } else if hovering {
+                    Capsule()
+                        .fill(DFPalette.sidebarHover(scheme))
+                }
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.dfPressScale)
         .onHover { hovering = $0 }
+        .accessibilityLabel(title)
         .accessibilityAddTraits(active ? .isSelected : [])
     }
 }
@@ -2152,14 +2315,14 @@ private struct HistoryPanelMoreIcon: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        DFIcon(.ellipsis, size: 15)
+        DFIcon(.ellipsis, size: 14)
             .foregroundStyle(hovering ? Color.primary : DFPalette.secondaryText(scheme))
-            .frame(width: 28, height: 28)
+            .frame(width: 28, height: 26)
             .background(
                 hovering ? DFPalette.sidebarHover(scheme) : Color.clear,
-                in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                in: Capsule()
             )
-            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            .contentShape(Capsule())
             .onHover { hovering = $0 }
     }
 }

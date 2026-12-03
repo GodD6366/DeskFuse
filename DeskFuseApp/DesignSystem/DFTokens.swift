@@ -48,7 +48,10 @@ enum DFRadius {
     static let row: CGFloat = 9
     static let card: CGFloat = 12
     static let panel: CGFloat = 16
+    static let block: CGFloat = 16
     static let window: CGFloat = 18
+    static let glassInner: CGFloat = 18
+    static let glassShell: CGFloat = 24
 }
 
 enum DFSpace {
@@ -232,6 +235,65 @@ enum DFPalette {
     static func dockBackdropTint(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x18 / 255.0).opacity(0.76)
                         : Color(red: 0xF5 / 255.0, green: 0xF6 / 255.0, blue: 0xF8 / 255.0).opacity(0.42)
+    }
+
+    // MARK: - 剪贴板浮窗「柔雾瓷块」液态玻璃与卡片分层令牌
+
+    static func glassSurfaceScrim(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.black.opacity(0.10)
+            : Color.black.opacity(0.032)
+    }
+    static func glassTrack(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.068)
+    }
+    static func glassPill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.058)
+    }
+    static func glassActivePill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.27, green: 0.28, blue: 0.33) : .white
+    }
+    static func glassBlockFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.16, green: 0.17, blue: 0.20).opacity(0.86)
+            : Color.white.opacity(0.88)
+    }
+    static let systemAccent = Color(nsColor: .controlAccentColor)
+
+    static func glassSelectedBlockFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.21, green: 0.225, blue: 0.27).opacity(0.96)
+            : Color.white
+    }
+    static func glassSelectionWash(_ scheme: ColorScheme) -> Color {
+        systemAccent.opacity(scheme == .dark ? 0.14 : 0.065)
+    }
+    static func glassBlockSubtle(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.11)
+            : Color(red: 0.902, green: 0.914, blue: 0.935)
+    }
+    static func glassBlockBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.085)
+    }
+    static func glassPrimaryActionBg(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.96, green: 0.965, blue: 0.98) : Color(red: 0.06, green: 0.065, blue: 0.08)
+    }
+    static func glassPrimaryActionFg(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.07, green: 0.08, blue: 0.10) : .white
+    }
+    /// 跟随 macOS 系统主题强调色（controlAccentColor）的高饱和选中框与光晕。
+    static func glassSelectionBorder(_ scheme: ColorScheme) -> Color {
+        systemAccent.opacity(scheme == .dark ? 0.92 : 0.88)
+    }
+    static func glassSelectionShadow(_ scheme: ColorScheme) -> Color {
+        systemAccent.opacity(scheme == .dark ? 0.34 : 0.24)
+    }
+    static func glassAmbientShadow(_ scheme: ColorScheme) -> Color {
+        Color.black.opacity(scheme == .dark ? 0.28 : 0.075)
+    }
+    static func glassHoverShadow(_ scheme: ColorScheme) -> Color {
+        Color.black.opacity(scheme == .dark ? 0.36 : 0.12)
     }
     static func elevated(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0x2E / 255.0, green: 0x2E / 255.0, blue: 0x34 / 255.0) : .white
