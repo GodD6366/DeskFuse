@@ -115,6 +115,12 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
         sleep_mock.assert_not_called()
         self.assertIn("-10810", str(ctx.exception))
 
+    def test_dev_bundle_versions_align_with_workspace_version_and_release_descriptor(self):
+        with mock.patch.object(self.mod, "NATIVE_VERSION", "0.9.2"), \
+             mock.patch.object(self.mod, "workspace_release_descriptor", return_value={"version": "0.9.2", "build_number": 484, "release_id": "id"}):
+            self.assertEqual(self.mod.resolve_dev_bundle_versions(), ("0.9.2", "484"))
+            self.assertEqual(self.mod.resolve_dev_bundle_versions("1.2.3", "999"), ("1.2.3", "999"))
+
     def test_help_advertises_auto_flag(self):
         result = subprocess.run(
             ["python3", str(SCRIPT_PATH), "--help"],

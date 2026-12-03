@@ -84,6 +84,17 @@ def workspace_release_descriptor() -> dict[str, object]:
     }
 
 
+def resolve_dev_bundle_versions(
+    version_override: str | None = None,
+    build_number_override: str | None = None,
+) -> tuple[str, str]:
+    """Align non-production dev builds with workspace VERSION and release.json build_number."""
+    descriptor = workspace_release_descriptor()
+    short_version = version_override or NATIVE_VERSION
+    bundle_version = build_number_override or str(descriptor["build_number"])
+    return short_version, bundle_version
+
+
 def prepare_lan_release_descriptor(temp_dir: Path) -> dict[str, object]:
     """Allocate a monotonically bumped build_number + fresh release_id for a LAN package."""
     descriptor_path = temp_dir / "release.json"
@@ -862,8 +873,7 @@ def main() -> None:
             app_name = "DeskFuse"
             executable_name = "deskfuse-app"
         else:
-            short_version = args.version or "0.0.0"
-            bundle_version = args.build_number or "0"
+            short_version, bundle_version = resolve_dev_bundle_versions(args.version, args.build_number)
             app_name = "DeskFuse Native Dev"
             executable_name = "DeskFuseNativeApp"
 
