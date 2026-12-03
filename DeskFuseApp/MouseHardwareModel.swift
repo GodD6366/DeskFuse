@@ -139,8 +139,14 @@ final class MouseHardwareModel: ObservableObject {
         didSet { DFLog.change("mouse-hardware", "mxRemapError", from: oldValue, to: mxRemapError, level: .warning) }
     }
     @Published private(set) var mxRecoveryManifest: String?
+    @Published private(set) var g502RemapActive = false
+    @Published private(set) var g502RemapPressCount = 0
+    @Published private(set) var g502RemapError: String? {
+        didSet { DFLog.change("mouse-hardware", "g502RemapError", from: oldValue, to: g502RemapError, level: .warning) }
+    }
     var remoteMXLease: () -> UUID? = { nil }
     private var remoteMXPresses = MouseIntentState()
+    private var remoteG502Presses = MouseIntentState()
     var canAcceptLocalMXButtons: () -> Bool = { false }
     /// Local profile and master switch, supplied by DevicesModel. They stay
     /// valid while the window is closed so remapping is not page-scoped.
@@ -166,6 +172,17 @@ final class MouseHardwareModel: ObservableObject {
     private var mxRetryAt: ContinuousClock.Instant?
     private var mxRecoveryConflict = false
     private var mxActivity: NSObjectProtocol?
+    private var g502Execution: MXButtonExecution?
+    private var g502Sink: MacCGEventSink?
+    private var g502ArmTask: Task<Void, Never>?
+    private var g502StopTask: Task<Void, Never>?
+    private var g502IntentTask: Task<Void, Never>?
+    private var g502IntentContinuation: AsyncStream<MouseIntentEvent>.Continuation?
+    private var g502Token: UUID?
+    private var g502Desired: MXRemapDesired?
+    private var g502SpySessionID: UUID?
+    private var g502RetryAt: ContinuousClock.Instant?
+    private var g502Activity: NSObjectProtocol?
 
     /// Returns the selected profile only when the existing MouseProfile
     /// connection has received an exact Ack for it. Provided by DevicesModel;
@@ -198,6 +215,11 @@ final class MouseHardwareModel: ObservableObject {
             }) {
                 self.requestLocalMXStop()
             }
+            if self.g502RemapActive, !self.manager.buttonSpyStatuses.contains(where: {
+                $0.id == self.g502SpySessionID && $0.isActive
+            }) {
+                self.requestLocalG502Stop()
+            }
         }
         helper.onStateChange = { [weak self] in self?.helperChanged() }
         helper.onIntent = { [weak self] event in self?.receiveHelperIntent(event) }
@@ -225,7 +247,7 @@ final class MouseHardwareModel: ObservableObject {
     }
 
     func start() {
-        guard !helper.isRunning, mxToken == nil, mxStopTask == nil else {
+        guard !helper.isRunning, mxToken == nil, mxStopTask == nil, g502Token == nil, g502StopTask == nil else {
             message = "实体键改键正在使用鼠标，先停止改键并等待恢复，再启用设备访问。"
             return
         }
@@ -239,6 +261,7 @@ final class MouseHardwareModel: ObservableObject {
             mxBackground = Task { [weak self] in
                 while !Task.isCancelled {
                     await self?.reconcileMXRemap()
+                    await self?.reconcileG502Remap()
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
@@ -323,7 +346,11 @@ final class MouseHardwareModel: ObservableObject {
     func refreshMXRemap() {
         mxRetryAt = nil
         mxRecoveryConflict = false
-        Task { await self.reconcileMXRemap() }
+        g502RetryAt = nil
+        Task {
+            await self.reconcileMXRemap()
+            await self.reconcileG502Remap()
+        }
     }
 
     private func ensureMXDeviceAttached(_ address: MouseDeviceOption.Address) async throws {
@@ -527,6 +554,216 @@ final class MouseHardwareModel: ObservableObject {
         }
     }
 
+    // MARK: - G502 LIGHTSPEED Button Spy (0x8110)
+
+    private func localG502Configuration() -> (MXRemapDesired, MouseProfile)? {
+        let lease = remoteMXLease()
+        guard mxBackground != nil, running, !helper.isRunning,
+              localMXMappingEnabled?() == true, lease != nil || canAcceptLocalMXButtons(),
+              let profile = lease == nil ? localMXProfile?() : acknowledgedProfile?(),
+              let address = inventory.options.first(where: { $0.model == .g502Lightspeed && $0.address != nil })?.address,
+              manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen })
+        else { return nil }
+        let environment = MacInputEnvironment.cached()
+        let controls = MXButtonExecution.configuredG502Controls(profile)
+        guard !controls.isEmpty, environment.canCapture, environment.canPost,
+              HIDPPOfficialDriverDetector().detect().isEmpty else { return nil }
+        return (MXRemapDesired(address: address, remoteLease: lease, profileID: profile.id, profileVersion: profile.version,
+                               controls: controls), profile)
+    }
+
+    private func reconcileG502Remap() async {
+        guard mxBackground != nil, g502ArmTask == nil, g502StopTask == nil else { return }
+        if !running, !busy, !helper.isRunning {
+            do { try manager.start() } catch { record(error) }
+        }
+        guard let (desired, _) = localG502Configuration() else {
+            await stopG502Remap()
+            let hasConfigured = (localMXProfile?().map { !MXButtonExecution.configuredG502Controls($0).isEmpty } ?? false)
+            if localMXMappingEnabled?() != true || !hasConfigured {
+                g502RetryAt = nil
+                g502RemapError = nil
+            }
+            return
+        }
+        if g502RemapActive, g502Desired == desired,
+           manager.buttonSpyStatuses.contains(where: { $0.id == g502SpySessionID && $0.isActive }) { return }
+        if g502Token != nil {
+            await stopG502Remap()
+        }
+        guard !busy, g502SpySessionID == nil,
+              g502RetryAt.map({ $0 <= .now }) ?? true,
+              let (latestDesired, latestProfile) = localG502Configuration() else { return }
+        let token = UUID()
+        g502Token = token
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer { self.g502ArmTask = nil }
+            await self.startG502Remap(latestDesired, profile: latestProfile, token: token)
+            if self.g502SpySessionID == nil { self.g502Token = nil }
+        }
+        g502ArmTask = task
+        await task.value
+    }
+
+    private func startG502Remap(_ desired: MXRemapDesired, profile: MouseProfile, token: UUID) async {
+        do {
+            try await ensureMXDeviceAttached(desired.address)
+        } catch {
+            g502RemapError = "暂时无法读取 G502 鼠标，实体键监听稍后自动重试。"
+            g502RetryAt = .now.advanced(by: .seconds(5))
+            return
+        }
+        guard g502StopTask == nil, localG502Configuration()?.0 == desired else { return }
+        let (stream, continuation) = AsyncStream<MouseIntentEvent>.makeStream(bufferingPolicy: .bufferingOldest(64))
+        g502IntentContinuation = continuation
+        do {
+            let bounds = CGDisplayBounds(CGMainDisplayID())
+            let live = CGEvent(source: nil)?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
+            let sink = try MacCGEventSink(bounds: bounds, initialLocation: live, tracksCursor: true)
+            let receipt = try await manager.startMouseButtonSpy(
+                endpointID: desired.address.endpoint,
+                deviceIndex: desired.address.index,
+                controlIDs: desired.controls,
+                profileID: desired.profileID,
+                profileVersion: desired.profileVersion,
+                expectedDeviceName: desired.address.name,
+                onIntent: { [weak self] event in
+                    if case .dropped = continuation.yield(event) {
+                        Task { @MainActor in self?.handleLocalG502Overflow(token: token) }
+                    }
+                },
+                onOverflow: { [weak self] _ in
+                    Task { @MainActor in self?.handleLocalG502Overflow(token: token) }
+                },
+                beforeDeviceWrite: { [weak self] in
+                    guard let self, self.g502Token == token, self.g502StopTask == nil,
+                          self.localG502Configuration()?.0 == desired else {
+                        throw CancellationError()
+                    }
+                }
+            )
+            g502SpySessionID = receipt.sessionID
+            guard g502StopTask == nil, localG502Configuration()?.0 == desired else {
+                requestLocalG502Stop()
+                return
+            }
+            g502Execution = MXButtonExecution(
+                profile: profile,
+                controls: MXButtonExecution.g502Controls,
+                allowsNone: false
+            )
+            g502Sink = sink
+            g502Desired = desired
+            g502RemapActive = true
+            g502RemapError = nil
+            g502RetryAt = nil
+            g502IntentTask = Task { [weak self] in
+                for await event in stream {
+                    guard !Task.isCancelled, let self, self.g502Token == token, self.g502RemapActive else { return }
+                    self.receiveLocalG502Intent(event)
+                }
+            }
+            if g502Activity == nil {
+                g502Activity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical], reason: "DeskFuse G502 实体键监听")
+            }
+        } catch {
+            continuation.finish()
+            g502IntentContinuation = nil
+            guard !(error is CancellationError) else { return }
+            if case HIDPPManagerError.featureUnavailable(.mouseButtonSpy) = error {
+                g502RemapError = "当前鼠标固件未报告实体键监听能力（0x8110）。"
+            } else {
+                g502RemapError = "G502 实体键监听未能启用：\(String(describing: error).prefix(256))"
+            }
+            g502RetryAt = .now.advanced(by: .seconds(15))
+        }
+    }
+
+    private func handleLocalG502Overflow(token: UUID) {
+        guard g502Token == token, g502StopTask == nil else { return }
+        g502RemapError = "G502 实体键事件队列溢出，已暂停监听。"
+        requestLocalG502Stop()
+    }
+
+    private func receiveLocalG502Intent(_ event: MouseIntentEvent) {
+        guard let sink = g502Sink, g502Execution != nil else { return }
+        do {
+            if let lease = g502Desired?.remoteLease {
+                guard lease == remoteMXLease(), let deliverIntent, localMXMappingEnabled?() == true else {
+                    requestLocalG502Stop(); return
+                }
+                if event.phase == .down {
+                    guard let profile = acknowledgedProfile?(), profile.id == event.profileID, profile.version == event.profileVersion else {
+                        requestLocalG502Stop(); return
+                    }
+                }
+                var next = remoteG502Presses
+                try next.apply(event)
+                try deliverIntent(event)
+                remoteG502Presses = next
+                if event.phase == .down { g502RemapPressCount += 1 }
+                return
+            }
+            guard canAcceptLocalMXButtons(), MacInputEnvironment.cached().canPost else {
+                throw MouseProfileError.permissionDenied
+            }
+            let hotKeys = CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, "com.apple.symbolichotkeys" as CFString)
+                as? [String: Any] ?? [:]
+            let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            if let batch = try g502Execution?.next(event, hotKeys: hotKeys, targetBundleID: frontmostBundleID) {
+                try sink.apply(batch)
+                if event.phase == .down { g502RemapPressCount += 1 }
+            }
+        } catch {
+            g502RemapError = error is MXButtonExecutionError
+                ? "系统快捷键未启用或没有可用绑定，请在系统键盘快捷键设置中检查。"
+                : "G502 鼠标动作未能提交，已暂停实体键监听。"
+            requestLocalG502Stop()
+        }
+    }
+
+    func stopG502Remap() async {
+        requestLocalG502Stop()
+        if let stopTask = g502StopTask {
+            await stopTask.value
+        } else {
+            await g502ArmTask?.value
+        }
+    }
+
+    func requestLocalG502Stop() {
+        guard g502Token != nil || g502SpySessionID != nil, g502StopTask == nil else { return }
+        g502RemapActive = false
+        let releases = remoteG502Presses.cancelAll()
+        if let lease = g502Desired?.remoteLease, lease == remoteMXLease() {
+            for release in releases { try? deliverIntent?(release) }
+        }
+        g502Desired = nil
+        g502IntentContinuation?.finish()
+        g502IntentContinuation = nil
+        g502IntentTask?.cancel()
+        g502IntentTask = nil
+        g502Execution = nil
+        _ = g502Sink?.emergencyRelease()
+        g502Sink = nil
+        if let g502Activity {
+            ProcessInfo.processInfo.endActivity(g502Activity)
+            self.g502Activity = nil
+        }
+        g502StopTask = Task { [weak self] in
+            guard let self else { return }
+            await self.g502ArmTask?.value
+            if let sessionID = self.g502SpySessionID {
+                self.g502SpySessionID = nil
+                try? await self.manager.stopMouseButtonSpy(sessionID: sessionID)
+            }
+            self.g502Token = nil
+            self.g502StopTask = nil
+        }
+    }
+
     func requestLocalMXStop() {
         guard mxToken != nil, mxStopTask == nil else { return }
         mxRemapActive = false
@@ -642,6 +879,7 @@ final class MouseHardwareModel: ObservableObject {
 
     func waitForInputDiversionStop() async {
         await mxStopTask?.value
+        await g502StopTask?.value
         await helperStopTask?.value
     }
 
@@ -1004,6 +1242,7 @@ final class MouseHardwareModel: ObservableObject {
         mxInventory?.cancel(); mxInventory = nil
         inventory.stop()
         await stopMXRemap()
+        await stopG502Remap()
         if helper.phase != .inspecting,
            helper.isRunning || helper.phase == .armed
         {
@@ -1017,6 +1256,7 @@ final class MouseHardwareModel: ObservableObject {
 
     private func stopManagerForHelper() async throws {
         await stopMXRemap()
+        await stopG502Remap()
         await stopManagedDivert()
         if manager.state != .running {
             productionSessionID = nil

@@ -8,12 +8,15 @@ struct DeviceProductIconView: View {
     var modelIdentifier: String? = nil
     var size: CGFloat = 42
     var statusTint: Color? = nil
+    @Environment(\.colorScheme) private var scheme
 
     private var icon: NSImage? {
         DeviceProductIconResolver.image(for: displayName, modelIdentifier: modelIdentifier)
     }
 
     var body: some View {
+        let dotSize = min(12, max(7, size * 0.14))
+        let ringWidth: CGFloat = size >= 64 ? 2 : 1.5
         ZStack(alignment: .bottomTrailing) {
             if let icon {
                 Image(nsImage: icon)
@@ -30,9 +33,9 @@ struct DeviceProductIconView: View {
             if let statusTint {
                 Circle()
                     .fill(statusTint)
-                    .frame(width: max(7, size * 0.2), height: max(7, size * 0.2))
+                    .frame(width: dotSize, height: dotSize)
                     .overlay {
-                        Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5)
+                        Circle().stroke(DFPalette.surface(scheme), lineWidth: ringWidth)
                     }
                     .offset(x: 1, y: 1)
             }
@@ -70,37 +73,82 @@ enum DeviceProductIconResolver {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private static func iconURL(for displayName: String, modelIdentifier: String?) -> URL? {
+    static func iconURL(for displayName: String, modelIdentifier: String? = nil) -> URL? {
         if let modelIdentifier,
            let url = SystemDeviceIconCatalog.shared.iconURL(for: modelIdentifier) {
             return url
         }
 
         let value = normalized([displayName, modelIdentifier].compactMap { $0 }.joined(separator: " "))
-        let fileName: String?
+        let tokens = asciiTokens(value)
+        let candidates: [(utType: String, fallbackFile: String?)]
         if value.contains("macbook air") || value.contains("macbookair") {
-            fileName = "com.apple.macbookair-13-2022-silver.icns"
+            candidates = [("com.apple.macbookair-13-2022-silver", "com.apple.macbookair-13-2022-silver.icns")]
         } else if value.contains("macbook pro") || value.contains("macbookpro") || value.contains("mbp") {
-            fileName = "com.apple.macbookpro-14-2021-silver.icns"
+            candidates = [("com.apple.macbookpro-14-2021-silver", "com.apple.macbookpro-14-2021-silver.icns")]
         } else if value.contains("macbook") || value.contains("mb ") {
-            fileName = "com.apple.macbook-retina-silver.icns"
-        } else if value.contains("mac mini") || value.contains("macmini") || value.contains("mini") {
-            fileName = "com.apple.macmini-2020.icns"
+            candidates = [("com.apple.macbook-retina-silver", "com.apple.macbook-retina-silver.icns")]
+        } else if value.contains("mac mini") || value.contains("macmini") || tokens.contains("mini") {
+            if tokens.contains("2018") || value.contains("macmini8") {
+                candidates = [
+                    ("com.apple.macmini-2018", "com.apple.macmini-2018.icns"),
+                    ("com.apple.macmini-2020", "com.apple.macmini-2020.icns"),
+                ]
+            } else if isLegacyPreM4MacMini(value: value, tokens: tokens) {
+                candidates = [("com.apple.macmini-2020", "com.apple.macmini-2020.icns")]
+            } else {
+                // M4+ (2024 redesigned compact chassis) lives in CoreTypes-0021.bundle; fall back cleanly on macOS 14.
+                candidates = [
+                    ("com.apple.macmini-2024", nil),
+                    ("com.apple.macmini-2020", "com.apple.macmini-2020.icns"),
+                ]
+            }
         } else if value.contains("mac studio") || value.contains("macstudio") {
-            fileName = "com.apple.macstudio.icns"
+            candidates = [("com.apple.macstudio", "com.apple.macstudio.icns")]
         } else if value.contains("imac pro") || value.contains("imacpro") {
-            fileName = "com.apple.imacpro-2017.icns"
+            candidates = [("com.apple.imacpro-2017", "com.apple.imacpro-2017.icns")]
         } else if value.contains("imac") {
-            fileName = "com.apple.imac-2021-silver.icns"
+            candidates = [("com.apple.imac-2021-silver", "com.apple.imac-2021-silver.icns")]
         } else if value.contains("mac pro") || value.contains("macpro") {
-            fileName = "com.apple.macpro-2019.icns"
+            candidates = [("com.apple.macpro-2019", "com.apple.macpro-2019.icns")]
         } else {
-            fileName = nil
+            candidates = []
         }
 
-        guard let fileName else { return nil }
-        let url = coreTypesResources.appendingPathComponent(fileName)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        for candidate in candidates {
+            if let url = SystemDeviceIconCatalog.shared.iconURL(forUTType: candidate.utType) {
+                return url
+            }
+            if let fileName = candidate.fallbackFile {
+                let url = coreTypesResources.appendingPathComponent(fileName)
+                if FileManager.default.fileExists(atPath: url.path) { return url }
+            }
+        }
+        return nil
+    }
+
+    private static func isLegacyPreM4MacMini(value: String, tokens: Set<String>) -> Bool {
+        if !tokens.isDisjoint(with: ["m1", "m2", "2020", "2023", "intel"]) {
+            return true
+        }
+        return value.contains("macmini9") || value.contains("mac14,3") || value.contains("mac14,12")
+    }
+
+    private static func asciiTokens(_ value: String) -> Set<String> {
+        var result = Set<String>()
+        var current = ""
+        for scalar in value.unicodeScalars {
+            if scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar)) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                result.insert(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            result.insert(current)
+        }
+        return result
     }
 
     private static func normalized(_ value: String) -> String {
@@ -118,14 +166,17 @@ private struct SystemDeviceIconCatalog: Sendable {
     private static let coreTypes = URL(filePath: "/System/Library/CoreServices/CoreTypes.bundle/Contents")
     private let exact: [String: URL]
     private let colorFallback: [String: URL]
+    private let byUTType: [String: URL]
 
     init() {
         let declarations = Self.loadDeclarations()
         var exact: [String: URL] = [:]
         var colorFallback: [String: URL] = [:]
-        for declaration in declarations.values where !declaration.modelCodes.isEmpty {
+        var byUTType: [String: URL] = [:]
+        for declaration in declarations.values {
             var visited = Set<String>()
             guard let icon = Self.resolveIcon(for: declaration.identifier, declarations: declarations, visited: &visited) else { continue }
+            byUTType[declaration.identifier.lowercased()] = icon
             for modelCode in declaration.modelCodes {
                 let normalized = modelCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if let base = Self.baseModel(for: normalized) {
@@ -137,6 +188,7 @@ private struct SystemDeviceIconCatalog: Sendable {
         }
         self.exact = exact
         self.colorFallback = colorFallback
+        self.byUTType = byUTType
     }
 
     func iconURL(for modelIdentifier: String) -> URL? {
@@ -144,6 +196,10 @@ private struct SystemDeviceIconCatalog: Sendable {
         if let url = exact[normalized] { return url }
         if let base = Self.baseModel(for: normalized), let url = colorFallback[base] { return url }
         return colorFallback[normalized]
+    }
+
+    func iconURL(forUTType identifier: String) -> URL? {
+        byUTType[identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
     }
 
     private static func loadDeclarations() -> [String: DeviceIconDeclaration] {

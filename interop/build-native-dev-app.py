@@ -791,6 +791,12 @@ def extract_app_intents_metadata(
     return metadata
 
 
+def should_install_to_applications(*, install: bool, no_install: bool, auto_replace: bool, is_production: bool) -> bool:
+    if no_install:
+        return False
+    return bool(install or (auto_replace and is_production))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--production", action="store_true",
@@ -809,6 +815,8 @@ def main() -> None:
                         help="Explicit path for the distributable .zip archive.")
     parser.add_argument("--install", action="store_true",
                         help="Atomically install the built DeskFuse.app into /Applications/DeskFuse.app (only with --production or --lan).")
+    parser.add_argument("--no-install", action="store_true",
+                        help="Keep the built app inside artifacts/ without replacing /Applications/DeskFuse.app (even with --production --auto).")
     parser.add_argument("--auto", action="store_true",
                         help="Build first, then stop any running instance, atomically replace it (implies --install for --production/--lan), and relaunch the new app.")
     parser.add_argument("--configuration", choices=["debug", "release"], default=None,
@@ -857,10 +865,17 @@ def main() -> None:
             "The production bundle (com.deskfuse.app) requires a team-signed App; "
             "configure .codesign-identity, supply --sign-identity, or pass --allow-adhoc-production for temporary local testing."
         )
+    if args.install and args.no_install:
+        raise SystemExit("Cannot pass both --install and --no-install.")
     if args.install and not is_production:
         raise SystemExit("--install is only allowed for production/LAN DeskFuse.app bundles.")
     auto_replace = bool(args.auto)
-    install_to_applications = bool(args.install or (auto_replace and is_production))
+    install_to_applications = should_install_to_applications(
+        install=bool(args.install),
+        no_install=bool(args.no_install),
+        auto_replace=auto_replace,
+        is_production=is_production,
+    )
 
     release_descriptor: dict[str, object] | None = None
     with tempfile.TemporaryDirectory(prefix="deskfuse-release-meta-") as meta_tmp:

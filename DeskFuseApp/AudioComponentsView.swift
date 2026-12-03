@@ -173,7 +173,7 @@ private struct AudioComponentsSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         if floating {
-            content.dfFloating(opaque: true)
+            content.dfFloating(opaque: false)
         } else {
             content.dfCard()
         }

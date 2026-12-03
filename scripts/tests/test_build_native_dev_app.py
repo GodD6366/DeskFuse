@@ -131,6 +131,18 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
             Path("/tmp/df/dist/0.9.2-build485/DeskFuse-0.9.2-build485-arm64.zip"),
         )
 
+    def test_no_install_prevents_overwriting_applications_even_with_production_auto(self):
+        self.assertTrue(
+            self.mod.should_install_to_applications(
+                install=False, no_install=False, auto_replace=True, is_production=True
+            )
+        )
+        self.assertFalse(
+            self.mod.should_install_to_applications(
+                install=False, no_install=True, auto_replace=True, is_production=True
+            )
+        )
+
     def test_help_advertises_auto_flag(self):
         result = subprocess.run(
             ["python3", str(SCRIPT_PATH), "--help"],
@@ -139,6 +151,7 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
             check=True,
         )
         self.assertIn("--auto", result.stdout)
+        self.assertIn("--no-install", result.stdout)
 
 
 if __name__ == "__main__":

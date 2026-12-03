@@ -155,6 +155,7 @@ final class AppRuntime: ObservableObject {
                 preferencesLoaded = true
                 let limits = try HistoryLimits(
                     entries: loaded.historyEntries,
+                    unlimitedEntries: true,
                     bytes: loaded.historyPayloadBytes,
                     unlimitedBytes: loaded.historyUnlimitedCapacity,
                     syncBufferBytes: loaded.clipboardSyncBufferBytes,
@@ -434,6 +435,7 @@ final class AppRuntime: ObservableObject {
                     if limitsChanged {
                         let updated = try HistoryLimits(
                             entries: current.historyEntries,
+                            unlimitedEntries: true,
                             bytes: current.historyPayloadBytes,
                             unlimitedBytes: current.historyUnlimitedCapacity,
                             syncBufferBytes: current.clipboardSyncBufferBytes,

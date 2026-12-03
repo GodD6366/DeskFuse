@@ -332,6 +332,7 @@ struct MouseActionPickerPopover: View {
     let globalMapping: (MousePhotoModel.Control) -> MouseActionIntent?
     let state: (MousePhotoModel.Control) -> MousePhotoModel.MappingState
     let requiresGlobalMXFirst: (MousePhotoModel.Control) -> Bool
+    let allowsDisable: (MousePhotoModel.Control) -> Bool
     let enabled: Bool
     let save: (MousePhotoModel.Control, MouseActionIntent?) -> Void
     let record: (MousePhotoModel.Control) -> Void
@@ -393,8 +394,18 @@ struct MouseActionPickerPopover: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                        if !allowsDisable(control) {
+                            Text("此实体键会保留鼠标原有功能，按下时额外触发所选动作。")
+                                .font(DFType.tiny)
+                                .dfSecondaryText()
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, DFSpace.s)
+                                .padding(.bottom, DFSpace.xs)
+                        }
                         defaultRow
-                        actionRow("停用此按键", id: "disable", action: MouseActionIntent.none)
+                        if allowsDisable(control) {
+                            actionRow("停用此按键", id: "disable", action: MouseActionIntent.none)
+                        }
 
                         if let current = directMapping(control),
                            !MouseActionCatalog.allPresets.contains(where: { $0.intent == current }),
@@ -881,7 +892,19 @@ struct MouseDeviceInfoPopover: View {
         if caps.smartShiftAvailable { items.append("SmartShift") }
         if caps.hiResWheelAvailable { items.append("高精度滚轮") }
         if caps.reprogrammableControlsAvailable { items.append("实体扩展键") }
+        if caps.mouseButtonSpyAvailable { items.append("实体键监听") }
         return items.isEmpty ? "基础 HID++" : items.joined(separator: " · ")
+    }
+
+    private var standardStatusLabel: String {
+        switch profiles.standardState {
+        case .disabled: "已关闭"
+        case .idleNoMappings: "已就绪（未配置标准按键）"
+        case .active: "已启用"
+        case .missingPermissions: "等待输入权限"
+        case .secureInputBlocked: "安全输入暂停中"
+        case .tapUnavailable: "监听未启动（需重启应用）"
+        }
     }
 
     private var firmwareSummary: String? {
@@ -908,9 +931,7 @@ struct MouseDeviceInfoPopover: View {
                 DFDivider()
                 DFValueRow(
                     title: "标准按键改键",
-                    value: profiles.standardEnabled
-                        ? (profiles.standardActive ? "已启用" : "等待输入权限")
-                        : "已关闭"
+                    value: standardStatusLabel
                 )
                 if mouse?.model == .mxMaster3 || hardware.mxRemapActive || hardware.mxRecoveryManifest != nil {
                     DFDivider()
@@ -919,6 +940,15 @@ struct MouseDeviceInfoPopover: View {
                         value: hardware.mxRemapActive
                             ? (hardware.mxRemapPressCount > 0 ? "运行中 · 已触发 \(hardware.mxRemapPressCount) 次" : "运行中")
                             : (hardware.mxRecoveryManifest != nil ? "待恢复原有功能" : "未激活")
+                    )
+                }
+                if mouse?.model == .g502Lightspeed || hardware.g502RemapActive {
+                    DFDivider()
+                    DFValueRow(
+                        title: "G502 实体键监听",
+                        value: hardware.g502RemapActive
+                            ? (hardware.g502RemapPressCount > 0 ? "运行中 · 已触发 \(hardware.g502RemapPressCount) 次" : "运行中")
+                            : "未激活"
                     )
                 }
                 if let attached = live.attachedDevice {
@@ -940,17 +970,22 @@ struct MouseDeviceInfoPopover: View {
                 DFNotice(
                     tone: .warning,
                     title: "检测到官方驱动运行",
-                    message: "当前正在运行 \(live.driverConflictNames.joined(separator: "、"))，硬件写入与 MX 实体键接管会暂停以避免冲突。"
+                    message: "当前正在运行 \(live.driverConflictNames.joined(separator: "、"))，硬件写入与实体扩展键改键会暂停以避免冲突。"
                 )
             }
 
-            if let error = hardware.mxRemapError {
+            if let error = hardware.mxRemapError ?? hardware.g502RemapError {
                 Text(error)
                     .font(DFType.caption)
                     .foregroundStyle(DFPalette.warning)
                     .fixedSize(horizontal: false, vertical: true)
             } else if mouse?.model == .mxMaster3, mouse?.address != nil {
                 Text("跨屏控制期间，MX 实体扩展键会自动交还鼠标原有功能。")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if mouse?.model == .g502Lightspeed, mouse?.address != nil {
+                Text("G502 实体扩展键通过 HID++ 监听触发，保留鼠标原有功能。")
                     .font(DFType.caption)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)

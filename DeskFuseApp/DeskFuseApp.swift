@@ -8,6 +8,50 @@ import SwiftUI
 
 typealias HistoryWindowController = MainWindowController
 
+/// Schedules `NSApp.terminate(nil)` onto the main RunLoop (outside `_dispatch_main_queue_drain`).
+///
+/// Calling `NSApp.terminate(nil)` synchronously from a `DispatchQueue.main` / `@MainActor`
+/// job (such as the `SIGTERM` `DispatchSource` handler or a `Task`) deadlocks whenever
+/// `applicationShouldTerminate(_:)` returns `.terminateLater`: AppKit spins a nested run loop
+/// inside `_shouldTerminate` waiting for `reply(toApplicationShouldTerminate:)`, while
+/// `libdispatch` cannot re-enter `_dispatch_main_queue_drain` to run the `@MainActor` teardown `Task`.
+@MainActor
+final class MainRunLoopTerminationScheduler {
+    private let runLoop: CFRunLoop
+    private let performTerminate: @MainActor () -> Void
+    private var scheduled = false
+
+    init(
+        runLoop: CFRunLoop = CFRunLoopGetMain(),
+        performTerminate: @escaping @MainActor () -> Void = { NSApp.terminate(nil) }
+    ) {
+        self.runLoop = runLoop
+        self.performTerminate = performTerminate
+    }
+
+    func schedule() {
+        guard !scheduled else { return }
+        scheduled = true
+        let action = performTerminate
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.scheduled = false
+                action()
+            }
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    static func scheduleDefaultTerminate() {
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
+            MainActor.assumeIsolated {
+                NSApp.terminate(nil)
+            }
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+}
+
 @MainActor
 final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem?
@@ -29,6 +73,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var runtime: AppRuntime!
     private var selfChecking = false
     private var terminateSignal: DispatchSourceSignal?
+    private let terminationScheduler = MainRunLoopTerminationScheduler()
     private var terminationInProgress = false
     private let autoMigration = AutoMigrationBannerState()
     private let legacyCleanup = LegacyCleanupModel()
@@ -105,6 +150,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             Task {
                 try? await waitForPairing { runtime.isReady }
                 try? await seedGalleryFixtures()
+                if CommandLine.arguments.contains("--ui-preview-input-controller") {
+                    if let devices = controller?.state.startDevices() {
+                        try? await Task.sleep(for: .milliseconds(450))
+                        devices.enableAsInputController()
+                    }
+                }
                 if CommandLine.arguments.contains("--ui-preview-panel") {
                     try? await Task.sleep(for: .milliseconds(500))
                     presentHistoryPanel()
@@ -279,7 +330,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 onOpenMainWindow: { [weak self] in self?.presentMain(nil) },
                 onOpenSettings: { [weak self] in self?.presentMain(.settings) },
                 onFeedback: { DeskFuseSupport.feedback() },
-                onQuit: { NSApp.terminate(nil) }
+                onQuit: { MainRunLoopTerminationScheduler.scheduleDefaultTerminate() }
             )
             next.didClose = { [weak self] in self?.historyPanelController = nil }
             historyPanelController = next
@@ -411,6 +462,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if NSApp.appearance != target {
             NSApp.appearance = target
         }
+        controller?.window?.appearance = target
         historyPanelController?.panelWindow?.appearance = target
         HistoryPanelQuickLookBubbleController.shared.syncAppearance(target)
     }
@@ -619,7 +671,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func handleTerminateSignal() {
         guard !terminationInProgress else { return }
         DFLog.info("app", "收到 SIGTERM，请求正常退出")
-        NSApp.terminate(nil)
+        terminationScheduler.schedule()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

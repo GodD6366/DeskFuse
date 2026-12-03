@@ -3,6 +3,15 @@ import CoreGraphics
 import DeskFuseCore
 import Foundation
 
+public enum StandardMouseMappingState: Equatable, Sendable {
+    case disabled
+    case idleNoMappings
+    case missingPermissions
+    case secureInputBlocked
+    case tapUnavailable
+    case active
+}
+
 @MainActor
 public final class StandardMouseMapper {
     private enum Press {
@@ -18,11 +27,22 @@ public final class StandardMouseMapper {
     private var held: [UInt8: Press] = [:]
     private var sink: MacCGEventSink?
     private let foregroundBundleID: @MainActor () -> String?
-    public var isActive: Bool { profile != nil && (tap.map(CGEvent.tapIsEnabled(tap:)) ?? false) }
+    public private(set) var state: StandardMouseMappingState = .disabled
+    public var isActive: Bool { state == .active && profile != nil && (tap.map(CGEvent.tapIsEnabled(tap:)) ?? false) }
 
     public init(foregroundBundleID: (@MainActor () -> String?)? = nil) {
         self.foregroundBundleID = foregroundBundleID ?? {
             NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        }
+    }
+
+    public static func hasStandardMappings(in profile: MouseProfile?) -> Bool {
+        guard let profile else { return false }
+        if profile.global.contains(where: { StandardMouseControl.isStandard($0.controlID) }) {
+            return true
+        }
+        return profile.applications.contains { app in
+            app.controls.contains { StandardMouseControl.isStandard($0.controlID) }
         }
     }
 
@@ -40,14 +60,31 @@ public final class StandardMouseMapper {
     }
 
     public func update(profile: MouseProfile?, enabled: Bool, environment: MacInputEnvironment) {
-        if !environment.canCapture || !environment.canPost {
+        guard enabled else {
             self.profile = nil
             if held.isEmpty, tap != nil { close() }
+            state = .disabled
             return
         }
-        self.profile = enabled ? profile : nil
-        if self.profile == nil, held.isEmpty, tap != nil { close() }
-        guard self.profile != nil else { return }
+        if !environment.accessibilityTrusted || !environment.listenAccess || !environment.postAccess {
+            self.profile = nil
+            if held.isEmpty, tap != nil { close() }
+            state = .missingPermissions
+            return
+        }
+        if environment.secureInput {
+            self.profile = nil
+            if held.isEmpty, tap != nil { close() }
+            state = .secureInputBlocked
+            return
+        }
+        guard let profile, Self.hasStandardMappings(in: profile) else {
+            self.profile = nil
+            if held.isEmpty, tap != nil { close() }
+            state = .idleNoMappings
+            return
+        }
+        self.profile = profile
         if let existingTap = tap {
             if !CFMachPortIsValid(existingTap) {
                 teardownTap()
@@ -56,9 +93,11 @@ public final class StandardMouseMapper {
                 if !CGEvent.tapIsEnabled(tap: existingTap) {
                     teardownTap()
                 } else {
+                    state = .active
                     return
                 }
             } else {
+                state = .active
                 return
             }
         }
@@ -74,11 +113,15 @@ public final class StandardMouseMapper {
             }
             return pass ? Unmanaged.passUnretained(event) : nil
         }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
-              let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { return }
+              let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
+            state = .tapUnavailable
+            return
+        }
         self.tap = tap
         self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        state = CGEvent.tapIsEnabled(tap: tap) ? .active : .tapUnavailable
     }
 
     public func close() {
@@ -87,6 +130,7 @@ public final class StandardMouseMapper {
         releaseReplacements()
         held.removeAll()
         sink = nil
+        state = .disabled
     }
 
     private func teardownTap() {

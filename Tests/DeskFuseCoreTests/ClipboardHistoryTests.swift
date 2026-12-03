@@ -483,6 +483,29 @@ struct ClipboardHistoryTests {
         try await store.close()
     }
 
+    @Test func unlimitedEntriesSkipsEntryCountAndOfferCountCaps() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let limits = try HistoryLimits(entries: 4, unlimitedEntries: true, bytes: 1_048_576, unlimitedBytes: true)
+        let store = try ClipboardHistoryStore(directory: f.directory, limits: limits, clock: { f.clock.now() })
+        for idx in 1...20 {
+            let item = try LocalClipboardSnapshot(
+                source: historySource,
+                bytes: ["public.utf8-plain-text": Data("entry-\(idx)".utf8)],
+                retentionMilliseconds: 10
+            )
+            _ = try await store.store(prepared(item))
+            f.clock.advance(20)
+        }
+        // Must exceed both entries (4) and entries * 4 offers (16) without eviction or protectedCapacity error.
+        #expect(try await store.statistics().entries == 20)
+        #expect(try await store.statistics().offers == 20)
+        // Re-enabling a bounded entry limit trims back to the requested count.
+        try await store.updateLimits(try HistoryLimits(entries: 4, unlimitedEntries: false, bytes: 1_048_576, unlimitedBytes: true))
+        #expect(try await store.statistics().entries == 4)
+        try await store.close()
+    }
+
     @Test func unlimitedSyncBufferSkipsSyncOfferWithdrawal() async throws {
         let f = HistoryFixture()
         defer { f.remove() }

@@ -2,7 +2,6 @@ import AppKit
 import Combine
 import DeskFuseAppSupport
 import DeskFuseCore
-import QuickLookUI
 import SwiftUI
 
 enum NativePage: String, CaseIterable, Identifiable {
@@ -61,6 +60,8 @@ enum NativePage: String, CaseIterable, Identifiable {
     var isBeta: Bool { self == .mouse }
     var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices].contains(self) }
     var usesSplitPanes: Bool { [.clipboard, .workflows].contains(self) }
+    /// 主内容区使用实体纯净表面承载阅读与操作，液态玻璃仅用于侧栏外框与顶层悬浮胶囊。
+    var usesLiquidGlassStage: Bool { true }
 
     var feature: NativeFeature? {
         switch self {
@@ -241,29 +242,11 @@ final class MainWindowState: ObservableObject {
     }
 }
 
-private final class MainWindow: NSWindow {
-    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.acceptsControl()
-        }
-    }
-
-    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.beginControl(panel)
-        }
-    }
-
-    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.endControl(panel)
-        }
-    }
-}
 
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let state: MainWindowState
+    private var hostingController: NSHostingController<MainShellView>?
     var model: HistoryModel { state.history }
     var didClose: (() -> Void)?
 
@@ -273,19 +256,41 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let hosting = NSHostingController(rootView: MainShellView(runtime: runtime, state: state, autoMigration: autoMigration,
                                                                  legacyCleanup: legacyCleanup))
         hosting.sizingOptions = []
-        let window = MainWindow(contentViewController: hosting)
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.view.autoresizingMask = [.width, .height]
+        self.hostingController = hosting
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: DFMetrics.windowDefault),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
         window.title = "DeskFuse"
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.toolbarStyle = .unifiedCompact
         window.isMovableByWindowBackground = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: DFMetrics.windowDefault))
+            glass.style = .regular
+            glass.cornerRadius = 0
+            glass.tintColor = nil
+            glass.autoresizingMask = [.width, .height]
+            glass.contentView = hosting.view
+            window.contentView = glass
+        } else {
+            window.contentViewController = hosting
+        }
         window.setContentSize(DFMetrics.windowDefault)
         window.minSize = DFMetrics.windowMinimum
         window.isReleasedWhenClosed = false
         window.center()
         window.setFrameAutosaveName("DeskFuseNativeMainV2")
-        window.backgroundColor = .windowBackgroundColor
         window.setAccessibilityIdentifier("DeskFuseMain")
         super.init(window: window)
         window.delegate = self
@@ -301,6 +306,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func present(_ page: NativePage? = nil) {
         if let page { state.page = page }
         if page?.needsDevices == true { _ = state.startDevices() }
+        window?.appearance = NSApp.appearance
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -339,11 +345,11 @@ struct MainShellView: View {
                         trailing: AnyView(topBarOverflowMenu)
                     )
                     if state.page.usesSplitPanes {
-                        DFDivider().opacity(0.75)
+                        DFGlassDivider()
                     }
                     if case .completed = autoMigration.phase {
                         AutoMigrationBannerView(state: autoMigration, openCleanup: { cleanupPresented = true })
-                        DFDivider()
+                        DFGlassDivider()
                     }
                     ZStack {
                         page
@@ -357,7 +363,7 @@ struct MainShellView: View {
                     .background(Color.clear)
                     .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: state.page)
                 }
-                .dfContentSheet()
+                .modifier(MainStageSheetChrome(liquidStage: state.page.usesLiquidGlassStage))
                 .padding(.top, DFMetrics.shellInset)
                 .padding(.trailing, DFMetrics.shellInset)
                 .padding(.bottom, DFMetrics.shellInset)
@@ -373,7 +379,7 @@ struct MainShellView: View {
                     .zIndex(10)
             }
         }
-        .background(DFPalette.sidebar(scheme))
+        .dfGlassWindowChrome()
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
         .modifier(PairingRequestAlert(devices: state.devices ?? runtime.devices))
@@ -401,13 +407,18 @@ struct MainShellView: View {
             }
         } label: {
             DFIcon(.ellipsis, size: 15)
-                .dfSecondaryText()
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
+                .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.78 : 0.72))
+                .frame(width: 28, height: 28)
+                .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .contentShape(Circle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .frame(width: 26, height: 26)
+        .frame(width: 28, height: 28)
         .fixedSize()
         .accessibilityLabel("更多操作")
     }
@@ -526,13 +537,14 @@ private struct MainSidebar: View {
                 } label: {
                     DFIcon(.panelLeft, size: 15, lineWidth: 1.7)
                 }
-                .buttonStyle(.dfIcon(size: 26))
+                .buttonStyle(.dfGlassIcon(size: 26))
                 .accessibilityLabel("隐藏侧栏")
             }
             .padding(.leading, DFMetrics.trafficLightsInset)
             .padding(.trailing, DFSpace.s + 2)
-            .frame(height: DFMetrics.titlebarHeight)
+            .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.top, 0)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: DFSpace.xxs) {
@@ -546,7 +558,7 @@ private struct MainSidebar: View {
                     settingsSection
                 }
                 .padding(.horizontal, 10)
-                .padding(.top, DFSpace.xs)
+                .padding(.top, DFSpace.s)
                 .padding(.bottom, DFSpace.s)
                 .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: state.page)
             }
@@ -558,8 +570,8 @@ private struct MainSidebar: View {
 
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(DFType.caption)
-            .foregroundStyle(DFPalette.tertiaryText(scheme))
+            .font(DFType.caption.weight(.medium))
+            .foregroundStyle(DFPalette.secondaryText(scheme))
             .padding(.leading, 10)
             .padding(.top, 16)
             .padding(.bottom, 4)
@@ -612,7 +624,11 @@ private struct MainSidebar: View {
                             .background {
                                 if state.settingsCategory == category {
                                     RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                        .fill(DFPalette.sidebarSelection(scheme))
+                                        .fill(DFPalette.glassSidebarSelection(scheme))
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                                                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                                        }
                                         .matchedGeometryEffect(id: "settings-sub-pill", in: settingsCategoryNamespace)
                                 }
                             }
@@ -738,7 +754,7 @@ private struct SidebarHealthButton: View {
                 }
             }
         }
-        .buttonStyle(.dfIcon(size: 26))
+        .buttonStyle(.dfGlassIcon(size: 26))
         .accessibilityLabel(issues.isEmpty ? "运行状态：一切正常" : (issues.count == 1 ? "运行状态：\(issues[0].short)" : "运行状态：\(issues.count) 项需要留意"))
         .popover(isPresented: $showing, arrowEdge: .bottom) {
             HealthPopover(runtime: runtime, state: state, issues: issues, close: { showing = false })
@@ -1042,6 +1058,34 @@ private struct AutoMigrationBannerView: View {
             return "已自动迁入旧版数据（\(countText) 条剪贴板历史及设置）。"
         }
         return "已自动迁入旧版剪贴板历史（\(countText) 条）。"
+    }
+}
+
+/// 统一承载主窗口右侧实体内容容器：与左侧玻璃侧栏拉开清晰层次，不透出窗后壁纸或杂乱页面。
+private struct MainStageSheetChrome: ViewModifier {
+    let liquidStage: Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous)
+        let fill: Color = if reduceTransparency {
+            DFPalette.contentCanvas(scheme)
+        } else if liquidStage {
+            DFPalette.glassStageFill(scheme)
+        } else {
+            DFPalette.glassSheetFill(scheme)
+        }
+        content
+            .background(fill)
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(
+                    DFPalette.line(scheme),
+                    lineWidth: DFMetrics.hairline
+                )
+            }
+            .shadow(color: DFShadow.sheetShadowColor(scheme), radius: 6, y: 1.5)
     }
 }
 

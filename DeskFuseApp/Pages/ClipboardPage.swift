@@ -19,7 +19,6 @@ struct ClipboardPageView: View {
     /// Gallery-only override so `--ui-gallery` can capture both list and masonry modes.
     static var galleryPresentationOverride: ClipboardPresentation?
 
-    @StateObject private var export: HistoryExportModel
     @AppStorage("deskfuse.clipboard.textDisplayMode") private var textPresentationRaw = ClipboardPresentation.list.rawValue
     @AppStorage("deskfuse.clipboard.imageDisplayMode") private var imagePresentationRaw = ClipboardPresentation.grid.rawValue
     @State private var pendingDelete: HistoryEntry?
@@ -54,7 +53,6 @@ struct ClipboardPageView: View {
         self.runtime = runtime
         self.model = model
         self.openWorkflows = openWorkflows
-        _export = StateObject(wrappedValue: HistoryExportModel(runtime: runtime))
     }
 
     var body: some View {
@@ -84,12 +82,12 @@ struct ClipboardPageView: View {
                             rail
                                 .frame(width: DFMetrics.clipboardRail)
                                 .frame(maxHeight: .infinity)
-                            DFVerticalDivider()
+                            DFGlassVerticalDivider()
                         }
                         historyPane(compact: compact, paneWidth: paneWidth)
                             .frame(width: paneWidth)
                             .frame(maxHeight: .infinity)
-                        DFVerticalDivider()
+                        DFGlassVerticalDivider()
                         // Give the preview an exact width: with only maxWidth its content's
                         // ideal width (image, OCR card, footer) pushed it past the window's
                         // right edge, so the right padding looked cut off.
@@ -112,17 +110,18 @@ struct ClipboardPageView: View {
             await model.loadDetail(force: true)
         }
         .onAppear {
-            export.resume()
             installKeyMonitor()
         }
         .onDisappear {
             removeKeyMonitor()
             HistoryPanelSystemQuickLook.shared.close()
-            export.suspend()
         }
         .onChange(of: model.selection) { _, _ in
-            guard let entry = model.selected else { return }
-            HistoryPanelSystemQuickLook.shared.follow(entry: entry, runtime: runtime, elevated: false) { message in
+            guard let entry = model.selected else {
+                HistoryPanelSystemQuickLook.shared.close()
+                return
+            }
+            HistoryPanelSystemQuickLook.shared.follow(entry: entry, runtime: runtime) { message in
                 model.error = message
             }
         }
@@ -184,7 +183,7 @@ struct ClipboardPageView: View {
                          if let entry = model.selected { pendingDelete = entry }
                          else { clearFilters() }
                      })
-                .padding(.horizontal, DFSpace.l)
+                .padding(.horizontal, DFMetrics.pageInset)
                 .padding(.top, DFSpace.s)
         }
     }
@@ -195,7 +194,7 @@ struct ClipboardPageView: View {
                      actionTitle: "重试",
                      action: { model.error = nil; Task { await model.refresh(); await model.loadDetail(force: true) } },
                      onDismiss: { model.error = nil })
-                .padding(.horizontal, DFSpace.l)
+                .padding(.horizontal, DFMetrics.pageInset)
                 .padding(.top, DFSpace.s)
         }
     }
@@ -208,7 +207,7 @@ struct ClipboardPageView: View {
                 Text("分组与列表").font(DFType.title)
                 Spacer()
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, DFMetrics.pageInset)
             .frame(height: 52)
 
             ScrollView {
@@ -221,7 +220,7 @@ struct ClipboardPageView: View {
                         Task { await model.refresh() }
                     }
 
-                    DFDivider()
+                    DFGlassDivider()
                         .padding(.vertical, 4)
 
                     railGroup("类型")
@@ -243,7 +242,7 @@ struct ClipboardPageView: View {
                         Task { await model.refresh() }
                     }
 
-                    DFDivider()
+                    DFGlassDivider()
                         .padding(.vertical, 4)
 
                     railGroup("我的列表")
@@ -260,7 +259,7 @@ struct ClipboardPageView: View {
                         }
                     }
 
-                    DFDivider()
+                    DFGlassDivider()
                         .padding(.vertical, 4)
 
                     Button {
@@ -268,17 +267,22 @@ struct ClipboardPageView: View {
                     } label: {
                         HStack(spacing: DFSpace.s + 2) {
                             DFIcon(.plusCircle, size: 15)
-                            Text("新建列表").font(DFType.detail)
+                            Text("新建列表").font(DFType.detail.weight(.medium))
                             Spacer()
                         }
-                        .foregroundStyle(DFPalette.accent)
-                        .padding(.horizontal, 10)
+                        .foregroundStyle(DFPalette.systemAccent)
+                        .padding(.horizontal, DFSpace.s)
                         .frame(height: 34)
-                        .contentShape(Rectangle())
+                        .background(DFPalette.glassStagePillFill(scheme), in: RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous)
+                                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.dfPressScale)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, DFSpace.m)
                 .padding(.top, 4)
                 .padding(.bottom, DFSpace.l)
             }
@@ -300,19 +304,23 @@ struct ClipboardPageView: View {
                          action: @escaping () -> Void) -> some View {
         let isEmpty = (count == 0) && !selected
         let hovering = hoveredRailTitle == title
+        let rowShape = RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous)
         return Button {
             withMotion(DFMotion.snappy) { action() }
         } label: {
             HStack(spacing: DFSpace.s + 1) {
-                DFIcon(icon, size: 14)
-                    .foregroundStyle(selected ? Color.primary : (isEmpty ? DFPalette.secondaryText(scheme) : Color.primary.opacity(0.82)))
+                DFIcon(icon, size: 14, lineWidth: selected ? 1.85 : 1.65)
+                    .foregroundStyle(selected ? DFPalette.systemAccent : (isEmpty ? DFPalette.secondaryText(scheme) : Color.primary.opacity(0.76)))
                     .frame(width: 18)
                 Text(title)
-                    .font(DFType.body)
+                    .font(selected ? DFType.bodyMedium.weight(.semibold) : DFType.body)
                     .lineLimit(1)
                 Spacer(minLength: DFSpace.xs)
                 if let count {
-                    Text(count.formatted()).font(DFType.caption).monospacedDigit().dfSecondaryText()
+                    Text(count.formatted())
+                        .font(DFType.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(selected ? Color.primary.opacity(0.78) : DFPalette.tertiaryText(scheme))
                 }
             }
             .foregroundStyle(selected ? Color.primary : (isEmpty ? DFPalette.secondaryText(scheme) : Color.primary))
@@ -320,15 +328,19 @@ struct ClipboardPageView: View {
             .frame(height: 32)
             .background {
                 if selected {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .fill(DFPalette.sidebarSelection(scheme))
+                    rowShape
+                        .fill(DFPalette.glassSidebarSelection(scheme))
+                        .overlay {
+                            rowShape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 5, y: 1.5)
                         .matchedGeometryEffect(id: "clipboard-rail-pill", in: railSelectionNS)
                 } else if hovering {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .fill(DFPalette.sidebarHover(scheme))
+                    rowShape
+                        .fill(DFPalette.glassSidebarHover(scheme))
                 }
             }
-            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            .contentShape(rowShape)
         }
         .buttonStyle(.dfPressScale)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
@@ -342,17 +354,19 @@ struct ClipboardPageView: View {
         VStack(spacing: 0) {
             VStack(spacing: DFSpace.m) {
                 HStack(spacing: DFSpace.s) {
-                    VStack(alignment: .leading, spacing: DFSpace.xs) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("历史记录").font(DFType.title)
-                        Text(runtime.clipboardSyncDeviceCount > 0
-                             ? "正在与 \(runtime.clipboardSyncDeviceCount) 台设备同步" : "已暂停")
-                            .font(DFType.caption).dfSecondaryText()
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(runtime.clipboardSyncDeviceCount > 0 ? DFPalette.success : DFPalette.tertiaryText(scheme))
+                                .frame(width: 6, height: 6)
+                            Text(runtime.clipboardSyncDeviceCount > 0
+                                 ? "正在与 \(runtime.clipboardSyncDeviceCount) 台设备同步" : "已暂停")
+                                .font(DFType.caption).dfSecondaryText()
+                        }
                     }
                     Spacer()
-                    Text("\((model.kindCounts?.total ?? model.rows.count).formatted()) 条")
-                        .font(DFType.caption)
-                        .monospacedDigit()
-                        .dfSecondaryText()
+                    DFGlassStatPill(label: "记录", value: (model.kindCounts?.total ?? model.rows.count).formatted(), luminous: true)
                     if compact {
                         compactFilterMenu
                     }
@@ -362,51 +376,59 @@ struct ClipboardPageView: View {
                             .disabled(model.kind == nil && !model.favorites && model.listID == nil && model.query.isEmpty)
                     } label: {
                         DFIcon(.ellipsis, size: 14)
-                            .foregroundStyle(Color.primary)
+                            .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.80 : 0.72))
+                            .frame(width: 28, height: 28)
+                            .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+                            .overlay {
+                                Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                            }
+                            .contentShape(Circle())
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .frame(width: 28, height: 28)
-                    .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
                     .fixedSize()
                     .accessibilityLabel("历史操作")
                 }
 
-                DFSearchField(placeholder: "搜索剪贴板", text: $model.query, shortcut: "⌘ F")
+                DFGlassSearchField(placeholder: "搜索剪贴板", text: $model.query, shortcut: "⌘ F")
 
                 HStack(spacing: DFSpace.s) {
                     filterChip
                     Spacer()
-                    HStack(spacing: 2) {
-                        ForEach(ClipboardPresentation.allCases, id: \.self) { value in
-                            Button {
-                                withMotion(DFMotion.snappy) { setPresentation(value) }
-                            } label: {
-                                DFIcon(value.icon, size: 15)
-                                    .foregroundStyle(presentation == value ? DFPalette.accent : DFPalette.secondaryText(scheme))
-                                    .frame(width: 34, height: 28)
-                                    .background {
-                                        if presentation == value {
-                                            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                                                .fill(DFPalette.surface(scheme))
-                                                .shadow(color: DFShadow.rowColor, radius: 1.5, y: 1)
-                                                .matchedGeometryEffect(id: "clipboard-presentation-pill", in: presentationSwitchNS)
+                    DFGlassCapsuleTrack(padding: 3, luminous: true) {
+                        HStack(spacing: 2) {
+                            ForEach(ClipboardPresentation.allCases, id: \.self) { value in
+                                let active = presentation == value
+                                Button {
+                                    withMotion(DFMotion.snappy) { setPresentation(value) }
+                                } label: {
+                                    DFIcon(value.icon, size: 14)
+                                        .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+                                        .frame(width: 32, height: 26)
+                                        .background {
+                                            if active {
+                                                Capsule()
+                                                    .fill(DFPalette.glassActivePill(scheme))
+                                                    .shadow(color: DFShadow.rowColor, radius: 3, y: 1)
+                                                    .matchedGeometryEffect(id: "clipboard-presentation-pill", in: presentationSwitchNS)
+                                            }
                                         }
-                                    }
-                                    .contentShape(Rectangle())
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.dfPressScale)
+                                .accessibilityLabel(value.title)
+                                .accessibilityAddTraits(active ? .isSelected : [])
                             }
-                            .buttonStyle(.dfPressScale)
-                            .accessibilityLabel(value.title)
-                            .accessibilityAddTraits(presentation == value ? .isSelected : [])
                         }
                     }
-                    .padding(2)
-                    .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                    .fixedSize()
                 }
             }
             .padding(.horizontal, 14)
             .padding(.top, 16)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
 
             if model.loading && model.rows.isEmpty {
                 Spacer()
@@ -434,7 +456,7 @@ struct ClipboardPageView: View {
                     .padding(.top, DFSpace.xxs)
                 }
                 .padding(.top, 44)
-                .padding(.horizontal, DFSpace.m)
+                .padding(.horizontal, 14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             } else {
                 ScrollView {
@@ -463,12 +485,14 @@ struct ClipboardPageView: View {
                         .transition(.opacity)
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     } else {
-                        LazyVStack(spacing: 1) {
+                        LazyVStack(spacing: DFSpace.s) {
                             ForEach(model.rows, id: \.id) { entry in
                                 clipboardRow(entry)
                             }
                         }
-                        .padding(.vertical, DFSpace.xs)
+                        .padding(.horizontal, 14)
+                        .padding(.top, DFSpace.xs)
+                        .padding(.bottom, DFSpace.m)
                         .transition(.opacity)
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     }
@@ -482,20 +506,34 @@ struct ClipboardPageView: View {
 
     private var filterChip: some View {
         HStack(spacing: 5) {
-            DFIcon(filterIcon, size: 13)
-            Text(filterTitle).font(DFType.detail).lineLimit(1)
+            DFIcon(filterIcon, size: 12.5)
+            Text(filterTitle).font(DFType.caption.weight(.semibold)).lineLimit(1)
             if filterActive {
                 Button { clearFilters() } label: {
                     DFIcon(.xCircle, size: 12)
                         .frame(width: 22, height: 22)
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除筛选")
             }
         }
-        .foregroundStyle(DFPalette.accent)
-        .frame(height: 30)
+        .foregroundStyle(filterActive ? DFPalette.systemAccent : DFPalette.secondaryText(scheme))
+        .padding(.leading, 10)
+        .padding(.trailing, filterActive ? 4 : 10)
+        .frame(height: 28)
+        .background(
+            filterActive
+                ? DFPalette.systemAccent.opacity(scheme == .dark ? 0.20 : 0.12)
+                : DFPalette.glassStagePillFill(scheme),
+            in: Capsule()
+        )
+        .overlay {
+            Capsule().strokeBorder(
+                filterActive ? DFPalette.systemAccent.opacity(0.28) : DFPalette.glassBlockBorder(scheme),
+                lineWidth: DFMetrics.hairline
+            )
+        }
     }
 
     private var filterTitle: String {
@@ -529,32 +567,50 @@ struct ClipboardPageView: View {
         let hovering = hoveredHistoryID == AnyHashable(entry.id)
         let kind = HistoryDisplay.kind(entry)
         let tint = DFPalette.clipTint(kind.rawValue, scheme)
+        let cardShape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
         return Button {
             resignTextEditorFocus()
             withMotion(DFMotion.snappy) { model.selection = entry.id }
         } label: {
-            HStack(alignment: .top, spacing: DFSpace.s) {
+            HStack(alignment: .top, spacing: DFSpace.s + 2) {
                 DFIcon(HistoryDisplay.icon(kind), size: 13)
                     .foregroundStyle(tint)
                     .frame(width: 26, height: 26)
-                    .background(tint.opacity(scheme == .dark ? 0.18 : DFOpacity.soft), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
+                    .background(
+                        tint.opacity(scheme == .dark ? 0.18 : DFOpacity.soft),
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                    )
+                VStack(alignment: .leading, spacing: 5) {
                     Text(HistoryDisplay.title(entry))
                         .font(DFType.body)
+                        .foregroundStyle(Color.primary)
                         .lineLimit(2)
-                    HStack(spacing: DFSpace.xs) {
-                        Text(HistoryDisplay.time(entry)).font(DFType.tiny).dfSecondaryText()
+                        .multilineTextAlignment(.leading)
+                    HStack(spacing: 5) {
+                        Text(HistoryDisplay.time(entry))
+                            .font(DFType.tiny)
+                            .monospacedDigit()
+                            .foregroundStyle(DFPalette.tertiaryText(scheme))
                         if entry.favorite {
-                            DFIcon(.star, size: 10, filled: true).foregroundStyle(DFPalette.warning)
+                            DFIcon(.star, size: 10, filled: true)
+                                .foregroundStyle(DFPalette.warning)
+                        }
+                        if let recognized = entry.recognizedPreview, !recognized.isEmpty {
+                            DFGlassMicroBadge("OCR", tint: DFPalette.success)
+                        }
+                        if entry.availability != .local {
+                            DFIcon(.download, size: 10.5)
+                                .foregroundStyle(DFPalette.tertiaryText(scheme))
                         }
                     }
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, DFMetrics.cardPadding)
-            .padding(.vertical, DFSpace.s)
-            .background(selected ? DFPalette.selection : (hovering ? DFPalette.sidebarHover(scheme) : Color.clear))
-            .contentShape(Rectangle())
+            .padding(.horizontal, DFSpace.m)
+            .padding(.vertical, 10)
+            .background(alignment: .bottomTrailing) { rowWatermark(for: entry) }
+            .dfGlassBlock(cornerRadius: DFRadius.card, selected: selected, hovering: hovering)
+            .contentShape(cardShape)
         }
         .buttonStyle(.dfPressScale)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
@@ -562,6 +618,20 @@ struct ClipboardPageView: View {
         .onHover { hoveredHistoryID = $0 ? AnyHashable(entry.id) : (hoveredHistoryID == AnyHashable(entry.id) ? nil : hoveredHistoryID) }
         .contextMenu { contextMenu(for: entry) }
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private func rowWatermark(for entry: HistoryEntry) -> some View {
+        if let icon = ClipboardAppInfoCache.shared.icon(for: entry.sourceAppID) {
+            Image(nsImage: icon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 54, height: 54)
+                .rotationEffect(.degrees(-32))
+                .offset(x: 14, y: 14)
+                .opacity(scheme == .dark ? 0.09 : 0.07)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     @ViewBuilder private func contextMenu(for entry: HistoryEntry) -> some View {
@@ -597,9 +667,9 @@ struct ClipboardPageView: View {
                 let kind = HistoryDisplay.kind(entry)
                 VStack(spacing: 0) {
                     previewHeader(entry)
-                    DFDivider()
+                    DFGlassDivider()
                     previewContent(entry, kind: kind)
-                    DFDivider()
+                    DFGlassDivider()
                     previewFooter(entry)
                 }
                 .id(entry.id)
@@ -672,11 +742,16 @@ struct ClipboardPageView: View {
             Button("新建列表…") { listEditor = .create }
         } label: {
             DFIcon(.sliders, size: 14)
-                .foregroundStyle(hasFilter ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                .foregroundStyle(hasFilter ? DFPalette.systemAccent : Color.primary.opacity(scheme == .dark ? 0.78 : 0.72))
                 .frame(width: 28, height: 28)
-                .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .contentShape(Circle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("筛选剪贴板")
@@ -688,17 +763,17 @@ struct ClipboardPageView: View {
 
     private func previewHeader(_ entry: HistoryEntry) -> some View {
         HStack(spacing: DFSpace.s) {
-            Text(previewSource(entry)).font(DFType.caption).dfSecondaryText()
+            DFGlassMicroBadge(previewSource(entry), luminous: true)
             if !entry.formats.contains(FinderHistoryReference.format) {
-                Text("·").font(DFType.caption).dfSecondaryText()
-                Text(byteCount(entry)).font(DFType.caption).monospacedDigit().dfSecondaryText()
+                DFGlassMicroBadge(byteCount(entry), luminous: true)
             }
             Spacer()
             DFStatusPill(text: HistoryPresentation.availability(entry.availability),
                          tone: HistoryDisplay.tone(entry.availability))
         }
-        .padding(.horizontal, DFMetrics.cardPadding)
-        .frame(height: 46)
+        .padding(.leading, DFMetrics.cardPadding)
+        .padding(.trailing, DFMetrics.pageInset)
+        .frame(height: 48)
     }
 
     private func previewSource(_ entry: HistoryEntry) -> String {
@@ -719,8 +794,20 @@ struct ClipboardPageView: View {
 
     @ViewBuilder private func previewContent(_ entry: HistoryEntry, kind: HistoryKind) -> some View {
         if kind == .file {
-            Label(entry.preview, systemImage: "doc").textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(DFMetrics.cardPadding)
+            HStack(spacing: DFSpace.s) {
+                DFIcon(.doc, size: 16)
+                    .foregroundStyle(DFPalette.clipTint("file", scheme))
+                Text(entry.preview)
+                    .font(DFType.body)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+            }
+            .padding(DFMetrics.cardPadding)
+            .dfGlassBlock(cornerRadius: DFRadius.block)
+            .padding(.leading, DFMetrics.cardPadding)
+            .padding(.trailing, DFMetrics.pageInset)
+            .padding(.vertical, DFMetrics.cardPadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         } else if model.loadingDetail {
             VStack(spacing: DFSpace.m) {
                 ProgressView().controlSize(.small)
@@ -742,7 +829,7 @@ struct ClipboardPageView: View {
                                 Label(model.recognizingText ? "正在识别…" : "识别图片文字",
                                       systemImage: "text.viewfinder")
                             }
-                            .buttonStyle(.dfSecondary)
+                            .buttonStyle(.dfGlassSecondary)
                             .disabled(model.actionBusy || entry.availability != .local)
                             Spacer()
                         }
@@ -763,6 +850,7 @@ struct ClipboardPageView: View {
                         Text("内容已保存在本机，复制到支持的应用中查看。")
                             .font(DFType.detail)
                             .dfSecondaryText()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if detail.textTruncated {
                         Text("当前仅预览前 1 MiB 文字，复制时保留完整内容。")
@@ -776,11 +864,15 @@ struct ClipboardPageView: View {
                     }
                     metadata(entry, detail: detail, kind: kind)
                 }
-                .padding(DFMetrics.cardPadding)
+                .padding(DFMetrics.cardPadding + 2)
                 .frame(maxWidth: 720, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.never)
+            .dfGlassBlock(cornerRadius: DFRadius.block)
+            .padding(.leading, DFMetrics.cardPadding)
+            .padding(.trailing, DFMetrics.pageInset)
+            .padding(.vertical, DFSpace.m)
         } else {
             let canFetch = runtime.devices?.canFetchClipboard(historyID: entry.id) == true
             DFEmptyState(
@@ -805,11 +897,7 @@ struct ClipboardPageView: View {
                 .frame(maxHeight: 380)
         }
         .frame(maxWidth: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-        }
+        .dfGlassBlock(cornerRadius: DFRadius.block)
         .accessibilityLabel("历史图片预览")
     }
 
@@ -822,20 +910,29 @@ struct ClipboardPageView: View {
     private func metadata(_ entry: HistoryEntry, detail: HistoryDetail, kind: HistoryKind) -> some View {
         let bytes = detailByteCount(detail)
         return VStack(alignment: .leading, spacing: 0) {
-            DFDivider()
             DFValueRow(title: "类型", value: kind.title)
-            DFDivider()
+            DFGlassDivider()
             DFValueRow(title: "大小", value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))
             if let image = model.thumbnail {
-                DFDivider()
+                DFGlassDivider()
                 DFValueRow(title: "尺寸", value: "\(Int(image.size.width)) × \(Int(image.size.height))")
             }
-            DFDivider()
+            DFGlassDivider()
             DFValueRow(title: "添加时间", value: HistoryDisplay.absoluteTime(entry))
             if !detail.prepared.offer.representations.isEmpty {
-                DFDivider()
+                DFGlassDivider()
                 DFValueRow(title: "格式", value: formatNames(detail.prepared.offer.representations.map(\.type)))
             }
+        }
+        .padding(.horizontal, DFMetrics.cardPadding)
+        .padding(.vertical, DFSpace.xs)
+        .background(
+            DFPalette.glassBlockSubtle(scheme).opacity(scheme == .dark ? 0.55 : 0.65),
+            in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                .strokeBorder(DFPalette.glassDivider(scheme), lineWidth: DFMetrics.hairline)
         }
     }
 
@@ -861,53 +958,67 @@ struct ClipboardPageView: View {
                 }
                 .foregroundStyle(DFPalette.success)
             } else {
-                // 空间不够时整组隐藏，不允许逐字换行挤成一团。
+                // 空间不够时整组隐藏，优先保障右侧主操作按钮完整显示。
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: DFSpace.m) {
-                        DFKeyboardHint(keys: "Space", label: "预览")
-                        DFKeyboardHint(keys: "⇧⌘C", label: "复制")
-                    }
+                    DFKeyboardHint(keys: "Space", label: "预览")
                     EmptyView()
                 }
             }
-            Spacer()
+            Spacer(minLength: DFSpace.xs)
             if model.actionBusy { ProgressView().controlSize(.small) }
-            Button {
-                Task { await model.favorite(entry.favorite ? .none : .reference) }
-            } label: {
-                DFIcon(.star, size: 14, filled: entry.favorite)
-                    .foregroundStyle(entry.favorite ? DFPalette.warning : DFPalette.secondaryText(scheme))
-            }
-            .buttonStyle(.dfIcon)
-            .accessibilityLabel(entry.favorite ? "取消收藏" : "收藏")
-            quickLookButton(entry)
-            moreButton(entry)
-            let canCopy = entry.availability == .local || runtime.devices?.canFetchClipboard(historyID: entry.id) == true
-            Button {
-                Task { await model.copy() }
-            } label: {
-                HStack(spacing: 6) {
-                    DFIcon(.copy, size: 13)
-                    Text("复制")
+            DFGlassCapsuleTrack(padding: 3, luminous: true) {
+                HStack(spacing: 2) {
+                    Button {
+                        Task { await model.favorite(entry.favorite ? .none : .reference) }
+                    } label: {
+                        DFIcon(.star, size: 14, filled: entry.favorite)
+                            .foregroundStyle(entry.favorite ? DFPalette.warning : Color.primary.opacity(scheme == .dark ? 0.78 : 0.68))
+                    }
+                    .buttonStyle(.dfGlassIcon(size: 26))
+                    .accessibilityLabel(entry.favorite ? "取消收藏" : "收藏")
+
+                    quickLookButton(entry)
+                    moreButton(entry)
                 }
             }
-            .buttonStyle(.dfPrimary)
+            .fixedSize()
+
+            let canCopy = entry.availability == .local || runtime.devices?.canFetchClipboard(historyID: entry.id) == true
+            ViewThatFits(in: .horizontal) {
+                DFGlassPrimaryActionPill(
+                    "复制",
+                    icon: .copy,
+                    keycap: "⇧⌘C",
+                    disabled: !canCopy || model.actionBusy
+                ) {
+                    Task { await model.copy() }
+                }
+                DFGlassPrimaryActionPill(
+                    "复制",
+                    icon: .copy,
+                    keycap: nil,
+                    disabled: !canCopy || model.actionBusy
+                ) {
+                    Task { await model.copy() }
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(2)
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            .disabled(!canCopy || model.actionBusy)
         }
-        .padding(.horizontal, DFMetrics.cardPadding)
+        .padding(.leading, DFMetrics.cardPadding)
+        .padding(.trailing, DFMetrics.pageInset)
         .frame(height: 56)
         .background(Color.clear)
     }
 
     @ViewBuilder private func quickLookButton(_ entry: HistoryEntry) -> some View {
-        let options = export.previewOptions(for: entry)
+        let options = NativeHistoryExportFormat.ordered(for: entry.formats)
         let isFile = entry.formats.contains(FinderHistoryReference.format)
         if isFile || options.count <= 1 {
             if canSystemQuickLook(entry) {
                 Button { toggleSystemQuickLook(entry) } label: { DFIcon(.eye, size: 14) }
-                    .buttonStyle(.dfIcon)
-                    .disabled(export.preparing)
+                    .buttonStyle(.dfGlassIcon(size: 26))
                     .accessibilityLabel("快速查看")
             }
         } else {
@@ -915,18 +1026,20 @@ struct ClipboardPageView: View {
                 Button("系统快速查看 (Space)") { toggleSystemQuickLook(entry) }
                 Divider()
                 ForEach(options, id: \.rawValue) { format in
-                    Button(format.title) { export.preview(entry, format: format) }
+                    Button(format.title) {
+                        HistoryPanelSystemQuickLook.shared.show(entry: entry, runtime: runtime, format: format) { model.error = $0 }
+                    }
                 }
             } label: {
                 DFIcon(.eye, size: 14)
-                    .dfSecondaryText()
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                    .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.78 : 0.68))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .disabled(entry.availability == .referenceOnly || export.preparing)
+            .disabled(entry.availability == .referenceOnly)
             .accessibilityLabel("快速查看")
         }
     }
@@ -954,12 +1067,13 @@ struct ClipboardPageView: View {
             Button("删除记录…", role: .destructive) { pendingDelete = entry }
         } label: {
             DFIcon(.ellipsis, size: 14)
-                .dfSecondaryText()
+                .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.78 : 0.68))
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
-        .frame(width: 28, height: 28)
-        .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .frame(width: 26, height: 26)
         .fixedSize()
         .accessibilityLabel("更多操作")
     }
@@ -968,7 +1082,7 @@ struct ClipboardPageView: View {
         if entry.formats.contains(FinderHistoryReference.format) {
             return entry.availability == .local
         }
-        guard !export.previewOptions(for: entry).isEmpty else { return false }
+        guard !NativeHistoryExportFormat.ordered(for: entry.formats).isEmpty else { return false }
         return entry.availability == .local || runtime.devices?.canFetchClipboard(historyID: entry.id) == true
     }
 
@@ -977,7 +1091,7 @@ struct ClipboardPageView: View {
     }
 
     private func toggleSystemQuickLook(_ entry: HistoryEntry) {
-        HistoryPanelSystemQuickLook.shared.toggle(entry: entry, runtime: runtime, elevated: false) { message in
+        HistoryPanelSystemQuickLook.shared.toggle(entry: entry, runtime: runtime) { message in
             model.error = message
         }
     }
@@ -1031,6 +1145,8 @@ struct ClipboardPageView: View {
         }
 
         switch event.keyCode {
+        case 123, 124:
+            return isQuickLookWindow && HistoryPanelSystemQuickLook.shared.moveFile(by: event.keyCode == 123 ? -1 : 1)
         case 49: // Space: 切换系统快速查看
             if isQuickLookWindow {
                 HistoryPanelSystemQuickLook.shared.close()
@@ -1206,6 +1322,7 @@ private struct ClipboardRecognizedTextCard: View {
     let recognized: HistoryRecognizedText
     let onCopy: () -> Void
     @State private var expanded = false
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -1239,7 +1356,7 @@ private struct ClipboardRecognizedTextCard: View {
 
                 if !recognized.text.isEmpty {
                     Button("复制文字", action: onCopy)
-                        .buttonStyle(.df(.secondary, compact: true))
+                        .buttonStyle(.dfGlassSecondary(compact: true))
                 }
             }
             .padding(.horizontal, DFSpace.m)
@@ -1247,7 +1364,7 @@ private struct ClipboardRecognizedTextCard: View {
 
             if expanded {
                 VStack(alignment: .leading, spacing: DFSpace.s) {
-                    DFDivider().opacity(0.6)
+                    DFGlassDivider()
                     if recognized.text.isEmpty {
                         Text("没有识别到文字。").font(DFType.detail).dfSecondaryText()
                     } else {
@@ -1266,11 +1383,17 @@ private struct ClipboardRecognizedTextCard: View {
                 .transition(.opacity)
             }
         }
-        .background(DFPalette.success.opacity(DFOpacity.faint),
-                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                    .fill(DFPalette.glassBlockFill(scheme))
+                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                    .fill(DFPalette.success.opacity(DFOpacity.faint))
+            }
+        }
         .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(DFPalette.success.opacity(0.18), lineWidth: DFMetrics.hairline)
+            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                .strokeBorder(DFPalette.success.opacity(0.24), lineWidth: 0.75)
         }
     }
 

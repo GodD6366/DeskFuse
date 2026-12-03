@@ -118,8 +118,8 @@ struct WorkflowAutoRunCard: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(DFType.icon(.micro, weight: .bold))
-                    .frame(width: 18, height: 18)
-                    .contentShape(Rectangle())
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("移除 \(Self.appName(bundleID))")

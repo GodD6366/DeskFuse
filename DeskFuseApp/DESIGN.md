@@ -41,8 +41,12 @@ not a browser or WebView wrapper, and it does not revive the old v2-native pages
 - Workflows: list plus step pipeline and run panel; auto rules use a
   trigger → conditions → actions strip. Empty libraries use one full-width
   empty state, not two competing ones.
-- Devices: list plus detail, pairing, connection state, capability cards,
-  transfer activity, reconnect/restore options, and local unpair.
+- Devices: liquid-glass arch topology stage (upper-center local hub with cubic
+  Bezier arch curves to lower-wing peer cards, adaptive pagination at >4 peers
+  so >6 devices remain reachable without crowding, and an integrated focus footer
+  bar), equal-height route & LAN-update/pairing columns (reachable routes with
+  compact unreachable strip, dedicated full-width update action row), and local
+  unpair behind a native confirmation.
 - Settings: 通用、剪贴板、快捷键、文件、权限、关于与更新、高级. Long paths wrap
   below their label in monospaced text instead of stretching a value row.
 

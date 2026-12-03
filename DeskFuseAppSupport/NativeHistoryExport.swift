@@ -2,7 +2,6 @@ import AppKit
 import DeskFuseCore
 import Darwin
 import Foundation
-import QuickLookUI
 
 public enum NativeHistoryExportFormat: String, CaseIterable, Sendable {
     case plainText
@@ -198,139 +197,6 @@ public actor NativeHistoryExportStaging {
     }
 }
 
-/// Retained by the export model. Quick Look keeps an unretained data source and
-/// delegate, so this controller must outlive the shared preview panel's content.
-@MainActor
-public final class NativeHistoryQuickLookController: NSObject, @MainActor QLPreviewPanelDataSource, @MainActor QLPreviewPanelDelegate {
-    private let staging: NativeHistoryExportStaging
-    private var artifact: NativeHistoryExportArtifact?
-    private weak var panel: QLPreviewPanel?
-    private var observingPanel = false
-    private var generation = 0
-
-    public init(staging: NativeHistoryExportStaging) {
-        self.staging = staging
-        super.init()
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(appWillTerminate),
-            name: NSApplication.willTerminateNotification,
-            object: nil
-        )
-    }
-
-    public func present(_ artifact: NativeHistoryExportArtifact) {
-        guard let panel = QLPreviewPanel.shared() else {
-            Task { await staging.remove(artifact.token) }
-            return
-        }
-        generation += 1
-        let previous = self.artifact
-        self.artifact = artifact
-        self.panel = panel
-        panel.dataSource = self
-        panel.delegate = self
-        panel.currentPreviewItemIndex = 0
-        panel.reloadData()
-        if panel.isVisible { panel.refreshCurrentPreviewItem() }
-        panel.makeKeyAndOrderFront(nil)
-        if !observingPanel {
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(panelDidResignKey(_:)),
-                name: NSWindow.didResignKeyNotification,
-                object: panel
-            )
-            observingPanel = true
-        }
-        if let previous, previous.token != artifact.token {
-            Task { await staging.remove(previous.token) }
-        }
-    }
-
-    public func dismiss() {
-        guard QLPreviewPanel.sharedPreviewPanelExists(),
-              let panel = QLPreviewPanel.shared() else {
-            discardArtifact()
-            return
-        }
-        if (panel.dataSource as AnyObject?) === self {
-            panel.orderOut(nil)
-            detach(from: panel)
-        } else {
-            discardArtifact()
-        }
-    }
-
-    public func numberOfPreviewItems(in panel: QLPreviewPanel) -> Int {
-        artifact == nil ? 0 : 1
-    }
-
-    public func previewPanel(
-        _ panel: QLPreviewPanel,
-        previewItemAt index: Int
-    ) -> (any QLPreviewItem)? {
-        guard index == 0, let artifact else { return nil }
-        return NativeHistoryPreviewItem(url: artifact.url, title: artifact.title)
-    }
-
-    public func previewPanel(_ panel: QLPreviewPanel, handle event: NSEvent) -> Bool {
-        guard event.type == .keyDown,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-              event.keyCode == 49 || event.keyCode == 53 else {
-            return false
-        }
-        dismiss()
-        return true
-    }
-
-    public func windowWillClose(_ notification: Notification) {
-        guard let panel = notification.object as? QLPreviewPanel,
-              (panel.dataSource as AnyObject?) === self else { return }
-        detach(from: panel)
-    }
-
-    @objc private func panelDidResignKey(_ notification: Notification) {
-        guard let panel = notification.object as? QLPreviewPanel,
-              (panel.dataSource as AnyObject?) === self else { return }
-        let generation = generation
-        Task { [weak self, weak panel] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard let self, let panel, !panel.isVisible,
-                  self.generation == generation else { return }
-            self.detach(from: panel)
-        }
-    }
-
-    @objc private func appWillTerminate() {
-        guard let artifact else { return }
-        try? FileManager.default.removeItem(at: artifact.url.deletingLastPathComponent())
-        self.artifact = nil
-        Task { await staging.remove(artifact.token) }
-    }
-
-    private func detach(from panel: QLPreviewPanel) {
-        panel.dataSource = nil
-        panel.delegate = nil
-        if observingPanel {
-            NotificationCenter.default.removeObserver(
-                self,
-                name: NSWindow.didResignKeyNotification,
-                object: panel
-            )
-            observingPanel = false
-        }
-        if self.panel === panel { self.panel = nil }
-        discardArtifact()
-    }
-
-    private func discardArtifact() {
-        guard let artifact else { return }
-        self.artifact = nil
-        Task { await staging.remove(artifact.token) }
-    }
-}
-
 /// Lazily materializes one fixed history id for every representation registered
 /// on its item provider. No pasteboard is read or written. Bytes stay bounded by
 /// MaterializedClipboard and are dropped after the provider finishes serving the
@@ -446,15 +312,5 @@ private final class HistoryDragCompletion: @unchecked Sendable {
 
     init(_ call: @escaping (Data?, (any Error)?) -> Void) {
         self.call = call
-    }
-}
-
-private final class NativeHistoryPreviewItem: NSObject, QLPreviewItem {
-    let previewItemURL: URL?
-    let previewItemTitle: String?
-
-    init(url: URL, title: String) {
-        previewItemURL = url
-        previewItemTitle = title
     }
 }

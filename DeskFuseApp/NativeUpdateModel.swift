@@ -755,6 +755,6 @@ final class NativeUpdateModel: ObservableObject {
         phase = .launchingHelper
         // Never call terminate from inside this MainActor job: its nested shouldTerminate run loop cannot
         // drain the serial main queue, so the terminateLater reply Task never runs (deadlock seen on 381).
-        NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
+        MainRunLoopTerminationScheduler.scheduleDefaultTerminate()
     }
 }
