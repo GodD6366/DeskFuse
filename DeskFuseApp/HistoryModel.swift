@@ -49,6 +49,7 @@ final class AppRuntime: ObservableObject {
     private var preferencesWriter: Task<Void, Never>?
     private var preferencesDirty = false
     var onLocalClipboardChange: (@MainActor (ObservedClipboard) -> Void)?
+    var onPairingRequest: (@MainActor () -> Void)?
     private var observedClipboardGeneration: Int?
     private var localClipboardRetryTask: Task<Void, Never>?
     private var localClipboardRetryAttempt = 0
@@ -100,7 +101,7 @@ final class AppRuntime: ObservableObject {
     private var diagnosticError: String? {
         didSet { DFLog.change("runtime", "diagnosticError", from: oldValue, to: diagnosticError, level: .error) }
     }
-    private(set) var devices: DevicesModel?
+    @Published private(set) var devices: DevicesModel?
     private(set) var workflows: NativeWorkflowSession?
     private var localWorkflowFingerprint: String?
     private var workflowOpening = false
@@ -259,6 +260,9 @@ final class AppRuntime: ObservableObject {
         let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral, runtime: self)
         model.onInputActivityChanged = { [weak keepAwake] controlling, controlled in
             keepAwake?.updateInput(isControlling: controlling, isBeingControlled: controlled)
+        }
+        model.onPairingRequestPresented = { [weak self] in
+            self?.onPairingRequest?()
         }
         devices = model
         DeskFuseSupport.devices = model

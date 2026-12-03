@@ -648,6 +648,15 @@ public final class NativeMainNode {
                 }
                 let opened = (bindHost == nil && port > 0) ? nw_listener_create_with_port(String(port), parameters) : nw_listener_create(parameters)
                 guard let listener = opened else { throw IdentityError.invalidSessionParameters }
+                if bindHost == nil && !optional,
+                   let descriptor = NativeDiscovery.rawAdvertiseDescriptor(
+                       identity: identity.deviceID,
+                       name: Host.current().localizedName ?? "Mac",
+                       purpose: .main,
+                       intendedPeer: trust.deviceID
+                   ) {
+                    nw_listener_set_advertise_descriptor(listener, descriptor)
+                }
                 quicListener = listener; nw_listener_set_queue(listener, quicQueue)
                 let admission = admission
                 nw_listener_set_new_connection_group_handler(listener) { @Sendable [weak self, admission] group in
