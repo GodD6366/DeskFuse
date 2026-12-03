@@ -1048,7 +1048,13 @@ extension DevicesModel {
                         endInputControl(); return
                     }
                     try source.move(dx: dx, dy: dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
-                case let .semantic(event): try source.send(event)
+                case let .semantic(event):
+                    var profile: MouseProfile?
+                    if case .press(.button) = event, mouseProfilesModel.mappingEnabled,
+                       let selected = mouseProfilesModel.selected, session.mouseProfiles?.isAcknowledged(selected) == true {
+                        profile = selected
+                    }
+                    try source.sendCaptured(event, profile: profile)
                 }
             }
         } catch {

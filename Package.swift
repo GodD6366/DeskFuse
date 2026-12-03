@@ -63,6 +63,7 @@ let package = Package(
         .executableTarget(name: "DeskFuseMigrationTool", dependencies: ["DeskFuseCore"], path: "DeskFuseMigrationTool"),
         .executableTarget(name: "DeskFuseHIDRecoveryHelper", dependencies: ["DeskFuseCore"], path: "DeskFuseHIDRecoveryHelper"),
         .executableTarget(name: "DeskFuseUpdateHelper", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "DeskFuseUpdateHelper"),
+        .testTarget(name: "DeskFuseAppTests", dependencies: ["DeskFuseApp", "DeskFuseAppSupport", "DeskFuseCore"], path: "Tests/DeskFuseAppTests"),
         .testTarget(name: "DeskFuseCoreTests", dependencies: ["DeskFuseCore"], path: "Tests/DeskFuseCoreTests"),
         .testTarget(name: "DeskFuseAppSupportTests", dependencies: ["DeskFuseCore", "DeskFuseAppSupport", "DeskFuseOCR", "DeskFuseOCRWorker"], path: "Tests/DeskFuseAppSupportTests"),
     ],

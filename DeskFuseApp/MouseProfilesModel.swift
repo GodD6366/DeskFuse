@@ -22,6 +22,7 @@ final class MouseProfilesModel: ObservableObject {
     @Published var selection: UUID? { didSet { updateAcknowledgement() } }
     private let store: MouseProfileStore
     private weak var connection: MouseProfileConnection?
+    private var connections: [ObjectIdentifier: MouseProfileConnection] = [:]
     private var closed = false
     private var generation: UInt64 = 0
     private let standardMapper = StandardMouseMapper()
@@ -84,12 +85,10 @@ final class MouseProfilesModel: ObservableObject {
         do {
             let values = try await store.load()
             guard !closed, generation == epoch else { return }
-            profiles = values
+            apply(values)
             loaded = true
-            if !profiles.contains(where: { $0.id == selection }) { selection = profiles.first?.id }
-            error = nil
+            if let selected { publish(selected) }
             updateAcknowledgement()
-            if standardEnabled { updateStandardMapping() }
         } catch { report(error) }
     }
 
@@ -109,10 +108,8 @@ final class MouseProfilesModel: ObservableObject {
         } else {
             global = MouseControlMapping.setting(controlID, to: action, in: previous?.global ?? [])
         }
-        if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: global,
-                      applications: applications), let profile = selected, canPublish {
-            publish(profile)
-        }
+        await save(previous: previous, name: previous?.name ?? "鼠标按键", global: global,
+                   applications: applications)
     }
 
     func addApplication(_ bundleID: String) async {
@@ -122,10 +119,8 @@ final class MouseProfilesModel: ObservableObject {
         var applications = previous?.applications ?? []
         guard !applications.contains(where: { $0.bundleID == trimmed }) else { return }
         applications.append(MouseApplicationMapping(bundleID: trimmed, controls: []))
-        if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
-                      applications: applications), let profile = selected, canPublish {
-            publish(profile)
-        }
+        await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
+                   applications: applications)
     }
 
     func removeApplication(_ bundleID: String) async {
@@ -134,10 +129,8 @@ final class MouseProfilesModel: ObservableObject {
         let beforeCount = applications.count
         applications.removeAll { $0.bundleID == bundleID }
         guard applications.count != beforeCount else { return }
-        if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
-                      applications: applications), let profile = selected, canPublish {
-            publish(profile)
-        }
+        await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
+                   applications: applications)
     }
 
     func resetScope(bundleID: String?) async {
@@ -147,16 +140,12 @@ final class MouseProfilesModel: ObservableObject {
             guard let index = applications.firstIndex(where: { $0.bundleID == bundleID }),
                   !applications[index].controls.isEmpty else { return }
             applications[index] = MouseApplicationMapping(bundleID: bundleID, controls: [])
-            if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
-                          applications: applications), let profile = selected, canPublish {
-                publish(profile)
-            }
+            await save(previous: previous, name: previous?.name ?? "鼠标按键", global: previous?.global ?? [],
+                   applications: applications)
         } else {
             guard !(previous?.global.isEmpty ?? true) else { return }
-            if await save(previous: previous, name: previous?.name ?? "鼠标按键", global: [],
-                          applications: previous?.applications ?? []), let profile = selected, canPublish {
-                publish(profile)
-            }
+            await save(previous: previous, name: previous?.name ?? "鼠标按键", global: [],
+                   applications: previous?.applications ?? [])
         }
     }
 
@@ -169,39 +158,14 @@ final class MouseProfilesModel: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            let version = previous?.version ?? 0
-            guard version < UInt64.max - 1 else { throw MouseProfileError.versionConflict }
-            let profile = try MouseProfile(id: previous?.id ?? UUID(), version: version + 1,
-                                           name: name, global: global, applications: applications)
-            try await store.upsert(profile, replacingVersion: previous?.version)
-            let values = try await store.load()
+            let values = try await store.edit(previous: previous, name: name, global: global, applications: applications)
             guard !closed else { return false }
-            profiles = values; selection = profile.id; error = nil
-            if standardEnabled { updateStandardMapping() }
-            status = "已保存到本机，尚未发布到对端"
+            apply(values)
+            if let selected { publish(selected) }
             return true
         } catch { report(error); return false }
     }
 
-    @discardableResult
-    func remove(_ profile: MouseProfile) async -> Bool {
-        guard !closed, !busy, loaded else { return false }
-        busy = true
-        defer { busy = false }
-        do {
-            try await store.remove(profile.id, replacingVersion: profile.version)
-            let values = try await store.load()
-            guard !closed else { return false }
-            profiles = values
-            if selection == profile.id { selection = profiles.first?.id }
-            if standardEnabled { updateStandardMapping() }
-            error = nil; status = "已删除本机配置；已发送的声明由当前会话按版本保留"
-            return true
-        } catch { report(error); return false }
-    }
-
-    /// Import creates a fresh local identity/version. Peer Acks, permissions and
-    /// hardware enablement cannot be imported with a declarative profile.
     @discardableResult
     func importProfile(_ data: Data) async -> Bool {
         guard data.count <= MouseProfileWireMessage.maximumBodyBytes else {
@@ -210,7 +174,7 @@ final class MouseProfilesModel: ObservableObject {
         do {
             let value = try JSONDecoder().decode(MouseProfile.self, from: data)
             try value.validate()
-            return await save(previous: nil, name: value.name, global: value.global, applications: value.applications)
+            return await save(previous: selected, name: value.name, global: value.global, applications: value.applications)
         } catch { report(error); return false }
     }
 
@@ -222,25 +186,60 @@ final class MouseProfilesModel: ObservableObject {
         return data
     }
 
+    private func apply(_ values: [MouseProfile]) {
+        let active = MouseProfileStore.active(in: values)
+        if let selected {
+            guard let active, (active.version, active.id.uuidString) >= (selected.version, selected.id.uuidString) else { return }
+        }
+        profiles = values
+        selection = active?.id
+        error = nil
+        if standardEnabled { updateStandardMapping() }
+    }
+
+    func register(_ peer: MouseProfileConnection) {
+        connections[ObjectIdentifier(peer)] = peer
+        peer.onChanged = { [weak self] in self?.updateAcknowledgement() }
+        peer.onProfile = { [weak self] profile in
+            Task { await self?.receive(profile) }
+        }
+        if let selected { announce(selected, to: peer) }
+    }
+
+    func unregister(_ peer: MouseProfileConnection) {
+        connections.removeValue(forKey: ObjectIdentifier(peer))
+    }
+
+    private func receive(_ profile: MouseProfile) async {
+        guard !closed else { return }
+        do {
+            let values = try await store.accept(profile)
+            guard !closed, let active = MouseProfileStore.active(in: values),
+                  selected != active else { return }
+            apply(values)
+            publish(active)
+        } catch { report(error) }
+    }
+
     func attach(_ connection: MouseProfileConnection?) {
         self.connection = connection
-        connection?.onChanged = { [weak self] in self?.updateAcknowledgement() }
         updateAcknowledgement()
     }
 
+    private func announce(_ profile: MouseProfile, to peer: MouseProfileConnection) {
+        guard !peer.isStopped, !peer.isAcknowledged(profile) else { return }
+        do { try peer.announce(profile) } catch { report(error) }
+    }
+
     func publish(_ profile: MouseProfile) {
-        guard !closed, !busy, let connection, !connection.isStopped else { return }
-        do {
-            guard profiles.contains(profile) else { throw MouseProfileError.versionConflict }
-            try connection.announce(profile)
-            error = nil
-            status = connection.isAcknowledged(profile) ? "对端已确认当前版本" : "已排队发送，等待对端确认"
-        } catch { report(error) }
+        guard !closed, selected == profile else { return }
+        for peer in connections.values { announce(profile, to: peer) }
+        updateAcknowledgement()
     }
 
     func close() async {
         guard !closed else { return }
-        closed = true; generation &+= 1; connection = nil
+        closed = true; generation &+= 1; connection = nil; connections.removeAll()
         environmentMonitor?.cancel()
         environmentMonitor = nil
         standardMapper.close()
