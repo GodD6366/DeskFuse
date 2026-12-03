@@ -59,6 +59,25 @@ public struct HIDPPDivertEndpointRecord: Codable, Sendable, Equatable {
         }
         return String(String(sanitized).prefix(96))
     }
+
+    /// Exact endpoint match shared by in-process recovery and the standalone
+    /// recovery helper. Prefers hardware serial when present, then IORegistry
+    /// entry ID, then vendor/product/location.
+    public func matches(_ identity: HIDPPHIDEndpointIdentity) -> Bool {
+        if let serial = serialNumber, !serial.isEmpty {
+            return identity.serialNumber == serial
+                && identity.vendorID == vendorID
+                && identity.productID == productID
+        }
+        if let registry = registryID,
+           let endpointRegistry = identity.registryID
+        {
+            return registry == endpointRegistry
+        }
+        return identity.vendorID == vendorID
+            && identity.productID == productID
+            && identity.locationID == locationID
+    }
 }
 
 public struct HIDPPDivertReportingRecord: Codable, Sendable, Equatable {
@@ -568,18 +587,7 @@ public struct HIDPPDivertStateStore: Sendable {
     /// written but before the lease recorded its path. The scan is bounded to
     /// the newest 256 manifest files and only accepts a decoded lease ID match.
     public func findManifest(leaseID: UUID) -> URL? {
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil
-        ) else { return nil }
-        let candidates = urls
-            .filter {
-                $0.lastPathComponent.hasPrefix("manifest-")
-                    && $0.pathExtension == "json"
-            }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
-            .prefix(256)
-        for url in candidates {
+        for url in recentManifestURLs(limit: 256) {
             guard let manifest = try? read(url),
                   manifest.leaseID == leaseID
             else { continue }
@@ -588,15 +596,91 @@ public struct HIDPPDivertStateStore: Sendable {
         return nil
     }
 
+    public func receiptURL(for manifestURL: URL) -> URL {
+        manifestURL
+            .deletingPathExtension()
+            .appendingPathExtension("restore.json")
+    }
+
+    public func readReceipt(nextTo manifestURL: URL) -> HIDPPDivertRecoveryReceipt? {
+        let url = receiptURL(for: manifestURL)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? HIDPPDurableFile.decode(HIDPPDivertRecoveryReceipt.self, from: data)
+    }
+
+    public func isRestored(_ manifestURL: URL) -> Bool {
+        readReceipt(nextTo: manifestURL)?.restored == true
+    }
+
+    public func unrecoveredManifests(
+        matching endpoint: HIDPPHIDEndpointIdentity,
+        deviceIndex: HIDPPDeviceIndex,
+        limit: Int = 256
+    ) -> [HIDPPDivertUnrecoveredManifest] {
+        var matched: [HIDPPDivertUnrecoveredManifest] = []
+        for url in recentManifestURLs(limit: limit) {
+            guard !isRestored(url) else { continue }
+            guard let manifest = try? read(url),
+                  manifest.deviceIndex == deviceIndex.rawValue,
+                  manifest.endpoint.matches(endpoint)
+            else { continue }
+            matched.append(HIDPPDivertUnrecoveredManifest(url: url, manifest: manifest))
+        }
+        return matched
+    }
+
     public func writeReceipt(
         _ receipt: HIDPPDivertRecoveryReceipt,
         nextTo manifestURL: URL
     ) throws -> URL {
-        let url = manifestURL
-            .deletingPathExtension()
-            .appendingPathExtension("restore.json")
+        let url = receiptURL(for: manifestURL)
         try HIDPPDurableFile.writeJSON(receipt, to: url)
         return url
+    }
+
+    private func recentManifestURLs(limit: Int) -> [URL] {
+        guard limit > 0,
+              let urls = try? FileManager.default.contentsOfDirectory(
+                  at: directory,
+                  includingPropertiesForKeys: nil
+              )
+        else { return [] }
+        return Array(
+            urls
+                .filter {
+                    let name = $0.lastPathComponent
+                    return name.hasPrefix("manifest-")
+                        && name.hasSuffix(".json")
+                        && !name.hasSuffix(".restore.json")
+                }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                .prefix(limit)
+        )
+    }
+}
+
+public struct HIDPPDivertUnrecoveredManifest: Sendable, Equatable {
+    public let url: URL
+    public let manifest: HIDPPDivertRecoveryManifest
+
+    public init(url: URL, manifest: HIDPPDivertRecoveryManifest) {
+        self.url = url
+        self.manifest = manifest
+    }
+}
+
+public enum HIDPPDivertStaleRecoveryResult: Sendable, Equatable {
+    case nonePending
+    case recovered([HIDPPDivertRecoveryReceipt])
+    case heldByLiveLease(ownerPID: Int32)
+    case conflict(manifestPath: String, receipt: HIDPPDivertRecoveryReceipt)
+    case notVerifiable(manifestPath: String, receipt: HIDPPDivertRecoveryReceipt)
+
+    public var isClearForArming: Bool {
+        switch self {
+        case .nonePending, .recovered: true
+        case .heldByLiveLease, .conflict, .notVerifiable: false
+        }
     }
 }
 
@@ -730,5 +814,89 @@ public struct HIDPPDivertRecovery: Sendable {
             manifestPath: manifestPath,
             results: results
         )
+    }
+
+    /// Recovers only unrecovered manifests written by DeskFuse for this exact
+    /// endpoint and device index. Third-party diverts (no matching manifest,
+    /// or non-divert flags / remap modified outside the manifest) are never
+    /// cleared.
+    public func recoverUnrecoveredManifests(
+        endpoint: HIDPPHIDEndpointIdentity,
+        deviceIndex: HIDPPDeviceIndex,
+        feature: HIDPPReprogControlsFeature,
+        stateStore: HIDPPDivertStateStore,
+        leaseStore: HIDPPDivertLeaseStore? = nil,
+        beforeWrite: @Sendable () async throws -> Void = {}
+    ) async throws -> HIDPPDivertStaleRecoveryResult {
+        let endpointRecord = HIDPPDivertEndpointRecord(identity: endpoint)
+        if let leaseStore,
+           let lease = try? leaseStore.load(for: endpointRecord),
+           lease.ownerPID != getpid(),
+           Self.processIsAlive(lease.ownerPID)
+        {
+            return .heldByLiveLease(ownerPID: lease.ownerPID)
+        }
+
+        let pending = stateStore.unrecoveredManifests(
+            matching: endpoint,
+            deviceIndex: deviceIndex
+        )
+        guard !pending.isEmpty else { return .nonePending }
+
+        var receipts: [HIDPPDivertRecoveryReceipt] = []
+        var verifiedClear: [HIDPPControlID: HIDPPDivertReportingRecord] = [:]
+
+        for entry in pending {
+            let canReuseVerifiedClear = entry.manifest.controls.allSatisfy { record in
+                guard let known = verifiedClear[record.controlID] else { return false }
+                let expectedNonDivert = record.originalReporting.flags.intersection(.nonDivertState)
+                let knownNonDivert = known.flags.intersection(.nonDivertState)
+                return knownNonDivert == expectedNonDivert
+                    && known.remapControlID == record.originalReporting.remapControlID
+            }
+
+            let receipt: HIDPPDivertRecoveryReceipt
+            if canReuseVerifiedClear {
+                receipt = HIDPPDivertRecoveryReceipt(
+                    manifestPath: entry.url.path,
+                    results: entry.manifest.controls.reversed().map {
+                        HIDPPDivertRecoveryControlResult(
+                            controlID: $0.controlID,
+                            outcome: .alreadyClear
+                        )
+                    }
+                )
+            } else {
+                receipt = try await recover(
+                    manifest: entry.manifest,
+                    manifestPath: entry.url.path,
+                    feature: feature,
+                    beforeWrite: beforeWrite
+                )
+            }
+
+            _ = try? stateStore.writeReceipt(receipt, nextTo: entry.url)
+
+            if receipt.restored {
+                receipts.append(receipt)
+                for record in entry.manifest.controls {
+                    verifiedClear[record.controlID] = record.originalReporting
+                }
+                continue
+            }
+
+            if receipt.results.contains(where: { $0.outcome == .conflict }) {
+                return .conflict(manifestPath: entry.url.path, receipt: receipt)
+            }
+            return .notVerifiable(manifestPath: entry.url.path, receipt: receipt)
+        }
+
+        return .recovered(receipts)
+    }
+
+    private static func processIsAlive(_ pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        if Darwin.kill(pid, 0) == 0 { return true }
+        return errno == EPERM
     }
 }

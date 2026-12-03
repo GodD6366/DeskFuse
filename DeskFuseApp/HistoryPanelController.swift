@@ -823,11 +823,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                     .map { String(decoding: $0, as: UTF8.self) }
                     ?? model.rows.first(where: { $0.id == id })?.preview
                     ?? ""
-                runtime.supersedeClipboardForExplicitWrite()
-                runtime.board.prepareLocalContents()
-                guard runtime.board.setString(text, forType: .string) else {
-                    throw ClipboardError.publicationFailed
-                }
+                try await runtime.copyPlainText(text, historyID: id)
             } else {
                 do {
                     try await runtime.copy(id, admitted: { [weak self] in self?.isActionAdmitted(token) == true })

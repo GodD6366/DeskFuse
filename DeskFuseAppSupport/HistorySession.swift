@@ -84,6 +84,7 @@ public actor HistorySession {
         return try await store.kindCounts()
     }
     public func remove(_ id: UUID) async throws { try requireOpen(); try await store.remove(id) }
+    public func markUsed(_ id: UUID) async throws { try requireOpen(); try await store.markUsed(id) }
     public func setTitle(_ id: UUID, title: String?) async throws { try requireOpen(); try await store.setTitle(id, title: title) }
     public func lists() async throws -> [HistoryList] { try requireOpen(); return try await store.lists() }
     public func list(_ id: String) async throws -> HistoryListContents { try requireOpen(); return try await store.list(id) }

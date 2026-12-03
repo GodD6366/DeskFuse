@@ -615,6 +615,19 @@ public actor ClipboardHistoryStore {
         }
     }
 
+    /// Moves an existing history entry to the head of the recency queue when
+    /// the user re-pastes or re-copies it. Guarantees strictly greater
+    /// `last_used` than every other entry even within the same millisecond.
+    public func markUsed(_ id: UUID) throws {
+        try requireHistory(id)
+        let now = try instant().wallMilliseconds
+        try db.transaction {
+            let currentMax = try db.scalar("SELECT COALESCE(MAX(last_used), 0) FROM history")
+            let updated = max(now, currentMax + 1)
+            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(updated), .text(id.uuidString)])
+        }
+    }
+
     /// Titles are user metadata, not content: changing one never mutates an
     /// Offer, Blob, content hash or the original text index.
     public func setTitle(_ id: UUID, title: String?) throws {

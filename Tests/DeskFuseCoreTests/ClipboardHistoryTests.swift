@@ -546,4 +546,37 @@ struct ClipboardHistoryTests {
         #expect(try await store.searchCount(kind: .image) == 1)
         try await store.close()
     }
+
+    @Test func markUsedMovesRepastedEntryToQueueHeadEvenWithoutClockAdvance() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try ClipboardHistoryStore(directory: f.directory, clock: { f.clock.now() })
+        let list = try await store.createList(name: "置顶清单")
+
+        let snapA = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("entry A".utf8)])
+        let idA = try await store.store(prepared(snapA))
+        f.clock.advance(10)
+        let snapB = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("entry B".utf8)])
+        let idB = try await store.store(prepared(snapB))
+        f.clock.advance(10)
+        let snapC = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("entry C".utf8)])
+        let idC = try await store.store(prepared(snapC))
+
+        try await store.addListMember(idA, to: list.id)
+        try await store.addListMember(idB, to: list.id)
+
+        #expect(try await store.search("").map(\.id) == [idC, idB, idA])
+
+        // Re-paste oldest entry A without advancing wall clock: must still become index 0.
+        try await store.markUsed(idA)
+        #expect(try await store.search("").map(\.id) == [idA, idC, idB])
+
+        // Re-paste middle entry B immediately afterwards: B moves to head, ahead of A.
+        try await store.markUsed(idB)
+        #expect(try await store.search("").map(\.id) == [idB, idA, idC])
+
+        // Custom list preserves explicit member position order.
+        #expect(try await store.search("", listID: list.id).map(\.id) == [idA, idB])
+        try await store.close()
+    }
 }

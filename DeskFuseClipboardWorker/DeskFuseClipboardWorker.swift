@@ -212,7 +212,15 @@ private struct DeskFuseClipboardWorker {
         var strippedTemporaryFiles = false
         if request.mode == .history {
             do {
-                if let png = try ClipboardCaptureWire.feishuImage(sourceAppID: request.sourceAppID, items: items, maximum: request.maximumBytes) {
+                let resolvedFileURLs = types.isDisjoint(with: ClipboardCaptureWire.fileTypes)
+                    ? []
+                    : ((try? fileURLs(on: board)) ?? [])
+                if let png = try ClipboardCaptureWire.feishuImage(
+                    sourceAppID: request.sourceAppID,
+                    items: items,
+                    fileURLs: resolvedFileURLs,
+                    maximum: request.maximumBytes
+                ) {
                     let name = "payload-0.bin"
                     try writePayload(png, name: name, directory: request.temporaryDirectory)
                     guard board.changeCount == generation else { throw Failure(code: .changedDuringRead) }
