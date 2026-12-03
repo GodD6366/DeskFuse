@@ -28,6 +28,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private let historyPanelHotKey = NativeHistoryPanelHotKey.shared
     private var runtime: AppRuntime!
     private var selfChecking = false
+    private var terminateSignal: DispatchSourceSignal?
     private let autoMigration = AutoMigrationBannerState()
     private let legacyCleanup = LegacyCleanupModel()
     private var autoMigrationTask: Task<Void, Never>?
@@ -64,6 +65,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         DeskFuseSupport.runtime = runtime
         configureUpdateSafety()
         if !selfChecking {
+            signal(SIGTERM, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            terminateSignal = source
+            source.resume()
             observeSystemEvents()
             startupMigrationCheckInProgress = true
             legacyCleanup.context = { [weak self] in

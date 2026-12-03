@@ -146,6 +146,16 @@ def prepare_lan_release_descriptor(temp_dir: Path) -> dict[str, object]:
     }
 
 
+def default_zip_name(short_version: str, bundle_version: str, arch_label: str) -> str:
+    return f"DeskFuse-{short_version}-build{bundle_version}-{arch_label}.zip"
+
+
+def default_zip_path(short_version: str, bundle_version: str, arch_label: str, root: Path = ROOT) -> Path:
+    return root / "dist" / f"{short_version}-build{bundle_version}" / default_zip_name(
+        short_version, bundle_version, arch_label
+    )
+
+
 def strip_executable(executable: Path, dsym_dir: Path | None) -> None:
     """Archive debug info as a dSYM (crash symbolication), then drop debug/local symbols (~40 MiB per app)."""
     if dsym_dir is not None:
@@ -1043,8 +1053,7 @@ def main() -> None:
     if not args.no_zip and (args.zip or is_lan or is_production or args.zip_output is not None):
         t_zip_start = time.monotonic()
         arch_label = args.arch or ("arm64" if os.uname().machine == "arm64" else os.uname().machine)
-        zip_name = f"DeskFuse-{short_version}-{arch_label}.zip"
-        zip_path = (args.zip_output or ROOT / "dist" / f"{short_version}-build{bundle_version}" / zip_name).resolve()
+        zip_path = (args.zip_output or default_zip_path(short_version, bundle_version, arch_label)).resolve()
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".deskfuse-zip-", dir=zip_path.parent) as temporary:
             zip_tmp = Path(temporary) / zip_path.name

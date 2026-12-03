@@ -11,7 +11,8 @@ import Testing
         let up = try event(profile, phase: .up)
         let control = InputControl.key(page: 7, usage: 224)
         let arrow = InputControl.key(page: 7, usage: 82)
-        #expect(try execution.next(down) == [.semantic(.press(control)), .semantic(.press(arrow)),
+        let systemBinding: [String: Any] = ["32": ["enabled": true, "value": ["type": "standard", "parameters": [65535, 126, 8650752]]]]
+        #expect(try execution.next(down, hotKeys: systemBinding) == [.semantic(.press(control)), .semantic(.press(arrow)),
                                              .semantic(.release(arrow)), .semantic(.release(control))])
         #expect(try execution.next(down) == nil)
         #expect(try execution.next(up) == nil)

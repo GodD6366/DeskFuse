@@ -121,6 +121,16 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
             self.assertEqual(self.mod.resolve_dev_bundle_versions(), ("0.9.2", "484"))
             self.assertEqual(self.mod.resolve_dev_bundle_versions("1.2.3", "999"), ("1.2.3", "999"))
 
+    def test_default_zip_name_and_path_include_build_number(self):
+        self.assertEqual(
+            self.mod.default_zip_name("0.9.2", "485", "arm64"),
+            "DeskFuse-0.9.2-build485-arm64.zip",
+        )
+        self.assertEqual(
+            self.mod.default_zip_path("0.9.2", "485", "arm64", root=Path("/tmp/df")),
+            Path("/tmp/df/dist/0.9.2-build485/DeskFuse-0.9.2-build485-arm64.zip"),
+        )
+
     def test_help_advertises_auto_flag(self):
         result = subprocess.run(
             ["python3", str(SCRIPT_PATH), "--help"],

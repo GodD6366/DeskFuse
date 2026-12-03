@@ -368,7 +368,12 @@ final class MouseHardwareModel: ObservableObject {
             continuation.finish()
             mxIntentContinuation = nil
             guard !(error is CancellationError) else { return }
-            mxRemapError = "实体键改键未能启用：\(String(describing: error).prefix(256))"
+            if case let HIDPPDivertSessionError.alreadyDiverted(control) = error {
+                let button = control.rawValue == 0xC4 ? "滚轮模式切换键" : "手势键"
+                mxRemapError = "\(button)已处于接管状态。请退出其他鼠标改键软件，再把鼠标关机后重新打开。DeskFuse 会自动重试。"
+            } else {
+                mxRemapError = "实体键改键未能启用：\(String(describing: error).prefix(256))"
+            }
             mxRetryAt = .now.advanced(by: .seconds(15))
         }
     }

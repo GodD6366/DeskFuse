@@ -4,7 +4,7 @@
 #   scripts/build.sh          开发版：只构建 artifacts/v2-native/DeskFuse Native Dev.app，不安装、不启动。
 #   scripts/build.sh --lan    局域网内部版：build_number 自动递增 → 签名 → 停掉正在运行的
 #                             /Applications/DeskFuse.app → 原子替换 → 重新启动，
-#                             并在 dist/<版本>-build<号>/ 产出可分发 zip（加 --no-zip 跳过）。
+#                             并在 dist/<版本>-build<号>/ 产出 DeskFuse-<版本>-build<号>-<架构>.zip（加 --no-zip 跳过）。
 #
 # 其余参数原样传给 interop/build-native-dev-app.py，例如：
 #   scripts/build.sh --lan --no-zip

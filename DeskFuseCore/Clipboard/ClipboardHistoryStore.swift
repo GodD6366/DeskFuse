@@ -387,10 +387,9 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
-                       favoritesOnly: Bool = false, listID: String? = nil,
-                       kind: HistoryKind? = nil) throws -> [HistoryEntry] {
-        guard query.utf8.count <= 4096, (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
+    private func searchFilter(_ query: String, favoritesOnly: Bool, listID: String?,
+                              kind: HistoryKind?) throws -> (join: String, whereClause: String, arguments: [SQLiteValue]) {
+        guard query.utf8.count <= 4096 else { throw HistoryError.invalidData }
         var predicates: [String] = []
         var arguments: [SQLiteValue] = []
         if favoritesOnly { predicates.append("h.favorite=1") }
@@ -414,6 +413,23 @@ public actor ClipboardHistoryStore {
             }
         }
         let filter = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
+        return (membershipJoin, filter, arguments)
+    }
+
+    public func searchCount(_ query: String = "", favoritesOnly: Bool = false,
+                            listID: String? = nil, kind: HistoryKind? = nil) throws -> Int {
+        let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
+        return Int(try db.scalar("SELECT COUNT(*) FROM history h\(clause.join)\(clause.whereClause)", clause.arguments))
+    }
+
+    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
+                       favoritesOnly: Bool = false, listID: String? = nil,
+                       kind: HistoryKind? = nil) throws -> [HistoryEntry] {
+        guard (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
+        let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
+        let membershipJoin = clause.join
+        let filter = clause.whereClause
+        var arguments = clause.arguments
         let order = listID == nil ? "h.last_used DESC,h.id" : "m.position,h.id"
         let position = listID == nil ? "" : ",m.position AS sort_position"
         let pageOrder = listID == nil ? "page.last_used DESC,page.id" : "page.sort_position,page.id"

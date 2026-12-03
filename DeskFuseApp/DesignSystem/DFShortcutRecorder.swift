@@ -1,7 +1,38 @@
 import AppKit
+import Carbon.HIToolbox
 import DeskFuseAppSupport
 import DeskFuseCore
 import SwiftUI
+
+@MainActor
+final class ForegroundShortcutCapture {
+    private var monitor: Any?
+    private var systemMode: UnsafeMutableRawPointer?
+
+    func start(_ keyDown: @escaping @MainActor (NSEvent) -> Void) {
+        guard monitor == nil else { return }
+        NSApp.activate()
+        NativeHistoryPanelHotKey.shared.setSuspended(true)
+        NativeHistoryPanelHotKey.shelf.setSuspended(true)
+        systemMode = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated {
+                if !event.isARepeat { keyDown(event) }
+            }
+            return nil
+        }
+    }
+
+    func stop() {
+        guard let monitor else { return }
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+        if let systemMode { PopSymbolicHotKeyMode(systemMode) }
+        systemMode = nil
+        NativeHistoryPanelHotKey.shared.setSuspended(false)
+        NativeHistoryPanelHotKey.shelf.setSuspended(false)
+    }
+}
 
 /// Rounded keycap pills matching v1's `ShortcutKeycaps` vocabulary.
 struct DFShortcutKeycaps: View {
@@ -40,7 +71,7 @@ struct DFShortcutRecorder: View {
     let onRecord: (WorkflowHotKey) -> Void
 
     @State private var recording = false
-    @State private var monitor: Any?
+    @State private var capture = ForegroundShortcutCapture()
     @State private var errorMessage: String?
     @Environment(\.colorScheme) private var scheme
 
@@ -137,16 +168,9 @@ struct DFShortcutRecorder: View {
 
     private func beginRecording() {
         stopRecording()
-        NativeHistoryPanelHotKey.shared.setSuspended(true)
-        NativeHistoryPanelHotKey.shelf.setSuspended(true)
         recording = true
         errorMessage = nil
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated {
-                handleKeyDown(event)
-            }
-            return nil
-        }
+        capture.start(handleKeyDown)
     }
 
     private func handleKeyDown(_ event: NSEvent) {
@@ -173,15 +197,8 @@ struct DFShortcutRecorder: View {
     }
 
     private func stopRecording() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-        if recording {
-            recording = false
-            NativeHistoryPanelHotKey.shared.setSuspended(false)
-            NativeHistoryPanelHotKey.shelf.setSuspended(false)
-        }
+        capture.stop()
+        recording = false
     }
 
     private static func modifiers(from flags: NSEvent.ModifierFlags) -> WorkflowHotKeyModifiers {

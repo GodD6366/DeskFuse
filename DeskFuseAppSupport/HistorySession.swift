@@ -73,6 +73,12 @@ public actor HistorySession {
         return try await store.search(query, limit: limit, offset: offset, favoritesOnly: favorites,
                                       listID: listID, kind: kind)
     }
+    public func rowCount(query: String, favorites: Bool, listID: String? = nil,
+                         kind: HistoryKind? = nil) async throws -> Int {
+        try requireOpen()
+        try Task.checkCancellation()
+        return try await store.searchCount(query, favoritesOnly: favorites, listID: listID, kind: kind)
+    }
     public func kindCounts() async throws -> HistoryKindCounts {
         try requireOpen()
         return try await store.kindCounts()

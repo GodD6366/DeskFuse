@@ -514,4 +514,36 @@ struct ClipboardHistoryTests {
         }
         try await store.close()
     }
+
+    @Test func searchCountMatchesFullFilteredTotalIndependentOfPagination() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try ClipboardHistoryStore(directory: f.directory, clock: { f.clock.now() })
+        let list = try await store.createList(name: "工作")
+
+        var ids: [UUID] = []
+        for idx in 1...5 {
+            let text = idx <= 3 ? "alpha item \(idx)" : "beta item \(idx)"
+            let snap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data(text.utf8)])
+            let id = try await store.store(prepared(snap))
+            ids.append(id)
+            f.clock.advance(10)
+        }
+        let img = try LocalClipboardSnapshot(source: historySource, bytes: ["public.png": Data([0x89, 0x50, 0x4E, 0x47])])
+        let imgID = try await store.store(prepared(img))
+        try await store.favorite(ids[0], mode: .offline)
+        try await store.favorite(imgID, mode: .offline)
+        try await store.addListMember(ids[1], to: list.id)
+        try await store.addListMember(ids[2], to: list.id)
+
+        // 分页仅取前 2 条时，searchCount 仍必须返回完整总数。
+        let firstPage = try await store.search("", limit: 2, offset: 0)
+        #expect(firstPage.count == 2)
+        #expect(try await store.searchCount() == 6)
+        #expect(try await store.searchCount("alpha") == 3)
+        #expect(try await store.searchCount(favoritesOnly: true) == 2)
+        #expect(try await store.searchCount(listID: list.id) == 2)
+        #expect(try await store.searchCount(kind: .image) == 1)
+        try await store.close()
+    }
 }
