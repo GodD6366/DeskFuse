@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.9.4] — 2026-12-03 · 自动更新目标对齐、飞书图片捕获、历史粘贴置顶与 MX 接管自愈
+
+- 自动更新元数据对齐：发布脚本 `scripts/release.py` 将 v2 应用包 zip 的 `build-info.json` 目标名修正为 `macos-arm64` / `macos-x86_64`（保留旧版 DMG 的 `aarch64-apple-darwin` / `x86_64-apple-darwin` 兼容），同时让客户端校验同时兼容两套目标名并加入跨端契约测试，彻底杜绝已安装客户端更新时报「`build-info.json` 缺少 `macos-arm64` 目标记录」。
+- 飞书复制图片修复：`LocalClipboardCapture` 与 `DeskFuseClipboardWorker` 扩展支持 `com.electron.lark.helper` 等飞书子进程与飞书缓存路径，正确解析 macOS 文件引用 URL（`file:///.file/id=...`）与 `NSFilenamesPboardType`，将飞书复制的图片直接作为真实 PNG 图片入库而非损坏的文件引用；本地文件复制同步补齐 `NSFilenamesPboardType`，改善跨应用粘贴兼容性。
+- 剪贴板历史粘贴置顶：用户主动重新粘贴或复制历史条目（含浮窗回车、点击、`⌘1~⌘9`、纯文本粘贴与主窗口复制）后，通过 `ClipboardHistoryStore.markUsed` 将该条目移动到历史队列首位，同时保持自定义清单的手动排序不变。
+- 鼠标硬件接管自愈与退出优先恢复：进程内 `HIDPPManager` 恢复/回滚 Divert 后统一落盘 `.restore.json` 回执；`AppRuntime.close()` 优先释放 MX 实体键接管并增加 `SIGTERM` 防重入保护；启动时若检测到上次更新或异常退出遗留的 DeskFuse manifest，在严格校验非 divert 状态未变且无第三方冲突后自动恢复并直接接管，无需手动点击「重试恢复」；`StandardMouseMapper` 同步补充事件监听被系统禁用时的自动恢复。
+
 ## [0.9.3] — 2026-12-03 · 剪贴板浮窗液态玻璃重做、全屏实况文本预览与 MX 滚轮/快捷键修复
 
 - 剪贴板悬浮窗视觉重做：macOS 26+ 采用原生 `NSGlassEffectView` 液态玻璃外框（macOS 14–15 平滑降级）搭配高层次感「柔雾瓷块」卡片，统一竖屏两列瀑布流、竖屏单列与横屏 Dock 三种形态的卡片排布（居中直角标题栏、左下类型图标/时间/大小/来源、右下快捷键与源软件水印），并采用跟随系统主题强调色（`controlAccentColor`）的选中框与底染。
