@@ -29,6 +29,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       pages: write
       id-token: write
     steps:
@@ -67,6 +68,24 @@ jobs:
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
+
+      # upload-pages-artifact 的最终化回执与 artifacts 列表接口存在可见性延迟：
+      # deploy-pages 在回执后立即查询曾连续返回 0 个 artifact（run 47153753036/47154416547）。
+      - name: Wait for the Pages artifact to be visible
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 24); do
+            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.name == "github-pages" and (.expired | not))] | length')
+            if [ "$count" -ge 1 ]; then
+              echo "github-pages artifact visible after $attempt attempt(s)"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "github-pages artifact never became visible" >&2
+          exit 1
 
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
