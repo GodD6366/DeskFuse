@@ -1,5 +1,15 @@
 # v2 开发状态与下一门禁
 
+## Windows 原生预览（2026-12-03）
+
+已新增 `native/windows/`：C++23 + Win32 + OpenSSL 的进程内 Windows 客户端，完成身份/TLS、
+Pairing、TCP 复用、双向剪贴板与双向键鼠协议；剪贴板为文本/PNG/HTML/RTF ≤1MiB，
+Windows 控制 Mac 使用低级 Hook，Mac 控制 Windows 使用 SendInput。已在 macOS 上用真实
+Swift 核心验证配对/主连接/剪贴板/输入线格式，未在 Windows 实机验证 WIC、剪贴板、
+SendInput、Hook、UIPI、锁屏和签名安装，也未接 QUIC、服务/Agent、mDNS、文件与音频。
+详见 [Windows 实现](WINDOWS_IMPLEMENTATION.md)。该端不改变 macOS 发布内容。
+
+
 更新：2026-11-22。macOS 一期继续补齐日常替换所需的操作闭环：原生 App、输入、剪贴板/历史、文件、音频与工作流均有生产代码入口；当前交付是供人工验收的独立开发版本，尚未公开发行或替换已安装版本。按用户最新要求，Agent 完成实现、静态编译和阶段提交，实机验收由用户执行。v1 源码、安装、数据及发行入口保留。
 
 ## 继续推进替换能力（2026-11-22）

@@ -67,3 +67,9 @@ identity.key
 
 # Per-worker SwiftPM scratch dirs for parallel builds.
 /.build-workers/
+
+# Native Windows build output and cross-built OpenSSL.
+/native/windows/third_party/openssl-win64/
+/native/windows/third_party/build/
+/native/windows/build/
+/native/windows/artifacts/
