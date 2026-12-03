@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-03 · 剪贴板浮窗液态玻璃重做、全屏实况文本预览与 MX 滚轮/快捷键修复
+
+- 剪贴板悬浮窗视觉重做：macOS 26+ 采用原生 `NSGlassEffectView` 液态玻璃外框（macOS 14–15 平滑降级）搭配高层次感「柔雾瓷块」卡片，统一竖屏两列瀑布流、竖屏单列与横屏 Dock 三种形态的卡片排布（居中直角标题栏、左下类型图标/时间/大小/来源、右下快捷键与源软件水印），并采用跟随系统主题强调色（`controlAccentColor`）的选中框与底染。
+- 剪贴板总数与横屏滚轮修复：新增 SQLite 过滤总数查询 `searchCount`，底栏记录数显示真实完整总数不再随翻页跳变；横屏浮窗滚轮转发同时支持垂直滚轮与 Logi MX Master 等离散横向拇指滚轮。
+- 悬浮窗空格预览重做：改为独立的非激活悬浮预览面板（`HistoryPanelQuickPreviewController`），支持在全屏应用 Space 上方居中大屏展示且不再出现 `No items selected`；图片预览内嵌苹果原生 `VisionKit` 实况文本（Live Text）OCR，支持直接划选复制、数据检测与一键复制全部文字，文件条目内嵌 `QLPreviewView`。
+- 快捷键录制与鼠标改键修复：快捷键录入改为 `ForegroundShortcutCapture`（录制期间暂禁系统符号热键），修复 MX 鼠标系统方向键热键映射与按键已被其他软件接管时的明确提示，并补充 `SIGTERM` 优雅退出处理；局域网内部打包 `scripts/build.sh --lan` 产出的 zip 同步附带 build 版本号。
+
 ## [0.9.2] — 2026-12-03 · 兼容 macOS 14（Sonoma）
 
 - 最低系统版本降至 macOS 14.0（Sonoma）：`Package.swift`、`Info.plist`、全部 Helper、虚拟麦克风 HAL 驱动与 AudioBroker 均改为以 macOS 14.0 为部署目标，同时保留 macOS 26+ Liquid Glass 链接与回退行为。
