@@ -600,6 +600,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private func stateChanged() {
         notifyCoordinator()
         coordinator?.clipboardSyncStateChanged()
+        coordinator?.syncLanBeaconAdvertisements()
     }
 
     func retire(reason: String = "local-unpaired") async {

@@ -25,6 +25,12 @@ final class DevicesModel: ObservableObject {
         didSet { DFLog.change("devices", "discoveryError", from: oldValue, to: discoveryError, level: .warning) }
     }
     var discovery: NativeDiscovery?
+    var lanBeacon: NativeLanBeacon?
+    var bonjourPresence: NativeBonjourPresence?
+    var onPairingRequestPresented: (@MainActor () -> Void)?
+    private var lastPairWakeGlobalAt: UInt64 = 0
+    private var lastPairWakeBySender: [DeviceID: UInt64] = [:]
+    private var rejectedPairWakeCooldown: [DeviceID: UInt64] = [:]
     @Published var networkInterfaces: [NativeNetworkInterface] = []
     @Published private(set) var ipv4Interfaces: [NativeIPv4Interface] = []
     @Published var selectedNetworkInterface = ""
@@ -306,6 +312,7 @@ final class DevicesModel: ObservableObject {
             self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: interfaces)
             self.wifiEnvironmentObserver?.refreshNow()
             for session in self.sessions { session.networkInterfacesDidChange(interfaces) }
+            self.syncLanBeaconAdvertisements()
         }
         self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: [])
         interfaceInventory.start()
@@ -332,6 +339,7 @@ final class DevicesModel: ObservableObject {
         }
         await loading?.value
         loading = nil
+        startPresenceAdvertising()
         await restoreRememberedConnections()
     }
 
@@ -436,6 +444,7 @@ final class DevicesModel: ObservableObject {
         connectionBlocks = blocks
         if !blocks.isEmpty {
             generation += 1
+            stopPresenceAdvertising()
             stopInput()
             for session in sessions { session.suspend() }
             let pairing = node
@@ -452,6 +461,7 @@ final class DevicesModel: ObservableObject {
         } else if wasBlocked {
             interfaceInventory.refresh()
             wifiEnvironmentObserver?.refreshNow()
+            startPresenceAdvertising()
             if !restoredConnections { Task { await restoreRememberedConnections() } }
             for session in sessions {
                 session.environmentResumed()
@@ -479,7 +489,12 @@ final class DevicesModel: ObservableObject {
         let browser = NativeDiscovery(local: identity.deviceID); discovery = browser
         browser.onDevices = { [weak self, weak browser] devices in
             guard let self, self.discovery === browser else { return }
+            let previousSummary = self.discoveredDevices.map { "\($0.name)(\($0.purpose.rawValue))" }
+            let nextSummary = devices.map { "\($0.name)(\($0.purpose.rawValue))" }
             self.discoveredDevices = devices
+            if previousSummary != nextSummary {
+                DFLog.info("devices", "发现附近设备(\(devices.count))：\(nextSummary.joined(separator: ", "))")
+            }
             let known = Set(self.networkInterfaces.map(\.name))
             let hasUnknown = devices.contains { device in
                 device.interfaces.contains { !NativeNetworkInterfaces.isSystemVirtualInterface($0) && !known.contains($0) }
@@ -504,6 +519,103 @@ final class DevicesModel: ObservableObject {
 
     func stopDiscovery() {
         discovery?.stop(); discovery = nil; discovering = false; discoveryReady = false; discoveredDevices = []
+    }
+
+    func startPresenceAdvertising() {
+        guard !ephemeral, !stopping, connectionBlocks.isEmpty, let identity else { return }
+        if lanBeacon == nil {
+            let beacon = NativeLanBeacon(local: identity.deviceID)
+            beacon.onPairRequest = { [weak self] sender, host, port, _ in
+                self?.handleRemotePairRequest(sender: sender, remoteHost: host, remotePort: port)
+            }
+            beacon.onPeerSeen = { [weak self] _, host in
+                self?.discovery?.probeHost(host)
+            }
+            if beacon.start() {
+                lanBeacon = beacon
+                DFLog.info("devices", "局域网发现信标已启动，UDP 端口 \(beacon.listeningPort)")
+            } else {
+                DFLog.warning("devices", "局域网发现信标未能绑定 UDP 端口 \(NativeLanBeacon.defaultPort)")
+            }
+        }
+        if bonjourPresence == nil {
+            let presence = NativeBonjourPresence(
+                identity: identity.deviceID,
+                name: Self.localDeviceName(),
+                port: lanBeacon?.listeningPort ?? NativeLanBeacon.defaultPort
+            )
+            presence.onRegistrationResult = { code in
+                if code != 0 {
+                    DFLog.warning("devices", "Bonjour 在线通告注册异常：code=\(code)")
+                }
+            }
+            presence.start()
+            bonjourPresence = presence
+        }
+        syncLanBeaconAdvertisements()
+    }
+
+    func stopPresenceAdvertising() {
+        lanBeacon?.stop(); lanBeacon = nil
+        bonjourPresence?.stop(); bonjourPresence = nil
+    }
+
+    func syncLanBeaconAdvertisements() {
+        guard let lanBeacon, lanBeacon.isRunning, !stopping, connectionBlocks.isEmpty else { return }
+        let localName = Self.localDeviceName()
+        var ads: [LanDiscoveryAdvertisement] = []
+        if awaitingPeer, let pairingPort = port, pairingPort > 0 {
+            ads.append(LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: pairingPort, name: localName))
+        } else {
+            ads.append(LanDiscoveryAdvertisement(purpose: .presence, tcpPort: 0, name: localName))
+        }
+        for session in sessions {
+            if session.mainSnapshot?.phase == .waiting,
+               let mainPort = session.mainSnapshot?.listeningPort ?? session.port,
+               mainPort > 0 {
+                ads.append(LanDiscoveryAdvertisement(
+                    purpose: .main,
+                    tcpPort: mainPort,
+                    intendedPeer: session.id,
+                    name: localName
+                ))
+            }
+        }
+        lanBeacon.updateAdvertisements(ads)
+    }
+
+    private func handleRemotePairRequest(sender: DeviceID, remoteHost: String, remotePort: UInt16) {
+        guard !ephemeral, !stopping, connectionBlocks.isEmpty else { return }
+        if awaitingPeer, let pairingPort = port, pairingPort > 0 {
+            lanBeacon?.sendAnnounce(
+                LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: pairingPort, name: Self.localDeviceName()),
+                toHost: remoteHost,
+                port: remotePort
+            )
+            return
+        }
+        guard !busy, !hasAttempt || snapshot?.phase == .closed else { return }
+        guard !peers.contains(where: { $0.deviceID == sender }) else { return }
+        let now = NativePairingClock.milliseconds
+        if let blockedUntil = rejectedPairWakeCooldown[sender], now < blockedUntil { return }
+        if let lastSender = lastPairWakeBySender[sender], now &- lastSender < 8_000 { return }
+        if now &- lastPairWakeGlobalAt < 4_000 { return }
+        lastPairWakeGlobalAt = now
+        lastPairWakeBySender[sender] = now
+        DFLog.info("devices", "收到局域网配对唤醒请求，临时开启配对窗口：from=\(remoteHost)")
+        Task { @MainActor [weak self] in
+            guard let self, !self.stopping, self.connectionBlocks.isEmpty else { return }
+            if self.snapshot?.phase == .closed { await self.stopPairing() }
+            guard !self.busy, !self.hasAttempt else { return }
+            await self.beginAccepting(duration: 60_000)
+            if let pairingPort = self.port, pairingPort > 0 {
+                self.lanBeacon?.sendAnnounce(
+                    LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: pairingPort, name: Self.localDeviceName()),
+                    toHost: remoteHost,
+                    port: remotePort
+                )
+            }
+        }
     }
 
     var pairingAddresses: [(label: String, endpoint: String)] {
@@ -590,7 +702,7 @@ final class DevicesModel: ObservableObject {
     }
 
     var nearbyPairingDevices: [DiscoveredDevice] {
-        discoveredDevices.filter { $0.purpose == .pairing }
+        discoveredDevices.filter { $0.isDiscoverableForPairing }
     }
 
     var canInitiatePairing: Bool {
@@ -619,14 +731,42 @@ final class DevicesModel: ObservableObject {
     }
 
     func connectDiscovered(_ device: DiscoveredDevice) async {
-        guard !busy,
-              let current = discoveredDevices.first(where: { $0.id == device.id }),
-              current.advertisedIdentity == device.advertisedIdentity, current.purpose == device.purpose else { return }
+        guard !busy else { return }
+        let matched = discoveredDevices.first(where: { $0.id == device.id && $0.advertisedIdentity == device.advertisedIdentity && $0.purpose == device.purpose })
+            ?? (device.isDiscoverableForPairing
+                ? discoveredDevices.first(where: { $0.advertisedIdentity == device.advertisedIdentity && $0.isDiscoverableForPairing })
+                : nil)
+        guard let current = matched else { return }
         guard canInitiatePairing else { return }
         if hasAttempt { await stopPairing() }
         switch current.purpose {
         case .pairing:
+            DFLog.info("devices", "发起配对连接（pairing）：name=\(current.name) endpoint=\(current.endpoint)")
             await begin(role: .initiator, bindHost: nil, duration: 120_000, endpoint: current.endpoint)
+        case .presence:
+            guard let host = current.discoveryHost, let identity else {
+                error = "请在「\(current.name)」上点击「添加电脑」，然后重试。"
+                return
+            }
+            DFLog.info("devices", "正在唤醒在线设备开启配对：name=\(current.name) host=\(host):\(current.beaconPort)")
+            busy = true; error = nil; status = "正在唤醒「\(current.name)」开启配对…"
+            let wokenPort = await NativeLanScanner.requestPairingWindow(
+                local: identity.deviceID,
+                host: host,
+                peer: current.advertisedIdentity,
+                beaconPort: current.beaconPort
+            )
+            busy = false
+            guard !stopping, !Task.isCancelled else { return }
+            guard let wokenPort, let nwPort = NWEndpoint.Port(rawValue: wokenPort) else {
+                DFLog.warning("devices", "唤醒在线设备超时：name=\(current.name) host=\(host)")
+                status = ""
+                error = "未能唤醒「\(current.name)」的配对窗口。请在对端点击「添加电脑」后重试。"
+                return
+            }
+            DFLog.info("devices", "已唤醒对端配对端口：name=\(current.name) host=\(host):\(wokenPort)")
+            await begin(role: .initiator, bindHost: nil, duration: 120_000,
+                        endpoint: .hostPort(host: NWEndpoint.Host(host), port: nwPort))
         case .main:
             guard let peer = peers.first(where: { $0.deviceID == current.advertisedIdentity }) else {
                 discoveryError = "这台设备尚未配对，请先在对端开启配对。"; return
@@ -691,9 +831,10 @@ final class DevicesModel: ObservableObject {
                 if self.pairingRole == .acceptor, value.phase == .peerObserved, value.peerConfirmed,
                    let context = value.contextID, let name = value.peerName, self.decidedPairingContext != context {
                     self.pairingRequest = PairingRequest(contextID: context, name: name)
+                    self.onPairingRequestPresented?()
                     NSApp.activate(ignoringOtherApps: true)
                 }
-                if value.phase != .pairingWindow { self.port = nil }
+                if value.phase != .pairingWindow { self.port = nil; self.syncLanBeaconAdvertisements() }
                 if let failure = value.failure { self.recordPairing(failure) } else { self.error = nil }
                 switch value.phase {
                 case .pairingWindow: break
@@ -740,6 +881,7 @@ final class DevicesModel: ObservableObject {
                 let listeningPort = try await opened.startAccepting()
                 guard operation == generation, !stopping else { await opened.close(); return }
                 port = listeningPort; status = "等待对端连接，配对窗口最多开放 2 分钟"
+                syncLanBeaconAdvertisements()
             } else if let endpoint {
                 try opened.connect(endpoint: endpoint)
             } else if let targetPort {
@@ -767,6 +909,9 @@ final class DevicesModel: ObservableObject {
     func rejectPairing(_ request: PairingRequest) {
         guard let node, !node.isStopped, snapshot?.contextID == request.contextID,
               pairingRequest?.contextID == request.contextID else { return }
+        if let peer = snapshot?.peer {
+            rejectedPairWakeCooldown[peer] = NativePairingClock.milliseconds + 60_000
+        }
         decidedPairingContext = request.contextID; pairingRequest = nil
         node.cancelLocally()
     }
@@ -801,6 +946,7 @@ final class DevicesModel: ObservableObject {
         if node === old {
             node = nil; snapshot = nil; port = nil; status = ""
             pairingRequest = nil; pairingRole = nil; decidedPairingContext = nil; error = nil
+            syncLanBeaconAdvertisements()
         }
     }
 
@@ -1007,6 +1153,7 @@ final class DevicesModel: ObservableObject {
         microphoneUsage?.stop(); microphoneUsage = nil
         microphoneRetry?.cancel(); microphoneRetry = nil
         await mouseHardware.stopAndWait()
+        stopPresenceAdvertising()
         stopDiscovery()
         interfaceInventory.stop()
         node?.stop()
