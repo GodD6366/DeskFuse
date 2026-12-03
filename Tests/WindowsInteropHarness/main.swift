@@ -1,0 +1,492 @@
+import CryptoKit
+import DeskFuseCore
+import Foundation
+
+// Development-only peer for validating the native Windows client. It is not a
+// product path: it auto-approves pairing, keeps clipboard data in memory, and
+// prints wire activity for the interop script.
+
+private let logLock = NSLock()
+func hlog(_ text: String) {
+    logLock.lock()
+    print("HARNESS \(text)")
+    fflush(stdout)
+    logLock.unlock()
+}
+
+private struct PendingOffer {
+    let offer: ClipboardOffer
+    var blobs: [UUID: Data]
+    var bytes: [String: Data]
+}
+
+@MainActor
+private final class Harness {
+    let identity: NativeIdentity
+    let peerDirectory: URL
+    let localName: String
+    let initialText: String?
+    let autoInput: Bool
+    let targetOnly: Bool
+    var pairing: NativePairingNode?
+    var main: NativeMainNode?
+    var approvedContext: Data?
+    var peerDevice: DeviceID?
+    var targets: [InputDisplayDescriptor] = []
+    var topology: UInt64 = 0
+    var leaseID: UUID?
+    var leaseDisplay: String?
+    var leaseTTL: UInt64 = 0
+    var sequence: UInt64 = 0
+    var epoch: UInt64 = 0
+    var initialOfferSent = false
+    var outgoing: [UUID: PendingOffer] = [:]
+    var incoming: [UUID: (offer: ClipboardOffer, type: String, request: UUID, data: Data)] = [:]
+    var inputChannelReady = false
+    var autoTask: Task<Void, Never>?
+    var targetLease: InputLease?
+    var targetDisplayID = "mac-harness-display"
+
+    init(identity: NativeIdentity, directory: URL, localName: String, initialText: String?, autoInput: Bool, targetOnly: Bool) {
+        self.identity = identity
+        peerDirectory = directory
+        self.localName = localName
+        self.initialText = initialText
+        self.autoInput = autoInput
+        self.targetOnly = targetOnly
+    }
+
+    func start() async throws {
+        try FileManager.default.createDirectory(at: peerDirectory, withIntermediateDirectories: true)
+        let node = try await NativePairingNode.open(
+            identity: identity, role: .acceptor, directory: peerDirectory,
+            duration: 120_000, approval: .receiverConfirmation, localName: localName
+        )
+        pairing = node
+        node.onSnapshot = { [weak self, weak node] snapshot in
+            guard let self, let node, self.pairing === node else { return }
+            hlog("PAIR phase=\(snapshot.phase.rawValue) peer=\(snapshot.peer.map { DeviceID.description($0) } ?? "-") localVerified=\(snapshot.localVerified) peerConfirmed=\(snapshot.peerConfirmed) committed=\(snapshot.localTrustCommitted) failure=\(snapshot.failure ?? "-")")
+            if snapshot.phase == .peerObserved, snapshot.peerConfirmed, let context = snapshot.contextID,
+               self.approvedContext != context {
+                self.approvedContext = context
+                hlog("PAIR approving context")
+                node.approveLocally(contextID: context)
+            }
+        }
+        node.onLocalTrustCommitted = { [weak self, weak node] peer in
+            guard let self, let node, self.pairing === node else { return }
+            hlog("PAIR committed peer=\(DeviceID.description(peer.deviceID)) name=\(peer.name)")
+            Task { await self.openMain(peer: peer) }
+        }
+        node.onMainEndpoint = { _, _ in }
+        node.onChannelClosed = { reason in hlog("PAIR channel closed \(reason)") }
+        let port = try await node.startAccepting()
+        hlog("PAIR listening port=\(port) device=\(DeviceID.description(identity.deviceID)) name=\(localName)")
+    }
+
+    func openMain(peer: TrustedPeer) async {
+        do {
+            let options = ControlSessionOptions(
+                capabilities: [.heartbeat, .clipboard, .input],
+                required: [.heartbeat],
+                receiveMaximum: 2 * 1024 * 1024
+            )
+            let node = try await NativeMainNode.open(
+                identity: identity, peer: peer.deviceID, directory: peerDirectory,
+                options: options, transport: .tcp, tcpFallback: false
+            )
+            main = node
+            node.onSnapshot = { [weak self, weak node] snapshot in
+                guard let self, let node, self.main === node else { return }
+                hlog("MAIN phase=\(snapshot.phase.rawValue) transport=\(snapshot.transport.rawValue) port=\(snapshot.listeningPort.map(String.init) ?? "-")")
+                if snapshot.phase == .active, !self.initialOfferSent {
+                    self.initialOfferSent = true
+                    if self.targetOnly {
+                        self.announceTargets()
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(1))
+                            self?.announceTargets()
+                        }
+                    }
+                    if let text = self.initialText { self.sendOffer(text: text) }
+                }
+            }
+            node.onClipboard = { [weak self] message in
+                guard let self else { return }
+                Task { await self.receiveClipboard(message) }
+            }
+            node.onInputLease = { [weak self] message in
+                guard let self else { return }
+                self.receiveLease(message)
+            }
+            node.onInputEnvelope = { [weak self] envelope in
+                guard let self else { return }
+                self.receiveEnvelope(envelope)
+            }
+            let port = try await node.startAccepting(bindHost: nil, port: nil)
+            hlog("MAIN listening port=\(port)")
+            pairing?.announceMainListener(port: port)
+            startStdin()
+        } catch {
+            hlog("MAIN open failed \(error)")
+        }
+    }
+
+    func startStdin() {
+        Task.detached { [weak self] in
+            while let line = readLine() {
+                let parts = line.split(separator: " ", maxSplits: 1).map(String.init)
+                guard let self else { return }
+                await MainActor.run { self.handle(parts) }
+            }
+        }
+    }
+
+    func handle(_ parts: [String]) {
+        guard let command = parts.first else { return }
+        switch command {
+        case "offer":
+            sendOffer(text: parts.count > 1 ? parts[1] : "hello from Mac")
+        case "request":
+            requestLease()
+        case "enter":
+            sendEnter()
+        case "press":
+            sendSemantic(usage: UInt16(parts.count > 1 ? parts[1] : "4") ?? 4, down: true)
+        case "release":
+            sendSemantic(usage: UInt16(parts.count > 1 ? parts[1] : "4") ?? 4, down: false)
+        case "leave":
+            sendLeave()
+        case "quit":
+            hlog("QUIT")
+            exit(0)
+        default:
+            hlog("UNKNOWN \(command)")
+        }
+    }
+
+    func sendOffer(text: String) {
+        guard let main, main.isActive else { hlog("OFFER main not active"); return }
+        do {
+            let bytes = Data(text.utf8)
+            let representation = try ClipboardRepresentation(
+                type: "public.utf8-plain-text", blobID: UUID(), byteCount: bytes.count,
+                sha256: Data(SHA256.hash(data: bytes)), inlineBytes: bytes
+            )
+            let offer = try ClipboardOffer(
+                entryID: UUID(), source: identity.deviceID,
+                representations: [representation], retentionMilliseconds: 600_000
+            )
+            var pending = PendingOffer(offer: offer, blobs: [:], bytes: [:])
+            pending.bytes["public.utf8-plain-text"] = bytes
+            outgoing[offer.entryID] = pending
+            try sendClipboard(.offer(offer))
+            hlog("CLIPBOARD sent offer bytes=\(bytes.count) text=\(String(text.prefix(60)))")
+        } catch {
+            hlog("CLIPBOARD offer failed \(error)")
+        }
+    }
+
+    func receiveClipboard(_ message: ClipboardWireMessage) async {
+        guard let main else { return }
+        do {
+            switch message {
+            case let .offer(offer):
+                hlog("CLIPBOARD offer from peer formats=\(offer.representations.map { "\($0.type):\($0.byteCount)" }.joined(separator: ","))")
+                try await main.sendClipboard(.receipt(offerID: offer.entryID, status: .accepted))
+                for representation in offer.representations where representation.inlineBytes == nil {
+                    let request = UUID()
+                    incoming[offer.entryID] = (offer, representation.type, request, Data())
+                    try await main.sendClipboard(.pull(offerID: offer.entryID, blobID: representation.blobID, requestID: request, offset: 0))
+                    break
+                }
+                if offer.representations.allSatisfy({ $0.inlineBytes != nil }) {
+                    let text = offer.representations.first(where: { $0.type == "public.utf8-plain-text" })?.inlineBytes.flatMap { String(data: $0, encoding: .utf8) }
+                    hlog("CLIPBOARD inline text=\(text ?? "-")")
+                }
+            case let .pull(offerID, blobID, requestID, offset):
+                guard let pending = outgoing[offerID],
+                      let bytes = pending.blobs[blobID] ?? pending.bytes.values.first else {
+                    try await main.sendClipboard(.unavailable(requestID: requestID, status: .unavailable))
+                    return
+                }
+                let start = Int(offset)
+                guard start <= bytes.count else { return }
+                let end = min(start + ClipboardWireMessage.maximumChunkBytes, bytes.count)
+                let chunk = bytes.subdata(in: start..<end)
+                try await main.sendClipboard(.chunk(requestID: requestID, offset: offset, bytes: chunk, final: end == bytes.count))
+                if end == bytes.count { outgoing.removeValue(forKey: offerID) }
+            case let .chunk(requestID, offset, bytes, final):
+                guard let job = incoming.first(where: { $0.value.request == requestID }) else { return }
+                var updated = job.value
+                updated.data.append(bytes)
+                incoming[job.key] = updated
+                if final {
+                    let text = String(data: updated.data, encoding: .utf8) ?? "<binary \(updated.data.count)>"
+                    hlog("CLIPBOARD received type=\(updated.type) bytes=\(updated.data.count) text=\(String(text.prefix(80)))")
+                    incoming.removeValue(forKey: job.key)
+                } else {
+                    try await main.sendClipboard(.pull(offerID: updated.offer.entryID, blobID: updated.offer.representations.first(where: { $0.type == updated.type })?.blobID ?? UUID(), requestID: requestID, offset: UInt32(updated.data.count)))
+                }
+            case let .receipt(offerID, status):
+                hlog("CLIPBOARD receipt \(offerID) status=\(status.rawValue)")
+            case let .withdraw(offerID):
+                hlog("CLIPBOARD withdraw \(offerID)")
+                outgoing.removeValue(forKey: offerID)
+            case let .unavailable(requestID, status):
+                hlog("CLIPBOARD unavailable \(requestID) status=\(status.rawValue)")
+            }
+        } catch {
+            hlog("CLIPBOARD error \(error)")
+        }
+    }
+
+    func sendClipboard(_ message: ClipboardWireMessage) throws {
+        guard let main else { throw ControlProtocolError.notReady }
+        Task { try? await main.sendClipboard(message) }
+    }
+
+    func receiveLease(_ message: InputLeaseWireMessage) {
+        if targetOnly {
+            receiveTargetLease(message)
+            return
+        }
+        switch message {
+        case let .targets(generation, displays):
+            targets = displays
+            topology = generation
+            hlog("INPUT targets generation=\(generation) displays=\(displays.map { "\($0.id)[\(Int($0.bounds.x)),\(Int($0.bounds.y)) \(Int($0.bounds.width))x\(Int($0.bounds.height))]" }.joined(separator: ","))")
+            if autoInput { requestLease() }
+        case let .grant(requestID, leaseID, display, topology, ttl):
+            self.leaseID = leaseID
+            leaseDisplay = display
+            self.topology = topology
+            leaseTTL = ttl
+            sequence = 0
+            epoch = 1
+            hlog("INPUT grant lease=\(leaseID) display=\(display) ttl=\(ttl) request=\(requestID)")
+            if autoInput {
+                autoTask?.cancel()
+                autoTask = Task { [weak self] in
+                    guard let self else { return }
+                    while !Task.isCancelled, self.leaseID == leaseID {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard self.leaseID == leaseID else { return }
+                        try? await self.main?.sendInputLease(.renew(leaseID: leaseID, ttl: ttl))
+                    }
+                }
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self else { return }
+                    self.sendEnter()
+                    try? await Task.sleep(for: .milliseconds(250))
+                    self.sendSemantic(usage: 4, down: true)
+                    try? await Task.sleep(for: .milliseconds(150))
+                    self.sendSemantic(usage: 4, down: false)
+                    try? await Task.sleep(for: .milliseconds(150))
+                    self.sendLeave()
+                }
+            }
+        case let .renewed(leaseID, ttl):
+            leaseTTL = ttl
+            hlog("INPUT renewed lease=\(leaseID) ttl=\(ttl)")
+        case let .revoked(leaseID, reason):
+            hlog("INPUT revoked lease=\(leaseID) reason=\(reason)")
+            if leaseID == self.leaseID { self.leaseID = nil; autoTask?.cancel(); autoTask = nil }
+        case let .denied(requestID, reason):
+            hlog("INPUT denied request=\(requestID) reason=\(reason)")
+        default:
+            break
+        }
+    }
+
+    func announceTargets() {
+        guard let main, main.isActive else { return }
+        let bounds = try! InputDisplayBounds(x: 0, y: 0, width: 1920, height: 1080)
+        let display = try! InputDisplayDescriptor(id: targetDisplayID, name: "Mac Harness Display", bounds: bounds)
+        Task {
+            do {
+                try await main.sendInputLease(.targets(topologyGeneration: 1, displays: [display]))
+                hlog("INPUT announced targets display=\(self.targetDisplayID)")
+            } catch {
+                hlog("INPUT targets failed \(error)")
+            }
+        }
+    }
+
+    func receiveTargetLease(_ message: InputLeaseWireMessage) {
+        guard let main, main.isActive, let binding = main.snapshot.binding else { return }
+        switch message {
+        case let .request(requestID, displayID, topology, ttl):
+            guard displayID == targetDisplayID, topology == 1 else {
+                Task { try? await main.sendInputLease(.denied(requestID: requestID, reason: .wrongTarget)) }
+                return
+            }
+            let session = InputSession(id: binding.sessionID, generation: binding.generation, controller: main.snapshot.peer, target: identity.deviceID)
+            let lease = InputLease(id: UUID(), session: session, displayID: displayID, topologyGeneration: topology)
+            targetLease = lease
+            Task {
+                do {
+                    try await main.sendInputLease(.grant(requestID: requestID, leaseID: lease.id, displayID: displayID, topologyGeneration: topology, ttl: ttl))
+                    hlog("INPUT target granted lease=\(lease.id) ttl=\(ttl)")
+                } catch {
+                    hlog("INPUT target grant failed \(error)")
+                }
+            }
+        case let .renew(renewLeaseID, ttl):
+            guard let lease = targetLease, lease.id == renewLeaseID else { return }
+            Task {
+                try? await main.sendInputLease(.renewed(leaseID: renewLeaseID, ttl: ttl))
+            }
+        case let .release(releaseLeaseID):
+            guard let lease = targetLease, lease.id == releaseLeaseID else { return }
+            targetLease = nil
+            self.leaseID = nil
+            autoTask?.cancel()
+            autoTask = nil
+            Task {
+                try? await main.sendInputLease(.revoked(leaseID: releaseLeaseID, reason: .leave))
+            }
+        default:
+            break
+        }
+    }
+
+    func receiveEnvelope(_ envelope: InputWireEnvelope) {
+        guard targetOnly, let lease = targetLease else { return }
+        do {
+            let packet = try envelope.decode(authorized: lease)
+            switch packet.payload {
+            case let .motion(sample):
+                hlog("INPUT motion epoch=\(sample.epoch) seq=\(sample.sequence) dx=\(sample.totals.dx) dy=\(sample.totals.dy) sx=\(sample.totals.scrollX) sy=\(sample.totals.scrollY)")
+            case let .reliable(input, sequence):
+                switch input {
+                case let .enter(epoch, anchor, held):
+                    hlog("INPUT enter seq=\(sequence) epoch=\(epoch) anchor=\(anchor.x),\(anchor.y) held=\(held.count)")
+                case let .transition(final, epoch, anchor, event):
+                    hlog("INPUT transition seq=\(sequence) epoch=\(epoch) anchor=\(anchor.x),\(anchor.y) final=\(final.totals.dx),\(final.totals.dy) event=\(event)")
+                case let .snapshot(sample):
+                    hlog("INPUT snapshot seq=\(sequence) totals=\(sample.totals.dx),\(sample.totals.dy)")
+                case let .leave(final, anchor):
+                    hlog("INPUT leave seq=\(sequence) final=\(final.totals.dx),\(final.totals.dy) anchor=\(anchor.x),\(anchor.y)")
+                    targetLease = nil
+                    leaseID = nil
+                    autoTask?.cancel()
+                    autoTask = nil
+                    Task { try? await main?.sendInputLease(.revoked(leaseID: lease.id, reason: .leave)) }
+                case .reset:
+                    hlog("INPUT reset seq=\(sequence)")
+                    targetLease = nil
+                    leaseID = nil
+                    autoTask?.cancel()
+                    autoTask = nil
+                    Task { try? await main?.sendInputLease(.revoked(leaseID: lease.id, reason: .reset)) }
+                }
+            }
+        } catch {
+            hlog("INPUT envelope rejected: \(error)")
+        }
+    }
+
+    func requestLease() {
+        guard let main, main.isActive else { hlog("INPUT request main inactive"); return }
+        guard let display = targets.first else { hlog("INPUT request no targets"); return }
+        Task {
+            do {
+                try await main.sendInputLease(.request(requestID: UUID(), displayID: display.id, topologyGeneration: topology, ttl: 1200))
+                hlog("INPUT requested display=\(display.id) topology=\(topology)")
+            } catch {
+                hlog("INPUT request failed \(error)")
+            }
+        }
+    }
+
+    func inputLease() -> InputLease? {
+        guard let main, let leaseID, let display = leaseDisplay, let binding = main.snapshot.binding else { return nil }
+        let session = InputSession(id: binding.sessionID, generation: binding.generation, controller: identity.deviceID, target: main.snapshot.peer)
+        return InputLease(id: leaseID, session: session, displayID: display, topologyGeneration: topology)
+    }
+
+    func sendEnter() {
+        guard let main, let lease = inputLease(), let display = targets.first else { hlog("INPUT enter no lease"); return }
+        sequence = 1
+        epoch = 1
+        do {
+            let anchor = InputAnchor(x: display.bounds.x + display.bounds.width / 2, y: display.bounds.y + display.bounds.height / 2)
+            let packet = InputWirePacket(lease: lease, payload: .reliable(.enter(epoch: epoch, anchor: anchor, held: []), sequence: sequence))
+            try main.sendInput(packet)
+            hlog("INPUT sent enter epoch=1 anchor=\(anchor.x),\(anchor.y)")
+        } catch {
+            hlog("INPUT enter failed \(error)")
+        }
+    }
+
+    func sendSemantic(usage: UInt16, down: Bool) {
+        guard let main, let lease = inputLease(), let display = targets.first else { hlog("INPUT semantic no lease"); return }
+        sequence += 1
+        do {
+            let anchor = InputAnchor(x: display.bounds.x + display.bounds.width / 2, y: display.bounds.y + display.bounds.height / 2)
+            let final = MotionSample(epoch: epoch, sequence: 0, totals: .zero)
+            let event: SemanticInput = down ? .press(.key(page: 7, usage: usage)) : .release(.key(page: 7, usage: usage))
+            let packet = InputWirePacket(lease: lease, payload: .reliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: sequence))
+            epoch += 1
+            try main.sendInput(packet)
+            hlog("INPUT sent \(down ? "press" : "release") usage=\(usage) sequence=\(sequence)")
+        } catch {
+            hlog("INPUT semantic failed \(error)")
+        }
+    }
+
+    func sendLeave() {
+        guard let main, let lease = inputLease(), let display = targets.first else { hlog("INPUT leave no lease"); return }
+        sequence += 1
+        do {
+            let anchor = InputAnchor(x: display.bounds.x + display.bounds.width / 2, y: display.bounds.y + display.bounds.height / 2)
+            let final = MotionSample(epoch: epoch, sequence: 0, totals: .zero)
+            let packet = InputWirePacket(lease: lease, payload: .reliable(.leave(final: final, anchor: anchor), sequence: sequence))
+            try main.sendInput(packet)
+            hlog("INPUT sent leave sequence=\(sequence)")
+        } catch {
+            hlog("INPUT leave failed \(error)")
+        }
+    }
+}
+
+@main
+struct HarnessMain {
+    static func main() async {
+        let arguments = CommandLine.arguments
+        if arguments.count >= 3, arguments[1] == "--check-cert" {
+            do {
+                let der = try Data(contentsOf: URL(fileURLWithPath: arguments[2]))
+                let id = try CertificatePin.validate(der, expected: nil)
+                print("CERT OK \(id.fingerprint)")
+            } catch {
+                print("CERT FAIL \(error)")
+                exit(2)
+            }
+            return
+        }
+        let directory = URL(fileURLWithPath: arguments.count > 1 ? arguments[1] : FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-windows-harness").path)
+        let name = arguments.count > 2 ? arguments[2] : "MacHarness"
+        let initialText = arguments.count > 3 && !arguments[3].isEmpty ? arguments[3] : nil
+        let autoInput = arguments.contains("--auto-input")
+        let targetOnly = arguments.contains("--target-only")
+        do {
+            let identity = try NativeIdentity.loadOrCreate(fileURL: directory.appendingPathComponent("identity.key"))
+            hlog("IDENTITY device=\(DeviceID.description(identity.deviceID))")
+            let harness = Harness(identity: identity, directory: directory, localName: name, initialText: initialText, autoInput: autoInput, targetOnly: targetOnly)
+            try await harness.start()
+            while true { try await Task.sleep(for: .seconds(3600)) }
+        } catch {
+            hlog("FATAL \(error)")
+            exit(1)
+        }
+    }
+}
+
+private extension DeviceID {
+    static func description(_ device: DeviceID) -> String {
+        device.fingerprint
+    }
+}

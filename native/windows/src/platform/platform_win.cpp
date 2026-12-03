@@ -1,0 +1,960 @@
+// Win32 implementation of the platform boundary: eager clipboard snapshots,
+// DIB/PNG conversion through WIC, and SendInput-based keyboard/mouse injection.
+#include <winsock2.h>
+#include <objbase.h>
+#include <combaseapi.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <wincodec.h>
+
+#include <algorithm>
+#include <atomic>
+#include <future>
+#include <thread>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "platform/platform.hpp"
+
+namespace dfw {
+namespace {
+
+template <typename T>
+class ComPtr {
+  public:
+    ComPtr() = default;
+    ~ComPtr() { reset(); }
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+    ComPtr(ComPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+    ComPtr& operator=(ComPtr&& other) noexcept {
+        if (this != &other) {
+            reset();
+            ptr_ = other.ptr_;
+            other.ptr_ = nullptr;
+        }
+        return *this;
+    }
+    T** put() {
+        reset();
+        return &ptr_;
+    }
+    T* get() const { return ptr_; }
+    T* operator->() const { return ptr_; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+    void reset() {
+        if (ptr_) {
+            ptr_->Release();
+            ptr_ = nullptr;
+        }
+    }
+
+  private:
+    T* ptr_ = nullptr;
+};
+
+std::wstring utf8ToWide(const std::string& value) {
+    if (value.empty()) return {};
+    const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                           static_cast<int>(value.size()), nullptr, 0);
+    if (length <= 0) return {};
+    std::wstring out(static_cast<std::size_t>(length), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                        static_cast<int>(value.size()), out.data(), length);
+    return out;
+}
+
+std::string wideToUtf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int length = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+                                           static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (length <= 0) return {};
+    std::string out(static_cast<std::size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                        out.data(), length, nullptr, nullptr);
+    return out;
+}
+
+void ensureCom() {
+    thread_local bool initialized = false;
+    if (!initialized) {
+        const auto result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        initialized = result == S_OK || result == S_FALSE || result == RPC_E_CHANGED_MODE;
+    }
+}
+
+ComPtr<IWICImagingFactory> wicFactory() {
+    ensureCom();
+    ComPtr<IWICImagingFactory> factory;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                     IID_PPV_ARGS(factory.put()));
+    return factory;
+}
+
+Bytes encodePngFromBgra(IWICImagingFactory* factory, const Bytes& bgra, UINT width, UINT height) {
+    if (!factory || width == 0 || height == 0 || width > 32768 || height > 32768) return {};
+    ComPtr<IWICBitmap> bitmap;
+    const UINT stride = width * 4;
+    if (FAILED(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA,
+                                               stride, static_cast<UINT>(bgra.size()),
+                                               const_cast<BYTE*>(bgra.data()), bitmap.put())))
+        return {};
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put()))) return {};
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put()))) return {};
+    if (FAILED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache))) return {};
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
+    if (FAILED(encoder->CreateNewFrame(frame.put(), properties.put()))) return {};
+    if (FAILED(frame->Initialize(properties.get()))) return {};
+    if (FAILED(frame->SetSize(width, height))) return {};
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&format))) return {};
+    if (FAILED(frame->WriteSource(bitmap.get(), nullptr))) return {};
+    if (FAILED(frame->Commit())) return {};
+    if (FAILED(encoder->Commit())) return {};
+    HGLOBAL memory = nullptr;
+    if (FAILED(GetHGlobalFromStream(stream.get(), &memory)) || !memory) return {};
+    const SIZE_T size = GlobalSize(memory);
+    auto* data = static_cast<const std::uint8_t*>(GlobalLock(memory));
+    if (!data) return {};
+    Bytes out(data, data + size);
+    GlobalUnlock(memory);
+    return out;
+}
+
+Bytes dibToPng(const std::uint8_t* data, std::size_t size) {
+    if (!data || size < sizeof(BITMAPINFOHEADER)) return {};
+    const auto* info = reinterpret_cast<const BITMAPINFOHEADER*>(data);
+    if (info->biSize < sizeof(BITMAPINFOHEADER) || info->biWidth <= 0 ||
+        info->biHeight == 0 || info->biWidth > 32768 ||
+        std::abs(info->biHeight) > 32768)
+        return {};
+    const UINT width = static_cast<UINT>(info->biWidth);
+    const UINT height = static_cast<UINT>(std::abs(info->biHeight));
+    const bool topDown = info->biHeight < 0;
+    const UINT bpp = info->biPlanes == 1 ? info->biBitCount : 0;
+    if ((bpp != 24 && bpp != 32) || info->biCompression != BI_RGB) return {};
+    const std::size_t stride = ((static_cast<std::size_t>(width) * bpp + 31) / 32) * 4;
+    const std::size_t header = std::max<std::size_t>(info->biSize, sizeof(BITMAPINFOHEADER));
+    if (size < header + stride * height) return {};
+    Bytes bgra(static_cast<std::size_t>(width) * height * 4);
+    for (UINT y = 0; y < height; ++y) {
+        const UINT sourceRow = topDown ? y : height - 1 - y;
+        const auto* source = data + header + sourceRow * stride;
+        auto* target = bgra.data() + static_cast<std::size_t>(y) * width * 4;
+        for (UINT x = 0; x < width; ++x) {
+            const std::uint8_t b = source[x * (bpp / 8) + 0];
+            const std::uint8_t g = source[x * (bpp / 8) + 1];
+            const std::uint8_t r = source[x * (bpp / 8) + 2];
+            const std::uint8_t a = bpp == 32 ? source[x * 4 + 3] : 255;
+            target[x * 4 + 0] = b;
+            target[x * 4 + 1] = g;
+            target[x * 4 + 2] = r;
+            target[x * 4 + 3] = a == 0 ? 255 : a;
+        }
+    }
+    auto factory = wicFactory();
+    if (!factory) return {};
+    return encodePngFromBgra(factory.get(), bgra, width, height);
+}
+
+Bytes imageToDib(const Bytes& png) {
+    auto factory = wicFactory();
+    if (!factory || png.empty()) return {};
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put()))) return {};
+    ULONG written = 0;
+    if (FAILED(stream->Write(png.data(), static_cast<ULONG>(png.size()), &written)) ||
+        written != png.size())
+        return {};
+    LARGE_INTEGER zero{};
+    stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(stream.get(), nullptr, WICDecodeMetadataCacheOnLoad,
+                                                decoder.put())))
+        return {};
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, frame.put()))) return {};
+    UINT width = 0, height = 0;
+    if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0 ||
+        width > 32768 || height > 32768)
+        return {};
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(converter.put()))) return {};
+    if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom)))
+        return {};
+    const UINT stride = width * 4;
+    Bytes bgra(static_cast<std::size_t>(stride) * height);
+    if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(bgra.size()), bgra.data())))
+        return {};
+    const std::size_t headerSize = sizeof(BITMAPV5HEADER);
+    Bytes out(headerSize + bgra.size());
+    auto* header = reinterpret_cast<BITMAPV5HEADER*>(out.data());
+    std::memset(header, 0, headerSize);
+    header->bV5Size = sizeof(BITMAPV5HEADER);
+    header->bV5Width = static_cast<LONG>(width);
+    header->bV5Height = static_cast<LONG>(height);
+    header->bV5Planes = 1;
+    header->bV5BitCount = 32;
+    header->bV5Compression = BI_BITFIELDS;
+    header->bV5RedMask = 0x00FF0000;
+    header->bV5GreenMask = 0x0000FF00;
+    header->bV5BlueMask = 0x000000FF;
+    header->bV5AlphaMask = 0xFF000000;
+    header->bV5CSType = LCS_sRGB;
+    header->bV5Intent = LCS_GM_IMAGES;
+    for (UINT y = 0; y < height; ++y) {
+        const UINT sourceRow = y;
+        const UINT targetRow = height - 1 - y;
+        std::memcpy(out.data() + headerSize + static_cast<std::size_t>(targetRow) * stride,
+                    bgra.data() + static_cast<std::size_t>(sourceRow) * stride, stride);
+    }
+    return out;
+}
+
+std::string stripHtmlHeader(const std::string& raw) {
+    auto findOffset = [&](const std::string& key) -> std::size_t {
+        const auto position = raw.find(key);
+        if (position == std::string::npos) return std::string::npos;
+        auto start = position + key.size();
+        while (start < raw.size() && raw[start] == ' ') ++start;
+        std::size_t end = start;
+        while (end < raw.size() && raw[end] >= '0' && raw[end] <= '9') ++end;
+        if (end == start) return std::string::npos;
+        return static_cast<std::size_t>(std::strtoull(raw.substr(start, end - start).c_str(),
+                                                     nullptr, 10));
+    };
+    const auto endFragment = findOffset("EndFragment:");
+    if (endFragment != std::string::npos && endFragment <= raw.size())
+        return raw.substr(0, endFragment);
+    const auto startFragment = findOffset("StartFragment:");
+    if (startFragment != std::string::npos && startFragment < raw.size())
+        return raw.substr(startFragment);
+    return raw;
+}
+
+std::string wrapHtml(const std::string& html) {
+    const std::string placeholder =
+        "Version:0.9\r\n"
+        "StartHTML:0000000000\r\n"
+        "EndHTML:0000000000\r\n"
+        "StartFragment:0000000000\r\n"
+        "EndFragment:0000000000\r\n";
+    char buffer[512];
+    const auto headerSize = placeholder.size();
+    const auto startHtml = headerSize;
+    const auto endHtml = headerSize + html.size();
+    const auto startFragment = headerSize;
+    const auto endFragment = headerSize + html.size();
+    std::snprintf(buffer, sizeof(buffer),
+                  "Version:0.9\r\nStartHTML:%010llu\r\nEndHTML:%010llu\r\n"
+                  "StartFragment:%010llu\r\nEndFragment:%010llu\r\n",
+                  static_cast<unsigned long long>(startHtml),
+                  static_cast<unsigned long long>(endHtml),
+                  static_cast<unsigned long long>(startFragment),
+                  static_cast<unsigned long long>(endFragment));
+    std::string out(buffer);
+    if (out.size() < headerSize) out.append(headerSize - out.size(), ' ');
+    out += html;
+    return out;
+}
+
+struct KeyScan {
+    std::uint8_t scan;
+    bool extended;
+};
+
+const std::map<std::uint16_t, KeyScan>& hidScans() {
+    static const std::map<std::uint16_t, KeyScan> table = {
+        {4, {0x1E, false}}, {5, {0x30, false}}, {6, {0x2E, false}}, {7, {0x20, false}},
+        {8, {0x12, false}}, {9, {0x21, false}}, {10, {0x22, false}}, {11, {0x23, false}},
+        {12, {0x17, false}}, {13, {0x24, false}}, {14, {0x25, false}}, {15, {0x26, false}},
+        {16, {0x32, false}}, {17, {0x31, false}}, {18, {0x18, false}}, {19, {0x19, false}},
+        {20, {0x10, false}}, {21, {0x13, false}}, {22, {0x1F, false}}, {23, {0x14, false}},
+        {24, {0x16, false}}, {25, {0x2F, false}}, {26, {0x11, false}}, {27, {0x2D, false}},
+        {28, {0x15, false}}, {29, {0x2C, false}},
+        {30, {0x02, false}}, {31, {0x03, false}}, {32, {0x04, false}}, {33, {0x05, false}},
+        {34, {0x06, false}}, {35, {0x07, false}}, {36, {0x08, false}}, {37, {0x09, false}},
+        {38, {0x0A, false}}, {39, {0x0B, false}},
+        {40, {0x1C, false}}, {41, {0x01, false}}, {42, {0x0E, false}}, {43, {0x0F, false}},
+        {44, {0x39, false}}, {45, {0x0C, false}}, {46, {0x0D, false}}, {47, {0x1A, false}},
+        {48, {0x1B, false}}, {49, {0x2B, false}}, {50, {0x2B, false}}, {51, {0x27, false}},
+        {52, {0x28, false}}, {53, {0x29, false}}, {54, {0x33, false}}, {55, {0x34, false}},
+        {56, {0x35, false}},
+        {57, {0x3A, false}},
+        {58, {0x3B, false}}, {59, {0x3C, false}}, {60, {0x3D, false}}, {61, {0x3E, false}},
+        {62, {0x3F, false}}, {63, {0x40, false}}, {64, {0x41, false}}, {65, {0x42, false}},
+        {66, {0x43, false}}, {67, {0x44, false}}, {68, {0x57, false}}, {69, {0x58, false}},
+        {70, {0x37, true}}, {71, {0x46, false}}, {72, {0x45, false}},
+        {73, {0x52, true}}, {74, {0x47, true}}, {75, {0x49, true}}, {76, {0x53, true}},
+        {77, {0x4F, true}}, {78, {0x51, true}}, {79, {0x4D, true}}, {80, {0x4B, true}},
+        {81, {0x50, true}}, {82, {0x48, true}},
+        {83, {0x45, false}},
+        {84, {0x35, true}}, {85, {0x37, false}}, {86, {0x4A, false}}, {87, {0x4E, false}},
+        {88, {0x1C, true}},
+        {89, {0x4F, false}}, {90, {0x50, false}}, {91, {0x51, false}}, {92, {0x4B, false}},
+        {93, {0x4C, false}}, {94, {0x4D, false}}, {95, {0x47, false}}, {96, {0x48, false}},
+        {97, {0x49, false}}, {98, {0x52, false}}, {99, {0x53, false}},
+        {100, {0x56, false}}, {101, {0x5D, true}},
+        {224, {0x1D, false}}, {225, {0x2A, false}}, {226, {0x38, false}}, {227, {0x5B, true}},
+        {228, {0x1D, true}}, {229, {0x36, false}}, {230, {0x38, true}}, {231, {0x5C, true}},
+    };
+    return table;
+}
+
+const std::map<std::uint16_t, InputControl>& scanToHid() {
+    static const std::map<std::uint16_t, InputControl> table = [] {
+        std::map<std::uint16_t, InputControl> result;
+        for (const auto& [usage, scan] : hidScans()) {
+            const std::uint16_t key = static_cast<std::uint16_t>((scan.extended ? 0x100 : 0) | scan.scan);
+            if (!result.contains(key)) result[key] = InputControl::key(7, usage);
+        }
+        return result;
+    }();
+    return table;
+}
+
+std::optional<InputControl> hidControlFromKeyboard(const KBDLLHOOKSTRUCT& info) {
+    std::uint16_t key = static_cast<std::uint16_t>(
+        ((info.flags & LLKHF_EXTENDED) ? 0x100 : 0) | (info.scanCode & 0xFF));
+    auto it = scanToHid().find(key);
+    if (it == scanToHid().end() && info.vkCode != 0) {
+        UINT scan = MapVirtualKeyW(info.vkCode, MAPVK_VK_TO_VSC);
+        key = static_cast<std::uint16_t>(scan & 0xFF);
+        it = scanToHid().find(key);
+    }
+    if (it == scanToHid().end()) return std::nullopt;
+    return it->second;
+}
+
+std::string displayIdFor(const std::wstring& device) {
+    std::wstring shortened = device;
+    const auto slash = shortened.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) shortened = shortened.substr(slash + 1);
+    return wideToUtf8(shortened.empty() ? device : shortened);
+}
+
+struct MonitorSearch {
+    std::vector<DisplayDescriptor> displays;
+};
+
+BOOL CALLBACK monitorCallback(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+    auto* search = reinterpret_cast<MonitorSearch*>(data);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+    DisplayDescriptor display;
+    display.id = displayIdFor(info.szDevice);
+    if (display.id.empty()) display.id = "display-" + std::to_string(search->displays.size() + 1);
+    display.name = display.id;
+    display.x = info.rcMonitor.left;
+    display.y = info.rcMonitor.top;
+    display.width = info.rcMonitor.right - info.rcMonitor.left;
+    display.height = info.rcMonitor.bottom - info.rcMonitor.top;
+    search->displays.push_back(std::move(display));
+    return TRUE;
+}
+
+}  // namespace
+
+class Win32Platform final : public Platform {
+  public:
+    explicit Win32Platform(std::string dataDirectory) : dataDirectory_(std::move(dataDirectory)) {
+        ensureCom();
+        htmlFormat_ = RegisterClipboardFormatW(L"HTML Format");
+        rtfFormat_ = RegisterClipboardFormatW(L"Rich Text Format");
+        pngFormat_ = RegisterClipboardFormatW(L"PNG");
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(utf8ToWide(dataDirectory_)), ec);
+        logPath_ = dataDirectory_ + "/deskfuse.log";
+    }
+
+    std::vector<DisplayDescriptor> displays() override {
+        MonitorSearch search;
+        EnumDisplayMonitors(nullptr, nullptr, monitorCallback, reinterpret_cast<LPARAM>(&search));
+        if (search.displays.empty()) {
+            DisplayDescriptor display;
+            display.id = "display-1";
+            display.name = "Display";
+            display.x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            display.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            display.width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+            display.height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            search.displays.push_back(std::move(display));
+        }
+        std::sort(search.displays.begin(), search.displays.end(),
+                  [](const auto& a, const auto& b) { return a.id < b.id; });
+        return search.displays;
+    }
+
+    std::uint64_t clipboardSerial() override { return GetClipboardSequenceNumber(); }
+
+    std::optional<ClipboardSnapshot> readClipboard() override {
+        if (!openClipboard()) return std::nullopt;
+        ClipboardSnapshot snapshot;
+        snapshot.serial = clipboardSerial();
+        auto readHandle = [&](UINT format, SIZE_T limit = 8 * 1024 * 1024) -> Bytes {
+            HANDLE handle = GetClipboardData(format);
+            if (!handle) return {};
+            const SIZE_T size = GlobalSize(handle);
+            if (size == 0 || size > limit) return {};
+            auto* data = static_cast<const std::uint8_t*>(GlobalLock(handle));
+            if (!data) return {};
+            Bytes out(data, data + size);
+            GlobalUnlock(handle);
+            return out;
+        };
+        auto readText = [&](UINT format) -> std::string {
+            if (!IsClipboardFormatAvailable(format)) return {};
+            HANDLE handle = GetClipboardData(format);
+            if (!handle) return {};
+            const SIZE_T byteSize = GlobalSize(handle);
+            if (byteSize == 0 || byteSize > 2 * 1024 * 1024) return {};
+            auto* data = static_cast<const wchar_t*>(GlobalLock(handle));
+            if (!data) return {};
+            const SIZE_T size = byteSize / sizeof(wchar_t);
+            std::size_t length = 0;
+            while (length < size && data[length] != L'\0') ++length;
+            std::wstring text(data, length);
+            GlobalUnlock(handle);
+            return wideToUtf8(text);
+        };
+        const std::string text = readText(CF_UNICODETEXT);
+        if (!text.empty()) snapshot.formats["public.utf8-plain-text"] =
+            Bytes(text.begin(), text.end());
+        if (rtfFormat_ && IsClipboardFormatAvailable(rtfFormat_)) {
+            auto raw = readHandle(rtfFormat_);
+            if (!raw.empty()) snapshot.formats["public.rtf"] = std::move(raw);
+        }
+        if (htmlFormat_ && IsClipboardFormatAvailable(htmlFormat_)) {
+            auto raw = readHandle(htmlFormat_);
+            if (!raw.empty()) {
+                std::string html = stripHtmlHeader(std::string(raw.begin(), raw.end()));
+                if (!html.empty())
+                    snapshot.formats["public.html"] = Bytes(html.begin(), html.end());
+            }
+        }
+        if (pngFormat_ && IsClipboardFormatAvailable(pngFormat_)) {
+            auto png = readHandle(pngFormat_);
+            if (!png.empty()) snapshot.formats["public.png"] = std::move(png);
+        }
+        if (!snapshot.formats.contains("public.png") &&
+            (IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB))) {
+            const UINT format = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
+            auto dib = readHandle(format, 16 * 1024 * 1024);
+            if (!dib.empty()) {
+                auto png = dibToPng(dib.data(), dib.size());
+                if (!png.empty()) snapshot.formats["public.png"] = std::move(png);
+            }
+        }
+        CloseClipboard();
+        if (snapshot.formats.empty()) return std::nullopt;
+        return snapshot;
+    }
+
+    bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
+        if (!openClipboard()) return false;
+        if (!EmptyClipboard()) {
+            CloseClipboard();
+            return false;
+        }
+        bool wrote = false;
+        auto setBytes = [&](UINT format, const Bytes& bytes) -> bool {
+            if (bytes.empty()) return false;
+            HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+            if (!memory) return false;
+            void* target = GlobalLock(memory);
+            if (!target) {
+                GlobalFree(memory);
+                return false;
+            }
+            std::memcpy(target, bytes.data(), bytes.size());
+            GlobalUnlock(memory);
+            if (!SetClipboardData(format, memory)) {
+                GlobalFree(memory);
+                return false;
+            }
+            return true;
+        };
+        if (auto it = formats.find("public.utf8-plain-text"); it != formats.end()) {
+            const auto wide = utf8ToWide(std::string(it->second.begin(), it->second.end()));
+            Bytes bytes((wide.size() + 1) * sizeof(wchar_t));
+            std::memcpy(bytes.data(), wide.c_str(), (wide.size() + 1) * sizeof(wchar_t));
+            wrote |= setBytes(CF_UNICODETEXT, bytes);
+        }
+        auto image = formats.end();
+        if (auto png = formats.find("public.png"); png != formats.end()) image = png;
+        else if (auto tiff = formats.find("public.tiff"); tiff != formats.end()) image = tiff;
+        if (image != formats.end()) {
+            auto dib = imageToDib(image->second);
+            if (!dib.empty()) {
+                wrote |= setBytes(CF_DIBV5, dib);
+                if (dib.size() >= sizeof(BITMAPV5HEADER)) {
+                    // Some older applications prefer a plain BITMAPINFOHEADER.
+                    Bytes plain;
+                    const auto* v5 = reinterpret_cast<const BITMAPV5HEADER*>(dib.data());
+                    BITMAPINFOHEADER header{};
+                    header.biSize = sizeof(BITMAPINFOHEADER);
+                    header.biWidth = v5->bV5Width;
+                    header.biHeight = v5->bV5Height;
+                    header.biPlanes = 1;
+                    header.biBitCount = 32;
+                    header.biCompression = BI_RGB;
+                    header.biSizeImage = static_cast<DWORD>(dib.size() - sizeof(BITMAPV5HEADER));
+                    plain.resize(sizeof(BITMAPINFOHEADER) + header.biSizeImage);
+                    std::memcpy(plain.data(), &header, sizeof(header));
+                    std::memcpy(plain.data() + sizeof(header),
+                                dib.data() + sizeof(BITMAPV5HEADER), header.biSizeImage);
+                    wrote |= setBytes(CF_DIB, plain);
+                }
+                if (image->first == "public.png") setBytes(pngFormat_, image->second);
+            }
+        }
+        if (auto it = formats.find("public.html"); it != formats.end()) {
+            const auto wrapped = wrapHtml(std::string(it->second.begin(), it->second.end()));
+            wrote |= setBytes(htmlFormat_, Bytes(wrapped.begin(), wrapped.end()));
+        }
+        if (auto it = formats.find("public.rtf"); it != formats.end()) {
+            wrote |= setBytes(rtfFormat_, it->second);
+        }
+        CloseClipboard();
+        return wrote;
+    }
+
+    void applyInput(const InjectionBatch& batch) override {
+        RECT bounds{};
+        bool haveBounds = false;
+        for (const auto& display : currentDisplays()) {
+            if (display.id == batch.displayId) {
+                bounds.left = static_cast<LONG>(display.x);
+                bounds.top = static_cast<LONG>(display.y);
+                bounds.right = static_cast<LONG>(display.x + display.width);
+                bounds.bottom = static_cast<LONG>(display.y + display.height);
+                haveBounds = true;
+                break;
+            }
+        }
+        if (!haveBounds) {
+            bounds.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            bounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            bounds.right = bounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            bounds.bottom = bounds.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        }
+        std::vector<INPUT> inputs;
+        inputs.reserve(batch.events.size() * 2);
+        auto flush = [&]() {
+            if (inputs.empty()) return;
+            SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+            inputs.clear();
+        };
+        for (const auto& event : batch.events) {
+            switch (event.kind) {
+                case InjectionEvent::Kind::anchor: {
+                    flush();
+                    moveAbsolute(bounds, event.x, event.y);
+                    break;
+                }
+                case InjectionEvent::Kind::move: {
+                    INPUT input{};
+                    input.type = INPUT_MOUSE;
+                    input.mi.dx = static_cast<LONG>(std::lround(event.x + moveRemainderX_));
+                    input.mi.dy = static_cast<LONG>(std::lround(event.y + moveRemainderY_));
+                    moveRemainderX_ += event.x - input.mi.dx;
+                    moveRemainderY_ += event.y - input.mi.dy;
+                    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+                    inputs.push_back(input);
+                    break;
+                }
+                case InjectionEvent::Kind::scrollContinuous: {
+                    INPUT input{};
+                    input.type = INPUT_MOUSE;
+                    input.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(
+                        std::lround(event.y * scrollScale + scrollRemainderY_)));
+                    scrollRemainderY_ += event.y * scrollScale - static_cast<LONG>(input.mi.mouseData);
+                    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                    inputs.push_back(input);
+                    if (event.x != 0) {
+                        INPUT horizontal{};
+                        horizontal.type = INPUT_MOUSE;
+                        horizontal.mi.mouseData = static_cast<DWORD>(static_cast<LONG>(
+                            std::lround(event.x * scrollScale + scrollRemainderX_)));
+                        scrollRemainderX_ +=
+                            event.x * scrollScale - static_cast<LONG>(horizontal.mi.mouseData);
+                        horizontal.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+                        inputs.push_back(horizontal);
+                    }
+                    break;
+                }
+                case InjectionEvent::Kind::scrollDiscrete: {
+                    INPUT vertical{};
+                    vertical.type = INPUT_MOUSE;
+                    vertical.mi.mouseData = static_cast<DWORD>(
+                        static_cast<LONG>(std::lround(event.y)) * WHEEL_DELTA);
+                    vertical.mi.dwFlags = MOUSEEVENTF_WHEEL;
+                    if (vertical.mi.mouseData != 0) inputs.push_back(vertical);
+                    if (event.x != 0) {
+                        INPUT horizontal{};
+                        horizontal.type = INPUT_MOUSE;
+                        horizontal.mi.mouseData = static_cast<DWORD>(
+                            static_cast<LONG>(std::lround(event.x)) * WHEEL_DELTA);
+                        horizontal.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+                        inputs.push_back(horizontal);
+                    }
+                    break;
+                }
+                case InjectionEvent::Kind::keyDown:
+                case InjectionEvent::Kind::keyUp:
+                case InjectionEvent::Kind::keyRepeat: {
+                    if (event.control.type != InputControl::Type::key) break;
+                    const auto it = hidScans().find(event.control.usage);
+                    if (it == hidScans().end()) break;
+                    INPUT input{};
+                    input.type = INPUT_KEYBOARD;
+                    input.ki.wScan = it->second.scan;
+                    input.ki.dwFlags = KEYEVENTF_SCANCODE;
+                    if (it->second.extended) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+                    if (event.kind == InjectionEvent::Kind::keyUp) {
+                        input.ki.dwFlags |= KEYEVENTF_KEYUP;
+                        pressedKeys_.erase((it->second.extended ? 0x100 : 0) | it->second.scan);
+                    } else {
+                        if (event.kind == InjectionEvent::Kind::keyDown)
+                            pressedKeys_.insert((it->second.extended ? 0x100 : 0) | it->second.scan);
+                    }
+                    inputs.push_back(input);
+                    break;
+                }
+                case InjectionEvent::Kind::buttonDown:
+                case InjectionEvent::Kind::buttonUp: {
+                    if (event.control.type != InputControl::Type::button) break;
+                    INPUT input{};
+                    input.type = INPUT_MOUSE;
+                    const bool down = event.kind == InjectionEvent::Kind::buttonDown;
+                    switch (event.control.button) {
+                        case 0: input.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
+                        case 1: input.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; break;
+                        case 2: input.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
+                        case 3:
+                        case 4:
+                            input.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+                            input.mi.mouseData = event.control.button == 3 ? XBUTTON1 : XBUTTON2;
+                            break;
+                        default: break;
+                    }
+                    if (input.mi.dwFlags == 0) break;
+                    if (down) pressedButtons_.insert(event.control.button);
+                    else pressedButtons_.erase(event.control.button);
+                    inputs.push_back(input);
+                    break;
+                }
+            }
+        }
+        flush();
+    }
+
+    void releaseInput() override {
+        std::vector<INPUT> inputs;
+        for (auto key : pressedKeys_) {
+            INPUT input{};
+            input.type = INPUT_KEYBOARD;
+            input.ki.wScan = static_cast<WORD>(key & 0xFF);
+            input.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+            if (key & 0x100) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            inputs.push_back(input);
+        }
+        for (auto button : pressedButtons_) {
+            INPUT input{};
+            input.type = INPUT_MOUSE;
+            switch (button) {
+                case 0: input.mi.dwFlags = MOUSEEVENTF_LEFTUP; break;
+                case 1: input.mi.dwFlags = MOUSEEVENTF_RIGHTUP; break;
+                case 2: input.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
+                case 3:
+                case 4:
+                    input.mi.dwFlags = MOUSEEVENTF_XUP;
+                    input.mi.mouseData = button == 3 ? XBUTTON1 : XBUTTON2;
+                    break;
+                default: break;
+            }
+            if (input.mi.dwFlags != 0) inputs.push_back(input);
+        }
+        if (!inputs.empty()) SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+        pressedKeys_.clear();
+        pressedButtons_.clear();
+        moveRemainderX_ = moveRemainderY_ = 0;
+        scrollRemainderX_ = scrollRemainderY_ = 0;
+    }
+
+    bool startCapture(std::function<void(const CaptureEvent&)> callback) override {
+        if (captureActive_.exchange(true)) return false;
+        if (captureThread_.joinable()) captureThread_.join();
+        captureCallback_ = std::move(callback);
+        emergencyEscape_ = false;
+        GetCursorPos(&lastMousePoint_);
+        auto started = std::make_shared<std::promise<bool>>();
+        auto future = started->get_future();
+        captureThread_ = std::thread([this, started] { captureLoop(started); });
+        const bool ok = future.get();
+        if (!ok) {
+            captureActive_ = false;
+            if (captureThread_.joinable()) captureThread_.join();
+            captureCallback_ = {};
+            return false;
+        }
+        return true;
+    }
+
+    void stopCapture() override {
+        if (!captureActive_.exchange(false)) {
+            if (captureThread_.joinable()) captureThread_.join();
+            captureCallback_ = {};
+            return;
+        }
+        if (captureThreadId_ != 0) PostThreadMessageW(captureThreadId_, WM_QUIT, 0, 0);
+        if (captureThread_.joinable()) captureThread_.join();
+        captureCallback_ = {};
+        captureThreadId_ = 0;
+    }
+
+    std::string dataDirectory() override { return dataDirectory_; }
+
+    void log(const std::string& line) override {
+        OutputDebugStringW((L"[DeskFuse] " + utf8ToWide(line) + L"\n").c_str());
+        if (logPath_.empty()) return;
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(std::filesystem::path(utf8ToWide(logPath_)), ec);
+        if (!ec && size > 2 * 1024 * 1024) {
+            auto rotated = utf8ToWide(logPath_ + ".1");
+            std::filesystem::rename(std::filesystem::path(utf8ToWide(logPath_)),
+                                    std::filesystem::path(rotated), ec);
+        }
+        std::ofstream out(std::filesystem::path(utf8ToWide(logPath_)),
+                          std::ios::binary | std::ios::app);
+        if (out) {
+            out << line << "\n";
+            out.flush();
+        }
+    }
+
+  private:
+    bool openClipboard() {
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            if (OpenClipboard(nullptr)) return true;
+            Sleep(8);
+        }
+        return false;
+    }
+
+    std::vector<DisplayDescriptor> currentDisplays() {
+        MonitorSearch search;
+        EnumDisplayMonitors(nullptr, nullptr, monitorCallback, reinterpret_cast<LPARAM>(&search));
+        return search.displays;
+    }
+
+    void moveAbsolute(const RECT& bounds, double x, double y) {
+        const int virtualWidth = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int virtualHeight = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        const int virtualX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int virtualY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const double targetX = std::clamp(bounds.left + x, static_cast<double>(bounds.left),
+                                          static_cast<double>(bounds.right - 1));
+        const double targetY = std::clamp(bounds.top + y, static_cast<double>(bounds.top),
+                                          static_cast<double>(bounds.bottom - 1));
+        const LONG absoluteX = static_cast<LONG>(
+            std::lround((targetX - virtualX) * 65535.0 / (virtualWidth - 1)));
+        const LONG absoluteY = static_cast<LONG>(
+            std::lround((targetY - virtualY) * 65535.0 / (virtualHeight - 1)));
+        INPUT input{};
+        input.type = INPUT_MOUSE;
+        input.mi.dx = absoluteX;
+        input.mi.dy = absoluteY;
+        input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        SendInput(1, &input, sizeof(INPUT));
+    }
+
+    static Win32Platform* captureOwner_;
+    static LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam);
+    LRESULT handleKeyboard(WPARAM wParam, LPARAM lParam);
+    LRESULT handleMouse(WPARAM wParam, LPARAM lParam);
+    void captureLoop(const std::shared_ptr<std::promise<bool>>& started);
+    void emitCapture(CaptureEvent event) {
+        if (!captureActive_) return;
+        if (captureCallback_) captureCallback_(event);
+    }
+
+    std::thread captureThread_;
+    std::atomic<bool> captureActive_{false};
+    std::function<void(const CaptureEvent&)> captureCallback_;
+    DWORD captureThreadId_ = 0;
+    HHOOK keyboardHandle_ = nullptr;
+    HHOOK mouseHandle_ = nullptr;
+    POINT lastMousePoint_{};
+    std::atomic<bool> controlDown_{false};
+    std::atomic<bool> altDown_{false};
+    bool emergencyEscape_ = false;
+
+    std::string dataDirectory_;
+    std::string logPath_;
+    UINT htmlFormat_ = 0;
+    UINT rtfFormat_ = 0;
+    UINT pngFormat_ = 0;
+    std::set<std::uint16_t> pressedKeys_;
+    std::set<std::uint8_t> pressedButtons_;
+    double moveRemainderX_ = 0;
+    double moveRemainderY_ = 0;
+    double scrollRemainderX_ = 0;
+    double scrollRemainderY_ = 0;
+    double scrollScale = 12.0;
+};
+
+Win32Platform* Win32Platform::captureOwner_ = nullptr;
+
+void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& started) {
+    captureThreadId_ = GetCurrentThreadId();
+    captureOwner_ = this;
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    keyboardHandle_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, instance, 0);
+    mouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, instance, 0);
+    if (!keyboardHandle_ || !mouseHandle_) {
+        if (keyboardHandle_) UnhookWindowsHookEx(keyboardHandle_);
+        if (mouseHandle_) UnhookWindowsHookEx(mouseHandle_);
+        keyboardHandle_ = mouseHandle_ = nullptr;
+        captureOwner_ = nullptr;
+        started->set_value(false);
+        return;
+    }
+    started->set_value(true);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    if (captureActive_.exchange(false)) {
+        CaptureEvent event;
+        event.kind = CaptureEvent::Kind::emergency;
+        if (captureCallback_) captureCallback_(event);
+    }
+    if (keyboardHandle_) UnhookWindowsHookEx(keyboardHandle_);
+    if (mouseHandle_) UnhookWindowsHookEx(mouseHandle_);
+    keyboardHandle_ = mouseHandle_ = nullptr;
+    if (captureOwner_ == this) captureOwner_ = nullptr;
+}
+
+LRESULT CALLBACK Win32Platform::keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
+    auto* owner = captureOwner_;
+    if (code < 0 || !owner || !owner->captureActive_) return CallNextHookEx(nullptr, code, wParam, lParam);
+    return owner->handleKeyboard(wParam, lParam);
+}
+
+LRESULT CALLBACK Win32Platform::mouseHook(int code, WPARAM wParam, LPARAM lParam) {
+    auto* owner = captureOwner_;
+    if (code < 0 || !owner || !owner->captureActive_) return CallNextHookEx(nullptr, code, wParam, lParam);
+    return owner->handleMouse(wParam, lParam);
+}
+
+LRESULT Win32Platform::handleKeyboard(WPARAM wParam, LPARAM lParam) {
+    const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+    if (info->flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, HC_ACTION, wParam, lParam);
+    const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+    if (info->vkCode == VK_CONTROL || info->vkCode == VK_LCONTROL || info->vkCode == VK_RCONTROL) {
+        controlDown_ = down;
+    } else if (info->vkCode == VK_MENU || info->vkCode == VK_LMENU || info->vkCode == VK_RMENU) {
+        altDown_ = down;
+    } else if (down && info->vkCode == VK_ESCAPE && controlDown_ && altDown_) {
+        emergencyEscape_ = true;
+        emitCapture({CaptureEvent::Kind::emergency});
+        return 1;
+    } else if (!down && info->vkCode == VK_ESCAPE && emergencyEscape_) {
+        emergencyEscape_ = false;
+        return 1;
+    }
+    auto control = hidControlFromKeyboard(*info);
+    if (!control) return 1;
+    CaptureEvent event;
+    event.kind = down ? CaptureEvent::Kind::keyDown : CaptureEvent::Kind::keyUp;
+    event.control = *control;
+    emitCapture(event);
+    return 1;
+}
+
+LRESULT Win32Platform::handleMouse(WPARAM wParam, LPARAM lParam) {
+    const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+    if (info->flags & LLMHF_INJECTED) return CallNextHookEx(nullptr, HC_ACTION, wParam, lParam);
+    CaptureEvent event;
+    switch (wParam) {
+        case WM_MOUSEMOVE: {
+            const int dx = info->pt.x - lastMousePoint_.x;
+            const int dy = info->pt.y - lastMousePoint_.y;
+            lastMousePoint_ = info->pt;
+            if (dx == 0 && dy == 0) return 1;
+            event.kind = CaptureEvent::Kind::move;
+            event.dx = dx;
+            event.dy = dy;
+            emitCapture(event);
+            return 1;
+        }
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONUP:
+            event.control = InputControl::mouseButton(0);
+            event.kind = wParam == WM_LBUTTONDOWN ? CaptureEvent::Kind::buttonDown
+                                                  : CaptureEvent::Kind::buttonUp;
+            break;
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONUP:
+            event.control = InputControl::mouseButton(1);
+            event.kind = wParam == WM_RBUTTONDOWN ? CaptureEvent::Kind::buttonDown
+                                                  : CaptureEvent::Kind::buttonUp;
+            break;
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONUP:
+            event.control = InputControl::mouseButton(2);
+            event.kind = wParam == WM_MBUTTONDOWN ? CaptureEvent::Kind::buttonDown
+                                                  : CaptureEvent::Kind::buttonUp;
+            break;
+        case WM_XBUTTONDOWN:
+        case WM_XBUTTONUP: {
+            const WORD button = HIWORD(info->mouseData);
+            event.control = InputControl::mouseButton(button == XBUTTON1 ? 3 : 4);
+            event.kind = wParam == WM_XBUTTONDOWN ? CaptureEvent::Kind::buttonDown
+                                                  : CaptureEvent::Kind::buttonUp;
+            break;
+        }
+        case WM_MOUSEWHEEL: {
+            const SHORT delta = GET_WHEEL_DELTA_WPARAM(info->mouseData);
+            event.kind = CaptureEvent::Kind::scroll;
+            event.scrollY = static_cast<double>(delta) / WHEEL_DELTA;
+            break;
+        }
+        case WM_MOUSEHWHEEL: {
+            const SHORT delta = GET_WHEEL_DELTA_WPARAM(info->mouseData);
+            event.kind = CaptureEvent::Kind::scroll;
+            event.scrollX = static_cast<double>(delta) / WHEEL_DELTA;
+            break;
+        }
+        default:
+            return 1;
+    }
+    emitCapture(event);
+    return 1;
+}
+
+std::unique_ptr<Platform> makeWin32Platform(const std::string& directory) {
+    return std::make_unique<Win32Platform>(directory);
+}
+
+}  // namespace dfw
