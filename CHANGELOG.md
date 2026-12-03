@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [0.9.5] — 2026-12-03 · 打开即互相发现、企业网双通道发现与单播唤醒配对
+
+- 两台 Mac 打开 DeskFuse 后自动互相发现：应用就绪后在非临时、未锁屏状态下通过 Bonjour 与 UDP 47652 信标对外通告 `presence`，设备页直接列出附近 Mac，不必先点「添加电脑」；发现报文只提供位置与显示提示，绝不授予信任，实际连接仍需标准 mTLS 双向配对与对端人工「允许」。
+- 单播唤醒配对：点击处于 `presence` 状态的附近 Mac 时，用有界 UDP `pairRequest` 让对方开启 60 秒临时配对窗口（含并发、全局/单来源/拒绝冷却限流），随后走常规配对流程。
+- 企业/办公网双通道发现：`NativeDiscovery` 并行运行 Bonjour `NWBrowser` 与 `NativeLanScanner`，用 `IP_BOUND_IF` 显式绑定物理与雷电接口绕过代理 TUN，组合子网广播、`sysctl` ARP 邻居缓存单播和限速分批子网探测，按 `(fingerprint, purpose)` 合并去重且 `pairing` 优先覆盖 `presence`，并排除 `bridge100+` 虚拟网桥；即使网络拦截 mDNS 组播与广播也能发现对方。
+- 本地网络权限与提示：区分单播 `sendto` 的 `EPERM` / `EACCES` / `EHOSTUNREACH`，在设备页准确显示本地网络权限受限状态，授权后自动恢复扫描。
+- 配对弹窗与传输层修复：`PairingRequestAlert` 不再只绑定 `state.devices`，停在剪贴板页或窗口在后台时也能弹出审批，`AddDeviceSheet` 顶部补充内联审批提示避免弹窗遮挡；`NativeMainNode.acceptQUIC` 补齐 `nw_listener_set_advertise_descriptor`，纯 QUIC 等待模式也能发布 Bonjour；`NativePairingNode` 去除 `remoteEndpoint` 中 IPv4 的接口作用域，修复多网卡与虚拟网桥下的 pinned 重连超时；设备页刷新按钮重新触发扫描，并修复 `presence → pairing` 切换时的点击竞态；`Info.plist` 的 `NSBonjourServices` 更新为 `_deskfuse2._tcp`。
+
 ## [0.9.4] — 2026-12-03 · 自动更新目标对齐、飞书图片捕获、历史粘贴置顶与 MX 接管自愈
 
 - 自动更新元数据对齐：发布脚本 `scripts/release.py` 将 v2 应用包 zip 的 `build-info.json` 目标名修正为 `macos-arm64` / `macos-x86_64`（保留旧版 DMG 的 `aarch64-apple-darwin` / `x86_64-apple-darwin` 兼容），同时让客户端校验同时兼容两套目标名并加入跨端契约测试，彻底杜绝已安装客户端更新时报「`build-info.json` 缺少 `macos-arm64` 目标记录」。
