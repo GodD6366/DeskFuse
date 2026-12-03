@@ -271,19 +271,28 @@ def token() -> str:
     return value
 
 
+API_ATTEMPTS = 3
+
+
 def api(path: str, *, missing_ok: bool = False) -> dict | None:
     token_value = token()
     request = urllib.request.Request("https://api.github.com/" + path, headers={
         "Authorization": f"Bearer {token_value}", "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "deskfuse-release",
     })
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        if error.code == 404 and missing_ok:
-            return None
-        raise ValueError(f"GitHub API request failed: HTTP {error.code}") from None
+    for attempt in range(1, API_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and missing_ok:
+                return None
+            raise ValueError(f"GitHub API request failed: HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == API_ATTEMPTS:
+                raise
+            time.sleep(attempt)
+    return None
 
 
 def remote_asset_digests(repo: str, tag: str, release: dict,
@@ -506,7 +515,7 @@ def publish(directory: Path, repo: str, tag: str, commit: str, include_windows: 
         signing_note = "**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP."
     else:
         signing_note = "**Experimental prerelease: ad-hoc signed, not notarized.** macOS may block launch; see README installation limitations."
-    notes = (f"macOS 15+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
+    notes = (f"macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
              "Website download: open the app zip and follow the install window. "
              "Homebrew also installs the app zip. An installed Developer ID build replaces itself from "
              f"`{ARM64_APP_ZIP}` and does not show that window. "
