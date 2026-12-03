@@ -247,7 +247,13 @@ public final class NativePairingNode {
             guard let self else { return }
             if pinned == nil {
                 if self.role == .initiator, case let .hostPort(host, _) = connection.currentPath?.remoteEndpoint ?? connection.endpoint,
-                   !NativeConnectionRoute.isIPv6Host(host) { self.remoteHost = host }
+                   !NativeConnectionRoute.isIPv6Host(host) {
+                    if case let .ipv4(address) = host, let unscoped = IPv4Address(address.rawValue) {
+                        self.remoteHost = .ipv4(unscoped)
+                    } else {
+                        self.remoteHost = host
+                    }
+                }
                 self.initialAuthentications += 1
                 self.initialAdmission.close()
                 self.initialListener?.cancel(); self.initialListener = nil

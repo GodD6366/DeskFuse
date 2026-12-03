@@ -376,7 +376,7 @@ struct MainShellView: View {
         .background(DFPalette.sidebar(scheme))
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
-        .modifier(PairingRequestAlert(devices: state.devices))
+        .modifier(PairingRequestAlert(devices: state.devices ?? runtime.devices))
         .sheet(isPresented: $cleanupPresented) { LegacyCleanupView(model: legacyCleanup) }
         .onAppear { legacyCleanup.refreshPresence() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

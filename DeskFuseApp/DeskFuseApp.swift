@@ -63,6 +63,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
         runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure,
                              requiredHistoryCapacity: requiredHistoryCapacity)
+        if !selfChecking {
+            runtime.onPairingRequest = { [weak self] in
+                self?.showMainWindow()
+            }
+        }
         DeskFuseSupport.runtime = runtime
         configureUpdateSafety()
         if !selfChecking {
@@ -348,6 +353,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         catch { selected = runtime.directory; locationFailure = "迁移数据选择未能读取：\(error.localizedDescription)" }
         runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure,
                              requiredHistoryCapacity: requiredHistoryCapacity)
+        if !selfChecking {
+            runtime.onPairingRequest = { [weak self] in
+                self?.showMainWindow()
+            }
+        }
         DeskFuseSupport.runtime = runtime
         DFLog.info("app", "结束本地维护，重新打开运行时")
         configureUpdateSafety()
