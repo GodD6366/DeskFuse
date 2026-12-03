@@ -330,7 +330,7 @@ public struct UpdateArtifactDescriptor: Codable, Equatable, Sendable {
         fileName: String,
         size: UInt64,
         sha256: String,
-        minimumOS: String = "15.0.0"
+        minimumOS: String = "14.0.0"
     ) {
         self.target = target
         self.kind = kind

@@ -1,7 +1,6 @@
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
-import Synchronization
 import Testing
 @testable import DeskFuseCore
 

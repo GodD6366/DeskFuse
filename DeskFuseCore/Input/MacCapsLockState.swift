@@ -3,7 +3,6 @@ import Darwin
 import Foundation
 import IOKit
 import IOKit.hidsystem
-import Synchronization
 
 /// IOHIDSystem owns the Caps Lock latch. A Quartz `.flagsChanged` event updates
 /// the flags applications see but, verified on macOS 27, does not toggle this

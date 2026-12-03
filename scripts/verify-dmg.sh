@@ -128,7 +128,7 @@ import re, subprocess, sys
 for binary in sys.argv[1:]:
     load = subprocess.check_output(["otool", "-l", binary], text=True)
     versions = re.findall(r"\bminos\s+(\d+\.\d+)", load)
-    if not versions or any(tuple(map(int, v.split("."))) > (15, 0) for v in versions):
+    if not versions or any(tuple(map(int, v.split("."))) > (14, 0) for v in versions):
         raise SystemExit(f"error: unsupported deployment target in {binary}: {versions}")
     sdks = re.findall(r"\bsdk\s+(\d+\.\d+)", load)
     if binary.endswith("/deskfuse-app") and (not sdks or any(int(v.split(".")[0]) < 26 for v in sdks)):
@@ -176,13 +176,17 @@ if [[ "$SIGNING_STATUS" != "ad-hoc" ]]; then
   codesign --verify --strict "$BROKER_BIN"
   codesign --verify --deep --strict "$DRIVER_BUNDLE"
   python3 - "$BROKER_BIN" "$BROKER_META" "$DRIVER_BIN" <<'PYAUDIO'
-import hashlib, json, pathlib, subprocess, sys
+import hashlib, json, pathlib, re, subprocess, sys
 broker_bin, broker_meta, driver_bin = map(pathlib.Path, sys.argv[1:4])
 meta = json.loads(broker_meta.read_text())
 actual_sha = hashlib.sha256(broker_bin.read_bytes()).hexdigest()
 if meta.get("broker_sha256") != actual_sha:
     raise SystemExit("error: DeskFuseAudioBroker.build.json sha256 does not match signed broker")
 for binary in (broker_bin, driver_bin):
+    load = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+    versions = re.findall(r"\bminos\s+(\d+\.\d+)", load)
+    if not versions or any(tuple(map(int, v.split("."))) > (14, 0) for v in versions):
+        raise SystemExit(f"error: unsupported deployment target in audio component {binary}: {versions}")
     links = subprocess.check_output(["otool", "-L", str(binary)], text=True)
     foreign = [
         line.strip().split(" (", 1)[0]
@@ -230,7 +234,7 @@ expected = {
     "CFBundleIconFile": "DeskFuse.icns",
     "CFBundleIdentifier": "com.deskfuse.app",
     "CFBundleExecutable": "deskfuse-app",
-    "LSMinimumSystemVersion": "15.0",
+    "LSMinimumSystemVersion": "14.0",
 }
 for key, value in expected.items():
     if info.get(key) != value:

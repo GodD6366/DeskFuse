@@ -1,6 +1,5 @@
 import Foundation
 @preconcurrency import Network
-import Synchronization
 
 public enum BulkConnectionPhase: String, Sendable { case prepared, waiting, connecting, binding, active, closed }
 private final class BulkAdmission: Sendable {

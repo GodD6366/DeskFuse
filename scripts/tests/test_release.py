@@ -97,7 +97,7 @@ class ReleaseTests(unittest.TestCase):
                               swift_version="Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)")
             info = json.loads((self.root / "build-info.json").read_text())
             self.assertEqual(info["swift"], "Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)")
-            self.assertEqual(info["minimum_macos"], "15.0")
+            self.assertEqual(info["minimum_macos"], "14.0")
             with self.assertRaises(ValueError):
                 release.inventory(self.root, self.commit, include_windows=False, swift_version="6.4.2")
 

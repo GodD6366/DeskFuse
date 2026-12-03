@@ -22,7 +22,7 @@ PRODUCTION_BUNDLE_ID = "com.deskfuse.app"
 # v2 native version file at repository root.
 NATIVE_VERSION = (ROOT / "VERSION").read_text().strip()
 APP_INTENTS_MODULE = "DeskFuseApp"
-APP_INTENTS_DEPLOYMENT_TARGET = "15.0"
+APP_INTENTS_DEPLOYMENT_TARGET = "14.0"
 APP_INTENTS_EXPECTED_ACTIONS = {"RunWorkflowIntent", "RunWorkflowRuleIntent"}
 APP_INTENTS_EXPECTED_ENTITIES = {"WorkflowEntity", "WorkflowRuleEntity"}
 
@@ -891,7 +891,7 @@ def main() -> None:
     extra_cc_flags = ["-Xcc", "-O2"] if configuration == "debug" else []
     # Swift Build can stamp the deployment target as the linked SDK version; pass
     # the real macOS SDK version so AppKit/SwiftUI opt into macOS 26+ Liquid Glass
-    # while keeping LSMinimumSystemVersion / minos at 15.0.
+    # while keeping LSMinimumSystemVersion / minos at 14.0.
     sdk_version = subprocess.check_output(
         ["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True
     ).strip()
@@ -985,7 +985,7 @@ def main() -> None:
             "CFBundleName": app_name, "CFBundleDisplayName": app_name,
             "CFBundleIconFile": "DeskFuse.icns",
             "CFBundlePackageType": "APPL", "CFBundleVersion": bundle_version, "CFBundleShortVersionString": short_version,
-            "LSMinimumSystemVersion": "15.0", "LSUIElement": False,
+            "LSMinimumSystemVersion": "14.0", "LSUIElement": False,
             "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
             "NSLocalNetworkUsageDescription": "在局域网发现和连接你允许配对的设备，以共享键鼠、剪贴板和文件。",
             "NSLocationWhenInUseUsageDescription": "DeskFuse 需要读取当前 Wi-Fi 名称，以应用你保存的家里或公司主控规则与屏幕排布；不会收集地理位置。",

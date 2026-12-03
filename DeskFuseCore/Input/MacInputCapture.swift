@@ -3,7 +3,6 @@ import CoreGraphics
 import Carbon.HIToolbox
 import Darwin
 import Foundation
-import Synchronization
 
 /// WindowServer background cursor opt-in so a background DeskFuse process can
 /// hide/restore the local pointer during remote control without stealing focus.

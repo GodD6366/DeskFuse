@@ -37,7 +37,7 @@
 - tag 所指提交中的根 `VERSION` 为 `X.Y.Z`；
 - tag 所指提交中的 `release.json.version` 为 `X.Y.Z`。
 
-`main` 为 v2 原生实现（macOS 15+），通过 `.github/workflows/release.yml` 与 `scripts/package-macos.sh` 发布双架构应用包与 DMG，见 `docs/RELEASING.md`。v1 源码与历史发行入口保留在 `v1-mygo` 分支。
+`main` 为 v2 原生实现（macOS 14+），通过 `.github/workflows/release.yml` 与 `scripts/package-macos.sh` 发布双架构应用包与 DMG，见 `docs/RELEASING.md`。v1 源码与历史发行入口保留在 `v1-mygo` 分支。
 
 ## 0.4.5 发布事故记录（2026-09-24）
 

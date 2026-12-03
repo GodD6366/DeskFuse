@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "DeskFuseNative",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS(.v14)],
     products: [
         .library(name: "DeskFuseCore", targets: ["DeskFuseCore"]),
         .executable(name: "DeskFuseNativeApp", targets: ["DeskFuseApp"]),

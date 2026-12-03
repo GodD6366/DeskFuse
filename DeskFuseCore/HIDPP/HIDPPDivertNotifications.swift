@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 public enum HIDPPReprogNotification: Sendable, Equatable {
     /// `divertedButtonsEvent` (function 0): zero to four currently pressed
