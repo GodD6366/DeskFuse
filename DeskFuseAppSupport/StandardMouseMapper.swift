@@ -47,7 +47,21 @@ public final class StandardMouseMapper {
         }
         self.profile = enabled ? profile : nil
         if self.profile == nil, held.isEmpty, tap != nil { close() }
-        guard self.profile != nil, tap == nil else { return }
+        guard self.profile != nil else { return }
+        if let existingTap = tap {
+            if !CFMachPortIsValid(existingTap) {
+                teardownTap()
+            } else if !CGEvent.tapIsEnabled(tap: existingTap) {
+                CGEvent.tapEnable(tap: existingTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: existingTap) {
+                    teardownTap()
+                } else {
+                    return
+                }
+            } else {
+                return
+            }
+        }
         let types: [CGEventType] = [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown,
                                      .rightMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseUp, .otherMouseDragged]
         let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
@@ -68,14 +82,18 @@ public final class StandardMouseMapper {
     }
 
     public func close() {
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        tap = nil
-        source = nil
+        teardownTap()
         profile = nil
         releaseReplacements()
         held.removeAll()
         sink = nil
+    }
+
+    private func teardownTap() {
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        if let tap { CFMachPortInvalidate(tap) }
+        tap = nil
+        source = nil
     }
 
     private func receive(_ type: CGEventType, event: CGEvent) -> Bool {

@@ -29,6 +29,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var runtime: AppRuntime!
     private var selfChecking = false
     private var terminateSignal: DispatchSourceSignal?
+    private var terminationInProgress = false
     private let autoMigration = AutoMigrationBannerState()
     private let legacyCleanup = LegacyCleanupModel()
     private var autoMigrationTask: Task<Void, Never>?
@@ -67,7 +68,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if !selfChecking {
             signal(SIGTERM, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-            source.setEventHandler { NSApp.terminate(nil) }
+            source.setEventHandler { [weak self] in self?.handleTerminateSignal() }
             terminateSignal = source
             source.resume()
             observeSystemEvents()
@@ -605,10 +606,18 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
 
+    private func handleTerminateSignal() {
+        guard !terminationInProgress else { return }
+        DFLog.info("app", "收到 SIGTERM，请求正常退出")
+        NSApp.terminate(nil)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if selfChecking { return .terminateNow }
+        if terminationInProgress { return .terminateLater }
         if legacyCleanup.removing != nil { return .terminateCancel }
         if runtime?.updates.handoffToHelper == true {
+            terminationInProgress = true
             // The helper waits at most 60 s for this process to exit; an owner stuck in close must not strand the update.
             let reply = UpdateQuitReply()
             let finish: @MainActor () -> Void = { [weak self] in
@@ -625,14 +634,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             DFLog.info("app", "退出被推迟：维护、迁移或音频组件安装正在进行")
             return .terminateCancel
         }
+        terminationInProgress = true
         DFLog.info("app", "开始退出，关闭运行时")
         Task {
             do {
                 try await runtime.close()
+                DFLog.info("app", "运行时已关闭，准备退出")
                 teardownHistoryPanel()
                 sender.reply(toApplicationShouldTerminate: true)
             }
             catch {
+                terminationInProgress = false
                 DFLog.error("app", "退出前关闭运行时失败，已取消退出", error: error)
                 showHistory()
                 controller?.model.error = "剪贴板内容尚未保存，窗口已保留。请重试退出，或在帮助菜单复制版本与环境信息后反馈。"

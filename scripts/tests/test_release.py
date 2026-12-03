@@ -133,9 +133,25 @@ class ReleaseTests(unittest.TestCase):
         (self.root / ".signing").write_text("developer-id\ntrue\n")
         self.make_inventory()
         info = json.loads((self.root / "build-info.json").read_text())
-        self.assertTrue(all(item["signing"] == "developer-id" for item in info["targets"] if item["target"].endswith("apple-darwin")))
-        self.assertTrue(all(item["notarized"] for item in info["targets"] if item["target"].endswith("apple-darwin")))
+        macos_targets = [item for item in info["targets"] if item["target"] != "win-x64"]
+        self.assertEqual(len(macos_targets), 4)
+        self.assertTrue(all(item["signing"] == "developer-id" for item in macos_targets))
+        self.assertTrue(all(item["notarized"] for item in macos_targets))
         release.verify_inventory(self.root, self.data, self.commit)
+
+    def test_build_info_targets_match_native_updater_contract(self):
+        native_models = (Path(__file__).parents[2] / "DeskFuseCore/Update/NativeUpdateModels.swift").read_text()
+        self.assertIn('case .arm64: "macos-arm64"', native_models)
+        self.assertIn('case .x86_64: "macos-x86_64"', native_models)
+        self.assertEqual(release.TARGET_ASSETS[release.ARM64_APP_ZIP], "macos-arm64")
+        self.assertEqual(release.TARGET_ASSETS[release.X86_64_APP_ZIP], "macos-x86_64")
+        self.assertEqual(release.TARGET_ASSETS[release.DISTRIBUTION["assets"]["arm64"]], "aarch64-apple-darwin")
+        self.assertEqual(release.TARGET_ASSETS[release.DISTRIBUTION["assets"]["x86_64"]], "x86_64-apple-darwin")
+        self.make_macos_inventory()
+        info = json.loads((self.root / "build-info.json").read_text())
+        by_asset = {item["asset"]: item["target"] for item in info["targets"]}
+        self.assertEqual(by_asset[release.ARM64_APP_ZIP], "macos-arm64")
+        self.assertEqual(by_asset[release.X86_64_APP_ZIP], "macos-x86_64")
 
     def test_notarized_ad_hoc_is_rejected(self):
         (self.root / ".signing").write_text("ad-hoc\ntrue\n")

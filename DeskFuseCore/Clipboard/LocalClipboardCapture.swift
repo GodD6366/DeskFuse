@@ -272,10 +272,19 @@ public enum ClipboardCaptureWire {
     }
 
     private static func singleFramePNG(_ data: Data) -> Data? {
+        rasterPNG(data, allowMultipleFrames: false)
+    }
+
+    private static func firstFramePNG(_ data: Data) -> Data? {
+        rasterPNG(data, allowMultipleFrames: true)
+    }
+
+    private static func rasterPNG(_ data: Data, allowMultipleFrames: Bool) -> Data? {
         guard data.count >= 8,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               let identifier = CGImageSourceGetType(source) as String?, feishuRasterTypes.contains(identifier),
-              CGImageSourceGetCount(source) == 1,
+              let count = Optional(CGImageSourceGetCount(source)),
+              allowMultipleFrames ? count >= 1 : count == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
               let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
@@ -285,7 +294,7 @@ public enum ClipboardCaptureWire {
               CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
             return nil
         }
-        if identifier == "public.png" { return data }
+        if identifier == "public.png", count == 1 { return data }
         let encoded = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil) else {
             return nil
@@ -296,26 +305,116 @@ public enum ClipboardCaptureWire {
         return png.isEmpty ? nil : png
     }
 
-    private static let feishuRasterTypes = ["public.png", "public.jpeg", "public.tiff", "org.webmproject.webp", "public.heic"]
+    private static let feishuRasterTypes = [
+        "public.png", "public.jpeg", "public.tiff", "org.webmproject.webp",
+        "public.heic", "com.compuserve.gif", "com.microsoft.bmp",
+    ]
+    private static let feishuImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tif", "tiff", "webp", "heic", "gif", "bmp",
+    ]
 
-    public static func feishuImage(sourceAppID: String?, items: [NSPasteboardItem], maximum: Int) throws -> Data? {
-        guard let sourceAppID, ["com.electron.lark", "com.bytedance.feishu", "com.bytedance.lark"].contains(sourceAppID.lowercased()) else { return nil }
+    public static func isFeishuBundleID(_ sourceAppID: String?) -> Bool {
+        guard let lower = sourceAppID?.lowercased(), !lower.isEmpty else { return false }
+        let prefixes = ["com.electron.lark", "com.bytedance.feishu", "com.bytedance.lark"]
+        return prefixes.contains { lower == $0 || lower.hasPrefix($0 + ".") }
+    }
+
+    /// Detects Feishu/Lark staged image files (e.g. `LarkShell` cache or
+    /// temporary `img_v3_*` files) even when the user switches windows before
+    /// the clipboard poll observes the copy.
+    public static func isFeishuCachedImageFile(
+        _ url: URL,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        guard let resolved = resolvedLocalFileURL(url) else { return false }
+        let ext = resolved.pathExtension.lowercased()
+        guard ext.isEmpty || feishuImageExtensions.contains(ext) else { return false }
+        let parts = resolved.path.split(separator: "/", omittingEmptySubsequences: true).map { $0.lowercased() }
+        guard !parts.isEmpty else { return false }
+        if parts.contains("group.com.apple.coreservices.useractivityd") { return false }
+        let feishuDirs: Set<String> = [
+            "larkshell", "feishu", "lark", "com.electron.lark", "com.bytedance.feishu", "com.bytedance.lark",
+        ]
+        if let libraryIndex = parts.firstIndex(of: "library"), libraryIndex + 1 < parts.count {
+            let bucket = parts[libraryIndex + 1]
+            if bucket == "application support" || bucket == "caches" || bucket == "containers" {
+                if parts.dropFirst(libraryIndex + 2).contains(where: { feishuDirs.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        let fileName = parts.last ?? ""
+        if (fileName.hasPrefix("img_v3_") || fileName.hasPrefix("img_v2_")),
+           isTemporaryClipboardFile(resolved, temporaryDirectory: temporaryDirectory, homeDirectory: homeDirectory) {
+            return true
+        }
+        return false
+    }
+
+    private static func resolvedLocalFileURL(_ url: URL) -> URL? {
+        guard url.isFileURL else { return nil }
+        guard url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
+        let resolved: URL
+        if (url as NSURL).isFileReferenceURL() || url.path.hasPrefix("/.file/id=") {
+            guard let pathURL = (url as NSURL).filePathURL else { return nil }
+            resolved = pathURL
+        } else {
+            resolved = url
+        }
+        guard resolved.isFileURL,
+              resolved.host == nil || resolved.host == "" || resolved.host == "localhost",
+              !(resolved as NSURL).isFileReferenceURL(),
+              !resolved.path.hasPrefix("/.file/id=") else { return nil }
+        return resolved
+    }
+
+    public static func feishuImage(
+        sourceAppID: String?,
+        items: [NSPasteboardItem],
+        fileURLs: [URL] = [],
+        maximum: Int
+    ) throws -> Data? {
+        let isFeishuApp = isFeishuBundleID(sourceAppID)
+        var resolvedFiles: [URL] = []
+        if !fileURLs.isEmpty {
+            for candidate in fileURLs {
+                if let resolved = resolvedLocalFileURL(candidate) {
+                    resolvedFiles.append(resolved)
+                }
+            }
+        } else {
+            for item in items where item.types.contains(.fileURL) {
+                if let value = item.string(forType: .fileURL),
+                   let raw = URL(string: value),
+                   let resolved = resolvedLocalFileURL(raw) {
+                    resolvedFiles.append(resolved)
+                }
+            }
+        }
+
+        if !isFeishuApp {
+            guard sourceAppID?.lowercased() != "com.apple.finder",
+                  resolvedFiles.count == 1,
+                  let single = resolvedFiles.first,
+                  isFeishuCachedImageFile(single) else { return nil }
+        }
+
         let images = items.filter { item in item.types.contains { feishuRasterTypes.contains($0.rawValue) } }
-        let files = items.filter { $0.types.contains(.fileURL) }
-        guard images.count <= 1, files.count <= 1 else { throw ClipboardCaptureError.multipleItems }
+        guard images.count <= 1, resolvedFiles.count <= 1 else { throw ClipboardCaptureError.multipleItems }
         if let item = images.first {
             for type in feishuRasterTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) where item.types.contains(type) {
                 guard let data = item.data(forType: type) else { continue }
                 guard data.count <= maximum else { throw ClipboardCaptureError.tooLarge }
-                if let png = singleFramePNG(data) {
+                if let png = firstFramePNG(data) {
                     guard png.count <= maximum else { throw ClipboardCaptureError.tooLarge }
                     return png
                 }
             }
         }
-        guard let value = files.first?.string(forType: .fileURL), let url = URL(string: value), url.isFileURL,
-              url.host == nil || url.host == "" || url.host == "localhost",
-              ["png", "jpg", "jpeg", "tif", "tiff", "webp", "heic"].contains(url.pathExtension.lowercased()),
+        guard let url = resolvedFiles.first else { return nil }
+        let ext = url.pathExtension.lowercased()
+        guard ext.isEmpty || feishuImageExtensions.contains(ext),
               !url.pathComponents.contains("group.com.apple.coreservices.useractivityd") else { return nil }
         let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
@@ -325,7 +424,7 @@ public enum ClipboardCaptureWire {
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
         guard info.st_size <= maximum else { throw ClipboardCaptureError.tooLarge }
         guard let data = try handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
-              let png = singleFramePNG(data) else { return nil }
+              let png = firstFramePNG(data) else { return nil }
         guard png.count <= maximum else { throw ClipboardCaptureError.tooLarge }
         return png
     }
@@ -368,7 +467,15 @@ public actor LocalClipboardCapture {
             throw ClipboardCaptureError.fileTransferRequired
         }
         var strippedTemporaryFiles = false
-        if let png = try ClipboardCaptureWire.feishuImage(sourceAppID: sourceAppID, items: items, maximum: maximum) {
+        let resolvedFileURLs = types.isDisjoint(with: ClipboardCaptureWire.fileTypes)
+            ? []
+            : (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
+        if let png = try ClipboardCaptureWire.feishuImage(
+            sourceAppID: sourceAppID,
+            items: items,
+            fileURLs: resolvedFileURLs,
+            maximum: maximum
+        ) {
             guard board.changeCount == generation else { throw ClipboardCaptureError.changedDuringRead }
             return ["public.png": png]
         }

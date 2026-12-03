@@ -161,6 +161,7 @@ final class MouseHardwareModel: ObservableObject {
     private var mxBackground: Task<Void, Never>?
     private var mxInventory: Task<Void, Never>?
     private var mxRetryAt: ContinuousClock.Instant?
+    private var mxRecoveryConflict = false
     private var mxActivity: NSObjectProtocol?
 
     /// Returns the selected profile only when the existing MouseProfile
@@ -250,8 +251,26 @@ final class MouseHardwareModel: ObservableObject {
         if !running, !busy, !helper.isRunning {
             do { try manager.start() } catch { record(error) }
         }
+        if mxRecoveryManifest != nil {
+            guard !mxRecoveryConflict, !busy, productionSessionID == nil, managedStopTask == nil,
+                  mxRetryAt.map({ $0 <= .now }) ?? true,
+                  let address = localMXRecoveryAddress()
+            else { return }
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer { self.mxArmTask = nil }
+                await self.retryAutomaticMXRecovery(address: address)
+            }
+            mxArmTask = task
+            await task.value
+            guard mxRecoveryManifest == nil else { return }
+        }
         guard let (desired, profile) = localMXConfiguration() else {
             await stopMXRemap()
+            if localMXMappingEnabled?() != true {
+                mxRetryAt = nil
+                if mxRecoveryManifest == nil { mxRemapError = nil }
+            }
             return
         }
         if mxRemapActive, mxDesired == desired,
@@ -269,6 +288,15 @@ final class MouseHardwareModel: ObservableObject {
         }
         mxArmTask = task
         await task.value
+    }
+
+    private func localMXRecoveryAddress() -> MouseDeviceOption.Address? {
+        guard mxBackground != nil, running, !helper.isRunning,
+              let address = inventory.options.first(where: { $0.model == .mxMaster3 && $0.address != nil })?.address,
+              manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen }),
+              HIDPPOfficialDriverDetector().detect().isEmpty
+        else { return nil }
+        return address
     }
 
     private func localMXConfiguration() -> (MXRemapDesired, MouseProfile)? {
@@ -289,19 +317,84 @@ final class MouseHardwareModel: ObservableObject {
     /// Reconcile immediately after an edit or a control transition instead of
     /// waiting for the next one-second tick.
     func refreshMXRemap() {
+        mxRetryAt = nil
+        mxRecoveryConflict = false
         Task { await self.reconcileMXRemap() }
+    }
+
+    private func ensureMXDeviceAttached(_ address: MouseDeviceOption.Address) async throws {
+        if !manager.devices.contains(where: {
+            $0.endpointID == address.endpoint && $0.deviceIndex == address.index
+        }) {
+            _ = try await manager.attachDevice(endpointID: address.endpoint, deviceIndex: address.index)
+        }
+    }
+
+    private func retryAutomaticMXRecovery(address: MouseDeviceOption.Address) async {
+        do {
+            try await ensureMXDeviceAttached(address)
+            let result = try await manager.recoverUnrecoveredDiverts(
+                endpointID: address.endpoint,
+                deviceIndex: address.index
+            )
+            applyStaleRecoveryResult(result)
+        } catch {
+            mxRetryAt = .now.advanced(by: .seconds(5))
+        }
+    }
+
+    @discardableResult
+    private func applyStaleRecoveryResult(_ result: HIDPPDivertStaleRecoveryResult) -> Bool {
+        switch result {
+        case .nonePending:
+            mxRecoveryManifest = nil
+            mxRecoveryConflict = false
+            return true
+        case let .recovered(receipts):
+            DFLog.info("mouse-hardware", "已自动恢复上次未正常退出遗留的 MX 实体键接管（\(receipts.count) 份 manifest）")
+            productionManifestPath = nil
+            mxRecoveryManifest = nil
+            mxRecoveryConflict = false
+            mxRemapError = nil
+            mxRetryAt = nil
+            return true
+        case .heldByLiveLease:
+            mxRemapError = "鼠标实体键正由恢复助手使用，稍后会自动重试。"
+            mxRetryAt = .now.advanced(by: .seconds(5))
+            return false
+        case let .conflict(manifestPath, _):
+            productionManifestPath = manifestPath
+            mxRecoveryManifest = manifestPath
+            mxRecoveryConflict = true
+            mxRemapError = "上次遗留的实体键状态已被其他软件修改，请退出其他鼠标改键软件后点击「重试恢复」。"
+            return false
+        case let .notVerifiable(manifestPath, _):
+            productionManifestPath = manifestPath
+            mxRecoveryManifest = manifestPath
+            mxRecoveryConflict = false
+            mxRemapError = "上次未正常退出遗留的鼠标实体键尚未确认恢复，正在自动重试；也可以点击「重试恢复」。"
+            mxRetryAt = .now.advanced(by: .seconds(5))
+            return false
+        }
     }
 
     private func startMXRemap(_ desired: MXRemapDesired, profile: MouseProfile, token: UUID) async {
         do {
-            if !manager.devices.contains(where: {
-                $0.endpointID == desired.address.endpoint && $0.deviceIndex == desired.address.index
-            }) {
-                _ = try await manager.attachDevice(endpointID: desired.address.endpoint,
-                                                   deviceIndex: desired.address.index)
-            }
+            try await ensureMXDeviceAttached(desired.address)
         } catch {
             mxRemapNotice = "暂时无法读取鼠标，实体键改键暂停。"
+            return
+        }
+        guard mxStopTask == nil, localMXConfiguration()?.0 == desired else { return }
+        do {
+            let staleRecovery = try await manager.recoverUnrecoveredDiverts(
+                endpointID: desired.address.endpoint,
+                deviceIndex: desired.address.index
+            )
+            guard applyStaleRecoveryResult(staleRecovery) else { return }
+        } catch {
+            mxRemapError = "实体键状态恢复失败，稍后会自动重试：\(String(describing: error).prefix(200))"
+            mxRetryAt = .now.advanced(by: .seconds(5))
             return
         }
         guard mxStopTask == nil, localMXConfiguration()?.0 == desired else { return }
@@ -407,7 +500,11 @@ final class MouseHardwareModel: ObservableObject {
 
     func stopMXRemap() async {
         requestLocalMXStop()
-        await mxStopTask?.value
+        if let stopTask = mxStopTask {
+            await stopTask.value
+        } else {
+            await mxArmTask?.value
+        }
     }
 
     func requestLocalMXStop() {
@@ -439,10 +536,17 @@ final class MouseHardwareModel: ObservableObject {
 
     func recoverMXRemap() {
         guard let manifest = mxRecoveryManifest, !helper.isRunning else { return }
+        mxRecoveryConflict = false
+        mxRetryAt = nil
         run(requiresManager: false) { [self] in
             await stopMXRemap()
             manager.stop()
-            defer { if !helper.isRunning, !Task.isCancelled { start() } }
+            defer {
+                if !helper.isRunning, !Task.isCancelled {
+                    start()
+                    if mxRecoveryManifest == nil { refreshMXRemap() }
+                }
+            }
             do {
                 let receipt = try await helper.recover(manifestPath: manifest)
                 recordRestore(receipt)
@@ -450,7 +554,9 @@ final class MouseHardwareModel: ObservableObject {
                     productionSessionID = nil
                     productionManifestPath = nil
                     mxRecoveryManifest = nil
+                    mxRecoveryConflict = false
                     mxRemapError = nil
+                    mxRetryAt = nil
                     mxRemapNotice = "已回读确认：按键恢复鼠标原有功能。"
                 } else {
                     mxRemapNotice = "尚未确认恢复。请确认鼠标已重新连接后重试。"
@@ -936,6 +1042,8 @@ final class MouseHardwareModel: ObservableObject {
                 : "生产 Divert 恢复未验证：\(receipt.detail ?? "readback 未通过")"
             if !receipt.restored {
                 mxRecoveryManifest = productionManifestPath
+                mxRecoveryConflict = receipt.recovery?.results.contains(where: { $0.outcome == .conflict }) == true
+                mxRetryAt = mxRecoveryConflict ? nil : .now.advanced(by: .seconds(5))
                 mxRemapError = "鼠标原有功能尚未确认恢复，请重试恢复后再继续改键。"
                 helperError = "生产 Divert 恢复未验证；lease/manifest 保留，可用 helper --recover。"
             }
@@ -944,6 +1052,8 @@ final class MouseHardwareModel: ObservableObject {
                 productionSessionID = nil
             }
             mxRecoveryManifest = productionManifestPath
+            mxRecoveryConflict = false
+            mxRetryAt = .now.advanced(by: .seconds(5))
             mxRemapError = "鼠标原有功能恢复失败，请重试恢复后再继续改键。"
             helperError = "生产 Divert 恢复失败：\(error)。manifest 保留，可用 helper --recover。"
         }

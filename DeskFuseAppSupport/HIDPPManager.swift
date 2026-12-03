@@ -279,6 +279,8 @@ public final class HIDPPManager {
     }
 
     private let driverDetector: @MainActor () -> Set<HIDPPOfficialDriver>
+    private let divertStateDirectory: URL
+    private let divertLeaseDirectory: URL
     private let serial = HIDPPManagerSerialGate()
     private var pendingOperations = 0
     private var discovery: HIDPPHIDDiscovery?
@@ -289,12 +291,28 @@ public final class HIDPPManager {
     private var deviceStatusIDs: [DeviceKey: UUID] = [:]
     private var divertSessions: [UUID: HIDPPDivertSession<MouseIntentEvent>] = [:]
 
+    public static func defaultDivertStateDirectory() -> URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base
+            .appendingPathComponent("DeskFuse", isDirectory: true)
+            .appendingPathComponent("HIDPPDivert", isDirectory: true)
+    }
+
     public init(
-        driverDetector: (@MainActor () -> Set<HIDPPOfficialDriver>)? = nil
+        driverDetector: (@MainActor () -> Set<HIDPPOfficialDriver>)? = nil,
+        divertStateDirectory: URL? = nil,
+        divertLeaseDirectory: URL? = nil
     ) {
         self.driverDetector = driverDetector ?? {
             HIDPPOfficialDriverDetector().detect()
         }
+        let stateDirectory = divertStateDirectory ?? Self.defaultDivertStateDirectory()
+        self.divertStateDirectory = stateDirectory
+        self.divertLeaseDirectory = divertLeaseDirectory
+            ?? stateDirectory.appendingPathComponent("leases", isDirectory: true)
     }
 
     /// Starts IOHIDManager discovery. Starting does not probe or write a device;
@@ -902,6 +920,9 @@ public final class HIDPPManager {
                     beforeDeviceWrite: {
                         try await self.ensureRunning(expected, requiresWritePermission: true)
                         try await beforeDeviceWrite()
+                    },
+                    onRollbackReceipt: { rollback in
+                        await self.writeDivertRecoveryReceipt(rollback)
                     }
                 )
             } catch HIDPPDivertSessionError.armFailed(let underlying, let rollbackErrors) {
@@ -910,7 +931,11 @@ public final class HIDPPManager {
             }
 
             guard self.generation == expected, self.state == .running else {
-                if (try? await session.restore(reason: .managerStop))?.restored != true {
+                let staleRestore = try? await session.restore(reason: .managerStop)
+                if let recovery = staleRestore?.recovery {
+                    self.writeDivertRecoveryReceipt(recovery)
+                }
+                if staleRestore?.restored != true {
                     onUnverifiedArm(arm.manifestPath)
                 }
                 throw HIDPPManagerError.staleGeneration(
@@ -971,6 +996,9 @@ public final class HIDPPManager {
                     requiresWritePermission: false
                 )
             }
+            if let recovery = receipt.recovery {
+                self.writeDivertRecoveryReceipt(recovery)
+            }
             if receipt.restored {
                 self.divertSessions.removeValue(forKey: sessionID)
                 self.divertStatuses.removeAll { $0.id == sessionID }
@@ -984,6 +1012,55 @@ public final class HIDPPManager {
             return receipt
         }
         return receipt
+    }
+
+    /// Recovers DeskFuse's own unrecovered divert manifests left behind by an
+    /// unclean exit (crash, forced termination, or update replacement) for one
+    /// exact endpoint and device index. Never clears third-party diverts.
+    public func recoverUnrecoveredDiverts(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex
+    ) async throws -> HIDPPDivertStaleRecoveryResult {
+        let expected = generation
+        return try await perform(
+            kind: .divertRestore,
+            target: "divert.recover-stale endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue)",
+            endpointID: endpointID,
+            deviceIndex: deviceIndex,
+            requiresWritePermission: false,
+            describe: { (result: HIDPPDivertStaleRecoveryResult) in
+                switch result {
+                case .nonePending:
+                    "none-pending"
+                case let .recovered(receipts):
+                    "recovered=\(receipts.count)"
+                case let .heldByLiveLease(ownerPID):
+                    "held-by-pid=\(ownerPID)"
+                case .conflict:
+                    "conflict"
+                case .notVerifiable:
+                    "not-verifiable"
+                }
+            }
+        ) {
+            let feature = try self.reprogFeature(
+                endpointID: endpointID,
+                deviceIndex: deviceIndex
+            )
+            let endpoint = try self.endpoint(id: endpointID)
+            let stateStore = HIDPPDivertStateStore(directory: self.divertStateDirectory)
+            let leaseStore = HIDPPDivertLeaseStore(directory: self.divertLeaseDirectory)
+            return try await HIDPPDivertRecovery().recoverUnrecoveredManifests(
+                endpoint: endpoint.identity,
+                deviceIndex: deviceIndex,
+                feature: feature,
+                stateStore: stateStore,
+                leaseStore: leaseStore,
+                beforeWrite: {
+                    try await self.ensureRunning(expected, requiresWritePermission: false)
+                }
+            )
+        }
     }
 
     public func divertSnapshot(
@@ -1018,21 +1095,20 @@ public final class HIDPPManager {
     private func writeDivertManifest(
         _ manifest: HIDPPDivertRecoveryManifest
     ) throws -> String {
-        let base = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        let directory = base
-            .appendingPathComponent("DeskFuse", isDirectory: true)
-            .appendingPathComponent("HIDPPDivert", isDirectory: true)
         do {
-            return try HIDPPDivertStateStore(directory: directory)
+            return try HIDPPDivertStateStore(directory: divertStateDirectory)
                 .write(manifest).path
         } catch {
             throw HIDPPManagerError.divertManifestWriteFailed(
                 String(describing: error)
             )
         }
+    }
+
+    private func writeDivertRecoveryReceipt(_ receipt: HIDPPDivertRecoveryReceipt) {
+        guard !receipt.manifestPath.isEmpty else { return }
+        _ = try? HIDPPDivertStateStore(directory: divertStateDirectory)
+            .writeReceipt(receipt, nextTo: URL(fileURLWithPath: receipt.manifestPath))
     }
 
     private func handleDivertOverflow(_ message: String, sessionID: UUID, automaticallyRestore: Bool) {

@@ -57,15 +57,18 @@ MACOS_ASSETS = (
     "build-info.json",
     "SHA256SUMS",
 )
+# Legacy DMGs keep Rust target triples (`aarch64-apple-darwin` / `x86_64-apple-darwin`)
+# for v1 clients; native v2 app zips use `macos-arm64` / `macos-x86_64` to match
+# `UpdateArchitecture.buildInfoTarget` in `DeskFuseCore/Update/NativeUpdateModels.swift`.
 TARGET_ASSETS = {
     DISTRIBUTION["assets"]["arm64"]: "aarch64-apple-darwin",
     DISTRIBUTION["assets"]["x86_64"]: "x86_64-apple-darwin",
-    ARM64_APP_ZIP: "aarch64-apple-darwin",
-    X86_64_APP_ZIP: "x86_64-apple-darwin",
+    ARM64_APP_ZIP: "macos-arm64",
+    X86_64_APP_ZIP: "macos-x86_64",
     DISTRIBUTION["assets"]["windows_x64"]: "win-x64",
 }
 MACOS_TARGET_ASSETS = {name: target for name, target in TARGET_ASSETS.items()
-                       if target.endswith("-apple-darwin")}
+                       if target != "win-x64"}
 # v0.4.5 was published before the Windows asset became part of the public
 # distribution contract. Keep it probeable so a retry does not try to replace
 # an already-published two-DMG release unless --macos-only is explicit.

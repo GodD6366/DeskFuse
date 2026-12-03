@@ -626,6 +626,24 @@ final class AppRuntime: ObservableObject {
         remoteClipboardPaste.supersedeByLocalCopy()
     }
 
+    func copyPlainText(_ text: String, historyID: UUID) async throws {
+        supersedeClipboardForExplicitWrite()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardCaptureWire.originType))
+        board.prepareLocalContents()
+        guard board.writeObjects([item]) else {
+            throw ClipboardError.publicationFailed
+        }
+        publication?.cancel()
+        publication = nil
+        publishedHistoryID = nil
+        ownedGeneration = board.changeCount
+        monitorOwnership()
+        try? await session?.markUsed(historyID)
+        historyChanged()
+    }
+
     func copy(
         _ id: UUID,
         expectedGeneration: Int? = nil,
@@ -660,12 +678,22 @@ final class AppRuntime: ObservableObject {
                 }
                 board.prepareLocalContents()
                 guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
+                let filenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+                board.addTypes([filenamesType], owner: nil)
+                _ = board.setPropertyList(urls.map(\.path), forType: filenamesType)
+                publication?.cancel(); publication = nil; publishedHistoryID = nil
+                ownedGeneration = board.changeCount
+                monitorOwnership()
             case .remote(let transferID, let fingerprint, let hash):
                 guard let transfers else { throw AppActionError.sessionUnavailable }
                 let manifest = try await transfers.receiver.manifest(transferID)
                 guard manifest.sha256 == hash else { throw HistoryError.integrityFailure }
                 guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
                 try await copyFiles(manifest, source: DeviceID(spkiSHA256: Array(fingerprint)), expectedGeneration: fileCopyGeneration)
+            }
+            if isUserInitiated {
+                try? await session.markUsed(id)
+                historyChanged()
             }
             return
         }
@@ -704,6 +732,10 @@ final class AppRuntime: ObservableObject {
                     retiredProtections.remove(token)
                 }
             }
+        }
+        if isUserInitiated {
+            try? await session.markUsed(id)
+            historyChanged()
         }
     }
 
@@ -892,6 +924,9 @@ final class AppRuntime: ObservableObject {
     }
     func close() async throws {
         stopping = true
+        // Restore hardware mouse button diversion first so an update timeout or
+        // slow network/OCR teardown never leaves physical buttons diverted.
+        await devices?.mouseHardware.stopAndWait()
         await remoteClipboardPaste.stop()
         // Quit can arrive before Keychain/SQLite opening has returned. Settle
         // that owner before closing so it cannot publish a live session later.

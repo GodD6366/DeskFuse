@@ -56,6 +56,17 @@ public enum UpdateArchitecture: String, Codable, Equatable, Sendable {
         }
     }
 
+    /// Accepted `build-info.json` target identifiers for this architecture.
+    /// Includes legacy Rust target triples (`aarch64-apple-darwin` /
+    /// `x86_64-apple-darwin`) emitted by earlier releases alongside the
+    /// canonical `macos-arm64` / `macos-x86_64` names.
+    public var acceptedBuildInfoTargets: Set<String> {
+        switch self {
+        case .arm64: ["macos-arm64", "aarch64-apple-darwin"]
+        case .x86_64: ["macos-x86_64", "x86_64-apple-darwin"]
+        }
+    }
+
     /// Target string used in v1 Rust `ArtifactDescriptor` (`snake_case`).
     public var artifactTarget: String {
         switch self {
@@ -579,7 +590,7 @@ public enum GitHubReleaseParser {
             throw UpdateModelError.invalidMetadata("SHA256SUMS 缺少安装包哈希")
         }
         guard let target = buildInfo.targets.first(where: {
-            $0.asset == zipAssetName && $0.target == architecture.buildInfoTarget
+            $0.asset == zipAssetName && architecture.acceptedBuildInfoTargets.contains($0.target)
         }) else {
             throw UpdateModelError.unsupportedTarget("build-info.json 缺少 \(architecture.buildInfoTarget) 目标记录")
         }
