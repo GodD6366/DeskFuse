@@ -61,6 +61,13 @@ struct DeviceLinkSegment: Identifiable, Equatable, Sendable {
     var reconnecting: Bool = false
     var directional: Bool = false
     var curveSign: CGFloat = 1
+    /// Optional explicit cubic Bezier control points for sculpted arch/S-curves.
+    var control1: CGPoint? = nil
+    var control2: CGPoint? = nil
+    /// Curve parameter [0, 1] where the floating badge attaches.
+    var badgeT: CGFloat = 0.5
+    /// Additional offset from the curve point so the badge floats with breathing room.
+    var badgeOffset: CGSize = .zero
     /// De-emphasized when another device is focused in the topology.
     var dimmed: Bool = false
 }
@@ -82,7 +89,7 @@ struct DeviceLinkCanvasView: View {
                 Canvas { context, _ in
                     for segment in segments {
                         var layer = context
-                        layer.opacity = segment.dimmed ? 0.28 : 1
+                        layer.opacity = segment.dimmed ? 0.48 : 1
                         draw(segment: segment, phase: phase, in: &layer)
                     }
                 }
@@ -91,15 +98,20 @@ struct DeviceLinkCanvasView: View {
                 if showsBadges {
                     ForEach(segments) { segment in
                         if let badge = segment.badgeText, !badge.isEmpty {
-                            let midpoint = bezierPoint(t: 0.5, segment: segment)
+                            let anchor = bezierPoint(t: segment.badgeT, segment: segment)
+                            let position = CGPoint(
+                                x: anchor.x + segment.badgeOffset.width,
+                                y: anchor.y + segment.badgeOffset.height
+                            )
                             DeviceLinkBadge(
                                 text: badge,
                                 icon: segment.medium.icon,
                                 tint: segment.medium.tint,
-                                active: segment.medium.isActive
+                                active: segment.medium.isActive,
+                                emphasized: !segment.dimmed
                             )
-                            .position(midpoint)
-                            .opacity(segment.dimmed ? 0.4 : 1)
+                            .position(position)
+                            .opacity(segment.dimmed ? 0.45 : 1)
                             .allowsHitTesting(false)
                         }
                     }
@@ -115,7 +127,9 @@ struct DeviceLinkCanvasView: View {
         let length = hypot(dx, dy)
         guard length > 1 else { return segment.from }
         let mid = CGPoint(x: (segment.from.x + segment.to.x) * 0.5, y: (segment.from.y + segment.to.y) * 0.5)
-        let curvature: CGFloat = abs(dy) < 10 ? 0 : min(20, length * 0.08) * segment.curveSign
+        let curvature: CGFloat = abs(dy) < 10
+            ? min(22, length * 0.14) * (segment.curveSign == 0 ? 0 : -abs(segment.curveSign))
+            : min(28, length * 0.14) * segment.curveSign
         return CGPoint(
             x: mid.x - (dy / length) * curvature,
             y: mid.y + (dx / length) * curvature
@@ -125,8 +139,12 @@ struct DeviceLinkCanvasView: View {
     private func path(for segment: DeviceLinkSegment) -> Path {
         var p = Path()
         p.move(to: segment.from)
+        if let c1 = segment.control1, let c2 = segment.control2 {
+            p.addCurve(to: segment.to, control1: c1, control2: c2)
+            return p
+        }
         let ctrl = controlPoint(for: segment)
-        if ctrl == segment.from || abs(segment.to.y - segment.from.y) < 10 {
+        if ctrl == segment.from || segment.curveSign == 0 {
             p.addLine(to: segment.to)
         } else {
             p.addQuadCurve(to: segment.to, control: ctrl)
@@ -135,14 +153,22 @@ struct DeviceLinkCanvasView: View {
     }
 
     private func bezierPoint(t: CGFloat, segment: DeviceLinkSegment) -> CGPoint {
+        let u = 1 - t
+        if let c1 = segment.control1, let c2 = segment.control2 {
+            let u2 = u * u
+            let t2 = t * t
+            return CGPoint(
+                x: u2 * u * segment.from.x + 3 * u2 * t * c1.x + 3 * u * t2 * c2.x + t2 * t * segment.to.x,
+                y: u2 * u * segment.from.y + 3 * u2 * t * c1.y + 3 * u * t2 * c2.y + t2 * t * segment.to.y
+            )
+        }
         let ctrl = controlPoint(for: segment)
-        if abs(segment.to.y - segment.from.y) < 10 {
+        if segment.curveSign == 0 {
             return CGPoint(
                 x: segment.from.x + (segment.to.x - segment.from.x) * t,
                 y: segment.from.y + (segment.to.y - segment.from.y) * t
             )
         }
-        let u = 1 - t
         return CGPoint(
             x: u * u * segment.from.x + 2 * u * t * ctrl.x + t * t * segment.to.x,
             y: u * u * segment.from.y + 2 * u * t * ctrl.y + t * t * segment.to.y
@@ -159,43 +185,49 @@ struct DeviceLinkCanvasView: View {
         let linkPath = path(for: segment)
         switch segment.medium {
         case .thunderbolt:
-            let jacket = scheme == .dark ? Color.white.opacity(0.22) : Color.black.opacity(0.16)
-            context.stroke(linkPath, with: .color(jacket), style: StrokeStyle(lineWidth: 4.0, lineCap: .round))
-            context.stroke(linkPath, with: .color(DFPalette.warning.opacity(0.75)), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-            drawPlugCap(at: segment.from, angle: bezierAngle(t: 0.03, segment: segment), tint: DFPalette.warning, rounded: true, in: &context)
-            drawPlugCap(at: segment.to, angle: bezierAngle(t: 0.97, segment: segment), tint: DFPalette.warning, rounded: true, in: &context)
+            let sheath = DFPalette.warning.opacity(scheme == .dark ? 0.24 : 0.16)
+            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 6.0, lineCap: .round))
+            context.stroke(linkPath, with: .color(DFPalette.warning.opacity(scheme == .dark ? 0.88 : 0.82)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+            drawTerminalNode(at: segment.from, tint: DFPalette.warning, in: &context)
+            drawTerminalNode(at: segment.to, tint: DFPalette.warning, in: &context)
             if !reduceMotion {
-                let progress = CGFloat((phase * 0.72).truncatingRemainder(dividingBy: 1.0))
+                let progress = CGFloat((phase * 0.56).truncatingRemainder(dividingBy: 1.0))
                 drawPulse(along: segment, t: progress, tint: DFPalette.warning, in: &context)
             }
         case .wired:
-            let jacket = scheme == .dark ? Color.white.opacity(0.20) : Color.black.opacity(0.14)
-            context.stroke(linkPath, with: .color(jacket), style: StrokeStyle(lineWidth: 3.4, lineCap: .round))
-            context.stroke(linkPath, with: .color(DFPalette.success.opacity(0.78)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-            drawPlugCap(at: segment.from, angle: bezierAngle(t: 0.03, segment: segment), tint: DFPalette.success, rounded: false, in: &context)
-            drawPlugCap(at: segment.to, angle: bezierAngle(t: 0.97, segment: segment), tint: DFPalette.success, rounded: false, in: &context)
+            let sheath = DFPalette.success.opacity(scheme == .dark ? 0.22 : 0.14)
+            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 5.2, lineCap: .round))
+            context.stroke(linkPath, with: .color(DFPalette.success.opacity(scheme == .dark ? 0.84 : 0.78)), style: StrokeStyle(lineWidth: 1.85, lineCap: .round))
+            drawTerminalNode(at: segment.from, tint: DFPalette.success, in: &context)
+            drawTerminalNode(at: segment.to, tint: DFPalette.success, in: &context)
             if !reduceMotion {
-                let progress = CGFloat((phase * 0.55).truncatingRemainder(dividingBy: 1.0))
+                let progress = CGFloat((phase * 0.44).truncatingRemainder(dividingBy: 1.0))
                 drawPulse(along: segment, t: progress, tint: DFPalette.success, in: &context)
             }
         case .wifi:
-            let dashPhase = reduceMotion ? 0 : CGFloat(-phase * 22)
+            let dashPhase = reduceMotion ? 0 : CGFloat(-phase * 20)
+            let sheath = DFPalette.accent.opacity(scheme == .dark ? 0.16 : 0.10)
+            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 4.4, lineCap: .round))
             context.stroke(
                 linkPath,
-                with: .color(DFPalette.accent.opacity(0.55)),
-                style: StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [4, 6], dashPhase: dashPhase)
+                with: .color(DFPalette.accent.opacity(0.68)),
+                style: StrokeStyle(lineWidth: 1.9, lineCap: .round, dash: [5, 6], dashPhase: dashPhase)
             )
+            drawTerminalNode(at: segment.from, tint: DFPalette.accent, in: &context)
+            drawTerminalNode(at: segment.to, tint: DFPalette.accent, in: &context)
             if !reduceMotion {
-                let progress = CGFloat((phase * 0.48).truncatingRemainder(dividingBy: 1.0))
+                let progress = CGFloat((phase * 0.38).truncatingRemainder(dividingBy: 1.0))
                 drawPulse(along: segment, t: progress, tint: DFPalette.accent, in: &context)
             }
         case .offline:
             let dashPhase = (segment.reconnecting && !reduceMotion) ? CGFloat(-phase * 14) : 0
             context.stroke(
                 linkPath,
-                with: .color(DFPalette.line(scheme)),
-                style: StrokeStyle(lineWidth: 1.4, lineCap: .round, dash: [4, 5], dashPhase: dashPhase)
+                with: .color(DFPalette.tertiaryText(scheme).opacity(scheme == .dark ? 0.56 : 0.46)),
+                style: StrokeStyle(lineWidth: 1.65, lineCap: .round, dash: [4.5, 5], dashPhase: dashPhase)
             )
+            drawTerminalNode(at: segment.from, tint: DFPalette.tertiaryText(scheme), in: &context)
+            drawTerminalNode(at: segment.to, tint: DFPalette.tertiaryText(scheme), in: &context)
         }
 
         if segment.directional && segment.medium.isActive {
@@ -203,15 +235,12 @@ struct DeviceLinkCanvasView: View {
         }
     }
 
-    private func drawPlugCap(at point: CGPoint, angle: Angle, tint: Color, rounded: Bool, in context: inout GraphicsContext) {
-        var ctx = context
-        ctx.translateBy(x: point.x, y: point.y)
-        ctx.rotate(by: angle)
-        let size = rounded ? CGSize(width: 9, height: 6) : CGSize(width: 8, height: 7)
-        let rect = CGRect(x: -size.width * 0.5, y: -size.height * 0.5, width: size.width, height: size.height)
-        let shape = RoundedRectangle(cornerRadius: rounded ? 2.5 : 1.2, style: .continuous).path(in: rect)
-        ctx.fill(shape, with: .color(DFPalette.surface(scheme)))
-        ctx.stroke(shape, with: .color(tint.opacity(0.85)), lineWidth: 1.2)
+    private func drawTerminalNode(at point: CGPoint, tint: Color, in context: inout GraphicsContext) {
+        let outer = CGRect(x: point.x - 4.2, y: point.y - 4.2, width: 8.4, height: 8.4)
+        context.fill(Path(ellipseIn: outer), with: .color(DFPalette.surface(scheme)))
+        context.stroke(Path(ellipseIn: outer), with: .color(tint.opacity(0.86)), lineWidth: 1.5)
+        let inner = CGRect(x: point.x - 1.7, y: point.y - 1.7, width: 3.4, height: 3.4)
+        context.fill(Path(ellipseIn: inner), with: .color(tint))
     }
 
     private func drawPulse(along segment: DeviceLinkSegment, t: CGFloat, tint: Color, in context: inout GraphicsContext) {
@@ -243,6 +272,7 @@ struct DeviceLinkBadge: View {
     let icon: DFLucideIcon
     let tint: Color
     var active: Bool = true
+    var emphasized: Bool = true
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -250,18 +280,24 @@ struct DeviceLinkBadge: View {
             DFIcon(icon, size: 11, lineWidth: 1.9)
                 .foregroundStyle(active ? tint : DFPalette.secondaryText(scheme))
             Text(text)
-                .font(DFType.tiny.weight(.medium))
+                .font(DFType.tiny.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
                 .lineLimit(1)
         }
-        .padding(.horizontal, DFSpace.s)
-        .padding(.vertical, 3)
-        .background(DFPalette.surface(scheme), in: Capsule())
+        .padding(.horizontal, DFSpace.s + 1)
+        .padding(.vertical, 3.5)
+        .background(
+            emphasized ? DFPalette.glassSelectedBlockFill(scheme) : DFPalette.glassFloatingSurface(scheme),
+            in: Capsule()
+        )
         .overlay {
             Capsule()
-                .strokeBorder(active ? tint.opacity(0.32) : DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                .strokeBorder(
+                    active ? tint.opacity(scheme == .dark ? 0.42 : 0.34) : DFPalette.glassBlockBorder(scheme),
+                    lineWidth: 0.75
+                )
         }
-        .shadow(color: DFShadow.color, radius: 2, y: 1)
+        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: emphasized ? 5 : 2.5, y: 1.5)
     }
 }

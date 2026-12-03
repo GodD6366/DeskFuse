@@ -19,44 +19,75 @@ struct DFButtonStyle: ButtonStyle {
         @State private var hovering = false
 
         var body: some View {
+            let pillShape = Capsule()
             configuration.label
-                .font(compact ? DFType.detail : DFType.bodyMedium)
+                .font(compact ? DFType.caption.weight(.semibold) : DFType.detail.weight(.semibold))
                 .lineLimit(1)
-                .padding(.horizontal, compact ? DFSpace.s + 2 : DFMetrics.controlInset)
-                .frame(minHeight: compact ? DFMetrics.compactControlHeight : DFMetrics.controlHeight)
+                .padding(.horizontal, compact ? DFSpace.s + 4 : DFMetrics.controlInset + 3)
+                .frame(minHeight: compact ? DFMetrics.compactControlHeight : DFMetrics.controlHeight - 2)
                 .foregroundStyle(foreground)
-                .background(background, in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                .background(background, in: pillShape)
                 .overlay {
-                    if kind == .secondary || kind == .plain {
-                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                            .strokeBorder(DFPalette.line(scheme).opacity(hovering ? 1 : 0.8), lineWidth: DFMetrics.hairline)
+                    if kind == .secondary || (kind == .primary && !enabled) {
+                        pillShape
+                            .strokeBorder(
+                                hovering && enabled ? DFPalette.line(scheme) : DFPalette.glassBlockBorder(scheme),
+                                lineWidth: 0.75
+                            )
+                    } else if kind == .plain && hovering {
+                        pillShape
+                            .strokeBorder(DFPalette.systemAccent.opacity(0.24), lineWidth: DFMetrics.hairline)
                     }
                 }
-                .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
-                .opacity(enabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
-                .scaleEffect(configuration.isPressed ? 0.985 : 1)
+                .shadow(
+                    color: enabled ? shadowColor : .clear,
+                    radius: kind == .plain ? 0 : (hovering ? 6 : 4),
+                    y: kind == .plain ? 0 : 1.5
+                )
+                .contentShape(pillShape)
+                .opacity(enabled ? (configuration.isPressed ? 0.84 : 1) : (kind == .primary ? 1 : 0.45))
+                .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(DFMotion.snappy, value: hovering)
                 .onHover { hovering = $0 }
         }
 
         private var foreground: Color {
             switch kind {
-            case .primary, .destructive: .white
+            case .primary:
+                enabled ? DFPalette.glassPrimaryActionFg(scheme) : DFPalette.tertiaryText(scheme)
+            case .destructive: .white
             case .secondary: .primary
-            case .plain: DFPalette.accent
+            case .plain: DFPalette.systemAccent
             }
         }
 
         private var background: Color {
             switch kind {
             case .primary:
-                hovering ? DFPalette.accentFill.opacity(0.88) : DFPalette.accentFill
+                if !enabled {
+                    DFPalette.glassTrack(scheme)
+                } else {
+                    hovering ? DFPalette.glassPrimaryActionBg(scheme).opacity(0.86) : DFPalette.glassPrimaryActionBg(scheme)
+                }
             case .destructive:
                 hovering ? DFPalette.danger.opacity(0.88) : DFPalette.danger
             case .secondary:
-                hovering ? DFPalette.controlPressed(scheme) : DFPalette.elevated(scheme)
+                hovering ? DFPalette.glassSecondaryButtonHover(scheme) : DFPalette.glassSecondaryButtonFill(scheme)
             case .plain:
                 hovering ? DFPalette.accentFaint : .clear
+            }
+        }
+
+        private var shadowColor: Color {
+            switch kind {
+            case .primary:
+                Color.black.opacity(scheme == .dark ? 0.24 : 0.12)
+            case .destructive:
+                DFPalette.danger.opacity(0.20)
+            case .secondary:
+                DFPalette.glassAmbientShadow(scheme)
+            case .plain:
+                .clear
             }
         }
     }
@@ -79,11 +110,11 @@ struct DFIconButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(DFType.icon(.regular, weight: .medium))
-                .foregroundStyle(hovering ? Color.primary : Color.secondary)
+                .foregroundStyle(hovering ? Color.primary : Color.primary.opacity(scheme == .dark ? 0.78 : 0.68))
                 .frame(width: size, height: size)
-                .background(hovering ? DFPalette.control(scheme) : .clear,
-                            in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
-                .contentShape(Rectangle())
+                .background(hovering ? DFPalette.glassSidebarHover(scheme) : .clear,
+                            in: Circle())
+                .contentShape(Circle())
                 .opacity(enabled ? 1 : 0.4)
                 .scaleEffect(configuration.isPressed ? 0.94 : 1)
                 .animation(DFMotion.snappy, value: hovering)

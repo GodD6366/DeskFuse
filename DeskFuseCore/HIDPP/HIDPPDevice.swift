@@ -25,6 +25,7 @@ public struct HIDPPFeatureID: RawRepresentable, Sendable, Hashable {
     public static let smartShift = Self(0x2110)
     public static let hiResWheel = Self(0x2121)
     public static let reprogrammableControlsV4 = Self(0x1b04)
+    public static let mouseButtonSpy = Self(0x8110)
 }
 
 public struct HIDPPFeatureInfo: Sendable, Equatable {
@@ -259,6 +260,7 @@ public struct HIDPPCapabilities: Sendable, Equatable {
     public let smartShift: HIDPPFeatureInfo?
     public let hiResWheel: HIDPPFeatureInfo?
     public let reprogrammableControlsV4: HIDPPFeatureInfo?
+    public let mouseButtonSpy: HIDPPFeatureInfo?
     public let divertWriteGate: HIDPPDivertWriteGate
 
     public init(
@@ -267,6 +269,7 @@ public struct HIDPPCapabilities: Sendable, Equatable {
         smartShift: HIDPPFeatureInfo? = nil,
         hiResWheel: HIDPPFeatureInfo? = nil,
         reprogrammableControlsV4: HIDPPFeatureInfo? = nil,
+        mouseButtonSpy: HIDPPFeatureInfo? = nil,
         divertWriteGate: HIDPPDivertWriteGate = .closed
     ) throws {
         try Self.validate(deviceInformation, as: .deviceInformation)
@@ -274,12 +277,14 @@ public struct HIDPPCapabilities: Sendable, Equatable {
         try Self.validate(smartShift, as: .smartShift)
         try Self.validate(hiResWheel, as: .hiResWheel)
         try Self.validate(reprogrammableControlsV4, as: .reprogrammableControlsV4)
+        try Self.validate(mouseButtonSpy, as: .mouseButtonSpy)
 
         self.deviceInformation = deviceInformation
         self.dpi = dpi
         self.smartShift = smartShift
         self.hiResWheel = hiResWheel
         self.reprogrammableControlsV4 = reprogrammableControlsV4
+        self.mouseButtonSpy = mouseButtonSpy
         self.divertWriteGate = divertWriteGate
     }
 
@@ -287,6 +292,7 @@ public struct HIDPPCapabilities: Sendable, Equatable {
     public var smartShiftAvailable: Bool { smartShift != nil }
     public var hiResWheelAvailable: Bool { hiResWheel != nil }
     public var reprogrammableControlsAvailable: Bool { reprogrammableControlsV4 != nil }
+    public var mouseButtonSpyAvailable: Bool { mouseButtonSpy != nil }
     public var deviceInformationAvailable: Bool { deviceInformation != nil }
 
     private static func validate(
@@ -325,12 +331,14 @@ public struct HIDPPCapabilityDiscovery: Sendable {
         let smartShift = try await available(.smartShift)
         let hiResWheel = try await available(.hiResWheel)
         let reprogrammable = try await available(.reprogrammableControlsV4)
+        let mouseButtonSpy = try await available(.mouseButtonSpy)
         return try HIDPPCapabilities(
             deviceInformation: deviceInformation,
             dpi: dpi,
             smartShift: smartShift,
             hiResWheel: hiResWheel,
             reprogrammableControlsV4: reprogrammable,
+            mouseButtonSpy: mouseButtonSpy,
             divertWriteGate: divertWriteGate
         )
     }

@@ -174,7 +174,7 @@ public enum NativeRuntimeLocationStore {
             }
             completion = nil
             let usage = try importedHistoryUsage(target: target)
-            capacity = HistoryCapacity(entries: max(legacy.importedEntries ?? 0, usage.entries), bytes: usage.bytes)
+            capacity = HistoryCapacity(entries: legacy.importedEntries ?? usage.entries, bytes: usage.bytes)
         }
         let preferences: NativePreferences
         do { preferences = try NativePreferencesStore.readPersisted(at: target.appendingPathComponent("Settings")) }

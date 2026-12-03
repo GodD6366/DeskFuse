@@ -153,12 +153,35 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
 
     private func pinSummary(_ pin: MousePhotoModel.Pin) -> (String, ResolvedCallout.ValueKind) {
         if pin.controls.count > 1 {
-            guard let primary = pin.controls.first(where: { state($0).allowsNewMapping }) else {
+            let editable = pin.controls.filter { state($0).allowsNewMapping }
+            guard let primary = editable.first else {
                 return ("暂不支持改键", .muted)
             }
-            let primaryState = state(primary)
-            let text = title(primary)
-            return (text, valueKind(for: primaryState, inherited: isInheritedFromGlobal(primary)))
+            let configured = editable.filter { state($0) != .original }
+            guard !configured.isEmpty else {
+                return (title(primary), valueKind(for: state(primary), inherited: isInheritedFromGlobal(primary)))
+            }
+            if configured.count == 1, let only = configured.first {
+                let onlyState = state(only)
+                let label: String
+                switch only.id {
+                case 217: label = "左拨 · \(title(only))"
+                case 218: label = "右拨 · \(title(only))"
+                default: label = title(only)
+                }
+                return (label, valueKind(for: onlyState, inherited: isInheritedFromGlobal(only)))
+            }
+            let summaryKind: ResolvedCallout.ValueKind
+            if configured.contains(where: { state($0) == .waitingForInputAccess }) {
+                summaryKind = .warning
+            } else if configured.contains(where: { state($0) == .active && !isInheritedFromGlobal($0) }) {
+                summaryKind = .active
+            } else if configured.contains(where: { state($0) == .active }) {
+                summaryKind = .inherited
+            } else {
+                summaryKind = .muted
+            }
+            return ("已配置 \(configured.count) 项", summaryKind)
         }
 
         let control = pin.controls[0]
@@ -358,7 +381,7 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
 
                 let lineColor = active
                     ? DFPalette.accent.opacity(0.92)
-                    : DFPalette.secondaryText(scheme).opacity(scheme == .dark ? 0.36 : 0.34)
+                    : DFPalette.secondaryText(scheme).opacity(scheme == .dark ? 0.46 : 0.36)
                 context.stroke(
                     path,
                     with: .color(lineColor),
@@ -489,24 +512,7 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
         }
         .padding(.horizontal, DFSpace.m)
         .frame(width: width, height: height, alignment: frameAlignment)
-        .background(DFPalette.surface(scheme), in: cardShape)
-        .overlay {
-            cardShape
-                .strokeBorder(
-                    highlighted
-                        ? DFPalette.accent.opacity(0.88)
-                        : DFPalette.line(scheme).opacity(scheme == .dark ? 0.85 : 0.72),
-                    lineWidth: highlighted ? 1.25 : DFMetrics.hairline
-                )
-                .allowsHitTesting(false)
-        }
-        .shadow(
-            color: highlighted
-                ? DFShadow.hoverColor
-                : Color.black.opacity(scheme == .dark ? 0.30 : 0.065),
-            radius: highlighted ? 12 : 8,
-            y: highlighted ? 4 : 2.5
-        )
+        .dfGlassBlock(cornerRadius: DFRadius.card, selected: highlighted, hovering: highlighted)
         .contentShape(cardShape)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: highlighted)
     }

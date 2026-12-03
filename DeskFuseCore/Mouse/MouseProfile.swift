@@ -49,6 +49,10 @@ public enum StandardMouseControl {
         guard button < 32 else { return nil }
         return button == 0 ? primaryID : UInt16(button)
     }
+
+    public static func isStandard(_ controlID: UInt16) -> Bool {
+        controlID == primaryID || (1..<32).contains(controlID)
+    }
 }
 
 public struct MouseApplicationMapping: Codable, Equatable, Sendable {

@@ -25,7 +25,7 @@ struct ClipboardMasonryGrid<Card: View>: View {
                 .frame(maxWidth: .infinity, alignment: .top)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 }
@@ -58,19 +58,20 @@ struct ClipboardMasonryCard: View {
     }
 
     var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
             if let customTitle {
                 HStack(spacing: DFSpace.xs) {
                     Text(customTitle)
                         .font(DFType.caption.weight(.semibold))
                         .lineLimit(1)
-                        .foregroundStyle(selected ? DFPalette.accent : Color.primary)
+                        .foregroundStyle(selected ? DFPalette.systemAccent : Color.primary)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(DFPalette.control(scheme))
-                DFDivider()
+                .background(DFPalette.glassBlockSubtle(scheme))
+                DFGlassDivider()
             }
 
             VStack(alignment: .leading, spacing: 7) {
@@ -80,27 +81,11 @@ struct ClipboardMasonryCard: View {
             .padding(10)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background {
-            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                .fill(selected ? DFPalette.selectedSurface(scheme) : DFPalette.surface(scheme))
-                .overlay(alignment: .bottomTrailing) { sourceAppWatermark }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                .strokeBorder(
-                    selected ? DFPalette.accent : DFPalette.border,
-                    lineWidth: selected ? DFMetrics.selectionStroke : DFMetrics.hairline
-                )
-        }
-        .shadow(
-            color: hovering || selected ? DFShadow.hoverColor : DFShadow.color,
-            radius: hovering || selected ? DFShadow.hoverRadius : DFShadow.radius,
-            y: hovering || selected ? DFShadow.hoverY : DFShadow.y
-        )
-        .offset(y: hovering ? -1 : 0)
+        .background(alignment: .bottomTrailing) { sourceAppWatermark }
+        .dfGlassBlock(cornerRadius: DFRadius.block, selected: selected, hovering: hovering)
+        .offset(y: hovering && !selected ? -1 : 0)
         .animation(DFMotion.snappy, value: selected)
-        .contentShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
+        .contentShape(cardShape)
         .onTapGesture(perform: onSelect)
         .simultaneousGesture(TapGesture(count: 2).onEnded {
             onPaste?()
@@ -134,7 +119,7 @@ struct ClipboardMasonryCard: View {
                 .frame(width: 96, height: 96)
                 .rotationEffect(.degrees(-45))
                 .offset(x: 24, y: 24)
-                .opacity(DFOpacity.watermark)
+                .opacity(cardKind == .code ? 0.04 : DFOpacity.watermark)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
@@ -159,7 +144,7 @@ struct ClipboardMasonryCard: View {
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    DFPalette.control(scheme),
+                    DFPalette.glassBlockSubtle(scheme),
                     in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
                 )
         case .link:
@@ -312,10 +297,10 @@ private struct ClipboardHoverActionButton: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(confirmed ? DFPalette.accent : (enabled ? Color.primary : DFPalette.secondaryText(scheme)))
-        .background(DFPalette.surface(scheme), in: Circle())
-        .overlay { Circle().strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline) }
-        .shadow(color: DFShadow.rowColor, radius: 2, y: 1)
+        .foregroundStyle(confirmed ? DFPalette.systemAccent : (enabled ? Color.primary : DFPalette.secondaryText(scheme)))
+        .background(DFPalette.glassSelectedBlockFill(scheme), in: Circle())
+        .overlay { Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75) }
+        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
         .accessibilityLabel(help)
     }
 }

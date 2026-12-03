@@ -47,12 +47,12 @@ struct DFShortcutKeycaps: View {
                     .foregroundStyle(Color.primary)
                     .frame(minWidth: 24, minHeight: 24)
                     .padding(.horizontal, token.count > 1 ? 6 : 4)
-                    .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                    .background(DFPalette.glassSelectedBlockFill(scheme), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                            .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                            .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
                     }
-                    .shadow(color: DFShadow.rowColor, radius: 1, y: 0.5)
+                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 2.5, y: 1)
             }
         }
         .accessibilityElement(children: .ignore)
@@ -122,17 +122,17 @@ struct DFShortcutRecorder: View {
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    recording ? DFPalette.accent.opacity(0.08) : DFPalette.control(scheme),
-                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    recording ? DFPalette.glassSelectionWash(scheme) : DFPalette.glassBlockSubtle(scheme).opacity(scheme == .dark ? 0.65 : 0.72),
+                    in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
                 )
                 .overlay {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
                         .strokeBorder(
-                            recording ? DFPalette.accent : DFPalette.line(scheme),
-                            lineWidth: recording ? DFMetrics.selectionStroke : DFMetrics.hairline
+                            recording ? DFPalette.glassSelectionBorder(scheme) : DFPalette.glassDivider(scheme),
+                            lineWidth: recording ? DFMetrics.selectionStroke : 0.75
                         )
                 }
-                .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(isDisabled)

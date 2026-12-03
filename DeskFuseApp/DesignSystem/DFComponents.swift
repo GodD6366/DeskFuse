@@ -45,18 +45,18 @@ private struct DFCanvas: ViewModifier {
 }
 
 private struct DFCardSurface: ViewModifier {
-    var radius: CGFloat = DFRadius.card
+    var radius: CGFloat = DFRadius.block
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content
-            .background(DFPalette.surface(scheme),
-                        in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .background(DFPalette.surface(scheme), in: shape)
+            .clipShape(shape)
             .overlay {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
             }
-            .shadow(color: DFShadow.color, radius: DFShadow.radius, y: DFShadow.y)
+            .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 1.5)
     }
 }
 
@@ -65,11 +65,11 @@ private struct DFControlSurface: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        content.background(DFPalette.control(scheme),
-                           in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background(DFPalette.glassStagePillFill(scheme), in: shape)
             .overlay {
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(DFPalette.line(scheme).opacity(0.55), lineWidth: DFMetrics.hairline)
+                shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
             }
     }
 }
@@ -77,33 +77,47 @@ private struct DFControlSurface: ViewModifier {
 private struct DFFloatingStyle: ViewModifier {
     var opaque = false
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous)
         content
             .background {
-                if opaque { DFPalette.surface(scheme) } else { DFVisualEffect(material: .popover) }
+                if opaque || reduceTransparency {
+                    DFPalette.glassSelectedBlockFill(scheme)
+                } else {
+                    ZStack {
+                        DFVisualEffect(material: .popover)
+                        DFPalette.glassFloatingSurface(scheme)
+                    }
+                }
             }
-            .clipShape(RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous))
+            .clipShape(shape)
             .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous)
-                    .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                if !reduceTransparency {
+                    shape.strokeBorder(DFPalette.glassSpecularBorder(scheme), lineWidth: 0.9)
+                }
             }
-            .shadow(color: Color.black.opacity(0.16), radius: 28, y: 12)
+            .overlay {
+                shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+            }
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.34 : 0.14), radius: 24, y: 10)
     }
 }
 
 private struct DFContentSheet: ViewModifier {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous)
         content
-            .background(DFPalette.contentCanvas(scheme))
-            .clipShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
+            .background(reduceTransparency ? DFPalette.contentCanvas(scheme) : DFPalette.glassSheetFill(scheme))
+            .clipShape(shape)
             .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                    .strokeBorder(DFPalette.line(scheme).opacity(scheme == .dark ? 0.8 : 0.65), lineWidth: DFMetrics.hairline)
+                shape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
             }
-            .shadow(color: DFShadow.sheetShadowColor(scheme), radius: 5, y: 1)
+            .shadow(color: DFShadow.sheetShadowColor(scheme), radius: 6, y: 1.5)
     }
 }
 
@@ -111,7 +125,7 @@ extension View {
     func dfWorkspace() -> some View { modifier(DFWorkspaceStyle()) }
     func dfCanvas() -> some View { modifier(DFCanvas()) }
     func dfSecondaryText() -> some View { modifier(DFSecondaryText()) }
-    func dfCard(radius: CGFloat = DFRadius.card) -> some View { modifier(DFCardSurface(radius: radius)) }
+    func dfCard(radius: CGFloat = DFRadius.block) -> some View { modifier(DFCardSurface(radius: radius)) }
     func dfContentSheet() -> some View { modifier(DFContentSheet()) }
     func dfControlSurface(radius: CGFloat = DFRadius.control) -> some View { modifier(DFControlSurface(radius: radius)) }
     func dfFloating(opaque: Bool = false) -> some View { modifier(DFFloatingStyle(opaque: opaque)) }
@@ -122,22 +136,24 @@ extension View {
 struct DFDivider: View {
     var inset: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.pixelLength) private var pixelLength
 
     var body: some View {
         Rectangle()
-            .fill(DFPalette.line(scheme))
-            .frame(height: DFMetrics.hairline)
+            .fill(DFPalette.glassDivider(scheme))
+            .frame(height: max(pixelLength, DFMetrics.hairline))
             .padding(.leading, inset)
     }
 }
 
 struct DFVerticalDivider: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.pixelLength) private var pixelLength
 
     var body: some View {
         Rectangle()
-            .fill(DFPalette.line(scheme))
-            .frame(width: DFMetrics.hairline)
+            .fill(DFPalette.glassDivider(scheme))
+            .frame(width: max(pixelLength, DFMetrics.hairline))
     }
 }
 
@@ -158,41 +174,49 @@ struct DFTopBar: View {
 
     var body: some View {
         HStack(spacing: DFSpace.s) {
-            if showSidebarToggle {
-                Button {
-                    onToggleSidebar?()
-                } label: {
-                    DFIcon(.panelLeft, size: 15, lineWidth: 1.7)
-                }
-                .buttonStyle(.dfIcon(size: 26))
-                .accessibilityLabel("显示侧栏")
-            }
+            DFGlassCapsuleTrack(padding: 3, luminous: true) {
+                HStack(spacing: 1) {
+                    if showSidebarToggle {
+                        Button {
+                            onToggleSidebar?()
+                        } label: {
+                            DFIcon(.panelLeft, size: 14, lineWidth: 1.7)
+                        }
+                        .buttonStyle(.dfGlassIcon(size: 26))
+                        .accessibilityLabel("显示侧栏")
 
-            HStack(spacing: 2) {
-                Button {
-                    onBack?()
-                } label: {
-                    DFIcon(.chevronLeft, size: 14)
-                }
-                .buttonStyle(.dfIcon(size: 26))
-                .disabled(!canGoBack)
-                .accessibilityLabel("后退")
+                        Rectangle()
+                            .fill(DFPalette.glassDivider(scheme))
+                            .frame(width: DFMetrics.hairline, height: 13)
+                            .padding(.horizontal, 2)
+                    }
 
-                Button {
-                    onForward?()
-                } label: {
-                    DFIcon(.chevronRight, size: 14)
+                    Button {
+                        onBack?()
+                    } label: {
+                        DFIcon(.chevronLeft, size: 13.5)
+                    }
+                    .buttonStyle(.dfGlassIcon(size: 26))
+                    .disabled(!canGoBack)
+                    .accessibilityLabel("后退")
+
+                    Button {
+                        onForward?()
+                    } label: {
+                        DFIcon(.chevronRight, size: 13.5)
+                    }
+                    .buttonStyle(.dfGlassIcon(size: 26))
+                    .disabled(!canGoForward)
+                    .accessibilityLabel("前进")
                 }
-                .buttonStyle(.dfIcon(size: 26))
-                .disabled(!canGoForward)
-                .accessibilityLabel("前进")
             }
+            .fixedSize()
 
             HStack(spacing: DFSpace.s - 1) {
-                DFIcon(icon, size: 15, lineWidth: 1.75)
-                    .foregroundStyle(DFPalette.secondaryText(scheme))
+                DFIcon(icon, size: 14.5, lineWidth: 1.8)
+                    .foregroundStyle(DFPalette.systemAccent)
                 Text(title)
-                    .font(DFType.bodyMedium)
+                    .font(DFType.bodyMedium.weight(.semibold))
                     .foregroundStyle(.primary)
                     .contentTransition(.opacity)
                 if let subtitle {
@@ -215,9 +239,9 @@ struct DFTopBar: View {
             Spacer(minLength: DFSpace.s)
             if let trailing { trailing }
         }
-        .padding(.leading, showSidebarToggle ? DFMetrics.trafficLightsInset : DFSpace.m)
-        .padding(.trailing, DFSpace.m)
-        .frame(height: DFMetrics.topBarHeight)
+        .padding(.leading, showSidebarToggle ? DFMetrics.trafficLightsInset : DFMetrics.pageInset)
+        .padding(.trailing, DFMetrics.pageInset)
+        .frame(height: DFMetrics.topBarHeight + 2)
         .contentShape(Rectangle())
     }
 }
@@ -537,20 +561,21 @@ struct DFSidebarRow: View {
     @State private var hovering = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous)
         HStack(spacing: 9) {
             if let icon {
-                DFIcon(icon, size: 15, lineWidth: 1.7)
-                    .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.66))
+                DFIcon(icon, size: 15, lineWidth: selected ? 1.85 : 1.65)
+                    .foregroundStyle(selected ? DFPalette.systemAccent : Color.primary.opacity(0.68))
                     .frame(width: 18)
             } else if let symbol {
                 Image(systemName: symbol)
                     .font(DFType.icon(.regular, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+                    .foregroundStyle(selected ? DFPalette.systemAccent : Color.secondary)
                     .frame(width: 18)
             }
             Text(title)
-                .font(selected ? DFType.bodyMedium : DFType.body)
-                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.86))
+                .font(selected ? DFType.bodyMedium.weight(.semibold) : DFType.body)
+                .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.84))
                 .lineLimit(1)
             Spacer(minLength: DFSpace.xs)
             if let badge { DFBadge(text: badge, tone: .beta) }
@@ -561,23 +586,31 @@ struct DFSidebarRow: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 31)
+        .frame(height: 32)
         .background {
             if selected {
                 if let selectionNamespace {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .fill(DFPalette.sidebarSelection(scheme))
+                    shape
+                        .fill(DFPalette.glassSidebarSelection(scheme))
+                        .overlay {
+                            shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3, y: 1)
                         .matchedGeometryEffect(id: selectionID, in: selectionNamespace)
                 } else {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .fill(DFPalette.sidebarSelection(scheme))
+                    shape
+                        .fill(DFPalette.glassSidebarSelection(scheme))
+                        .overlay {
+                            shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3, y: 1)
                 }
             } else if hovering {
-                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                    .fill(DFPalette.sidebarHover(scheme))
+                shape
+                    .fill(DFPalette.glassSidebarHover(scheme))
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .contentShape(shape)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .onHover { hovering = $0 }
     }
@@ -586,14 +619,19 @@ struct DFSidebarRow: View {
 struct DFBadge: View {
     let text: String
     var tone: DFTone = .beta
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.small, style: .continuous)
         Text(text)
-            .font(DFType.tiny.weight(.medium))
-            .foregroundStyle(tone.color)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(tone.softFill, in: RoundedRectangle(cornerRadius: DFRadius.small, style: .continuous))
+            .font(DFType.tiny.weight(.semibold))
+            .foregroundStyle(tone == .beta && scheme == .light ? DFPalette.warning.opacity(0.95) : tone.color)
+            .padding(.horizontal, 5.5)
+            .padding(.vertical, 1.5)
+            .background(tone.color.opacity(scheme == .dark ? 0.22 : 0.16), in: shape)
+            .overlay {
+                shape.strokeBorder(tone.color.opacity(scheme == .dark ? 0.28 : 0.30), lineWidth: DFMetrics.hairline)
+            }
             .accessibilityLabel(text)
     }
 }
@@ -601,16 +639,29 @@ struct DFBadge: View {
 struct DFStatusPill: View {
     let text: String
     var tone: DFTone = .neutral
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 5) {
-            Circle().fill(tone.color).frame(width: 6, height: 6)
-            Text(text).font(DFType.caption).foregroundStyle(tone == .neutral ? Color.secondary : tone.color)
+            Circle()
+                .fill(tone == .neutral ? DFPalette.secondaryText(scheme) : tone.color)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(DFType.caption.weight(.medium))
+                .foregroundStyle(tone == .neutral ? DFPalette.secondaryText(scheme) : tone.color)
         }
-        .padding(.horizontal, DFSpace.s)
-        .padding(.vertical, 3)
-        .background(tone.softFill, in: Capsule())
-        .overlay { Capsule().strokeBorder(tone.color.opacity(0.14), lineWidth: DFMetrics.hairline) }
+        .padding(.horizontal, DFSpace.s + 1)
+        .padding(.vertical, 3.5)
+        .background(
+            tone == .neutral ? DFPalette.glassPill(scheme) : tone.softFill,
+            in: Capsule()
+        )
+        .overlay {
+            Capsule().strokeBorder(
+                tone == .neutral ? DFPalette.glassBlockBorder(scheme) : tone.color.opacity(0.20),
+                lineWidth: DFMetrics.hairline
+            )
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(text)
     }
@@ -661,8 +712,10 @@ struct DFNotice: View {
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
         HStack(alignment: .top, spacing: DFSpace.m) {
             DFIcon(icon, size: 15, lineWidth: 1.9)
                 .foregroundStyle(tone.color)
@@ -686,12 +739,16 @@ struct DFNotice: View {
         }
         .padding(.horizontal, DFMetrics.cardPadding)
         .padding(.vertical, DFSpace.m)
-        .background(tone.softFill.opacity(0.7),
-                    in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                .strokeBorder(tone.color.opacity(0.18), lineWidth: DFMetrics.hairline)
+        .background {
+            ZStack {
+                shape.fill(DFPalette.glassBlockFill(scheme))
+                shape.fill(tone.softFill.opacity(scheme == .dark ? 0.95 : 0.78))
+            }
         }
+        .overlay {
+            shape.strokeBorder(tone.color.opacity(0.28), lineWidth: 0.75)
+        }
+        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 2)
     }
 
     private var icon: DFLucideIcon {
@@ -809,41 +866,40 @@ struct DFSegmented<Value: Hashable>: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(options, id: \.value) { option in
+                let active = selection == option.value
                 Button {
                     withMotion(DFMotion.snappy) { selection = option.value }
                 } label: {
                     Text(option.title)
-                        .font(DFType.caption.weight(.medium))
+                        .font(DFType.caption.weight(active ? .semibold : .medium))
                         .lineLimit(1)
                         .padding(.horizontal, DFSpace.s + 2)
-                        .frame(maxWidth: .infinity, minHeight: 28)
-                        .foregroundStyle(selection == option.value ? Color.primary : Color.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 26)
+                        .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
                         .background {
-                            if selection == option.value {
-                                RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                    .fill(DFPalette.elevated(scheme))
+                            if active {
+                                Capsule()
+                                    .fill(DFPalette.glassActivePill(scheme))
                                     .overlay {
-                                        if scheme == .dark {
-                                            RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                                .strokeBorder(DFPalette.line(scheme).opacity(0.55), lineWidth: DFMetrics.hairline)
-                                        }
+                                        Capsule()
+                                            .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
                                     }
-                                    .shadow(color: DFShadow.rowColor, radius: 1.5, y: 1)
+                                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
                                     .matchedGeometryEffect(id: "df-segmented-pill", in: segmentNamespace)
                             }
                         }
-                        .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityAddTraits(selection == option.value ? .isSelected : [])
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
         }
         .animation(reduceMotion ? nil : DFMotion.snappy, value: selection)
-        .padding(2)
-        .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .padding(3)
+        .background(DFPalette.glassTrack(scheme), in: Capsule())
         .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(DFPalette.line(scheme).opacity(0.5), lineWidth: DFMetrics.hairline)
+            Capsule()
+                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
         }
     }
 }
@@ -871,22 +927,25 @@ struct DFMenuPicker<Value: Hashable>: View {
         } label: {
             HStack(spacing: DFSpace.s) {
                 Text(options.first(where: { $0.value == selection })?.title ?? "—")
-                    .font(DFType.detail)
+                    .font(DFType.detail.weight(.medium))
                     .lineLimit(1)
                 Spacer(minLength: DFSpace.xs)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(DFType.icon(.micro, weight: .semibold))
                     .dfSecondaryText()
             }
-            .padding(.horizontal, DFSpace.s + 1)
+            .padding(.horizontal, DFSpace.s + 3)
             .frame(width: width, height: DFMetrics.compactControlHeight + 2)
-            .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
             .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                    .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                Capsule()
+                    .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
             }
+            .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1)
+            .contentShape(Capsule())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel(accessibilityLabel)
@@ -1029,19 +1088,10 @@ struct DFKeyboardHint: View {
 struct DFHoverCard: ViewModifier {
     var active = false
     @State private var hovering = false
-    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
         content
-            .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                    .strokeBorder(active ? DFPalette.accent.opacity(0.8) : DFPalette.border,
-                                  lineWidth: active ? DFMetrics.selectionStroke : DFMetrics.hairline)
-            }
-            .shadow(color: active || hovering ? DFShadow.hoverColor : DFShadow.color,
-                    radius: active || hovering ? DFShadow.hoverRadius : DFShadow.radius,
-                    y: active || hovering ? DFShadow.hoverY : DFShadow.y)
+            .dfGlassBlock(cornerRadius: DFRadius.card, selected: active, hovering: hovering)
             .animation(DFMotion.snappy, value: hovering)
             .onHover { hovering = $0 }
     }

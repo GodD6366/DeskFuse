@@ -17,6 +17,7 @@ public struct HistoryClock: Sendable {
 public struct HistoryLimits: Sendable {
     public static let defaultSyncBufferBytes = 1_073_741_824
     public let entries: Int
+    public let unlimitedEntries: Bool
     /// Logical Blob payload ceiling. NativePreferences keeps writing this value
     /// as `historyPayloadBytes`, so existing explicit configuration is unchanged.
     public let bytes: Int
@@ -31,6 +32,7 @@ public struct HistoryLimits: Sendable {
     public let collections: HistoryCollectionLimits
     public init(
         entries: Int = 5000,
+        unlimitedEntries: Bool = false,
         bytes: Int = HistoryDiskBudget.defaultPayloadBytes,
         unlimitedBytes: Bool = false,
         syncBufferBytes: Int = HistoryLimits.defaultSyncBufferBytes,
@@ -43,6 +45,7 @@ public struct HistoryLimits: Sendable {
         let resolved = try disk ?? HistoryDiskBudget(payloadBytes: bytes, isUnlimited: unlimitedBytes)
         guard resolved.payloadBytes == bytes else { throw HistoryError.invalidData }
         self.entries = entries
+        self.unlimitedEntries = unlimitedEntries
         self.bytes = bytes
         self.unlimitedBytes = unlimitedBytes || resolved.isUnlimited
         self.syncBufferBytes = syncBufferBytes
@@ -341,12 +344,22 @@ public actor ClipboardHistoryStore {
                 }
                 let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 if !alreadyOffered {
-                    if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
-                        try pruneExpiredAliases(now: now.uptimeMilliseconds)
-                        try dropOrphanBlobs()
-                        requiresReconcile = true
+                    if !limits.unlimitedEntries {
+                        if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
+                            try pruneExpiredAliases(now: now.uptimeMilliseconds)
+                            try dropOrphanBlobs()
+                            requiresReconcile = true
+                        }
+                        guard try db.scalar("SELECT COUNT(*) FROM offers") < Int64(limits.entries * 4) else { throw HistoryError.protectedCapacity }
+                    } else {
+                        let offerCount = try db.scalar("SELECT COUNT(*) FROM offers")
+                        let historyCount = try db.scalar("SELECT COUNT(*) FROM history")
+                        if offerCount >= max(Int64(limits.entries * 4), historyCount * 4 + 1024) {
+                            try pruneExpiredAliases(now: now.uptimeMilliseconds)
+                            try dropOrphanBlobs()
+                            requiresReconcile = true
+                        }
                     }
-                    guard try db.scalar("SELECT COUNT(*) FROM offers") < Int64(limits.entries * 4) else { throw HistoryError.protectedCapacity }
                     try db.execute("INSERT INTO offers(id,history_id,source,retention,withdrawn) VALUES(?,?,?,?,0)",
                                    [.text(offer.entryID.uuidString), .text(id), .blob(Data(offer.source.spkiSHA256)), .integer(Int64(offer.retentionMilliseconds))])
                     for representation in offer.representations {
@@ -1465,7 +1478,8 @@ public actor ClipboardHistoryStore {
         var entries = try db.scalar("SELECT COUNT(*) FROM history")
         var payload = try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
         func overLimit() -> Bool {
-            entries > limits.entries || (!limits.unlimitedBytes && payload > limits.bytes)
+            (!limits.unlimitedEntries && entries > limits.entries)
+                || (!limits.unlimitedBytes && payload > limits.bytes)
         }
         guard overLimit() else { return changed }
         let candidates = try trimCandidates(excluding: incoming, now: now)

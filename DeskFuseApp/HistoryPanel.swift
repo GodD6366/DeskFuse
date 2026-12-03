@@ -130,7 +130,6 @@ final class HistoryPanelModel: ObservableObject {
         editingTitleEntry = nil
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
-        HistoryPanelSystemQuickLook.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
         sessionID = UUID()
         reloadWorkflows()
@@ -722,7 +721,6 @@ final class HistoryPanelModel: ObservableObject {
         retryTask = nil
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
-        HistoryPanelSystemQuickLook.shared.close()
         editingTitleEntry = nil
         loading = false
         commandHeld = false

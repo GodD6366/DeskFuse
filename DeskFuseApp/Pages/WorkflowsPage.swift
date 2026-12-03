@@ -61,73 +61,99 @@ struct WorkflowsPageView: View {
     }
 
     private var emptyLibrary: some View {
-        VStack(spacing: DFSpace.l) {
-            DFEmptyState(icon: .workflow,
-                         title: "把重复操作串成一条流水线",
-                         message: "工作流按顺序处理当前输入，运行一次即可完成压缩、转换、重命名或复制。",
-                         actionTitle: "新建工作流",
-                         action: { Task { await model.createWorkflow() } },
-                         secondaryTitle: "高级规则",
-                         secondaryAction: { showingAutomation = true })
-            HStack(spacing: DFSpace.l) {
-                emptyCapability("输入来自剪贴板", icon: .clipboard)
-                emptyCapability("每步可单独调整", icon: .sliders)
-                emptyCapability("结果可复制或粘贴", icon: .copy)
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: DFSpace.l) {
+                    DFEmptyState(icon: .workflow,
+                                 title: "把重复操作串成一条流水线",
+                                 message: "工作流按顺序处理当前输入，运行一次即可完成压缩、转换、重命名或复制。",
+                                 actionTitle: "新建工作流",
+                                 action: { Task { await model.createWorkflow() } },
+                                 secondaryTitle: "高级规则",
+                                 secondaryAction: { showingAutomation = true })
+                    HStack(spacing: DFSpace.s) {
+                        emptyCapability("输入来自剪贴板", icon: .clipboard)
+                        emptyCapability("每步可单独调整", icon: .sliders)
+                        emptyCapability("结果可复制或粘贴", icon: .copy)
+                    }
+                    .padding(.bottom, DFSpace.l)
+                }
+                .padding(.horizontal, DFSpace.xl)
+                .padding(.vertical, DFSpace.m)
+                .frame(maxWidth: 600)
+                .dfGlassBlock(cornerRadius: DFRadius.glassShell)
+                .padding(.horizontal, DFMetrics.pageInset)
+                .padding(.top, DFSpace.l)
+                .padding(.bottom, DFSpace.xxxl)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
             }
-            .padding(.bottom, DFSpace.xl)
+            .scrollIndicators(.never)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.clear)
     }
 
     private func emptyCapability(_ title: String, icon: DFLucideIcon) -> some View {
         HStack(spacing: DFSpace.xs) {
             DFIcon(icon, size: 13)
-                .foregroundStyle(DFPalette.accent)
+                .foregroundStyle(DFPalette.systemAccent)
             Text(title).font(DFType.caption).dfSecondaryText()
         }
         .padding(.horizontal, DFSpace.m)
-        .frame(height: 30)
-        .background(DFPalette.surface(scheme), in: Capsule())
+        .frame(height: 28)
+        .background(DFPalette.glassStagePillFill(scheme), in: Capsule())
         .overlay {
-            Capsule().strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+            Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
         }
     }
 
     private var workflowList: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("工作流").font(DFType.bodyMedium)
+                Text("工作流").font(DFType.title)
                 Spacer()
-                Button { Task { await model.createWorkflow() } } label: { DFIcon(.plus, size: 15) }
-                    .buttonStyle(.dfIcon)
+                Button { Task { await model.createWorkflow() } } label: { DFIcon(.plus, size: 14) }
+                    .buttonStyle(.dfGlassIcon(size: 28))
+                    .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+                    .overlay {
+                        Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                    }
                     .accessibilityLabel("新建工作流")
             }
-            .padding(.horizontal, DFMetrics.cardPadding)
-            .frame(height: 46)
-            DFDivider()
+            .padding(.leading, DFMetrics.pageInset)
+            .padding(.trailing, DFSpace.m)
+            .frame(height: 48)
+            DFGlassDivider()
             ScrollView {
-                LazyVStack(spacing: 2) {
+                LazyVStack(spacing: DFSpace.xs) {
                     ForEach(model.definitions, id: \.id) { definition in
                         workflowRow(definition)
                     }
                 }
-                .padding(DFSpace.s)
+                .padding(.horizontal, DFSpace.m)
+                .padding(.vertical, DFSpace.s + 2)
             }
             .scrollIndicators(.never)
-            DFDivider()
+            DFGlassDivider()
             Button { showingAutomation = true } label: {
                 HStack(spacing: DFSpace.s) {
-                    DFIcon(.sparkle, size: 14).dfSecondaryText()
-                    Text("高级规则").font(DFType.body)
+                    DFIcon(.sparkle, size: 14)
+                        .foregroundStyle(DFPalette.systemAccent)
+                    Text("高级规则").font(DFType.bodyMedium)
                     Spacer()
                     DFIcon(.chevronRight, size: 12).dfSecondaryText()
                 }
-                .padding(.horizontal, DFMetrics.cardPadding)
-                .frame(height: 44)
-                .contentShape(Rectangle())
+                .padding(.horizontal, DFSpace.s)
+                .frame(height: 36)
+                .background(DFPalette.glassStagePillFill(scheme), in: RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous)
+                        .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.dfPressScale)
+            .padding(.horizontal, DFSpace.m)
+            .padding(.vertical, DFSpace.s)
         }
         .background(Color.clear)
     }
@@ -135,6 +161,7 @@ struct WorkflowsPageView: View {
     private func workflowRow(_ definition: WorkflowDefinition) -> some View {
         let selected = model.selection == definition.id
         let hovering = hoveredWorkflowID == AnyHashable(definition.id)
+        let rowShape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
         return Button {
             _ = withMotion(DFMotion.snappy) {
                 Task { await model.select(definition.id) }
@@ -142,35 +169,38 @@ struct WorkflowsPageView: View {
         } label: {
             HStack(alignment: .top, spacing: DFSpace.s) {
                 DFIcon(.workflow, size: 14)
-                    .foregroundStyle(definition.enabled ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                    .foregroundStyle(definition.enabled ? DFPalette.systemAccent : DFPalette.secondaryText(scheme))
                     .frame(width: 28, height: 28)
-                    .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                    .background(
+                        definition.enabled ? DFPalette.accentSoft : DFPalette.glassBlockSubtle(scheme),
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                    )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(definition.name).font(DFType.bodyMedium).lineLimit(1)
+                    Text(definition.name)
+                        .font(selected ? DFType.bodyMedium.weight(.semibold) : DFType.bodyMedium)
+                        .lineLimit(1)
                     Text("\(definition.steps.count) 步 · \(WorkflowPresentation.contentType(definition.inputType))")
                         .font(DFType.tiny).dfSecondaryText()
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, DFSpace.m)
+            .padding(.horizontal, DFSpace.s)
             .padding(.vertical, DFSpace.s)
             .background {
                 if selected {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .fill(DFPalette.sidebarSelection(scheme))
+                    rowShape
+                        .fill(DFPalette.glassSidebarSelection(scheme))
+                        .overlay {
+                            rowShape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 5, y: 1.5)
                         .matchedGeometryEffect(id: "workflow-list-pill", in: workflowListNS)
                 } else if hovering {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .fill(DFPalette.sidebarHover(scheme))
+                    rowShape
+                        .fill(DFPalette.glassSidebarHover(scheme))
                 }
             }
-            .overlay {
-                if selected {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .strokeBorder(DFPalette.line(scheme).opacity(0.45), lineWidth: DFMetrics.hairline)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+            .contentShape(rowShape)
         }
         .buttonStyle(.dfPressScale)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
@@ -203,7 +233,6 @@ struct WorkflowsPageView: View {
                                      actionTitle: "反馈问题", action: { DeskFuseSupport.feedback(error: error) })
                         }
                     }
-                    .frame(maxWidth: 800, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(DFMetrics.pageInset)
                 }
@@ -290,12 +319,24 @@ struct WorkflowsPageView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        DFIcon(.plus, size: 12)
+                    HStack(spacing: 5) {
+                        DFIcon(.plus, size: 12, lineWidth: 2.0)
                         Text("添加步骤")
+                            .font(DFType.caption.weight(.semibold))
                     }
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, DFSpace.s + 3)
+                    .frame(height: 28)
+                    .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+                    }
+                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1)
+                    .contentShape(Capsule())
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
                 .fixedSize()
                 .disabled(model.running)
             }
@@ -324,13 +365,13 @@ struct WorkflowsPageView: View {
         }
         .padding(.horizontal, DFSpace.m)
         .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-        .dfCard(radius: DFRadius.control)
+        .dfCard(radius: DFRadius.card)
     }
 
     /// 竖向连接线，对齐到序号列的中心。
     private var connector: some View {
         Rectangle()
-            .fill(DFPalette.line(scheme))
+            .fill(DFPalette.glassDivider(scheme))
             .frame(width: DFMetrics.hairline * 2, height: 12)
             .padding(.leading, DFSpace.m + 13)
     }
@@ -359,11 +400,8 @@ struct WorkflowsPageView: View {
             } label: {
                 DFIcon(.chevronRight, size: 12)
                     .rotationEffect(.degrees(-90))
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .dfSecondaryText()
+            .buttonStyle(.dfGlassIcon(size: 26))
             .disabled(index == 0 || model.running)
             .accessibilityLabel("上移")
             Button {
@@ -371,11 +409,8 @@ struct WorkflowsPageView: View {
             } label: {
                 DFIcon(.chevronRight, size: 12)
                     .rotationEffect(.degrees(90))
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .dfSecondaryText()
+            .buttonStyle(.dfGlassIcon(size: 26))
             .disabled(index >= processingCount - 1 || model.running)
             .accessibilityLabel("下移")
             Menu {
@@ -389,7 +424,7 @@ struct WorkflowsPageView: View {
                 DFIcon(.ellipsis, size: 14)
                     .dfSecondaryText()
                     .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
+                    .contentShape(Circle())
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -426,7 +461,7 @@ struct WorkflowsPageView: View {
         }
         .padding(.horizontal, DFSpace.m)
         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-        .dfCard(radius: DFRadius.control)
+        .dfCard(radius: DFRadius.card)
     }
 
     private func stepIcon(_ kind: WorkflowStepKind) -> DFLucideIcon {

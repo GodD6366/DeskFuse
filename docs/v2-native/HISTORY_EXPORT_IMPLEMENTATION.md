@@ -1,6 +1,7 @@
 # v2 历史 Quick Look 与原生拖出
 
-- **状态**：最小功能入口已接入 `HistoryView`（2026-11-22）；未运行 App、Quick Look、拖拽、剪贴板或真实用户库。
+- **当前预览入口**：主窗口的空格、眼睛按钮和格式菜单共用应用自有窗口，直接为内嵌 `QLPreviewView` 设置条目；悬浮窗文件预览由 SwiftUI 管理视图关闭。下文记录最初实现，不作为当前实现或验收依据。
+- **初版状态**：最小功能入口已接入 `HistoryView`（2026-11-22）；未运行 App、Quick Look、拖拽、剪贴板或真实用户库。
 - **范围**：只改 `native/macos/DeskFuseApp/HistoryView.swift`，新增 `native/macos/DeskFuseApp/HistoryExportModel.swift`、`native/macos/DeskFuseAppSupport/NativeHistoryExport.swift` 和本文档。
 - **不在范围**：`HistoryModel.swift`、`HistorySession`、`DeskFuseCore`、`Package.swift`、`Workflows`、`Devices`；不做预览界面美化、批量拖出、格式转码或新的下载入口。
 

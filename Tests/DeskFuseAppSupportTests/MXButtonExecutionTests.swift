@@ -87,6 +87,41 @@ import Testing
         ])
     }
 
+    @Test func g502ExecutionSupportsGlobalAndPerAppExtendedKeysAndRejectsDisable() throws {
+        let profile = try MouseProfile(
+            version: 4,
+            name: "G502",
+            global: [
+                .init(controlID: 213, action: .missionControl),
+                .init(controlID: 214, action: .none), // cannot suppress native G502 buttons
+                .init(controlID: 4, action: .copy),   // standard button, not G502 spy
+            ],
+            applications: [
+                .init(bundleID: "com.apple.Safari", controls: [
+                    .init(controlID: 217, action: .switchDesktopLeft),
+                ]),
+            ]
+        )
+        #expect(!MXButtonExecution.supportsG502(.none))
+        #expect(MXButtonExecution.supportsG502(.missionControl))
+        #expect(MXButtonExecution.configuredG502Controls(profile) == [213, 217])
+
+        var execution = MXButtonExecution(
+            profile: profile,
+            controls: MXButtonExecution.g502Controls,
+            allowsNone: false
+        )
+        // G7 mapped to .none is ignored.
+        #expect(try execution.next(event(profile, phase: .down, id: 214), targetBundleID: "com.apple.Safari") == nil)
+        // Standard side button 4 is ignored by G502 spy execution.
+        #expect(try execution.next(event(profile, phase: .down, id: 4), targetBundleID: "com.apple.Safari") == nil)
+        // Wheel tilt left (217) configured only for Safari triggers in Safari and does nothing in Finder.
+        #expect(try execution.next(event(profile, phase: .down, id: 217), targetBundleID: "com.apple.finder") == nil)
+        let safariPress = try execution.next(event(profile, phase: .down, id: 217), targetBundleID: "com.apple.Safari")
+        #expect(safariPress != nil)
+        #expect(try execution.next(event(profile, phase: .up, id: 217), targetBundleID: "com.apple.Safari") == nil)
+    }
+
     private func event(_ profile: MouseProfile, phase: MouseIntentPhase, id: UInt16 = 0xC4, version: UInt64? = nil) throws -> MouseIntentEvent {
         try MouseIntentEvent(profileID: profile.id, profileVersion: version ?? profile.version, controlID: id, phase: phase)
     }

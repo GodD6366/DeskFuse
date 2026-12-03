@@ -297,7 +297,10 @@ final class DevicesModel: ObservableObject {
         }
         mouseProfilesModel.onMappingEnabled = { [weak self] enabled in
             if enabled { self?.mouseHardware.startBackground() }
-            else { self?.mouseHardware.requestLocalMXStop() }
+            else {
+                self?.mouseHardware.requestLocalMXStop()
+                self?.mouseHardware.requestLocalG502Stop()
+            }
         }
     }
 
@@ -1267,6 +1270,7 @@ final class DevicesModel: ObservableObject {
         inputStackOwner = .receive(session.id)
         receiveOwner = session
         mouseHardware.requestLocalMXStop()
+        mouseHardware.requestLocalG502Stop()
         boundaryPoint = nil
         tickInputEnvironment()
         return true

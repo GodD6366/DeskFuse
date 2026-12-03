@@ -21,7 +21,9 @@ struct MousePageView: View {
     @State private var activeDockPopover: DockPopover?
     @State private var ioMessage: String?
     @State private var hoveredDockItem: DockPopover?
+    @Namespace private var dockViewNS
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum DockPopover: Hashable {
         case feel
@@ -57,6 +59,10 @@ struct MousePageView: View {
         mouse?.model == .mxMaster3 && mouse?.address != nil
     }
 
+    private var acceptsG502Buttons: Bool {
+        mouse?.model == .g502Lightspeed && mouse?.address != nil
+    }
+
     private var configuredApplications: [MouseApplicationMapping] {
         profiles.selected?.applications ?? []
     }
@@ -78,7 +84,6 @@ struct MousePageView: View {
             stageBackground
 
             VStack(spacing: 0) {
-                DFDivider()
                 topOverlayBar
                     .padding(.horizontal, DFMetrics.pageInset)
                     .padding(.top, DFSpace.m)
@@ -107,6 +112,7 @@ struct MousePageView: View {
                             globalMapping: globalMapping,
                             state: mappingState,
                             requiresGlobalMXFirst: requiresGlobalMXFirst,
+                            allowsDisable: allowsDisable,
                             enabled: editable,
                             save: { control, action in
                                 dismiss()
@@ -148,6 +154,7 @@ struct MousePageView: View {
         }
         .onAppear {
             canvasMode = MousePhotoModel.defaultMode(for: mouse?.model)
+            profiles.refreshEnvironment()
         }
         .onChange(of: mouse?.id) { _, _ in
             canvasMode = MousePhotoModel.defaultMode(for: mouse?.model)
@@ -192,7 +199,7 @@ struct MousePageView: View {
 
     private var stageBackground: some View {
         ZStack {
-            (scheme == .dark ? DFPalette.canvas(scheme) : DFPalette.surface(scheme))
+            DFPalette.glassCanvasWell(scheme)
             DFDotGrid()
         }
         .allowsHitTesting(false)
@@ -240,15 +247,17 @@ struct MousePageView: View {
                         DFIcon(.chevronDown, size: 12)
                             .dfSecondaryText()
                     }
-                    .padding(.horizontal, DFSpace.s + 2)
+                    .padding(.horizontal, DFSpace.s + 3)
                     .frame(height: 30)
-                    .background(
-                        DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                    .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+                    }
+                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
+                    .contentShape(Capsule())
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("切换鼠标设备")
@@ -281,9 +290,9 @@ struct MousePageView: View {
     }
 
     private var deviceStatusTone: DFTone {
-        if hardware.mxRecoveryManifest != nil || hardware.mxRemapError != nil { return .warning }
+        if hardware.mxRecoveryManifest != nil || hardware.mxRemapError != nil || hardware.g502RemapError != nil { return .warning }
         if mouse == nil { return .neutral }
-        if hardware.mxRemapActive || (profiles.standardEnabled && profiles.standardActive) { return .success }
+        if hardware.mxRemapActive || hardware.g502RemapActive || (profiles.standardEnabled && profiles.standardActive) { return .success }
         return .neutral
     }
 
@@ -293,6 +302,9 @@ struct MousePageView: View {
         }
         if hardware.mxRemapActive {
             return "已连接 · 实体键已接管"
+        }
+        if hardware.g502RemapActive {
+            return "已连接 · 实体键监听中"
         }
         return "已连接"
     }
@@ -315,13 +327,14 @@ struct MousePageView: View {
             .disabled(!profiles.loaded)
             .accessibilityLabel("启用鼠标按键改键")
         }
-        .padding(.horizontal, DFSpace.m - 2)
+        .padding(.horizontal, DFSpace.m)
         .frame(height: 30)
-        .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
         .overlay {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                .strokeBorder(DFPalette.line(scheme).opacity(0.75), lineWidth: DFMetrics.hairline)
+            Capsule()
+                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
         }
+        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
     }
 
     private var appScopeCluster: some View {
@@ -385,24 +398,26 @@ struct MousePageView: View {
                     DFIcon(.chevronDown, size: 11)
                         .dfSecondaryText()
                 }
-                .padding(.horizontal, DFSpace.s + 2)
+                .padding(.horizontal, DFSpace.s + 3)
                 .frame(height: 30)
                 .background(
-                    selectedAppBundleID == nil ? DFPalette.control(scheme) : DFPalette.accentSoft,
-                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    selectedAppBundleID == nil ? DFPalette.glassSecondaryButtonFill(scheme) : DFPalette.accentSoft,
+                    in: Capsule()
                 )
                 .overlay {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                    Capsule()
                         .strokeBorder(
                             selectedAppBundleID == nil
-                                ? DFPalette.line(scheme).opacity(0.65)
-                                : DFPalette.accent.opacity(0.35),
-                            lineWidth: DFMetrics.hairline
+                                ? DFPalette.glassBlockBorder(scheme)
+                                : DFPalette.systemAccent.opacity(0.38),
+                            lineWidth: 0.75
                         )
                 }
-                .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
+                .contentShape(Capsule())
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel("应用配置范围")
@@ -413,17 +428,15 @@ struct MousePageView: View {
                 DFIcon(.plus, size: 14)
                     .foregroundStyle(Color.primary)
                     .frame(width: 30, height: 30)
-                    .background(
-                        DFPalette.control(scheme),
-                        in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                    )
+                    .background(DFPalette.glassSecondaryButtonFill(scheme), in: Circle())
                     .overlay {
-                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                            .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                        Circle()
+                            .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
                     }
-                    .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.dfPressScale)
             .disabled(!editable)
             .accessibilityLabel("添加应用专属配置")
             .popover(isPresented: $appPickerPresented, arrowEdge: .bottom) {
@@ -472,17 +485,16 @@ struct MousePageView: View {
             DFIcon(.ellipsis, size: 14)
                 .foregroundStyle(Color.primary)
                 .frame(width: 30, height: 30)
-                .background(
-                    DFPalette.control(scheme),
-                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                )
+                .background(DFPalette.glassSecondaryButtonFill(scheme), in: Circle())
                 .overlay {
-                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                        .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                    Circle()
+                        .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
                 }
-                .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
+                .contentShape(Circle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .accessibilityLabel("更多鼠标选项")
@@ -511,17 +523,40 @@ struct MousePageView: View {
                 )
             )
         }
-        if profiles.standardEnabled, !profiles.standardActive {
-            return AnyView(
-                compactFloatingBanner(
-                    tone: .warning,
-                    text: "鼠标改键已打开，需要授予「辅助功能」和「输入监控」权限后生效。",
-                    actionTitle: "检查权限",
-                    action: openPermissions
+        if profiles.standardEnabled {
+            switch profiles.standardState {
+            case .missingPermissions:
+                return AnyView(
+                    compactFloatingBanner(
+                        tone: .warning,
+                        text: "鼠标改键已打开，需要授予「辅助功能」和「输入监控」权限后生效。",
+                        actionTitle: "检查权限",
+                        action: openPermissions
+                    )
                 )
-            )
+            case .secureInputBlocked:
+                return AnyView(
+                    compactFloatingBanner(
+                        tone: .warning,
+                        text: "系统安全输入已开启，鼠标改键暂时暂停，退出密码框或安全输入后自动恢复。",
+                        actionTitle: nil,
+                        action: nil
+                    )
+                )
+            case .tapUnavailable:
+                return AnyView(
+                    compactFloatingBanner(
+                        tone: .warning,
+                        text: "鼠标改键监听未能启动，请重新打开 DeskFuse，或在权限页重新检查「辅助功能」和「输入监控」。",
+                        actionTitle: "检查权限",
+                        action: openPermissions
+                    )
+                )
+            case .disabled, .idleNoMappings, .active:
+                break
+            }
         }
-        if let error = hardware.mxRemapError {
+        if let error = hardware.mxRemapError ?? hardware.g502RemapError {
             return AnyView(
                 compactFloatingBanner(
                     tone: .warning,
@@ -565,13 +600,8 @@ struct MousePageView: View {
         }
         .padding(.leading, DFSpace.m)
         .padding(.trailing, actionTitle == nil ? DFSpace.m : DFSpace.xs + 2)
-        .padding(.vertical, DFSpace.xs + 1)
-        .background(DFPalette.surface(scheme), in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(tone.color.opacity(0.32), lineWidth: DFMetrics.hairline)
-        }
-        .shadow(color: DFShadow.color, radius: 6, y: 2)
+        .padding(.vertical, DFSpace.xs + 2)
+        .dfGlassPill()
     }
 
     // MARK: - Bottom Floating Capsule Dock (Meso-inspired)
@@ -617,7 +647,7 @@ struct MousePageView: View {
                 .deviceInfo,
                 icon: .info,
                 title: "设备信息",
-                accentDot: (!live.driverConflictNames.isEmpty || hardware.mxRecoveryManifest != nil)
+                accentDot: (!live.driverConflictNames.isEmpty || hardware.mxRecoveryManifest != nil || hardware.mxRemapError != nil || hardware.g502RemapError != nil)
                     ? DFPalette.warning
                     : nil
             ) {
@@ -654,15 +684,7 @@ struct MousePageView: View {
         }
         .padding(.horizontal, 6)
         .frame(height: 44)
-        .background {
-            Capsule()
-                .fill(DFPalette.surface(scheme))
-                .shadow(color: DFShadow.hoverColor, radius: 14, y: 4)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-        }
+        .dfGlassPill()
     }
 
     private var dockViewSwitcher: some View {
@@ -678,20 +700,16 @@ struct MousePageView: View {
                         .foregroundStyle(selected ? Color.primary : DFPalette.secondaryText(scheme))
                         .lineLimit(1)
                         .padding(.horizontal, DFSpace.m)
-                        .frame(height: 30)
+                        .frame(height: 28)
                         .background {
                             if selected {
                                 shape
-                                    .fill(DFPalette.elevated(scheme))
+                                    .fill(DFPalette.glassNestedActivePill(scheme))
                                     .overlay {
-                                        if scheme == .dark {
-                                            shape.strokeBorder(
-                                                DFPalette.line(scheme).opacity(0.6),
-                                                lineWidth: DFMetrics.hairline
-                                            )
-                                        }
+                                        shape.strokeBorder(DFPalette.glassNestedActiveBorder(scheme), lineWidth: DFMetrics.hairline)
                                     }
-                                    .shadow(color: DFShadow.rowColor, radius: 2, y: 1)
+                                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1)
+                                    .matchedGeometryEffect(id: "mouse-dock-view", in: dockViewNS)
                             }
                         }
                         .contentShape(shape)
@@ -700,8 +718,12 @@ struct MousePageView: View {
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(2)
-        .background(DFPalette.control(scheme), in: Capsule())
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: effectiveMode)
+        .padding(3)
+        .background(
+            DFPalette.glassNestedTrack(scheme),
+            in: Capsule()
+        )
     }
 
     private func dockToolButton<PopoverContent: View>(
@@ -743,7 +765,7 @@ struct MousePageView: View {
             .background(
                 isOpen
                     ? DFPalette.accentSoft
-                    : (isHovered ? DFPalette.control(scheme) : Color.clear),
+                    : (isHovered ? DFPalette.glassSidebarHover(scheme) : Color.clear),
                 in: shape
             )
             .contentShape(shape)
@@ -797,6 +819,10 @@ struct MousePageView: View {
             && globalMapping(control) == nil
     }
 
+    private func allowsDisable(_ control: MousePhotoModel.Control) -> Bool {
+        !(acceptsG502Buttons && MXButtonExecution.g502Controls.contains(control.id))
+    }
+
     private func mappingState(_ control: MousePhotoModel.Control) -> MousePhotoModel.MappingState {
         let configuredAction = effectiveMapping(control)
         if acceptsMXButtons, MXButtonExecution.controls.contains(control.id) {
@@ -807,6 +833,14 @@ struct MousePageView: View {
             let environment = MacInputEnvironment.cached()
             guard environment.canPost, environment.listenAccess else { return .waitingForInputAccess }
             return hardware.mxRemapActive ? .active : .disabled
+        }
+        if acceptsG502Buttons, MXButtonExecution.g502Controls.contains(control.id) {
+            guard let action = configuredAction else { return .original }
+            guard MXButtonExecution.supportsG502(action) else { return .hardwareUnavailable }
+            guard profiles.standardEnabled else { return .disabled }
+            let environment = MacInputEnvironment.cached()
+            guard environment.canPost, environment.listenAccess else { return .waitingForInputAccess }
+            return hardware.g502RemapActive ? .active : .disabled
         }
         return control.mappingState(
             configured: configuredAction != nil,

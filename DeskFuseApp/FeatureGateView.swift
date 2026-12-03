@@ -105,69 +105,78 @@ struct FeatureDisabledGateView: View {
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: DFSpace.l) {
-                DFFeatureDemo(feature: feature)
-                    .padding(.bottom, DFSpace.xs)
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: DFSpace.l) {
+                    DFFeatureDemo(feature: feature)
+                        .padding(.bottom, DFSpace.xs)
 
-                HStack(spacing: DFSpace.s) {
-                    Text(feature.title)
-                        .font(DFType.pageTitle)
-                    DFStatusPill(text: "已关闭", tone: .neutral)
-                }
-
-                Text(feature.summary)
-                    .font(DFType.detail)
-                    .dfSecondaryText()
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                VStack(alignment: .leading, spacing: DFSpace.s) {
-                    ForEach(feature.bullets, id: \.self) { bullet in
-                        HStack(alignment: .center, spacing: DFSpace.s) {
-                            DFIcon(.check, size: 12, lineWidth: 2.0)
-                                .foregroundStyle(DFPalette.accent)
-                            Text(bullet)
-                                .font(DFType.detail)
-                                .dfSecondaryText()
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    HStack(spacing: DFSpace.s) {
+                        Text(feature.title)
+                            .font(DFType.pageTitle)
+                        DFStatusPill(text: "已关闭", tone: .neutral)
                     }
-                }
-                .padding(.vertical, DFSpace.xs)
 
-                if let permission = feature.requiredPermission, !permissionGranted {
-                    HStack(spacing: DFSpace.m) {
-                        DFIcon(.shield, size: 14)
-                            .foregroundStyle(DFPalette.warning)
-                        Text(permission.title)
-                            .font(DFType.detail)
-                        Spacer()
-                        Button {
-                            openSystemPermissionPane(permission.pane)
-                        } label: {
-                            HStack(spacing: DFSpace.xs) {
-                                DFIcon(.external, size: 12)
-                                Text("前往授权")
+                    Text(feature.summary)
+                        .font(DFType.detail)
+                        .dfSecondaryText()
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    VStack(alignment: .leading, spacing: DFSpace.s) {
+                        ForEach(feature.bullets, id: \.self) { bullet in
+                            HStack(alignment: .center, spacing: DFSpace.s) {
+                                DFIcon(.check, size: 12, lineWidth: 2.0)
+                                    .foregroundStyle(DFPalette.systemAccent)
+                                Text(bullet)
+                                    .font(DFType.detail)
+                                    .dfSecondaryText()
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        .buttonStyle(.df(.secondary, compact: true))
                     }
-                    .padding(.horizontal, DFSpace.m)
-                    .padding(.vertical, DFSpace.s)
-                    .frame(maxWidth: 340)
-                    .dfControlSurface()
-                }
+                    .padding(.vertical, DFSpace.xs)
 
-                Button("打开设置开启\(feature.title)", action: openSettings)
-                    .buttonStyle(.dfPrimary)
-                    .padding(.top, DFSpace.xs)
+                    if let permission = feature.requiredPermission, !permissionGranted {
+                        HStack(spacing: DFSpace.m) {
+                            DFIcon(.shield, size: 14)
+                                .foregroundStyle(DFPalette.warning)
+                            Text(permission.title)
+                                .font(DFType.detail)
+                            Spacer()
+                            Button {
+                                openSystemPermissionPane(permission.pane)
+                            } label: {
+                                HStack(spacing: DFSpace.xs) {
+                                    DFIcon(.external, size: 12)
+                                    Text("前往授权")
+                                }
+                            }
+                            .buttonStyle(.dfGlassSecondary(compact: true))
+                        }
+                        .padding(.horizontal, DFSpace.m)
+                        .padding(.vertical, DFSpace.s)
+                        .frame(maxWidth: 340)
+                        .background(DFPalette.warning.opacity(0.08), in: Capsule())
+                        .overlay {
+                            Capsule().strokeBorder(DFPalette.warning.opacity(0.28), lineWidth: 0.75)
+                        }
+                    }
+
+                    DFGlassPrimaryActionPill("打开设置开启\(feature.title)", keycap: nil, action: openSettings)
+                        .padding(.top, DFSpace.xs)
+                }
+                .padding(.horizontal, DFSpace.xxl)
+                .padding(.vertical, DFSpace.xl)
+                .frame(maxWidth: 540)
+                .dfGlassBlock(cornerRadius: DFRadius.glassShell)
+                .padding(.horizontal, DFMetrics.pageInset)
+                .padding(.top, DFSpace.l)
+                .padding(.bottom, DFSpace.xxl)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
             }
-            .frame(maxWidth: 520)
-            .padding(DFSpace.xxl)
-            .frame(maxWidth: .infinity, minHeight: 460)
+            .scrollIndicators(.never)
         }
-        .scrollIndicators(.never)
         .background(Color.clear)
         .task(id: feature) {
             permissionGranted = feature.isPermissionGranted()

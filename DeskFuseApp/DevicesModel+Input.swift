@@ -755,6 +755,7 @@ extension DevicesModel {
         }
         startingInput = true; inputError = nil; switchingInput = false
         mouseHardware.requestLocalMXStop()
+        mouseHardware.requestLocalG502Stop()
         mouseHardware.stopInputDiversion()
         inputGeneration += 1; let operation = inputGeneration
         await inputCleanup?.value
@@ -1213,6 +1214,7 @@ extension DevicesModel {
 
     func stopInput() {
         mouseHardware.requestLocalMXStop()
+        mouseHardware.requestLocalG502Stop()
         mouseHardware.stopInputDiversion()
         inputGeneration += 1
         boundaryMonitor?.cancel(); boundaryMonitor = nil

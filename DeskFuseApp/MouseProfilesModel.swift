@@ -18,7 +18,8 @@ final class MouseProfilesModel: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var selectionAcknowledged = false
     @Published private(set) var standardEnabled = MouseProfilesModel.storedStandardEnabled
-    @Published private(set) var standardActive = false
+    @Published private(set) var standardState: StandardMouseMappingState = .disabled
+    var standardActive: Bool { standardState == .active }
     @Published var selection: UUID? { didSet { updateAcknowledgement() } }
     private let store: MouseProfileStore
     private weak var connection: MouseProfileConnection?
@@ -70,11 +71,15 @@ final class MouseProfilesModel: ObservableObject {
         onMappingEnabled?(mappingEnabled)
     }
 
-    private func updateStandardMapping() {
+    func refreshEnvironment() {
+        updateStandardMapping(environment: MacInputEnvironment.current())
+    }
+
+    private func updateStandardMapping(environment: MacInputEnvironment? = nil) {
         let enabled = mappingEnabled
-        standardMapper.update(profile: selected, enabled: enabled, environment: MacInputEnvironment.cached())
-        let active = enabled && standardMapper.isActive
-        if standardActive != active { standardActive = active }
+        standardMapper.update(profile: selected, enabled: enabled, environment: environment ?? MacInputEnvironment.cached())
+        let nextState: StandardMouseMappingState = enabled ? standardMapper.state : .disabled
+        if standardState != nextState { standardState = nextState }
     }
 
     func refresh() async {

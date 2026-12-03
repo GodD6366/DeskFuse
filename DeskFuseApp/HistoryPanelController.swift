@@ -1,7 +1,6 @@
 import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
-import QuickLookUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -25,23 +24,6 @@ private final class HistoryFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.acceptsControl()
-        }
-    }
-
-    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.beginControl(panel)
-        }
-    }
-
-    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.endControl(panel)
-        }
-    }
 }
 
 /// Remembers the last non-DeskFuse frontmost application from launch, so the
@@ -154,7 +136,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         onOpenMainWindow: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
         onFeedback: @escaping () -> Void = { DeskFuseSupport.feedback() },
-        onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+        onQuit: @escaping () -> Void = { MainRunLoopTerminationScheduler.scheduleDefaultTerminate() }
     ) {
         self.runtime = runtime
         model = HistoryPanelModel(runtime: runtime)
@@ -327,7 +309,6 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         if candidate.sheetParent === panel { return true }
         if candidate === HistoryPanelQuickLookBubbleController.shared.window { return true }
         if candidate === HistoryPanelQuickPreviewController.shared.window { return true }
-        if candidate === HistoryPanelSystemQuickLook.shared.window { return true }
         if HistoryPanelContentEditorController.shared.owns(candidate) { return true }
         return false
     }
@@ -700,7 +681,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         let displayMode = HistoryPanelView.currentDisplayMode()
         switch event.keyCode {
         case 53: // Esc：先关快速查看或预览气泡，再清筛选，最后关面板
-            if HistoryPanelQuickPreviewController.shared.close() || HistoryPanelSystemQuickLook.shared.close() {
+            if HistoryPanelQuickPreviewController.shared.close() {
                 return true
             }
             if model.dismissBubblePreview() {
@@ -871,7 +852,6 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         closingForPaste = true
         model.dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
-        HistoryPanelSystemQuickLook.shared.close()
         window?.orderOut(nil)
         guard activate(target) else {
             closingForPaste = false

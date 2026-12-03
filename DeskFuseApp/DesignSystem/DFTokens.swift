@@ -77,7 +77,7 @@ enum DFMetrics {
     static let topBarHeight: CGFloat = 44
     static let shellInset: CGFloat = 8
     static let trafficLightsInset: CGFloat = 84
-    static let pageInset: CGFloat = 24
+    static let pageInset: CGFloat = 20
     static let pageTopInset: CGFloat = 8
     static let pageBottomInset: CGFloat = 24
     static let formMaxWidth: CGFloat = 720
@@ -253,10 +253,20 @@ enum DFPalette {
     static func glassActivePill(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0.27, green: 0.28, blue: 0.33) : .white
     }
+    /// 嵌套在原生 `.glassEffect`（如悬浮 Dock）内部的凹槽轨道与选中胶囊，避免 `Color.primary` 经 vibrancy 提亮反色。
+    static func glassNestedTrack(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.065)
+    }
+    static func glassNestedActivePill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.92)
+    }
+    static func glassNestedActiveBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.24) : Color.white.opacity(0.75)
+    }
     static func glassBlockFill(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color(red: 0.16, green: 0.17, blue: 0.20).opacity(0.86)
-            : Color.white.opacity(0.88)
+            ? Color(red: 0.165, green: 0.175, blue: 0.21).opacity(0.92)
+            : Color.white.opacity(0.90)
     }
     static let systemAccent = Color(nsColor: .controlAccentColor)
 
@@ -274,7 +284,7 @@ enum DFPalette {
             : Color(red: 0.902, green: 0.914, blue: 0.935)
     }
     static func glassBlockBorder(_ scheme: ColorScheme) -> Color {
-        scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.085)
+        scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.10)
     }
     static func glassPrimaryActionBg(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0.96, green: 0.965, blue: 0.98) : Color(red: 0.06, green: 0.065, blue: 0.08)
@@ -295,6 +305,79 @@ enum DFPalette {
     static func glassHoverShadow(_ scheme: ColorScheme) -> Color {
         Color.black.opacity(scheme == .dark ? 0.36 : 0.12)
     }
+
+    // MARK: - 主窗口侧栏玻璃与实体内容舞台令牌
+
+    /// 主窗口底层（侧栏与外框）玻璃压暗/提亮垫层：保留 macOS 侧栏通透感，同时避免窗后杂色画面穿透降低可读性。
+    static func glassWindowScrim(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.095, green: 0.100, blue: 0.120).opacity(0.48)
+            : Color(red: 0.953, green: 0.960, blue: 0.973).opacity(0.76)
+    }
+    /// 主内容区实体底板（不透窗后背景，避免液态玻璃直接铺在内容区导致文字与层级发糊）。
+    static func glassStageFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.110, green: 0.114, blue: 0.133)
+            : Color(red: 0.968, green: 0.972, blue: 0.980)
+    }
+    static func glassSheetFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.118, green: 0.122, blue: 0.141)
+            : Color(red: 0.974, green: 0.978, blue: 0.985)
+    }
+    static func glassCanvasWell(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.082, green: 0.086, blue: 0.106)
+            : Color(red: 0.941, green: 0.949, blue: 0.965)
+    }
+    static func glassFloatingSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.18, green: 0.195, blue: 0.235).opacity(0.86)
+            : Color.white.opacity(0.88)
+    }
+    /// 主窗口实体内容舞台内使用的胶囊/控件填充。
+    static func glassStagePillFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.085)
+            : Color.white
+    }
+    static func glassStageTrackFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.085)
+            : Color.white.opacity(0.92)
+    }
+    static func glassSecondaryButtonFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.12)
+            : Color(red: 0.965, green: 0.970, blue: 0.982).opacity(0.92)
+    }
+    static func glassSecondaryButtonHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.18)
+            : Color.white
+    }
+    static func glassSidebarSelection(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.15)
+            : Color.white.opacity(0.92)
+    }
+    static func glassSidebarHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color.white.opacity(0.52)
+    }
+    static func glassDivider(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.085)
+    }
+    static func glassSpecularBorder(_ scheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            colors: scheme == .dark
+                ? [Color.white.opacity(0.28), Color.white.opacity(0.08), Color.white.opacity(0.18)]
+                : [Color.white.opacity(0.95), Color.white.opacity(0.40), Color.white.opacity(0.76)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
     static func elevated(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0x2E / 255.0, green: 0x2E / 255.0, blue: 0x34 / 255.0) : .white
     }
@@ -312,7 +395,7 @@ enum DFPalette {
                         : Color(red: 0x59 / 255.0, green: 0x59 / 255.0, blue: 0x59 / 255.0)
     }
     static func tertiaryText(_ scheme: ColorScheme) -> Color {
-        Color(white: scheme == .dark ? 0.56 : 0.52)
+        Color(white: scheme == .dark ? 0.66 : 0.46)
     }
 }
 

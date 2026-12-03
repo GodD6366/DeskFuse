@@ -128,4 +128,66 @@ import Testing
         #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: profile, bundleID: nil) == .forward)
         #expect(StandardMouseMapper.resolvedAction(controlID: 2, in: profile, bundleID: "com.apple.Safari") == nil)
     }
+
+    @Test @MainActor func standardMouseMapperDistinguishesNoMappingsFromMissingPermissionsAndSecureInput() throws {
+        let granted = MacInputEnvironment(
+            accessibilityTrusted: true,
+            listenAccess: true,
+            postAccess: true,
+            secureInput: false,
+            capsLock: false
+        )
+        let missingListen = MacInputEnvironment(
+            accessibilityTrusted: true,
+            listenAccess: false,
+            postAccess: true,
+            secureInput: false,
+            capsLock: false
+        )
+        let secureInput = MacInputEnvironment(
+            accessibilityTrusted: true,
+            listenAccess: true,
+            postAccess: true,
+            secureInput: true,
+            capsLock: false
+        )
+        let mapper = StandardMouseMapper()
+        defer { mapper.close() }
+
+        // Disabled state
+        mapper.update(profile: nil, enabled: false, environment: granted)
+        #expect(mapper.state == .disabled)
+        #expect(!mapper.isActive)
+
+        // Enabled with all permissions granted, but no saved profile yet -> idle, NOT missingPermissions!
+        mapper.update(profile: nil, enabled: true, environment: granted)
+        #expect(mapper.state == .idleNoMappings)
+        #expect(!mapper.isActive)
+
+        // Profile containing only G502/MX hardware buttons -> standard mapper stays idle (no unnecessary tap).
+        let hardwareOnly = try MouseProfile(
+            version: 1,
+            name: "G502",
+            global: [.init(controlID: 213, action: .missionControl)]
+        )
+        #expect(!StandardMouseMapper.hasStandardMappings(in: hardwareOnly))
+        mapper.update(profile: hardwareOnly, enabled: true, environment: granted)
+        #expect(mapper.state == .idleNoMappings)
+
+        // Standard mapping present in profile is detected.
+        let standardProfile = try MouseProfile(
+            version: 1,
+            name: "Standard",
+            global: [.init(controlID: 4, action: .switchDesktopLeft)]
+        )
+        #expect(StandardMouseMapper.hasStandardMappings(in: standardProfile))
+
+        // Missing permissions reported accurately even without profile.
+        mapper.update(profile: nil, enabled: true, environment: missingListen)
+        #expect(mapper.state == .missingPermissions)
+
+        // Secure input reported separately from missing permissions.
+        mapper.update(profile: standardProfile, enabled: true, environment: secureInput)
+        #expect(mapper.state == .secureInputBlocked)
+    }
 }

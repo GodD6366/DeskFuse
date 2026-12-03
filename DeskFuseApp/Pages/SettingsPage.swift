@@ -51,10 +51,9 @@ struct SettingsPageView: View {
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
             }
             .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: category)
-            .frame(maxWidth: 660, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.l)
+            .padding(.top, DFSpace.s)
             .padding(.bottom, DFMetrics.pageBottomInset)
         }
         .scrollIndicators(.never)
@@ -543,6 +542,7 @@ private struct PermissionsPage: View {
     @State private var wifiObserver = NativeWifiEnvironmentObserver()
     @State private var requestingMicrophone = false
     @State private var settingsError: String?
+    @Environment(\.colorScheme) private var scheme
 
     private var accessibilityAllowed: Bool? {
         guard let environment else { return nil }
@@ -590,9 +590,8 @@ private struct PermissionsPage: View {
 
     private var wifiRow: some View {
         HStack(spacing: DFSpace.m) {
-            DFIcon(wifiPermission.isGranted ? .checkCircle : .wifi, size: 17)
-                .foregroundStyle(wifiPermission.isGranted ? DFPalette.success : DFPalette.warning)
-                .frame(width: 22)
+            permissionIcon(wifiPermission.isGranted ? .checkCircle : .wifi,
+                           tone: wifiPermission.isGranted ? .success : .warning)
             VStack(alignment: .leading, spacing: 1) {
                 Text("定位服务（Wi-Fi 名称）").font(DFType.body)
                 Text("仅用于读取当前 Wi-Fi 名称以按网络记住主控与屏幕排布，不收集地理位置。")
@@ -622,9 +621,8 @@ private struct PermissionsPage: View {
 
     private var microphoneRow: some View {
         HStack(spacing: DFSpace.m) {
-            DFIcon(microphone == .authorized ? .checkCircle : .micOff, size: 17)
-                .foregroundStyle(microphone == .authorized ? DFPalette.success : DFPalette.warning)
-                .frame(width: 22)
+            permissionIcon(microphone == .authorized ? .checkCircle : .micOff,
+                           tone: microphone == .authorized ? .success : .warning)
             VStack(alignment: .leading, spacing: 1) {
                 Text("麦克风").font(DFType.body)
                 Text(microphoneDetail).font(DFType.tiny).dfSecondaryText()
@@ -664,9 +662,8 @@ private struct PermissionsPage: View {
 
     private func permissionRow(_ title: String, allowed: Bool?, detail: String, pane: String) -> some View {
         HStack(spacing: DFSpace.m) {
-            DFIcon(allowed == true ? .checkCircle : .shield, size: 17)
-                .foregroundStyle(allowed == true ? DFPalette.success : DFPalette.warning)
-                .frame(width: 22)
+            permissionIcon(allowed == true ? .checkCircle : .shield,
+                           tone: allowed == true ? .success : (allowed == nil ? .neutral : .warning))
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).font(DFType.body)
                 Text(detail).font(DFType.tiny).dfSecondaryText()
@@ -683,6 +680,16 @@ private struct PermissionsPage: View {
             }
         }
         .frame(minHeight: 46)
+    }
+
+    private func permissionIcon(_ icon: DFLucideIcon, tone: DFTone) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                .fill(tone.color.opacity(scheme == .dark ? 0.20 : 0.12))
+            DFIcon(icon, size: 15, lineWidth: 1.8)
+                .foregroundStyle(tone.color)
+        }
+        .frame(width: 28, height: 28)
     }
 
     private func refresh() {
@@ -705,10 +712,26 @@ private struct PermissionsPage: View {
 
 private struct AboutHeaderCard: View {
     @ObservedObject var updates: NativeUpdateModel
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: DFSpace.l) {
-            DeskFuseBrandMark(size: 56)
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                DFPalette.systemAccent.opacity(scheme == .dark ? 0.18 : 0.10),
+                                Color.clear,
+                            ],
+                            center: .center,
+                            startRadius: 6,
+                            endRadius: 36
+                        )
+                    )
+                    .frame(width: 68, height: 68)
+                DeskFuseBrandMark(size: 56)
+            }
             VStack(alignment: .leading, spacing: DFSpace.xs) {
                 HStack(spacing: DFSpace.s) {
                     Text("DeskFuse").font(DFType.onboardingTitle)
@@ -725,7 +748,7 @@ private struct AboutHeaderCard: View {
         }
         .padding(DFMetrics.cardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .dfCard()
+        .dfCard(radius: DFRadius.glassInner)
     }
 }
 
