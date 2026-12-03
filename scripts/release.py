@@ -194,7 +194,7 @@ def inventory(directory: Path, commit: str, include_windows: bool = True,
         raise ValueError("swift version must be one `swift --version` line")
     write_json(directory / "build-info.json", {
         "commit": commit, "release": release, "targets": targets,
-        "minimum_macos": "15.0", "swift": swift,
+        "minimum_macos": "14.0", "swift": swift,
         "dmg_sha256": checksum(directory / asset_names[0]),
     })
     (directory / "SHA256SUMS").write_text("".join(f"{checksum(directory / name)}  {name}\n" for name in asset_names if name != "SHA256SUMS"))

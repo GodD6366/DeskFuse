@@ -6,7 +6,7 @@ DeskFuse 使用独立的应用身份、协议和数据目录。首次启动可�
 
 DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享。原生界面的实现契约见[历史窗口](DeskFuseApp/DESIGN.md)与[设备窗口](DeskFuseApp/DEVICES_DESIGN.md)。
 
-> **仓库状态**：`main` 是重写的 macOS 原生实现（v2，最低系统 macOS 15），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go/Windows 源码与历史发行入口归档在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
+> **仓库状态**：`main` 是重写的 macOS 原生实现（v2，最低系统 macOS 14），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go/Windows 源码与历史发行入口归档在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
 
 > 已发布版本：GitHub 提供 macOS arm64、macOS Intel 和 Windows x64 安装包；Windows x64 为 Beta，安装器必须通过 Authenticode 门禁，构建通过不代表安装、NLA 或真实两机验收。
 
@@ -42,9 +42,9 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 
 | 平台 | 状态 |
 | --- | --- |
-| macOS 15+、Apple Silicon | 主目标平台（v2 原生实现）：发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
+| macOS 14+、Apple Silicon | 主目标平台（v2 原生实现）：发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
 | macOS 26+ | 导航与操作层使用原生 Liquid Glass，旧系统回退标准材质 |
-| macOS 15+、Intel Mac | 发行 x86_64 应用包（zip）与 DMG，功能和实机验收与 arm64 分开记录 |
+| macOS 14+、Intel Mac | 发行 x86_64 应用包（zip）与 DMG，功能和实机验收与 arm64 分开记录 |
 | Windows x64 | Beta；提供 Authenticode 签名安装器；安装、SCM、NLA、RemoteApp 和实机验收单独记录 |
 | Linux | 不在首发范围 |
 
@@ -52,7 +52,7 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 
 下载见 [GitHub Releases](https://github.com/GodD6366/DeskFuse/releases) 或 [官网](https://deskfuse.godd.cc)。v0.7.0 及更早的安装包保留在已停止更新的 [旧发行仓库](https://github.com/GodD6366/deskfuse-release/releases)。
 
-### Homebrew（macOS 15+、Apple Silicon）
+### Homebrew（macOS 14+、Apple Silicon）
 
 ```sh
 brew trust --cask godd6366/deskfuse/deskfuse
@@ -84,7 +84,7 @@ brew update && brew upgrade --cask deskfuse
 
 ## 从源码运行
 
-`main` 分支是单个 SwiftPM package，位于仓库根目录。需要 Apple Silicon Mac、完整 **Xcode 27+（macOS 27+ SDK，Swift 6.4）**、Python 3.11+；Command Line Tools 不足。运行目标是 macOS 15+，依赖只有系统框架与仓库内固定版本的 libopus。
+`main` 分支是单个 SwiftPM package，位于仓库根目录。需要 Apple Silicon Mac、完整 **Xcode 27+（macOS 27+ SDK，Swift 6.4）**、Python 3.11+；Command Line Tools 不足。运行目标是 macOS 14+，依赖只有系统框架与仓库内固定版本的 libopus。
 
 ```sh
 git clone git@github.com:GodD6366/DeskFuse.git

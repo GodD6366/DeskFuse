@@ -1,7 +1,6 @@
 import Darwin
 import Foundation
 @preconcurrency import Network
-import Synchronization
 
 public enum NetworkInterfaceError: String, Error, Sendable { case unavailable }
 public struct NativeIPv4Interface: Identifiable, Equatable, Sendable {

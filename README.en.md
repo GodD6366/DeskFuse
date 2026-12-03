@@ -6,7 +6,7 @@ DeskFuse has its own application identity, protocol and data directory. First la
 
 A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse between trusted devices. The native interface contracts are the [history window](DeskFuseApp/DESIGN.md) and [devices window](DeskFuseApp/DEVICES_DESIGN.md).
 
-> **Repository state**: `main` is the rewritten macOS native implementation (v2, macOS 15+), shipping signed and notarized dual-architecture builds from `0.9.0`. The v1 Rust/Go/Windows sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
+> **Repository state**: `main` is the rewritten macOS native implementation (v2, macOS 14+), shipping signed and notarized dual-architecture builds from `0.9.0`. The v1 Rust/Go/Windows sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
 
 > Released builds: GitHub ships macOS arm64 and Intel installers; Windows support is Beta, and a passing build is not two-device acceptance.
 
@@ -42,9 +42,9 @@ Sources (2026-09-15): [Apple Universal Control](https://support.apple.com/en-us/
 
 | Platform | Status |
 | --- | --- |
-| macOS 15+, Apple Silicon | Primary target (v2 native): arm64 app package (zip); DMG kept for older clients |
+| macOS 14+, Apple Silicon | Primary target (v2 native): arm64 app package (zip); DMG kept for older clients |
 | macOS 26+ | Native Liquid Glass for navigation and actions; standard materials on older systems |
-| macOS 15+, Intel Mac | x86_64 app package (zip) and DMG are released; behavior and device acceptance are tracked separately from arm64 |
+| macOS 14+, Intel Mac | x86_64 app package (zip) and DMG are released; behavior and device acceptance are tracked separately from arm64 |
 | Windows x64 | Beta; Authenticode-signed installer; installation, SCM, NLA, RemoteApp and device acceptance are tracked separately |
 | Linux | Not a first-release target |
 
@@ -52,7 +52,7 @@ Sources (2026-09-15): [Apple Universal Control](https://support.apple.com/en-us/
 
 Downloads: [GitHub Releases](https://github.com/GodD6366/DeskFuse/releases) or the [website](https://deskfuse.godd.cc). v0.7.0 and earlier installers stay in the retired [release repository](https://github.com/GodD6366/deskfuse-release/releases).
 
-### Homebrew (macOS 15+, Apple Silicon)
+### Homebrew (macOS 14+, Apple Silicon)
 
 ```sh
 brew trust --cask godd6366/deskfuse/deskfuse
@@ -84,7 +84,7 @@ GitHub prereleases built with Apple credentials are Developer ID signed and nota
 
 ## Build from source
 
-`main` is a single SwiftPM package at the repository root. Requires an Apple Silicon Mac, full **Xcode 27+ (macOS 27+ SDK, Swift 6.4)** and Python 3.11+; Command Line Tools alone are not enough. The runtime target is macOS 15+; the only dependencies are system frameworks and the repository-pinned libopus.
+`main` is a single SwiftPM package at the repository root. Requires an Apple Silicon Mac, full **Xcode 27+ (macOS 27+ SDK, Swift 6.4)** and Python 3.11+; Command Line Tools alone are not enough. The runtime target is macOS 14+; the only dependencies are system frameworks and the repository-pinned libopus.
 
 ```sh
 git clone git@github.com:GodD6366/DeskFuse.git

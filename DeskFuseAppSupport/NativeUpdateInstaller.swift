@@ -2,7 +2,6 @@ import CryptoKit
 import Darwin
 import DeskFuseCore
 import Foundation
-import Synchronization
 
 public enum NativeUpdateError: Error, LocalizedError, Equatable, Sendable {
     case message(String)

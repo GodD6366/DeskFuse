@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 public enum InputExecutionCommand: Sendable {
     case bind(InputSession)

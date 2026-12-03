@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Synchronization
 import Testing
 @testable import DeskFuseCore
 

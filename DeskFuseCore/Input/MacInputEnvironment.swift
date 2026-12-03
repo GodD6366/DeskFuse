@@ -2,7 +2,6 @@ import ApplicationServices
 import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
-import Synchronization
 
 /// A non-prompting snapshot of the local macOS gates that decide whether this
 /// process may capture or post input. Construction never requests TCC access.
