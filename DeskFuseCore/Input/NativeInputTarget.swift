@@ -180,6 +180,8 @@ public final class NativeInputTarget {
             do {
                 switch message {
                 case let .request(request, display, topology, ttl):
+                    let receivedAt = clock()
+                    var executorReadyAt = receivedAt
                     guard requestIDs.count < 1_024, requestIDs.insert(request).inserted else { throw InputTargetError.protocolViolation }
                     if !allowed { try await main.sendInputLease(.denied(requestID: request, reason: .permissionDenied)); continue }
                     if lease != nil { try await main.sendInputLease(.denied(requestID: request, reason: .busy)); continue }
@@ -202,6 +204,7 @@ public final class NativeInputTarget {
                         guard let bound = await thread.execute(.bind(session)), bound.failure == nil, bound.result.disposition == .accepted else { throw InputTargetError.threadRejected }
                         try check(operation)
                         guard let permission = await thread.execute(.permission(true)), permission.failure == nil else { throw InputTargetError.threadRejected }
+                        executorReadyAt = clock()
                     }
                     try check(operation)
                     guard let executor else { throw InputTargetError.threadRejected }
@@ -219,6 +222,8 @@ public final class NativeInputTarget {
                         self.announcedLeaseID = fresh.id
                         return true
                     }
+                    DFLog.info("input", "peer#\(DFLog.tag(session.controller.spkiSHA256)) grant total=\(clock() - receivedAt)ms "
+                        + "executorSetup=\(executorReadyAt - receivedAt)ms")
                     if operation == generation, !isStopped { onChanged() }
                 case let .renew(id, ttl):
                     if retiredLeaseIDs.contains(id) { continue }

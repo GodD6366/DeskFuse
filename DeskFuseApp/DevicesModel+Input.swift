@@ -23,7 +23,7 @@ extension DevicesModel {
         case .idle:
             if source.denial == nil { inputStatus = "已返回本机" }
             completeBoundaryReturn()
-            boundaryCooldown = NativePairingClock.milliseconds + 750
+            boundaryCooldown = NativePairingClock.milliseconds + ScreenLayoutLimits.returnRecrossGuardMilliseconds
         case .closed: inputStatus = "控制已停止"
         case .controlling: break
         }
@@ -754,11 +754,13 @@ extension DevicesModel {
             inputError = "这台设备的输入会话尚未就绪。"; return
         }
         startingInput = true; inputError = nil; switchingInput = false
+        let startedAt = NativePairingClock.milliseconds
         mouseHardware.requestLocalMXStop()
         mouseHardware.requestLocalG502Stop()
         mouseHardware.stopInputDiversion()
         inputGeneration += 1; let operation = inputGeneration
         await inputCleanup?.value
+        let cleanedAt = NativePairingClock.milliseconds
         defer { startingInput = false }
         guard !stopping, operation == inputGeneration, !Task.isCancelled,
               receiveOwner == nil, session.mainActive, session.inputAvailable else { return }
@@ -786,10 +788,12 @@ extension DevicesModel {
             async let captureReady: Void = capture.start()
             try await source.request(displayID: display.id, topologyGeneration: session.inputRemoteTopology, bounds: display.bounds)
             try await captureReady
+            let capturedAt = NativePairingClock.milliseconds
             let timeout = ContinuousClock.now.advanced(by: .seconds(2))
             while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout {
                 try await Task.sleep(for: .milliseconds(5))
             }
+            let grantedAt = NativePairingClock.milliseconds
             guard operation == inputGeneration, controlSession === session,
                   session.inputSource === source, source.phase == .granted, capture.buffer.isActive else {
                 throw source.denial ?? InputControllerError.expired
@@ -802,8 +806,12 @@ extension DevicesModel {
             }
             inputStatus = "正在控制 \(session.peer.name) · 按 Control+Option+Command+Esc 返回本机"
             drainInputCapture()
+            let now = NativePairingClock.milliseconds
+            DFLog.info("input", "\(session.logTag) enter total=\(now - startedAt)ms cleanupWait=\(cleanedAt - startedAt)ms "
+                + "capture=\(capturedAt - cleanedAt)ms grantWait=\(grantedAt - cleanedAt)ms begin=\(now - grantedAt)ms")
         } catch {
             guard operation == inputGeneration else { return }
+            DFLog.info("input", "\(session.logTag) enter failed after \(NativePairingClock.milliseconds - startedAt)ms: \(error)")
             abortControlAttempt(session: session, error: error)
         }
     }
@@ -844,6 +852,7 @@ extension DevicesModel {
             inputError = "本机正在接收键鼠，无法切换控制。"; return
         }
         startingInput = true; switchingInput = true; inputError = nil
+        let startedAt = NativePairingClock.milliseconds
         inputGeneration += 1; let operation = inputGeneration
         defer { startingInput = false; switchingInput = false }
         mouseHardware.stopInputDiversion()
@@ -880,6 +889,7 @@ extension DevicesModel {
             return
         }
         await capture?.close()
+        let releasedAt = NativePairingClock.milliseconds
         guard inputStackOwner == .control(old.id) else {
             controlSession = nil
             inputError = "本机输入锁的归属已变化，已停在本机。"
@@ -910,6 +920,7 @@ extension DevicesModel {
                   target.inputSource === source, source.phase == .granted else {
                 throw source.denial ?? InputControllerError.expired
             }
+            let grantedAt = NativePairingClock.milliseconds
             let capture = prepareCapture(session: target)
             try await capture.start()
             guard operation == inputGeneration, controlSession === target, target.inputSource === source,
@@ -921,8 +932,12 @@ extension DevicesModel {
             activeLayoutDisplay = crossing?.targetKey ?? (try? ScreenLayoutDisplayKey(device: target.id, displayID: display.id))
             inputStatus = "正在控制 \(target.peer.name) · 按 Control+Option+Command+Esc 返回本机"
             drainInputCapture()
+            let now = NativePairingClock.milliseconds
+            DFLog.info("input", "\(old.logTag)→\(target.logTag) switch total=\(now - startedAt)ms "
+                + "releaseWait=\(releasedAt - startedAt)ms grantWait=\(grantedAt - releasedAt)ms capture=\(now - grantedAt)ms")
         } catch {
             guard operation == inputGeneration else { return }
+            DFLog.info("input", "\(target.logTag) switch failed after \(NativePairingClock.milliseconds - startedAt)ms: \(error)")
             inputCapture?.stop(); inputCapture = nil
             controlSession = nil
             inputStackOwner = nil
@@ -944,8 +959,8 @@ extension DevicesModel {
         } else {
             capture?.stop()
         }
-        // The cursor now lands on the seam at once; keep a hand tremor from re-crossing.
-        boundaryCooldown = NativePairingClock.milliseconds + 750
+        // The cursor lands 7 px inside the seam at once; only drop stale pre-warp samples.
+        boundaryCooldown = NativePairingClock.milliseconds + ScreenLayoutLimits.returnRecrossGuardMilliseconds
         guard let session = controlSession else {
             completeBoundaryReturn()
             inputStatus = "已返回本机"
@@ -955,6 +970,7 @@ extension DevicesModel {
         controlSession = nil
         let source = session.inputSource
         source?.cancelLease()
+        let returnedAt = NativePairingClock.milliseconds
         inputStatus = "已停止捕获，正在等待对端释放确认"
         if inputStackOwner == .control(session.id) { inputStackOwner = nil }
         let previous = inputCleanup
@@ -969,6 +985,8 @@ extension DevicesModel {
                   ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(5))
             }
+            DFLog.info("input", "\(session.logTag) return releaseAck=\(NativePairingClock.milliseconds - returnedAt)ms "
+                + "phase=\(session.inputSource.map { "\($0.phase)" } ?? "none")")
             guard let self else { return }
             if operation == self.inputGeneration, self.controlSession == nil {
                 let phase = session.inputSource?.phase
