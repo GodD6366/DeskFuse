@@ -64,6 +64,14 @@ public enum MainReconnectPolicy: Sendable {
         return min(30, 1 << clamped)
     }
 
+    /// Automatic retries pause after failing this long (e.g. the peer is on another
+    /// network); a local network change or a manual reconnect starts a new window.
+    public static let pauseAfterFailingMilliseconds: UInt64 = 10 * 60_000
+
+    public static func shouldPause(failingSince: UInt64, now: UInt64) -> Bool {
+        now >= failingSince && now - failingSince >= pauseAfterFailingMilliseconds
+    }
+
     /// After repeated listener bind failures on a saved port (e.g. EADDRINUSE
     /// after sleep/wake), fall back to an ephemeral port advertised via Bonjour.
     public static func shouldFallbackToEphemeralPort(
