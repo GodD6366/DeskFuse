@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+- 跨屏返回手感：从对端返回本机后，跨边冷却由 750 ms 缩短为 100 ms。返回时指针已落在触发区之外 7 像素，冷却只需丢弃 warping 前的旧采样，立刻往回划不会再被钉在屏幕边缘。
+- 自动重连与路由切换：连续 10 分钟连不上对端时暂停自动重试，设备页提示原因，网络变化或手动重连会重新开始计时；只有探针确认可达的路由才会重建主连接，不再因为接口排名把一个仍然可用的会话拆掉。
+- 控制耗时定位：进入控制、跨屏切换、返回释放与对端授予租约都会在 `input` 日志下打印分段耗时，便于定位“切换后指针不动”的慢环节。
+
 ## [0.10.1] — 2026-12-04 · AI 集成与 deskfuse CLI、统一权限引导
 
 - AI 集成页与本地 `deskfuse` CLI：新增「AI 集成」页面与应用内本地服务（默认 `127.0.0.1:27182`，只监听回环地址，Bearer API Key 鉴权，API Key 与端点文件权限为 `0600`）；CLI 随应用包放在 `Contents/Helpers/deskfuse` 并软链到可写 PATH 目录，提供 `status`、`doctor`、`devices`、`clip categories|list|search|get|copy|push|export` 及分类快捷命令、`send`、`shelf`、`share`、`update` 命令与 `--json` 结构化输出。页面可一键为 Claude Code、Codex 安装内置技能到 `~/.agents/skills/deskfuse` 并软链到各自技能目录，复制 MCP 配置（Claude Code 命令、Codex TOML、通用 JSON），重新生成 API Key，并查看最近的调用时间线。
