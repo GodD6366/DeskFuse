@@ -18,8 +18,11 @@ struct DevicesPageView: View {
 
     private static let topologyPageSize = DevicesTopologyPlanner.pageSize
 
-    init(model: DevicesModel, selection: Binding<String>) {
+    let openRemote: ((NativePage) -> Void)?
+
+    init(model: DevicesModel, selection: Binding<String>, openRemote: ((NativePage) -> Void)? = nil) {
         self.model = model
+        self.openRemote = openRemote
         self._selection = selection
     }
 
@@ -268,7 +271,7 @@ struct DevicesPageView: View {
                 localHeroStage
 
                 ZStack(alignment: .top) {
-                    selectionContent
+                    VStack(alignment: .leading, spacing: DFSpace.m) { selectionContent }
                         .id(selection)
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
                 }
@@ -287,6 +290,19 @@ struct DevicesPageView: View {
     @ViewBuilder
     private var selectionContent: some View {
         if let peer = selectedPeer {
+            if let openRemote {
+                HStack(spacing: DFSpace.s) {
+                    Button { openRemote(.remoteDesktop) } label: {
+                        Label("远程桌面", systemImage: "display")
+                    }
+                    .buttonStyle(.dfGlassSecondary)
+                    Button { openRemote(.remoteApplications) } label: {
+                        Label("远程应用", systemImage: "macwindow.on.rectangle")
+                    }
+                    .buttonStyle(.dfGlassSecondary)
+                    Spacer()
+                }
+            }
             if let session = model.session(for: peer) {
                 PeerDetailView(model: model, peer: peer, session: session, forget: { forgetting = peer })
             } else {

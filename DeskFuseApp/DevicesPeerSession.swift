@@ -203,6 +203,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var mainReadyAt: UInt64?
     private var mainPreparing: Task<NativeMainNode, any Error>?
     private var main: NativeMainNode?
+    @Published private(set) var remoteView: RemoteViewSession?
     private var mainGeneration = 0
     private var stopping = false
     private func notifyCoordinator() {
@@ -358,6 +359,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             capabilities.insert(.audio)
             capabilities.insert([.updates, .updateVersion, .updatePull])
             capabilities.insert(.routeProbe)
+            if runtime != nil { capabilities.insert(.remoteView) }
             let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let preparation = Task {
                 try await NativeMainNode.open(
@@ -425,6 +427,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.coordinator?.sessionDidActivate(self)
                     self.coordinator?.remoteTopologyChanged(self)
                     self.attachRouteProbing(to: opened)
+                    if opened.supportsRemoteView {
+                        self.remoteView = RemoteViewSession(main: opened)
+                        do { try opened.prepareView() } catch { self.remoteView?.disconnect(); self.remoteView = nil }
+                    }
                     self.confirmAutoUpgradeLanding()
                     self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
                 }
@@ -2318,6 +2324,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopBusinessOwners() {
+        remoteView?.disconnect(); remoteView = nil
         routeReevaluationTask?.cancel(); routeReevaluationTask = nil
         routeProbeTask?.cancel(); routeProbeTask = nil
         routeProbeServer?.stop(); routeProbeServer = nil

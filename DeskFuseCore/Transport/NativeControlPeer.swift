@@ -24,6 +24,29 @@ public final class NativeControlPeer {
     /// Independent bounded main `.data` stream events. A stream failure is
     /// reported here and never closes Control, Input or the authenticated main.
     public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
+    var onViewReady: @MainActor () -> Void = {}
+    var onViewReadable: @MainActor () throws -> Void = {}
+    var onViewClosed: @MainActor () -> Void = {}
+    private(set) var viewID: UInt32?
+    var supportsRemoteView: Bool { isActive && socket.supportsDataStreams && session?.negotiated.contains(.remoteView) == true }
+    var isViewOpen: Bool { isActive && viewID != nil }
+    func openView() throws {
+        guard initiator, supportsRemoteView, let binding, viewID == nil else { throw ControlProtocolError.notReady }
+        viewID = try socket.openDataStream(header: RemoteViewPacket.header(binding))
+        onViewReady()
+    }
+    func writeView(_ data: Data) throws {
+        guard supportsRemoteView, let viewID else { throw ControlProtocolError.notReady }
+        try socket.enqueueDataStream(data, on: viewID)
+    }
+    func readView() throws -> Data {
+        guard let viewID else { throw ControlProtocolError.notReady }
+        return try socket.consumeDataStream(viewID, maximum: TCPFrame.maximumPayload)
+    }
+    func closeView() {
+        guard let id = viewID else { return }; viewID = nil
+        retireDataStream(id); try? socket.closeDataStream(id); onViewClosed()
+    }
     /// Audio negotiation is advisory to this owner. Errors are dropped rather
     /// than closing the authenticated main session, so a hostile media request
     /// cannot disturb input.
@@ -527,6 +550,15 @@ public final class NativeControlPeer {
         guard !isStopped else { return }
         switch event {
         case let .opened(id, channel, header):
+            if channel == .data, header.starts(with: RemoteViewPacket.magic) {
+                guard !initiator, session?.negotiated.contains(.remoteView) == true, let binding,
+                      socket.supportsDataStreams, viewID == nil, header == RemoteViewPacket.header(binding) else {
+                    retireDataStream(id); try? socket.closeDataStream(id); return
+                }
+                viewID = id
+                onViewReady()
+                return
+            }
             if channel == .data {
                 // Only the main initiator creates file streams. A peer-opened
                 // data stream is isolated here; the main session and input
@@ -579,6 +611,7 @@ public final class NativeControlPeer {
                 }
             }
         case let .readable(id):
+            if id == viewID { do { try onViewReadable() } catch { closeView() }; return }
             if id == inputControlID || id == motionID { try receiveInput(on: id); return }
             if id == audioID { receiveAudio(); return }
             if dataStreamIDs.contains(id) {
@@ -606,6 +639,7 @@ public final class NativeControlPeer {
             }
         case .accepted, .writable: try pump()
         case let .rejected(id, _), let .remoteFinished(id), let .reset(id, _), let .closed(id):
+            if id == viewID { closeView(); return }
             if id == audioID {
                 audioChannelFailed("audio-channel-remote-closed")
                 return

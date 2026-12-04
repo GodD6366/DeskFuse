@@ -5,7 +5,7 @@ import DeskFuseCore
 import SwiftUI
 
 enum NativePage: String, CaseIterable, Identifiable {
-    case clipboard, input, files, ai, microphone, mouse, workflows, devices, settings
+    case clipboard, input, files, ai, microphone, mouse, remoteDesktop, remoteApplications, workflows, devices, settings
 
     var id: Self { self }
 
@@ -17,6 +17,8 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .ai: "AI 集成"
         case .microphone: "麦克风共享"
         case .mouse: "鼠标按键"
+        case .remoteDesktop: "远程桌面"
+        case .remoteApplications: "远程应用"
         case .workflows: "工作流"
         case .devices: "设备"
         case .settings: "设置"
@@ -31,6 +33,8 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .ai: .bot
         case .microphone: .mic
         case .mouse: .mouse
+        case .remoteDesktop: .monitor
+        case .remoteApplications: .grid
         case .workflows: .workflow
         case .devices: .laptop
         case .settings: .settings
@@ -45,6 +49,8 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .ai: "sparkles"
         case .microphone: "mic"
         case .mouse: "computermouse"
+        case .remoteDesktop: "display"
+        case .remoteApplications: "macwindow.on.rectangle"
         case .workflows: "point.3.connected.trianglepath.dotted"
         case .devices: "laptopcomputer"
         case .settings: "gearshape"
@@ -54,14 +60,14 @@ enum NativePage: String, CaseIterable, Identifiable {
     var section: String {
         switch self {
         case .clipboard, .input, .files: "基础"
-        case .microphone, .mouse, .workflows, .ai: "高级"
+        case .microphone, .mouse, .remoteDesktop, .remoteApplications, .workflows, .ai: "高级"
         case .devices: "配置"
         case .settings: "设置"
         }
     }
 
     var isBeta: Bool { self == .mouse }
-    var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices].contains(self) }
+    var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices, .remoteDesktop, .remoteApplications].contains(self) }
     var usesSplitPanes: Bool { [.clipboard, .workflows].contains(self) }
     /// 主内容区使用实体纯净表面承载阅读与操作，液态玻璃仅用于侧栏外框与顶层悬浮胶囊。
     var usesLiquidGlassStage: Bool { true }
@@ -74,12 +80,12 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .microphone: .microphone
         case .mouse: .mouse
         case .workflows: .workflows
-        case .ai, .devices, .settings: nil
+        case .ai, .devices, .settings, .remoteDesktop, .remoteApplications: nil
         }
     }
 
     static let primary: [NativePage] = [.clipboard, .input, .files]
-    static let extended: [NativePage] = [.microphone, .mouse, .workflows, .ai]
+    static let extended: [NativePage] = [.microphone, .mouse, .remoteDesktop, .remoteApplications, .workflows, .ai]
 }
 
 enum NativeSettingsCategory: String, CaseIterable, Identifiable {
@@ -537,7 +543,7 @@ struct MainShellView: View {
                                  },
                                  openMigration: state.openMigration,
                                  openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil)
-            case .input, .files, .microphone, .mouse, .devices:
+            case .input, .files, .microphone, .mouse, .devices, .remoteDesktop, .remoteApplications:
                 DevicesGate(runtime: runtime, state: state) { devices in
                     let openPermissions: () -> Void = {
                         state.settingsCategory = .permissions
@@ -555,8 +561,12 @@ struct MainShellView: View {
                                            showAudioSetup: $state.showAudioSetup)
                     case .mouse:
                         MousePageView(model: devices, openPermissions: openPermissions)
+                    case .remoteDesktop, .remoteApplications:
+                        RemoteViewPage(model: devices, selection: $state.selectedDeviceID,
+                                       kind: state.page == .remoteDesktop ? .desktop : .application,
+                                       openDevices: { state.page = .devices }).id(state.page)
                     default:
-                        DevicesPageView(model: devices, selection: $state.selectedDeviceID)
+                        DevicesPageView(model: devices, selection: $state.selectedDeviceID, openRemote: { state.page = $0 })
                     }
                 }
             }

@@ -194,6 +194,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         let devices = NSMenuItem(title: "设备与配对…", action: #selector(showDevices), keyEquivalent: "2")
         devices.target = self
         appMenu.addItem(devices)
+        addRemoteMenus(to: appMenu)
         let workflows = NSMenuItem(title: "工作流…", action: #selector(showWorkflows), keyEquivalent: "3")
         workflows.target = self
         appMenu.addItem(workflows)
@@ -247,6 +248,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         let openShelf = NSMenuItem(title: "文件暂存抽屉…", action: #selector(toggleFileShelf), keyEquivalent: "")
         openShelf.target = self
         menu.addItem(openShelf)
+        addRemoteMenus(to: menu)
         let keepAwake = NSMenuItem(title: "保持唤醒", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwake.target = self
         menu.addItem(keepAwake)
@@ -359,6 +361,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
     @objc private func showSettings() { presentMain(.settings) }
     @objc private func showDevices() { presentMain(.devices) }
+    private func addRemoteMenus(to menu: NSMenu) {
+        for (page, action) in [(NativePage.remoteDesktop, #selector(showRemoteDesktop)), (.remoteApplications, #selector(showRemoteApplications))] {
+            let item = menu.addItem(withTitle: page.title + "…", action: action, keyEquivalent: "")
+            item.target = self
+        }
+    }
+    @objc private func showRemoteDesktop() { presentMain(.remoteDesktop) }
+    @objc private func showRemoteApplications() { presentMain(.remoteApplications) }
     @objc private func showWorkflows() { presentMain(.workflows) }
     @objc private func showMigration() {
         guard !maintenanceActive, !autoMigration.blocksMainInterface, legacyCleanup.removing == nil,
