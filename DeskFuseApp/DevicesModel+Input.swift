@@ -782,14 +782,16 @@ extension DevicesModel {
             controlSession = session
             // Freeze and hide the local cursor now instead of after the grant round trip;
             // motion buffers meanwhile. The deadline stays inside the request's 1 s TTL.
-            startCapture(deadline: NativePairingClock.milliseconds + 1_000, session: session, operation: operation)
+            let capture = prepareCapture(session: session)
+            async let captureReady: Void = capture.start()
             try await source.request(displayID: display.id, topologyGeneration: session.inputRemoteTopology, bounds: display.bounds)
+            try await captureReady
             let timeout = ContinuousClock.now.advanced(by: .seconds(2))
             while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout {
                 try await Task.sleep(for: .milliseconds(5))
             }
             guard operation == inputGeneration, controlSession === session,
-                  session.inputSource === source, source.phase == .granted else {
+                  session.inputSource === source, source.phase == .granted, capture.buffer.isActive else {
                 throw source.denial ?? InputControllerError.expired
             }
             try source.begin(anchor: entry ?? display.bounds.center)
@@ -814,23 +816,13 @@ extension DevicesModel {
         }
     }
 
-    func startCapture(deadline: UInt64, session: DevicesPeerSession, operation: Int) {
-        let capture = MacInputCapture(deadline: deadline, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable) { [weak self] in
+    func prepareCapture(session: DevicesPeerSession) -> MacInputCapture {
+        let capture = MacInputCapture(deadline: NativePairingClock.milliseconds + 1_000, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable) { [weak self] in
             Task { @MainActor in self?.drainInputCapture() }
         }
         inputCapture?.stop()
         inputCapture = capture
-        Task { [weak self] in
-            do {
-                try await capture.start()
-                guard let self, operation == self.inputGeneration, self.controlSession === session else { await capture.close(); return }
-            } catch {
-                // An abort that already dropped this capture owns the error message.
-                guard let self, operation == self.inputGeneration, self.inputCapture === capture else { return }
-                self.inputCapture = nil
-                self.abortControlAttempt(session: session, error: error)
-            }
-        }
+        return capture
     }
 
     func abortControlAttempt(session: DevicesPeerSession, error: any Error) {
@@ -918,17 +910,20 @@ extension DevicesModel {
                   target.inputSource === source, source.phase == .granted else {
                 throw source.denial ?? InputControllerError.expired
             }
+            let capture = prepareCapture(session: target)
+            try await capture.start()
+            guard operation == inputGeneration, controlSession === target, target.inputSource === source,
+                  source.phase == .granted, capture.buffer.isActive else { throw InputControllerError.expired }
             try source.begin(anchor: entry ?? display.bounds.center)
             activeBoundary = nil
             boundaryReturn = nil
             boundaryEnteredAt = NativePairingClock.milliseconds
             activeLayoutDisplay = crossing?.targetKey ?? (try? ScreenLayoutDisplayKey(device: target.id, displayID: display.id))
-            // Preserve the physical source display's scale across peer hops.
-            guard let deadline = source.captureDeadline else { throw InputControllerError.expired }
-            startCapture(deadline: deadline, session: target, operation: operation)
             inputStatus = "正在控制 \(target.peer.name) · 按 Control+Option+Command+Esc 返回本机"
+            drainInputCapture()
         } catch {
             guard operation == inputGeneration else { return }
+            inputCapture?.stop(); inputCapture = nil
             controlSession = nil
             inputStackOwner = nil
             target.inputSource?.cancelLease()
@@ -1001,6 +996,7 @@ extension DevicesModel {
         if pending, capture.buffer.isActive { return }
         let batch = capture.buffer.drain()
         if let reason = batch.stopped {
+            if pending, startingInput, reason == .localStop { return }
             if source.canCapture { source.release() } else if pending { endInputControl() }
             inputStatus = reason == .emergency ? "已返回本机" : "捕获已停止"
             if reason == .expired {
@@ -1302,6 +1298,8 @@ extension DevicesModel {
                 return local + "对端未能及时确认控制，请重新开始控制。"
             case .tapUnavailable:
                 return local + "macOS 未能开启键鼠监听，请重新开始控制。"
+            case .cursorUnavailable:
+                return local + "macOS 未能隐藏本机指针，请重新开始控制。"
             }
         } else if (error as? InputControllerError) == .expired {
             return local + "对端未能及时确认控制，请重新开始控制。"

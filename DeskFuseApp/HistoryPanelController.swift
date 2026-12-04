@@ -891,6 +891,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         }
         closingForPaste = false
         if let failure {
+            if failure == .accessibilityDenied, !runtime.ephemeral {
+                closePanel()
+                PermissionCoordinator.shared.ensurePermissions(.clipboardAutoPaste, preferInWindow: false)
+                return
+            }
             model.showStatus(pasteFailureMessage(failure, target: target), error: true)
             restorePanel()
             return
@@ -1109,6 +1114,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                 )
                 self.closingForPaste = false
                 if case .unavailable(let failure) = publication.paste, let target = pasteTarget {
+                    if failure == .accessibilityDenied, !self.runtime.ephemeral {
+                        self.closePanel()
+                        PermissionCoordinator.shared.ensurePermissions(.workflowPaste, preferInWindow: false)
+                        return
+                    }
                     self.restorePanel()
                     self.model.showStatus(self.pasteFailureMessage(failure, target: target), error: true)
                     return

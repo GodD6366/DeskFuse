@@ -319,6 +319,15 @@ struct MousePageView: View {
                 set: { value in
                     profiles.setStandardEnabled(value)
                     hardware.refreshMXRemap()
+                    if value {
+                        PermissionCoordinator.shared.ensurePermissions(
+                            .mouseRemapping,
+                            onGrantedLater: { [weak profiles, weak hardware] in
+                                profiles?.refreshEnvironment()
+                                hardware?.refreshMXRemap()
+                            }
+                        )
+                    }
                 }
             ))
             .labelsHidden()
@@ -480,7 +489,9 @@ struct MousePageView: View {
 
             Divider()
 
-            Button("检查输入权限", action: openPermissions)
+            Button("检查输入权限") {
+                requestOrOpenMousePermissions()
+            }
         } label: {
             DFIcon(.ellipsis, size: 14)
                 .foregroundStyle(Color.primary)
@@ -530,8 +541,8 @@ struct MousePageView: View {
                     compactFloatingBanner(
                         tone: .warning,
                         text: "鼠标改键已打开，需要授予「辅助功能」和「输入监控」权限后生效。",
-                        actionTitle: "检查权限",
-                        action: openPermissions
+                        actionTitle: "前往授权",
+                        action: { requestOrOpenMousePermissions() }
                     )
                 )
             case .secureInputBlocked:
@@ -549,7 +560,7 @@ struct MousePageView: View {
                         tone: .warning,
                         text: "鼠标改键监听未能启动，请重新打开 DeskFuse，或在权限页重新检查「辅助功能」和「输入监控」。",
                         actionTitle: "检查权限",
-                        action: openPermissions
+                        action: { requestOrOpenMousePermissions() }
                     )
                 )
             case .disabled, .idleNoMappings, .active:
@@ -658,7 +669,7 @@ struct MousePageView: View {
                     live: live,
                     openPermissions: {
                         activeDockPopover = nil
-                        openPermissions()
+                        requestOrOpenMousePermissions()
                     }
                 )
             }
@@ -788,6 +799,19 @@ struct MousePageView: View {
     }
 
     // MARK: - Mapping State & Resolution
+
+    private func requestOrOpenMousePermissions() {
+        let alreadyGranted = PermissionCoordinator.shared.ensurePermissions(
+            .mouseRemapping,
+            onGrantedLater: { [weak profiles, weak hardware] in
+                profiles?.refreshEnvironment()
+                hardware?.refreshMXRemap()
+            }
+        )
+        if alreadyGranted {
+            openPermissions()
+        }
+    }
 
     private func globalMapping(_ control: MousePhotoModel.Control) -> MouseActionIntent? {
         profiles.selected?.global.first { $0.controlID == control.id }?.action

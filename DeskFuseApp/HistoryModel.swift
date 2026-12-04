@@ -85,7 +85,7 @@ final class AppRuntime: ObservableObject {
     var legacyInputInUse: Bool { devices?.inputStackLease != nil }
     private let locationFailure: String?
     private let requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
-    private let ephemeral: Bool
+    let ephemeral: Bool
     private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
     private var startupTask: Task<Void, Never>?
@@ -111,7 +111,9 @@ final class AppRuntime: ObservableObject {
     private var automationContextOrder: [UUID] = []
     private var automationWarnings: [String] = []
     private(set) var manualWorkflowRunActive = false
+    let fileShelf = FileShelfController()
     lazy var lanWeb = LanWebSharingModel(runtime: self)
+    lazy var aiIntegration = AIIntegrationModel(runtime: self)
     lazy var updates = NativeUpdateModel(runtime: self)
     lazy var remoteClipboardPaste = RemoteClipboardPasteController(
         board: board,
@@ -192,6 +194,9 @@ final class AppRuntime: ObservableObject {
                 updates.start(ephemeral: ephemeral)
                 if !ephemeral, loaded.isFeatureEnabled(.files) {
                     lanWeb.restoreIfEnabled(loaded.lanWebEnabled)
+                }
+                if !ephemeral {
+                    aiIntegration.restoreIfEnabled(loaded.aiMcpEnabled, preferredPort: loaded.aiMcpPort)
                 }
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 await openWorkflows(deviceID: source.fingerprint)
@@ -455,6 +460,9 @@ final class AppRuntime: ObservableObject {
         if previous.isFeatureEnabled(.workflows), !current.isFeatureEnabled(.workflows) {
             let controller = automation
             Task { await controller?.stop() }
+        }
+        if previous.automaticPeerUpdate != current.automaticPeerUpdate {
+            updates.automaticPeerUpdateChanged(enabled: current.automaticPeerUpdate)
         }
     }
     func resetPreferencesAndRetry() {
@@ -947,6 +955,7 @@ final class AppRuntime: ObservableObject {
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
             onLocalClipboardChange = nil
             updates.stop()
+            aiIntegration.shutdown()
             await lanWeb.shutdown()
             await devices?.close()
         do {

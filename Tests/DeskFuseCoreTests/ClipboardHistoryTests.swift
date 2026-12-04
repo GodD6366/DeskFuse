@@ -535,6 +535,17 @@ struct ClipboardHistoryTests {
         await #expect(throws: HistoryError.protectedCapacity) {
             _ = try await store.store(prepared(third))
         }
+        // Switching to unlimitedBytes + unlimitedEntries via updateLimits must immediately lift limits and SQLite page caps.
+        try await store.updateLimits(try HistoryLimits(
+            entries: 16,
+            unlimitedEntries: true,
+            bytes: 2 * 1_048_576,
+            unlimitedBytes: true,
+            syncBufferBytes: 1_048_576,
+            unlimitedSyncBuffer: true
+        ))
+        _ = try await store.store(prepared(third))
+        #expect(try await store.statistics().entries == 3)
         try await store.close()
     }
 

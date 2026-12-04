@@ -562,6 +562,9 @@ final class WorkflowsModel: ObservableObject {
                     ? "已复制；未粘贴。结果已保留。"
                     : "已生成结果；未粘贴。结果已保留。"
                 error = WorkflowPresentation.pasteFailure(failure)
+                if failure == .accessibilityDenied, !runtime.ephemeral {
+                    PermissionCoordinator.shared.ensurePermissions(.workflowPaste)
+                }
             case .notRequested:
                 if publication.copied {
                     if !result.text.isEmpty {

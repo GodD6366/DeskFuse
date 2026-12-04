@@ -58,11 +58,14 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     /// to peers already present in `screenLayouts`.
     public var screenIncludedPeers: [String]? = nil
     public var automaticPeerReconnect = true
+    public var automaticPeerUpdate = false
     public var defaultMainTransport: MainTransportMode = .automatic
     public var peerConnections: [String: NativePeerConnectionPreference] = [:]
     public private(set) var clipboardPausedPeers: [String] = []
     public var networkInterfaceName: String?
     public var lanWebEnabled = false
+    public var aiMcpEnabled = false
+    public var aiMcpPort: UInt16 = 27182
     public var hideDockIcon = false
     public var appearance: NativeAppearanceMode = .system
     public var keepAwakeDuringInput = false
@@ -74,6 +77,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var inputControllerClaimedAtMs: UInt64?
     /// Remembered input controller device fingerprint keyed by Wi-Fi SSID (max 64 networks).
     public var inputWifiControllerRules: [String: String] = [:]
+    /// Whether the first-launch permission setup flow has been completed or skipped.
+    public var permissionOnboardingCompleted = false
     public init() {}
 
     public func isFeatureEnabled(_ feature: NativeFeature) -> Bool {
@@ -138,8 +143,12 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         case clipboardPausedPeers
         case historyRetentionDays, historyExcludedBundleIDs
         case keepAwakeDuringInput, keepAwakeManualDuration
-        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, networkInterfaceName, peerConnections, automaticPeerReconnect, defaultMainTransport, lanWebEnabled, hideDockIcon, appearance, disabledFeatures
+        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
         case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
+        case permissionOnboardingCompleted
+    }
+    private enum LegacyAICodingKeys: String, CodingKey {
+        case aiCliEnabled
     }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -160,11 +169,17 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
         screenIncludedPeers = try values.decodeIfPresent([String].self, forKey: .screenIncludedPeers)
         automaticPeerReconnect = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerReconnect) ?? false
+        automaticPeerUpdate = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerUpdate) ?? false
         defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
         peerConnections = try values.decodeIfPresent([String: NativePeerConnectionPreference].self, forKey: .peerConnections) ?? [:]
         clipboardPausedPeers = try values.decodeIfPresent([String].self, forKey: .clipboardPausedPeers) ?? []
         networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
         lanWebEnabled = try values.decodeIfPresent(Bool.self, forKey: .lanWebEnabled) ?? false
+        let legacyAI = try? decoder.container(keyedBy: LegacyAICodingKeys.self)
+        aiMcpEnabled = try values.decodeIfPresent(Bool.self, forKey: .aiMcpEnabled)
+            ?? (try? legacyAI?.decodeIfPresent(Bool.self, forKey: .aiCliEnabled))
+            ?? false
+        aiMcpPort = try values.decodeIfPresent(UInt16.self, forKey: .aiMcpPort) ?? 27182
         hideDockIcon = try values.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? false
         appearance = try values.decodeIfPresent(NativeAppearanceMode.self, forKey: .appearance) ?? .system
         keepAwakeDuringInput = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringInput) ?? false
@@ -173,6 +188,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         inputControllerEnabled = try values.decodeIfPresent(Bool.self, forKey: .inputControllerEnabled) ?? false
         inputControllerClaimedAtMs = try values.decodeIfPresent(UInt64.self, forKey: .inputControllerClaimedAtMs)
         inputWifiControllerRules = try values.decodeIfPresent([String: String].self, forKey: .inputWifiControllerRules) ?? [:]
+        permissionOnboardingCompleted = try values.decodeIfPresent(Bool.self, forKey: .permissionOnboardingCompleted) ?? false
         self = try validated()
     }
     public func validated() throws -> Self {

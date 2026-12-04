@@ -5,7 +5,7 @@ import DeskFuseCore
 import SwiftUI
 
 enum NativePage: String, CaseIterable, Identifiable {
-    case clipboard, input, files, microphone, mouse, workflows, devices, settings
+    case clipboard, input, files, ai, microphone, mouse, workflows, devices, settings
 
     var id: Self { self }
 
@@ -14,6 +14,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .clipboard: "剪贴板"
         case .input: "键鼠共享"
         case .files: "局域网传输"
+        case .ai: "AI 集成"
         case .microphone: "麦克风共享"
         case .mouse: "鼠标按键"
         case .workflows: "工作流"
@@ -27,6 +28,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .clipboard: .clipboard
         case .input: .keyboard
         case .files: .arrowUpDown
+        case .ai: .bot
         case .microphone: .mic
         case .mouse: .mouse
         case .workflows: .workflow
@@ -40,6 +42,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .clipboard: "doc.on.clipboard"
         case .input: "keyboard"
         case .files: "arrow.up.arrow.down"
+        case .ai: "sparkles"
         case .microphone: "mic"
         case .mouse: "computermouse"
         case .workflows: "point.3.connected.trianglepath.dotted"
@@ -51,7 +54,7 @@ enum NativePage: String, CaseIterable, Identifiable {
     var section: String {
         switch self {
         case .clipboard, .input, .files: "基础"
-        case .microphone, .mouse, .workflows: "高级"
+        case .microphone, .mouse, .workflows, .ai: "高级"
         case .devices: "配置"
         case .settings: "设置"
         }
@@ -71,12 +74,12 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .microphone: .microphone
         case .mouse: .mouse
         case .workflows: .workflows
-        case .devices, .settings: nil
+        case .ai, .devices, .settings: nil
         }
     }
 
     static let primary: [NativePage] = [.clipboard, .input, .files]
-    static let extended: [NativePage] = [.microphone, .mouse, .workflows]
+    static let extended: [NativePage] = [.microphone, .mouse, .workflows, .ai]
 }
 
 enum NativeSettingsCategory: String, CaseIterable, Identifiable {
@@ -251,10 +254,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     var didClose: (() -> Void)?
 
     init(runtime: AppRuntime, autoMigration: AutoMigrationBannerState = AutoMigrationBannerState(),
-         legacyCleanup: LegacyCleanupModel = LegacyCleanupModel()) {
+         legacyCleanup: LegacyCleanupModel = LegacyCleanupModel(),
+         permissionCoordinator: PermissionCoordinator = .shared) {
         state = MainWindowState(runtime: runtime, autoMigration: autoMigration)
         let hosting = NSHostingController(rootView: MainShellView(runtime: runtime, state: state, autoMigration: autoMigration,
-                                                                 legacyCleanup: legacyCleanup))
+                                                                 legacyCleanup: legacyCleanup,
+                                                                 permissionCoordinator: permissionCoordinator))
         hosting.sizingOptions = []
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -318,56 +323,64 @@ struct MainShellView: View {
     @ObservedObject var state: MainWindowState
     @ObservedObject var autoMigration: AutoMigrationBannerState
     @ObservedObject var legacyCleanup: LegacyCleanupModel
+    @ObservedObject var permissionCoordinator: PermissionCoordinator
     @State private var cleanupPresented = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            HStack(spacing: 0) {
-                if state.sidebarVisible {
-                    MainSidebar(runtime: runtime, state: state)
-                        .frame(width: DFMetrics.sidebarWidth)
-                        .transition(.move(edge: .leading).combined(with: .opacity))
+            VStack(spacing: 0) {
+                if !state.sidebarVisible {
+                    collapsedWindowTopBar
+                        .transition(.opacity)
                 }
-                VStack(spacing: 0) {
-                    DFTopBar(
-                        icon: state.page.icon,
-                        title: state.page.title,
-                        subtitle: state.page == .settings ? state.settingsCategory.title : nil,
-                        badge: state.page.isBeta ? "Beta" : nil,
-                        showSidebarToggle: !state.sidebarVisible,
-                        onToggleSidebar: { withMotion(DFMotion.snappy) { state.sidebarVisible = true } },
-                        canGoBack: state.canGoBack,
-                        canGoForward: state.canGoForward,
-                        onBack: { withMotion(DFMotion.page) { state.goBack() } },
-                        onForward: { withMotion(DFMotion.page) { state.goForward() } },
-                        trailing: AnyView(topBarOverflowMenu)
-                    )
-                    if state.page.usesSplitPanes {
-                        DFGlassDivider()
+                HStack(spacing: 0) {
+                    if state.sidebarVisible {
+                        MainSidebar(runtime: runtime, state: state)
+                            .frame(width: DFMetrics.sidebarWidth)
+                            .transition(.move(edge: .leading).combined(with: .opacity))
                     }
-                    if case .completed = autoMigration.phase {
-                        AutoMigrationBannerView(state: autoMigration, openCleanup: { cleanupPresented = true })
-                        DFGlassDivider()
+                    VStack(spacing: 0) {
+                        if state.sidebarVisible {
+                            DFTopBar(
+                                icon: state.page.icon,
+                                title: state.page.title,
+                                subtitle: state.page == .settings ? state.settingsCategory.title : nil,
+                                badge: state.page.isBeta ? "Beta" : nil,
+                                showSidebarToggle: false,
+                                canGoBack: state.canGoBack,
+                                canGoForward: state.canGoForward,
+                                onBack: { withMotion(DFMotion.page) { state.goBack() } },
+                                onForward: { withMotion(DFMotion.page) { state.goForward() } },
+                                trailing: AnyView(topBarOverflowMenu)
+                            )
+                            if state.page.usesSplitPanes {
+                                DFGlassDivider()
+                            }
+                        }
+                        if case .completed = autoMigration.phase {
+                            AutoMigrationBannerView(state: autoMigration, openCleanup: { cleanupPresented = true })
+                            DFGlassDivider()
+                        }
+                        ZStack {
+                            page
+                                .id(state.page)
+                                .transition(reduceMotion ? .opacity : .asymmetric(
+                                    insertion: .opacity.combined(with: .scale(scale: 0.992, anchor: .center)),
+                                    removal: .opacity
+                                ))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.clear)
+                        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: state.page)
                     }
-                    ZStack {
-                        page
-                            .id(state.page)
-                            .transition(reduceMotion ? .opacity : .asymmetric(
-                                insertion: .opacity.combined(with: .scale(scale: 0.992, anchor: .center)),
-                                removal: .opacity
-                            ))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.clear)
-                    .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: state.page)
+                    .modifier(MainStageSheetChrome(liquidStage: state.page.usesLiquidGlassStage))
+                    .padding(.top, state.sidebarVisible ? DFMetrics.shellInset : 0)
+                    .padding(.trailing, DFMetrics.shellInset)
+                    .padding(.bottom, DFMetrics.shellInset)
+                    .padding(.leading, state.sidebarVisible ? 0 : DFMetrics.shellInset)
                 }
-                .modifier(MainStageSheetChrome(liquidStage: state.page.usesLiquidGlassStage))
-                .padding(.top, DFMetrics.shellInset)
-                .padding(.trailing, DFMetrics.shellInset)
-                .padding(.bottom, DFMetrics.shellInset)
-                .padding(.leading, state.sidebarVisible ? 0 : DFMetrics.shellInset)
             }
             .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.snappy, value: state.sidebarVisible)
             .disabled(autoMigration.blocksMainInterface)
@@ -384,10 +397,87 @@ struct MainShellView: View {
         .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
         .modifier(PairingRequestAlert(devices: state.devices ?? runtime.devices))
         .sheet(isPresented: $cleanupPresented) { LegacyCleanupView(model: legacyCleanup) }
+        .sheet(item: Binding(
+            get: { autoMigration.blocksMainInterface ? nil : permissionCoordinator.inWindowRequest },
+            set: { if $0 == nil { permissionCoordinator.dismissActivePrompt(markOnboardingCompleted: false) } }
+        )) { request in
+            PermissionPromptView(coordinator: permissionCoordinator, request: request)
+        }
         .onAppear { legacyCleanup.refreshPresence() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             legacyCleanup.refreshPresence()
         }
+    }
+
+    /// 侧栏收起时渲染在主内容卡片上方的通透窗口顶栏：控件垂直居中对齐红黄绿交通灯，
+    /// 避免交通灯压在主内容白色圆角卡上，并让剪贴板等分栏页面顶部边界保持平齐。
+    private var collapsedWindowTopBar: some View {
+        HStack(spacing: DFSpace.s) {
+            Button {
+                withMotion(DFMotion.snappy) { state.sidebarVisible = true }
+            } label: {
+                DFIcon(.panelLeft, size: 15, lineWidth: 1.7)
+            }
+            .buttonStyle(.dfGlassIcon(size: 26))
+            .accessibilityLabel("显示侧栏")
+
+            HStack(spacing: 1) {
+                Button {
+                    withMotion(DFMotion.page) { state.goBack() }
+                } label: {
+                    DFIcon(.chevronLeft, size: 13.5)
+                }
+                .buttonStyle(.dfGlassIcon(size: 24))
+                .disabled(!state.canGoBack)
+                .accessibilityLabel("后退")
+
+                Button {
+                    withMotion(DFMotion.page) { state.goForward() }
+                } label: {
+                    DFIcon(.chevronRight, size: 13.5)
+                }
+                .buttonStyle(.dfGlassIcon(size: 24))
+                .disabled(!state.canGoForward)
+                .accessibilityLabel("前进")
+            }
+
+            Rectangle()
+                .fill(DFPalette.glassDivider(scheme))
+                .frame(width: DFMetrics.hairline, height: 13)
+                .padding(.horizontal, 2)
+
+            HStack(spacing: DFSpace.xs + 2) {
+                DFIcon(state.page.icon, size: 14, lineWidth: 1.8)
+                    .foregroundStyle(DFPalette.systemAccent)
+                Text(state.page.title)
+                    .font(DFType.bodyMedium.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .contentTransition(.opacity)
+                if state.page == .settings {
+                    DFIcon(.chevronRight, size: 11)
+                        .dfSecondaryText()
+                        .opacity(0.6)
+                    Text(state.settingsCategory.title)
+                        .font(DFType.body)
+                        .dfSecondaryText()
+                        .contentTransition(.opacity)
+                }
+                if state.page.isBeta {
+                    DFBadge(text: "Beta", tone: .beta)
+                }
+            }
+            .animation(reduceMotion ? nil : DFMotion.page, value: state.page)
+
+            Spacer(minLength: DFSpace.s)
+
+            SidebarHealthButton(runtime: runtime, state: state, updates: runtime.updates)
+            topBarOverflowMenu
+        }
+        .padding(.leading, DFMetrics.trafficLightsInset)
+        .padding(.trailing, DFMetrics.shellInset + DFSpace.xs)
+        .frame(height: 30)
+        .padding(.bottom, 6)
+        .zIndex(1)
     }
 
     private var topBarOverflowMenu: some View {
@@ -434,6 +524,8 @@ struct MainShellView: View {
             case .clipboard:
                 ClipboardPageView(runtime: runtime, model: state.history,
                                   openWorkflows: { state.page = .workflows })
+            case .ai:
+                AIIntegrationPageView(runtime: runtime, model: runtime.aiIntegration)
             case .workflows:
                 let (model, automation) = state.workflows
                 WorkflowsPageView(runtime: runtime, model: model, automation: automation)
@@ -544,7 +636,7 @@ private struct MainSidebar: View {
             .padding(.trailing, DFSpace.s + 2)
             .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.top, 0)
+            .zIndex(1)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: DFSpace.xxs) {

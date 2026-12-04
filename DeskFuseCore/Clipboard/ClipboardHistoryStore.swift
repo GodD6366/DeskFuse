@@ -909,7 +909,9 @@ public actor ClipboardHistoryStore {
         }
         try db.transaction {
             try db.execute("INSERT INTO history_ocr(history_id,image_hash,text,truncated) VALUES(?,?,?,?) ON CONFLICT(history_id) DO UPDATE SET image_hash=excluded.image_hash,text=excluded.text,truncated=excluded.truncated", [.text(id.uuidString), .blob(result.imageSHA256), .text(result.text), .integer(result.truncated ? 1 : 0)])
-            guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
+            if !limits.unlimitedBytes {
+                guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
+            }
             try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id.uuidString)])
             try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [.text(id.uuidString), .text(result.text)])
         }
@@ -1096,6 +1098,10 @@ public actor ClipboardHistoryStore {
     public func updateLimits(_ newLimits: HistoryLimits) throws {
         let now = try instant()
         limits = newLimits
+        invalidateDiskUsage()
+        // Release or adjust SQLite max_page_count BEFORE running maintenance so
+        // relaxing a tight budget to unlimited never fails with SQLITE_FULL.
+        try refreshDatabasePageLimit()
         try db.transaction {
             try retireExpiredOffers(now: now.uptimeMilliseconds)
             _ = try enforceSyncBufferLimit(excluding: nil, now: now.uptimeMilliseconds)
@@ -1105,6 +1111,7 @@ public actor ClipboardHistoryStore {
         try sweepFiles()
         try reconcileDeadlines()
         invalidateDiskUsage()
+        try refreshDatabasePageLimit()
     }
 
     public func collect(maximumEntries: Int = 512) throws {

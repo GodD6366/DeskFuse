@@ -1,0 +1,290 @@
+import AppKit
+import DeskFuseAppSupport
+import DeskFuseCore
+import Foundation
+
+@MainActor
+final class AIIntegrationModel: ObservableObject {
+    @Published private(set) var enabled = false
+    @Published private(set) var serviceRunning = false
+    @Published private(set) var mcpURL: String
+    @Published private(set) var baseURL: String
+    @Published private(set) var activePort: UInt16
+    @Published private(set) var serviceError: String?
+    @Published private(set) var skillStates: [AIAgentTarget: AISkillInstallState] = [:]
+    @Published private(set) var actionError: String?
+    @Published private(set) var callTimeline: [CLICallRecord] = []
+
+    private weak var runtime: AppRuntime?
+    private let manager: NativeAIIntegrationManager
+    private let timelineStore: NativeCLITimelineStore
+    private let dataDirectory: URL
+    private let endpointDirectory: URL
+    private var apiKey: String
+    private var server: NativeAIMCPHTTPServer?
+    private var serverTask: Task<Void, Never>?
+    private var timelineLoaded = false
+    private var timelineSaveTask: Task<Void, Never>?
+
+    init(
+        runtime: AppRuntime,
+        manager: NativeAIIntegrationManager = NativeAIIntegrationManager()
+    ) {
+        self.runtime = runtime
+        self.manager = manager
+        self.dataDirectory = runtime.directory
+        self.endpointDirectory = runtime.ephemeral ? runtime.directory : NativeAppIdentity.baseDataDirectory()
+        self.timelineStore = NativeCLITimelineStore(directory: runtime.directory)
+        self.apiKey = NativeAIEndpointStore.loadOrCreateAPIKey(in: runtime.directory)
+        let defaultPort = NativeAIEndpointStore.defaultPort
+        self.activePort = defaultPort
+        self.baseURL = "http://127.0.0.1:\(defaultPort)"
+        self.mcpURL = "http://127.0.0.1:\(defaultPort)/v1/mcp"
+        refreshStatus()
+        loadTimelineIfNeeded()
+    }
+
+    var currentAPIKey: String { apiKey }
+
+    func refreshStatus() {
+        var next: [AIAgentTarget: AISkillInstallState] = [:]
+        for target in AIAgentTarget.allCases {
+            next[target] = manager.skillState(for: target)
+        }
+        skillStates = next
+    }
+
+    func restoreIfEnabled(_ shouldEnable: Bool, preferredPort: UInt16 = NativeAIEndpointStore.defaultPort) {
+        manager.syncInstalledSkillsIfNeeded()
+        refreshStatus()
+        activePort = preferredPort
+        baseURL = "http://127.0.0.1:\(preferredPort)"
+        mcpURL = "\(baseURL)/v1/mcp"
+        guard shouldEnable else {
+            enabled = false
+            return
+        }
+        setServiceEnabled(true, persist: false)
+    }
+
+    func setServiceEnabled(_ on: Bool, persist: Bool = true) {
+        enabled = on
+        serviceError = nil
+        actionError = nil
+        if persist {
+            runtime?.updatePreferences { $0.aiMcpEnabled = on }
+        }
+        if on {
+            _ = try? manager.installCLI()
+            startServerAsync()
+        } else {
+            stopServer()
+        }
+    }
+
+    func setServiceEnabledAndWait(_ on: Bool, persist: Bool = false) async {
+        enabled = on
+        serviceError = nil
+        actionError = nil
+        if persist {
+            runtime?.updatePreferences { $0.aiMcpEnabled = on }
+        }
+        if on {
+            await startServerNow()
+        } else {
+            stopServer()
+        }
+    }
+
+    func installSkill(for target: AIAgentTarget) {
+        actionError = nil
+        do {
+            _ = try manager.installSkill(for: target)
+            if !enabled {
+                setServiceEnabled(true, persist: true)
+            }
+            refreshStatus()
+        } catch {
+            actionError = error.localizedDescription
+            refreshStatus()
+        }
+    }
+
+    func uninstallSkill(for target: AIAgentTarget) {
+        actionError = nil
+        do {
+            try manager.uninstallSkill(for: target)
+            refreshStatus()
+        } catch {
+            actionError = error.localizedDescription
+            refreshStatus()
+        }
+    }
+
+    func regenerateAPIKey() {
+        apiKey = NativeAIEndpointStore.regenerateAPIKey(in: dataDirectory)
+        if enabled {
+            stopServer()
+            startServerAsync()
+        }
+    }
+
+    func copyOtherAgentPrompt() {
+        writeToSystemPasteboard(manager.otherAgentInstallPrompt())
+    }
+
+    func copyMCPURL() {
+        writeToSystemPasteboard(mcpURL)
+    }
+
+    func copyClaudeCodeMCPConfig() {
+        writeToSystemPasteboard(NativeAIIntegrationManager.claudeCodeMCPCommand(mcpURL: mcpURL, apiKey: apiKey))
+    }
+
+    func copyCodexMCPConfig() {
+        writeToSystemPasteboard(NativeAIIntegrationManager.codexMCPTomlConfig(mcpURL: mcpURL, apiKey: apiKey))
+    }
+
+    func copyGenericMCPConfig() {
+        writeToSystemPasteboard(NativeAIIntegrationManager.genericMCPJSONConfig(mcpURL: mcpURL, apiKey: apiKey))
+    }
+
+    func copyAPIKey() {
+        writeToSystemPasteboard(apiKey)
+    }
+
+    func shutdown() {
+        timelineSaveTask?.cancel()
+        timelineSaveTask = nil
+        stopServer()
+    }
+
+    func loadTimelineIfNeeded() {
+        guard !timelineLoaded else { return }
+        timelineLoaded = true
+        let store = timelineStore
+        Task { @MainActor [weak self] in
+            let loaded = await store.load()
+            guard let self else { return }
+            if self.callTimeline.isEmpty {
+                self.callTimeline = loaded
+            } else {
+                let existingIDs = Set(self.callTimeline.map(\.id))
+                let merged = self.callTimeline + loaded.filter { !existingIDs.contains($0.id) }
+                self.callTimeline = Array(merged.prefix(NativeCLITimelineStore.defaultMaxRecords))
+            }
+        }
+    }
+
+    func recordCall(_ record: CLICallRecord) {
+        callTimeline.insert(record, at: 0)
+        if callTimeline.count > NativeCLITimelineStore.defaultMaxRecords {
+            callTimeline.removeLast(callTimeline.count - NativeCLITimelineStore.defaultMaxRecords)
+        }
+        let snapshot = callTimeline
+        let store = timelineStore
+        timelineSaveTask?.cancel()
+        timelineSaveTask = Task {
+            await store.save(snapshot)
+        }
+    }
+
+    func clearTimeline() {
+        callTimeline.removeAll()
+        timelineSaveTask?.cancel()
+        let store = timelineStore
+        timelineSaveTask = Task {
+            await store.clear()
+        }
+    }
+
+    private func startServerAsync() {
+        serverTask?.cancel()
+        serverTask = Task { @MainActor [weak self] in
+            await self?.startServerNow()
+        }
+    }
+
+    private func startServerNow() async {
+        if server != nil, serviceRunning {
+            return
+        }
+        guard let runtime else { return }
+        let preferredPort = runtime.preferences.aiMcpPort
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        let currentKey = apiKey
+
+        let httpServer = NativeAIMCPHTTPServer(
+            preferredPort: preferredPort,
+            apiKey: currentKey,
+            appVersion: appVersion
+        ) { [weak runtime, weak self] request, context in
+            guard let runtime else {
+                return .failure(.unavailable, message: "DeskFuse 运行时不可用。")
+            }
+            let startedAt = ContinuousClock.now
+            let timestampMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let response = await AppCLIRequestHandler.handle(request, runtime: runtime)
+            let elapsed = startedAt.duration(to: .now)
+            let durationMs = Int((elapsed.components.seconds * 1000) + (elapsed.components.attoseconds / 1_000_000_000_000_000))
+            let record = AppCLIRequestHandler.makeCallRecord(
+                request: request,
+                response: response,
+                timestampMs: timestampMs,
+                durationMs: durationMs,
+                source: context.source,
+                caller: context.caller
+            )
+            await MainActor.run {
+                self?.recordCall(record)
+            }
+            return response
+        }
+
+        do {
+            let info = try await httpServer.start()
+            guard enabled, !runtime.isStopping else {
+                httpServer.stop()
+                return
+            }
+            server = httpServer
+            activePort = info.port
+            baseURL = info.baseURL
+            mcpURL = info.mcpURL
+            serviceRunning = true
+            serviceError = nil
+            NativeAIEndpointStore.writeEndpoint(
+                NativeAIEndpointRecord(baseURL: info.baseURL, mcpURL: info.mcpURL, apiKey: currentKey, port: info.port),
+                in: endpointDirectory
+            )
+            if endpointDirectory.standardizedFileURL != dataDirectory.standardizedFileURL {
+                NativeAIEndpointStore.removeEndpoint(in: dataDirectory)
+            }
+            DFLog.info("cli", "本地 MCP/CLI HTTP 服务已启动：\(info.mcpURL)")
+        } catch {
+            httpServer.stop()
+            server = nil
+            serviceRunning = false
+            serviceError = error.localizedDescription
+            DFLog.warning("cli", "本地 MCP/CLI HTTP 服务启动失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func stopServer() {
+        serverTask?.cancel()
+        serverTask = nil
+        server?.stop()
+        server = nil
+        serviceRunning = false
+        NativeAIEndpointStore.removeEndpoint(in: endpointDirectory)
+        if endpointDirectory.standardizedFileURL != dataDirectory.standardizedFileURL {
+            NativeAIEndpointStore.removeEndpoint(in: dataDirectory)
+        }
+    }
+
+    private func writeToSystemPasteboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+}
