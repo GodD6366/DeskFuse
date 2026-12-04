@@ -5,7 +5,8 @@ import Testing
 struct CLITransportTests {
     @Test
     func httpServerHandlesCLIAndMCPWithBearerAuth() async throws {
-        let apiKey = "df_test_secret_key_1234567890abcdef"
+        // Build the bearer token at runtime so the repository never carries a key-shaped literal.
+        let apiKey = "df_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let server = NativeAIMCPHTTPServer(preferredPort: 0, apiKey: apiKey, appVersion: "1.0.0") { request, context in
             switch request.action {
             case .status:
