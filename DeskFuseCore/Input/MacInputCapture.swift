@@ -29,6 +29,11 @@ enum MacBackgroundCursor {
         guard connection > 0 else { return false }
         return api.setProperty(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
     }
+
+    static func hideForCapture(enableBackground: () -> Bool = enable,
+                               hide: () -> Bool = { CGDisplayHideCursor(CGMainDisplayID()) == .success }) throws {
+        guard enableBackground(), hide() else { throw MacCaptureError.cursorUnavailable }
+    }
 }
 
 /// `CGSetLocalEventsSuppressionInterval` is Swift-unavailable but still exported;
@@ -40,7 +45,7 @@ enum MacEventSuppression {
     static func clear() { _ = set?(0) }
 }
 
-public enum MacCaptureError: String, Error, Sendable { case permissionDenied, keysHeld, tapUnavailable, expired, secureInput }
+public enum MacCaptureError: String, Error, Sendable { case permissionDenied, keysHeld, tapUnavailable, cursorUnavailable, expired, secureInput }
 public enum MacCaptureStop: String, Sendable { case localStop, expired, emergency, overflow, unsupported, tapDisabled, permissionRevoked, secureInput }
 public enum CapturedInput: Equatable, Sendable { case motion(MotionTotals), semantic(SemanticInput) }
 public struct MacCaptureBatch: Sendable {
@@ -532,6 +537,11 @@ public final class MacInputCapture: Sendable {
                 guard let tap = installed, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
                     completion.resume(throwing: MacCaptureError.tapUnavailable); return
                 }
+                do { try MacBackgroundCursor.hideForCapture() } catch {
+                    CFMachPortInvalidate(tap)
+                    completion.resume(throwing: error); return
+                }
+                defer { _ = CGDisplayShowCursor(CGMainDisplayID()) }
                 context.attach(tap: tap)
                 let loop = CFRunLoopGetCurrent()
                 CFRunLoopAddSource(loop, source, .commonModes)
@@ -543,19 +553,16 @@ public final class MacInputCapture: Sendable {
                 }
                 RunLoop.current.add(timer, forMode: .common)
                 CGEvent.tapEnable(tap: tap, enable: true)
-                _ = MacBackgroundCursor.enable()
                 // Clear the window server's post-warp hardware suppression before the
                 // return warp arms it (Deskflow avoidHesitatingCursor; v1 CursorGuard).
                 MacEventSuppression.clear()
                 let disassociated = CGAssociateMouseAndMouseCursorPosition(0) == .success
-                let cursorHidden = CGDisplayHideCursor(CGMainDisplayID()) == .success
                 defer {
                     // Warp first, then re-associate: re-association ends the ~250ms
                     // post-warp suppression, so the cursor moves at once.
                     let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint }
                     if let point { _ = CGWarpMouseCursorPosition(point) }
                     if disassociated || point != nil { Self.recouple() }
-                    if cursorHidden { _ = CGDisplayShowCursor(CGMainDisplayID()) }
                 }
                 completion.resume()
                 withExtendedLifetime(context) { CFRunLoopRun() }

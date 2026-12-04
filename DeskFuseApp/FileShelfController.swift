@@ -42,17 +42,22 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     func close() { panel?.close() }
     func windowWillClose(_ notification: Notification) { panel = nil }
 
-    private func add(_ urls: [URL]) {
+    func add(_ urls: [URL]) {
         shelf.add(urls)
         message = nil
     }
 
-    fileprivate func remove(_ urls: [URL]) {
+    func remove(_ urls: [URL]) {
         shelf.remove(urls)
         message = nil
     }
 
-    fileprivate func send(to session: DevicesPeerSession) async {
+    func clear() {
+        shelf.remove(shelf.urls)
+        message = nil
+    }
+
+    func send(to session: DevicesPeerSession) async {
         guard !sending else { return }
         sending = true; message = nil
         defer { sending = false }

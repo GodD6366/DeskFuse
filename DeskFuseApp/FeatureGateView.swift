@@ -80,19 +80,11 @@ extension NativeFeature {
         }
     }
 
-    var requiredPermission: (title: String, pane: String)? {
+    var requiredDeskFusePermission: DeskFusePermission? {
         switch self {
-        case .input: ("辅助功能", "Privacy_Accessibility")
-        case .mouse: ("输入监控", "Privacy_ListenEvent")
+        case .input: .accessibility
+        case .mouse: .inputMonitoring
         default: nil
-        }
-    }
-
-    func isPermissionGranted() -> Bool {
-        switch self {
-        case .input: AXIsProcessTrusted()
-        case .mouse: CGPreflightListenEventAccess()
-        default: true
         }
     }
 }
@@ -101,7 +93,7 @@ extension NativeFeature {
 struct FeatureDisabledGateView: View {
     let feature: NativeFeature
     let openSettings: () -> Void
-    @State private var permissionGranted = true
+    @ObservedObject private var permissions = PermissionCoordinator.shared
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -137,7 +129,8 @@ struct FeatureDisabledGateView: View {
                     }
                     .padding(.vertical, DFSpace.xs)
 
-                    if let permission = feature.requiredPermission, !permissionGranted {
+                    if let permission = feature.requiredDeskFusePermission,
+                       !permissions.snapshot.isGranted(permission) {
                         HStack(spacing: DFSpace.m) {
                             DFIcon(.shield, size: 14)
                                 .foregroundStyle(DFPalette.warning)
@@ -145,7 +138,7 @@ struct FeatureDisabledGateView: View {
                                 .font(DFType.detail)
                             Spacer()
                             Button {
-                                openSystemPermissionPane(permission.pane)
+                                permissions.requestPermission(permission)
                             } label: {
                                 HStack(spacing: DFSpace.xs) {
                                     DFIcon(.external, size: 12)
@@ -178,18 +171,7 @@ struct FeatureDisabledGateView: View {
             .scrollIndicators(.never)
         }
         .background(Color.clear)
-        .task(id: feature) {
-            permissionGranted = feature.isPermissionGranted()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                permissionGranted = feature.isPermissionGranted()
-            }
-        }
-    }
-
-    private func openSystemPermissionPane(_ pane: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-            NSWorkspace.shared.open(url)
-        }
+        .onAppear { permissions.beginLiveObservation() }
+        .onDisappear { permissions.endLiveObservation() }
     }
 }

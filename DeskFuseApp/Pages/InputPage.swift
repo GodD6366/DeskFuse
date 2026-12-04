@@ -244,19 +244,32 @@ struct InputPageView: View {
             HStack(spacing: DFSpace.s) {
                 DFGlassPrimaryActionPill("恢复被控", keycap: nil) {
                     model.resumeIncomingInputControl()
+                    PermissionCoordinator.shared.ensurePermissions(.inputReceiver)
                 }
                 Button("改由这台 Mac 主控") {
                     model.enableAsInputController()
+                    PermissionCoordinator.shared.ensurePermissions(
+                        .inputController,
+                        onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
+                    )
                 }
                 .buttonStyle(.dfGlassSecondary)
             }
         case .controllerSuspended:
             DFGlassPrimaryActionPill("使用此 Mac 作为主控", keycap: nil) {
                 model.enableAsInputController()
+                PermissionCoordinator.shared.ensurePermissions(
+                    .inputController,
+                    onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
+                )
             }
         case .waitingForController, .activeController:
             DFGlassPrimaryActionPill("在此 Mac 启用主控", keycap: nil) {
                 model.enableAsInputController()
+                PermissionCoordinator.shared.ensurePermissions(
+                    .inputController,
+                    onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
+                )
             }
         }
     }
@@ -360,7 +373,15 @@ struct InputPageView: View {
                         .buttonStyle(.dfGlassSecondary)
                 } else if model.screenInputAvailable {
                     Button(model.screenCrossing ? "暂停跨屏" : "开启跨屏") {
-                        model.setUserScreenCrossing(!model.screenCrossing)
+                        if model.screenCrossing {
+                            model.setUserScreenCrossing(false)
+                        } else {
+                            PermissionCoordinator.shared.ensurePermissions(
+                                .inputCrossing,
+                                onAlreadyGranted: { model.setUserScreenCrossing(true) },
+                                onGrantedLater: { [weak model] in model?.setUserScreenCrossing(true) }
+                            )
+                        }
                     }
                     .buttonStyle(.dfGlassSecondary)
                 }
@@ -761,16 +782,22 @@ private struct ScreenCanvasSurface: View {
         .overlay(alignment: .bottomTrailing) {
             if !wallpapers.captureAllowed {
                 Button("显示真实壁纸") {
-                    wallpapers.requestCaptureAccess()
-                    Task {
-                        let before = wallpapers.previews.mapValues(\.jpeg)
-                        await wallpapers.refresh()
-                        if wallpapers.previews.mapValues(\.jpeg) != before {
-                            for session in model.sessions where session.mainActive {
-                                session.reannounceWallpapers()
+                    let refreshWallpapers: @MainActor () -> Void = {
+                        Task {
+                            let before = wallpapers.previews.mapValues(\.jpeg)
+                            await wallpapers.refresh()
+                            if wallpapers.previews.mapValues(\.jpeg) != before {
+                                for session in model.sessions where session.mainActive {
+                                    session.reannounceWallpapers()
+                                }
                             }
                         }
                     }
+                    PermissionCoordinator.shared.ensurePermissions(
+                        .screenWallpaper,
+                        onAlreadyGranted: refreshWallpapers,
+                        onGrantedLater: refreshWallpapers
+                    )
                 }
                 .buttonStyle(.dfGlassSecondary(compact: true))
                 .padding(DFSpace.s)
@@ -1325,17 +1352,15 @@ struct DFDotGrid: View {
 
 private struct InputMissingPermissionBanner: View {
     let openPermissions: () -> Void
-    @State private var environment: MacInputEnvironment?
+    @ObservedObject private var permissions = PermissionCoordinator.shared
     @Environment(\.colorScheme) private var scheme
 
     private var missingAccessibility: Bool {
-        guard let environment else { return false }
-        return !environment.accessibilityTrusted || !environment.postAccess
+        !permissions.snapshot.isGranted(.accessibility)
     }
 
     private var missingMonitoring: Bool {
-        guard let environment else { return false }
-        return !environment.listenAccess
+        !permissions.snapshot.isGranted(.inputMonitoring)
     }
 
     private var missingList: String {
@@ -1359,8 +1384,8 @@ private struct InputMissingPermissionBanner: View {
                             .dfSecondaryText()
                     }
                     Spacer(minLength: DFSpace.s)
-                    Button("打开系统设置") {
-                        DevicesModel.openInputPermissions(monitoring: !missingAccessibility && missingMonitoring)
+                    Button("前往授权") {
+                        PermissionCoordinator.shared.ensurePermissions(.inputController)
                     }
                     .buttonStyle(.dfGlassSecondary(compact: true))
                     Button("全部权限") { openPermissions() }
@@ -1383,12 +1408,8 @@ private struct InputMissingPermissionBanner: View {
                 .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 2)
             }
         }
-        .task {
-            while !Task.isCancelled {
-                environment = MacInputEnvironment.current()
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
+        .onAppear { permissions.beginLiveObservation() }
+        .onDisappear { permissions.endLiveObservation() }
     }
 }
 
@@ -1396,12 +1417,11 @@ private struct InputMissingPermissionBanner: View {
 
 private struct ReceiverAccessibilityBanner: View {
     let openPermissions: () -> Void
-    @State private var environment: MacInputEnvironment?
+    @ObservedObject private var permissions = PermissionCoordinator.shared
     @Environment(\.colorScheme) private var scheme
 
     private var missingAccessibility: Bool {
-        guard let environment else { return false }
-        return !environment.accessibilityTrusted || !environment.postAccess
+        !permissions.snapshot.isGranted(.accessibility)
     }
 
     var body: some View {
@@ -1419,7 +1439,7 @@ private struct ReceiverAccessibilityBanner: View {
                     }
                     Spacer(minLength: DFSpace.s)
                     Button("前往开启") {
-                        DevicesModel.openInputPermissions(monitoring: false)
+                        PermissionCoordinator.shared.ensurePermissions(.inputReceiver)
                     }
                     .buttonStyle(.dfGlassSecondary(compact: true))
                     Button("权限设置") { openPermissions() }
@@ -1442,12 +1462,8 @@ private struct ReceiverAccessibilityBanner: View {
                 .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 2)
             }
         }
-        .task {
-            while !Task.isCancelled {
-                environment = MacInputEnvironment.current()
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
+        .onAppear { permissions.beginLiveObservation() }
+        .onDisappear { permissions.endLiveObservation() }
     }
 }
 
@@ -1630,7 +1646,12 @@ private struct InputWifiIdentityPill: View {
                     .foregroundStyle(DFPalette.warning)
                     .fixedSize(horizontal: false, vertical: true)
                 Button("前往授权") {
-                    model.authorizeWifiPermission()
+                    showingDetail = false
+                    PermissionCoordinator.shared.ensurePermissions(
+                        .wifiEnvironment,
+                        onAlreadyGranted: { model.wifiEnvironmentObserver?.refreshNow() },
+                        onGrantedLater: { [weak model] in model?.wifiEnvironmentObserver?.refreshNow() }
+                    )
                 }
                 .buttonStyle(.df(.secondary, compact: true))
             }

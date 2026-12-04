@@ -1485,10 +1485,7 @@ final class DevicesModel: ObservableObject {
     }
 
     static func openInputPermissions(monitoring: Bool = false) {
-        let pane = monitoring ? "Privacy_ListenEvent" : "Privacy_Accessibility"
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-            NSWorkspace.shared.open(url)
-        }
+        PermissionCoordinator.shared.requestPermission(monitoring ? .inputMonitoring : .accessibility)
     }
 
     func diagnostics(includeDetails: Bool = true) -> String {

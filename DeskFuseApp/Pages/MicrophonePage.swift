@@ -48,6 +48,15 @@ struct MicrophonePageView: View {
                 storedSide = next.rawValue
                 if next == .provider {
                     closeMaintenance()
+                    if NativeAudioCapture.microphonePermission != .authorized {
+                        PermissionCoordinator.shared.ensurePermissions(
+                            .microphoneProvider,
+                            onGrantedLater: { [weak model] in
+                                permission = NativeAudioCapture.microphonePermission
+                                model?.microphoneDemandChanged()
+                            }
+                        )
+                    }
                 }
                 model.microphoneDemandChanged()
             }
@@ -164,6 +173,13 @@ struct MicrophonePageView: View {
         }
         .onReceive(audioComponents?.$state.eraseToAnyPublisher() ?? Just(.checking).eraseToAnyPublisher()) {
             componentState = $0
+        }
+        .onReceive(PermissionCoordinator.shared.$snapshot) { _ in
+            let next = NativeAudioCapture.microphonePermission
+            if permission != next {
+                permission = next
+                model.microphoneDemandChanged()
+            }
         }
         .task(id: shouldTrackReaderApps) {
             guard shouldTrackReaderApps else {
@@ -1300,20 +1316,21 @@ struct MicrophonePageView: View {
     private var permissionActionButton: some View {
         if permission == .authorized {
             DFStatusPill(text: "已允许", tone: .success)
-        } else if permission == .notDetermined {
-            Button("请求权限") {
-                Task { @MainActor in
-                    permission = await NativeAudioCapture.requestMicrophonePermission()
-                }
-            }
-            .buttonStyle(.df(.primary, compact: true))
         } else {
-            Button("打开系统设置") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                    NSWorkspace.shared.open(url)
-                }
+            Button(permission == .notDetermined ? "请求权限" : "前往授权") {
+                PermissionCoordinator.shared.ensurePermissions(
+                    .microphoneProvider,
+                    onAlreadyGranted: {
+                        permission = NativeAudioCapture.microphonePermission
+                        model.microphoneDemandChanged()
+                    },
+                    onGrantedLater: { [weak model] in
+                        permission = NativeAudioCapture.microphonePermission
+                        model?.microphoneDemandChanged()
+                    }
+                )
             }
-            .buttonStyle(.df(.secondary, compact: true))
+            .buttonStyle(.df(permission == .notDetermined ? .primary : .secondary, compact: true))
         }
     }
 

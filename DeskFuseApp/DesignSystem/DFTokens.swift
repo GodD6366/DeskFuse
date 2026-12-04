@@ -187,6 +187,29 @@ enum DFPalette {
     static let brandGradient = LinearGradient(colors: [brandCyan, accent, brandViolet],
                                               startPoint: .topLeading, endPoint: .bottomTrailing)
 
+    /// Accent icon tints for the AI Integration capability grid (violet-magenta spectrum).
+    static func aiCapabilityTint(_ index: Int, _ scheme: ColorScheme) -> Color {
+        let darkPalette: [(Double, Double, Double)] = [
+            (0xC0, 0x6C, 0xF5),
+            (0xE0, 0x5A, 0xB8),
+            (0x9E, 0x7A, 0xFF),
+            (0xD2, 0x67, 0xE8),
+            (0x7C, 0x9C, 0xFF),
+            (0xB3, 0x74, 0xF2),
+        ]
+        let lightPalette: [(Double, Double, Double)] = [
+            (0x8B, 0x3D, 0xCC),
+            (0xB8, 0x2F, 0x8F),
+            (0x63, 0x45, 0xD9),
+            (0x9B, 0x39, 0xB5),
+            (0x3B, 0x63, 0xD9),
+            (0x7A, 0x42, 0xBD),
+        ]
+        let palette = scheme == .dark ? darkPalette : lightPalette
+        let rgb = palette[abs(index) % palette.count]
+        return Color(red: rgb.0 / 255.0, green: rgb.1 / 255.0, blue: rgb.2 / 255.0)
+    }
+
     static let identity: [Color] = [
         accent,
         Color(nsColor: .systemPurple),

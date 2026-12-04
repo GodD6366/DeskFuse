@@ -112,6 +112,7 @@ HELPER_BINARIES=(
   "$CONTENTS_DIR/Helpers/DeskFuseClipboardWorker"
   "$CONTENTS_DIR/Helpers/DeskFuseHIDRecoveryHelper"
   "$CONTENTS_DIR/Helpers/DeskFuseUpdateHelper"
+  "$CONTENTS_DIR/Helpers/deskfuse"
 )
 ALL_BINARIES=("$BINARY_PATH" "${HELPER_BINARIES[@]}")
 for bin in "${ALL_BINARIES[@]}"; do

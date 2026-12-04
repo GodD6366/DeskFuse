@@ -453,7 +453,12 @@ struct WorkflowsPageView: View {
                 options: WorkflowPresentation.outputTargets,
                 selection: Binding(
                     get: { target },
-                    set: { value in Task { await model.setOutput(value) } }
+                    set: { value in
+                        Task { await model.setOutput(value) }
+                        if value == .paste {
+                            PermissionCoordinator.shared.ensurePermissions(.workflowPaste)
+                        }
+                    }
                 )
             )
             .frame(width: 330)

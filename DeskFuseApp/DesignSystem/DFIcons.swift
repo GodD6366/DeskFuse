@@ -79,6 +79,8 @@ enum DFLucideIcon: String, CaseIterable, Sendable {
     case sunMoon
     case zap
     case cable
+    case bot
+    case terminal
 }
 
 struct DFIcon: View {
@@ -331,6 +333,11 @@ private enum LucideVectorCatalog {
             SVGPathParser.append("M13 2 3 14h9l-1 8 10-12h-9l1-8Z", to: &path)
         case .cable:
             SVGPathParser.append("M17 21v-2a1 1 0 0 1-1-1v-1a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v1a1 1 0 0 1-1 1 M19 15V6.5a1 1 0 0 0-7 0v11a1 1 0 0 1-7 0V9 M21 21v-2h-4 M3 5h4V3 M7 5a1 1 0 0 1 1 1v1a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1V3", to: &path)
+        case .bot:
+            path.addRoundedRect(in: CGRect(x: 4, y: 8, width: 16, height: 12), cornerSize: CGSize(width: 2.5, height: 2.5))
+            SVGPathParser.append("M12 8V4H8 M2 14h2 M20 14h2 M9 13v2 M15 13v2", to: &path)
+        case .terminal:
+            SVGPathParser.append("M4 17l6-6-6-6 M12 19h8", to: &path)
         }
         return path
     }

@@ -67,7 +67,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var migrationController: MigrationWindowController?
     private var baseDataDirectory: URL!
     private var historyPanelController: HistoryPanelController?
-    private let fileShelf = FileShelfController()
     private var preferencesObserver: AnyCancellable?
     private let historyPanelHotKey = NativeHistoryPanelHotKey.shared
     private var runtime: AppRuntime!
@@ -77,13 +76,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var terminationInProgress = false
     private let autoMigration = AutoMigrationBannerState()
     private let legacyCleanup = LegacyCleanupModel()
+    private let permissionCoordinator = PermissionCoordinator.shared
     private var autoMigrationTask: Task<Void, Never>?
     private var autoMigrationRunning = false
     private var startupMigrationCheckInProgress = false
+    private var isHeadlessCheck = false
     private static let hideDockIconDefaultsKey = "deskfuse.hideDockIcon"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check") || CommandLine.arguments.contains("--input-delivery-check") || CommandLine.arguments.contains("--pairing-ui-check") || CommandLine.arguments.contains("--network-input-check") || CommandLine.arguments.contains("--ui-gallery") || CommandLine.arguments.contains("--ui-preview")
+        let isUIPreview = CommandLine.arguments.contains("--ui-preview")
+        selfChecking = CommandLine.arguments.contains("--self-check") || CommandLine.arguments.contains("--resource-check") || CommandLine.arguments.contains("--input-delivery-check") || CommandLine.arguments.contains("--pairing-ui-check") || CommandLine.arguments.contains("--network-input-check") || CommandLine.arguments.contains("--ui-gallery") || isUIPreview
+        isHeadlessCheck = selfChecking && !isUIPreview
         let directory: URL
         let board: NSPasteboard
         if selfChecking {
@@ -132,6 +135,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             }
         }
         WorkflowIntentBridge.shared.attach(runtime)
+        configurePermissionCoordinator()
         configureAutoMigrationBanner()
         if !selfChecking, locationFailure == nil,
            NativeAutoMigrationStore.shouldRunOnFirstLaunch(
@@ -159,6 +163,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 if CommandLine.arguments.contains("--ui-preview-panel") {
                     try? await Task.sleep(for: .milliseconds(500))
                     presentHistoryPanel()
+                }
+                if CommandLine.arguments.contains("--ui-preview-onboarding") {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    permissionCoordinator.presentOnboarding(manual: false)
                 }
             }
         } else if CommandLine.arguments.contains("--ui-gallery") { Task { await uiGallery() } }
@@ -308,7 +316,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func presentMain(_ page: NativePage? = nil) {
         guard !maintenanceActive else { return }
         if controller == nil {
-            let next = MainWindowController(runtime: runtime, autoMigration: autoMigration, legacyCleanup: legacyCleanup)
+            let next = MainWindowController(runtime: runtime, autoMigration: autoMigration, legacyCleanup: legacyCleanup,
+                                            permissionCoordinator: permissionCoordinator)
             next.state.audioComponents = audioComponents
             next.state.openMigration = { [weak self] in self?.showMigration() }
             next.didClose = { [weak self] in self?.controller = nil }
@@ -319,7 +328,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func showHistoryPanel() { presentHistoryPanel(atPointer: true, statusButton: nil) }
     @objc private func toggleFileShelf() {
         guard !maintenanceActive, !autoMigration.blocksMainInterface, let runtime else { return }
-        fileShelf.toggle(runtime: runtime)
+        runtime.fileShelf.toggle(runtime: runtime)
     }
     private func presentHistoryPanel(atPointer: Bool = true, statusButton: NSStatusBarButton? = nil) {
         guard !maintenanceActive, !autoMigration.blocksMainInterface,
@@ -387,6 +396,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         do { try await runtime.close() }
         catch { maintenanceActive = false; DFLog.error("app", "进入本地维护失败", error: error); throw error }
         teardownHistoryPanel()
+        permissionCoordinator.teardown()
         controller?.close(); controller = nil
     }
 
@@ -465,6 +475,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         controller?.window?.appearance = target
         historyPanelController?.panelWindow?.appearance = target
         HistoryPanelQuickLookBubbleController.shared.syncAppearance(target)
+        permissionCoordinator.syncAppearance(target)
     }
     private func applyDockIconPolicy(_ preferences: NativePreferences) {
         guard !selfChecking, runtime.preferencesLoaded, preferences == runtime.preferences else { return }
@@ -506,13 +517,60 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         preferencesObserver = nil
         historyPanelHotKey.unregister()
         NativeHistoryPanelHotKey.shelf.unregister()
-        fileShelf.close()
+        runtime?.fileShelf.close()
         HistoryPanelTargetTracker.shared.stop()
         if let controller = historyPanelController {
             controller.teardown()
             historyPanelController = nil
         }
     }
+    private func configurePermissionCoordinator() {
+        permissionCoordinator.isHeadlessMode = isHeadlessCheck
+        permissionCoordinator.isMainWindowVisible = { [weak self] in
+            self?.controller?.window?.isVisible == true
+        }
+        permissionCoordinator.canRelaunchApp = { [weak self] in
+            guard let self else { return false }
+            let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+            return isAppBundle && !self.maintenanceActive && !self.autoMigrationRunning
+                && !self.audioComponents.busy && self.legacyCleanup.removing == nil
+                && self.migrationController?.model.busy != true
+        }
+        permissionCoordinator.onOnboardingCompleted = { [weak self] in
+            guard let self, !self.selfChecking, self.runtime.preferencesLoaded,
+                  !self.runtime.preferences.permissionOnboardingCompleted else { return }
+            self.runtime.updatePreferences { $0.permissionOnboardingCompleted = true }
+        }
+        permissionCoordinator.onRelaunchRequested = { [weak self] in
+            self?.relaunchInstalledApplication()
+        }
+    }
+
+    private func evaluatePermissionOnboardingIfNeeded() {
+        guard !selfChecking, !maintenanceActive, runtime.isReady, runtime.preferencesLoaded else { return }
+        permissionCoordinator.evaluateOnboardingIfNeeded(
+            completed: runtime.preferences.permissionOnboardingCompleted,
+            migrationBlocking: autoMigration.blocksMainInterface,
+            hasStartupError: runtime.startupError != nil
+        )
+    }
+
+    private func relaunchInstalledApplication() {
+        let appURL = Bundle.main.bundleURL.standardizedFileURL
+        guard appURL.pathExtension.lowercased() == "app" else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, error in
+            Task { @MainActor in
+                if let error {
+                    DFLog.error("permissions", "重新打开 DeskFuse 失败", error: error)
+                } else {
+                    MainRunLoopTerminationScheduler.scheduleDefaultTerminate()
+                }
+            }
+        }
+    }
+
     private func configureAutoMigrationBanner() {
         autoMigration.retry = { [weak self] in
             self?.startAutomaticMigration(force: true)
@@ -524,6 +582,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 base: self.baseDataDirectory
             )
             self.autoMigration.phase = .idle
+            self.evaluatePermissionOnboardingIfNeeded()
         }
         autoMigration.dismiss = { [weak self] in
             self?.autoMigration.phase = .idle
@@ -560,6 +619,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 }
                 await self.backfillLegacySourceAppsIfNeeded(legacySource: legacySource)
             }
+            let readyDeadline = ContinuousClock.now + .seconds(10)
+            while (!self.runtime.isReady || !self.runtime.preferencesLoaded)
+                    && self.runtime.startupError == nil
+                    && ContinuousClock.now < readyDeadline {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            self.evaluatePermissionOnboardingIfNeeded()
         }
     }
 
@@ -717,6 +784,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
     func applicationWillTerminate(_ notification: Notification) {
         runtime?.keepAwake.select(.off)
+        permissionCoordinator.teardown()
         teardownHistoryPanel()
         DFLog.info("app", "正常退出")
         DiagnosticLog.shared.markCleanExit()

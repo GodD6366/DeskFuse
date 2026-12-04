@@ -72,6 +72,9 @@ final class NativeUpdateModel: ObservableObject {
     private var pullServes: [String: Task<Void, Never>] = [:]
     private var lastPullServe: [String: ContinuousClock.Instant] = [:]
     @Published private var pendingPulls: [String: Task<Void, Never>] = [:]
+    private var autoPushTasks: [String: Task<Void, Never>] = [:]
+    /// Guards against infinite automatic retry loops for the exact same (localRelease -> peerRelease) pair.
+    private var autoPushedPairs: [String: String] = [:]
 
     var installationBlocked: @MainActor () -> Bool = { false }
 
@@ -168,6 +171,10 @@ final class NativeUpdateModel: ObservableObject {
         return DeskFuseSupport.version
     }
 
+    func peerVersionInfo(for peerID: String) -> PeerUpdateVersion? {
+        peerVersions[peerID]
+    }
+
     func relation(for peerID: String) -> PeerVersionRelation {
         guard let offer = peerVersions[peerID] else { return .none }
         guard offer.channel == channel else { return .incompatibleChannel(offer) }
@@ -203,8 +210,38 @@ final class NativeUpdateModel: ObservableObject {
     func stop() {
         startupCheckTask?.cancel()
         startupCheckTask = nil
+        for task in autoPushTasks.values { task.cancel() }
+        autoPushTasks.removeAll()
         for peerID in Array(pushes.keys) { cancelPush(peerID: peerID) }
         cancelActiveUpdate()
+    }
+
+    func automaticPeerUpdateChanged(enabled: Bool) {
+        if !enabled {
+            for task in autoPushTasks.values { task.cancel() }
+            autoPushTasks.removeAll()
+            return
+        }
+        autoPushedPairs.removeAll()
+        for peerID in Array(peerVersions.keys) {
+            scheduleAutomaticPeerPushIfEligible(peerID: peerID, delay: .milliseconds(300))
+        }
+    }
+
+    @discardableResult
+    func pushToAllOlderPeers() -> [String] {
+        guard channel.allowsPeerSharing, currentRelease != nil else { return [] }
+        var startedNames: [String] = []
+        for peerID in peerVersions.keys.sorted() {
+            guard case .localNewer = relation(for: peerID),
+                  pushes[peerID] == nil,
+                  let session = runtime?.peerSession(forFingerprint: peerID),
+                  session.updatesAvailable else { continue }
+            autoPushTasks.removeValue(forKey: peerID)?.cancel()
+            pushToPeer(peerID: peerID, session: session)
+            startedNames.append(session.peer.name)
+        }
+        return startedNames
     }
 
     func dismissRecoveryError() { recoveryError = nil }
@@ -392,16 +429,54 @@ final class NativeUpdateModel: ObservableObject {
 
     func registerPeerVersion(_ info: PeerUpdateVersion, peerID: String) {
         peerVersions[peerID] = info
-        guard let push = pushes[peerID], push.phase == .awaitingRestart || push.phase == .awaitingAck || push.phase == .downloading,
-              info.channel == channel, info.architecture == architecture,
-              info.release.supersedes(push.release) else { return }
-        finishPush(peerID: peerID, message: "对方已更新到 \(info.release.displayLabel)")
+        if let push = pushes[peerID], push.phase == .awaitingRestart || push.phase == .awaitingAck || push.phase == .downloading,
+           info.channel == channel, info.architecture == architecture,
+           info.release.supersedes(push.release) {
+            autoPushedPairs.removeValue(forKey: peerID)
+            finishPush(peerID: peerID, message: "对方已更新到 \(info.release.displayLabel)")
+            return
+        }
+        scheduleAutomaticPeerPushIfEligible(peerID: peerID)
+    }
+
+    private func scheduleAutomaticPeerPushIfEligible(peerID: String, delay: Duration = .seconds(2)) {
+        guard runtime?.preferences.automaticPeerUpdate == true,
+              channel.allowsPeerSharing,
+              let currentRelease,
+              !isBusy,
+              pushes[peerID] == nil,
+              autoPushTasks[peerID] == nil,
+              case .localNewer(let peerInfo) = relation(for: peerID),
+              let session = runtime?.peerSession(forFingerprint: peerID),
+              session.updatesAvailable else {
+            return
+        }
+        let pairKey = "\(currentRelease.releaseID)->\(peerInfo.release.releaseID)"
+        guard autoPushedPairs[peerID] != pairKey else { return }
+        autoPushTasks[peerID] = Task { [weak self] in
+            defer { self?.autoPushTasks.removeValue(forKey: peerID) }
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self,
+                  self.runtime?.preferences.automaticPeerUpdate == true,
+                  !self.isBusy,
+                  self.pushes[peerID] == nil,
+                  case .localNewer(let latestPeerInfo) = self.relation(for: peerID),
+                  let current = self.currentRelease,
+                  let liveSession = self.runtime?.peerSession(forFingerprint: peerID),
+                  liveSession.updatesAvailable else { return }
+            let livePairKey = "\(current.releaseID)->\(latestPeerInfo.release.releaseID)"
+            guard self.autoPushedPairs[peerID] != livePairKey else { return }
+            self.autoPushedPairs[peerID] = livePairKey
+            DFLog.info("update", "自动推送更新到较旧对端「\(liveSession.peer.name)」：\(latestPeerInfo.release.displayLabel) -> \(current.displayLabel)")
+            self.pushToPeer(peerID: peerID, session: liveSession)
+        }
     }
 
     func removePeer(peerID: String) {
         peerStates.removeValue(forKey: peerID)
         peerVersions.removeValue(forKey: peerID)
         pendingPulls.removeValue(forKey: peerID)?.cancel()
+        autoPushTasks.removeValue(forKey: peerID)?.cancel()
         endPullServe(peerID)
         if let push = pushes[peerID], push.phase != .awaitingRestart {
             finishPush(peerID: peerID, message: "连接中断，请重试")

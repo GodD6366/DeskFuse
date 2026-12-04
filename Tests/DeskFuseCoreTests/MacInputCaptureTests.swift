@@ -6,6 +6,24 @@ import Testing
 
 @Suite("Capture callback gate without global input access")
 struct MacInputCaptureTests {
+    @Test(arguments: [false, true], [false, true])
+    func remoteCaptureRequiresBackgroundCursorAndSuccessfulHide(backgroundAllowed: Bool, hideSucceeded: Bool) {
+        var calls: [String] = []
+        let acquire = {
+            try MacBackgroundCursor.hideForCapture(enableBackground: {
+                calls.append("background"); return backgroundAllowed
+            }, hide: {
+                calls.append("hide"); return hideSucceeded
+            })
+        }
+        if backgroundAllowed && hideSucceeded {
+            #expect(throws: Never.self) { try acquire() }
+        } else {
+            #expect(throws: MacCaptureError.cursorUnavailable) { try acquire() }
+        }
+        #expect(calls == (backgroundAllowed ? ["background", "hide"] : ["background"]))
+    }
+
     @Test func leaseClockSharesTheUptimeEpochUsedByTapsAndTransports() {
         // Leases, the tap thread and transports must compare one epoch; a process-relative clock expired every capture.
         let uptime = DispatchTime.now().uptimeNanoseconds / 1_000_000
