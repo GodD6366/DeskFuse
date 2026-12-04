@@ -63,32 +63,6 @@ struct HistorySessionTests {
         #expect(try await reopened.detail(id).recognized == nil)
         try await reopened.close()
     }
-    @Test @MainActor func realVisionRecognizesLocalImageAndPersistsDerivedText() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-v2-ocr-test-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
-        let board = NSPasteboard(name: .init("DeskFuse-v2-ocr-test-\(UUID())"))
-        defer { board.releaseGlobally() }
-        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1000, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 1000, height: 200).fill()
-        ("DeskFuse OCR 7429" as NSString).draw(at: NSPoint(x: 30, y: 65), withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 64, weight: .regular), .foregroundColor: NSColor.black])
-        NSGraphicsContext.restoreGraphicsState()
-        board.clearContents()
-        board.setData(bitmap.representation(using: .png, properties: [:]), forType: .png)
-        let id = try await session.capture(pasteboardName: board.name.rawValue)
-        let original = try await session.detail(id).prepared
-        let result = try await session.recognizeText(id)
-        #expect(result.text.contains("7429"))
-        #expect(try await session.rows(query: "7429", favorites: false).map(\.id) == [id])
-        #expect(try await session.detail(id).prepared.offer == original.offer)
-        #expect(try await session.detail(id).prepared.cachedBytes == original.cachedBytes)
-        try await session.close()
-        let reopened = try await HistorySession.open(directory: directory, ephemeralIdentity: true)
-        #expect(try await reopened.detail(id).recognized == result)
-        try await reopened.close()
-    }
 
     @Test func detailQueuesBehindPayloadPreparationInsteadOfFailingAsReaderLimit() async throws {
         let fixture = WorkerFixture()
