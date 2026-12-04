@@ -53,6 +53,28 @@ public final class NativeMainNode {
     /// Independent bounded file streams on the authenticated main. A stream
     /// failure is delivered here and never closes Control/Input by itself.
     public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
+    public var onViewReady: @MainActor () -> Void = {}
+    public var onViewReadable: @MainActor () throws -> Void = {}
+    public var onViewClosed: @MainActor () -> Void = {}
+    public var supportsRemoteView: Bool { isActive && socket?.supportsRemoteView == true }
+    public var isViewOpen: Bool { isActive && socket?.isViewOpen == true }
+    public func prepareView() throws {
+        guard supportsRemoteView, let socket else { throw ControlProtocolError.unsupportedCapability }
+        if socket.isMainInitiator {
+            if !socket.isViewOpen { try socket.openView() }
+            else { onViewReady() }
+        } else if socket.viewID != nil {
+            onViewReady()
+            try onViewReadable()
+        }
+    }
+    public func readView() throws -> Data {
+        guard isActive, let socket else { throw ControlProtocolError.notReady }; return try socket.readView()
+    }
+    public func writeView(_ bytes: Data) throws {
+        guard isActive, let socket else { throw ControlProtocolError.notReady }; try socket.writeView(bytes)
+    }
+    public func closeView() { socket?.closeView() }
     public var onAudioControl: @MainActor (AudioControlMessage) -> Void = { _ in }
     public var onAudioPacket: @MainActor (Data, UInt64) -> Void = { _, _ in }
     public var onAudioMediaClosed: @MainActor (AudioClosureReason) -> Void = { _ in }
@@ -449,6 +471,16 @@ public final class NativeMainNode {
     }
     private func attach(_ peer: NativeControlPeer) {
         socket = peer
+        peer.onViewReady = { [weak self, weak peer] in
+            guard let self, self.socket === peer, self.isActive else { return }
+            self.onViewReady()
+        }
+        peer.onViewReadable = { [weak self, weak peer] in
+            guard let self, self.socket === peer, self.isActive else { return }; try self.onViewReadable()
+        }
+        peer.onViewClosed = { [weak self, weak peer] in
+            guard let self, self.socket === peer else { return }; self.onViewClosed()
+        }
         pendingDataStreamEvents.removeAll()
         peer.onActive = { [weak self, weak peer] in
             guard let self, !self.isStopped, self.socket === peer else { return }

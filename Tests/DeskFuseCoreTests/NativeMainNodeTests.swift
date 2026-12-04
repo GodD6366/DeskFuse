@@ -15,10 +15,10 @@ private struct MainNodeFixture {
         var store = try PeerTrustStore(directory: firstSide ? firstDirectory : secondDirectory)
         try store.trust(TrustedPeer(deviceID: peer ?? (firstSide ? second.deviceID : first.deviceID), pairingContextID: Data(repeating: context, count: 32), trustedAt: Date()))
     }
-    func pair(options: ControlSessionOptions = .init(capabilities: [.heartbeat])) async throws -> (NativeMainNode, NativeMainNode) {
+    func pair(options: ControlSessionOptions = .init(capabilities: [.heartbeat]), transport: NativeTransport = .tcp) async throws -> (NativeMainNode, NativeMainNode) {
         try trust(); try trust(firstSide: false)
-        let client = try await NativeMainNode.open(identity: first, peer: second.deviceID, directory: firstDirectory, options: options)
-        let server = try await NativeMainNode.open(identity: second, peer: first.deviceID, directory: secondDirectory, options: options)
+        let client = try await NativeMainNode.open(identity: first, peer: second.deviceID, directory: firstDirectory, options: options, transport: transport)
+        let server = try await NativeMainNode.open(identity: second, peer: first.deviceID, directory: secondDirectory, options: options, transport: transport)
         let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
         try client.connect(host: .ipv4(.loopback), port: port)
         try await wait { client.isActive && server.isActive }
@@ -35,6 +35,104 @@ private struct MainNodeFixture {
 @Suite("Trusted main owner and revocation")
 @MainActor
 struct NativeMainNodeTests {
+    @Test(arguments: [NativeTransport.quic, .tcp]) func remoteViewUsesIsolatedBoundStream(transport: NativeTransport) async throws {
+        let fixture = try MainNodeFixture(); defer { fixture.remove() }
+        let (client, server) = try await fixture.pair(options: .init(capabilities: [.heartbeat, .remoteView]), transport: transport)
+        defer { client.close(); server.close() }
+        let request = UUID(), target = RemoteViewTarget(id: UUID(), title: "测试窗口")
+        var serverDecoder = RemoteViewDecoder(), clientDecoder = RemoteViewDecoder()
+        var received: [RemoteViewTarget] = [], closed = false
+        server.onViewReadable = {
+            for packet in try serverDecoder.append(server.readView()) {
+                if case let .list(id, .application) = packet, id == request {
+                    try server.writeView(RemoteViewPacket.targets(id, [target]).framed())
+                }
+            }
+        }
+        client.onViewReadable = {
+            for packet in try clientDecoder.append(client.readView()) {
+                if case let .targets(id, targets) = packet, id == request { received = targets }
+            }
+        }
+        client.onViewClosed = { closed = true }
+        try server.prepareView(); try client.prepareView()
+        let frame = try RemoteViewPacket.list(request, .application).framed()
+        try client.writeView(Data(frame.prefix(2))); try client.writeView(Data(frame.dropFirst(2)))
+        try await fixture.wait { !received.isEmpty }; #expect(received == [target])
+        try client.writeView(Data(repeating: 255, count: 4))
+        try await fixture.wait { closed }; #expect(client.isActive && server.isActive)
+    }
+    @Test(arguments: [NativeTransport.quic, .tcp]) func remoteViewSupportsResponderInitiatedLargeFramesAndReopen(transport: NativeTransport) async throws {
+        let fixture = try MainNodeFixture(); defer { fixture.remove() }
+        let (client, server) = try await fixture.pair(options: .init(capabilities: [.heartbeat, .remoteView]), transport: transport)
+        defer { client.close(); server.close() }
+        let request = UUID(), target = RemoteViewTarget(id: UUID(), title: "桌面 1")
+        let payload = Data((0..<(180 * 1024)).map { UInt8($0 & 0xff) })
+        var serverDecoder = RemoteViewDecoder(), clientDecoder = RemoteViewDecoder()
+        var serverReadyCount = 0, clientClosed = false, serverClosed = false
+        var receivedTarget: UUID?, receivedBytes: Data?
+        var recovered = false
+
+        server.onViewReady = { serverReadyCount += 1 }
+        server.onViewClosed = { serverClosed = true; serverDecoder = RemoteViewDecoder() }
+        client.onViewClosed = { clientClosed = true; clientDecoder = RemoteViewDecoder() }
+        client.onViewReadable = {
+            while true {
+                let chunk = try client.readView(); if chunk.isEmpty { break }
+                for packet in try clientDecoder.append(chunk) {
+                    switch packet {
+                    case let .frame(id, targetID) where id == request:
+                        let framed = try RemoteViewPacket.image(id, targetID, payload).framed()
+                        var offset = 0
+                        while offset < framed.count {
+                            let end = min(offset + TCPFrame.maximumPayload, framed.count)
+                            try client.writeView(framed.subdata(in: offset..<end))
+                            offset = end
+                        }
+                    case let .list(id, .desktop):
+                        try client.writeView(RemoteViewPacket.targets(id, [target]).framed())
+                    default: break
+                    }
+                }
+            }
+        }
+        server.onViewReadable = {
+            while true {
+                let chunk = try server.readView(); if chunk.isEmpty { break }
+                for packet in try serverDecoder.append(chunk) {
+                    switch packet {
+                    case let .image(id, targetID, bytes) where id == request:
+                        receivedTarget = targetID; receivedBytes = bytes
+                    case let .targets(_, items) where items == [target]:
+                        recovered = true
+                    default: break
+                    }
+                }
+            }
+        }
+
+        try server.prepareView()
+        #expect(!server.isViewOpen)
+        try client.prepareView()
+        try await fixture.wait { serverReadyCount == 1 && server.isViewOpen }
+
+        try server.writeView(RemoteViewPacket.frame(request, target.id).framed())
+        try await fixture.wait { receivedBytes != nil }
+        #expect(receivedTarget == target.id)
+        #expect(receivedBytes == payload)
+
+        // Malformed payload closes only the view stream; main remains active and stream can reopen.
+        try server.writeView(Data(repeating: 255, count: 4))
+        try await fixture.wait { clientClosed && serverClosed }
+        #expect(client.isActive && server.isActive)
+        #expect(!client.isViewOpen && !server.isViewOpen)
+
+        try client.prepareView()
+        try await fixture.wait { serverReadyCount == 2 && server.isViewOpen }
+        try server.writeView(RemoteViewPacket.list(UUID(), .desktop).framed())
+        try await fixture.wait { recovered }
+        #expect(client.isActive && server.isActive)
+    }
     @Test func savedTrustDoesNotMeanActiveAndDefaultOwnerDoesNotGrantBusinessProbe() async throws {
         let fixture = try MainNodeFixture()
         defer { fixture.remove() }
@@ -45,6 +143,8 @@ struct NativeMainNodeTests {
         prepared.close()
         let (client, server) = try await fixture.pair()
         defer { client.close(); server.close() }
+        #expect(!client.supportsRemoteView)
+        #expect(throws: ControlProtocolError.unsupportedCapability) { try client.prepareView() }
         #expect(client.snapshot.binding != nil && client.snapshot.binding == server.snapshot.binding)
         await #expect(throws: ControlProtocolError.unsupportedCapability) { try await client.sendDeliveryProbe(Data([1])) }
         #expect(client.isActive && server.isActive)
