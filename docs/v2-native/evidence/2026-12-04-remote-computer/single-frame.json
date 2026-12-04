@@ -1,0 +1,24 @@
+{
+  "scope": "local single-frame hardware H.264 encode/decode on two separate Macs; no network video or input delivery",
+  "build": "arm64 debug, same binary on both devices",
+  "binarySHA256": "19e3684f7c8c97f4a996b42f4a7934c52157aff415294709657f5ff055aae60e",
+  "local": {
+    "macOS": "27.3",
+    "synthetic1280x720": { "firstAttempt": "timedOut (3s codec deadline; exact stage unknown)", "subsequentColdCodecMs": [629.51, 353.94, 329.94], "encodedBytes": 1942 },
+    "mainDisplay": { "decodedSize": [1920, 1080], "encodedBytes": 41662, "coldCodecMs": 507.58 }
+  },
+  "peer": {
+    "macOS": "27.2.1",
+    "synthetic1280x720": { "coldCodecMs": [788.94, 859.30], "encodedBytes": 1942 },
+    "mainDisplay": "not captured: SSH probe lacked screen recording permission; exited 1"
+  },
+  "stageInstrumentedBuild": {
+    "binarySHA256": "3367f5d94cdd335f9be7291101dbfdd6cc9bdf24bc458cf573b23d28bb3454c4",
+    "localTargetedTest": { "stage": "encode session creation", "stageMs": 3005, "totalMs": 3005, "outcome": "timed out before first submission; reason inside VideoToolbox not determined" },
+    "localFullCheck": { "stage": "encode session creation", "stageMs": 3004, "totalMs": 3005, "outcome": "the hardware round-trip test was the only failure" },
+    "isolatedProfiledTest": { "elapsedSeconds": 1.941, "outcome": "passed; did not capture the timeout" },
+    "localCLI": { "synthetic1280x720Ms": 608.67, "mainDisplay1920x1080Ms": 266.87 },
+    "peerCLI": { "synthetic1280x720Ms": 652.82, "mainDisplay": "screenRecordingUnavailable", "mainDisplayExit": 1 }
+  },
+  "notMeasured": ["network and viewer latency", "steady-state frame rate", "Metal presentation", "input delivery and release", "minimum supported macOS"]
+}
