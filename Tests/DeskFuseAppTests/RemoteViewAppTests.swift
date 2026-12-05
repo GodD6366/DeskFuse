@@ -1,55 +1,46 @@
-import CoreGraphics
-import ImageIO
+import DeskFuseCore
+import Foundation
 import Testing
 @testable import DeskFuseApp
 
 struct RemoteViewAppTests {
-    @Test func sidebarPagesIncludeRemoteDesktopAndRemoteApplications() {
-        #expect(NativePage.extended.contains(.remoteDesktop))
-        #expect(NativePage.extended.contains(.remoteApplications))
-        #expect(NativePage.remoteDesktop.title == "远程桌面")
-        #expect(NativePage.remoteApplications.title == "远程应用")
-        #expect(NativePage.remoteDesktop.needsDevices)
-        #expect(NativePage.remoteApplications.needsDevices)
+    @Test func sidebarPagesIncludeUnifiedRemoteControlAndMigrateLegacyKeys() {
+        #expect(NativePage.primary == [.clipboard, .input, .remoteControl, .files])
+        #expect(NativePage.extended == [.mouse, .microphone, .workflows, .ai])
+        #expect(NativePage.remoteControl.title == "远程控制")
+        #expect(NativePage.remoteControl.needsDevices)
+        #expect(NativePage.fromStoredRawValue("remoteDesktop") == .remoteControl)
+        #expect(NativePage.fromStoredRawValue("remoteApplications") == .remoteControl)
+        #expect(NativePage.fromStoredRawValue("remoteControl") == .remoteControl)
+        #expect(NativePage.mouse.title == "鼠标")
+        #expect(!NativePage.mouse.isBeta)
+        #expect(!NativeFeature.mouse.isBeta)
+        #expect(NativeFeature.mouse.title == "鼠标")
     }
 
-    @Test func adaptiveJPEGEncodingKeepsHighEntropyFrameUnderWireLimit() throws {
-        let width = 1440
-        let height = 900
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        var state: UInt64 = 0x9E3779B97F4A7C15
-        for index in stride(from: 0, to: pixels.count, by: 4) {
-            state = state &* 6364136223846793005 &+ 1442695040888963407
-            pixels[index] = UInt8((state >> 24) & 0xFF)
-            pixels[index + 1] = UInt8((state >> 32) & 0xFF)
-            pixels[index + 2] = UInt8((state >> 40) & 0xFF)
-            pixels[index + 3] = 255
-        }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let image = try #require(
-            pixels.withUnsafeMutableBytes { raw -> CGImage? in
-                guard let ctx = CGContext(
-                    data: raw.baseAddress,
-                    width: width,
-                    height: height,
-                    bitsPerComponent: 8,
-                    bytesPerRow: width * 4,
-                    space: colorSpace,
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) else { return nil }
-                return ctx.makeImage()
-            }
+    @Test func remoteAppKeyNormalizesBundleIdentifierAndQualityPresetsAreOrdered() {
+        let appA = RemoteAppInfo(
+            id: UUID(),
+            name: "WeChat",
+            bundleIdentifier: "com.Tencent.xinWeChat",
+            processID: 100,
+            category: "public.app-category.social-networking",
+            windowCount: 1,
+            iconPNG: nil
         )
-
-        let encoded = try #require(RemoteViewCapture.encodeJPEG(image, maxBytes: 720_000))
-        #expect(encoded.count <= 720_000)
-
-        let source = try #require(CGImageSourceCreateWithData(encoded as CFData, nil))
-        #expect(CGImageSourceGetCount(source) == 1)
-        let props = try #require(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
-        let decodedWidth = try #require(props[kCGImagePropertyPixelWidth as String] as? Int)
-        let decodedHeight = try #require(props[kCGImagePropertyPixelHeight as String] as? Int)
-        #expect((1...1440).contains(decodedWidth))
-        #expect((1...1440).contains(decodedHeight))
+        let appB = RemoteAppInfo(
+            id: UUID(),
+            name: "微信",
+            bundleIdentifier: "com.tencent.xinwechat",
+            processID: 100,
+            category: nil,
+            windowCount: 2,
+            iconPNG: nil
+        )
+        #expect(appA.appKey == appB.appKey)
+        #expect(RemoteQualityPreset.ultra.maxLongEdge > RemoteQualityPreset.balanced.maxLongEdge)
+        #expect(RemoteQualityPreset.balanced.maxLongEdge > RemoteQualityPreset.smooth.maxLongEdge)
+        #expect(RemoteQualityPreset.ultra.targetFPS == 60)
+        #expect(RemoteQualityPreset.smooth.targetFPS == 30)
     }
 }

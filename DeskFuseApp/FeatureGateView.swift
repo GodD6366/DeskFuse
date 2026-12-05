@@ -10,7 +10,7 @@ extension NativeFeature {
         case .input: "键鼠共享"
         case .files: "局域网传输"
         case .microphone: "麦克风共享"
-        case .mouse: "鼠标按键"
+        case .mouse: "鼠标"
         case .workflows: "工作流"
         }
     }
@@ -26,7 +26,7 @@ extension NativeFeature {
         }
     }
 
-    var isBeta: Bool { self == .mouse }
+    var isBeta: Bool { false }
 
     var summary: String {
         switch self {

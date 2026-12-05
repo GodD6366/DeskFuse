@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum DeviceLinkMedium: Equatable, Sendable {
+enum DeviceLinkMedium: Hashable, Sendable {
     case thunderbolt
     case wired
     case wifi
@@ -43,7 +43,7 @@ enum DeviceLinkMedium: Equatable, Sendable {
     var tint: Color {
         switch self {
         case .thunderbolt: DFPalette.warning
-        case .wired: DFPalette.success
+        case .wired: DFPalette.linkWired
         case .wifi: DFPalette.accent
         case .offline: Color.secondary
         }
@@ -68,8 +68,8 @@ struct DeviceLinkSegment: Identifiable, Equatable, Sendable {
     var badgeT: CGFloat = 0.5
     /// Additional offset from the curve point so the badge floats with breathing room.
     var badgeOffset: CGSize = .zero
-    /// De-emphasized when another device is focused in the topology.
-    var dimmed: Bool = false
+    /// Selected device: thicker link with a soft glow.
+    var highlighted: Bool = false
 }
 
 struct DeviceLinkCanvasView: View {
@@ -88,9 +88,7 @@ struct DeviceLinkCanvasView: View {
             ZStack(alignment: .topLeading) {
                 Canvas { context, _ in
                     for segment in segments {
-                        var layer = context
-                        layer.opacity = segment.dimmed ? 0.48 : 1
-                        draw(segment: segment, phase: phase, in: &layer)
+                        draw(segment: segment, phase: phase, in: &context)
                     }
                 }
                 .allowsHitTesting(false)
@@ -107,11 +105,9 @@ struct DeviceLinkCanvasView: View {
                                 text: badge,
                                 icon: segment.medium.icon,
                                 tint: segment.medium.tint,
-                                active: segment.medium.isActive,
-                                emphasized: !segment.dimmed
+                                active: segment.medium.isActive
                             )
                             .position(position)
-                            .opacity(segment.dimmed ? 0.45 : 1)
                             .allowsHitTesting(false)
                         }
                     }
@@ -183,11 +179,17 @@ struct DeviceLinkCanvasView: View {
 
     private func draw(segment: DeviceLinkSegment, phase: TimeInterval, in context: inout GraphicsContext) {
         let linkPath = path(for: segment)
+        // 离线链路没有介质色，选中时只靠节点光圈表达，不再加粗。
+        let emphasized = segment.highlighted && segment.medium.isActive
+        let weight: CGFloat = emphasized ? 1.6 : 1
+        if emphasized {
+            context.stroke(linkPath, with: .color(segment.medium.tint.opacity(0.24)), style: StrokeStyle(lineWidth: 11, lineCap: .round))
+        }
         switch segment.medium {
         case .thunderbolt:
             let sheath = DFPalette.warning.opacity(scheme == .dark ? 0.24 : 0.16)
-            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 6.0, lineCap: .round))
-            context.stroke(linkPath, with: .color(DFPalette.warning.opacity(scheme == .dark ? 0.88 : 0.82)), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
+            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 6.0 * weight, lineCap: .round))
+            context.stroke(linkPath, with: .color(DFPalette.warning.opacity(scheme == .dark ? 0.88 : 0.82)), style: StrokeStyle(lineWidth: 2.0 * weight, lineCap: .round))
             drawTerminalNode(at: segment.from, tint: DFPalette.warning, in: &context)
             drawTerminalNode(at: segment.to, tint: DFPalette.warning, in: &context)
             if !reduceMotion {
@@ -195,23 +197,23 @@ struct DeviceLinkCanvasView: View {
                 drawPulse(along: segment, t: progress, tint: DFPalette.warning, in: &context)
             }
         case .wired:
-            let sheath = DFPalette.success.opacity(scheme == .dark ? 0.22 : 0.14)
-            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 5.2, lineCap: .round))
-            context.stroke(linkPath, with: .color(DFPalette.success.opacity(scheme == .dark ? 0.84 : 0.78)), style: StrokeStyle(lineWidth: 1.85, lineCap: .round))
-            drawTerminalNode(at: segment.from, tint: DFPalette.success, in: &context)
-            drawTerminalNode(at: segment.to, tint: DFPalette.success, in: &context)
+            let sheath = DFPalette.linkWired.opacity(scheme == .dark ? 0.22 : 0.14)
+            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 5.2 * weight, lineCap: .round))
+            context.stroke(linkPath, with: .color(DFPalette.linkWired.opacity(scheme == .dark ? 0.84 : 0.78)), style: StrokeStyle(lineWidth: 1.85 * weight, lineCap: .round))
+            drawTerminalNode(at: segment.from, tint: DFPalette.linkWired, in: &context)
+            drawTerminalNode(at: segment.to, tint: DFPalette.linkWired, in: &context)
             if !reduceMotion {
                 let progress = CGFloat((phase * 0.44).truncatingRemainder(dividingBy: 1.0))
-                drawPulse(along: segment, t: progress, tint: DFPalette.success, in: &context)
+                drawPulse(along: segment, t: progress, tint: DFPalette.linkWired, in: &context)
             }
         case .wifi:
             let dashPhase = reduceMotion ? 0 : CGFloat(-phase * 20)
             let sheath = DFPalette.accent.opacity(scheme == .dark ? 0.16 : 0.10)
-            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 4.4, lineCap: .round))
+            context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 4.4 * weight, lineCap: .round))
             context.stroke(
                 linkPath,
                 with: .color(DFPalette.accent.opacity(0.68)),
-                style: StrokeStyle(lineWidth: 1.9, lineCap: .round, dash: [5, 6], dashPhase: dashPhase)
+                style: StrokeStyle(lineWidth: 1.9 * weight, lineCap: .round, dash: [5, 6], dashPhase: dashPhase)
             )
             drawTerminalNode(at: segment.from, tint: DFPalette.accent, in: &context)
             drawTerminalNode(at: segment.to, tint: DFPalette.accent, in: &context)
@@ -269,32 +271,38 @@ struct DeviceLinkCanvasView: View {
 
 struct DeviceLinkBadge: View {
     let text: String
-    let icon: DFLucideIcon
+    var icon: DFLucideIcon? = nil
     let tint: Color
     var active: Bool = true
     var emphasized: Bool = true
+    /// Selected link: label takes the medium color.
+    var highlighted: Bool = false
+    /// Fill that masks the link underneath; defaults to the floating surface.
+    var backdrop: Color? = nil
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: 4) {
-            DFIcon(icon, size: 11, lineWidth: 1.9)
-                .foregroundStyle(active ? tint : DFPalette.secondaryText(scheme))
+            if let icon {
+                DFIcon(icon, size: 11, lineWidth: 1.9)
+                    .foregroundStyle(active ? tint : DFPalette.secondaryText(scheme))
+            }
             Text(text)
                 .font(DFType.tiny.weight(.semibold))
                 .monospacedDigit()
-                .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+                .foregroundStyle(highlighted ? tint : (active ? Color.primary : DFPalette.secondaryText(scheme)))
                 .lineLimit(1)
         }
         .padding(.horizontal, DFSpace.s + 1)
         .padding(.vertical, 3.5)
         .background(
-            emphasized ? DFPalette.glassSelectedBlockFill(scheme) : DFPalette.glassFloatingSurface(scheme),
+            backdrop ?? (emphasized ? DFPalette.glassSelectedBlockFill(scheme) : DFPalette.glassFloatingSurface(scheme)),
             in: Capsule()
         )
         .overlay {
             Capsule()
                 .strokeBorder(
-                    active ? tint.opacity(scheme == .dark ? 0.42 : 0.34) : DFPalette.glassBlockBorder(scheme),
+                    highlighted ? tint.opacity(scheme == .dark ? 0.62 : 0.5) : (active ? tint.opacity(scheme == .dark ? 0.42 : 0.34) : DFPalette.glassBlockBorder(scheme)),
                     lineWidth: 0.75
                 )
         }

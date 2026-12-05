@@ -203,7 +203,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var mainReadyAt: UInt64?
     private var mainPreparing: Task<NativeMainNode, any Error>?
     private var main: NativeMainNode?
-    @Published private(set) var remoteView: RemoteViewSession?
+    @Published private(set) var remoteComputer: RemoteComputerSession?
     private var mainGeneration = 0
     private var stopping = false
     private func notifyCoordinator() {
@@ -428,8 +428,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.coordinator?.remoteTopologyChanged(self)
                     self.attachRouteProbing(to: opened)
                     if opened.supportsRemoteView {
-                        self.remoteView = RemoteViewSession(main: opened)
-                        do { try opened.prepareView() } catch { self.remoteView?.disconnect(); self.remoteView = nil }
+                        self.remoteComputer = RemoteComputerSession(peerID: self.peer.deviceID, peerName: self.peer.name, main: opened)
+                        do { try opened.prepareView() } catch { self.remoteComputer?.disconnect(); self.remoteComputer = nil }
                     }
                     self.confirmAutoUpgradeLanding()
                     self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
@@ -791,8 +791,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             guard !Task.isCancelled, self.mainActive else { return }
             self.probedRoutes = results.sorted {
-                ($0.reachable ? 0 : 1, $0.rttMilliseconds ?? UInt64.max, $0.rank, $0.interfaceName)
-                < ($1.reachable ? 0 : 1, $1.rttMilliseconds ?? UInt64.max, $1.rank, $1.interfaceName)
+                ($0.reachable ? 0 : 1, $0.rank, $0.rttMilliseconds ?? UInt64.max, $0.interfaceName)
+                < ($1.reachable ? 0 : 1, $1.rank, $1.rttMilliseconds ?? UInt64.max, $1.interfaceName)
             }
             DFLog.info("peer", "\(self.logTag) route probe active=\(self.activeInterfaceNames.first ?? "none") "
                 + self.probedRoutes.map { "\($0.interfaceName)=\($0.rttMilliseconds.map { "\($0)ms" } ?? "unreachable")" }.joined(separator: " "))
@@ -2324,7 +2324,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopBusinessOwners() {
-        remoteView?.disconnect(); remoteView = nil
+        RemoteWindowManager.shared.closeWindows(for: id)
+        remoteComputer?.disconnect(); remoteComputer = nil
         routeReevaluationTask?.cancel(); routeReevaluationTask = nil
         routeProbeTask?.cancel(); routeProbeTask = nil
         routeProbeServer?.stop(); routeProbeServer = nil

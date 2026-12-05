@@ -12,11 +12,8 @@ struct DevicesPageView: View {
     @State private var forgetting: TrustedPeer?
     @State private var hoveredDeviceID: String?
     @State private var topologyPage = 0
-    @Namespace private var deviceListNS
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let topologyPageSize = DevicesTopologyPlanner.pageSize
 
     let openRemote: ((NativePage) -> Void)?
 
@@ -26,18 +23,34 @@ struct DevicesPageView: View {
         self._selection = selection
     }
 
+    private var onlineCount: Int {
+        model.peers.filter { model.session(for: $0)?.mainActive == true }.count
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            deviceSwitcherBar
-            if !model.nearbyAddableDevices.isEmpty {
-                nearbyBanner
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+        ScrollView {
+            VStack(alignment: .leading, spacing: DFSpace.m) {
+                if !model.nearbyAddableDevices.isEmpty {
+                    nearbyBanner
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
+                networkWell
+                    .frame(minHeight: networkWellMinHeight)
+                selectionStrip
+                    .fixedSize(horizontal: false, vertical: true)
+                    .id(selection)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
             }
-            detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, DFMetrics.pageInset)
+            .padding(.top, DFSpace.m)
+            .padding(.bottom, DFMetrics.pageBottomInset)
+            .containerRelativeFrame(.vertical, alignment: .top)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: selection)
         }
-        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: model.nearbyAddableDevices.count)
+        .scrollBounceBehavior(.basedOnSize)
         .background(Color.clear)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: model.nearbyAddableDevices.count)
         .onChange(of: selection) { _, newValue in
             syncTopologyPage(for: newValue)
         }
@@ -68,154 +81,6 @@ struct DevicesPageView: View {
         } message: {
             Text("本机将移除信任记录，并关闭当前会话。对端的记录需要在对端单独解除；之后重新配对即可恢复。")
         }
-    }
-
-    // MARK: - 顶部设备切换栏
-
-    private var deviceSwitcherBar: some View {
-        HStack(spacing: DFSpace.s) {
-            ScrollViewReader { proxy in
-                ScrollView(.horizontal) {
-                    DFGlassCapsuleTrack(padding: 3, luminous: true) {
-                        HStack(spacing: 2) {
-                            switcherPill(
-                                id: localSelectionID,
-                                title: DevicesModel.localDeviceName(),
-                                modelIdentifier: DeviceProductIconResolver.localModelIdentifier,
-                                dotColor: model.identityReady ? DFPalette.success : DFPalette.warning,
-                                reconnecting: false
-                            ) {
-                                selection = localSelectionID
-                            }
-                            .id(localSelectionID)
-
-                            ForEach(orderedTopologyPeers, id: \.deviceID.fingerprint) { peer in
-                                let session = model.session(for: peer)
-                                let active = session?.mainActive == true
-                                switcherPill(
-                                    id: peer.deviceID.fingerprint,
-                                    title: peer.name,
-                                    modelIdentifier: nil,
-                                    dotColor: active ? DFPalette.success : DFPalette.tertiaryText(scheme),
-                                    reconnecting: session?.reconnecting == true
-                                ) {
-                                    selection = peer.deviceID.fingerprint
-                                    if session == nil { _ = model.createSession(peer) }
-                                }
-                                .id(peer.deviceID.fingerprint)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 4)
-                }
-                .scrollIndicators(.never)
-                .mask {
-                    if orderedTopologyPeers.count > 3 {
-                        HStack(spacing: 0) {
-                            Rectangle()
-                            LinearGradient(
-                                colors: [Color.black, Color.black.opacity(0)],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .frame(width: 22)
-                        }
-                    } else {
-                        Rectangle()
-                    }
-                }
-                .onChange(of: selection) { _, target in
-                    withMotion(DFMotion.snappy) {
-                        proxy.scrollTo(target, anchor: .center)
-                    }
-                }
-            }
-
-            Spacer(minLength: DFSpace.s)
-
-            Button { Task { await refresh() } } label: {
-                DFIcon(.refreshCw, size: 13.5)
-            }
-            .buttonStyle(.dfGlassIcon(size: 30))
-            .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
-            .overlay {
-                Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
-            }
-            .accessibilityLabel("刷新设备")
-
-            if model.peers.isEmpty {
-                DFGlassPrimaryActionPill("添加电脑", icon: .plus, keycap: nil) {
-                    showingAdd = true
-                }
-            } else {
-                Button { showingAdd = true } label: {
-                    HStack(spacing: 5) {
-                        DFIcon(.plus, size: 12, lineWidth: 2.1)
-                        Text("添加电脑")
-                    }
-                }
-                .buttonStyle(.dfGlassSecondary)
-            }
-        }
-        .padding(.horizontal, DFMetrics.pageInset)
-        .padding(.top, DFSpace.xs)
-        .padding(.bottom, DFSpace.s)
-    }
-
-    private func switcherPill(
-        id: String,
-        title: String,
-        modelIdentifier: String?,
-        dotColor: Color,
-        reconnecting: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        let selected = selection == id
-        let hovering = hoveredDeviceID == id
-        return Button {
-            withMotion(DFMotion.snappy) { action() }
-        } label: {
-            HStack(spacing: DFSpace.xs + 2) {
-                DeviceProductIconView(
-                    displayName: title,
-                    modelIdentifier: modelIdentifier,
-                    size: 19
-                )
-                Text(title)
-                    .font(selected ? DFType.detail.weight(.semibold) : DFType.detail.weight(.medium))
-                    .foregroundStyle(selected ? Color.primary : DFPalette.secondaryText(scheme))
-                    .lineLimit(1)
-                if reconnecting {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 6, height: 6)
-                }
-            }
-            .padding(.horizontal, DFSpace.s + 3)
-            .frame(height: 28)
-            .background {
-                if selected {
-                    Capsule()
-                        .fill(DFPalette.glassActivePill(scheme))
-                        .overlay {
-                            Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
-                        }
-                        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
-                        .matchedGeometryEffect(id: "device-switcher-pill", in: deviceListNS)
-                } else if hovering {
-                    Capsule()
-                        .fill(DFPalette.glassSidebarHover(scheme))
-                }
-            }
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.dfPressScale)
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
-        .onHover { hoveredDeviceID = $0 ? id : (hoveredDeviceID == id ? nil : hoveredDeviceID) }
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var nearbyBanner: some View {
@@ -255,54 +120,513 @@ struct DevicesPageView: View {
                     .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 2)
                 }
             }
-            .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.bottom, DFSpace.s)
         }
         .scrollIndicators(.never)
     }
 
-    // MARK: - 主内容区
+    // MARK: - 设备网络图（本机居中，对端环绕）
 
-    /// The topology stage stays mounted across device switches; only the highlight and
-    /// the identity line change. The content below swaps per selection.
-    private var detailPane: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DFSpace.l) {
-                localHeroStage
+    /// 7–8 个节点或需要分页时环要更圆，避免左右节点压到本机名称。
+    private var networkWellMinHeight: CGFloat {
+        visibleTopologyPeers.count > 6 || topologyPageCount > 1 ? 420 : 340
+    }
 
-                ZStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: DFSpace.m) { selectionContent }
-                        .id(selection)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+    private var networkWell: some View {
+        let pagePeers = visibleTopologyPeers
+        let focused = selectedPeer?.deviceID.fingerprint
+
+        return DFGlassCanvasWell {
+        HStack(spacing: 0) {
+            ZStack(alignment: .bottomLeading) {
+                ZStack(alignment: .topLeading) {
+                    networkMap(peers: pagePeers, focused: focused)
+                    wellControls
+                        .padding(.top, DFSpace.m + 2)
+                        .padding(.leading, DFSpace.l)
                 }
-                .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: selection)
+                VStack(alignment: .leading, spacing: DFSpace.xs + 2) {
+                    if topologyPageCount > 1 {
+                        topologyPaginationBar
+                    }
+                    mapLegend(peers: pagePeers)
+                }
+                .padding(.bottom, DFSpace.m + 2)
+                .padding(.leading, DFSpace.l + 2)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            inspector
+                .frame(width: 248)
+                .padding(DFSpace.m)
+        }
+        }
+    }
+
+    private func networkMap(peers: [TrustedPeer], focused: String?) -> some View {
+        GeometryReader { geometry in
+            let layout = computeTopologyLayout(size: geometry.size, peers: peers, focused: focused)
+
+            ZStack(alignment: .topLeading) {
+                DeviceLinkCanvasView(segments: layout.segments, showsBadges: false)
+                    .frame(width: geometry.size.width, height: geometry.size.height)
+
+                ForEach(layout.nodes) { node in
+                    if let text = node.segment.badgeText {
+                        DeviceLinkBadge(
+                            text: text,
+                            icon: node.segment.medium == .offline ? nil : node.segment.medium.icon,
+                            tint: node.segment.medium.tint,
+                            active: node.segment.medium.isActive,
+                            emphasized: node.segment.highlighted,
+                            highlighted: node.segment.highlighted,
+                            backdrop: DFPalette.glassCanvasWell(scheme)
+                        )
+                        .position(node.badgeCenter)
+                        .allowsHitTesting(false)
+                    }
+                }
+
+                hubLabel
+                    .position(layout.hubLabelCenter)
+
+                hubNode(selected: focused == nil)
+                    .position(layout.hubCenter)
+
+                if peers.isEmpty {
+                    addNode
+                        .position(layout.nodes[0].center)
+                } else {
+                    ForEach(Array(zip(peers, layout.nodes)), id: \.0.deviceID.fingerprint) { peer, node in
+                        peerNode(peer, node: node, focused: focused)
+                            .position(node.center)
+                    }
+                }
+            }
+            .animation(reduceMotion ? nil : DFMotion.settle, value: layout)
+        }
+    }
+
+    private var hubLabel: some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text("本机")
+                .font(DFType.tiny)
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+            Text(DevicesModel.localDeviceName())
+                .font(DFType.detail.weight(.semibold))
+                .lineLimit(1)
+        }
+        .frame(width: DevicesTopologyPlanner.hubLabelWidth, alignment: .trailing)
+    }
+
+    private func hubNode(selected: Bool) -> some View {
+        Button {
+            withMotion(DFMotion.snappy) { selection = localSelectionID }
+        } label: {
+            DeviceProductIconView(
+                displayName: DevicesModel.localDeviceName(),
+                modelIdentifier: DeviceProductIconResolver.localModelIdentifier,
+                size: DevicesTopologyPlanner.hubSize
+            )
+            .frame(width: 96, height: 96)
+            .background {
+                if selected {
+                    Circle()
+                        .fill(DFPalette.glassSelectionWash(scheme))
+                        .overlay {
+                            Circle().strokeBorder(DFPalette.glassSelectionBorder(scheme), lineWidth: 1.75)
+                        }
+                        .padding(6)
+                }
+            }
+            .contentShape(Circle())
+        }
+        .buttonStyle(.dfPressScale)
+        .accessibilityLabel("本机")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func peerNode(_ peer: TrustedPeer, node: DevicesTopologyNode, focused: String?) -> some View {
+        let active = model.session(for: peer)?.mainActive == true
+        let selected = focused == node.id
+        let hovering = hoveredDeviceID == node.id
+        let tile = selected ? DevicesTopologyPlanner.selectedTileSize : DevicesTopologyPlanner.tileSize
+        let shape = RoundedRectangle(cornerRadius: selected ? DFRadius.panel : DFRadius.card, style: .continuous)
+        let name = Text(peer.name)
+            .font(DFType.caption.weight(.semibold))
+            .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+            .lineLimit(1)
+
+        return Button {
+            withMotion(DFMotion.snappy) { selection = node.id }
+            if model.session(for: peer) == nil { _ = model.createSession(peer) }
+        } label: {
+            VStack(spacing: 6) {
+                if node.labelAbove { name }
+                ZStack {
+                    shape.fill(DFPalette.glassStagePillFill(scheme))
+                    shape.strokeBorder(
+                        selected ? DFPalette.glassSelectionBorder(scheme)
+                            : (hovering ? DFPalette.line(scheme) : DFPalette.glassBlockBorder(scheme)),
+                        lineWidth: selected ? 1.75 : 0.75
+                    )
+                    DeviceProductIconView(
+                        displayName: peer.name,
+                        size: tile - 16,
+                        statusTint: active ? DFPalette.success : nil
+                    )
+                }
+                .frame(width: tile, height: tile)
+                .overlay {
+                    if selected {
+                        shape.strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
+                            .padding(-6)
+                    }
+                }
+                .shadow(
+                    color: selected ? DFPalette.glassSelectionShadow(scheme) : DFPalette.glassAmbientShadow(scheme),
+                    radius: selected ? 10 : 4,
+                    y: selected ? 3 : 1.5
+                )
+                if !node.labelAbove { name }
+            }
+            .frame(width: DevicesTopologyPlanner.nodeWidth)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.dfPressScale)
+        .onHover { hoveredDeviceID = $0 ? node.id : (hoveredDeviceID == node.id ? nil : hoveredDeviceID) }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// Empty network: a dashed node on the ring that opens the pairing sheet.
+    private var addNode: some View {
+        Button {
+            showingAdd = true
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                        .fill(DFPalette.glassStagePillFill(scheme))
+                    RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                        .strokeBorder(DFPalette.glassBlockBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    DFIcon(.plus, size: 20, lineWidth: 1.8)
+                        .foregroundStyle(DFPalette.accent)
+                }
+                .frame(width: DevicesTopologyPlanner.tileSize, height: DevicesTopologyPlanner.tileSize)
+                Text("添加电脑")
+                    .font(DFType.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .frame(width: DevicesTopologyPlanner.nodeWidth)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.dfPressScale)
+    }
+
+    private var wellControls: some View {
+        HStack(spacing: DFSpace.s) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(model.peers.isEmpty ? DFPalette.tertiaryText(scheme) : (onlineCount > 0 ? DFPalette.success : DFPalette.warning))
+                    .frame(width: 7, height: 7)
+                if model.peers.isEmpty {
+                    Text("尚无配对设备")
+                        .font(DFType.caption.weight(.medium))
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                } else {
+                    Text("\(onlineCount)")
+                        .font(DFType.caption.weight(.semibold))
+                        .monospacedDigit()
+                    Text("/ \(model.peers.count) 在线")
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(DFPalette.glassStageTrackFill(scheme), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+            }
+
+            Button { Task { await refresh() } } label: {
+                DFIcon(.refreshCw, size: 13.5)
+            }
+            .buttonStyle(.dfGlassIcon(size: 30))
+            .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+            .overlay {
+                Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+            }
+            .accessibilityLabel("刷新设备")
+
+            if model.peers.isEmpty {
+                DFGlassPrimaryActionPill("添加电脑", icon: .plus, keycap: nil) {
+                    showingAdd = true
+                }
+            } else {
+                Button { showingAdd = true } label: {
+                    HStack(spacing: 5) {
+                        DFIcon(.plus, size: 12, lineWidth: 2.1)
+                        Text("添加电脑")
+                    }
+                }
+                .buttonStyle(.dfGlassSecondary)
+            }
+        }
+    }
+
+    private func mapLegend(peers: [TrustedPeer]) -> some View {
+        let present = Set(peers.map { linkInfo(for: $0).medium })
+        let media: [DeviceLinkMedium] = [.thunderbolt, .wifi, .wired, .offline].filter { present.contains($0) }
+
+        return HStack(spacing: DFSpace.m) {
+            ForEach(media, id: \.self) { medium in
+                HStack(spacing: 5) {
+                    if medium.isActive {
+                        Capsule()
+                            .fill(medium.tint)
+                            .frame(width: 14, height: 3)
+                    } else {
+                        Capsule()
+                            .strokeBorder(DFPalette.tertiaryText(scheme), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+                            .frame(width: 14, height: 3)
+                    }
+                    Text(medium.label)
+                        .font(DFType.tiny)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var topologyPaginationBar: some View {
+        let total = topologyPageCount
+        let page = currentTopologyPage
+        let totalPeers = orderedTopologyPeers.count
+
+        return DFGlassCapsuleTrack(padding: 3, luminous: true) {
+            HStack(spacing: DFSpace.xs) {
+                Button {
+                    withMotion(DFMotion.snappy) {
+                        topologyPage = max(0, page - 1)
+                    }
+                } label: {
+                    DFIcon(.chevronLeft, size: 12.5)
+                }
+                .buttonStyle(.dfGlassIcon(size: 24))
+                .disabled(page == 0)
+                .accessibilityLabel("上一页设备")
+
+                HStack(spacing: 4) {
+                    ForEach(0..<total, id: \.self) { index in
+                        let active = index == page
+                        Button {
+                            withMotion(DFMotion.snappy) { topologyPage = index }
+                        } label: {
+                            Capsule()
+                                .fill(active ? DFPalette.systemAccent : DFPalette.tertiaryText(scheme).opacity(0.38))
+                                .frame(width: active ? 18 : 6, height: 6)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 2)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("第 \(index + 1) 页")
+                    }
+                }
+                .padding(.horizontal, DFSpace.xs)
+
+                Text("第 \(page + 1)/\(total) 页 · 共 \(totalPeers) 台")
+                    .font(DFType.tiny.weight(.medium))
+                    .monospacedDigit()
+                    .dfSecondaryText()
+                    .padding(.trailing, DFSpace.xs)
+
+                Button {
+                    withMotion(DFMotion.snappy) {
+                        topologyPage = min(total - 1, page + 1)
+                    }
+                } label: {
+                    DFIcon(.chevronRight, size: 12.5)
+                }
+                .buttonStyle(.dfGlassIcon(size: 24))
+                .disabled(page >= total - 1)
+                .accessibilityLabel("下一页设备")
+            }
+        }
+    }
+
+    // MARK: - 右侧检查器
+
+    private var inspector: some View {
+        VStack(spacing: 0) {
+            if let peer = selectedPeer {
+                peerInspector(peer)
+            } else {
+                localInspector
+            }
+        }
+        .padding(DFSpace.l)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .dfCard(radius: DFRadius.panel)
+    }
+
+    private func peerInspector(_ peer: TrustedPeer) -> some View {
+        let session = model.session(for: peer)
+        let active = session?.mainActive == true
+        let reconnecting = session?.reconnecting == true
+        let medium = linkInfo(for: peer).medium
+        let transport = session?.mainSnapshot?.transport == .quic ? "QUIC" : "TCP"
+        let rtt = active ? session?.controlRoundTripMilliseconds : nil
+        let statusText: String = {
+            if active { return "在线 · 已连接" }
+            if reconnecting { return "正在重连" }
+            if session == nil { return "已配对 · 尚未建立会话" }
+            return "离线"
+        }()
+        let linkText: String = {
+            if active { return "\(medium.label) · \(transport)" }
+            if reconnecting { return "正在尝试恢复链路" }
+            return "未连接"
+        }()
+
+        return VStack(spacing: 0) {
+            DeviceProductIconView(displayName: peer.name, size: 104)
+            Text(peer.name)
+                .font(DFType.title)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.top, DFSpace.s)
+            Text(statusText)
+                .font(DFType.caption.weight(.medium))
+                .foregroundStyle(active ? DFPalette.success : (reconnecting ? DFPalette.warning : DFPalette.secondaryText(scheme)))
+                .padding(.top, 2)
+
+            DFGlassDivider()
+                .padding(.vertical, DFSpace.m)
+
+            Text("延迟")
+                .font(DFType.caption)
+                .dfSecondaryText()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .bottom) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(rtt.map { $0 == 0 ? "<1" : "\($0)" } ?? "—")
+                        .font(rtt == nil ? DFType.metricSmall : DFType.heroMetric)
+                    if rtt != nil {
+                        Text("ms")
+                            .font(DFType.metricSmall)
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                    }
+                }
+                Spacer(minLength: DFSpace.s)
+                RouteLatencyBars(level: RouteLatencyBars.level(rtt: rtt, unreachable: !active), tint: medium.tint, scale: 1.6)
+            }
+            Text(linkText)
+                .font(DFType.detail)
+                .dfSecondaryText()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 6)
+
+            Spacer(minLength: DFSpace.m)
+
+            VStack(spacing: DFSpace.s) {
+                if let openRemote {
+                    Button { openRemote(.remoteControl) } label: {
+                        Label("远程控制", systemImage: "display")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.dfGlassSecondary(compact: true))
+                    .frame(maxWidth: .infinity)
+                }
+                if let session {
+                    if active {
+                        Button("断开") { session.disconnect() }
+                            .buttonStyle(.dfGlassSecondary(compact: true))
+                            .frame(maxWidth: .infinity)
+                    } else if session.canReconnect {
+                        Button("重新连接") { Task { await session.reconnect() } }
+                            .buttonStyle(.df(.primary, compact: true))
+                            .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    Button("等待对方连接") { Task { await model.waitForConnection(to: peer) } }
+                        .buttonStyle(.df(.primary, compact: true))
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private var localInspector: some View {
+        VStack(spacing: 0) {
+            DeviceProductIconView(
+                displayName: DevicesModel.localDeviceName(),
+                modelIdentifier: DeviceProductIconResolver.localModelIdentifier,
+                size: 104
+            )
+            Text(DevicesModel.localDeviceName())
+                .font(DFType.title)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.top, DFSpace.s)
+            Text(model.identityReady ? "本机 · \(friendlyOSVersion)" : "正在读取身份…")
+                .font(DFType.caption.weight(.medium))
+                .foregroundStyle(model.identityReady ? DFPalette.success : DFPalette.warning)
+                .padding(.top, 2)
+
+            DFGlassDivider()
+                .padding(.vertical, DFSpace.m)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("键鼠协同")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                Text(localInputHeadline)
+                    .font(DFType.bodyMedium)
+                    .lineLimit(1)
+                Text(localInputDetail)
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.xs)
-            .padding(.bottom, DFSpace.l)
-        }
-        .scrollIndicators(.never)
-        .scrollBounceBehavior(.basedOnSize)
-        .background(Color.clear)
-    }
 
-    @ViewBuilder
-    private var selectionContent: some View {
-        if let peer = selectedPeer {
-            if let openRemote {
-                HStack(spacing: DFSpace.s) {
-                    Button { openRemote(.remoteDesktop) } label: {
-                        Label("远程桌面", systemImage: "display")
-                    }
-                    .buttonStyle(.dfGlassSecondary)
-                    Button { openRemote(.remoteApplications) } label: {
-                        Label("远程应用", systemImage: "macwindow.on.rectangle")
-                    }
-                    .buttonStyle(.dfGlassSecondary)
-                    Spacer()
+            DFGlassDivider()
+                .padding(.vertical, DFSpace.m)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("局域网发现")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                Text(discoveryHeadline)
+                    .font(DFType.bodyMedium)
+                    .lineLimit(1)
+                Text(model.nearbyAddableDevices.isEmpty ? "同一局域网设备会自动显示" : "发现 \(model.nearbyAddableDevices.count) 台附近设备")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer(minLength: DFSpace.m)
+
+            Button { showingAdd = true } label: {
+                HStack(spacing: 5) {
+                    DFIcon(.plus, size: 12, lineWidth: 2.1)
+                    Text("添加电脑")
                 }
             }
+            .buttonStyle(.dfGlassSecondary)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    // MARK: - 选中设备下方的详情条
+
+    @ViewBuilder
+    private var selectionStrip: some View {
+        if let peer = selectedPeer {
             if let session = model.session(for: peer) {
                 PeerDetailView(model: model, peer: peer, session: session, forget: { forgetting = peer })
             } else {
@@ -318,9 +642,9 @@ struct DevicesPageView: View {
         return model.peers.first { $0.deviceID.fingerprint == selection }
     }
 
-    // MARK: - 本机中心舞台与 Bento 网格
+    // MARK: - 拓扑分页与连线状态
 
-    /// 在线设备优先排在前列，确保多设备（含 > 6 台）场景下活跃链路优先出现在拱桥首屏。
+    /// 在线设备优先排在前列，活跃链路先出现在当前页。
     private var orderedTopologyPeers: [TrustedPeer] {
         DevicesTopologyPlanner.orderedPeers(model.peers) { peer in
             peerTopologyPriority(peer)
@@ -366,6 +690,49 @@ struct DevicesPageView: View {
         }
     }
 
+    private func linkInfo(for peer: TrustedPeer) -> (medium: DeviceLinkMedium, badge: String?, reconnecting: Bool) {
+        let session = model.session(for: peer)
+        let active = session?.mainActive == true
+        let iface = session?.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
+        let medium = DeviceLinkMedium.resolve(kind: session?.activeRouteDisplayKind, interfaceName: iface, active: active)
+        let badge: String?
+        if active {
+            if let rtt = session?.controlRoundTripMilliseconds {
+                badge = rtt == 0 ? "<1 ms" : "\(rtt) ms"
+            } else {
+                badge = medium.label
+            }
+        } else if session?.reconnecting == true {
+            badge = "重连中"
+        } else {
+            badge = "离线"
+        }
+        return (medium, badge, session?.reconnecting == true)
+    }
+
+    private func computeTopologyLayout(size: CGSize, peers: [TrustedPeer], focused: String?) -> DevicesTopologyLayout {
+        let descriptors = peers.map { peer -> DevicesTopologyPeerDescriptor in
+            let info = linkInfo(for: peer)
+            return DevicesTopologyPeerDescriptor(
+                id: peer.deviceID.fingerprint,
+                medium: info.medium,
+                badgeText: info.badge,
+                reconnecting: info.reconnecting
+            )
+        }
+        var layout = DevicesTopologyPlanner.layout(
+            size: size,
+            peers: descriptors,
+            bottomInset: topologyPageCount > 1 ? 72 : 40
+        )
+        for index in layout.nodes.indices {
+            layout.nodes[index].segment.highlighted = layout.nodes[index].id == focused
+        }
+        return layout
+    }
+
+    // MARK: - 本机详情
+
     private var localDetailContent: some View {
         VStack(alignment: .leading, spacing: DFSpace.l) {
             if let error = model.error {
@@ -383,334 +750,8 @@ struct DevicesPageView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var localHeroStage: some View {
-        let pagePeers = visibleTopologyPeers
-        let stageHeight: CGFloat = pagePeers.count >= 3 ? 228 : 212
-        let focused = selectedPeer?.deviceID.fingerprint
-        let onlineCount = model.peers.filter { model.session(for: $0)?.mainActive == true }.count
-
-        return VStack(spacing: 0) {
-            ZStack(alignment: .bottom) {
-                GeometryReader { geometry in
-                    let w = geometry.size.width
-                    let h = geometry.size.height
-                    let layout = computeTopologyLayout(width: w, height: h, peers: pagePeers)
-                    let segments = layout.segments.map { segment in
-                        var copy = segment
-                        copy.dimmed = focused != nil && segment.id != focused
-                        return copy
-                    }
-
-                    ZStack(alignment: .topLeading) {
-                        // 本机中枢柔光底晕（自适应浅色/深色系统外观）
-                        Circle()
-                            .fill(
-                                RadialGradient(
-                                    colors: [
-                                        DFPalette.systemAccent.opacity(scheme == .dark ? 0.14 : 0.08),
-                                        Color.clear,
-                                    ],
-                                    center: .center,
-                                    startRadius: 10,
-                                    endRadius: 118
-                                )
-                            )
-                            .frame(width: 236, height: 236)
-                            .position(layout.localCenter)
-                            .allowsHitTesting(false)
-
-                        DeviceLinkCanvasView(segments: segments)
-                            .frame(width: w, height: h)
-                            .animation(reduceMotion ? nil : DFMotion.snappy, value: focused)
-                            .animation(reduceMotion ? nil : DFMotion.snappy, value: currentTopologyPage)
-
-                        localHubNode(focused: focused, onlineCount: onlineCount)
-                            .position(layout.localCenter)
-
-                        if pagePeers.isEmpty {
-                            addSatelliteCard(width: layout.cardWidth)
-                                .position(layout.addCenter)
-                        } else {
-                            ForEach(Array(zip(pagePeers, layout.peerCenters)), id: \.0.deviceID.fingerprint) { peer, center in
-                                satellitePeerCard(peer, focused: focused, width: layout.cardWidth)
-                                    .position(center)
-                            }
-                        }
-                    }
-                }
-                .frame(height: stageHeight)
-                .frame(maxWidth: .infinity)
-            }
-            .padding(.horizontal, DFSpace.m)
-            .padding(.top, DFSpace.m)
-            .padding(.bottom, topologyPageCount > 1 ? DFSpace.xs : DFSpace.s)
-
-            if topologyPageCount > 1 {
-                topologyPaginationBar
-                    .padding(.bottom, DFSpace.m)
-            }
-
-            DFGlassDivider()
-
-            selectionFooterBar(onlineCount: onlineCount)
-                .padding(.horizontal, DFMetrics.cardPadding)
-                .padding(.vertical, DFSpace.m)
-                .animation(reduceMotion ? nil : DFMotion.snappy, value: selection)
-        }
-        .frame(maxWidth: .infinity)
-        .dfCard(radius: DFRadius.glassInner)
-    }
-
-    private func localHubNode(focused: String?, onlineCount: Int) -> some View {
-        let isLocalFocused = focused == nil
-        let subtitle: String = {
-            if model.peers.isEmpty {
-                return model.identityReady ? "本机中枢 · 运行中" : "正在读取身份…"
-            }
-            return "本机中枢 · \(onlineCount)/\(model.peers.count) 台在线"
-        }()
-
-        return Button {
-            withMotion(DFMotion.snappy) { selection = localSelectionID }
-        } label: {
-            HStack(spacing: DFSpace.s + 2) {
-                DeviceProductIconView(
-                    displayName: DevicesModel.localDeviceName(),
-                    modelIdentifier: DeviceProductIconResolver.localModelIdentifier,
-                    size: 36,
-                    statusTint: model.identityReady ? DFPalette.success : DFPalette.warning
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(subtitle)
-                        .font(DFType.tiny.weight(.medium))
-                        .foregroundStyle(isLocalFocused ? DFPalette.accent : DFPalette.secondaryText(scheme))
-                        .lineLimit(1)
-                    Text(DevicesModel.localDeviceName())
-                        .font(DFType.detail.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, DFSpace.m)
-            .padding(.vertical, DFSpace.s)
-            .frame(width: 224, height: 56)
-            .dfGlassBlock(cornerRadius: DFRadius.panel, selected: isLocalFocused)
-            .contentShape(RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous))
-        }
-        .buttonStyle(.dfPressScale)
-    }
-
-    private var topologyPaginationBar: some View {
-        let total = topologyPageCount
-        let page = currentTopologyPage
-        let totalPeers = orderedTopologyPeers.count
-
-        return HStack(spacing: DFSpace.s) {
-            DFGlassCapsuleTrack(padding: 3, luminous: true) {
-                HStack(spacing: DFSpace.xs) {
-                    Button {
-                        withMotion(DFMotion.snappy) {
-                            topologyPage = max(0, page - 1)
-                        }
-                    } label: {
-                        DFIcon(.chevronLeft, size: 12.5)
-                    }
-                    .buttonStyle(.dfGlassIcon(size: 24))
-                    .disabled(page == 0)
-                    .accessibilityLabel("上一页设备")
-
-                    HStack(spacing: 4) {
-                        ForEach(0..<total, id: \.self) { index in
-                            let active = index == page
-                            Button {
-                                withMotion(DFMotion.snappy) { topologyPage = index }
-                            } label: {
-                                Capsule()
-                                    .fill(active ? DFPalette.systemAccent : DFPalette.tertiaryText(scheme).opacity(0.38))
-                                    .frame(width: active ? 18 : 6, height: 6)
-                                    .padding(.vertical, 6)
-                                    .padding(.horizontal, 2)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("第 \(index + 1) 页")
-                        }
-                    }
-                    .padding(.horizontal, DFSpace.xs)
-
-                    Text("第 \(page + 1)/\(total) 页 · 共 \(totalPeers) 台")
-                        .font(DFType.tiny.weight(.medium))
-                        .monospacedDigit()
-                        .dfSecondaryText()
-                        .padding(.trailing, DFSpace.xs)
-
-                    Button {
-                        withMotion(DFMotion.snappy) {
-                            topologyPage = min(total - 1, page + 1)
-                        }
-                    } label: {
-                        DFIcon(.chevronRight, size: 12.5)
-                    }
-                    .buttonStyle(.dfGlassIcon(size: 24))
-                    .disabled(page >= total - 1)
-                    .accessibilityLabel("下一页设备")
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private func selectionFooterBar(onlineCount: Int) -> some View {
-        if let peer = selectedPeer {
-            if let session = model.session(for: peer) {
-                PeerIdentityHeader(peer: peer, session: session)
-            } else {
-                HStack(spacing: DFSpace.s) {
-                    Text(peer.name)
-                        .font(DFType.title)
-                        .lineLimit(1)
-                    DFStatusPill(text: "已配对 · 尚未建立会话", tone: .neutral)
-                    Spacer(minLength: DFSpace.s)
-                }
-            }
-        } else {
-            HStack(spacing: DFSpace.s) {
-                Text(DevicesModel.localDeviceName())
-                    .font(DFType.title)
-                    .lineLimit(1)
-                DFStatusPill(
-                    text: model.identityReady ? "运行中 · \(friendlyOSVersion)" : "正在读取身份…",
-                    tone: model.identityReady ? .success : .warning
-                )
-                Spacer(minLength: DFSpace.s)
-                if !model.peers.isEmpty {
-                    DFGlassMicroBadge("在线 \(onlineCount) / \(model.peers.count) 台", luminous: true)
-                }
-            }
-        }
-    }
-
-    private func linkInfo(for peer: TrustedPeer) -> (medium: DeviceLinkMedium, badge: String?, reconnecting: Bool) {
-        let session = model.session(for: peer)
-        let active = session?.mainActive == true
-        let iface = session?.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
-        let medium = DeviceLinkMedium.resolve(kind: session?.activeRouteDisplayKind, interfaceName: iface, active: active)
-        let badge: String?
-        if active {
-            if let rtt = session?.controlRoundTripMilliseconds {
-                let rttText = rtt == 0 ? "<1 ms" : "\(rtt) ms"
-                badge = "\(medium.label) · \(rttText)"
-            } else {
-                badge = medium.label
-            }
-        } else if session?.reconnecting == true {
-            badge = "重连中"
-        } else {
-            badge = nil
-        }
-        return (medium, badge, session?.reconnecting == true)
-    }
-
-    private func computeTopologyLayout(width: CGFloat, height: CGFloat, peers: [TrustedPeer]) -> DevicesTopologyLayout {
-        let descriptors = peers.map { peer -> DevicesTopologyPeerDescriptor in
-            let info = linkInfo(for: peer)
-            return DevicesTopologyPeerDescriptor(
-                id: peer.deviceID.fingerprint,
-                medium: info.medium,
-                badgeText: info.badge,
-                reconnecting: info.reconnecting
-            )
-        }
-        return DevicesTopologyPlanner.layout(width: width, height: height, peers: descriptors)
-    }
-
-    private func addSatelliteCard(width: CGFloat) -> some View {
-        Button {
-            showingAdd = true
-        } label: {
-            HStack(spacing: DFSpace.s + 2) {
-                DFIcon(.plusCircle, size: 20, lineWidth: 1.5)
-                    .foregroundStyle(DFPalette.accent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("添加另一台电脑")
-                        .font(DFType.detail.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("同一局域网自动发现")
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, DFSpace.m)
-            .padding(.vertical, DFSpace.s + 2)
-            .frame(width: width)
-            .background {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                    .fill(DFPalette.glassBlockSubtle(scheme).opacity(scheme == .dark ? 0.55 : 0.72))
-                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
-            }
-            .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                    .strokeBorder(DFPalette.glassBlockBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
-            }
-            .contentShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-        }
-        .buttonStyle(.dfPressScale)
-    }
-
-    private func satellitePeerCard(_ peer: TrustedPeer, focused: String?, width: CGFloat) -> some View {
-        let session = model.session(for: peer)
-        let active = session?.mainActive == true
-        let isFocused = focused == peer.deviceID.fingerprint
-        let dimmed = focused != nil && !isFocused
-        let statusText: String = {
-            if let session, session.mainActive {
-                let transport = session.mainSnapshot?.transport == .quic ? "QUIC" : "TCP"
-                return "\(transport) · 在线"
-            }
-            if session?.reconnecting == true { return "正在重连" }
-            return "离线"
-        }()
-
-        return Button {
-            withMotion(DFMotion.snappy) { selection = peer.deviceID.fingerprint }
-            if session == nil { _ = model.createSession(peer) }
-        } label: {
-            HStack(spacing: DFSpace.s + 2) {
-                DeviceProductIconView(
-                    displayName: peer.name,
-                    size: width >= 180 ? 32 : 28,
-                    statusTint: active ? DFPalette.success : nil
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(peer.name)
-                        .font(DFType.detail.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(statusText)
-                        .font(DFType.caption)
-                        .foregroundStyle(active ? DFPalette.success : DFPalette.secondaryText(scheme))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, DFSpace.m)
-            .padding(.vertical, DFSpace.s + 2)
-            .frame(width: width)
-            .dfGlassBlock(cornerRadius: DFRadius.card, selected: isFocused)
-            .contentShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-        }
-        .buttonStyle(.dfPressScale)
-        .opacity(dimmed ? 0.58 : 1)
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: focused)
-    }
-
     private var localBentoGrid: some View {
-        let onlineCount = model.peers.filter { model.session(for: $0)?.mainActive == true }.count
+        let onlineCount = onlineCount
         let topInterfaces = Array(model.networkInterfaces.sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }.prefix(2))
 
         return HStack(alignment: .top, spacing: DFSpace.m) {
@@ -912,7 +953,7 @@ private struct PeerDetailView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
-            DFAdaptiveColumns(sideWidth: 344, mainMinWidth: 420, spacing: DFSpace.m, equalHeight: true) {
+            DFAdaptiveColumns(sideWidth: 300, mainMinWidth: 400, spacing: DFSpace.m, equalHeight: true) {
                 routeCard
                 sideColumn
             }
@@ -1008,9 +1049,10 @@ private struct PeerDetailView: View {
             session.probedRoutes.map { ($0.interfaceName, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        // 自动模式的首选：雷电 > 有线 > Wi-Fi，同类介质再比延迟。
         let lowestReachableIface = session.probedRoutes
-            .filter { $0.reachable && $0.rttMilliseconds != nil }
-            .sorted { ($0.rttMilliseconds ?? UInt64.max, $0.rank, $0.interfaceName) < ($1.rttMilliseconds ?? UInt64.max, $1.rank, $1.interfaceName) }
+            .filter { $0.reachable && $0.rttMilliseconds != nil && !NativeNetworkInterfaces.isSystemVirtualInterface($0.interfaceName) }
+            .sorted { ($0.rank, $0.rttMilliseconds ?? UInt64.max, $0.interfaceName) < ($1.rank, $1.rttMilliseconds ?? UInt64.max, $1.interfaceName) }
             .first?.interfaceName
 
         var activeEndpointText: String?
@@ -1062,7 +1104,7 @@ private struct PeerDetailView: View {
             let statusText: String = {
                 if let probed {
                     if probed.reachable {
-                        return ipv4.name == lowestReachableIface ? "最低延迟" : "可用"
+                        return ipv4.name == lowestReachableIface ? "首选" : "可用"
                     }
                     if session.peerRouteAdvertisement != nil {
                         return "不可达"
@@ -1088,12 +1130,12 @@ private struct PeerDetailView: View {
         }
 
         candidateRows.sort { lhs, rhs in
-            let lRTT = lhs.rttMs ?? UInt64.max
-            let rRTT = rhs.rttMs ?? UInt64.max
-            if lRTT != rRTT { return lRTT < rRTT }
             let lRank = model.networkInterfaces.first(where: { $0.name == lhs.interfaceName })?.rank ?? 3
             let rRank = model.networkInterfaces.first(where: { $0.name == rhs.interfaceName })?.rank ?? 3
-            return (lRank, lhs.endpoint) < (rRank, rhs.endpoint)
+            if lRank != rRank { return lRank < rRank }
+            let lRTT = lhs.rttMs ?? UInt64.max
+            let rRTT = rhs.rttMs ?? UInt64.max
+            return (lRTT, lhs.endpoint) < (rRTT, rhs.endpoint)
         }
         items.append(contentsOf: candidateRows)
 
@@ -1121,7 +1163,7 @@ private struct PeerDetailView: View {
         let items = routeItems
         let interfaces = model.networkInterfaces.sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }
         var pickerOptions: [(value: String, title: String)] = [
-            (value: "", title: "自动 · 最低延迟")
+            (value: "", title: "自动 · 雷电优先")
         ]
         for iface in interfaces {
             pickerOptions.append((value: iface.name, title: "仅 \(iface.title)"))
@@ -1304,7 +1346,7 @@ private struct PeerDetailView: View {
                 if item.active {
                     routeBadge("当前", tint: DFPalette.accent)
                 } else if item.isLowestLatency {
-                    routeBadge("最快", tint: DFPalette.success)
+                    routeBadge("首选", tint: DFPalette.success)
                 }
             }
             .lineLimit(1)
@@ -1424,6 +1466,7 @@ private struct PeerDetailView: View {
 private struct RouteLatencyBars: View {
     let level: Int
     let tint: Color
+    var scale: CGFloat = 1
     @Environment(\.colorScheme) private var scheme
 
     static func level(rtt: UInt64?, unreachable: Bool) -> Int {
@@ -1441,10 +1484,10 @@ private struct RouteLatencyBars: View {
             ForEach(1...4, id: \.self) { bar in
                 Capsule()
                     .fill(bar <= level ? tint : DFPalette.tertiaryText(scheme).opacity(0.35))
-                    .frame(width: 3, height: CGFloat(4 + bar * 3))
+                    .frame(width: 3 * scale, height: CGFloat(4 + bar * 3) * scale)
             }
         }
-        .frame(width: 20, height: 16, alignment: .bottom)
+        .frame(width: 20 * scale, height: 16 * scale, alignment: .bottom)
         .accessibilityElement()
         .accessibilityLabel("链路质量 \(level)/4")
     }
@@ -1684,50 +1727,6 @@ private struct UnmanagedPeerDetailView: View {
         .frame(maxWidth: 640, alignment: .leading)
         .dfCard()
         .frame(maxWidth: .infinity)
-    }
-}
-
-/// Integrated stage footer bar: name + live status pill on the left,
-/// primary disconnect/reconnect action on the right.
-private struct PeerIdentityHeader: View {
-    let peer: TrustedPeer
-    @ObservedObject var session: DevicesPeerSession
-
-    var body: some View {
-        let active = session.mainActive
-        let transport = session.mainSnapshot?.transport == .quic ? "QUIC" : "TCP"
-        let iface = session.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
-        let medium = DeviceLinkMedium.resolve(kind: session.activeRouteDisplayKind, interfaceName: iface, active: active)
-        let pillText: String = {
-            if active {
-                if let rtt = session.controlRoundTripMilliseconds {
-                    return "已连接 · \(transport) · \(medium.label) · \(rtt == 0 ? "<1 ms" : "\(rtt) ms")"
-                }
-                return "已连接 · \(transport) · \(medium.label)"
-            }
-            if session.reconnecting { return "正在恢复连接" }
-            return "离线"
-        }()
-
-        HStack(spacing: DFSpace.s) {
-            Text(peer.name)
-                .font(DFType.title)
-                .lineLimit(1)
-            DFStatusPill(
-                text: pillText,
-                tone: active ? .success : (session.reconnecting ? .warning : .neutral)
-            )
-            Spacer(minLength: DFSpace.s)
-            if active {
-                Button("断开") { session.disconnect() }
-                    .buttonStyle(.dfGlassSecondary(compact: true))
-                    .fixedSize(horizontal: true, vertical: false)
-            } else if session.canReconnect {
-                Button("重新连接") { Task { await session.reconnect() } }
-                    .buttonStyle(.df(.primary, compact: true))
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-        }
     }
 }
 
@@ -2004,8 +2003,7 @@ final class DevicesWindowController: NSWindowController, NSWindowDelegate {
         didClose?()
     }
 }
-
-// MARK: - 拓扑分页与三次贝塞尔拱桥几何规划（纯计算，便于回归单测）
+// MARK: - 设备网络图几何规划（纯计算，便于回归单测）
 
 struct DevicesTopologyPeerDescriptor: Equatable, Sendable {
     let id: String
@@ -2014,16 +2012,42 @@ struct DevicesTopologyPeerDescriptor: Equatable, Sendable {
     let reconnecting: Bool
 }
 
+struct DevicesTopologyNode: Identifiable, Equatable, Sendable {
+    let id: String
+    /// 节点图标中心。
+    let center: CGPoint
+    /// 名称放在图标上方（位于本机上方的节点），避免连线穿过文字。
+    let labelAbove: Bool
+    let badgeCenter: CGPoint
+    var segment: DeviceLinkSegment
+}
+
 struct DevicesTopologyLayout: Equatable, Sendable {
-    let localCenter: CGPoint
-    let addCenter: CGPoint
-    let peerCenters: [CGPoint]
-    let segments: [DeviceLinkSegment]
-    let cardWidth: CGFloat
+    let hubCenter: CGPoint
+    let hubLabelCenter: CGPoint
+    var nodes: [DevicesTopologyNode]
+    var segments: [DeviceLinkSegment]
 }
 
 enum DevicesTopologyPlanner {
-    static let pageSize = 4
+    /// 单页环绕上限：再多就分页，避免节点互相挤压。
+    static let pageSize = 8
+    static let nodeWidth: CGFloat = 120
+    static let tileSize: CGFloat = 48
+    static let selectedTileSize: CGFloat = 56
+    static let hubSize: CGFloat = 84
+    static let hubLabelWidth: CGFloat = 132
+    static let hubLabelHeight: CGFloat = 30
+    /// 没有已配对设备时，环上唯一的「添加电脑」节点。
+    static let addNodeID = "__add__"
+
+    /// 左上角状态与操作区。
+    private static let topInset: CGFloat = 52
+    /// 节点整体（图标 + 名称）相对图标中心的纵向半径。
+    private static let nodeReach: CGFloat = 46
+    /// 连线止于图标边缘外 5pt。
+    private static let tileClearance: CGFloat = 5
+    private static let badgeT: CGFloat = 0.55
 
     static func orderedPeers<T>(_ peers: [T], priority: (T) -> Int) -> [T] {
         peers.enumerated().sorted { lhs, rhs in
@@ -2058,182 +2082,98 @@ enum DevicesTopologyPlanner {
         return index / pageSize
     }
 
-    static func layout(width: CGFloat, height: CGFloat, peers: [DevicesTopologyPeerDescriptor]) -> DevicesTopologyLayout {
-        let safeWidth = max(320, width)
-        let hubHalfW: CGFloat = 112
-        let hubHalfH: CGFloat = 28
-        let cardHalfH: CGFloat = 29
-
-        // 0 台设备：左上本机中枢 → 右下添加卡片，优雅 S 拱线引导
-        if peers.isEmpty {
-            let cardWidth: CGFloat = min(226, max(188, safeWidth * 0.28))
-            let cardHalfW = cardWidth * 0.5
-            let localCenter = CGPoint(x: max(hubHalfW + 16, safeWidth * 0.32), y: 58)
-            let addCenter = CGPoint(x: min(safeWidth - cardHalfW - 16, safeWidth * 0.68), y: 158)
-            let from = CGPoint(x: localCenter.x + hubHalfW + 4, y: localCenter.y + 4)
-            let to = CGPoint(x: addCenter.x, y: addCenter.y - cardHalfH - 4)
-            let seg = DeviceLinkSegment(
-                id: "add-hint",
-                from: from,
-                to: to,
-                medium: .offline,
-                control1: CGPoint(x: from.x + (to.x - from.x) * 0.62, y: from.y - 6),
-                control2: CGPoint(x: to.x, y: from.y + (to.y - from.y) * 0.36)
-            )
-            return DevicesTopologyLayout(
-                localCenter: localCenter,
-                addCenter: addCenter,
-                peerCenters: [],
-                segments: [seg],
-                cardWidth: cardWidth
-            )
+    /// 环绕角度（弧度，屏幕坐标，-π/2 为正上）。本机名称固定在左侧，所以最宽的空隙朝左。
+    static func ringAngles(count: Int) -> [CGFloat] {
+        switch count {
+        case 0, 1: return [0]
+        case 2: return [-.pi / 2, .pi / 2]
+        default:
+            let step = 2 * .pi / CGFloat(count)
+            return (0..<count).map { .pi + step / 2 + CGFloat($0) * step }
         }
+    }
 
-        // 1 台设备：左上本机中枢 → 右下对端翼卡，舒展大弧度拱桥曲线
-        if peers.count == 1 {
-            let peer = peers[0]
-            let cardWidth: CGFloat = min(232, max(196, safeWidth * 0.30))
-            let cardHalfW = cardWidth * 0.5
-            let localCenter = CGPoint(x: max(hubHalfW + 16, safeWidth * 0.31), y: 58)
-            let peerCenter = CGPoint(x: min(safeWidth - cardHalfW - 16, safeWidth * 0.69), y: 160)
-            let from = CGPoint(x: localCenter.x + hubHalfW + 4, y: localCenter.y + 4)
-            let to = CGPoint(x: peerCenter.x, y: peerCenter.y - cardHalfH - 4)
-            let seg = DeviceLinkSegment(
-                id: peer.id,
-                from: from,
-                to: to,
-                medium: peer.medium,
-                badgeText: peer.badgeText,
-                reconnecting: peer.reconnecting,
-                control1: CGPoint(x: from.x + (to.x - from.x) * 0.62, y: from.y - 8),
-                control2: CGPoint(x: to.x, y: from.y + (to.y - from.y) * 0.36),
-                badgeT: 0.48,
-                badgeOffset: CGSize(width: 8, height: -18)
+    static func layout(
+        size: CGSize,
+        peers: [DevicesTopologyPeerDescriptor],
+        bottomInset: CGFloat = 40
+    ) -> DevicesTopologyLayout {
+        let width = max(320, size.width)
+        let height = max(300, size.height)
+        let hub = CGPoint(x: width * 0.5, y: topInset + (height - topInset - bottomInset) * 0.5)
+        let radiusX = max(60, width * 0.5 - nodeWidth * 0.5 - 8)
+        let radiusY = max(60, (height - topInset - bottomInset) * 0.5 - nodeReach)
+        let hubLabelCenter = CGPoint(x: hub.x - hubSize * 0.5 - 12 - hubLabelWidth * 0.5, y: hub.y)
+
+        var nodes: [DevicesTopologyNode] = []
+        for (peer, angle) in zip(peers, ringAngles(count: peers.count)) {
+            let center = CGPoint(x: hub.x + radiusX * cos(angle), y: hub.y + radiusY * sin(angle))
+            let dx = center.x - hub.x
+            let dy = center.y - hub.y
+            let length = max(1, hypot(dx, dy))
+            let ux = dx / length
+            let uy = dy / length
+            let to = CGPoint(
+                x: center.x - ux * (tileSize * 0.5 + tileClearance),
+                y: center.y - uy * (tileSize * 0.5 + tileClearance)
             )
-            return DevicesTopologyLayout(
-                localCenter: localCenter,
-                addCenter: .zero,
-                peerCenters: [peerCenter],
-                segments: [seg],
-                cardWidth: cardWidth
-            )
-        }
-
-        // 2 台设备：招牌「上中枢 · 下双翼」对称三次贝塞尔柔雾拱桥
-        if peers.count == 2 {
-            let cardWidth: CGFloat = min(226, max(188, safeWidth * 0.28))
-            let cardHalfW = cardWidth * 0.5
-            let localCenter = CGPoint(x: safeWidth * 0.5, y: 50)
-            let maxOffset = max(cardHalfW + 44, safeWidth * 0.5 - cardHalfW - 18)
-            let wingOffset = min(maxOffset, max(cardHalfW + 76, safeWidth * 0.31))
-            let leftCenter = CGPoint(x: safeWidth * 0.5 - wingOffset, y: 162)
-            let rightCenter = CGPoint(x: safeWidth * 0.5 + wingOffset, y: 162)
-
-            let leftPeer = peers[0]
-            let leftFrom = CGPoint(x: localCenter.x - hubHalfW - 4, y: localCenter.y + 4)
-            let leftTo = CGPoint(x: leftCenter.x, y: leftCenter.y - cardHalfH - 4)
-            let leftSeg = DeviceLinkSegment(
-                id: leftPeer.id,
-                from: leftFrom,
-                to: leftTo,
-                medium: leftPeer.medium,
-                badgeText: leftPeer.badgeText,
-                reconnecting: leftPeer.reconnecting,
-                control1: CGPoint(x: leftFrom.x - (leftFrom.x - leftTo.x) * 0.58, y: leftFrom.y - 8),
-                control2: CGPoint(x: leftTo.x, y: leftFrom.y + (leftTo.y - leftFrom.y) * 0.36),
-                badgeT: 0.44,
-                badgeOffset: CGSize(width: -8, height: -18)
-            )
-
-            let rightPeer = peers[1]
-            let rightFrom = CGPoint(x: localCenter.x + hubHalfW + 4, y: localCenter.y + 4)
-            let rightTo = CGPoint(x: rightCenter.x, y: rightCenter.y - cardHalfH - 4)
-            let rightSeg = DeviceLinkSegment(
-                id: rightPeer.id,
-                from: rightFrom,
-                to: rightTo,
-                medium: rightPeer.medium,
-                badgeText: rightPeer.badgeText,
-                reconnecting: rightPeer.reconnecting,
-                control1: CGPoint(x: rightFrom.x + (rightTo.x - rightFrom.x) * 0.58, y: rightFrom.y - 8),
-                control2: CGPoint(x: rightTo.x, y: rightFrom.y + (rightTo.y - rightFrom.y) * 0.36),
-                badgeT: 0.44,
-                badgeOffset: CGSize(width: 8, height: -18)
-            )
-
-            return DevicesTopologyLayout(
-                localCenter: localCenter,
-                addCenter: .zero,
-                peerCenters: [leftCenter, rightCenter],
-                segments: [leftSeg, rightSeg],
-                cardWidth: cardWidth
-            )
-        }
-
-        // 3–4 台设备（以及 > 4 台设备时的每一分页）：上中枢 + 下方宽扇面无交叉拱桥
-        let count = peers.count
-        let localCenter = CGPoint(x: safeWidth * 0.5, y: 44)
-        let horizontalGap: CGFloat = 14
-        let cardWidth = min(194, max(144, (safeWidth - CGFloat(count + 1) * horizontalGap) / CGFloat(count)))
-        let cardHalfW = cardWidth * 0.5
-        let leftEdge = cardHalfW + horizontalGap
-        let rightEdge = max(leftEdge, safeWidth - cardHalfW - horizontalGap)
-
-        var centers: [CGPoint] = []
-        var segments: [DeviceLinkSegment] = []
-
-        for (index, peer) in peers.enumerated() {
-            let ratio = count > 1 ? CGFloat(index) / CGFloat(count - 1) : 0.5
-            let tSlot = ratio * 2 - 1 // -1 ... +1
-            let x = leftEdge + (rightEdge - leftEdge) * ratio
-            let isOuter = abs(tSlot) > 0.6
-            let y: CGFloat = isOuter ? 156 : 186
-            let center = CGPoint(x: x, y: y)
-            centers.append(center)
-
-            let to = CGPoint(x: center.x, y: center.y - cardHalfH - 4)
-            if isOuter {
-                let sign: CGFloat = tSlot < 0 ? -1 : 1
-                let from = CGPoint(x: localCenter.x + sign * (hubHalfW + 4), y: localCenter.y + 6)
-                let c1 = CGPoint(x: from.x + (to.x - from.x) * 0.58, y: from.y - 6)
-                let c2 = CGPoint(x: to.x, y: from.y + (to.y - from.y) * 0.38)
-                segments.append(DeviceLinkSegment(
-                    id: peer.id,
-                    from: from,
-                    to: to,
-                    medium: peer.medium,
-                    badgeText: peer.badgeText,
-                    reconnecting: peer.reconnecting,
-                    control1: c1,
-                    control2: c2,
-                    badgeT: 0.42,
-                    badgeOffset: CGSize(width: sign * 6, height: -17)
-                ))
-            } else {
-                let from = CGPoint(x: localCenter.x + tSlot * 92, y: localCenter.y + hubHalfH + 3)
-                let c1 = CGPoint(x: from.x, y: from.y + 34)
-                let c2 = CGPoint(x: to.x, y: to.y - 44)
-                segments.append(DeviceLinkSegment(
-                    id: peer.id,
-                    from: from,
-                    to: to,
-                    medium: peer.medium,
-                    badgeText: peer.badgeText,
-                    reconnecting: peer.reconnecting,
-                    control1: c1,
-                    control2: c2,
-                    badgeT: 0.56,
-                    badgeOffset: CGSize(width: tSlot * 8, height: 0)
-                ))
+            // 向远离水平轴的方向微弯，贴近本机名称的连线不会压到文字。
+            var px = -uy
+            var py = ux
+            if py * uy < 0 {
+                px = -px
+                py = -py
             }
+            let bend = length * 0.07
+            let control = CGPoint(
+                x: (hub.x + to.x) * 0.5 + px * bend,
+                y: (hub.y + to.y) * 0.5 + py * bend
+            )
+            let t = badgeT
+            let u = 1 - t
+            let badgeCenter = CGPoint(
+                x: u * u * u * hub.x + 3 * u * t * control.x + t * t * t * to.x,
+                y: u * u * u * hub.y + 3 * u * t * control.y + t * t * t * to.y
+            )
+            nodes.append(DevicesTopologyNode(
+                id: peer.id,
+                center: center,
+                labelAbove: center.y < hub.y - 0.5,
+                badgeCenter: badgeCenter,
+                segment: DeviceLinkSegment(
+                    id: peer.id,
+                    from: hub,
+                    to: to,
+                    medium: peer.medium,
+                    badgeText: peer.badgeText,
+                    reconnecting: peer.reconnecting,
+                    control1: control,
+                    control2: control
+                )
+            ))
+        }
+
+        if peers.isEmpty {
+            let center = CGPoint(x: hub.x + radiusX, y: hub.y)
+            nodes.append(DevicesTopologyNode(
+                id: addNodeID,
+                center: center,
+                labelAbove: false,
+                badgeCenter: center,
+                segment: DeviceLinkSegment(
+                    id: addNodeID,
+                    from: hub,
+                    to: CGPoint(x: center.x - tileSize * 0.5 - tileClearance, y: center.y),
+                    medium: .offline
+                )
+            ))
         }
 
         return DevicesTopologyLayout(
-            localCenter: localCenter,
-            addCenter: .zero,
-            peerCenters: centers,
-            segments: segments,
-            cardWidth: cardWidth
+            hubCenter: hub,
+            hubLabelCenter: hubLabelCenter,
+            nodes: nodes,
+            segments: nodes.map(\.segment)
         )
     }
 }

@@ -19,6 +19,8 @@ enum DFType {
     static let monoStrong = Font.system(size: 11.5, weight: .medium, design: .monospaced)
     static let metric = Font.system(size: 24, weight: .semibold).monospacedDigit()
     static let metricSmall = Font.system(size: 17, weight: .semibold).monospacedDigit()
+    /// Hero read-out in the devices inspector (latency).
+    static let heroMetric = Font.system(size: 40, weight: .semibold).monospacedDigit()
     static let onboardingTitle = Font.system(size: 28, weight: .semibold)
 
     static func icon(_ size: DFIconSize, weight: Font.Weight = .regular) -> Font {
@@ -161,6 +163,8 @@ enum DFPalette {
     static let warning = dynamic(light: (0xED, 0x8B, 0x23), dark: (0xF5, 0x9E, 0x38))
     static let danger = dynamic(light: (0xE5, 0x39, 0x35), dark: (0xFF, 0x5E, 0x57))
     static let beta = warning
+    /// Wired links stay teal so they never read as the green "online" status.
+    static let linkWired = dynamic(light: (0x0E, 0x9F, 0x8E), dark: (0x3F, 0xD0, 0xBD))
 
     static let selection = accent.opacity(DFOpacity.medium)
     static let hover = Color.primary.opacity(DFOpacity.faint)
@@ -353,6 +357,10 @@ enum DFPalette {
             ? Color(red: 0.082, green: 0.086, blue: 0.106)
             : Color(red: 0.941, green: 0.949, blue: 0.965)
     }
+    /// Dot lattice of the devices network canvas.
+    static func glassCanvasDot(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.11)
+    }
     static func glassFloatingSurface(_ scheme: ColorScheme) -> Color {
         scheme == .dark
             ? Color(red: 0.18, green: 0.195, blue: 0.235).opacity(0.86)
@@ -419,6 +427,23 @@ enum DFPalette {
     }
     static func tertiaryText(_ scheme: ColorScheme) -> Color {
         Color(white: scheme == .dark ? 0.66 : 0.46)
+    }
+
+    /// 远程屏幕无截图时的柔光渐变背景令牌（避开纯黑硬块，同时在浅/深模式下保持清晰对比）。
+    static func remoteScreenPlaceholderTop(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.11, green: 0.13, blue: 0.19)
+            : Color(red: 0.12, green: 0.145, blue: 0.215)
+    }
+    static func remoteScreenPlaceholderMid(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.13, green: 0.175, blue: 0.28)
+            : Color(red: 0.15, green: 0.205, blue: 0.33)
+    }
+    static func remoteScreenPlaceholderBottom(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.18, green: 0.27, blue: 0.46)
+            : Color(red: 0.20, green: 0.31, blue: 0.54)
     }
 }
 

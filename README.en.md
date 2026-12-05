@@ -12,15 +12,15 @@ A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboa
 
 ## What it does
 
-- A two-step first-run setup: guided system permissions first, then feature defaults. Clipboard, keyboard/mouse sharing and remote applications start on; mouse buttons and microphone stay off, and every feature has a demo animation. It also runs on an existing installation until that Mac completes the current setup.
+- A two-step first-run setup: guided system permissions first, then feature defaults. Clipboard and keyboard/mouse sharing start on; mouse buttons and microphone stay off, and every feature has a demo animation. It also runs on an existing installation until that Mac completes the current setup.
 - Discover or manually pair trusted devices over IPv4; connection state and blockers stay visible. Permissions are requested on demand after setup.
 - Sync text, images and native clipboard formats; history groups by type and supports manual lists.
 - One file transfer page with a send area, the transfer queue and phone QR sharing; files transfer on demand, names and folder structure are preserved, and the history cache has a size limit and cleanup receipts.
 - A file shelf: drag files in to stage them, drag them out in batches, or send them to another device.
 - Keyboard/mouse sharing workspace: real display layout, device activation, permission state and emergency reclaim; paired online Macs join automatically.
+- Remote control workspace: switch the target Mac in one page, preview its real display layout and open a remote desktop window, or pull a remote application into its own local window; hardware video codecs carry the screen while mouse, keyboard, scrolling and system shortcuts act on the remote Mac.
 - A health indicator in the sidebar footer summarizes anything that needs attention, and errors stay until handled or dismissed.
 - Workflows are an advanced feature, off by default and enabled from Settings → Advanced.
-- Beta: remote applications (macOS windows and Windows RemoteApp).
 
 Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [development plan](docs/v2-native/DEVELOPMENT_PLAN.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
 
