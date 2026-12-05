@@ -56,10 +56,10 @@ const features: Feature[] = [
   },
   {
     id: 'windows',
-    title: 'Windows 程序',
-    body: '通过 RemoteApp 打开，不开放 RDP 端口。',
+    title: 'Windows 版',
+    body: 'Windows 客户端正在开发，完成后会在这里公布。',
     category: '远程',
-    badge: 'Beta',
+    badge: '即将推出',
   },
   {
     id: 'files',

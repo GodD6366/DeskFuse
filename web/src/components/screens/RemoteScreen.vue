@@ -16,6 +16,7 @@ interface Source {
   id: 'mac' | 'win'
   name: string
   tab: string
+  available: boolean
   apps: App[]
 }
 
@@ -24,6 +25,7 @@ const sources: Source[] = [
     id: 'mac',
     name: 'Mac mini',
     tab: 'Mac mini',
+    available: true,
     apps: [
       { id: 'xcode', name: 'Xcode', kind: 'code', color: '#3d7bf2' },
       { id: 'fcp', name: 'Final Cut Pro', kind: 'timeline', color: '#2d2f35' },
@@ -35,6 +37,7 @@ const sources: Source[] = [
     id: 'win',
     name: 'Windows PC',
     tab: 'Windows',
+    available: false,
     apps: [
       { id: 'excel', name: 'Excel', kind: 'grid', color: '#22834f' },
       { id: 'vs', name: 'Visual Studio', kind: 'code', color: '#7b4fc9' },
@@ -117,12 +120,12 @@ open(sources[0].apps[0])
         <span class="sc__beta">Beta</span>
         <h2>另一台的 App，开成这台的窗口</h2>
         <p>
-          在 MacBook 上直接用 Mac mini 里的 Xcode、Final Cut Pro，或者 Windows 上的 Excel。不是把整块屏幕投过来：每个应用一个独立窗口，可以拖动、缩放、最小化。
+          在 MacBook 上直接用 Mac mini 里的 Xcode、Final Cut Pro。不是把整块屏幕投过来：每个应用一个独立窗口，可以拖动、缩放、最小化。
         </p>
         <ul class="sc__list">
           <li>从应用列表里挑，正在运行的排在前面</li>
           <li>中文输入法的候选框跟着窗口一起过来</li>
-          <li>Windows 应用通过 RemoteApp 打开，走 DeskFuse 的加密连接，不用对局域网开放远程桌面端口</li>
+          <li>Windows 版正在开发，即将推出</li>
         </ul>
       </div>
 
@@ -136,10 +139,11 @@ open(sources[0].apps[0])
                 type="button"
                 role="tab"
                 :aria-selected="sourceId === s.id"
+                :disabled="!s.available"
                 :class="{ 'is-on': sourceId === s.id }"
                 @click="sourceId = s.id"
               >
-                {{ s.tab }}
+                {{ s.tab }}{{ s.available ? '' : '（即将推出）' }}
               </button>
             </div>
             <ul class="picker__apps">
@@ -244,6 +248,11 @@ open(sources[0].apps[0])
   background: #fff;
   color: var(--c-ink);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.picker__sources button:disabled {
+  color: var(--c-muted);
+  cursor: default;
 }
 
 .picker__apps {
