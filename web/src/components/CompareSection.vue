@@ -9,7 +9,7 @@ interface Row {
 
 const rows: Row[] = [
   { feature: '键鼠跨屏', apple: ['yes', '需要同一个 Apple 账号'], deskflow: ['partial', '屏幕位置不能自由摆放'], deskfuse: ['yes', '按真实位置摆放'] },
-  { feature: '远程应用窗口', apple: ['partial', '屏幕共享只能看整块屏幕'], deskflow: ['no'], deskfuse: ['yes', '单个应用开成本机窗口，默认虚拟屏，含 Windows'] },
+  { feature: '远程应用窗口', apple: ['partial', '屏幕共享只能看整块屏幕'], deskflow: ['no'], deskfuse: ['yes', '单个应用开成本机窗口，默认虚拟屏'] },
   { feature: '共享麦克风', apple: ['no'], deskflow: ['no'], deskfuse: ['yes', '另一台多出一个虚拟麦克风'] },
   { feature: '剪贴板同步', apple: ['yes', '依赖 iCloud，时好时坏'], deskflow: ['partial', '只有文字和小图片'], deskfuse: ['yes', '保留原生格式'] },
   { feature: '剪贴板历史', apple: ['no'], deskflow: ['no'], deskfuse: ['yes', '跨设备同步，可搜图片里的文字'] },

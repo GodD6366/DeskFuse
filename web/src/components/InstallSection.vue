@@ -2,11 +2,9 @@
 import { useDownloads } from '../composables/useDownloads'
 import { useCopy } from '../composables/useCopy'
 import { HOMEBREW_SCRIPT, HOMEBREW_UPGRADE } from '../config/install'
-import { REPOSITORY_URL } from '../config/distribution'
 
 const { tag, prerelease, releaseUrl, arm64, intel, arm64Size } = useDownloads()
 const { copied, copy } = useCopy()
-const releasesUrl = `${REPOSITORY_URL}/releases`
 </script>
 
 <template>
@@ -67,10 +65,7 @@ const releasesUrl = `${REPOSITORY_URL}/releases`
             <h3>以后的更新</h3>
             <p>在「设置 › 关于与更新」里检查新版本。用 Homebrew 安装的，执行：</p>
             <pre><code>{{ HOMEBREW_UPGRADE }}</code></pre>
-            <p>
-              Windows 版还在测试，暂不提供下载。旧版本见
-              <a class="link" :href="releasesUrl" target="_blank" rel="noopener">全部版本</a>。
-            </p>
+            <p>Windows 版正在开发，即将推出。</p>
           </div>
         </aside>
       </div>
