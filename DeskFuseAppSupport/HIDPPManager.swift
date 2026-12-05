@@ -100,6 +100,8 @@ public enum HIDPPManagerError: Error, Sendable, Equatable {
     case divertUnavailable
     case divertManifestWriteFailed(String)
     case divertOverflow(String)
+    case buttonSpySessionNotFound(UUID)
+    case buttonSpyUnavailable
 }
 
 public enum HIDPPManagerOperationKind: String, Sendable, Equatable {
@@ -110,6 +112,8 @@ public enum HIDPPManagerOperationKind: String, Sendable, Equatable {
     case write
     case divertArm
     case divertRestore
+    case buttonSpyStart
+    case buttonSpyStop
 }
 
 public struct HIDPPManagerOperationRecord: Sendable, Equatable {
@@ -251,6 +255,53 @@ public struct HIDPPManagerDivertReceipt: Sendable, Equatable {
     }
 }
 
+public struct HIDPPManagerButtonSpyStatus: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let endpointID: UUID
+    public let deviceIndex: HIDPPDeviceIndex
+    public let buttonCount: Int
+    public let controlIDs: [UInt16]
+    public let isActive: Bool
+    public let lastError: String?
+
+    public init(
+        id: UUID,
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex,
+        buttonCount: Int,
+        controlIDs: [UInt16],
+        isActive: Bool,
+        lastError: String?
+    ) {
+        self.id = id
+        self.endpointID = endpointID
+        self.deviceIndex = deviceIndex
+        self.buttonCount = buttonCount
+        self.controlIDs = controlIDs
+        self.isActive = isActive
+        self.lastError = lastError
+    }
+}
+
+public struct HIDPPManagerButtonSpyReceipt: Sendable, Equatable {
+    public let generation: UInt64
+    public let sessionID: UUID
+    public let buttonCount: Int
+    public let controlIDs: [UInt16]
+
+    public init(
+        generation: UInt64,
+        sessionID: UUID,
+        buttonCount: Int,
+        controlIDs: [UInt16]
+    ) {
+        self.generation = generation
+        self.sessionID = sessionID
+        self.buttonCount = buttonCount
+        self.controlIDs = controlIDs
+    }
+}
+
 /// App-facing HID++ manager. It owns explicit lifecycle, bounded serial reads
 /// and writes, generation checks, readback reporting, and the official-driver
 /// conflict gate. It does not start IOKit until `start()` is called.
@@ -263,6 +314,7 @@ public final class HIDPPManager {
     public private(set) var devices: [HIDPPManagerDeviceStatus] = []
     public private(set) var receivers: [HIDPPManagerReceiverStatus] = []
     public private(set) var divertStatuses: [HIDPPManagerDivertStatus] = []
+    public private(set) var buttonSpyStatuses: [HIDPPManagerButtonSpyStatus] = []
     public private(set) var lastOperation: HIDPPManagerOperationRecord?
     public private(set) var lastError: String?
 
@@ -279,6 +331,8 @@ public final class HIDPPManager {
     }
 
     private let driverDetector: @MainActor () -> Set<HIDPPOfficialDriver>
+    private let divertStateDirectory: URL
+    private let divertLeaseDirectory: URL
     private let serial = HIDPPManagerSerialGate()
     private var pendingOperations = 0
     private var discovery: HIDPPHIDDiscovery?
@@ -288,13 +342,30 @@ public final class HIDPPManager {
     private var capabilitiesByDevice: [DeviceKey: HIDPPCapabilities] = [:]
     private var deviceStatusIDs: [DeviceKey: UUID] = [:]
     private var divertSessions: [UUID: HIDPPDivertSession<MouseIntentEvent>] = [:]
+    private var buttonSpySessions: [UUID: HIDPPMouseButtonSpySession<MouseIntentEvent>] = [:]
+
+    public static func defaultDivertStateDirectory() -> URL {
+        let base = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        ).first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return base
+            .appendingPathComponent("DeskFuse", isDirectory: true)
+            .appendingPathComponent("HIDPPDivert", isDirectory: true)
+    }
 
     public init(
-        driverDetector: (@MainActor () -> Set<HIDPPOfficialDriver>)? = nil
+        driverDetector: (@MainActor () -> Set<HIDPPOfficialDriver>)? = nil,
+        divertStateDirectory: URL? = nil,
+        divertLeaseDirectory: URL? = nil
     ) {
         self.driverDetector = driverDetector ?? {
             HIDPPOfficialDriverDetector().detect()
         }
+        let stateDirectory = divertStateDirectory ?? Self.defaultDivertStateDirectory()
+        self.divertStateDirectory = stateDirectory
+        self.divertLeaseDirectory = divertLeaseDirectory
+            ?? stateDirectory.appendingPathComponent("leases", isDirectory: true)
     }
 
     /// Starts IOHIDManager discovery. Starting does not probe or write a device;
@@ -356,6 +427,7 @@ public final class HIDPPManager {
         generation += 1
         state = .stopping
         abandonAllDivertSessions()
+        abandonAllButtonSpySessions()
 
         let currentDiscovery = self.discovery
         self.discovery = nil
@@ -902,6 +974,9 @@ public final class HIDPPManager {
                     beforeDeviceWrite: {
                         try await self.ensureRunning(expected, requiresWritePermission: true)
                         try await beforeDeviceWrite()
+                    },
+                    onRollbackReceipt: { rollback in
+                        await self.writeDivertRecoveryReceipt(rollback)
                     }
                 )
             } catch HIDPPDivertSessionError.armFailed(let underlying, let rollbackErrors) {
@@ -910,7 +985,11 @@ public final class HIDPPManager {
             }
 
             guard self.generation == expected, self.state == .running else {
-                if (try? await session.restore(reason: .managerStop))?.restored != true {
+                let staleRestore = try? await session.restore(reason: .managerStop)
+                if let recovery = staleRestore?.recovery {
+                    self.writeDivertRecoveryReceipt(recovery)
+                }
+                if staleRestore?.restored != true {
                     onUnverifiedArm(arm.manifestPath)
                 }
                 throw HIDPPManagerError.staleGeneration(
@@ -971,6 +1050,9 @@ public final class HIDPPManager {
                     requiresWritePermission: false
                 )
             }
+            if let recovery = receipt.recovery {
+                self.writeDivertRecoveryReceipt(recovery)
+            }
             if receipt.restored {
                 self.divertSessions.removeValue(forKey: sessionID)
                 self.divertStatuses.removeAll { $0.id == sessionID }
@@ -986,6 +1068,55 @@ public final class HIDPPManager {
         return receipt
     }
 
+    /// Recovers DeskFuse's own unrecovered divert manifests left behind by an
+    /// unclean exit (crash, forced termination, or update replacement) for one
+    /// exact endpoint and device index. Never clears third-party diverts.
+    public func recoverUnrecoveredDiverts(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex
+    ) async throws -> HIDPPDivertStaleRecoveryResult {
+        let expected = generation
+        return try await perform(
+            kind: .divertRestore,
+            target: "divert.recover-stale endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue)",
+            endpointID: endpointID,
+            deviceIndex: deviceIndex,
+            requiresWritePermission: false,
+            describe: { (result: HIDPPDivertStaleRecoveryResult) in
+                switch result {
+                case .nonePending:
+                    "none-pending"
+                case let .recovered(receipts):
+                    "recovered=\(receipts.count)"
+                case let .heldByLiveLease(ownerPID):
+                    "held-by-pid=\(ownerPID)"
+                case .conflict:
+                    "conflict"
+                case .notVerifiable:
+                    "not-verifiable"
+                }
+            }
+        ) {
+            let feature = try self.reprogFeature(
+                endpointID: endpointID,
+                deviceIndex: deviceIndex
+            )
+            let endpoint = try self.endpoint(id: endpointID)
+            let stateStore = HIDPPDivertStateStore(directory: self.divertStateDirectory)
+            let leaseStore = HIDPPDivertLeaseStore(directory: self.divertLeaseDirectory)
+            return try await HIDPPDivertRecovery().recoverUnrecoveredManifests(
+                endpoint: endpoint.identity,
+                deviceIndex: deviceIndex,
+                feature: feature,
+                stateStore: stateStore,
+                leaseStore: leaseStore,
+                beforeWrite: {
+                    try await self.ensureRunning(expected, requiresWritePermission: false)
+                }
+            )
+        }
+    }
+
     public func divertSnapshot(
         sessionID: UUID
     ) async throws -> HIDPPDivertSessionSnapshot {
@@ -993,6 +1124,176 @@ public final class HIDPPManager {
             throw HIDPPManagerError.divertSessionNotFound(sessionID)
         }
         return await session.snapshot
+    }
+
+    /// Starts non-destructive HID++ `0x8110` (`MOUSE_BUTTON_SPY`) observation
+    /// for one exact endpoint/device/control set (e.g. G502 LIGHTSPEED).
+    public func startMouseButtonSpy(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex,
+        controlIDs: Set<UInt16>,
+        profileID: UUID,
+        profileVersion: UInt64,
+        expectedDeviceName: String? = nil,
+        onIntent: @escaping @Sendable (MouseIntentEvent) -> Void,
+        onOverflow: (@Sendable (String) -> Void)? = nil,
+        beforeDeviceWrite: @escaping @MainActor @Sendable () throws -> Void = {}
+    ) async throws -> HIDPPManagerButtonSpyReceipt {
+        let expected = generation
+        let result = try await perform(
+            kind: .buttonSpyStart,
+            target: "buttonSpy.start endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue)",
+            endpointID: endpointID,
+            deviceIndex: deviceIndex,
+            requiresWritePermission: true,
+            describe: { (receipt: HIDPPManagerButtonSpyReceipt) in
+                "buttons=\(receipt.buttonCount) controls=\(receipt.controlIDs.count)"
+            }
+        ) {
+            let manager = self
+            guard self.buttonSpySessions.count < 8 else {
+                throw HIDPPManagerError.deviceCapacity
+            }
+            guard !self.buttonSpyStatuses.contains(where: {
+                $0.endpointID == endpointID && $0.deviceIndex == deviceIndex
+            }) else {
+                throw HIDPPManagerError.buttonSpyUnavailable
+            }
+
+            let feature = try self.mouseButtonSpyFeature(
+                endpointID: endpointID,
+                deviceIndex: deviceIndex
+            )
+            let endpoint = try self.endpoint(id: endpointID)
+            if let expectedDeviceName,
+               try await endpoint.makeDeviceSession(deviceIndex: deviceIndex).deviceName() != expectedDeviceName {
+                throw HIDPPManagerError.deviceNameChanged
+            }
+
+            let spyID = UUID()
+            let session = try HIDPPMouseButtonSpySession(
+                sessionID: spyID,
+                feature: feature,
+                controlIDs: controlIDs,
+                eventBuilder: Self.rawMouseIntentEventBuilder(
+                    profileID: profileID,
+                    profileVersion: profileVersion
+                ),
+                onEvent: onIntent,
+                onOverflow: { [weak manager] message in
+                    Task { @MainActor in
+                        manager?.handleButtonSpyOverflow(
+                            message,
+                            sessionID: spyID,
+                            automaticallyStop: onOverflow == nil
+                        )
+                    }
+                    onOverflow?(message)
+                }
+            )
+
+            let buttonCount = try await session.start {
+                try await self.ensureRunning(expected, requiresWritePermission: true)
+                try await beforeDeviceWrite()
+            }
+
+            guard self.generation == expected, self.state == .running else {
+                try? await session.stop()
+                throw HIDPPManagerError.staleGeneration(
+                    expected: expected,
+                    actual: self.generation
+                )
+            }
+            guard !endpoint.isClosed else {
+                session.abandonSynchronously()
+                throw HIDPPIOError.closed
+            }
+
+            let monitored = session.monitoredControls.sorted()
+            self.buttonSpySessions[spyID] = session
+            self.buttonSpyStatuses.removeAll { $0.id == spyID }
+            self.buttonSpyStatuses.append(
+                HIDPPManagerButtonSpyStatus(
+                    id: spyID,
+                    endpointID: endpointID,
+                    deviceIndex: deviceIndex,
+                    buttonCount: buttonCount,
+                    controlIDs: monitored,
+                    isActive: true,
+                    lastError: nil
+                )
+            )
+            return HIDPPManagerButtonSpyReceipt(
+                generation: expected,
+                sessionID: spyID,
+                buttonCount: buttonCount,
+                controlIDs: monitored
+            )
+        }
+        return result
+    }
+
+    public func stopMouseButtonSpy(sessionID: UUID) async throws {
+        guard let session = buttonSpySessions[sessionID],
+              let status = buttonSpyStatuses.first(where: { $0.id == sessionID })
+        else {
+            throw HIDPPManagerError.buttonSpySessionNotFound(sessionID)
+        }
+        _ = try await perform(
+            kind: .buttonSpyStop,
+            target: "buttonSpy.stop session=\(sessionID.uuidString)",
+            endpointID: status.endpointID,
+            deviceIndex: status.deviceIndex,
+            requiresWritePermission: false,
+            describe: { (_: Bool) in "stopped" }
+        ) {
+            self.buttonSpySessions.removeValue(forKey: sessionID)
+            self.buttonSpyStatuses.removeAll { $0.id == sessionID }
+            try await session.stop()
+            return true
+        }
+    }
+
+    nonisolated private static func rawMouseIntentEventBuilder(
+        profileID: UUID,
+        profileVersion: UInt64
+    ) -> @Sendable (UInt16, HIDPPDivertPhase) -> MouseIntentEvent? {
+        { controlID, phase in
+            let mousePhase: MouseIntentPhase
+            switch phase {
+            case .down: mousePhase = .down
+            case .up: mousePhase = .up
+            case .cancel: mousePhase = .cancel
+            }
+            return try? MouseIntentEvent(
+                profileID: profileID,
+                profileVersion: profileVersion,
+                controlID: controlID,
+                phase: mousePhase
+            )
+        }
+    }
+
+    private func handleButtonSpyOverflow(_ message: String, sessionID: UUID, automaticallyStop: Bool) {
+        lastError = message
+        if let index = buttonSpyStatuses.firstIndex(where: { $0.id == sessionID }) {
+            let old = buttonSpyStatuses[index]
+            buttonSpyStatuses[index] = HIDPPManagerButtonSpyStatus(
+                id: old.id,
+                endpointID: old.endpointID,
+                deviceIndex: old.deviceIndex,
+                buttonCount: old.buttonCount,
+                controlIDs: old.controlIDs,
+                isActive: false,
+                lastError: message
+            )
+        }
+        onFailure(HIDPPManagerError.divertOverflow(message))
+        notify()
+        guard automaticallyStop else { return }
+        Task { @MainActor [weak self] in
+            try? await self?.stopMouseButtonSpy(sessionID: sessionID)
+        }
     }
 
     nonisolated private static func mouseIntentEventBuilder(
@@ -1018,21 +1319,20 @@ public final class HIDPPManager {
     private func writeDivertManifest(
         _ manifest: HIDPPDivertRecoveryManifest
     ) throws -> String {
-        let base = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-        let directory = base
-            .appendingPathComponent("DeskFuse", isDirectory: true)
-            .appendingPathComponent("HIDPPDivert", isDirectory: true)
         do {
-            return try HIDPPDivertStateStore(directory: directory)
+            return try HIDPPDivertStateStore(directory: divertStateDirectory)
                 .write(manifest).path
         } catch {
             throw HIDPPManagerError.divertManifestWriteFailed(
                 String(describing: error)
             )
         }
+    }
+
+    private func writeDivertRecoveryReceipt(_ receipt: HIDPPDivertRecoveryReceipt) {
+        guard !receipt.manifestPath.isEmpty else { return }
+        _ = try? HIDPPDivertStateStore(directory: divertStateDirectory)
+            .writeReceipt(receipt, nextTo: URL(fileURLWithPath: receipt.manifestPath))
     }
 
     private func handleDivertOverflow(_ message: String, sessionID: UUID, automaticallyRestore: Bool) {
@@ -1307,6 +1607,26 @@ public final class HIDPPManager {
         return feature
     }
 
+    private func mouseButtonSpyFeature(
+        endpointID: UUID,
+        deviceIndex: HIDPPDeviceIndex
+    ) throws -> HIDPPMouseButtonSpyFeature {
+        let (session, capabilities) = try deviceSession(
+            endpointID: endpointID,
+            deviceIndex: deviceIndex
+        )
+        guard let feature = HIDPPMouseButtonSpyFeature(
+            channel: session.channel,
+            deviceIndex: deviceIndex,
+            capabilities: capabilities
+        ) else {
+            throw HIDPPManagerError.featureUnavailable(
+                .mouseButtonSpy
+            )
+        }
+        return feature
+    }
+
     private func endpointAdded(_ endpoint: HIDPPHIDEndpoint) {
         guard discovery != nil, state == .running || state == .starting,
               !endpoint.isClosed
@@ -1341,6 +1661,7 @@ public final class HIDPPManager {
 
     private func removeEndpoint(id: UUID) {
         abandonDivertSessions(endpointID: id)
+        abandonButtonSpySessions(endpointID: id)
         endpointObjects.removeValue(forKey: id)
         endpointIDs = endpointIDs.filter { $0.value != id }
         sessions = sessions.filter { $0.key.endpointID != id }
@@ -1355,6 +1676,8 @@ public final class HIDPPManager {
     private func clearRuntimeState() {
         divertSessions.removeAll(keepingCapacity: false)
         divertStatuses.removeAll(keepingCapacity: false)
+        buttonSpySessions.removeAll(keepingCapacity: false)
+        buttonSpyStatuses.removeAll(keepingCapacity: false)
         endpointObjects.removeAll(keepingCapacity: false)
         endpointIDs.removeAll(keepingCapacity: false)
         sessions.removeAll(keepingCapacity: false)
@@ -1382,6 +1705,25 @@ public final class HIDPPManager {
             divertSessions.removeValue(forKey: id)
         }
         divertStatuses.removeAll { $0.endpointID == endpointID }
+    }
+
+    private func abandonAllButtonSpySessions() {
+        for session in buttonSpySessions.values {
+            session.abandonSynchronously()
+        }
+        buttonSpySessions.removeAll(keepingCapacity: false)
+        buttonSpyStatuses.removeAll(keepingCapacity: false)
+    }
+
+    private func abandonButtonSpySessions(endpointID: UUID) {
+        let ids = buttonSpyStatuses
+            .filter { $0.endpointID == endpointID }
+            .map(\.id)
+        for id in ids {
+            buttonSpySessions[id]?.abandonSynchronously()
+            buttonSpySessions.removeValue(forKey: id)
+        }
+        buttonSpyStatuses.removeAll { $0.endpointID == endpointID }
     }
 
     private func notify() {

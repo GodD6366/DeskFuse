@@ -48,6 +48,15 @@ struct MicrophonePageView: View {
                 storedSide = next.rawValue
                 if next == .provider {
                     closeMaintenance()
+                    if NativeAudioCapture.microphonePermission != .authorized {
+                        PermissionCoordinator.shared.ensurePermissions(
+                            .microphoneProvider,
+                            onGrantedLater: { [weak model] in
+                                permission = NativeAudioCapture.microphonePermission
+                                model?.microphoneDemandChanged()
+                            }
+                        )
+                    }
                 }
                 model.microphoneDemandChanged()
             }
@@ -165,6 +174,13 @@ struct MicrophonePageView: View {
         .onReceive(audioComponents?.$state.eraseToAnyPublisher() ?? Just(.checking).eraseToAnyPublisher()) {
             componentState = $0
         }
+        .onReceive(PermissionCoordinator.shared.$snapshot) { _ in
+            let next = NativeAudioCapture.microphonePermission
+            if permission != next {
+                permission = next
+                model.microphoneDemandChanged()
+            }
+        }
         .task(id: shouldTrackReaderApps) {
             guard shouldTrackReaderApps else {
                 readerAppNames = []
@@ -216,10 +232,10 @@ struct MicrophonePageView: View {
     private var stageBackground: some View {
         RadialGradient(
             colors: [
-                DFPalette.control(scheme).opacity(scheme == .dark ? 0.5 : 0.45),
+                DFPalette.systemAccent.opacity(scheme == .dark ? 0.08 : 0.05),
                 Color.clear,
             ],
-            center: .init(x: 0.5, y: 0.44),
+            center: .init(x: 0.5, y: 0.42),
             startRadius: 24,
             endRadius: 430
         )
@@ -285,11 +301,7 @@ struct MicrophonePageView: View {
         }
         .padding(.horizontal, DFSpace.xs)
         .padding(.vertical, 3)
-        .background(DFPalette.surface(scheme), in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-        }
+        .dfGlassPill()
     }
 
     private func spotlightChipContent(
@@ -314,7 +326,7 @@ struct MicrophonePageView: View {
         .padding(.horizontal, DFSpace.s)
         .frame(height: 24)
         .background(
-            isCurrent ? DFPalette.accent.opacity(scheme == .dark ? 0.18 : 0.10) : Color.clear,
+            isCurrent ? DFPalette.glassActivePill(scheme) : Color.clear,
             in: Capsule()
         )
         .contentShape(Capsule())
@@ -843,12 +855,22 @@ struct MicrophonePageView: View {
         .frame(width: diameter, height: diameter)
         .background {
             Circle()
-                .fill(DFPalette.surface(scheme))
-                .shadow(color: DFShadow.hoverColor, radius: 18, y: 6)
+                .fill(DFPalette.glassSelectedBlockFill(scheme))
+                .shadow(
+                    color: status.visual == .streaming
+                        ? DFPalette.glassSelectionShadow(scheme)
+                        : DFPalette.glassHoverShadow(scheme),
+                    radius: status.visual == .streaming ? 20 : 16,
+                    y: 5
+                )
         }
         .overlay {
             Circle()
-                .strokeBorder(borderColor, lineWidth: 1)
+                .strokeBorder(DFPalette.glassSpecularBorder(scheme), lineWidth: 1)
+        }
+        .overlay {
+            Circle()
+                .strokeBorder(borderColor, lineWidth: status.visual == .streaming ? 1.5 : 0.75)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(status.title)，\(status.coreLabel)")
@@ -935,12 +957,16 @@ struct MicrophonePageView: View {
                             .font(DFType.icon(.micro, weight: .semibold))
                             .dfSecondaryText()
                     }
-                    .padding(.horizontal, DFSpace.s)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, DFSpace.s + 2)
+                    .padding(.vertical, 3)
+                    .background(DFPalette.glassStagePillFill(scheme), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                    }
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .padding(.top, 2)
+                .buttonStyle(.dfPressScale)
+                .padding(.top, 3)
                 .accessibilityLabel("声音来源：\(titleText)")
             } else {
                 Text(titleText)
@@ -1159,10 +1185,10 @@ struct MicrophonePageView: View {
     ) -> some View {
         let strokeColor: Color = hasWarning
             ? DFPalette.warning.opacity(0.5)
-            : (isStreaming ? badgeTone.color.opacity(0.38) : DFPalette.line(scheme))
+            : (isStreaming ? badgeTone.color.opacity(0.45) : DFPalette.glassBlockBorder(scheme))
 
         let badgeBackground: Color = badgeTone == .neutral
-            ? DFPalette.surface(scheme)
+            ? DFPalette.glassSelectedBlockFill(scheme)
             : badgeTone.color
 
         let badgeForeground: Color = badgeTone == .neutral
@@ -1172,10 +1198,16 @@ struct MicrophonePageView: View {
         return ZStack(alignment: .bottomTrailing) {
             ZStack {
                 Circle()
-                    .fill(DFPalette.surface(scheme))
-                    .shadow(color: DFShadow.hoverColor, radius: 14, y: 4)
+                    .fill(DFPalette.glassBlockFill(scheme))
+                    .shadow(
+                        color: isStreaming ? DFPalette.glassSelectionShadow(scheme) : DFPalette.glassAmbientShadow(scheme),
+                        radius: 14,
+                        y: 4
+                    )
                 Circle()
-                    .strokeBorder(strokeColor, lineWidth: 1)
+                    .strokeBorder(DFPalette.glassSpecularBorder(scheme), lineWidth: 0.9)
+                Circle()
+                    .strokeBorder(strokeColor, lineWidth: isStreaming ? 1.25 : 0.75)
                 art()
             }
             .frame(width: diameter, height: diameter)
@@ -1184,7 +1216,7 @@ struct MicrophonePageView: View {
                 Circle()
                     .fill(badgeBackground)
                 Circle()
-                    .strokeBorder(DFPalette.surface(scheme), lineWidth: 1.5)
+                    .strokeBorder(DFPalette.glassSelectedBlockFill(scheme), lineWidth: 1.5)
                 badge()
                     .foregroundStyle(badgeForeground)
             }
@@ -1284,20 +1316,21 @@ struct MicrophonePageView: View {
     private var permissionActionButton: some View {
         if permission == .authorized {
             DFStatusPill(text: "已允许", tone: .success)
-        } else if permission == .notDetermined {
-            Button("请求权限") {
-                Task { @MainActor in
-                    permission = await NativeAudioCapture.requestMicrophonePermission()
-                }
-            }
-            .buttonStyle(.df(.primary, compact: true))
         } else {
-            Button("打开系统设置") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                    NSWorkspace.shared.open(url)
-                }
+            Button(permission == .notDetermined ? "请求权限" : "前往授权") {
+                PermissionCoordinator.shared.ensurePermissions(
+                    .microphoneProvider,
+                    onAlreadyGranted: {
+                        permission = NativeAudioCapture.microphonePermission
+                        model.microphoneDemandChanged()
+                    },
+                    onGrantedLater: { [weak model] in
+                        permission = NativeAudioCapture.microphonePermission
+                        model?.microphoneDemandChanged()
+                    }
+                )
             }
-            .buttonStyle(.df(.secondary, compact: true))
+            .buttonStyle(.df(permission == .notDetermined ? .primary : .secondary, compact: true))
         }
     }
 
@@ -1357,28 +1390,20 @@ struct MicrophonePageView: View {
                 .foregroundStyle(Color.primary)
                 .padding(.horizontal, DFSpace.s + 3)
                 .frame(height: DFMetrics.compactControlHeight)
-                .background(DFPalette.control(scheme), in: Capsule())
+                .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
                 .overlay {
                     Capsule()
-                        .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                        .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
                 }
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.dfPressScale)
             .accessibilityLabel("驱动维护")
         }
         .padding(.leading, DFSpace.l)
         .padding(.trailing, 7)
         .frame(height: 38)
-        .background {
-            Capsule()
-                .fill(DFPalette.surface(scheme))
-                .shadow(color: DFShadow.hoverColor, radius: 12, y: 3)
-        }
-        .overlay {
-            Capsule()
-                .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-        }
+        .dfGlassPill()
     }
 }
 

@@ -75,8 +75,9 @@ changed_files() {
 }
 
 build_once() {
-  # 正式 Bundle ID + 团队签名 + debug 配置：共用正式数据与权限，且保持增量构建速度。
-  local build_args=(--production --configuration debug --channel development --no-zip)
+  # 正式 Bundle ID + 团队签名 + debug 配置：共用正式数据与权限，且保持增量构建速度；
+  # 显式加 --no-install，确保不覆写 /Applications/DeskFuse.app（避免把 lan 通道覆盖成 development）。
+  local build_args=(--production --configuration debug --channel development --no-zip --no-install)
   if [[ "$launch" == 1 ]]; then
     build_args+=(--auto) # 停掉旧进程、替换 bundle、重新启动
   fi

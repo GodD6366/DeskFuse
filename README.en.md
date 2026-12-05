@@ -6,21 +6,21 @@ DeskFuse has its own application identity, protocol and data directory. First la
 
 A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse between trusted devices. The native interface contracts are the [history window](DeskFuseApp/DESIGN.md) and [devices window](DeskFuseApp/DEVICES_DESIGN.md).
 
-> **Repository state**: `main` is the rewritten macOS native implementation (v2, macOS 15+), shipping signed and notarized dual-architecture builds from `0.9.0`. The v1 Rust/Go/Windows sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
+> **Repository state**: `main` is the rewritten macOS native implementation (v2, macOS 14+), shipping signed and notarized dual-architecture builds from `0.9.0`. The v1 Rust/Go/Windows sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
 
 > Released builds: GitHub ships macOS arm64 and Intel installers; Windows support is Beta, and a passing build is not two-device acceptance.
 
 ## What it does
 
-- A two-step first-run setup: guided system permissions first, then feature defaults. Clipboard, keyboard/mouse sharing and remote applications start on; mouse buttons and microphone stay off, and every feature has a demo animation. It also runs on an existing installation until that Mac completes the current setup.
+- A two-step first-run setup: guided system permissions first, then feature defaults. Clipboard and keyboard/mouse sharing start on; mouse buttons and microphone stay off, and every feature has a demo animation. It also runs on an existing installation until that Mac completes the current setup.
 - Discover or manually pair trusted devices over IPv4; connection state and blockers stay visible. Permissions are requested on demand after setup.
 - Sync text, images and native clipboard formats; history groups by type and supports manual lists.
 - One file transfer page with a send area, the transfer queue and phone QR sharing; files transfer on demand, names and folder structure are preserved, and the history cache has a size limit and cleanup receipts.
 - A file shelf: drag files in to stage them, drag them out in batches, or send them to another device.
 - Keyboard/mouse sharing workspace: real display layout, device activation, permission state and emergency reclaim; paired online Macs join automatically.
+- Remote control workspace: switch the target Mac in one page, preview its real display layout and open a remote desktop window, or pull a remote application into its own local window; hardware video codecs carry the screen while mouse, keyboard, scrolling and system shortcuts act on the remote Mac.
 - A health indicator in the sidebar footer summarizes anything that needs attention, and errors stay until handled or dismissed.
 - Workflows are an advanced feature, off by default and enabled from Settings → Advanced.
-- Beta: remote applications (macOS windows and Windows RemoteApp).
 
 Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [development plan](docs/v2-native/DEVELOPMENT_PLAN.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
 
@@ -42,9 +42,9 @@ Sources (2026-09-15): [Apple Universal Control](https://support.apple.com/en-us/
 
 | Platform | Status |
 | --- | --- |
-| macOS 15+, Apple Silicon | Primary target (v2 native): arm64 app package (zip); DMG kept for older clients |
+| macOS 14+, Apple Silicon | Primary target (v2 native): arm64 app package (zip); DMG kept for older clients |
 | macOS 26+ | Native Liquid Glass for navigation and actions; standard materials on older systems |
-| macOS 15+, Intel Mac | x86_64 app package (zip) and DMG are released; behavior and device acceptance are tracked separately from arm64 |
+| macOS 14+, Intel Mac | x86_64 app package (zip) and DMG are released; behavior and device acceptance are tracked separately from arm64 |
 | Windows x64 | Beta; Authenticode-signed installer; installation, SCM, NLA, RemoteApp and device acceptance are tracked separately |
 | Linux | Not a first-release target |
 
@@ -52,7 +52,7 @@ Sources (2026-09-15): [Apple Universal Control](https://support.apple.com/en-us/
 
 Downloads: [GitHub Releases](https://github.com/GodD6366/DeskFuse/releases) or the [website](https://deskfuse.godd.cc). v0.7.0 and earlier installers stay in the retired [release repository](https://github.com/GodD6366/deskfuse-release/releases).
 
-### Homebrew (macOS 15+, Apple Silicon)
+### Homebrew (macOS 14+, Apple Silicon)
 
 ```sh
 brew trust --cask godd6366/deskfuse/deskfuse
@@ -84,7 +84,7 @@ GitHub prereleases built with Apple credentials are Developer ID signed and nota
 
 ## Build from source
 
-`main` is a single SwiftPM package at the repository root. Requires an Apple Silicon Mac, full **Xcode 27+ (macOS 27+ SDK, Swift 6.4)** and Python 3.11+; Command Line Tools alone are not enough. The runtime target is macOS 15+; the only dependencies are system frameworks and the repository-pinned libopus.
+`main` is a single SwiftPM package at the repository root. Requires an Apple Silicon Mac, full **Xcode 27+ (macOS 27+ SDK, Swift 6.4)** and Python 3.11+; Command Line Tools alone are not enough. The runtime target is macOS 14+; the only dependencies are system frameworks and the repository-pinned libopus.
 
 ```sh
 git clone git@github.com:GodD6366/DeskFuse.git

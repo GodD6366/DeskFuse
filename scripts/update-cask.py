@@ -57,7 +57,7 @@ cask "{DISTRIBUTION["cask_token"]}" do
   desc "Clipboard, file transfer and input sharing for trusted devices"
   homepage "{HOMEPAGE}"
 
-  depends_on macos: :sequoia
+  depends_on macos: :sonoma
   depends_on arch: :arm64
 
   app "{DISTRIBUTION["app_bundle"]}"

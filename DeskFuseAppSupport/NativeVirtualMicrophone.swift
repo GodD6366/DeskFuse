@@ -3,7 +3,6 @@
 import CAudioRing
 import DeskFuseCore
 import Foundation
-import Synchronization
 
 public enum NativeVirtualMicrophoneError: Error, Equatable, Sendable {
     case invalidEndpoint(String)

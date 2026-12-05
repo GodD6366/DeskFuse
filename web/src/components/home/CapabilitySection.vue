@@ -51,9 +51,9 @@ const capabilities: Capability[] = [
   },
   {
     id: 'remote', name: '远程应用', icon: 'window', tagline: '高负载应用，留在另一台', badge: 'Beta', title: '高负载应用，跑在另一台 Mac 上',
-    body: '把 Xcode、Final Cut、Excel 这类吃内存和显卡的应用放在另一台 Mac 运行，这台只负责窗口、输入和显示。默认开启独立虚拟屏，不会被那台电脑自己的桌面挡住。',
-    points: ['每个应用一个独立窗口，不是整块屏幕投屏', '虚拟屏幕默认开启，可在设置里关闭', 'Windows 应用走 RemoteApp，不开放 RDP 端口'],
-    note: 'macOS 窗口与 Windows RemoteApp；虚拟屏幕仍属实验性功能', flow: ['另一台 Mac', '应用在那里运行', '这台 Mac', '窗口在这里显示'], flowIcon: 'window',
+    body: '把 Xcode、Final Cut 这类吃内存和显卡的应用放在另一台 Mac 运行，这台只负责窗口、输入和显示。默认开启独立虚拟屏，不会被那台电脑自己的桌面挡住。',
+    points: ['每个应用一个独立窗口，不是整块屏幕投屏', '虚拟屏幕默认开启，可在设置里关闭', 'Windows 版正在开发，即将推出'],
+    note: 'macOS 窗口；虚拟屏幕仍属实验性功能，Windows 版即将推出', flow: ['另一台 Mac', '应用在那里运行', '这台 Mac', '窗口在这里显示'], flowIcon: 'window',
   },
 ]
 

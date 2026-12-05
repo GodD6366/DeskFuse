@@ -50,6 +50,46 @@ public actor MouseProfileStore {
         }
         try save(profiles)
     }
+    public static func active(in profiles: [MouseProfile]) -> MouseProfile? {
+        profiles.max { ($0.version, $0.id.uuidString) < ($1.version, $1.id.uuidString) }
+    }
+
+    public func edit(previous: MouseProfile?, name: String, global: [MouseControlMapping],
+                     applications: [MouseApplicationMapping]) throws -> [MouseProfile] {
+        var profiles = try load()
+        let current = Self.active(in: profiles)
+        guard current == previous else { throw MouseProfileError.versionConflict }
+        let version = current?.version ?? 0
+        guard version < UInt64.max - 1 else { throw MouseProfileError.versionConflict }
+        let directory = try opened()
+        let writer: UUID
+        if try directory.exists("writer.json") {
+            writer = try JSONDecoder().decode(UUID.self, from: directory.read("writer.json", maximum: 128))
+        } else {
+            writer = UUID()
+            try directory.atomicWrite("writer.json", data: JSONEncoder().encode(writer))
+        }
+        let next = try MouseProfile(id: writer, version: version + 1, name: name, global: global, applications: applications)
+        profiles.removeAll { $0.id == writer }
+        profiles.append(next)
+        try save(profiles)
+        return profiles
+    }
+
+    public func accept(_ profile: MouseProfile) throws -> [MouseProfile] {
+        var profiles = try load()
+        if let current = Self.active(in: profiles), (profile.version, profile.id.uuidString) <= (current.version, current.id.uuidString) {
+            if current.id == profile.id, current.version == profile.version, try current.digest() != profile.digest() {
+                throw MouseProfileError.versionConflict
+            }
+            return profiles
+        }
+        profiles.removeAll { $0.id == profile.id }
+        profiles.append(profile)
+        try save(profiles)
+        return profiles
+    }
+
     public func remove(_ id: UUID, replacingVersion expected: UInt64) throws {
         var profiles = try load()
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { throw MouseProfileError.missingVersion }

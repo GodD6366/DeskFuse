@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Synchronization
 import Testing
 @testable import DeskFuseCore
 
@@ -484,6 +483,29 @@ struct ClipboardHistoryTests {
         try await store.close()
     }
 
+    @Test func unlimitedEntriesSkipsEntryCountAndOfferCountCaps() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let limits = try HistoryLimits(entries: 4, unlimitedEntries: true, bytes: 1_048_576, unlimitedBytes: true)
+        let store = try ClipboardHistoryStore(directory: f.directory, limits: limits, clock: { f.clock.now() })
+        for idx in 1...20 {
+            let item = try LocalClipboardSnapshot(
+                source: historySource,
+                bytes: ["public.utf8-plain-text": Data("entry-\(idx)".utf8)],
+                retentionMilliseconds: 10
+            )
+            _ = try await store.store(prepared(item))
+            f.clock.advance(20)
+        }
+        // Must exceed both entries (4) and entries * 4 offers (16) without eviction or protectedCapacity error.
+        #expect(try await store.statistics().entries == 20)
+        #expect(try await store.statistics().offers == 20)
+        // Re-enabling a bounded entry limit trims back to the requested count.
+        try await store.updateLimits(try HistoryLimits(entries: 4, unlimitedEntries: false, bytes: 1_048_576, unlimitedBytes: true))
+        #expect(try await store.statistics().entries == 4)
+        try await store.close()
+    }
+
     @Test func unlimitedSyncBufferSkipsSyncOfferWithdrawal() async throws {
         let f = HistoryFixture()
         defer { f.remove() }
@@ -513,6 +535,82 @@ struct ClipboardHistoryTests {
         await #expect(throws: HistoryError.protectedCapacity) {
             _ = try await store.store(prepared(third))
         }
+        // Switching to unlimitedBytes + unlimitedEntries via updateLimits must immediately lift limits and SQLite page caps.
+        try await store.updateLimits(try HistoryLimits(
+            entries: 16,
+            unlimitedEntries: true,
+            bytes: 2 * 1_048_576,
+            unlimitedBytes: true,
+            syncBufferBytes: 1_048_576,
+            unlimitedSyncBuffer: true
+        ))
+        _ = try await store.store(prepared(third))
+        #expect(try await store.statistics().entries == 3)
+        try await store.close()
+    }
+
+    @Test func searchCountMatchesFullFilteredTotalIndependentOfPagination() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try ClipboardHistoryStore(directory: f.directory, clock: { f.clock.now() })
+        let list = try await store.createList(name: "工作")
+
+        var ids: [UUID] = []
+        for idx in 1...5 {
+            let text = idx <= 3 ? "alpha item \(idx)" : "beta item \(idx)"
+            let snap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data(text.utf8)])
+            let id = try await store.store(prepared(snap))
+            ids.append(id)
+            f.clock.advance(10)
+        }
+        let img = try LocalClipboardSnapshot(source: historySource, bytes: ["public.png": Data([0x89, 0x50, 0x4E, 0x47])])
+        let imgID = try await store.store(prepared(img))
+        try await store.favorite(ids[0], mode: .offline)
+        try await store.favorite(imgID, mode: .offline)
+        try await store.addListMember(ids[1], to: list.id)
+        try await store.addListMember(ids[2], to: list.id)
+
+        // 分页仅取前 2 条时，searchCount 仍必须返回完整总数。
+        let firstPage = try await store.search("", limit: 2, offset: 0)
+        #expect(firstPage.count == 2)
+        #expect(try await store.searchCount() == 6)
+        #expect(try await store.searchCount("alpha") == 3)
+        #expect(try await store.searchCount(favoritesOnly: true) == 2)
+        #expect(try await store.searchCount(listID: list.id) == 2)
+        #expect(try await store.searchCount(kind: .image) == 1)
+        try await store.close()
+    }
+
+    @Test func markUsedMovesRepastedEntryToQueueHeadEvenWithoutClockAdvance() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try ClipboardHistoryStore(directory: f.directory, clock: { f.clock.now() })
+        let list = try await store.createList(name: "置顶清单")
+
+        let snapA = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("entry A".utf8)])
+        let idA = try await store.store(prepared(snapA))
+        f.clock.advance(10)
+        let snapB = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("entry B".utf8)])
+        let idB = try await store.store(prepared(snapB))
+        f.clock.advance(10)
+        let snapC = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("entry C".utf8)])
+        let idC = try await store.store(prepared(snapC))
+
+        try await store.addListMember(idA, to: list.id)
+        try await store.addListMember(idB, to: list.id)
+
+        #expect(try await store.search("").map(\.id) == [idC, idB, idA])
+
+        // Re-paste oldest entry A without advancing wall clock: must still become index 0.
+        try await store.markUsed(idA)
+        #expect(try await store.search("").map(\.id) == [idA, idC, idB])
+
+        // Re-paste middle entry B immediately afterwards: B moves to head, ahead of A.
+        try await store.markUsed(idB)
+        #expect(try await store.search("").map(\.id) == [idB, idA, idC])
+
+        // Custom list preserves explicit member position order.
+        #expect(try await store.search("", listID: list.id).map(\.id) == [idA, idB])
         try await store.close()
     }
 }

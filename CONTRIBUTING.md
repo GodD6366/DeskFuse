@@ -4,9 +4,9 @@
 
 ## 环境与检查
 
-- macOS 主平台：Apple Silicon、macOS 15+、完整 Xcode 27+（macOS 27+ SDK，Swift 6.4）、Python 3.11+。Command Line Tools 不足；`Package.swift` 使用 Swift tools 6.2 起。
+- macOS 主平台：Apple Silicon、macOS 14+、完整 Xcode 27+（macOS 27+ SDK，Swift 6.4）、Python 3.11+。Command Line Tools 不足；`Package.swift` 使用 Swift tools 6.2 起。
 - 依赖只有系统框架和仓库内固定版本的 libopus（`third-party/opus`，随 `COpus` 目标静态编译）。不需要 Homebrew 安装的编解码库，也没有额外的包管理器步骤。
-- 运行目标为 macOS 15；`Package.swift` 的 `platforms` 是唯一声明位置，修改最低系统时同步检查 Info.plist 生成逻辑与文档。
+- 运行目标为 macOS 14；`Package.swift` 的 `platforms` 是唯一声明位置，修改最低系统时同步检查 Info.plist 生成逻辑与文档。
 
 ```sh
 swift build

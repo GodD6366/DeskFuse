@@ -216,13 +216,41 @@ public enum CertificatePin {
         return DER.sequence(algorithm + DER.value(3, Data([0]) + bytes))
     }
 
+    /// Returns the X.509 validity window using `SecCertificateCopyValues`, which is
+    /// available on macOS 10.7+ (used as the macOS 14 fallback for
+    /// `SecCertificateCopyNotValidBeforeDate` / `SecCertificateCopyNotValidAfterDate`).
+    internal static func validityDatesViaCopyValues(_ cert: SecCertificate) -> (before: Date, after: Date)? {
+        let keys = [kSecOIDX509V1ValidityNotBefore, kSecOIDX509V1ValidityNotAfter] as CFArray
+        guard let values = SecCertificateCopyValues(cert, keys, nil) as? [CFString: Any],
+              let beforeEntry = values[kSecOIDX509V1ValidityNotBefore] as? [CFString: Any],
+              let afterEntry = values[kSecOIDX509V1ValidityNotAfter] as? [CFString: Any],
+              let beforeSeconds = (beforeEntry[kSecPropertyKeyValue] as? NSNumber)?.doubleValue,
+              let afterSeconds = (afterEntry[kSecPropertyKeyValue] as? NSNumber)?.doubleValue else {
+            return nil
+        }
+        return (
+            Date(timeIntervalSinceReferenceDate: beforeSeconds),
+            Date(timeIntervalSinceReferenceDate: afterSeconds)
+        )
+    }
+
+    private static func validityDates(_ cert: SecCertificate) -> (before: Date, after: Date)? {
+        if #available(macOS 15.0, *) {
+            guard let before = SecCertificateCopyNotValidBeforeDate(cert) as Date?,
+                  let after = SecCertificateCopyNotValidAfterDate(cert) as Date? else {
+                return nil
+            }
+            return (before, after)
+        }
+        return validityDatesViaCopyValues(cert)
+    }
+
     /// Pin verification complements TLS CertificateVerify; this function alone
     /// cannot prove the remote party possesses the corresponding private key.
     public static func validate(_ der: Data, expected: DeviceID?, now: Date = Date()) throws -> DeviceID {
         guard der.count <= 16 * 1024, let cert = SecCertificateCreateWithData(nil, der as CFData),
               let key = SecCertificateCopyKey(cert),
-              let before = SecCertificateCopyNotValidBeforeDate(cert) as Date?,
-              let after = SecCertificateCopyNotValidAfterDate(cert) as Date? else { throw IdentityError.invalidCertificate }
+              let (before, after) = validityDates(cert) else { throw IdentityError.invalidCertificate }
         let id = try DeviceID(spkiSHA256: Array(SHA256.hash(data: subjectPublicKeyInfo(key))))
         if let expected, id != expected { throw IdentityError.pinMismatch }
         guard before <= now else { throw IdentityError.certificateNotYetValid }

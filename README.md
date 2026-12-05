@@ -6,21 +6,21 @@ DeskFuse 使用独立的应用身份、协议和数据目录。首次启动可�
 
 DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享。原生界面的实现契约见[历史窗口](DeskFuseApp/DESIGN.md)与[设备窗口](DeskFuseApp/DEVICES_DESIGN.md)。
 
-> **仓库状态**：`main` 是重写的 macOS 原生实现（v2，最低系统 macOS 15），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go/Windows 源码与历史发行入口归档在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
+> **仓库状态**：`main` 是重写的 macOS 原生实现（v2，最低系统 macOS 14），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go/Windows 源码与历史发行入口归档在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
 
 > 已发布版本：GitHub 提供 macOS arm64、macOS Intel 和 Windows x64 安装包；Windows x64 为 Beta，安装器必须通过 Authenticode 门禁，构建通过不代表安装、NLA 或真实两机验收。
 
 ## 能做什么
 
-- 两步首次运行设置：先逐项引导系统权限，再确认默认开启的功能；剪贴板、键鼠共享与远程应用默认开启，鼠标自定义与麦克风默认关闭，每个功能带演示动画。即使应用已安装，只要本机尚未完成当前引导也会运行一次。
+- 两步首次运行设置：先逐项引导系统权限，再确认默认开启的功能；剪贴板与键鼠共享默认开启，鼠标自定义与麦克风默认关闭，每个功能带演示动画。即使应用已安装，只要本机尚未完成当前引导也会运行一次。
 - 自动发现或手动 IPv4 配对可信设备，连接状态与权限阻碍可见；后续使用权限按需申请。
 - 同步文本、图片和原生剪贴板格式；剪贴板历史按类型分组，支持手动列表。
 - 文件传输页合并发送区、传输队列与手机扫码；主动发送的文件自动保存到对端「下载」，不改变剪贴板；在 Finder 中复制的文件则同步到剪贴板历史，可直接粘贴原文件。
 - 文件暂存抽屉：拖入暂存、整批拖出，也可发送给其他设备。
 - 键鼠共享工作区：真实显示器布局、设备激活、权限状态与紧急收回；已配对且在线的电脑自动加入。
+- 远程控制工作区：在一页里切换目标 Mac，按对方真实桌面排布预览屏幕并打开远程桌面窗口，或直接把对方应用拉进本机独立窗口；画面走硬件编解码，鼠标、键盘、滚动与系统快捷键直接作用于远端。
 - 侧栏底部健康指示汇总需要处理的问题，错误提示保留到处理或关闭。
 - 工作流为进阶功能，默认关闭，可在设置 → 高级启用。
-- Beta：远程应用（macOS 窗口与 Windows RemoteApp）。
 
 行为以[原生架构与开发方案](docs/v2-native/README.md)、[协议草案](docs/v2-native/PROTOCOL_SPEC.md)和[开发计划](docs/v2-native/DEVELOPMENT_PLAN.md)为准。v1 历史实现已归档至 `v1-mygo` 分支。
 
@@ -42,9 +42,9 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 
 | 平台 | 状态 |
 | --- | --- |
-| macOS 15+、Apple Silicon | 主目标平台（v2 原生实现）：发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
+| macOS 14+、Apple Silicon | 主目标平台（v2 原生实现）：发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
 | macOS 26+ | 导航与操作层使用原生 Liquid Glass，旧系统回退标准材质 |
-| macOS 15+、Intel Mac | 发行 x86_64 应用包（zip）与 DMG，功能和实机验收与 arm64 分开记录 |
+| macOS 14+、Intel Mac | 发行 x86_64 应用包（zip）与 DMG，功能和实机验收与 arm64 分开记录 |
 | Windows x64 | Beta；提供 Authenticode 签名安装器；安装、SCM、NLA、RemoteApp 和实机验收单独记录 |
 | Linux | 不在首发范围 |
 
@@ -52,7 +52,7 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 
 下载见 [GitHub Releases](https://github.com/GodD6366/DeskFuse/releases) 或 [官网](https://deskfuse.godd.cc)。v0.7.0 及更早的安装包保留在已停止更新的 [旧发行仓库](https://github.com/GodD6366/deskfuse-release/releases)。
 
-### Homebrew（macOS 15+、Apple Silicon）
+### Homebrew（macOS 14+、Apple Silicon）
 
 ```sh
 brew trust --cask godd6366/deskfuse/deskfuse
@@ -84,7 +84,7 @@ brew update && brew upgrade --cask deskfuse
 
 ## 从源码运行
 
-`main` 分支是单个 SwiftPM package，位于仓库根目录。需要 Apple Silicon Mac、完整 **Xcode 27+（macOS 27+ SDK，Swift 6.4）**、Python 3.11+；Command Line Tools 不足。运行目标是 macOS 15+，依赖只有系统框架与仓库内固定版本的 libopus。
+`main` 分支是单个 SwiftPM package，位于仓库根目录。需要 Apple Silicon Mac、完整 **Xcode 27+（macOS 27+ SDK，Swift 6.4）**、Python 3.11+；Command Line Tools 不足。运行目标是 macOS 14+，依赖只有系统框架与仓库内固定版本的 libopus。
 
 ```sh
 git clone git@github.com:GodD6366/DeskFuse.git

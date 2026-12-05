@@ -605,9 +605,9 @@ def _validate_macho_minimum(macho: Dict[str, Any], label: str, issues: List[Dict
         return
     for item in macho["slices"]:
         minimum = tuple(item["minimum_os"])
-        if minimum < (15, 0, 0) or minimum > host:
+        if minimum < (14, 0, 0) or minimum > host:
             _add_issue(issues, "blocker", "COMPONENT_DEPLOYMENT_TARGET",
-                       f"{label} {item['arch']} requires macOS {minimum}; host is {host}, supported floor is 15.0")
+                       f"{label} {item['arch']} requires macOS {minimum}; host is {host}, supported floor is 14.0")
 
 
 def _host_arch() -> str:
@@ -833,12 +833,12 @@ def _validate_driver_info(path: Path, issues: List[Dict[str, str]]) -> Dict[str,
         )
     minimum = value.get("LSMinimumSystemVersion")
     minimum_tuple = _version_tuple(minimum)
-    if minimum_tuple is None or minimum_tuple < (15, 0, 0):
+    if minimum_tuple is None or minimum_tuple < (14, 0, 0):
         _add_issue(
             issues,
             "blocker",
             "DRIVER_MINIMUM_OS",
-            "LSMinimumSystemVersion must be a 15.0-or-later version string",
+            "LSMinimumSystemVersion must be a 14.0-or-later version string",
         )
     if value.get("CFBundleSupportedPlatforms") != ["MacOSX"]:
         _add_issue(
@@ -1601,12 +1601,12 @@ def _preflight(args: argparse.Namespace) -> Dict[str, Any]:
             "HOST_OS_UNKNOWN",
             "cannot determine the macOS product version; driver minimum OS was not compared",
         )
-    elif host_os < (15, 0, 0):
+    elif host_os < (14, 0, 0):
         _add_issue(
             issues,
             "blocker",
             "HOST_OS_TOO_OLD",
-            f"macOS {'.'.join(str(part) for part in host_os)} is older than 15.0",
+            f"macOS {'.'.join(str(part) for part in host_os)} is older than 14.0",
         )
     receipt, receipt_error = _read_receipt(require_root=True)
     if receipt_error:

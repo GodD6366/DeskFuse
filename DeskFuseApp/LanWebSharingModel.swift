@@ -258,20 +258,24 @@ final class LanWebSharingModel: ObservableObject {
 
     func setEnabled(_ on: Bool, persist: Bool = true) {
         guard !configuring else { return }
+        Task { @MainActor [weak self] in
+            await self?.setEnabledAndWait(on, persist: persist)
+        }
+    }
+
+    func setEnabledAndWait(_ on: Bool, persist: Bool = true) async {
+        guard !configuring else { return }
         configuring = true
+        defer { configuring = false }
         error = nil
         enabled = on
         if persist {
             runtime?.updatePreferences { $0.lanWebEnabled = on }
         }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.configuring = false }
-            if on {
-                await self.startServer()
-            } else {
-                await self.stopServer()
-            }
+        if on {
+            await startServer()
+        } else {
+            await stopServer()
         }
     }
 

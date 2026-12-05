@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import Synchronization
 import Testing
 @testable import DeskFuseCore
 

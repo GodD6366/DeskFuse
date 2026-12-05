@@ -49,6 +49,10 @@ public enum StandardMouseControl {
         guard button < 32 else { return nil }
         return button == 0 ? primaryID : UInt16(button)
     }
+
+    public static func isStandard(_ controlID: UInt16) -> Bool {
+        controlID == primaryID || (1..<32).contains(controlID)
+    }
 }
 
 public struct MouseApplicationMapping: Codable, Equatable, Sendable {
@@ -80,10 +84,20 @@ public struct MouseProfile: Codable, Equatable, Sendable {
             try Self.validate(application.controls)
         }
     }
+    public func mapsStandardButton(_ button: UInt8) -> Bool {
+        guard let control = StandardMouseControl.id(forButton: button) else { return false }
+        return global.contains { $0.controlID == control } || applications.contains { app in
+            app.controls.contains { $0.controlID == control }
+        }
+    }
+
     public func action(controlID: UInt16, targetBundleID: String?) -> MouseActionIntent {
         if let targetBundleID, let application = applications.first(where: { $0.bundleID == targetBundleID }),
            let mapping = application.controls.first(where: { $0.controlID == controlID }) { return mapping.action }
-        return global.first(where: { $0.controlID == controlID })?.action ?? .none
+        if let mapping = global.first(where: { $0.controlID == controlID }) { return mapping.action }
+        let button = controlID == StandardMouseControl.primaryID ? UInt8(0) : UInt8(exactly: controlID)
+        if let button, mapsStandardButton(button) { return .mouseButton(button) }
+        return .none
     }
     /// Stable field ordering, independent of collection insertion order, gives
     /// Ack an immutable-content identity as well as an ID/version pair.

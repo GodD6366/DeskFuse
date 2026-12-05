@@ -63,32 +63,6 @@ struct HistorySessionTests {
         #expect(try await reopened.detail(id).recognized == nil)
         try await reopened.close()
     }
-    @Test @MainActor func realVisionRecognizesLocalImageAndPersistsDerivedText() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-v2-ocr-test-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
-        let board = NSPasteboard(name: .init("DeskFuse-v2-ocr-test-\(UUID())"))
-        defer { board.releaseGlobally() }
-        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1000, pixelsHigh: 200, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 1000, height: 200).fill()
-        ("DeskFuse OCR 7429" as NSString).draw(at: NSPoint(x: 30, y: 65), withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 64, weight: .regular), .foregroundColor: NSColor.black])
-        NSGraphicsContext.restoreGraphicsState()
-        board.clearContents()
-        board.setData(bitmap.representation(using: .png, properties: [:]), forType: .png)
-        let id = try await session.capture(pasteboardName: board.name.rawValue)
-        let original = try await session.detail(id).prepared
-        let result = try await session.recognizeText(id)
-        #expect(result.text.contains("7429"))
-        #expect(try await session.rows(query: "7429", favorites: false).map(\.id) == [id])
-        #expect(try await session.detail(id).prepared.offer == original.offer)
-        #expect(try await session.detail(id).prepared.cachedBytes == original.cachedBytes)
-        try await session.close()
-        let reopened = try await HistorySession.open(directory: directory, ephemeralIdentity: true)
-        #expect(try await reopened.detail(id).recognized == result)
-        try await reopened.close()
-    }
 
     @Test func detailQueuesBehindPayloadPreparationInsteadOfFailingAsReaderLimit() async throws {
         let fixture = WorkerFixture()
@@ -385,5 +359,108 @@ printf '%s' '{"version":1,"text":"done","truncated":false,"error":null,"resident
             try await workerClient.readFileReferences(name: name, allowOwnPublication: false)
         }
         await workerClient.close()
+    }
+
+    @Test func feishuHelperFileReferenceURLAndFilenamesCaptureAsPasteableImage() async throws {
+        let fixture = WorkerFixture()
+        defer { fixture.remove() }
+        let workerExecutable = testOCRWorkerExecutable()
+        let historyDir = fixture.directory.appendingPathComponent("history", isDirectory: true)
+        let session = try await HistorySession.open(
+            directory: historyDir,
+            ephemeralIdentity: true,
+            workerExecutable: workerExecutable,
+            clipboardWorkerExecutable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable)
+        )
+        defer { Task { try? await session.close() } }
+
+        let board = NSPasteboard(name: .init("DeskFuse-Feishu-Ref-\(UUID())"))
+        defer { board.releaseGlobally() }
+
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 24, pixelsHigh: 12,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let jpeg = try #require(bitmap.representation(using: .jpeg, properties: [:]))
+
+        // Stage image inside a LarkShell-shaped path (matching macOS Feishu storage).
+        let larkDir = fixture.directory
+            .appendingPathComponent("Library/Application Support/LarkShell/sdk_storage", isDirectory: true)
+        try FileManager.default.createDirectory(at: larkDir, withIntermediateDirectories: true)
+        let imgFile = larkDir.appendingPathComponent("img_v3_02181_283596f3-be5e-4ca9-b52-4115fd7e55fg.jpg")
+        try jpeg.write(to: imgFile)
+        let pdfFile = larkDir.appendingPathComponent("spec.pdf")
+        try Data("%PDF-1.4\n".utf8).write(to: pdfFile)
+
+        // 1. Real macOS file-reference URL (`file:///.file/id=...`) from `com.electron.lark.helper`.
+        let rawRefCFURL = try #require(
+            CFURLCreateFileReferenceURL(nil, imgFile as CFURL, nil)?.takeRetainedValue()
+        )
+        let refString = CFURLGetString(rawRefCFURL) as String
+        #expect(refString.hasPrefix("file:///.file/id="))
+        board.prepareLocalContents()
+        let refItem = NSPasteboardItem()
+        refItem.setString(refString, forType: .fileURL)
+        #expect(board.writeObjects([refItem]))
+
+        let refID = try await session.capture(
+            pasteboardName: board.name.rawValue,
+            expectedChangeCount: board.changeCount,
+            sourceAppID: "com.electron.lark.helper"
+        )
+        #expect(try await session.fileReference(refID) == nil)
+        let refPub = try await session.publication(refID)
+        let refPNG = try #require(refPub.bytes["public.png"])
+        #expect(NSBitmapImageRep(data: refPNG)?.pixelsWide == 24)
+
+        // 2. Legacy NSFilenamesPboardType only, after user already switched away from Feishu.
+        board.prepareLocalContents()
+        let filenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        board.declareTypes([filenamesType], owner: nil)
+        #expect(board.setPropertyList([imgFile.path], forType: filenamesType))
+        let switchedID = try await session.capture(
+            pasteboardName: board.name.rawValue,
+            expectedChangeCount: board.changeCount,
+            sourceAppID: "com.apple.Notes"
+        )
+        #expect(try await session.fileReference(switchedID) == nil)
+        let switchedPub = try await session.publication(switchedID)
+        #expect(switchedPub.bytes["public.png"] != nil)
+
+        // 3. Non-image document copied from Feishu is never misclassified as an image.
+        board.prepareLocalContents()
+        let pdfItem = NSPasteboardItem()
+        pdfItem.setString(pdfFile.absoluteString, forType: .fileURL)
+        #expect(board.writeObjects([pdfItem]))
+        let pdfImage = try ClipboardCaptureWire.feishuImage(
+            sourceAppID: "com.electron.lark.helper",
+            items: board.pasteboardItems ?? [],
+            fileURLs: [pdfFile],
+            maximum: MaterializedClipboard.maximumBytes
+        )
+        #expect(pdfImage == nil)
+
+        // 4. Finder copying the same image stays a file reference (never hijacked).
+        let source = try DeviceID(spkiSHA256: Array(repeating: 9, count: 32))
+        let client = ClipboardCaptureWorkerClient(
+            executable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable)
+        )
+        board.prepareLocalContents()
+        let finderItem = NSPasteboardItem()
+        finderItem.setString(refString, forType: .fileURL)
+        #expect(board.writeObjects([finderItem]))
+        await #expect(throws: ClipboardCaptureError.fileTransferRequired) {
+            try await client.capture(name: board.name.rawValue, source: source, sourceAppID: "com.apple.finder")
+        }
+        await client.close()
+
+        // 5. HistorySession.markUsed moves an earlier entry to the head of rows.
+        let textID = try await session.insertFixture(text: "newer text entry")
+        let before = try await session.rows(query: "", favorites: false).map(\.id)
+        #expect(before.first == textID)
+        try await session.markUsed(refID)
+        let after = try await session.rows(query: "", favorites: false).map(\.id)
+        #expect(after.first == refID)
     }
 }

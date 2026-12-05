@@ -1,7 +1,6 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import Synchronization
 import Testing
 @testable import DeskFuseCore
 

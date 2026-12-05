@@ -51,10 +51,9 @@ struct SettingsPageView: View {
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
             }
             .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: category)
-            .frame(maxWidth: 660, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.l)
+            .padding(.top, DFSpace.s)
             .padding(.bottom, DFMetrics.pageBottomInset)
         }
         .scrollIndicators(.never)
@@ -537,167 +536,102 @@ struct SettingsPageView: View {
 // MARK: - 全局权限总览
 
 private struct PermissionsPage: View {
-    @State private var environment: MacInputEnvironment?
-    @State private var microphone = NativeAudioCapture.microphonePermission
-    @State private var wifiPermission = NativeWifiEnvironmentObserver.currentPermissionState()
-    @State private var wifiObserver = NativeWifiEnvironmentObserver()
-    @State private var requestingMicrophone = false
-    @State private var settingsError: String?
+    @ObservedObject private var coordinator = PermissionCoordinator.shared
+    @Environment(\.colorScheme) private var scheme
 
-    private var accessibilityAllowed: Bool? {
-        guard let environment else { return nil }
-        return environment.accessibilityTrusted && environment.postAccess
+    private var snapshot: DeskFusePermissionSnapshot { coordinator.snapshot }
+
+    private var showsRelaunchAssist: Bool {
+        DeskFusePermission.allCases.contains {
+            $0.mayRequireRelaunch
+                && coordinator.attemptedRelaunchSensitive.contains($0)
+                && !snapshot.isGranted($0)
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.xl) {
-            if environment?.secureInput == true {
+            if snapshot.secureInput {
                 DFNotice(tone: .warning, title: "系统安全输入已开启",
                          message: "本机不能采集键盘输入。作为被控端时，DeskFuse 不会因此交还鼠标控制。")
             }
 
             DFSection("系统权限", icon: .shield,
-                      footer: "各功能在缺少对应权限时也会自动提示。修改辅助功能或输入监控后，macOS 可能要求重新打开 DeskFuse。") {
-                permissionRow("辅助功能", allowed: accessibilityAllowed,
-                              detail: "用于接收对方键鼠和执行粘贴。", pane: "Privacy_Accessibility")
-                DFDivider()
-                permissionRow("输入监控", allowed: environment?.listenAccess,
-                              detail: "用于把本机键鼠发到另一台 Mac、以及响应鼠标按键。", pane: "Privacy_ListenEvent")
-                DFDivider()
-                wifiRow
-                DFDivider()
-                microphoneRow
+                      footer: "点击「前往授权」后将打开对应系统设置页，并在底部贴靠悬浮拖入引导卡。各功能在缺少权限时也会在流程中主动弹窗引导。") {
+                ForEach(Array(DeskFusePermission.allCases.enumerated()), id: \.element.id) { index, permission in
+                    if index > 0 { DFDivider() }
+                    permissionRow(permission)
+                }
+            }
+
+            if showsRelaunchAssist, coordinator.canRelaunchApp() {
+                DFNotice(
+                    tone: .warning,
+                    title: "已在系统设置中允许但状态尚未更新？",
+                    message: "macOS 对输入监控、录屏等权限有时需要重新打开应用才能立即生效。",
+                    actionTitle: "重新打开 DeskFuse",
+                    action: { coordinator.relaunchApp() }
+                )
             }
 
             HStack(spacing: DFSpace.s) {
-                Button("重新检查") { refresh() }
+                Button("重新检查") { coordinator.refresh() }
+                    .buttonStyle(.dfSecondary)
+                Button("打开权限引导") { coordinator.presentOnboarding(manual: true) }
                     .buttonStyle(.dfSecondary)
                 Spacer()
             }
 
-            if let settingsError {
-                Text(settingsError).font(DFType.caption).foregroundStyle(DFPalette.warning)
+            if let notice = coordinator.lastNotice {
+                Text(notice).font(DFType.caption).foregroundStyle(DFPalette.warning)
             }
         }
-        .task {
-            refresh()
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2))
-                refresh()
-            }
-        }
+        .onAppear { coordinator.beginLiveObservation() }
+        .onDisappear { coordinator.endLiveObservation() }
     }
 
-    private var wifiRow: some View {
-        HStack(spacing: DFSpace.m) {
-            DFIcon(wifiPermission.isGranted ? .checkCircle : .wifi, size: 17)
-                .foregroundStyle(wifiPermission.isGranted ? DFPalette.success : DFPalette.warning)
-                .frame(width: 22)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("定位服务（Wi-Fi 名称）").font(DFType.body)
-                Text("仅用于读取当前 Wi-Fi 名称以按网络记住主控与屏幕排布，不收集地理位置。")
-                    .font(DFType.tiny).dfSecondaryText()
-            }
-            Spacer()
-            if wifiPermission.isGranted {
-                DFStatusPill(text: "已允许", tone: .success)
-            } else if wifiPermission == .notDetermined {
-                Button("请求权限") {
-                    if !wifiObserver.authorize() {
-                        settingsError = "系统设置未能打开，请手动进入“隐私与安全性 → 定位服务”检查权限。"
-                    }
-                    wifiPermission = NativeWifiEnvironmentObserver.currentPermissionState()
-                }
-                .buttonStyle(.df(.secondary, compact: true))
-            } else {
-                HStack(spacing: DFSpace.s) {
-                    DFStatusPill(text: wifiPermission.label, tone: .warning)
-                    Button("打开系统设置") { openPane("Privacy_LocationServices") }
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
-            }
-        }
-        .frame(minHeight: 46)
-    }
+    private func permissionRow(_ permission: DeskFusePermission) -> some View {
+        let status = snapshot[permission]
+        let isGuided = coordinator.guidedPermission == permission
+        let isRequesting = coordinator.requestingPermissions.contains(permission)
+        let tone: DFTone = status.isGranted ? .success : (isGuided ? .accent : .warning)
 
-    private var microphoneRow: some View {
-        HStack(spacing: DFSpace.m) {
-            DFIcon(microphone == .authorized ? .checkCircle : .micOff, size: 17)
-                .foregroundStyle(microphone == .authorized ? DFPalette.success : DFPalette.warning)
-                .frame(width: 22)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("麦克风").font(DFType.body)
-                Text(microphoneDetail).font(DFType.tiny).dfSecondaryText()
-            }
-            Spacer()
-            if microphone == .authorized {
-                DFStatusPill(text: "已允许", tone: .success)
-            } else if microphone == .notDetermined {
-                Button("请求权限") {
-                    requestingMicrophone = true
-                    Task { @MainActor in
-                        microphone = await NativeAudioCapture.requestMicrophonePermission()
-                        requestingMicrophone = false
+        return HStack(spacing: DFSpace.m) {
+            permissionIcon(status.isGranted ? .checkCircle : permission.icon, tone: tone)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: DFSpace.xs + 2) {
+                    Text(permission.title).font(DFType.body)
+                    if permission.isCoreOnboarding {
+                        DFGlassMicroBadge("核心", tint: status.isGranted ? DFPalette.success : DFPalette.accent)
                     }
                 }
-                .buttonStyle(.df(.secondary, compact: true))
-                .disabled(requestingMicrophone)
-            } else {
-                HStack(spacing: DFSpace.s) {
-                    DFStatusPill(text: "未允许", tone: .warning)
-                    Button("打开系统设置") { openPane("Privacy_Microphone") }
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
+                Text(permission.summary)
+                    .font(DFType.tiny)
+                    .dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            Spacer(minLength: DFSpace.m)
+            PermissionFlowActionButton(
+                permission: permission,
+                status: status,
+                isGuided: isGuided,
+                isRequesting: isRequesting,
+                onAuthorize: { coordinator.requestPermission(permission) },
+                onRefocus: { coordinator.guideController.reopenCurrentSettingsPane() }
+            )
         }
-        .frame(minHeight: 46)
+        .padding(.vertical, DFSpace.xs)
+        .frame(minHeight: 48)
     }
 
-    private var microphoneDetail: String {
-        switch microphone {
-        case .authorized: "用于把本机麦克风声音分享给另一台 Mac。"
-        case .notDetermined: "分享本机麦克风前需要系统授权。"
-        case .denied: "已拒绝，请在系统设置中允许。"
-        case .restricted: "当前系统策略限制麦克风访问。"
+    private func permissionIcon(_ icon: DFLucideIcon, tone: DFTone) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                .fill(tone.color.opacity(scheme == .dark ? 0.20 : 0.12))
+            DFIcon(icon, size: 15, lineWidth: 1.8)
+                .foregroundStyle(tone.color)
         }
-    }
-
-    private func permissionRow(_ title: String, allowed: Bool?, detail: String, pane: String) -> some View {
-        HStack(spacing: DFSpace.m) {
-            DFIcon(allowed == true ? .checkCircle : .shield, size: 17)
-                .foregroundStyle(allowed == true ? DFPalette.success : DFPalette.warning)
-                .frame(width: 22)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(DFType.body)
-                Text(detail).font(DFType.tiny).dfSecondaryText()
-            }
-            Spacer()
-            if allowed == true {
-                DFStatusPill(text: "已允许", tone: .success)
-            } else {
-                HStack(spacing: DFSpace.s) {
-                    DFStatusPill(text: allowed == nil ? "检查中" : "未允许", tone: allowed == nil ? .neutral : .warning)
-                    Button("打开系统设置") { openPane(pane) }
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
-            }
-        }
-        .frame(minHeight: 46)
-    }
-
-    private func refresh() {
-        environment = MacInputEnvironment.current()
-        microphone = NativeAudioCapture.microphonePermission
-        wifiPermission = NativeWifiEnvironmentObserver.currentPermissionState()
-    }
-
-    private func openPane(_ name: String) {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(name)"),
-              NSWorkspace.shared.open(url) else {
-            settingsError = "系统设置未能打开，请手动进入“隐私与安全性”检查权限。"
-            return
-        }
-        settingsError = nil
+        .frame(width: 28, height: 28)
     }
 }
 
@@ -705,10 +639,26 @@ private struct PermissionsPage: View {
 
 private struct AboutHeaderCard: View {
     @ObservedObject var updates: NativeUpdateModel
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         HStack(spacing: DFSpace.l) {
-            DeskFuseBrandMark(size: 56)
+            ZStack {
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                DFPalette.systemAccent.opacity(scheme == .dark ? 0.18 : 0.10),
+                                Color.clear,
+                            ],
+                            center: .center,
+                            startRadius: 6,
+                            endRadius: 36
+                        )
+                    )
+                    .frame(width: 68, height: 68)
+                DeskFuseBrandMark(size: 56)
+            }
             VStack(alignment: .leading, spacing: DFSpace.xs) {
                 HStack(spacing: DFSpace.s) {
                     Text("DeskFuse").font(DFType.onboardingTitle)
@@ -725,7 +675,7 @@ private struct AboutHeaderCard: View {
         }
         .padding(DFMetrics.cardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .dfCard()
+        .dfCard(radius: DFRadius.glassInner)
     }
 }
 
@@ -791,6 +741,33 @@ private struct AboutUpdateSection: View {
                         DFDivider()
                     }
                     primaryStatusRow
+                    if updates.channel.allowsPeerSharing {
+                        DFDivider()
+                        DFToggleRow(
+                            "自动更新对端版本",
+                            detail: "当本机版本高于已连接的同通道、同架构设备时，自动将当前版本推送给对端安装。",
+                            isOn: Binding(
+                                get: { runtime.preferences.automaticPeerUpdate },
+                                set: { enabled in
+                                    runtime.updatePreferences { $0.automaticPeerUpdate = enabled }
+                                }
+                            )
+                        )
+                        .disabled(!runtime.preferencesLoaded)
+                        if updates.olderPeerCount > 0 {
+                            DFDivider()
+                            DFSettingRow(
+                                title: "\(updates.olderPeerCount) 台已连接设备版本较旧",
+                                detail: "可立即推送当前版本 \(updates.currentVersionLabel) 给所有较旧对端。"
+                            ) {
+                                Button("全部推送更新") {
+                                    _ = updates.pushToAllOlderPeers()
+                                }
+                                .buttonStyle(.df(.secondary, compact: true))
+                                .disabled(updates.isBusy)
+                            }
+                        }
+                    }
                 }
             }
         }

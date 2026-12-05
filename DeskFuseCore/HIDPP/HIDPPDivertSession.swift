@@ -230,7 +230,8 @@ public actor HIDPPDivertSession<Event: Sendable> {
     /// write. The writer must make the manifest durable and return its path.
     public func arm(
         beforeManifestWrite: @escaping ManifestWriter,
-        beforeDeviceWrite: @escaping @Sendable () async throws -> Void = {}
+        beforeDeviceWrite: @escaping @Sendable () async throws -> Void = {},
+        onRollbackReceipt: (@Sendable (HIDPPDivertRecoveryReceipt) async -> Void)? = nil
     ) async throws -> HIDPPDivertArmReceipt {
         guard state == .idle else { throw HIDPPDivertSessionError.alreadyArmed }
         guard request.gate.allowsWrites else {
@@ -321,6 +322,9 @@ public actor HIDPPDivertSession<Event: Sendable> {
                 manifestPath: path,
                 feature: feature
             )
+            if let rollback {
+                await onRollbackReceipt?(rollback)
+            }
             var rollbackErrors: [HIDPPControlID: String] = [:]
             for result in rollback?.results ?? [] {
                 guard result.outcome == .conflict

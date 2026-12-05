@@ -49,6 +49,7 @@ final class AppRuntime: ObservableObject {
     private var preferencesWriter: Task<Void, Never>?
     private var preferencesDirty = false
     var onLocalClipboardChange: (@MainActor (ObservedClipboard) -> Void)?
+    var onPairingRequest: (@MainActor () -> Void)?
     private var observedClipboardGeneration: Int?
     private var localClipboardRetryTask: Task<Void, Never>?
     private var localClipboardRetryAttempt = 0
@@ -84,7 +85,7 @@ final class AppRuntime: ObservableObject {
     var legacyInputInUse: Bool { devices?.inputStackLease != nil }
     private let locationFailure: String?
     private let requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
-    private let ephemeral: Bool
+    let ephemeral: Bool
     private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
     private var startupTask: Task<Void, Never>?
@@ -100,7 +101,7 @@ final class AppRuntime: ObservableObject {
     private var diagnosticError: String? {
         didSet { DFLog.change("runtime", "diagnosticError", from: oldValue, to: diagnosticError, level: .error) }
     }
-    private(set) var devices: DevicesModel?
+    @Published private(set) var devices: DevicesModel?
     private(set) var workflows: NativeWorkflowSession?
     private var localWorkflowFingerprint: String?
     private var workflowOpening = false
@@ -110,7 +111,9 @@ final class AppRuntime: ObservableObject {
     private var automationContextOrder: [UUID] = []
     private var automationWarnings: [String] = []
     private(set) var manualWorkflowRunActive = false
+    let fileShelf = FileShelfController()
     lazy var lanWeb = LanWebSharingModel(runtime: self)
+    lazy var aiIntegration = AIIntegrationModel(runtime: self)
     lazy var updates = NativeUpdateModel(runtime: self)
     lazy var remoteClipboardPaste = RemoteClipboardPasteController(
         board: board,
@@ -154,6 +157,7 @@ final class AppRuntime: ObservableObject {
                 preferencesLoaded = true
                 let limits = try HistoryLimits(
                     entries: loaded.historyEntries,
+                    unlimitedEntries: true,
                     bytes: loaded.historyPayloadBytes,
                     unlimitedBytes: loaded.historyUnlimitedCapacity,
                     syncBufferBytes: loaded.clipboardSyncBufferBytes,
@@ -191,12 +195,13 @@ final class AppRuntime: ObservableObject {
                 if !ephemeral, loaded.isFeatureEnabled(.files) {
                     lanWeb.restoreIfEnabled(loaded.lanWebEnabled)
                 }
+                if !ephemeral {
+                    aiIntegration.restoreIfEnabled(loaded.aiMcpEnabled, preferredPort: loaded.aiMcpPort)
+                }
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 await openWorkflows(deviceID: source.fingerprint)
-                if !stopping, !ephemeral, loaded.isFeatureEnabled(.mouse), MouseProfilesModel.storedStandardEnabled {
-                    devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
-                }
                 if !stopping, !ephemeral {
+                    devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
                     await devicesModel().start()
                 }
             } catch {
@@ -259,6 +264,9 @@ final class AppRuntime: ObservableObject {
         let model = DevicesModel(directory: directory.appendingPathComponent("Peers", isDirectory: true), ephemeral: ephemeral, runtime: self)
         model.onInputActivityChanged = { [weak keepAwake] controlling, controlled in
             keepAwake?.updateInput(isControlling: controlling, isBeingControlled: controlled)
+        }
+        model.onPairingRequestPresented = { [weak self] in
+            self?.onPairingRequest?()
         }
         devices = model
         DeskFuseSupport.devices = model
@@ -416,7 +424,7 @@ final class AppRuntime: ObservableObject {
         if previous.isFeatureEnabled(.mouse), !current.isFeatureEnabled(.mouse) {
             devices?.mouseHardware.stop()
             devices?.mouseProfilesModel.setFeatureAllowsMapping(false)
-        } else if !previous.isFeatureEnabled(.mouse), current.isFeatureEnabled(.mouse), MouseProfilesModel.storedStandardEnabled {
+        } else if !previous.isFeatureEnabled(.mouse), current.isFeatureEnabled(.mouse) {
             devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
         }
         let limitsChanged = previous.historyEntries != current.historyEntries
@@ -432,6 +440,7 @@ final class AppRuntime: ObservableObject {
                     if limitsChanged {
                         let updated = try HistoryLimits(
                             entries: current.historyEntries,
+                            unlimitedEntries: true,
                             bytes: current.historyPayloadBytes,
                             unlimitedBytes: current.historyUnlimitedCapacity,
                             syncBufferBytes: current.clipboardSyncBufferBytes,
@@ -451,6 +460,9 @@ final class AppRuntime: ObservableObject {
         if previous.isFeatureEnabled(.workflows), !current.isFeatureEnabled(.workflows) {
             let controller = automation
             Task { await controller?.stop() }
+        }
+        if previous.automaticPeerUpdate != current.automaticPeerUpdate {
+            updates.automaticPeerUpdateChanged(enabled: current.automaticPeerUpdate)
         }
     }
     func resetPreferencesAndRetry() {
@@ -626,6 +638,24 @@ final class AppRuntime: ObservableObject {
         remoteClipboardPaste.supersedeByLocalCopy()
     }
 
+    func copyPlainText(_ text: String, historyID: UUID) async throws {
+        supersedeClipboardForExplicitWrite()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardCaptureWire.originType))
+        board.prepareLocalContents()
+        guard board.writeObjects([item]) else {
+            throw ClipboardError.publicationFailed
+        }
+        publication?.cancel()
+        publication = nil
+        publishedHistoryID = nil
+        ownedGeneration = board.changeCount
+        monitorOwnership()
+        try? await session?.markUsed(historyID)
+        historyChanged()
+    }
+
     func copy(
         _ id: UUID,
         expectedGeneration: Int? = nil,
@@ -660,12 +690,22 @@ final class AppRuntime: ObservableObject {
                 }
                 board.prepareLocalContents()
                 guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
+                let filenamesType = NSPasteboard.PasteboardType("NSFilenamesPboardType")
+                board.addTypes([filenamesType], owner: nil)
+                _ = board.setPropertyList(urls.map(\.path), forType: filenamesType)
+                publication?.cancel(); publication = nil; publishedHistoryID = nil
+                ownedGeneration = board.changeCount
+                monitorOwnership()
             case .remote(let transferID, let fingerprint, let hash):
                 guard let transfers else { throw AppActionError.sessionUnavailable }
                 let manifest = try await transfers.receiver.manifest(transferID)
                 guard manifest.sha256 == hash else { throw HistoryError.integrityFailure }
                 guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
                 try await copyFiles(manifest, source: DeviceID(spkiSHA256: Array(fingerprint)), expectedGeneration: fileCopyGeneration)
+            }
+            if isUserInitiated {
+                try? await session.markUsed(id)
+                historyChanged()
             }
             return
         }
@@ -704,6 +744,10 @@ final class AppRuntime: ObservableObject {
                     retiredProtections.remove(token)
                 }
             }
+        }
+        if isUserInitiated {
+            try? await session.markUsed(id)
+            historyChanged()
         }
     }
 
@@ -892,6 +936,9 @@ final class AppRuntime: ObservableObject {
     }
     func close() async throws {
         stopping = true
+        // Restore hardware mouse button diversion first so an update timeout or
+        // slow network/OCR teardown never leaves physical buttons diverted.
+        await devices?.mouseHardware.stopAndWait()
         await remoteClipboardPaste.stop()
         // Quit can arrive before Keychain/SQLite opening has returned. Settle
         // that owner before closing so it cannot publish a live session later.
@@ -908,6 +955,7 @@ final class AppRuntime: ObservableObject {
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
             onLocalClipboardChange = nil
             updates.stop()
+            aiIntegration.shutdown()
             await lanWeb.shutdown()
             await devices?.close()
         do {

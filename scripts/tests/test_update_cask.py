@@ -29,7 +29,7 @@ class UpdateCaskTests(unittest.TestCase):
         self.assertIn("/releases/download/v#{version}/DeskFuse-#{version}-arm64.zip", rendered)
         self.assertIn('app "DeskFuse.app"', rendered)
         self.assertIn("depends_on arch: :arm64", rendered)
-        self.assertIn("depends_on macos: :sequoia", rendered)
+        self.assertIn("depends_on macos: :sonoma", rendered)
         self.assertNotIn("xattr", rendered)
         self.assertNotIn("caveats", rendered)
         self.assertTrue(rendered.endswith("end\n"))

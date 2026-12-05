@@ -830,19 +830,7 @@ final class HelperCoordinator {
         _ identity: HIDPPHIDEndpointIdentity,
         _ record: HIDPPDivertEndpointRecord
     ) -> Bool {
-        if let serial = record.serialNumber, !serial.isEmpty {
-            return identity.serialNumber == serial
-                && identity.vendorID == record.vendorID
-                && identity.productID == record.productID
-        }
-        if let registry = record.registryID,
-           let endpointRegistry = identity.registryID
-        {
-            return registry == endpointRegistry
-        }
-        return identity.vendorID == record.vendorID
-            && identity.productID == record.productID
-            && identity.locationID == record.locationID
+        record.matches(identity)
     }
 
     private static func processIsAlive(_ pid: Int32) -> Bool {

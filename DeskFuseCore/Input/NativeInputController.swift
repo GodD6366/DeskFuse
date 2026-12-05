@@ -174,6 +174,11 @@ public final class NativeInputController {
             totals = next; anchor = point; motionSequence += 1
         } catch { fail(error); throw error }
     }
+    public func sendCaptured(_ input: SemanticInput, profile: MouseProfile?) throws {
+        let optionHeld = held.contains(.key(page: 7, usage: 226)) || held.contains(.key(page: 7, usage: 230))
+        try send(mouseIntents.captured(input, profile: profile, bypassPrimary: optionHeld))
+    }
+
     public func send(_ event: SemanticInput) throws {
         guard canCapture, let lease else { throw InputControllerError.unavailable }
         do {

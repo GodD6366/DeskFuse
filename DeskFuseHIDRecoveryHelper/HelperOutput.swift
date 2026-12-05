@@ -1,5 +1,5 @@
 import Foundation
-import Synchronization
+import DeskFuseCore
 
 enum HelperOutput {
     private static let outputLock = Mutex(())

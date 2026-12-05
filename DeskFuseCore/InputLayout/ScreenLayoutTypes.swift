@@ -16,6 +16,11 @@ public enum ScreenLayoutLimits {
     /// Any real overlap larger than this is rejected.
     public static let contactTolerance = 0.5
     public static let minimumSeamLength = 1.0
+    /// Edge crossing stays disarmed this long after control returns. The return
+    /// warp already lands the cursor 7 px inside the edge (beyond the 2 px trigger
+    /// zone), so this only drops stale pre-warp samples; a longer guard pins the
+    /// cursor at the edge when the user immediately crosses back.
+    public static let returnRecrossGuardMilliseconds: UInt64 = 100
     public static let maximumPersistedBytes = 512 * 1024
     public static let filePermissions = 0o600
 }
