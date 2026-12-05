@@ -465,7 +465,7 @@ struct NativeDiscoveryTests {
     }
 
     @Test
-    func lowestLatencyPolicyPrefersFastestReachableRouteWithHysteresis() {
+    func autoRoutePolicyPrefersMediumThenLatencyWithHysteresis() {
         let bridge = NativeNetworkInterface(name: "bridge0", index: 17, kind: "雷电", rank: 0)
         let wired = NativeNetworkInterface(name: "en0", index: 7, kind: "有线", rank: 1)
         let wifi = NativeNetworkInterface(name: "en1", index: 16, kind: "Wi-Fi", rank: 2)
@@ -490,7 +490,7 @@ struct NativeDiscoveryTests {
         )
         #expect(pickBridge?.interfaceName == "bridge0")
 
-        // 2. bridge0 unreachable, en0 at 73 ms, en1 at 4 ms -> chooses en1 (4 ms)
+        // 2. bridge0 unreachable, en0 at 73 ms, en1 at 4 ms -> stays on wired en0 (medium first)
         let bridgeUnreachable = [
             PeerRouteProbeResult(interfaceName: "bridge0", interfaceIndex: 17, kind: "雷电", rank: 0, localAddress: "10.10.10.4", remoteAddress: "10.10.10.1", rttMilliseconds: nil, reachable: false),
             PeerRouteProbeResult(interfaceName: "en0", interfaceIndex: 7, kind: "有线", rank: 1, localAddress: "10.0.0.44", remoteAddress: "10.0.0.144", rttMilliseconds: 73, reachable: true),
@@ -507,7 +507,40 @@ struct NativeDiscoveryTests {
             availableInterfaces: interfaces,
             attemptedTokens: []
         )
-        #expect(pickWifi?.interfaceName == "en1")
+        #expect(pickWifi == nil)
+
+        // 2b. On Thunderbolt 30 ms while wired 3 ms / Wi-Fi 2 ms -> stays on bridge0:
+        // a faster lower medium never pulls a reachable Thunderbolt session down.
+        let onBridge = [
+            PeerRouteProbeResult(interfaceName: "bridge0", interfaceIndex: 17, kind: "雷电", rank: 0, localAddress: "10.10.10.4", remoteAddress: "10.10.10.1", rttMilliseconds: 30, reachable: true),
+            PeerRouteProbeResult(interfaceName: "en0", interfaceIndex: 7, kind: "有线", rank: 1, localAddress: "10.0.0.44", remoteAddress: "10.0.0.144", rttMilliseconds: 3, reachable: true),
+            PeerRouteProbeResult(interfaceName: "en1", interfaceIndex: 16, kind: "Wi-Fi", rank: 2, localAddress: "10.0.0.244", remoteAddress: "10.0.0.144", rttMilliseconds: 2, reachable: true),
+        ]
+        #expect(MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+            activeInterfaceName: "bridge0", activeRTTMilliseconds: 30, selectedInterfaceName: "",
+            canSwitchRoute: true, isManualEndpoint: false, isBusyOrStreaming: false,
+            probedRoutes: onBridge, availableInterfaces: interfaces, attemptedTokens: []
+        ) == nil)
+
+        // 2c. Wi-Fi active but slower Thunderbolt reachable -> upgrades to bridge0 anyway.
+        #expect(MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+            activeInterfaceName: "en1", activeRTTMilliseconds: 2, selectedInterfaceName: "",
+            canSwitchRoute: true, isManualEndpoint: false, isBusyOrStreaming: false,
+            probedRoutes: onBridge, availableInterfaces: interfaces, attemptedTokens: []
+        )?.interfaceName == "bridge0")
+
+        // 2d. Same medium: a clearly faster sibling still wins on latency.
+        let wiredA = NativeNetworkInterface(name: "en0", index: 7, kind: "有线", rank: 1)
+        let wiredB = NativeNetworkInterface(name: "en5", index: 9, kind: "有线", rank: 1)
+        let sameMedium = [
+            PeerRouteProbeResult(interfaceName: "en0", interfaceIndex: 7, kind: "有线", rank: 1, localAddress: "10.0.0.44", remoteAddress: "10.0.0.144", rttMilliseconds: 40, reachable: true),
+            PeerRouteProbeResult(interfaceName: "en5", interfaceIndex: 9, kind: "有线", rank: 1, localAddress: "10.0.1.44", remoteAddress: "10.0.1.144", rttMilliseconds: 3, reachable: true),
+        ]
+        #expect(MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+            activeInterfaceName: "en0", activeRTTMilliseconds: 40, selectedInterfaceName: "",
+            canSwitchRoute: true, isManualEndpoint: false, isBusyOrStreaming: false,
+            probedRoutes: sameMedium, availableInterfaces: [wiredA, wiredB], attemptedTokens: []
+        )?.interfaceName == "en5")
 
         // 3. Hysteresis: en0 at 3 ms vs en1 at 2 ms (1ms jitter, worse rank) -> stays on en0
         let jitterOnly = [
