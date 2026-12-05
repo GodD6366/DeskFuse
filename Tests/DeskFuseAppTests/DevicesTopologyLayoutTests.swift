@@ -34,65 +34,114 @@ struct DevicesTopologyLayoutTests {
     }
 
     @Test
-    func paginatesMoreThanSixDevicesWithoutDroppingPeers() throws {
-        let peers = try (1...10).map { i in
+    func paginatesBeyondTheRingCapacityWithoutDroppingPeers() throws {
+        let peers = try (1...18).map { i in
             try makePeer(index: UInt8(i), name: "Mac \(i)")
         }
         #expect(DevicesTopologyPlanner.pageCount(peerCount: 0) == 1)
-        #expect(DevicesTopologyPlanner.pageCount(peerCount: 4) == 1)
-        #expect(DevicesTopologyPlanner.pageCount(peerCount: 5) == 2)
-        #expect(DevicesTopologyPlanner.pageCount(peerCount: 6) == 2)
-        #expect(DevicesTopologyPlanner.pageCount(peerCount: 8) == 2)
-        #expect(DevicesTopologyPlanner.pageCount(peerCount: 10) == 3)
+        #expect(DevicesTopologyPlanner.pageCount(peerCount: 8) == 1)
+        #expect(DevicesTopologyPlanner.pageCount(peerCount: 9) == 2)
+        #expect(DevicesTopologyPlanner.pageCount(peerCount: 16) == 2)
+        #expect(DevicesTopologyPlanner.pageCount(peerCount: 17) == 3)
 
         let page0 = DevicesTopologyPlanner.pageSlice(peers, page: 0)
         let page1 = DevicesTopologyPlanner.pageSlice(peers, page: 1)
         let page2 = DevicesTopologyPlanner.pageSlice(peers, page: 2)
-        #expect(page0.map(\.name) == ["Mac 1", "Mac 2", "Mac 3", "Mac 4"])
-        #expect(page1.map(\.name) == ["Mac 5", "Mac 6", "Mac 7", "Mac 8"])
-        #expect(page2.map(\.name) == ["Mac 9", "Mac 10"])
+        #expect(page0.map(\.name) == (1...8).map { "Mac \($0)" })
+        #expect(page1.map(\.name) == (9...16).map { "Mac \($0)" })
+        #expect(page2.map(\.name) == ["Mac 17", "Mac 18"])
 
-        // Selecting the 7th or 10th device maps cleanly to its page.
-        #expect(DevicesTopologyPlanner.pageIndex(for: peers[6].deviceID.fingerprint, in: peers) == 1)
-        #expect(DevicesTopologyPlanner.pageIndex(for: peers[9].deviceID.fingerprint, in: peers) == 2)
+        // Selecting the 9th or 17th device maps cleanly to its page.
+        #expect(DevicesTopologyPlanner.pageIndex(for: peers[8].deviceID.fingerprint, in: peers) == 1)
+        #expect(DevicesTopologyPlanner.pageIndex(for: peers[16].deviceID.fingerprint, in: peers) == 2)
         #expect(DevicesTopologyPlanner.clampedPage(99, peerCount: peers.count) == 2)
         #expect(DevicesTopologyPlanner.clampedPage(-3, peerCount: peers.count) == 0)
     }
 
     @Test
-    func archTopologyUsesCubicCurvesAndKeepsCardsNonOverlapping() {
-        for count in 1...4 {
+    func ringKeepsEveryNodeInsideTheMapAndClearOfTheHubLabel() {
+        let nodeWidth = DevicesTopologyPlanner.nodeWidth
+        let tile = DevicesTopologyPlanner.tileSize
+
+        for count in 1...8 {
             let descriptors = (0..<count).map { idx in
                 DevicesTopologyPeerDescriptor(
                     id: "peer-\(idx)",
                     medium: idx == 0 ? .wired : .thunderbolt,
-                    badgeText: idx == 0 ? "有线 · 6 ms" : "雷电 · 4 ms",
+                    badgeText: idx == 0 ? "6 ms" : "4 ms",
                     reconnecting: false
                 )
             }
-            for width in [CGFloat(720), CGFloat(920)] {
-                let layout = DevicesTopologyPlanner.layout(width: width, height: 228, peers: descriptors)
-                #expect(layout.peerCenters.count == count)
+            // 最小窗口与默认窗口下的网络图尺寸；满环时再覆盖分页控件占用的底部留白。
+            var sizes = [CGSize(width: 456, height: count > 6 ? 420 : 340), CGSize(width: 636, height: 560)]
+            if count == 8 { sizes.append(CGSize(width: 456, height: 420)) }
+            for size in sizes {
+                let layout = DevicesTopologyPlanner.layout(
+                    size: size,
+                    peers: descriptors,
+                    bottomInset: size == sizes.last && count == 8 ? 72 : 40
+                )
+                #expect(layout.nodes.count == count)
                 #expect(layout.segments.count == count)
 
-                for seg in layout.segments {
-                    // Every topology segment uses explicit cubic Bezier arch controls (never cramped straight lines).
-                    #expect(seg.control1 != nil)
-                    #expect(seg.control2 != nil)
-                    #expect(abs(seg.to.y - seg.from.y) > 40)
+                let hubLabel = CGRect(
+                    x: layout.hubLabelCenter.x - DevicesTopologyPlanner.hubLabelWidth * 0.5,
+                    y: layout.hubLabelCenter.y - DevicesTopologyPlanner.hubLabelHeight * 0.5,
+                    width: DevicesTopologyPlanner.hubLabelWidth,
+                    height: DevicesTopologyPlanner.hubLabelHeight
+                )
+                let hub = CGRect(x: layout.hubCenter.x - 48, y: layout.hubCenter.y - 48, width: 96, height: 96)
+
+                // 每个节点的可见元素：图标方块与名称文字。
+                var elements: [CGRect] = []
+                for node in layout.nodes {
+                    let tileRect = CGRect(x: node.center.x - tile * 0.5, y: node.center.y - tile * 0.5, width: tile, height: tile)
+                    let nameRect = CGRect(
+                        x: node.center.x - nodeWidth * 0.5,
+                        y: node.labelAbove ? node.center.y - tile * 0.5 - 22 : node.center.y + tile * 0.5 + 6,
+                        width: nodeWidth,
+                        height: 16
+                    )
+                    #expect(node.labelAbove == (node.center.y < layout.hubCenter.y - 0.5))
+                    for rect in [tileRect, nameRect] {
+                        #expect(rect.minX >= 0 && rect.maxX <= size.width)
+                        #expect(rect.minY >= 0 && rect.maxY <= size.height)
+                        #expect(!rect.intersects(hub))
+                        #expect(!rect.intersects(hubLabel))
+                    }
+                    #expect(!tileRect.intersects(nameRect))
+                    elements.append(contentsOf: [tileRect, nameRect])
+
+                    // 连线从中枢出发、走曲线、止于图标边缘之外。
+                    #expect(node.segment.from == layout.hubCenter)
+                    #expect(node.segment.control1 != nil && node.segment.control2 != nil)
+                    let tail = hypot(node.segment.to.x - node.center.x, node.segment.to.y - node.center.y)
+                    #expect(tail <= tile * 0.5 + 5.5)
+
+                    // 延迟标签落在图内，且不压住任何节点元素。
+                    #expect(node.badgeCenter.x > 0 && node.badgeCenter.x < size.width)
+                    #expect(node.badgeCenter.y > 0 && node.badgeCenter.y < size.height)
+                    #expect(!elements.contains { $0.insetBy(dx: -10, dy: -10).contains(node.badgeCenter) })
                 }
 
-                // Cards stay inside horizontal bounds and never overlap adjacent cards.
-                let halfW = layout.cardWidth * 0.5
-                for center in layout.peerCenters {
-                    #expect(center.x - halfW >= 0)
-                    #expect(center.x + halfW <= width)
-                }
-                for pair in zip(layout.peerCenters, layout.peerCenters.dropFirst()) {
-                    #expect(pair.1.x - pair.0.x >= layout.cardWidth - 1)
+                for i in elements.indices {
+                    for j in elements.indices where j > i {
+                        #expect(!elements[i].intersects(elements[j]))
+                    }
                 }
             }
         }
+    }
+
+    @Test
+    func emptyNetworkOffersASingleAddNodeOnTheRing() {
+        let layout = DevicesTopologyPlanner.layout(size: CGSize(width: 636, height: 560), peers: [])
+        #expect(layout.nodes.count == 1)
+        #expect(layout.nodes[0].id == DevicesTopologyPlanner.addNodeID)
+        #expect(layout.nodes[0].segment.medium == .offline)
+        #expect(layout.nodes[0].segment.badgeText == nil)
+        #expect(layout.nodes[0].center.x > layout.hubCenter.x)
+        #expect(layout.nodes[0].center.y == layout.hubCenter.y)
     }
 
     @Test
@@ -129,12 +178,9 @@ struct DevicesTopologyLayoutTests {
                 defer: false
             )
             window.appearance = NSAppearance(named: appearance)
-            window.backgroundColor = appearance == .darkAqua
-                ? NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 1)
-                : NSColor(srgbRed: 0.94, green: 0.95, blue: 0.97, alpha: 1)
             window.contentView = host
             host.layoutSubtreeIfNeeded()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+            RunLoop.current.run(until: Date().addingTimeInterval(0.3))
             host.layoutSubtreeIfNeeded()
             guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
             host.cacheDisplay(in: host.bounds, to: bitmap)
@@ -158,24 +204,36 @@ struct DevicesTopologyLayoutTests {
         try snapshot(view2, size: NSSize(width: 960, height: 680), appearance: .darkAqua, filename: "devices-2peers-dark.png")
         try snapshot(view2, size: NSSize(width: 760, height: 620), appearance: .aqua, filename: "devices-2peers-narrow.png")
 
-        // Scenario 2: 8 peers (> 6 devices!) with Liquid Glass Arch pagination
-        let model8 = DevicesModel(directory: tmpDir.appendingPathComponent("m8"), ephemeral: true)
-        let names = [
+        // Scenario 2: 5 peers (6 devices) around the hub
+        let model5 = DevicesModel(directory: tmpDir.appendingPathComponent("m5"), ephemeral: true)
+        model5.peers = try [
             "godd 的 Mac mini",
             "godd 的 MBP 14",
             "工作室 Mac Studio",
-            "客厅 MacBook Air",
+            "godd 的 MBP 16",
             "测试机 iMac 24",
-            "剪辑站 Mac Pro",
-            "会议室 Mac mini",
-            "备用机 MBP 16",
-        ]
-        model8.peers = try names.enumerated().map { idx, name in
+        ].enumerated().map { idx, name in
             try makePeer(index: UInt8(idx + 10), name: name)
         }
-        let view8 = DevicesPageView(model: model8, selection: .constant("__local__"))
+        let view5 = DevicesPageView(model: model5, selection: .constant(model5.peers[1].deviceID.fingerprint))
             .background(Color.clear)
-        try snapshot(view8, size: NSSize(width: 960, height: 700), appearance: .aqua, filename: "devices-8peers-light.png")
-        try snapshot(view8, size: NSSize(width: 960, height: 700), appearance: .darkAqua, filename: "devices-8peers-dark.png")
+        try snapshot(view5, size: NSSize(width: 1180, height: 820), appearance: .aqua, filename: "devices-5peers-light.png")
+        try snapshot(view5, size: NSSize(width: 1180, height: 820), appearance: .darkAqua, filename: "devices-5peers-dark.png")
+        try snapshot(view5, size: NSSize(width: 1000, height: 660), appearance: .aqua, filename: "devices-5peers-min.png")
+
+        // Scenario 3: 10 peers (ring capacity 8, second page)
+        let model10 = DevicesModel(directory: tmpDir.appendingPathComponent("m10"), ephemeral: true)
+        model10.peers = try (0..<10).map { idx in
+            try makePeer(index: UInt8(idx + 20), name: "设备 \(idx + 1)")
+        }
+        let view10 = DevicesPageView(model: model10, selection: .constant("__local__"))
+            .background(Color.clear)
+        try snapshot(view10, size: NSSize(width: 1180, height: 820), appearance: .aqua, filename: "devices-10peers-light.png")
+
+        // Scenario 4: no peers yet
+        let model0 = DevicesModel(directory: tmpDir.appendingPathComponent("m0"), ephemeral: true)
+        let view0 = DevicesPageView(model: model0, selection: .constant("__local__"))
+            .background(Color.clear)
+        try snapshot(view0, size: NSSize(width: 1180, height: 820), appearance: .aqua, filename: "devices-0peers-light.png")
     }
 }

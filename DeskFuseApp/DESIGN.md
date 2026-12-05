@@ -9,8 +9,8 @@ not a browser or WebView wrapper, and it does not revive the old v2-native pages
 
 - One `MainWindowController` owns the app. Page navigation items and `Cmd-1`…`Cmd-3`,
   `Cmd-,` only switch pages; they do not open separate feature windows.
-- Sidebar groups are 基础 (剪贴板、键鼠共享、局域网传输), 高级 (麦克风共享、
-  鼠标按键、工作流), 配置 (设备), then 设置. Health and the help menu stay at
+- Sidebar groups are 基础 (剪贴板、键鼠共享、远程控制、局域网传输), 扩展 (鼠标、
+  麦克风共享、工作流), 配置 (设备), then 设置. Health and the help menu stay at
   the bottom.
 - The top bar shows `section > page`; Settings appends its category as a second
   level. The sidebar is sticky; content scrolls independently.
@@ -26,6 +26,10 @@ not a browser or WebView wrapper, and it does not revive the old v2-native pages
 - Input: dotted canvas with real desktop thumbnails, arrangement drag, remote
   screen control, participants, and distinct accessibility/input-monitoring
   permission rows. Nothing captures or listens until the user starts.
+- Remote control: per-peer workstation that switches the target Mac in a capsule
+  toolbar, lays the peer's real displays on the stage, and opens standalone
+  remote desktop windows; the same page lists running and installed remote
+  applications, each opened in its own window backed by a host virtual display.
 - Files: device picker, drop target, immutable-snapshot explanation, transfer
   queue, receive authorization, cancel/download/cleanup.
 - Microphone: spatial sonic stage with a segmented receiver/provider switcher,
@@ -41,12 +45,10 @@ not a browser or WebView wrapper, and it does not revive the old v2-native pages
 - Workflows: list plus step pipeline and run panel; auto rules use a
   trigger → conditions → actions strip. Empty libraries use one full-width
   empty state, not two competing ones.
-- Devices: liquid-glass arch topology stage (upper-center local hub with cubic
-  Bezier arch curves to lower-wing peer cards, adaptive pagination at >4 peers
-  so >6 devices remain reachable without crowding, and an integrated focus footer
-  bar), equal-height route & LAN-update/pairing columns (reachable routes with
-  compact unreachable strip, dedicated full-width update action row), and local
-  unpair behind a native confirmation.
+- Devices: ring network map with the local hub in the center, paired Macs
+  spaced around the ring with link-medium and latency badges, eight peers per
+  page, and a selected-device inspector. The empty state puts the add-device
+  node on the ring.
 - Settings: 通用、剪贴板、快捷键、文件、权限、关于与更新、高级. Long paths wrap
   below their label in monospaced text instead of stretching a value row.
 

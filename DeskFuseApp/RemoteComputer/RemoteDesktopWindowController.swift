@@ -1,0 +1,877 @@
+import AppKit
+import DeskFuseAppSupport
+import DeskFuseCore
+import SwiftUI
+
+/// Dedicated window subclass for fullscreenable Remote Desktop sessions.
+/// Prevents Escape from accidentally exiting macOS fullscreen so Escape reaches the remote Mac.
+@MainActor
+final class RemoteDesktopNSWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        // Intentionally ignore Escape at window level; Escape is forwarded to the remote desktop.
+    }
+}
+
+@MainActor
+final class RemoteDesktopWindowModel: ObservableObject {
+    @Published var peerName: String
+    @Published var displayName: String
+    @Published var activeDisplayID: UInt32
+    @Published var isVirtualDisplay: Bool
+    @Published var availableDisplays: [RemoteDisplayInfo]
+    @Published var isStreaming = false
+    @Published var isConnecting = true
+    @Published var failureMessage: String?
+    @Published var inputPermitted = true
+    @Published var controlEnabled = true {
+        didSet { onControlEnabledChanged?(controlEnabled) }
+    }
+    @Published var scaleMode: RemoteScaleMode = .fit {
+        didSet { onScaleModeChanged?(scaleMode) }
+    }
+    @Published var quality: RemoteQualityPreset = .ultra
+    @Published var stats = RemoteStreamStats()
+    @Published var rttMilliseconds: UInt64?
+    @Published var isFullScreen = false
+    @Published var toolbarPinned = false
+    @Published var toolbarExpanded = true
+    @Published var toolbarHovered = false {
+        didSet { onToolbarHoverChanged?(toolbarHovered) }
+    }
+    @Published var showStatsPopover = false
+
+    var onControlEnabledChanged: ((Bool) -> Void)?
+    var onScaleModeChanged: ((RemoteScaleMode) -> Void)?
+    var onToolbarHoverChanged: ((Bool) -> Void)?
+
+    init(peerName: String, display: RemoteDisplayInfo, allDisplays: [RemoteDisplayInfo], isVirtual: Bool = false) {
+        self.peerName = peerName
+        self.displayName = display.name
+        self.activeDisplayID = display.displayID
+        self.isVirtualDisplay = isVirtual || display.isVirtual
+        self.availableDisplays = allDisplays.isEmpty ? [display] : allDisplays
+    }
+}
+
+/// Standalone full-screenable Remote Desktop window inspired by UU Remote & CrossDesk.
+/// Features a collapsible/pinnable top floating control pill with display switching,
+/// Fit/1:1 scaling, quality presets, system shortcut sender, live FPS/bitrate/RTT stats,
+/// native fullscreen toggle, and full mouse/keyboard/IME control.
+@MainActor
+final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate {
+    let sessionID = UUID()
+    let peerID: DeviceID
+    private(set) var activeDisplayID: UInt32
+    private(set) var isVirtualSession: Bool
+
+    private weak var computerSession: RemoteComputerSession?
+    private let model: RemoteDesktopWindowModel
+    private let canvasView = RemoteVideoCanvasView(mode: .desktop)
+    private var hostingController: NSHostingController<RemoteDesktopOverlayView>?
+    private var autoCollapseTask: Task<Void, Never>?
+    private var resizeDebounceTask: Task<Void, Never>?
+    private var rttTask: Task<Void, Never>?
+    private let initialWindowFrame: NSRect
+    private var hasPresentedInitialFrame = false
+    private var streamPaused = false
+    private var closed = false
+
+    var onClose: ((UUID) -> Void)?
+
+    convenience init(
+        virtualFor session: RemoteComputerSession,
+        allDisplays: [RemoteDisplayInfo],
+        startInFullScreen: Bool = false
+    ) {
+        let placeholder = RemoteDisplayInfo(
+            displayID: 0,
+            name: "DeskFuse 虚拟桌面",
+            width: Int(RemoteVirtualDisplayLayout.defaultDesktopLogicalSize.width),
+            height: Int(RemoteVirtualDisplayLayout.defaultDesktopLogicalSize.height),
+            pixelWidth: Int(RemoteVirtualDisplayLayout.defaultDesktopLogicalSize.width * 2),
+            pixelHeight: Int(RemoteVirtualDisplayLayout.defaultDesktopLogicalSize.height * 2),
+            scaleFactor: 2.0,
+            refreshHz: 60.0,
+            isMain: false,
+            isVirtual: true,
+            originX: 0,
+            originY: 0
+        )
+        self.init(
+            display: placeholder,
+            allDisplays: allDisplays,
+            session: session,
+            isVirtual: true,
+            startInFullScreen: startInFullScreen
+        )
+    }
+
+    init(
+        display: RemoteDisplayInfo,
+        allDisplays: [RemoteDisplayInfo],
+        session: RemoteComputerSession,
+        isVirtual: Bool = false,
+        startInFullScreen: Bool = false
+    ) {
+        self.peerID = session.peerID
+        self.activeDisplayID = display.displayID
+        self.isVirtualSession = isVirtual
+        self.computerSession = session
+        self.model = RemoteDesktopWindowModel(
+            peerName: session.peerName,
+            display: display,
+            allDisplays: allDisplays,
+            isVirtual: isVirtual
+        )
+
+        let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
+        let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = screen?.visibleFrame ?? NSRect(x: 60, y: 60, width: 1440, height: 860)
+        let initialFrame = RemoteWindowSizing.desktopInitialWindowFrame(
+            remoteLogicalSize: CGSize(width: Double(max(1, display.width)), height: Double(max(1, display.height))),
+            clientScreenFrame: screenFrame,
+            clientVisibleFrame: visible,
+            isVirtual: isVirtual
+        )
+        self.initialWindowFrame = initialFrame
+
+        // Keep a clean dark native titlebar above the remote screen in windowed mode
+        // (no .fullSizeContentView) so clicking the remote Mac's top menu bar is never
+        // intercepted by the local window's transparent titlebar. In fullscreen mode,
+        // macOS hides the titlebar automatically for true edge-to-edge control.
+        let window = RemoteDesktopNSWindow(
+            contentRect: initialFrame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "\(session.peerName) — \(display.name)"
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = .black
+        window.minSize = NSSize(width: 640, height: 400)
+        window.collectionBehavior = [.fullScreenPrimary, .managed]
+        window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true
+        window.hasShadow = true
+
+        super.init(window: window)
+        window.delegate = self
+
+        setupContentHierarchy(in: window)
+        // Re-apply initialFrame AFTER assigning contentViewController because AppKit
+        // shrinks NSWindow to NSHostingController's fitting/min size on assignment.
+        window.setFrame(initialFrame, display: false)
+        configureCallbacks()
+        startStreaming()
+        startRTTPolling()
+
+        if startInFullScreen {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard let self, !self.closed, self.window?.styleMask.contains(.fullScreen) == false else { return }
+                self.window?.toggleFullScreen(nil)
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("Programmatic window controller")
+    }
+
+    var displayTitle: String { "\(model.peerName) — \(model.displayName)" }
+
+    func present() {
+        if !hasPresentedInitialFrame {
+            hasPresentedInitialFrame = true
+            window?.setFrame(initialWindowFrame, display: false)
+        }
+        showWindow(nil)
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(canvasView)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func reconnect() {
+        model.failureMessage = nil
+        model.isConnecting = true
+        model.isStreaming = false
+        canvasView.resetDisplay()
+        startStreaming()
+    }
+
+    func toggleFullScreen() {
+        window?.toggleFullScreen(nil)
+    }
+
+    // MARK: - Setup
+
+    private func setupContentHierarchy(in window: NSWindow) {
+        let rootView = RemoteDesktopOverlayView(
+            model: model,
+            canvas: canvasView,
+            onSwitchDisplay: { [weak self] displayID in
+                guard let self else { return }
+                self.activeDisplayID = displayID
+                self.model.activeDisplayID = displayID
+                if let info = self.model.availableDisplays.first(where: { $0.displayID == displayID }) {
+                    self.model.displayName = info.name
+                    self.window?.title = "\(self.model.peerName) — \(info.name)"
+                }
+                self.computerSession?.switchDisplay(sessionID: self.sessionID, displayID: displayID)
+            },
+            onSelectQuality: { [weak self] preset in
+                guard let self else { return }
+                self.model.quality = preset
+                self.computerSession?.updateQuality(sessionID: self.sessionID, quality: preset)
+            },
+            onRefreshKeyFrame: { [weak self] in
+                guard let self else { return }
+                self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
+            },
+            onSendShortcut: { [weak self] shortcut in
+                guard let self else { return }
+                self.computerSession?.sendSystemShortcut(sessionID: self.sessionID, shortcut: shortcut)
+            },
+            onToggleFullScreen: { [weak self] in
+                self?.toggleFullScreen()
+            },
+            onReconnect: { [weak self] in
+                self?.reconnect()
+            },
+            onDisconnect: { [weak self] in
+                self?.window?.close()
+            }
+        )
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.preferredContentSize = window.contentRect(forFrameRect: initialWindowFrame).size
+        self.hostingController = hosting
+        window.contentViewController = hosting
+        window.initialFirstResponder = canvasView
+    }
+
+    private func configureCallbacks() {
+        model.onControlEnabledChanged = { [weak self] enabled in
+            guard let self else { return }
+            self.canvasView.isInputEnabled = enabled
+            if !enabled {
+                self.canvasView.releaseAllLocalState()
+                self.canvasView.updateRemoteCursor(.arrow)
+            }
+        }
+        model.onScaleModeChanged = { [weak self] mode in
+            self?.canvasView.scaleMode = mode
+        }
+        model.onToolbarHoverChanged = { [weak self] hovered in
+            self?.updateToolbarHover(nearTop: hovered)
+        }
+
+        canvasView.onMouse = { [weak self] event in
+            guard let self else { return }
+            self.computerSession?.sendMouse(sessionID: self.sessionID, event: event)
+        }
+        canvasView.onScroll = { [weak self] event in
+            guard let self else { return }
+            self.computerSession?.sendScroll(sessionID: self.sessionID, event: event)
+        }
+        canvasView.onKey = { [weak self] event in
+            guard let self else { return }
+            self.computerSession?.sendKey(sessionID: self.sessionID, event: event)
+        }
+        canvasView.onTextCommit = { [weak self] text in
+            guard let self else { return }
+            self.computerSession?.sendTextCommit(sessionID: self.sessionID, text: text)
+        }
+        canvasView.onReleaseInput = { [weak self] in
+            guard let self else { return }
+            self.computerSession?.releaseInput(sessionID: self.sessionID)
+        }
+        canvasView.onRequestKeyFrame = { [weak self] in
+            guard let self else { return }
+            self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
+        }
+        canvasView.onLocalShortcut = { [weak self] shortcut in
+            guard let self else { return false }
+            switch shortcut {
+            case .releaseControl:
+                self.canvasView.releaseAllLocalState()
+                self.window?.makeFirstResponder(nil)
+                return true
+            case .toggleFullScreenOrZoom:
+                self.toggleFullScreen()
+                return true
+            case .minimizeWindow:
+                self.window?.miniaturize(nil)
+                return true
+            case .closeWindow:
+                self.window?.close()
+                return true
+            }
+        }
+        canvasView.onPointerHover = { [weak self] localPoint, viewSize in
+            guard let self else { return }
+            let nearTopCenter = localPoint.x >= 0
+                && (viewSize.height - localPoint.y) <= 42
+                && abs(localPoint.x - viewSize.width / 2) <= max(240, viewSize.width * 0.32)
+            self.updateToolbarHover(nearTop: nearTopCenter)
+        }
+        canvasView.onStatsUpdate = { [weak self] stats in
+            self?.model.stats = stats
+        }
+    }
+
+    private func updateToolbarHover(nearTop: Bool) {
+        if nearTop || model.toolbarHovered {
+            autoCollapseTask?.cancel()
+            autoCollapseTask = nil
+            if !model.toolbarExpanded {
+                model.toolbarExpanded = true
+            }
+        } else if !model.toolbarPinned && !model.toolbarHovered && !model.showStatsPopover && model.isStreaming && model.toolbarExpanded {
+            scheduleToolbarCollapse(delayMilliseconds: 650)
+        }
+    }
+
+    private func scheduleToolbarCollapse(delayMilliseconds: Int) {
+        autoCollapseTask?.cancel()
+        autoCollapseTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return }
+            guard let self, !self.model.toolbarPinned, !self.model.toolbarHovered, !self.model.showStatsPopover, self.model.isStreaming else { return }
+            self.model.toolbarExpanded = false
+        }
+    }
+
+    private func startStreaming() {
+        guard let computerSession else {
+            model.isConnecting = false
+            model.failureMessage = "设备连接已断开。"
+            return
+        }
+        let callbacks = RemoteViewerCallbacks(
+            onSurface: { [weak self] meta in
+                guard let self else { return }
+                self.model.displayName = meta.title
+                self.model.inputPermitted = meta.inputPermitted
+                self.model.isVirtualDisplay = meta.isVirtualDisplay
+                self.isVirtualSession = meta.isVirtualDisplay
+                if let did = meta.displayID {
+                    self.activeDisplayID = did
+                    self.model.activeDisplayID = did
+                }
+                if let displays = meta.availableDisplays, !displays.isEmpty {
+                    self.model.availableDisplays = displays
+                }
+                self.window?.title = "\(self.model.peerName) — \(meta.title)"
+            },
+            onVideoFrame: { [weak self] frame in
+                guard let self else { return }
+                if !self.model.isStreaming {
+                    self.model.isStreaming = true
+                    self.model.isConnecting = false
+                    self.model.failureMessage = nil
+                    if !self.model.toolbarPinned {
+                        self.scheduleToolbarCollapse(delayMilliseconds: 2200)
+                    }
+                }
+                self.canvasView.enqueue(frame)
+            },
+            onCursor: { [weak self] cursor in
+                guard let self, self.model.controlEnabled else { return }
+                self.canvasView.updateRemoteCursor(cursor)
+            },
+            onCrossAppActivated: { _ in },
+            onFailure: { [weak self] message, _ in
+                guard let self else { return }
+                self.model.isConnecting = false
+                self.model.isStreaming = false
+                self.model.toolbarExpanded = true
+                self.model.failureMessage = message
+            },
+            onStopped: { [weak self] in
+                guard let self else { return }
+                self.model.isConnecting = false
+                self.model.isStreaming = false
+                self.model.toolbarExpanded = true
+                self.model.failureMessage = "远程桌面会话已结束。"
+            }
+        )
+        if isVirtualSession {
+            let contentSize = window?.contentLayoutRect.size ?? RemoteVirtualDisplayLayout.defaultDesktopLogicalSize
+            let scale = Double(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+            computerSession.startVirtualDesktopSession(
+                sessionID: sessionID,
+                width: Int(contentSize.width.rounded()),
+                height: Int(contentSize.height.rounded()),
+                scaleFactor: scale,
+                quality: model.quality,
+                callbacks: callbacks
+            )
+        } else {
+            computerSession.startDesktopSession(
+                sessionID: sessionID,
+                displayID: activeDisplayID,
+                quality: model.quality,
+                callbacks: callbacks
+            )
+        }
+    }
+
+    private func startRTTPolling() {
+        rttTask?.cancel()
+        rttTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.model.rttMilliseconds = self.computerSession?.roundTripMilliseconds
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+    }
+
+    private func scheduleDebouncedVirtualResize() {
+        guard !closed, isVirtualSession, model.isStreaming else { return }
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+            guard let self, !self.closed, self.isVirtualSession, let window = self.window else { return }
+            let size = window.contentLayoutRect.size
+            let scale = Double(window.backingScaleFactor)
+            self.computerSession?.resizeVirtualDisplay(
+                sessionID: self.sessionID,
+                width: Int(size.width.rounded()),
+                height: Int(size.height.rounded()),
+                scaleFactor: scale
+            )
+        }
+    }
+
+    private func updateStreamPauseState() {
+        guard !closed, let window else { return }
+        let shouldPause = window.isMiniaturized || !window.occlusionState.contains(.visible)
+        guard shouldPause != streamPaused else { return }
+        streamPaused = shouldPause
+        computerSession?.setStreamPaused(sessionID: sessionID, paused: shouldPause)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        scheduleDebouncedVirtualResize()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        scheduleDebouncedVirtualResize()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        model.isFullScreen = true
+        window?.makeFirstResponder(canvasView)
+        scheduleDebouncedVirtualResize()
+        if !model.toolbarPinned {
+            scheduleToolbarCollapse(delayMilliseconds: 1500)
+        }
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        model.isFullScreen = false
+        window?.makeFirstResponder(canvasView)
+        scheduleDebouncedVirtualResize()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateStreamPauseState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        updateStreamPauseState()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        updateStreamPauseState()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        window?.makeFirstResponder(canvasView)
+        updateStreamPauseState()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        canvasView.releaseAllLocalState()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !closed else { return }
+        closed = true
+        autoCollapseTask?.cancel()
+        resizeDebounceTask?.cancel()
+        rttTask?.cancel()
+        canvasView.releaseAllLocalState()
+        canvasView.resetDisplay()
+        computerSession?.stopViewerSession(sessionID: sessionID)
+        onClose?(sessionID)
+    }
+}
+
+// MARK: - UU Remote / CrossDesk Style Floating Top Bar Overlay
+
+private struct RemoteDesktopOverlayView: View {
+    @ObservedObject var model: RemoteDesktopWindowModel
+    let canvas: RemoteVideoCanvasView
+    let onSwitchDisplay: (UInt32) -> Void
+    let onSelectQuality: (RemoteQualityPreset) -> Void
+    let onRefreshKeyFrame: () -> Void
+    let onSendShortcut: (RemoteSystemShortcut) -> Void
+    let onToggleFullScreen: () -> Void
+    let onReconnect: () -> Void
+    let onDisconnect: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            RemoteCanvasRepresentable(canvas: canvas)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+
+            if !model.isStreaming {
+                statusOverlay
+            }
+        }
+        .overlay(alignment: .top) {
+            topControlOverlay
+                .padding(.top, model.isFullScreen ? DFSpace.s : DFSpace.xs + 2)
+        }
+        .overlay(alignment: .bottom) {
+            if model.isStreaming && !model.inputPermitted {
+                HStack(spacing: DFSpace.xs) {
+                    Image(systemName: "hand.raised")
+                        .font(DFType.caption)
+                    Text("被控 Mac 未授予辅助功能权限，当前仅可观看")
+                        .font(DFType.caption)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, DFSpace.m)
+                .padding(.vertical, DFSpace.xs + 2)
+                .background(Color.black.opacity(0.72), in: Capsule())
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: DFMetrics.hairline))
+                .padding(.bottom, DFSpace.m)
+                .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var statusOverlay: some View {
+        VStack(spacing: DFSpace.m) {
+            Image(systemName: "display")
+                .font(DFType.icon(.display))
+                .foregroundStyle(Color.white.opacity(0.7))
+            if model.isConnecting {
+                ProgressView()
+                    .controlSize(.small)
+                    .colorScheme(.dark)
+                Text("正在连接 \(model.peerName) 的桌面…")
+                    .font(DFType.bodyMedium)
+                    .foregroundStyle(.white)
+            } else {
+                Text(model.failureMessage ?? "远程桌面连接已中断")
+                    .font(DFType.detail)
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+                    .textSelection(.enabled)
+                HStack(spacing: DFSpace.s) {
+                    Button("重新连接", action: onReconnect)
+                        .buttonStyle(.df(.primary, compact: true))
+                    Button("关闭窗口", action: onDisconnect)
+                        .buttonStyle(.df(.secondary, compact: true))
+                }
+            }
+        }
+        .padding(DFSpace.xl)
+    }
+
+    @ViewBuilder
+    private var topControlOverlay: some View {
+        if model.toolbarExpanded || model.toolbarPinned || !model.isStreaming {
+            expandedToolbar
+                .transition(.move(edge: .top).combined(with: .opacity))
+        } else {
+            collapsedPullTab
+                .transition(.opacity)
+        }
+    }
+
+    private var collapsedPullTab: some View {
+        Button {
+            withAnimation(DFMotion.snappy) { model.toolbarExpanded = true }
+        } label: {
+            HStack(spacing: DFSpace.xs + 2) {
+                Circle()
+                    .fill(DFPalette.success)
+                    .frame(width: 6, height: 6)
+                Text(model.peerName)
+                    .font(DFType.tiny.weight(.medium))
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(DFType.tiny.weight(.semibold))
+                    .foregroundStyle(Color.white.opacity(0.65))
+            }
+            .padding(.horizontal, DFSpace.m)
+            .frame(height: 22)
+            .background(Color.black.opacity(0.62), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: DFMetrics.hairline))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                withAnimation(DFMotion.snappy) { model.toolbarExpanded = true }
+            }
+        }
+        .accessibilityLabel("展开远程桌面控制栏")
+    }
+
+    private var expandedToolbar: some View {
+        HStack(spacing: DFSpace.xs + 2) {
+            // Connection indicator & stats button
+            Button {
+                model.showStatsPopover.toggle()
+            } label: {
+                HStack(spacing: DFSpace.xs + 1) {
+                    Circle()
+                        .fill(model.isStreaming ? DFPalette.success : DFPalette.warning)
+                        .frame(width: 7, height: 7)
+                    Text(model.peerName)
+                        .font(DFType.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if model.isStreaming {
+                        Text(compactMetricsText)
+                            .font(DFType.tiny)
+                            .monospacedDigit()
+                            .foregroundStyle(Color.white.opacity(0.72))
+                    }
+                }
+                .padding(.horizontal, DFSpace.s)
+                .frame(height: 28)
+                .background(Color.white.opacity(0.08), in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $model.showStatsPopover, arrowEdge: .bottom) {
+                statsDetailPopover
+            }
+
+            toolbarDivider
+
+            // Display selector
+            Menu {
+                ForEach(model.availableDisplays) { display in
+                    Button {
+                        onSwitchDisplay(display.displayID)
+                    } label: {
+                        let tag = display.isVirtual ? "虚拟屏 · " : (display.isMain ? "主屏 · " : "")
+                        let suffix = "（\(tag)\(display.width)×\(display.height)）"
+                        if display.displayID == model.activeDisplayID {
+                            Label(display.name + suffix, systemImage: "checkmark")
+                        } else {
+                            Text(display.name + suffix)
+                        }
+                    }
+                }
+            } label: {
+                toolbarChipLabel(icon: "display", text: model.displayName)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            // Scale mode toggle
+            Button {
+                model.scaleMode = (model.scaleMode == .fit) ? .actualSize : .fit
+            } label: {
+                toolbarChipLabel(
+                    icon: model.scaleMode == .fit ? "arrow.up.left.and.arrow.down.right" : "1.square",
+                    text: model.scaleMode == .fit ? "适应" : "1:1"
+                )
+            }
+            .buttonStyle(.plain)
+
+            // Quality & codec menu
+            Menu {
+                ForEach(RemoteQualityPreset.allCases) { preset in
+                    Button {
+                        onSelectQuality(preset)
+                    } label: {
+                        if preset == model.quality {
+                            Label("\(preset.title) · \(preset.detail)", systemImage: "checkmark")
+                        } else {
+                            Text("\(preset.title) · \(preset.detail)")
+                        }
+                    }
+                }
+                Divider()
+                Button("刷新画面（同步关键帧）", action: onRefreshKeyFrame)
+            } label: {
+                toolbarChipLabel(icon: "sparkles.tv", text: model.quality.title)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            // Send system shortcut menu (CrossDesk style)
+            Menu {
+                ForEach(RemoteSystemShortcut.allCases) { shortcut in
+                    Button(shortcut.title) {
+                        onSendShortcut(shortcut)
+                    }
+                }
+            } label: {
+                toolbarChipLabel(icon: "command", text: "快捷键")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+
+            // Control vs View-Only toggle
+            Button {
+                model.controlEnabled.toggle()
+            } label: {
+                toolbarChipLabel(
+                    icon: model.controlEnabled ? "cursorarrow.click" : "eye",
+                    text: model.controlEnabled ? "控制中" : "仅观看",
+                    highlighted: !model.controlEnabled
+                )
+            }
+            .buttonStyle(.plain)
+
+            toolbarDivider
+
+            // Pin toolbar toggle
+            Button {
+                model.toolbarPinned.toggle()
+            } label: {
+                Image(systemName: model.toolbarPinned ? "pin.fill" : "pin")
+                    .font(DFType.caption.weight(.medium))
+                    .foregroundStyle(model.toolbarPinned ? DFPalette.systemAccent : Color.white.opacity(0.84))
+                    .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(model.toolbarPinned ? 0.16 : 0.08), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.toolbarPinned ? "取消固定控制栏" : "固定控制栏")
+
+            // Fullscreen toggle
+            Button(action: onToggleFullScreen) {
+                Image(systemName: model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(DFType.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Color.white.opacity(0.10), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.isFullScreen ? "退出全屏" : "全屏显示")
+
+            // Disconnect button
+            Button(action: onDisconnect) {
+                Image(systemName: "xmark")
+                    .font(DFType.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(DFPalette.danger, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("断开远程桌面")
+        }
+        .padding(.horizontal, DFSpace.s)
+        .padding(.vertical, DFSpace.xs + 1)
+        .background(Color.black.opacity(0.76), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: DFMetrics.hairline))
+        .shadow(color: Color.black.opacity(0.42), radius: 14, y: 4)
+        .onHover { hovering in
+            model.toolbarHovered = hovering
+            if hovering {
+                model.toolbarExpanded = true
+            }
+        }
+    }
+
+    private var compactMetricsText: String {
+        var parts: [String] = []
+        if model.stats.fps > 0 { parts.append("\(model.stats.fps) FPS") }
+        if let rtt = model.rttMilliseconds { parts.append("\(rtt) ms") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var statsDetailPopover: some View {
+        VStack(alignment: .leading, spacing: DFSpace.s) {
+            Text("远程桌面连接信息")
+                .font(DFType.section)
+            statRow("远端设备", model.peerName)
+            statRow("当前显示器", model.displayName)
+            statRow("编码格式", model.stats.codecLabel)
+            statRow("实时帧率", model.stats.fps > 0 ? "\(model.stats.fps) FPS" : "—")
+            statRow("实时码率", model.stats.bitrateMbps > 0 ? String(format: "%.1f Mbps", model.stats.bitrateMbps) : "—")
+            statRow("画面分辨率", model.stats.pixelWidth > 0 ? "\(model.stats.pixelWidth) × \(model.stats.pixelHeight)" : "—")
+            statRow("链路往返延迟", model.rttMilliseconds.map { "\($0) ms" } ?? "—")
+            Divider()
+            Text("快捷键：⌃⌥⌘F 切换全屏 · ⌃⌥Esc 释放焦点 · 1:1 模式下 ⌥+滚轮平移")
+                .font(DFType.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(DFSpace.m)
+        .frame(width: 270)
+    }
+
+    private func statRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(DFType.detail)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(value)
+                .font(DFType.detail.weight(.medium))
+                .monospacedDigit()
+        }
+    }
+
+    private var toolbarDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.18))
+            .frame(width: 1, height: 14)
+    }
+
+    private func toolbarChipLabel(icon: String, text: String, highlighted: Bool = false) -> some View {
+        HStack(spacing: DFSpace.xs) {
+            Image(systemName: icon)
+                .font(DFType.caption.weight(.medium))
+            Text(text)
+                .font(DFType.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, DFSpace.s)
+        .frame(height: 28)
+        .background(
+            highlighted ? DFPalette.warning.opacity(0.36) : Color.white.opacity(0.08),
+            in: Capsule()
+        )
+        .contentShape(Capsule())
+    }
+}

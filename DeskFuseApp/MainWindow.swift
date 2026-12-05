@@ -5,9 +5,22 @@ import DeskFuseCore
 import SwiftUI
 
 enum NativePage: String, CaseIterable, Identifiable {
-    case clipboard, input, files, ai, microphone, mouse, remoteDesktop, remoteApplications, workflows, devices, settings
+    case clipboard, input, files, ai, microphone, mouse, remoteControl, workflows, devices, settings
 
     var id: Self { self }
+
+    /// 兼容旧版偏好中已拆分的 `remoteDesktop` / `remoteApplications` 键。
+    static func fromStoredRawValue(_ rawValue: String) -> Self? {
+        if let direct = Self(rawValue: rawValue) {
+            return direct
+        }
+        switch rawValue {
+        case "remoteDesktop", "remoteApplications":
+            return .remoteControl
+        default:
+            return nil
+        }
+    }
 
     var title: String {
         switch self {
@@ -16,9 +29,8 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .files: "局域网传输"
         case .ai: "AI 集成"
         case .microphone: "麦克风共享"
-        case .mouse: "鼠标按键"
-        case .remoteDesktop: "远程桌面"
-        case .remoteApplications: "远程应用"
+        case .mouse: "鼠标"
+        case .remoteControl: "远程控制"
         case .workflows: "工作流"
         case .devices: "设备"
         case .settings: "设置"
@@ -33,8 +45,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .ai: .bot
         case .microphone: .mic
         case .mouse: .mouse
-        case .remoteDesktop: .monitor
-        case .remoteApplications: .grid
+        case .remoteControl: .monitor
         case .workflows: .workflow
         case .devices: .laptop
         case .settings: .settings
@@ -49,8 +60,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .ai: "sparkles"
         case .microphone: "mic"
         case .mouse: "computermouse"
-        case .remoteDesktop: "display"
-        case .remoteApplications: "macwindow.on.rectangle"
+        case .remoteControl: "display"
         case .workflows: "point.3.connected.trianglepath.dotted"
         case .devices: "laptopcomputer"
         case .settings: "gearshape"
@@ -59,15 +69,15 @@ enum NativePage: String, CaseIterable, Identifiable {
 
     var section: String {
         switch self {
-        case .clipboard, .input, .files: "基础"
-        case .microphone, .mouse, .remoteDesktop, .remoteApplications, .workflows, .ai: "高级"
+        case .clipboard, .input, .remoteControl, .files: "基础"
+        case .mouse, .microphone, .workflows, .ai: "扩展"
         case .devices: "配置"
         case .settings: "设置"
         }
     }
 
-    var isBeta: Bool { self == .mouse }
-    var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices, .remoteDesktop, .remoteApplications].contains(self) }
+    var isBeta: Bool { false }
+    var needsDevices: Bool { [.input, .files, .microphone, .mouse, .devices, .remoteControl].contains(self) }
     var usesSplitPanes: Bool { [.clipboard, .workflows].contains(self) }
     /// 主内容区使用实体纯净表面承载阅读与操作，液态玻璃仅用于侧栏外框与顶层悬浮胶囊。
     var usesLiquidGlassStage: Bool { true }
@@ -80,12 +90,12 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .microphone: .microphone
         case .mouse: .mouse
         case .workflows: .workflows
-        case .ai, .devices, .settings, .remoteDesktop, .remoteApplications: nil
+        case .ai, .devices, .settings, .remoteControl: nil
         }
     }
 
-    static let primary: [NativePage] = [.clipboard, .input, .files]
-    static let extended: [NativePage] = [.microphone, .mouse, .remoteDesktop, .remoteApplications, .workflows, .ai]
+    static let primary: [NativePage] = [.clipboard, .input, .remoteControl, .files]
+    static let extended: [NativePage] = [.mouse, .microphone, .workflows, .ai]
 }
 
 enum NativeSettingsCategory: String, CaseIterable, Identifiable {
@@ -179,7 +189,7 @@ final class MainWindowState: ObservableObject {
         self.runtime = runtime
         self.autoMigration = autoMigration
         self.history = HistoryModel(runtime: runtime)
-        let saved = UserDefaults.standard.string(forKey: Self.lastPageKey).flatMap(NativePage.init(rawValue:))
+        let saved = UserDefaults.standard.string(forKey: Self.lastPageKey).flatMap(NativePage.fromStoredRawValue)
         let initialPage = saved ?? .clipboard
         self.currentLocation = NavigationLocation(page: initialPage, settingsCategory: .general)
         self.page = initialPage
@@ -543,7 +553,7 @@ struct MainShellView: View {
                                  },
                                  openMigration: state.openMigration,
                                  openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil)
-            case .input, .files, .microphone, .mouse, .devices, .remoteDesktop, .remoteApplications:
+            case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in
                     let openPermissions: () -> Void = {
                         state.settingsCategory = .permissions
@@ -561,10 +571,9 @@ struct MainShellView: View {
                                            showAudioSetup: $state.showAudioSetup)
                     case .mouse:
                         MousePageView(model: devices, openPermissions: openPermissions)
-                    case .remoteDesktop, .remoteApplications:
+                    case .remoteControl:
                         RemoteViewPage(model: devices, selection: $state.selectedDeviceID,
-                                       kind: state.page == .remoteDesktop ? .desktop : .application,
-                                       openDevices: { state.page = .devices }).id(state.page)
+                                       openDevices: { state.page = .devices })
                     default:
                         DevicesPageView(model: devices, selection: $state.selectedDeviceID, openRemote: { state.page = $0 })
                     }
@@ -652,7 +661,7 @@ private struct MainSidebar: View {
                 VStack(alignment: .leading, spacing: DFSpace.xxs) {
                     ForEach(NativePage.primary) { pageRow($0) }
 
-                    sectionHeader("高级")
+                    sectionHeader("扩展")
                     ForEach(NativePage.extended) { pageRow($0) }
 
                     sectionHeader("配置")

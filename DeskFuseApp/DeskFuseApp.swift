@@ -362,13 +362,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func showSettings() { presentMain(.settings) }
     @objc private func showDevices() { presentMain(.devices) }
     private func addRemoteMenus(to menu: NSMenu) {
-        for (page, action) in [(NativePage.remoteDesktop, #selector(showRemoteDesktop)), (.remoteApplications, #selector(showRemoteApplications))] {
-            let item = menu.addItem(withTitle: page.title + "…", action: action, keyEquivalent: "")
-            item.target = self
-        }
+        let item = menu.addItem(withTitle: NativePage.remoteControl.title + "…", action: #selector(showRemoteControl), keyEquivalent: "")
+        item.target = self
     }
-    @objc private func showRemoteDesktop() { presentMain(.remoteDesktop) }
-    @objc private func showRemoteApplications() { presentMain(.remoteApplications) }
+    @objc private func showRemoteControl() { presentMain(.remoteControl) }
     @objc private func showWorkflows() { presentMain(.workflows) }
     @objc private func showMigration() {
         guard !maintenanceActive, !autoMigration.blocksMainInterface, legacyCleanup.removing == nil,
@@ -405,6 +402,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         DFLog.info("app", "进入本地维护（迁移），关闭运行时")
         do { try await runtime.close() }
         catch { maintenanceActive = false; DFLog.error("app", "进入本地维护失败", error: error); throw error }
+        RemoteWindowManager.shared.closeAll()
+        RemoteHostParkedStreams.shared.destroyAll()
+        RemoteVirtualDisplayManager.shared.destroyAll()
         teardownHistoryPanel()
         permissionCoordinator.teardown()
         controller?.close(); controller = nil
@@ -729,6 +729,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
 
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        RemoteWindowManager.shared.makeDockMenu()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
         return true
@@ -793,6 +797,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
+        RemoteWindowManager.shared.closeAll()
+        RemoteHostParkedStreams.shared.destroyAll()
+        RemoteVirtualDisplayManager.shared.destroyAll()
         runtime?.keepAwake.select(.off)
         permissionCoordinator.teardown()
         teardownHistoryPanel()

@@ -300,6 +300,42 @@ struct DFGlassBlockSurface: ViewModifier {
     }
 }
 
+/// 点阵画布：设备网络图、远程屏幕与远程应用共用同一块凹槽底板（底色 + 20pt 点阵 + 细边）。
+struct DFGlassCanvasWell<Content: View>: View {
+    var cornerRadius: CGFloat = DFRadius.glassInner
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content()
+            .background {
+                ZStack {
+                    shape.fill(DFPalette.glassCanvasWell(scheme))
+                    Canvas { context, size in
+                        let step: CGFloat = 20
+                        var y: CGFloat = 10
+                        while y < size.height {
+                            var x: CGFloat = 10
+                            while x < size.width {
+                                context.fill(
+                                    Path(ellipseIn: CGRect(x: x - 1, y: y - 1, width: 2, height: 2)),
+                                    with: .color(DFPalette.glassCanvasDot(scheme))
+                                )
+                                x += step
+                            }
+                            y += step
+                        }
+                    }
+                }
+            }
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+            }
+    }
+}
+
 /// 浮于彩色壁纸/画布或窗口内容之上的液态玻璃胶囊（macOS 26+ 使用原生 `.glassEffect`）。
 struct DFGlassFloatingPill: ViewModifier {
     var interactive: Bool = false
