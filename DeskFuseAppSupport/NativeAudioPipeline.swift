@@ -1,7 +1,6 @@
 import DeskFuseCore
 import Dispatch
 import Foundation
-import Synchronization
 
 protocol NativeAudioCaptureDevice: AudioCaptureSource {
     var permission: NativeAudioPermission { get }

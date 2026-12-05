@@ -73,6 +73,7 @@ FILE="$(xcrun --find file)"
 OTOOL="$(xcrun --find otool)"
 
 CORE_SOURCES=(
+  "$ROOT"/DeskFuseCore/Concurrency/Mutex.swift
   "$ROOT"/DeskFuseCore/HIDPP/*.swift
   "$ROOT"/DeskFuseCore/Mouse/MouseProfile.swift
   "$ROOT"/DeskFuseCore/Mouse/MouseIntentResolver.swift
@@ -95,7 +96,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 build_arch() {
   local arch="$1"
-  local target="${arch}-apple-macos15.0"
+  local target="${arch}-apple-macos14.0"
   local arch_dir="$STAGE/$arch"
   local module_dir="$arch_dir/module"
   local library="$arch_dir/libDeskFuseCore.a"

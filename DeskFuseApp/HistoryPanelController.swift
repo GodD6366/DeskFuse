@@ -1,7 +1,6 @@
 import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
-import QuickLookUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -25,23 +24,6 @@ private final class HistoryFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    nonisolated override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.acceptsControl()
-        }
-    }
-
-    nonisolated override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.beginControl(panel)
-        }
-    }
-
-    nonisolated override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        MainActor.assumeIsolated {
-            HistoryPanelSystemQuickLook.shared.endControl(panel)
-        }
-    }
 }
 
 /// Remembers the last non-DeskFuse frontmost application from launch, so the
@@ -134,6 +116,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
     private let runtime: AppRuntime
     let model: HistoryPanelModel
+    private var hostingController: NSHostingController<HistoryPanelView>?
     private var actionTask: Task<Void, Never>?
     private var actionToken: UUID?
     private var presentedTarget: NativeWorkflowPasteTarget?
@@ -153,7 +136,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         onOpenMainWindow: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
         onFeedback: @escaping () -> Void = { DeskFuseSupport.feedback() },
-        onQuit: @escaping () -> Void = { NSApp.terminate(nil) }
+        onQuit: @escaping () -> Void = { MainRunLoopTerminationScheduler.scheduleDefaultTerminate() }
     ) {
         self.runtime = runtime
         model = HistoryPanelModel(runtime: runtime)
@@ -178,6 +161,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         super.init(window: panel)
         panel.delegate = self
 
+        model.onQuickPreviewPaste = { [weak self] id in
+            self?.requestCopy(id, paste: true, plainText: false)
+        }
+
         let root = HistoryPanelView(
             model: model,
             onCopy: { [weak self] id in self?.requestCopy(id, paste: false, plainText: false) },
@@ -196,9 +183,22 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             onClose: { [weak self] in self?.closePanel() }
         )
         let hosting = NSHostingController(rootView: root)
+        hosting.sizingOptions = []
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
-        panel.contentViewController = hosting
+        hosting.view.autoresizingMask = [.width, .height]
+        self.hostingController = hosting
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: panel.frame.size))
+            glass.style = .regular
+            glass.cornerRadius = DFRadius.glassShell
+            glass.tintColor = nil
+            glass.autoresizingMask = [.width, .height]
+            glass.contentView = hosting.view
+            panel.contentView = glass
+        } else {
+            panel.contentViewController = hosting
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -224,18 +224,29 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             applyLayoutFrame(dockMode: dockMode, screen: screen, atPointer: atPointer, statusButton: statusButton)
         }
 
-        if dockMode && autoDismissEnabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            window?.hasShadow = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak panel = window] in
-                panel?.hasShadow = true
+        window?.hasShadow = true
+        window?.appearance = NSApp.appearance
+
+        if dockMode && autoDismissEnabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let panel = window {
+            let targetFrame = panel.frame
+            var startFrame = targetFrame
+            startFrame.origin.y -= 28
+            panel.setFrame(startFrame, display: false)
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            panel.makeKey()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.22
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(targetFrame, display: true)
+                panel.animator().alphaValue = 1
             }
         } else {
-            window?.hasShadow = true
+            window?.alphaValue = 1
+            window?.orderFrontRegardless()
+            window?.makeKey()
         }
-
-        window?.appearance = NSApp.appearance
-        window?.orderFrontRegardless()
-        window?.makeKey()
         isPresented = true
         releaseInitialSearchFocus()
         installMonitors(dockMode: dockMode)
@@ -297,7 +308,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         if candidate === panel { return true }
         if candidate.sheetParent === panel { return true }
         if candidate === HistoryPanelQuickLookBubbleController.shared.window { return true }
-        if candidate === HistoryPanelSystemQuickLook.shared.window { return true }
+        if candidate === HistoryPanelQuickPreviewController.shared.window { return true }
         if HistoryPanelContentEditorController.shared.owns(candidate) { return true }
         return false
     }
@@ -414,6 +425,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isPresented, !self.closingForPaste, !HistoryPanelMenuSession.isTracking else { return }
+                    let mouse = NSEvent.mouseLocation
+                    if let previewFrame = HistoryPanelQuickPreviewController.shared.window?.frame,
+                       previewFrame.contains(mouse) {
+                        return
+                    }
                     self.closePanel()
                 }
             }
@@ -467,7 +483,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                       let panel = self.window, event.window === panel else {
                     return false
                 }
-                return self.forwardVerticalWheelToHorizontal(event, in: panel)
+                return self.forwardWheelToHorizontal(event, in: panel)
             }
             return consumed ? nil : event
         }
@@ -504,30 +520,88 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         removeDockWheelMonitor()
     }
 
-    private func forwardVerticalWheelToHorizontal(_ event: NSEvent, in panel: NSWindow) -> Bool {
-        let deltaY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 18
-        let deltaX = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.scrollingDeltaX * 18
-        guard abs(deltaY) > abs(deltaX), abs(deltaY) > 0.1 else { return false }
+    /// 将横版悬浮窗上的垂直滚轮与离散横向滚轮（如 Logi MX Master 侧边拇指滚轮）
+    /// 统一转发到水平 NSScrollView；在非激活 NSPanel 中，AppKit 常会丢弃非精密横向滚轮事件。
+    private func forwardWheelToHorizontal(_ event: NSEvent, in panel: NSWindow) -> Bool {
+        let precise = event.hasPreciseScrollingDeltas
+        let scale: CGFloat = precise ? 1 : 22
+
+        var rawY = event.scrollingDeltaY != 0 ? event.scrollingDeltaY : event.deltaY
+        var rawX = event.scrollingDeltaX != 0 ? event.scrollingDeltaX : event.deltaX
+        if rawX == 0, let cg = event.cgEvent {
+            let pointX = cg.getDoubleValueField(.scrollWheelEventPointDeltaAxis2)
+            let lineX = cg.getDoubleValueField(.scrollWheelEventDeltaAxis2)
+            rawX = pointX != 0 ? CGFloat(pointX) : CGFloat(lineX)
+        }
+        if rawY == 0, let cg = event.cgEvent {
+            let pointY = cg.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+            let lineY = cg.getDoubleValueField(.scrollWheelEventDeltaAxis1)
+            rawY = pointY != 0 ? CGFloat(pointY) : CGFloat(lineY)
+        }
+
+        let deltaY = rawY * scale
+        let deltaX = rawX * scale
+
+        let horizontalStep: CGFloat
+        if abs(deltaY) > abs(deltaX), abs(deltaY) > 0.1 {
+            horizontalStep = deltaY
+        } else if abs(deltaX) > 0.1 {
+            // 触控板精密横向滑动在应用激活时保留系统原生惯性；
+            // Logi MX Master 等离散横向滚轮或非激活浮窗场景直接由本监控驱动，避免被系统丢弃。
+            guard !precise || !NSApp.isActive else { return false }
+            horizontalStep = deltaX
+        } else {
+            return false
+        }
+
         guard let contentView = panel.contentView else { return false }
         let location = contentView.convert(event.locationInWindow, from: nil)
-        var cursor: NSView? = contentView.hitTest(location)
+        let scrollView = findHorizontalScrollView(at: location, in: contentView)
+            ?? findWidestHorizontalScrollView(in: contentView)
+        guard let scrollView, let documentView = scrollView.documentView else { return false }
+
+        let clipBounds = scrollView.contentView.bounds
+        let maxX = max(0, documentView.frame.width - clipBounds.width)
+        guard maxX > 0.5 else { return false }
+        let nextX = min(max(0, clipBounds.origin.x - horizontalStep), maxX)
+        scrollView.contentView.scroll(to: NSPoint(x: nextX, y: clipBounds.origin.y))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        return true
+    }
+
+    private func findHorizontalScrollView(at location: NSPoint, in root: NSView) -> NSScrollView? {
+        var cursor: NSView? = root.hitTest(location)
         while let view = cursor {
-            if let scrollView = view as? NSScrollView,
-               let documentView = scrollView.documentView {
-                let clipBounds = scrollView.contentView.bounds
-                let canScrollHorizontal = documentView.frame.width > clipBounds.width + 0.5
-                let canScrollVertical = documentView.frame.height > clipBounds.height + 0.5
-                if canScrollHorizontal && !canScrollVertical {
-                    let maxX = max(0, documentView.frame.width - clipBounds.width)
-                    let nextX = min(max(0, clipBounds.origin.x - deltaY), maxX)
-                    scrollView.contentView.scroll(to: NSPoint(x: nextX, y: clipBounds.origin.y))
-                    scrollView.reflectScrolledClipView(scrollView.contentView)
-                    return true
-                }
+            if let scrollView = view as? NSScrollView, isHorizontalOnlyScrollView(scrollView) {
+                return scrollView
             }
             cursor = view.superview
         }
-        return false
+        return nil
+    }
+
+    private func findWidestHorizontalScrollView(in root: NSView) -> NSScrollView? {
+        var best: NSScrollView?
+        func walk(_ view: NSView) {
+            if let scrollView = view as? NSScrollView, isHorizontalOnlyScrollView(scrollView) {
+                if best == nil || scrollView.frame.width > best!.frame.width {
+                    best = scrollView
+                }
+            }
+            for child in view.subviews {
+                walk(child)
+            }
+        }
+        walk(root)
+        return best
+    }
+
+    private func isHorizontalOnlyScrollView(_ scrollView: NSScrollView) -> Bool {
+        guard let documentView = scrollView.documentView else { return false }
+        let clipBounds = scrollView.contentView.bounds
+        let canScrollHorizontal = documentView.frame.width > clipBounds.width + 0.5
+        let canScrollVertical = documentView.frame.height > clipBounds.height + 0.5
+        return canScrollHorizontal && !canScrollVertical
     }
 
     // MARK: - Keyboard Contract (与 v1 MenuBarClipboardView.handleKey 完全对齐)
@@ -607,7 +681,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         let displayMode = HistoryPanelView.currentDisplayMode()
         switch event.keyCode {
         case 53: // Esc：先关快速查看或预览气泡，再清筛选，最后关面板
-            if HistoryPanelSystemQuickLook.shared.close() {
+            if HistoryPanelQuickPreviewController.shared.close() {
                 return true
             }
             if model.dismissBubblePreview() {
@@ -730,11 +804,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                     .map { String(decoding: $0, as: UTF8.self) }
                     ?? model.rows.first(where: { $0.id == id })?.preview
                     ?? ""
-                runtime.supersedeClipboardForExplicitWrite()
-                runtime.board.prepareLocalContents()
-                guard runtime.board.setString(text, forType: .string) else {
-                    throw ClipboardError.publicationFailed
-                }
+                try await runtime.copyPlainText(text, historyID: id)
             } else {
                 do {
                     try await runtime.copy(id, admitted: { [weak self] in self?.isActionAdmitted(token) == true })
@@ -781,7 +851,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         let generation = runtime.board.changeCount
         closingForPaste = true
         model.dismissBubblePreview()
-        HistoryPanelSystemQuickLook.shared.close()
+        HistoryPanelQuickPreviewController.shared.close()
         window?.orderOut(nil)
         guard activate(target) else {
             closingForPaste = false
@@ -821,6 +891,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         }
         closingForPaste = false
         if let failure {
+            if failure == .accessibilityDenied, !runtime.ephemeral {
+                closePanel()
+                PermissionCoordinator.shared.ensurePermissions(.clipboardAutoPaste, preferInWindow: false)
+                return
+            }
             model.showStatus(pasteFailureMessage(failure, target: target), error: true)
             restorePanel()
             return
@@ -1039,6 +1114,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                 )
                 self.closingForPaste = false
                 if case .unavailable(let failure) = publication.paste, let target = pasteTarget {
+                    if failure == .accessibilityDenied, !self.runtime.ephemeral {
+                        self.closePanel()
+                        PermissionCoordinator.shared.ensurePermissions(.workflowPaste, preferInWindow: false)
+                        return
+                    }
                     self.restorePanel()
                     self.model.showStatus(self.pasteFailureMessage(failure, target: target), error: true)
                     return

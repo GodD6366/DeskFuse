@@ -66,10 +66,9 @@ struct FilesPageView: View {
 
                 transferHubCard
             }
-            .frame(maxWidth: DFMetrics.focusMaxWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.l)
+            .padding(.top, DFSpace.s)
             .padding(.bottom, DFMetrics.pageBottomInset)
         }
         .scrollIndicators(.never)
@@ -98,22 +97,24 @@ struct FilesPageView: View {
         VStack(spacing: 0) {
             HStack(alignment: .top, spacing: 0) {
                 sendColumn
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(DFMetrics.cardPadding)
 
                 DFVerticalDivider()
 
                 lanWebColumn
-                    .frame(width: 348, alignment: .topLeading)
+                    .frame(width: 348)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
                     .padding(DFMetrics.cardPadding)
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             DFDivider()
 
             tasksSection
                 .padding(DFMetrics.cardPadding)
         }
-        .dfCard()
+        .dfCard(radius: DFRadius.glassInner)
     }
 
     // MARK: - 左上：发送文件给 Mac
@@ -145,15 +146,18 @@ struct FilesPageView: View {
                             .font(DFType.detail.weight(.medium))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, DFSpace.s)
+                    .padding(.horizontal, DFSpace.s + 2)
                     .frame(height: DFMetrics.compactControlHeight)
-                    .background(DFPalette.control(scheme),
-                                in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                    .background(DFPalette.glassStagePillFill(scheme), in: Capsule())
+                    .overlay {
+                        Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                    }
                 } else {
                     Button("前往设备") { navigate(.devices) }
                         .buttonStyle(.df(.plain, compact: true))
                 }
             }
+            .frame(minHeight: DFMetrics.compactControlHeight)
 
             dropArea
 
@@ -212,6 +216,7 @@ struct FilesPageView: View {
                 .disabled(lanWeb.configuring)
                 .accessibilityLabel("允许局域网访问")
             }
+            .frame(minHeight: DFMetrics.compactControlHeight)
 
             Group {
                 if let address = lanWeb.liveAddress {
@@ -224,11 +229,12 @@ struct FilesPageView: View {
                                     .scaledToFit()
                                     .frame(width: 112, height: 112)
                                     .padding(6)
-                                    .background(Color.white, in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
                                     .overlay {
-                                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                                            .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+                                        RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                                            .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
                                     }
+                                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 2)
                                     .accessibilityLabel("用手机相机扫描二维码打开局域网传输网页")
                             } else {
                                 VStack(spacing: DFSpace.xs) {
@@ -256,9 +262,12 @@ struct FilesPageView: View {
                                         .font(DFType.monoStrong)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
-                                        .padding(.horizontal, DFSpace.s)
-                                        .padding(.vertical, DFSpace.xs)
-                                        .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
+                                        .padding(.horizontal, DFSpace.s + 1)
+                                        .padding(.vertical, DFSpace.xs + 1)
+                                        .background(DFPalette.glassBlockSubtle(scheme), in: Capsule())
+                                        .overlay {
+                                            Capsule().strokeBorder(DFPalette.glassDivider(scheme), lineWidth: DFMetrics.hairline)
+                                        }
                                 }
 
                                 HStack(spacing: DFSpace.xs) {
@@ -294,12 +303,12 @@ struct FilesPageView: View {
                                     } label: {
                                         DFIcon(.refreshCw, size: 13)
                                             .frame(width: DFMetrics.compactControlHeight, height: DFMetrics.compactControlHeight)
-                                            .background(DFPalette.control(scheme), in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                                            .background(DFPalette.glassSecondaryButtonFill(scheme), in: Circle())
                                             .overlay {
-                                                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                                                    .strokeBorder(DFPalette.line(scheme).opacity(0.65), lineWidth: DFMetrics.hairline)
+                                                Circle()
+                                                    .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
                                             }
-                                            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+                                            .contentShape(Circle())
                                     }
                                     .buttonStyle(.dfPressScale)
                                     .accessibilityLabel("重新生成二维码")
@@ -315,8 +324,11 @@ struct FilesPageView: View {
                     VStack(spacing: DFSpace.s) {
                         ZStack {
                             Circle()
-                                .fill(DFPalette.control(scheme))
-                                .frame(width: 44, height: 44)
+                                .fill(DFPalette.glassBlockSubtle(scheme))
+                                .frame(width: 48, height: 48)
+                            Circle()
+                                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                                .frame(width: 48, height: 48)
                             DFIcon(.qr, size: 20, lineWidth: 1.4)
                                 .dfSecondaryText()
                         }
@@ -340,10 +352,13 @@ struct FilesPageView: View {
                 }
             }
 
+            Spacer(minLength: 0)
+
             Text("离开此页仍保持开启，重启后自动恢复。")
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .lineLimit(1)
+                .frame(minHeight: DFMetrics.compactControlHeight, alignment: .leading)
         }
         .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: lanWeb.effectiveEnabled)
         .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: lanWeb.liveAddress == nil)
@@ -409,17 +424,21 @@ struct FilesPageView: View {
             .frame(maxWidth: .infinity, minHeight: 164)
             .padding(DFSpace.m)
             .background {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                    .fill(dropTargeted ? DFPalette.accent.opacity(0.10) : DFPalette.control(scheme))
+                RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
+                    .fill(
+                        dropTargeted
+                            ? DFPalette.glassSelectionWash(scheme)
+                            : DFPalette.glassBlockSubtle(scheme).opacity(scheme == .dark ? 0.55 : 0.70)
+                    )
             }
             .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
                     .strokeBorder(
-                        dropTargeted ? DFPalette.accent : DFPalette.line(scheme),
+                        dropTargeted ? DFPalette.glassSelectionBorder(scheme) : DFPalette.glassDivider(scheme),
                         style: StrokeStyle(lineWidth: dropTargeted ? 1.5 : 1, dash: [6, 4])
                     )
             }
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous))
         }
         .buttonStyle(.dfPressScale)
         .scaleEffect(dropTargeted && !reduceMotion ? 1.012 : 1)
@@ -448,13 +467,7 @@ struct FilesPageView: View {
                 Text("传输任务")
                     .font(DFType.section)
                 if totalTaskCount > 0 {
-                    Text("\(totalTaskCount)")
-                        .font(DFType.caption.weight(.medium))
-                        .monospacedDigit()
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(DFPalette.control(scheme), in: Capsule())
-                        .dfSecondaryText()
+                    DFGlassMicroBadge("\(totalTaskCount)")
                 }
                 Spacer(minLength: DFSpace.s)
                 Text("跨 Mac 复制文件时，粘贴即自动传输")
@@ -485,12 +498,12 @@ struct FilesPageView: View {
             } else {
                 HStack(spacing: DFSpace.m) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                            .fill(DFPalette.control(scheme))
+                        RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                            .fill(DFPalette.glassBlockSubtle(scheme))
                         DFIcon(.arrowUpDown, size: 16, lineWidth: 1.5)
                             .dfSecondaryText()
                     }
-                    .frame(width: 36, height: 36)
+                    .frame(width: 38, height: 38)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("暂无传输任务")
@@ -522,13 +535,7 @@ struct FilesPageView: View {
                     Text(task.name)
                         .font(DFType.bodyMedium)
                         .lineLimit(2)
-                    Text("手机")
-                        .font(DFType.tiny.weight(.medium))
-                        .dfSecondaryText()
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(DFPalette.control(scheme),
-                                    in: RoundedRectangle(cornerRadius: DFRadius.small, style: .continuous))
+                    DFGlassMicroBadge("手机", tint: DFPalette.systemAccent)
                     Spacer(minLength: DFSpace.xs)
                     Text(task.stateTitle)
                         .font(DFType.caption)

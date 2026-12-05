@@ -8,9 +8,11 @@
 
 ## 变更与验证
 
+- 剪贴板历史预览（主窗口空格、眼睛按钮、格式菜单及悬浮窗）由应用窗口直接持有条目。普通内容居中大尺寸显示；图片按原比例撑满内容区，不裁切、不留侧栏，保留实况文本划选和复制。验收覆盖换选、失焦、重开、多文件切换，以及两个窗口的实际图片尺寸与 OCR 结果。
 - 保留与当前任务无关的工作树修改；只提交本次任务需要的文件。
 - 所有缺陷必须定位并彻底修复根因，排查同类隐患并补齐覆盖真实默认路径的回归测试；不以临时绕过、切配置或放宽校验替代修复。
 - **UI 交互热区必须符合直觉**：可点击区域必须覆盖整个可见视觉边界（分段开关的整个分格、胶囊/标签、整行按钮、图标按钮等），不得只响应文字或图标像素本身。使用 `.buttonStyle(.plain)` 或无背景态控件时，必须在最终 `padding` / `frame` 之后显式补齐 `.contentShape(...)`（如 `Rectangle()` / `Capsule()` / `RoundedRectangle(...)`），图标型按钮最小热区不低于 `22–28pt`。
+- **主内容区禁止重复页面大标题**：主窗口侧栏和顶部导航栏（`DFTopBar`）已明确呈现当前页面名称，各 `DeskFuseApp/Pages/*` 主内容区域顶部不得再放与当前页面同名的大号标题（如 `DFType.display` / `DFType.pageTitle`），直接展示首块业务内容或卡片即可。
 - 涉及传输层、Bulk 或默认连接模式（`automatic`/QUIC）的改动，测试必须同时覆盖 QUIC 与 TCP；可选子通道（Bulk、Audio、Data Stream）异常必须隔离在子通道内，不得撕毁主连接。
 - 修改后运行与改动相称的检查，并在结论中列出实际通过的命令。按分级执行，**小任务禁止跑全量测试**：
   - **L0 纯 UI / 文案 / 布局**（仅 `DeskFuseApp/Pages`、`DesignSystem` 视图代码）：`git diff --check -- <改动文件>` + `swift build`，不跑测试。
@@ -37,7 +39,7 @@
 - tag 所指提交中的根 `VERSION` 为 `X.Y.Z`；
 - tag 所指提交中的 `release.json.version` 为 `X.Y.Z`。
 
-`main` 为 v2 原生实现（macOS 15+），通过 `.github/workflows/release.yml` 与 `scripts/package-macos.sh` 发布双架构应用包与 DMG，见 `docs/RELEASING.md`。v1 源码与历史发行入口保留在 `v1-mygo` 分支。
+`main` 为 v2 原生实现（macOS 14+），通过 `.github/workflows/release.yml` 与 `scripts/package-macos.sh` 发布双架构应用包与 DMG，见 `docs/RELEASING.md`。v1 源码与历史发行入口保留在 `v1-mygo` 分支。
 
 ## 0.4.5 发布事故记录（2026-09-24）
 

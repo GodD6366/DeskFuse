@@ -22,7 +22,7 @@ PRODUCTION_BUNDLE_ID = "com.deskfuse.app"
 # v2 native version file at repository root.
 NATIVE_VERSION = (ROOT / "VERSION").read_text().strip()
 APP_INTENTS_MODULE = "DeskFuseApp"
-APP_INTENTS_DEPLOYMENT_TARGET = "15.0"
+APP_INTENTS_DEPLOYMENT_TARGET = "14.0"
 APP_INTENTS_EXPECTED_ACTIONS = {"RunWorkflowIntent", "RunWorkflowRuleIntent"}
 APP_INTENTS_EXPECTED_ENTITIES = {"WorkflowEntity", "WorkflowRuleEntity"}
 
@@ -58,6 +58,13 @@ HELPER_PRODUCTS: dict[str, tuple[str, ...]] = {
         "DeskFuseAppSupport",
         "DeskFuseUpdateHelper",
     ),
+    "deskfuse": (
+        "Package.swift",
+        "CSQLite",
+        "COpus",
+        "DeskFuseCore",
+        "DeskFuseCLI",
+    ),
 }
 
 
@@ -82,6 +89,17 @@ def workspace_release_descriptor() -> dict[str, object]:
         "build_number": 1,
         "release_id": str(uuid.uuid4()),
     }
+
+
+def resolve_dev_bundle_versions(
+    version_override: str | None = None,
+    build_number_override: str | None = None,
+) -> tuple[str, str]:
+    """Align non-production dev builds with workspace VERSION and release.json build_number."""
+    descriptor = workspace_release_descriptor()
+    short_version = version_override or NATIVE_VERSION
+    bundle_version = build_number_override or str(descriptor["build_number"])
+    return short_version, bundle_version
 
 
 def prepare_lan_release_descriptor(temp_dir: Path) -> dict[str, object]:
@@ -133,6 +151,16 @@ def prepare_lan_release_descriptor(temp_dir: Path) -> dict[str, object]:
         "build_number": next_build,
         "release_id": str(uuid.uuid4()),
     }
+
+
+def default_zip_name(short_version: str, bundle_version: str, arch_label: str) -> str:
+    return f"DeskFuse-{short_version}-build{bundle_version}-{arch_label}.zip"
+
+
+def default_zip_path(short_version: str, bundle_version: str, arch_label: str, root: Path = ROOT) -> Path:
+    return root / "dist" / f"{short_version}-build{bundle_version}" / default_zip_name(
+        short_version, bundle_version, arch_label
+    )
 
 
 def strip_executable(executable: Path, dsym_dir: Path | None) -> None:
@@ -770,6 +798,12 @@ def extract_app_intents_metadata(
     return metadata
 
 
+def should_install_to_applications(*, install: bool, no_install: bool, auto_replace: bool, is_production: bool) -> bool:
+    if no_install:
+        return False
+    return bool(install or (auto_replace and is_production))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--production", action="store_true",
@@ -788,6 +822,8 @@ def main() -> None:
                         help="Explicit path for the distributable .zip archive.")
     parser.add_argument("--install", action="store_true",
                         help="Atomically install the built DeskFuse.app into /Applications/DeskFuse.app (only with --production or --lan).")
+    parser.add_argument("--no-install", action="store_true",
+                        help="Keep the built app inside artifacts/ without replacing /Applications/DeskFuse.app (even with --production --auto).")
     parser.add_argument("--auto", action="store_true",
                         help="Build first, then stop any running instance, atomically replace it (implies --install for --production/--lan), and relaunch the new app.")
     parser.add_argument("--configuration", choices=["debug", "release"], default=None,
@@ -836,10 +872,17 @@ def main() -> None:
             "The production bundle (com.deskfuse.app) requires a team-signed App; "
             "configure .codesign-identity, supply --sign-identity, or pass --allow-adhoc-production for temporary local testing."
         )
+    if args.install and args.no_install:
+        raise SystemExit("Cannot pass both --install and --no-install.")
     if args.install and not is_production:
         raise SystemExit("--install is only allowed for production/LAN DeskFuse.app bundles.")
     auto_replace = bool(args.auto)
-    install_to_applications = bool(args.install or (auto_replace and is_production))
+    install_to_applications = should_install_to_applications(
+        install=bool(args.install),
+        no_install=bool(args.no_install),
+        auto_replace=auto_replace,
+        is_production=is_production,
+    )
 
     release_descriptor: dict[str, object] | None = None
     with tempfile.TemporaryDirectory(prefix="deskfuse-release-meta-") as meta_tmp:
@@ -862,8 +905,7 @@ def main() -> None:
             app_name = "DeskFuse"
             executable_name = "deskfuse-app"
         else:
-            short_version = args.version or "0.0.0"
-            bundle_version = args.build_number or "0"
+            short_version, bundle_version = resolve_dev_bundle_versions(args.version, args.build_number)
             app_name = "DeskFuse Native Dev"
             executable_name = "DeskFuseNativeApp"
 
@@ -891,7 +933,7 @@ def main() -> None:
     extra_cc_flags = ["-Xcc", "-O2"] if configuration == "debug" else []
     # Swift Build can stamp the deployment target as the linked SDK version; pass
     # the real macOS SDK version so AppKit/SwiftUI opt into macOS 26+ Liquid Glass
-    # while keeping LSMinimumSystemVersion / minos at 15.0.
+    # while keeping LSMinimumSystemVersion / minos at 14.0.
     sdk_version = subprocess.check_output(
         ["xcrun", "--sdk", "macosx", "--show-sdk-version"], text=True
     ).strip()
@@ -985,7 +1027,7 @@ def main() -> None:
             "CFBundleName": app_name, "CFBundleDisplayName": app_name,
             "CFBundleIconFile": "DeskFuse.icns",
             "CFBundlePackageType": "APPL", "CFBundleVersion": bundle_version, "CFBundleShortVersionString": short_version,
-            "LSMinimumSystemVersion": "15.0", "LSUIElement": False,
+            "LSMinimumSystemVersion": "14.0", "LSUIElement": False,
             "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
             "NSLocalNetworkUsageDescription": "在局域网发现和连接你允许配对的设备，以共享键鼠、剪贴板和文件。",
             "NSLocationWhenInUseUsageDescription": "DeskFuse 需要读取当前 Wi-Fi 名称，以应用你保存的家里或公司主控规则与屏幕排布；不会收集地理位置。",
@@ -1033,8 +1075,7 @@ def main() -> None:
     if not args.no_zip and (args.zip or is_lan or is_production or args.zip_output is not None):
         t_zip_start = time.monotonic()
         arch_label = args.arch or ("arm64" if os.uname().machine == "arm64" else os.uname().machine)
-        zip_name = f"DeskFuse-{short_version}-{arch_label}.zip"
-        zip_path = (args.zip_output or ROOT / "dist" / f"{short_version}-build{bundle_version}" / zip_name).resolve()
+        zip_path = (args.zip_output or default_zip_path(short_version, bundle_version, arch_label)).resolve()
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".deskfuse-zip-", dir=zip_path.parent) as temporary:
             zip_tmp = Path(temporary) / zip_path.name

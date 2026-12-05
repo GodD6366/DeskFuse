@@ -17,7 +17,7 @@ const { tag, prerelease, arm64, arm64Size } = useDownloads()
       <a class="btn btn--quiet" href="#install">其他安装方式</a>
     </div>
     <p class="hero-copy__meta">
-      {{ tag }}{{ prerelease ? ' 预发行' : '' }}，需要 macOS 15 或更新<template v-if="arm64Size">，{{ arm64Size }}</template>
+      {{ tag }}{{ prerelease ? ' 预发行' : '' }}，需要 macOS 14 或更新<template v-if="arm64Size">，{{ arm64Size }}</template>
     </p>
     <p v-if="cue" class="hero-copy__cue">往下滚动，镜头会推进到每一块屏幕里</p>
   </div>

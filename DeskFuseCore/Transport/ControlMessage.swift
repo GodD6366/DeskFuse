@@ -45,6 +45,7 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let inputEnvironment = Self(rawValue: 524288)
     /// Exchanges peer IPv4 addresses and UDP echo probe port for lowest-latency link selection.
     public static let routeProbe = Self(rawValue: 2_097_152)
+    public static let remoteView = Self(rawValue: 4_194_304)
 }
 
 public struct ControlBinding: Equatable, Sendable {

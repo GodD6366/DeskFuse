@@ -1,6 +1,5 @@
 @testable import DeskFuseCore
 import Foundation
-import Synchronization
 import Testing
 
 @Suite struct HIDPPDivertOrderTests {

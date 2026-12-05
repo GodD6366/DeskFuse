@@ -5,6 +5,7 @@ import Observation
 import QuickLookUI
 import SwiftUI
 import UniformTypeIdentifiers
+import VisionKit
 
 // MARK: - 原生右键菜单（与 v1 ClipboardHistoryContextMenu 对齐）
 
@@ -975,7 +976,34 @@ private final class HistoryPanelQLItem: NSObject, QLPreviewItem {
 }
 
 @MainActor
-final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
+private enum HistoryPreviewLayout {
+    static func fit(_ image: NSImage, in window: NSWindow, footer: CGFloat = 0) {
+        guard let screen = window.screen ?? NSScreen.main, image.size.width > 0, image.size.height > 0 else { return }
+        let area = screen.visibleFrame
+        let bounds = area.insetBy(dx: round(area.width * 0.06), dy: round(area.height * 0.06))
+        let available = window.contentRect(forFrameRect: bounds).size
+        let scale = min(available.width / image.size.width, (available.height - footer) / image.size.height)
+        let size = NSSize(width: round(image.size.width * scale), height: round(image.size.height * scale) + footer)
+        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+        frame.origin = NSPoint(x: round(area.midX - frame.width / 2), y: round(area.midY - frame.height / 2))
+        window.setFrame(frame, display: true)
+    }
+
+    static func image(at url: URL) -> NSImage? {
+        guard UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
+    static func position(_ window: NSWindow, on preferredScreen: NSScreen?) {
+        let screen = preferredScreen ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        guard let area = screen?.visibleFrame else { return }
+        let frame = area.insetBy(dx: round(area.width * 0.06), dy: round(area.height * 0.06))
+        window.setFrame(frame, display: false)
+    }
+}
+
+@MainActor
+final class HistoryPanelSystemQuickLook: NSObject, NSWindowDelegate {
     static let shared = HistoryPanelSystemQuickLook()
 
     private enum PreviewPayload {
@@ -1010,58 +1038,41 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
 
     private let staging = NativeHistoryExportStaging()
     private var currentPayload: PreviewPayload?
-    /// QLPreviewPanel 会反复向数据源取条目，必须返回同一批实例，否则面板会误判为空。
     private var currentItems: [HistoryPanelQLItem] = []
     private var currentEntryID: UUID?
-    private var teardownTask: Task<Void, Never>?
-    private var active = false
-    private var elevated = true
+    private var panel: NSPanel?
+    private var fileIndex = 0
     private var requestToken: UUID?
+    private weak var previewRuntime: AppRuntime?
+    private weak var copyAccessory: HistoryPreviewCopyAccessory?
+    var isVisible: Bool { panel?.isVisible == true }
+    var window: NSWindow? { isVisible ? panel : nil }
 
-    var isVisible: Bool {
-        QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
-    }
-
-    var window: NSWindow? {
-        isVisible ? QLPreviewPanel.shared() : nil
-    }
-
-    func toggle(entry: HistoryEntry, runtime: AppRuntime, elevated: Bool = true, onError: @escaping @MainActor (String) -> Void) {
-        if active, isVisible, currentEntryID == entry.id {
+    func toggle(entry: HistoryEntry, runtime: AppRuntime, onError: @escaping @MainActor (String) -> Void) {
+        if currentEntryID == entry.id {
             close()
         } else {
-            show(entry: entry, runtime: runtime, elevated: elevated, onError: onError)
+            show(entry: entry, runtime: runtime, onError: onError)
         }
     }
 
-    func follow(entry: HistoryEntry, runtime: AppRuntime, elevated: Bool = true, onError: @escaping @MainActor (String) -> Void) {
-        guard active, isVisible, currentEntryID != entry.id else { return }
-        show(entry: entry, runtime: runtime, elevated: elevated, onError: onError)
+    func follow(entry: HistoryEntry, runtime: AppRuntime, onError: @escaping @MainActor (String) -> Void) {
+        guard currentEntryID != nil, currentEntryID != entry.id else { return }
+        show(entry: entry, runtime: runtime, onError: onError)
     }
 
     @discardableResult
     func close() -> Bool {
-        let wasOpen = active || isVisible
-        active = false
-        requestToken = nil
-        currentEntryID = nil
-        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
-            // 关闭动画期间面板仍会向数据源取条目；条目被立刻清空就会闪出 “No items selected”。
-            panel.animationBehavior = .none
-            panel.orderOut(nil)
-        }
-        scheduleTeardown()
+        let wasOpen = currentEntryID != nil
+        if let panel { panel.close() } else { reset() }
         return wasOpen
     }
 
-    /// 面板完全消失后再释放条目和暂存文件；期间若重新打开则保留。
-    private func scheduleTeardown() {
-        teardownTask?.cancel()
-        teardownTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard let self, !Task.isCancelled, !self.active else { return }
-            self.releasePayload()
-        }
+    private func reset() {
+        panel = nil
+        currentEntryID = nil
+        requestToken = nil
+        releasePayload()
     }
 
     private func releasePayload() {
@@ -1073,17 +1084,15 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
         }
     }
 
-    private func show(entry: HistoryEntry, runtime: AppRuntime, elevated: Bool, onError: @escaping @MainActor (String) -> Void) {
-        teardownTask?.cancel()
-        active = true
-        self.elevated = elevated
+    func show(entry: HistoryEntry, runtime: AppRuntime, format: NativeHistoryExportFormat? = nil, onError: @escaping @MainActor (String) -> Void) {
+        previewRuntime = runtime
         currentEntryID = entry.id
         let token = UUID()
         requestToken = token
         Task { @MainActor in
             do {
-                let payload = try await preparePreview(entry: entry, runtime: runtime)
-                guard requestToken == token, active else {
+                let payload = try await preparePreview(entry: entry, runtime: runtime, format: format)
+                guard requestToken == token else {
                     if let stagedToken = payload.stagedToken {
                         await staging.remove(stagedToken)
                     }
@@ -1104,7 +1113,7 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
         }
     }
 
-    private func preparePreview(entry: HistoryEntry, runtime: AppRuntime) async throws -> PreviewPayload {
+    private func preparePreview(entry: HistoryEntry, runtime: AppRuntime, format requested: NativeHistoryExportFormat?) async throws -> PreviewPayload {
         guard let session = runtime.session else { throw AppActionError.sessionUnavailable }
         let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = custom.isEmpty ? HistoryMasonryLayout.panelClipboardTitle(entry) : custom
@@ -1127,7 +1136,7 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
             materialized = try await session.publication(entry.id)
         }
         let preferredOrder: [NativeHistoryExportFormat] = [.png, .tiff, .rtf, .plainText, .html]
-        guard let format = preferredOrder.first(where: { materialized.bytes[$0.uti] != nil }),
+        guard let format = requested ?? preferredOrder.first(where: { materialized.bytes[$0.uti] != nil }),
               let bytes = materialized.bytes[format.uti] else {
             throw NativeHistoryExportError.unsupportedFormat
         }
@@ -1136,70 +1145,673 @@ final class HistoryPanelSystemQuickLook: NSObject, @preconcurrency QLPreviewPane
     }
 
     private func present() {
-        guard let panel = QLPreviewPanel.shared() else { return }
-        // 先挂数据源再显示，避免面板在无数据状态下先闪出 “No items selected”。
-        attach(panel)
-        panel.reloadData()
-        panel.currentPreviewItemIndex = 0
-        panel.animationBehavior = .default
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
+        guard let item = currentItems.first else { return }
+        if panel == nil {
+            let frame = NSRect.zero
+            let window = NSPanel(contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.delegate = self
+            HistoryPreviewLayout.position(window, on: NSApp.mainWindow?.screen)
+            panel = window
         }
-        panel.updateController()
-        if panel.dataSource !== self {
-            attach(panel)
-            panel.reloadData()
-        }
-        applyLevel(to: panel)
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.active, panel.isVisible else { return }
-            self.applyLevel(to: panel)
-        }
+        fileIndex = 0
+        display(item)
+        if panel?.isVisible != true { panel?.makeKeyAndOrderFront(nil) }
     }
 
-    private func applyLevel(to panel: QLPreviewPanel) {
-        if elevated {
-            panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
-            panel.collectionBehavior.formUnion([.canJoinAllSpaces, .fullScreenAuxiliary])
-        } else {
-            panel.level = .floating
-            panel.collectionBehavior.remove([.canJoinAllSpaces, .fullScreenAuxiliary])
-        }
-    }
-
-    func acceptsControl() -> Bool { active }
-    func beginControl(_ panel: QLPreviewPanel) { attach(panel) }
-    func endControl(_ panel: QLPreviewPanel) {
-        if panel.dataSource === self { panel.dataSource = nil }
-        if panel.delegate === self { panel.delegate = nil }
-    }
-
-    private func attach(_ panel: QLPreviewPanel) {
-        panel.dataSource = self
-        panel.delegate = self
-    }
-
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        currentItems.count
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-        currentItems.indices.contains(index) ? currentItems[index] : nil
-    }
-
-    func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        guard event.type == .keyDown,
-              event.keyCode == 49 || event.keyCode == 53,
-              event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
-        else { return false }
-        close()
+    func moveFile(by offset: Int) -> Bool {
+        guard currentItems.count > 1 else { return false }
+        fileIndex = min(max(fileIndex + offset, 0), currentItems.count - 1)
+        display(currentItems[fileIndex])
         return true
     }
 
-    func windowWillClose(_ notification: Notification) {
-        active = false
-        requestToken = nil
+    private func display(_ item: HistoryPanelQLItem) {
+        guard let panel else { return }
+        if let copyAccessory, let index = panel.titlebarAccessoryViewControllers.firstIndex(of: copyAccessory) {
+            panel.removeTitlebarAccessoryViewController(at: index)
+        }
+        copyAccessory = nil
+        if let url = item.previewItemURL, let image = HistoryPreviewLayout.image(at: url), let id = currentEntryID {
+            (panel.contentView as? QLPreviewView)?.close()
+            let accessory = HistoryPreviewCopyAccessory { [weak previewRuntime] text in
+                try? previewRuntime?.copyRecognizedText(text)
+            }
+            copyAccessory = accessory
+            panel.addTitlebarAccessoryViewController(accessory)
+            let host = NSHostingView(rootView: HistoryPanelQuickPreviewController.LiveTextImageView(
+                image: image, entryID: id, onAnalyzingChange: { _ in },
+                onTranscript: { [weak accessory] text in accessory?.transcript = text }
+            ))
+            host.sizingOptions = []
+            panel.contentView = host
+            HistoryPreviewLayout.fit(image, in: panel)
+        } else {
+            let view: QLPreviewView
+            if let existing = panel.contentView as? QLPreviewView { view = existing } else {
+                view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
+                view.autostarts = true
+                panel.contentView = view
+                HistoryPreviewLayout.position(panel, on: panel.screen)
+            }
+            view.previewItem = item
+        }
+        let title = item.previewItemTitle ?? "快速查看"
+        panel.title = currentItems.count > 1 ? "\(title)  (\(fileIndex + 1)/\(currentItems.count))" : title
+    }
+
+    func windowWillClose(_ notification: Notification) { reset() }
+}
+
+// MARK: - 悬浮窗空格预览面板（全屏空间兼容 + 永不掉空 + 苹果原生 VisionKit 实况文本 OCR）
+
+private final class HistoryPreviewCopyAccessory: NSTitlebarAccessoryViewController {
+    private let copy: (String) -> Void
+    var transcript = "" { didSet { isHidden = transcript.isEmpty } }
+
+    init(copy: @escaping (String) -> Void) {
+        self.copy = copy
+        super.init(nibName: nil, bundle: nil)
+        let button = NSButton(title: "复制全部文字", target: self, action: #selector(copyText))
+        button.bezelStyle = .rounded
+        button.sizeToFit()
+        view = button
+        layoutAttribute = .right
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+    @objc private func copyText() { copy(transcript) }
+}
+
+private final class HistoryQuickPreviewPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+@Observable
+private final class HistoryPanelQuickPreviewModel {
+    enum Content {
+        case loading
+        case image(NSImage, id: UUID, pixelSize: String)
+        case text(String)
+        case code(HistoryPanelCodeDocument)
+        case file(URL, title: String)
+        case unavailable(String)
+    }
+
+    var title = ""
+    var content: Content = .loading
+    var recognizedTranscript = ""
+    var liveTextSupported = ImageAnalyzer.isSupported
+    var liveTextAnalyzing = false
+}
+
+@MainActor
+final class HistoryPanelQuickPreviewController: NSObject, NSWindowDelegate {
+    static let shared = HistoryPanelQuickPreviewController()
+
+    private let model = HistoryPanelQuickPreviewModel()
+    private var panel: HistoryQuickPreviewPanel?
+    private var hostingController: NSHostingController<PreviewRootView>?
+    private var currentEntryID: UUID?
+    private var loadTask: Task<Void, Never>?
+    private var keyMonitor: Any?
+    private var navigateHandler: ((UInt16) -> Void)?
+    private var pasteHandler: (() -> Void)?
+    private var copyTranscriptHandler: ((String) -> Void)?
+
+    var isVisible: Bool { panel?.isVisible == true }
+    var window: NSWindow? { isVisible ? panel : nil }
+
+    func toggle(
+        entry: HistoryEntry,
+        runtime: AppRuntime,
+        isDockMode: Bool,
+        navigate: @escaping (UInt16) -> Void,
+        onPaste: @escaping () -> Void,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        if isVisible, currentEntryID == entry.id {
+            close()
+        } else {
+            show(
+                entry: entry,
+                runtime: runtime,
+                isDockMode: isDockMode,
+                navigate: navigate,
+                onPaste: onPaste,
+                onError: onError
+            )
+        }
+    }
+
+    func follow(
+        entry: HistoryEntry,
+        runtime: AppRuntime,
+        isDockMode: Bool,
+        navigate: @escaping (UInt16) -> Void,
+        onPaste: @escaping () -> Void,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        guard isVisible, currentEntryID != entry.id else { return }
+        show(
+            entry: entry,
+            runtime: runtime,
+            isDockMode: isDockMode,
+            navigate: navigate,
+            onPaste: onPaste,
+            onError: onError
+        )
+    }
+
+    @discardableResult
+    func close() -> Bool {
+        let wasOpen = isVisible || currentEntryID != nil
+        loadTask?.cancel()
+        loadTask = nil
         currentEntryID = nil
-        scheduleTeardown()
+        removeKeyMonitor()
+        navigateHandler = nil
+        pasteHandler = nil
+        copyTranscriptHandler = nil
+        panel?.orderOut(nil)
+        return wasOpen
+    }
+
+    private func show(
+        entry: HistoryEntry,
+        runtime: AppRuntime,
+        isDockMode: Bool,
+        navigate: @escaping (UInt16) -> Void,
+        onPaste: @escaping () -> Void,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        loadTask?.cancel()
+        currentEntryID = entry.id
+        navigateHandler = navigate
+        pasteHandler = onPaste
+        copyTranscriptHandler = { [weak runtime] text in
+            guard let runtime, !text.isEmpty else { return }
+            try? runtime.copyRecognizedText(text)
+        }
+
+        let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.title = custom.isEmpty ? HistoryMasonryLayout.panelClipboardTitle(entry) : custom
+        model.recognizedTranscript = ""
+        model.liveTextAnalyzing = false
+
+        // 本地图片先用缩略图瞬时呈现，避免打开瞬间闪空；文本直接先显预览。
+        if HistoryMasonryLayout.hasImage(entry),
+           let cached = HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 480)
+            ?? HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 320) {
+            model.content = .image(cached, id: entry.id, pixelSize: Self.pixelSizeLabel(for: cached))
+        } else if !entry.formats.contains(FinderHistoryReference.format),
+                  !entry.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let doc = HistoryPanelCodeDocument.detect(entry.preview) {
+                model.content = .code(doc)
+            } else {
+                model.content = .text(entry.preview)
+            }
+        } else {
+            model.content = .loading
+        }
+
+        presentPanel(isDockMode: isDockMode)
+        installKeyMonitor()
+
+        let targetID = entry.id
+        loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.loadFullContent(entry: entry, runtime: runtime)
+            } catch is CancellationError {
+            } catch {
+                guard self.currentEntryID == targetID else { return }
+                let message = HistoryPresentation.recovery(error)
+                self.model.content = .unavailable(message)
+                onError(message)
+            }
+        }
+    }
+
+    private func loadFullContent(entry: HistoryEntry, runtime: AppRuntime) async throws {
+        guard let session = runtime.session else { throw AppActionError.sessionUnavailable }
+        let targetID = entry.id
+
+        if entry.formats.contains(FinderHistoryReference.format) {
+            if case .local(let urls) = try await session.fileReference(entry.id),
+               let first = urls.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+                guard !Task.isCancelled, currentEntryID == targetID else { return }
+                if let image = HistoryPreviewLayout.image(at: first) {
+                    showImage(image, id: targetID)
+                } else {
+                    model.content = .file(first, title: first.lastPathComponent)
+                }
+                return
+            }
+            guard !Task.isCancelled, currentEntryID == targetID else { return }
+            model.content = .unavailable("原文件已移动或不在本机")
+            return
+        }
+
+        let materialized: MaterializedClipboard
+        do {
+            materialized = try await session.publication(entry.id)
+        } catch let original as HistoryError where original == .referenceOnly || original == .missingBlob {
+            guard let devices = runtime.devices, await devices.fetchClipboard(historyID: entry.id) == true else {
+                throw original
+            }
+            materialized = try await session.publication(entry.id)
+        }
+        guard !Task.isCancelled, currentEntryID == targetID else { return }
+
+        if let data = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"],
+           let image = NSImage(data: data) {
+            showImage(image, id: entry.id)
+            return
+        }
+
+        if let textData = materialized.bytes["public.utf8-plain-text"],
+           let text = String(data: textData, encoding: .utf8),
+           !text.isEmpty {
+            if let doc = HistoryPanelCodeDocument.detect(text) {
+                model.content = .code(doc)
+            } else {
+                model.content = .text(text)
+            }
+            return
+        }
+
+        if let rtfData = materialized.bytes["public.rtf"],
+           let attributed = NSAttributedString(rtf: rtfData, documentAttributes: nil),
+           !attributed.string.isEmpty {
+            model.content = .text(attributed.string)
+            return
+        }
+
+        model.content = .unavailable("此剪贴板格式暂不支持预览")
+    }
+
+    private func showImage(_ image: NSImage, id: UUID) {
+        model.content = .image(image, id: id, pixelSize: Self.pixelSizeLabel(for: image))
+        if let panel { HistoryPreviewLayout.fit(image, in: panel, footer: 44) }
+    }
+
+    private func presentPanel(isDockMode: Bool) {
+        let panel: HistoryQuickPreviewPanel
+        if let existing = self.panel {
+            panel = existing
+        } else {
+            let created = HistoryQuickPreviewPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 720, height: 540),
+                styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.titleVisibility = .visible
+            created.isFloatingPanel = true
+            created.isMovableByWindowBackground = true
+            created.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+            created.hidesOnDeactivate = false
+            created.isReleasedWhenClosed = false
+            created.minSize = NSSize(width: 420, height: 300)
+            created.delegate = self
+
+            let root = PreviewRootView(
+                model: model,
+                onCopyTranscript: { [weak self] text in
+                    self?.copyTranscriptHandler?(text)
+                },
+                onPaste: { [weak self] in
+                    self?.pasteHandler?()
+                },
+                onClose: { [weak self] in
+                    self?.close()
+                }
+            )
+            let hosting = NSHostingController(rootView: root)
+            hosting.sizingOptions = []
+            created.contentViewController = hosting
+            self.hostingController = hosting
+            self.panel = created
+            panel = created
+        }
+
+        panel.title = model.title
+        panel.appearance = NSApp.appearance
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+
+        if !panel.isVisible {
+            HistoryPreviewLayout.position(panel, on: nil)
+            panel.orderFrontRegardless()
+        }
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let handled: Bool = MainActor.assumeIsolated {
+                guard let self, self.isVisible, event.window === self.panel else { return false }
+                let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                guard modifiers.isEmpty else { return false }
+                switch event.keyCode {
+                case 49, 53: // Space / Esc
+                    self.close()
+                    return true
+                case 36, 76: // Return
+                    self.pasteHandler?()
+                    return true
+                case 123, 124, 125, 126: // Arrow keys follow selection
+                    self.navigateHandler?(event.keyCode)
+                    return true
+                default:
+                    return false
+                }
+            }
+            return handled ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        loadTask?.cancel()
+        loadTask = nil
+        currentEntryID = nil
+        removeKeyMonitor()
+    }
+
+    private static func pixelSizeLabel(for image: NSImage) -> String {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return "\(rep.pixelsWide) × \(rep.pixelsHigh)"
+        }
+        return "\(Int(image.size.width)) × \(Int(image.size.height))"
+    }
+
+    // MARK: - 预览内容视图
+
+    private struct PreviewRootView: View {
+        @Bindable var model: HistoryPanelQuickPreviewModel
+        let onCopyTranscript: (String) -> Void
+        let onPaste: () -> Void
+        let onClose: () -> Void
+        @Environment(\.colorScheme) private var scheme
+        @State private var copiedToast = false
+
+        var body: some View {
+            VStack(spacing: 0) {
+                contentBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                footerBar.frame(height: 44)
+            }
+            .background(DFPalette.contentCanvas(scheme))
+        }
+
+        @ViewBuilder
+        private var contentBody: some View {
+            switch model.content {
+            case .loading:
+                ProgressView("正在加载预览…")
+                    .font(DFType.detail)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .image(let image, let id, _):
+                LiveTextImageView(
+                    image: image,
+                    entryID: id,
+                    onAnalyzingChange: { model.liveTextAnalyzing = $0 },
+                    onTranscript: { model.recognizedTranscript = $0 }
+                )
+            case .code(let document):
+                HistoryPanelCodePreview(document: document)
+            case .text(let text):
+                ScrollView {
+                    Text(text)
+                        .font(DFType.title)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, DFSpace.l)
+                        .padding(.vertical, DFSpace.m)
+                }
+            case .file(let url, let title):
+                QuickLookEmbeddedView(url: url, title: title)
+            case .unavailable(let message):
+                VStack(spacing: DFSpace.s) {
+                    DFIcon(.alert, size: 22)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                    Text(message)
+                        .font(DFType.detail)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+
+        private var footerBar: some View {
+            HStack(spacing: DFSpace.s) {
+                if case .image(_, _, let pixelSize) = model.content {
+                    DFGlassMicroBadge(pixelSize)
+                    if model.liveTextAnalyzing {
+                        ProgressView().controlSize(.mini)
+                        Text("正在识别实况文本…")
+                            .font(DFType.caption)
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                    } else if !model.recognizedTranscript.isEmpty {
+                        DFGlassMicroBadge("实况文本 · 可直接划选", tint: DFPalette.success)
+                    } else if model.liveTextSupported {
+                        Text("支持系统实况文本 OCR")
+                            .font(DFType.caption)
+                            .foregroundStyle(DFPalette.tertiaryText(scheme))
+                    }
+                } else {
+                    Text("Space / Esc 关闭 · 方向键切换")
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.tertiaryText(scheme))
+                }
+
+                Spacer(minLength: DFSpace.s)
+
+                if case .image = model.content, !model.recognizedTranscript.isEmpty {
+                    Button {
+                        onCopyTranscript(model.recognizedTranscript)
+                        copiedToast = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            copiedToast = false
+                        }
+                    } label: {
+                        Text(copiedToast ? "已复制文字" : "复制全部文字")
+                            .font(DFType.caption.weight(.medium))
+                            .foregroundStyle(Color.primary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(DFPalette.control(scheme), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.dfPressScale)
+                }
+
+                DFGlassPrimaryActionPill("粘贴", keycap: "↵") {
+                    onPaste()
+                }
+            }
+            .padding(.horizontal, DFSpace.m)
+            .padding(.vertical, DFSpace.s)
+        }
+    }
+
+    // MARK: - 苹果原生 VisionKit 实况文本图片视图（直接划选/复制/翻译/二维码识别）
+
+    fileprivate struct LiveTextImageView: NSViewRepresentable {
+        let image: NSImage
+        let entryID: UUID
+        let onAnalyzingChange: @MainActor (Bool) -> Void
+        let onTranscript: @MainActor (String) -> Void
+
+        func makeCoordinator() -> Coordinator {
+            Coordinator()
+        }
+
+        func makeNSView(context: Context) -> LiveTextHostNSView {
+            let host = LiveTextHostNSView()
+            context.coordinator.update(
+                host: host,
+                image: image,
+                entryID: entryID,
+                onAnalyzingChange: onAnalyzingChange,
+                onTranscript: onTranscript
+            )
+            return host
+        }
+
+        func updateNSView(_ host: LiveTextHostNSView, context: Context) {
+            context.coordinator.update(
+                host: host,
+                image: image,
+                entryID: entryID,
+                onAnalyzingChange: onAnalyzingChange,
+                onTranscript: onTranscript
+            )
+        }
+
+        static func dismantleNSView(_ nsView: LiveTextHostNSView, coordinator: Coordinator) {
+            coordinator.cancel()
+        }
+
+        final class FittingImageView: NSImageView {
+            override var intrinsicContentSize: NSSize {
+                NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+            }
+        }
+
+        final class LiveTextHostNSView: NSView {
+            let imageView = FittingImageView()
+            let overlayView = ImageAnalysisOverlayView()
+
+            override var intrinsicContentSize: NSSize {
+                NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+            }
+
+            override init(frame frameRect: NSRect) {
+                super.init(frame: frameRect)
+                wantsLayer = true
+                layer?.masksToBounds = true
+
+                imageView.imageScaling = .scaleProportionallyUpOrDown
+                imageView.imageAlignment = .alignCenter
+                imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+                imageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                imageView.setContentHuggingPriority(.defaultLow, for: .vertical)
+                imageView.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(imageView)
+
+                overlayView.preferredInteractionTypes = [.textSelection, .dataDetectors]
+                overlayView.isSupplementaryInterfaceHidden = false
+                overlayView.trackingImageView = imageView
+                overlayView.translatesAutoresizingMaskIntoConstraints = false
+                addSubview(overlayView)
+
+                NSLayoutConstraint.activate([
+                    imageView.leadingAnchor.constraint(equalTo: leadingAnchor),
+                    imageView.trailingAnchor.constraint(equalTo: trailingAnchor),
+                    imageView.topAnchor.constraint(equalTo: topAnchor),
+                    imageView.bottomAnchor.constraint(equalTo: bottomAnchor),
+                    overlayView.leadingAnchor.constraint(equalTo: imageView.leadingAnchor),
+                    overlayView.trailingAnchor.constraint(equalTo: imageView.trailingAnchor),
+                    overlayView.topAnchor.constraint(equalTo: imageView.topAnchor),
+                    overlayView.bottomAnchor.constraint(equalTo: imageView.bottomAnchor),
+                ])
+            }
+
+            @available(*, unavailable)
+            required init?(coder: NSCoder) {
+                fatalError("Programmatic live text host")
+            }
+        }
+
+        @MainActor
+        final class Coordinator {
+            private let analyzer = ImageAnalyzer()
+            private var lastEntryID: UUID?
+            private var lastImageRef: ObjectIdentifier?
+            private var task: Task<Void, Never>?
+
+            func cancel() {
+                task?.cancel()
+                task = nil
+            }
+
+            func update(
+                host: LiveTextHostNSView,
+                image: NSImage,
+                entryID: UUID,
+                onAnalyzingChange: @escaping @MainActor (Bool) -> Void,
+                onTranscript: @escaping @MainActor (String) -> Void
+            ) {
+                let imageRef = ObjectIdentifier(image)
+                guard lastEntryID != entryID || lastImageRef != imageRef else { return }
+                lastEntryID = entryID
+                lastImageRef = imageRef
+
+                host.imageView.image = image
+                host.overlayView.analysis = nil
+                task?.cancel()
+                onTranscript("")
+
+                guard ImageAnalyzer.isSupported,
+                      let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                    onAnalyzingChange(false)
+                    return
+                }
+
+                onAnalyzingChange(true)
+                let analyzer = self.analyzer
+                task = Task { @MainActor [weak host] in
+                    defer { onAnalyzingChange(false) }
+                    do {
+                        let config = ImageAnalyzer.Configuration([.text, .machineReadableCode])
+                        let analysis = try await analyzer.analyze(cgImage, orientation: .up, configuration: config)
+                        guard !Task.isCancelled, let host else { return }
+                        host.overlayView.analysis = analysis
+                        onTranscript(analysis.transcript.trimmingCharacters(in: .whitespacesAndNewlines))
+                    } catch {
+                        // 无法识别或取消时保持图片正常展示
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 嵌入式 QuickLook 视图（用于 PDF/文档/音视频，全屏兼容且永不掉空）
+
+    private struct QuickLookEmbeddedView: NSViewRepresentable {
+        let url: URL
+        let title: String
+
+        func makeNSView(context: Context) -> QLPreviewView {
+            let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
+            view.shouldCloseWithWindow = false
+            view.autostarts = true
+            view.previewItem = HistoryPanelQLItem(url: url, title: title)
+            return view
+        }
+
+        func updateNSView(_ view: QLPreviewView, context: Context) {
+            if (view.previewItem as? HistoryPanelQLItem)?.previewItemURL != url {
+                view.previewItem = HistoryPanelQLItem(url: url, title: title)
+            }
+        }
+
+        static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) {
+            view.close()
+        }
     }
 }

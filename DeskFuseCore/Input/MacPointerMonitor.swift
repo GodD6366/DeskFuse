@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import Synchronization
 
 /// Listen-only pointer feed for edge crossing. It never consumes or delays local
 /// events; it reports each cursor move as it happens, so a crossing is decided

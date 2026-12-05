@@ -65,4 +65,46 @@ struct IdentityTests {
             #expect(throws: (any Error).self) { try CertificatePin.validate(bytes, expected: nil) }
         }
     }
+
+    @Test func macOS14CopyValuesValidityMatchesModernSecurityDates() throws {
+        let now = Date()
+        let identity = try NativeIdentity.ephemeral(now: now, lifetime: 3600)
+        let fallback = try #require(CertificatePin.validityDatesViaCopyValues(identity.certificate))
+        #expect(fallback.before <= now)
+        #expect(now < fallback.after)
+        #expect(abs(fallback.after.timeIntervalSince(fallback.before) - 3900) <= 2)
+        if #available(macOS 15.0, *) {
+            let modernBefore = try #require(SecCertificateCopyNotValidBeforeDate(identity.certificate) as Date?)
+            let modernAfter = try #require(SecCertificateCopyNotValidAfterDate(identity.certificate) as Date?)
+            #expect(abs(fallback.before.timeIntervalSince(modernBefore)) < 0.001)
+            #expect(abs(fallback.after.timeIntervalSince(modernAfter)) < 0.001)
+        }
+    }
+
+    @Test func compatMutexProtectsStateAndTryLock() throws {
+        enum SampleError: Error { case boom }
+        let counter = Mutex(0)
+        #expect(counter.withLock { value -> Int in value += 1; return value } == 1)
+        #expect(throws: SampleError.boom) {
+            try counter.withLock { _ -> Int in throw SampleError.boom }
+        }
+        let nilOptional: Int?? = counter.withLockIfAvailable { _ -> Int? in nil }
+        #expect(nilOptional != nil)
+        #expect(nilOptional == .some(nil))
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let holder = DispatchQueue(label: "deskfuse.test.mutex.holder")
+        let shared = Mutex(0)
+        holder.async {
+            shared.withLock { _ in
+                entered.signal()
+                release.wait()
+            }
+        }
+        entered.wait()
+        let contended = shared.withLockIfAvailable { $0 }
+        release.signal()
+        #expect(contended == nil)
+    }
 }

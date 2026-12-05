@@ -23,6 +23,13 @@ regexTarget = "line"
 regexes = ['''key='operations_compacted_v1'''']
 
 [[allowlists]]
+description = "Unit-test bearer token fixture in Git history is a fake value, not a credential"
+condition = "AND"
+paths = ['''(?:^|/)Tests/DeskFuseCoreTests/CLITransportTests\.swift$''']
+regexTarget = "line"
+regexes = ['''"df_test_secret_key_1234567890abcdef"''']
+
+[[allowlists]]
 description = "Evidence source-file SHA-256 digests for interop/run-native-auth-poc.py are file hashes, not credentials"
 condition = "AND"
 paths = ['''(?:^|/)docs/v2-native/evidence/[^/]+/(?:failure-)?source-sha256\.json$''']

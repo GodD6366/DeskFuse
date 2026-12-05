@@ -5,7 +5,7 @@ import { useDownloads } from '../../composables/useDownloads'
 import { HOMEBREW_ONE_LINE } from '../../config/install'
 import { REPOSITORY_URL } from '../../config/distribution'
 
-const { tag, prerelease, releaseUrl, arm64, intel, windows, arm64Size, intelSize, windowsSize, date } = useDownloads()
+const { tag, prerelease, releaseUrl, arm64, intel, arm64Size, intelSize, date } = useDownloads()
 const { copied, copy } = useCopy()
 const releasesUrl = `${REPOSITORY_URL}/releases`
 const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
@@ -47,19 +47,13 @@ const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
             </span>
             <span class="dl__choice-arrow" aria-hidden="true">↓</span>
           </a>
-          <a
-            class="dl__choice"
-            :href="windows.url"
-            :target="windows.available ? undefined : '_blank'"
-            :rel="windows.available ? undefined : 'noopener'"
-          >
+          <div class="dl__choice dl__choice--soon" aria-disabled="true">
             <span class="dl__choice-icon"><GlyphIcon name="windows" :size="23" /></span>
             <span class="dl__choice-copy">
               <strong>Windows x64</strong>
-              <small>Beta · {{ windows.available ? 'EXE' : '查看 Release' }}<template v-if="windowsSize"> · {{ windowsSize }}</template></small>
+              <small>即将推出</small>
             </span>
-            <span class="dl__choice-arrow" aria-hidden="true">{{ windows.available ? '↓' : '↗' }}</span>
-          </a>
+          </div>
         </div>
 
         <p class="dl__install-note">打开安装包并按提示完成安装。键鼠共享需要按引导授予对应系统权限。</p>
@@ -90,7 +84,7 @@ const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
       </ol>
 
       <div class="dl__fineprint">
-        <p><strong>Windows x64 Beta：</strong>安装器要求 Authenticode 签名；安装包随 Release 发布，具体能力以版本说明为准。</p>
+        <p><strong>Windows x64 即将推出：</strong>Windows 客户端正在开发，完成后的安装包会在这里和 Release 里公布。</p>
         <p>签名状态与安装指引以 Release 说明为准。遇到系统拦截时，请先确认安装包来源与签名。</p>
       </div>
     </div>
@@ -169,6 +163,16 @@ const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
 
 .dl__choice:active {
   transform: scale(0.99);
+}
+
+.dl__choice--soon {
+  background: var(--paper-2);
+  color: var(--muted);
+  cursor: default;
+}
+
+.dl__choice--soon:active {
+  transform: none;
 }
 
 .dl__choice-icon {

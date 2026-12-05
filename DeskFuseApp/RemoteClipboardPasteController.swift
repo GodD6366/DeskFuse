@@ -147,6 +147,9 @@ final class RemoteClipboardPasteController: ObservableObject {
             showTransientNotice("已下载到剪贴板，切回「\(target.localizedName)」后按 ⌘V 粘贴。", isFailure: false)
         case .accessibilityDenied:
             showTransientNotice("已下载到剪贴板，请再按一次 ⌘V 粘贴。", isFailure: false)
+            if board.name == .general {
+                PermissionCoordinator.shared.ensurePermissions(.clipboardAutoPaste, preferInWindow: false)
+            }
         case .targetTerminated, .targetNotCaptured, .targetIsDeskFuse, .pasteboardUnavailable, .eventInjectionFailed:
             showTransientNotice("内容已写入剪贴板，请手动按 ⌘V 粘贴。", isFailure: false)
         }

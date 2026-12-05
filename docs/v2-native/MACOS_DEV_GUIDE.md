@@ -1,5 +1,14 @@
 # DeskFuse v2 macOS 开发入口
 
+远程桌面 R0 的单帧验证从仓库根目录运行：
+
+```sh
+swift run deskfuse-remote-desktop-poc --synthetic
+swift run deskfuse-remote-desktop-poc --main-display
+```
+
+前者不读屏，后者使用当前进程已有的录屏权限。两者都实际执行硬件 H.264 编解码并检查坐标映射，只输出尺寸、字节数、耗时和中心坐标，不保存画面、不联网、不发送键鼠事件。结果示例和未验证范围见 [单帧实测记录](evidence/2026-12-04-remote-computer/single-frame.json)。
+
 鼠标档案同步与原始意图可靠输入已有实现，边界和待接硬件入口见 [MOUSE_INTENT_POC.md](poc/MOUSE_INTENT_POC.md)；尚未进行硬件或输入运行验收。
 
 当前为 **Phase 0A 身份/配对模型、原生网络、输入与历史 App PoC**，最低声明 macOS 15 / Swift tools 6.2（Swift 6 语言模式，当前实测 Swift 6.4.2）。已有可运行的隔离开发 App，尚不能替换现用客户端。音频编码静态编译仓库内固定版本的 libopus（见 native/third-party/opus/PROVENANCE.md），不依赖 Homebrew 或运行时下载；不链接 v1 Rust、Go、WebView 或旧 App。v1 原目录、构建和发行入口保留。

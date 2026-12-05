@@ -57,15 +57,18 @@ MACOS_ASSETS = (
     "build-info.json",
     "SHA256SUMS",
 )
+# Legacy DMGs keep Rust target triples (`aarch64-apple-darwin` / `x86_64-apple-darwin`)
+# for v1 clients; native v2 app zips use `macos-arm64` / `macos-x86_64` to match
+# `UpdateArchitecture.buildInfoTarget` in `DeskFuseCore/Update/NativeUpdateModels.swift`.
 TARGET_ASSETS = {
     DISTRIBUTION["assets"]["arm64"]: "aarch64-apple-darwin",
     DISTRIBUTION["assets"]["x86_64"]: "x86_64-apple-darwin",
-    ARM64_APP_ZIP: "aarch64-apple-darwin",
-    X86_64_APP_ZIP: "x86_64-apple-darwin",
+    ARM64_APP_ZIP: "macos-arm64",
+    X86_64_APP_ZIP: "macos-x86_64",
     DISTRIBUTION["assets"]["windows_x64"]: "win-x64",
 }
 MACOS_TARGET_ASSETS = {name: target for name, target in TARGET_ASSETS.items()
-                       if target.endswith("-apple-darwin")}
+                       if target != "win-x64"}
 # v0.4.5 was published before the Windows asset became part of the public
 # distribution contract. Keep it probeable so a retry does not try to replace
 # an already-published two-DMG release unless --macos-only is explicit.
@@ -194,7 +197,7 @@ def inventory(directory: Path, commit: str, include_windows: bool = True,
         raise ValueError("swift version must be one `swift --version` line")
     write_json(directory / "build-info.json", {
         "commit": commit, "release": release, "targets": targets,
-        "minimum_macos": "15.0", "swift": swift,
+        "minimum_macos": "14.0", "swift": swift,
         "dmg_sha256": checksum(directory / asset_names[0]),
     })
     (directory / "SHA256SUMS").write_text("".join(f"{checksum(directory / name)}  {name}\n" for name in asset_names if name != "SHA256SUMS"))
@@ -271,19 +274,28 @@ def token() -> str:
     return value
 
 
+API_ATTEMPTS = 3
+
+
 def api(path: str, *, missing_ok: bool = False) -> dict | None:
     token_value = token()
     request = urllib.request.Request("https://api.github.com/" + path, headers={
         "Authorization": f"Bearer {token_value}", "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "deskfuse-release",
     })
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        if error.code == 404 and missing_ok:
-            return None
-        raise ValueError(f"GitHub API request failed: HTTP {error.code}") from None
+    for attempt in range(1, API_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code == 404 and missing_ok:
+                return None
+            raise ValueError(f"GitHub API request failed: HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == API_ATTEMPTS:
+                raise
+            time.sleep(attempt)
+    return None
 
 
 def remote_asset_digests(repo: str, tag: str, release: dict,
@@ -506,7 +518,7 @@ def publish(directory: Path, repo: str, tag: str, commit: str, include_windows: 
         signing_note = "**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP."
     else:
         signing_note = "**Experimental prerelease: ad-hoc signed, not notarized.** macOS may block launch; see README installation limitations."
-    notes = (f"macOS 15+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
+    notes = (f"macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
              "Website download: open the app zip and follow the install window. "
              "Homebrew also installs the app zip. An installed Developer ID build replaces itself from "
              f"`{ARM64_APP_ZIP}` and does not show that window. "

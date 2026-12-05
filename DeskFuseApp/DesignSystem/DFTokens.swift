@@ -19,6 +19,8 @@ enum DFType {
     static let monoStrong = Font.system(size: 11.5, weight: .medium, design: .monospaced)
     static let metric = Font.system(size: 24, weight: .semibold).monospacedDigit()
     static let metricSmall = Font.system(size: 17, weight: .semibold).monospacedDigit()
+    /// Hero read-out in the devices inspector (latency).
+    static let heroMetric = Font.system(size: 40, weight: .semibold).monospacedDigit()
     static let onboardingTitle = Font.system(size: 28, weight: .semibold)
 
     static func icon(_ size: DFIconSize, weight: Font.Weight = .regular) -> Font {
@@ -48,7 +50,10 @@ enum DFRadius {
     static let row: CGFloat = 9
     static let card: CGFloat = 12
     static let panel: CGFloat = 16
+    static let block: CGFloat = 16
     static let window: CGFloat = 18
+    static let glassInner: CGFloat = 18
+    static let glassShell: CGFloat = 24
 }
 
 enum DFSpace {
@@ -74,7 +79,7 @@ enum DFMetrics {
     static let topBarHeight: CGFloat = 44
     static let shellInset: CGFloat = 8
     static let trafficLightsInset: CGFloat = 84
-    static let pageInset: CGFloat = 24
+    static let pageInset: CGFloat = 20
     static let pageTopInset: CGFloat = 8
     static let pageBottomInset: CGFloat = 24
     static let formMaxWidth: CGFloat = 720
@@ -158,6 +163,8 @@ enum DFPalette {
     static let warning = dynamic(light: (0xED, 0x8B, 0x23), dark: (0xF5, 0x9E, 0x38))
     static let danger = dynamic(light: (0xE5, 0x39, 0x35), dark: (0xFF, 0x5E, 0x57))
     static let beta = warning
+    /// Wired links stay teal so they never read as the green "online" status.
+    static let linkWired = dynamic(light: (0x0E, 0x9F, 0x8E), dark: (0x3F, 0xD0, 0xBD))
 
     static let selection = accent.opacity(DFOpacity.medium)
     static let hover = Color.primary.opacity(DFOpacity.faint)
@@ -183,6 +190,29 @@ enum DFPalette {
     static let brandViolet = Color(nsColor: NSColor(srgbRed: 0x82 / 255.0, green: 0x5C / 255.0, blue: 0xFF / 255.0, alpha: 1))
     static let brandGradient = LinearGradient(colors: [brandCyan, accent, brandViolet],
                                               startPoint: .topLeading, endPoint: .bottomTrailing)
+
+    /// Accent icon tints for the AI Integration capability grid (violet-magenta spectrum).
+    static func aiCapabilityTint(_ index: Int, _ scheme: ColorScheme) -> Color {
+        let darkPalette: [(Double, Double, Double)] = [
+            (0xC0, 0x6C, 0xF5),
+            (0xE0, 0x5A, 0xB8),
+            (0x9E, 0x7A, 0xFF),
+            (0xD2, 0x67, 0xE8),
+            (0x7C, 0x9C, 0xFF),
+            (0xB3, 0x74, 0xF2),
+        ]
+        let lightPalette: [(Double, Double, Double)] = [
+            (0x8B, 0x3D, 0xCC),
+            (0xB8, 0x2F, 0x8F),
+            (0x63, 0x45, 0xD9),
+            (0x9B, 0x39, 0xB5),
+            (0x3B, 0x63, 0xD9),
+            (0x7A, 0x42, 0xBD),
+        ]
+        let palette = scheme == .dark ? darkPalette : lightPalette
+        let rgb = palette[abs(index) % palette.count]
+        return Color(red: rgb.0 / 255.0, green: rgb.1 / 255.0, blue: rgb.2 / 255.0)
+    }
 
     static let identity: [Color] = [
         accent,
@@ -233,6 +263,152 @@ enum DFPalette {
         scheme == .dark ? Color(red: 0x14 / 255.0, green: 0x14 / 255.0, blue: 0x18 / 255.0).opacity(0.76)
                         : Color(red: 0xF5 / 255.0, green: 0xF6 / 255.0, blue: 0xF8 / 255.0).opacity(0.42)
     }
+
+    // MARK: - 剪贴板浮窗「柔雾瓷块」液态玻璃与卡片分层令牌
+
+    static func glassSurfaceScrim(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.black.opacity(0.10)
+            : Color.black.opacity(0.032)
+    }
+    static func glassTrack(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.068)
+    }
+    static func glassPill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.058)
+    }
+    static func glassActivePill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.27, green: 0.28, blue: 0.33) : .white
+    }
+    /// 嵌套在原生 `.glassEffect`（如悬浮 Dock）内部的凹槽轨道与选中胶囊，避免 `Color.primary` 经 vibrancy 提亮反色。
+    static func glassNestedTrack(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.32) : Color.black.opacity(0.065)
+    }
+    static func glassNestedActivePill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.92)
+    }
+    static func glassNestedActiveBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.24) : Color.white.opacity(0.75)
+    }
+    static func glassBlockFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.165, green: 0.175, blue: 0.21).opacity(0.92)
+            : Color.white.opacity(0.90)
+    }
+    static let systemAccent = Color(nsColor: .controlAccentColor)
+
+    static func glassSelectedBlockFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.21, green: 0.225, blue: 0.27).opacity(0.96)
+            : Color.white
+    }
+    static func glassSelectionWash(_ scheme: ColorScheme) -> Color {
+        systemAccent.opacity(scheme == .dark ? 0.14 : 0.065)
+    }
+    static func glassBlockSubtle(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.11)
+            : Color(red: 0.902, green: 0.914, blue: 0.935)
+    }
+    static func glassBlockBorder(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.13) : Color.black.opacity(0.10)
+    }
+    static func glassPrimaryActionBg(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.96, green: 0.965, blue: 0.98) : Color(red: 0.06, green: 0.065, blue: 0.08)
+    }
+    static func glassPrimaryActionFg(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.07, green: 0.08, blue: 0.10) : .white
+    }
+    /// 跟随 macOS 系统主题强调色（controlAccentColor）的高饱和选中框与光晕。
+    static func glassSelectionBorder(_ scheme: ColorScheme) -> Color {
+        systemAccent.opacity(scheme == .dark ? 0.92 : 0.88)
+    }
+    static func glassSelectionShadow(_ scheme: ColorScheme) -> Color {
+        systemAccent.opacity(scheme == .dark ? 0.34 : 0.24)
+    }
+    static func glassAmbientShadow(_ scheme: ColorScheme) -> Color {
+        Color.black.opacity(scheme == .dark ? 0.28 : 0.075)
+    }
+    static func glassHoverShadow(_ scheme: ColorScheme) -> Color {
+        Color.black.opacity(scheme == .dark ? 0.36 : 0.12)
+    }
+
+    // MARK: - 主窗口侧栏玻璃与实体内容舞台令牌
+
+    /// 主窗口底层（侧栏与外框）玻璃压暗/提亮垫层：保留 macOS 侧栏通透感，同时避免窗后杂色画面穿透降低可读性。
+    static func glassWindowScrim(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.095, green: 0.100, blue: 0.120).opacity(0.48)
+            : Color(red: 0.953, green: 0.960, blue: 0.973).opacity(0.76)
+    }
+    /// 主内容区实体底板（不透窗后背景，避免液态玻璃直接铺在内容区导致文字与层级发糊）。
+    static func glassStageFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.110, green: 0.114, blue: 0.133)
+            : Color(red: 0.968, green: 0.972, blue: 0.980)
+    }
+    static func glassSheetFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.118, green: 0.122, blue: 0.141)
+            : Color(red: 0.974, green: 0.978, blue: 0.985)
+    }
+    static func glassCanvasWell(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.082, green: 0.086, blue: 0.106)
+            : Color(red: 0.941, green: 0.949, blue: 0.965)
+    }
+    /// Dot lattice of the devices network canvas.
+    static func glassCanvasDot(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.11)
+    }
+    static func glassFloatingSurface(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.18, green: 0.195, blue: 0.235).opacity(0.86)
+            : Color.white.opacity(0.88)
+    }
+    /// 主窗口实体内容舞台内使用的胶囊/控件填充。
+    static func glassStagePillFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.085)
+            : Color.white
+    }
+    static func glassStageTrackFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.085)
+            : Color.white.opacity(0.92)
+    }
+    static func glassSecondaryButtonFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.12)
+            : Color(red: 0.965, green: 0.970, blue: 0.982).opacity(0.92)
+    }
+    static func glassSecondaryButtonHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.18)
+            : Color.white
+    }
+    static func glassSidebarSelection(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.15)
+            : Color.white.opacity(0.92)
+    }
+    static func glassSidebarHover(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color.white.opacity(0.52)
+    }
+    static func glassDivider(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.085)
+    }
+    static func glassSpecularBorder(_ scheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            colors: scheme == .dark
+                ? [Color.white.opacity(0.28), Color.white.opacity(0.08), Color.white.opacity(0.18)]
+                : [Color.white.opacity(0.95), Color.white.opacity(0.40), Color.white.opacity(0.76)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
     static func elevated(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0x2E / 255.0, green: 0x2E / 255.0, blue: 0x34 / 255.0) : .white
     }
@@ -250,7 +426,24 @@ enum DFPalette {
                         : Color(red: 0x59 / 255.0, green: 0x59 / 255.0, blue: 0x59 / 255.0)
     }
     static func tertiaryText(_ scheme: ColorScheme) -> Color {
-        Color(white: scheme == .dark ? 0.56 : 0.52)
+        Color(white: scheme == .dark ? 0.66 : 0.46)
+    }
+
+    /// 远程屏幕无截图时的柔光渐变背景令牌（避开纯黑硬块，同时在浅/深模式下保持清晰对比）。
+    static func remoteScreenPlaceholderTop(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.11, green: 0.13, blue: 0.19)
+            : Color(red: 0.12, green: 0.145, blue: 0.215)
+    }
+    static func remoteScreenPlaceholderMid(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.13, green: 0.175, blue: 0.28)
+            : Color(red: 0.15, green: 0.205, blue: 0.33)
+    }
+    static func remoteScreenPlaceholderBottom(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.18, green: 0.27, blue: 0.46)
+            : Color(red: 0.20, green: 0.31, blue: 0.54)
     }
 }
 

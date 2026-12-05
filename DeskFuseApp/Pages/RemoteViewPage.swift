@@ -1,0 +1,1572 @@
+import AppKit
+import Combine
+import DeskFuseCore
+import SwiftUI
+
+enum RemoteAppCategoryFilter: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case running = "运行中"
+    case productivity = "效率"
+    case developer = "开发"
+    case social = "社交"
+    case creativity = "创意"
+    case utilities = "工具"
+    case other = "其他"
+
+    var id: Self { self }
+
+    static func category(for app: RemoteAppInfo) -> Self {
+        let raw = app.category ?? ""
+        if raw.contains("developer") { return .developer }
+        if ["business", "productivity", "finance"].contains(where: raw.contains) { return .productivity }
+        if raw.contains("utilities") { return .utilities }
+        if raw.contains("social") { return .social }
+        if ["graphics", "design", "photography", "video"].contains(where: raw.contains) { return .creativity }
+        return .other
+    }
+}
+
+/// 融合后的「远程控制」主页面：顶部切换目标电脑，上方呈现该电脑的屏幕预览与远程桌面操作，
+/// 下方直接列出同一电脑运行中及已安装的远程应用。
+struct RemoteViewPage: View {
+    @ObservedObject var model: DevicesModel
+    @Binding var selection: String
+    let openDevices: () -> Void
+    @StateObject private var observer = RemoteSessionsObserver()
+    @ObservedObject private var windows = RemoteWindowManager.shared
+    @Environment(\.colorScheme) private var scheme
+
+    private var syncKey: [ObjectIdentifier] {
+        model.sessions.map(ObjectIdentifier.init)
+            + model.sessions.compactMap(\.remoteComputer).map(ObjectIdentifier.init)
+    }
+
+    private var selectedPeer: TrustedPeer? {
+        model.peers.first { $0.deviceID.fingerprint == selection } ?? model.peers.first
+    }
+
+    private var selectedSession: DevicesPeerSession? {
+        selectedPeer.flatMap { model.session(for: $0) }
+    }
+
+    private var selectedRemoteLink: RemoteComputerSession? {
+        guard let session = selectedSession, session.mainActive else { return nil }
+        return session.remoteComputer
+    }
+
+    private var sharingLinks: [RemoteComputerSession] {
+        model.peers.compactMap { peer in
+            guard let session = model.session(for: peer),
+                  session.mainActive,
+                  let remote = session.remoteComputer,
+                  remote.sharing || remote.sharingPaused else {
+                return nil
+            }
+            return remote
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.s + 2) {
+            if model.peers.isEmpty {
+                ContentUnavailableView {
+                    Label("还没有已配对的电脑", systemImage: "laptopcomputer")
+                } description: {
+                    Text("先在设备页完成配对并连接另一台 Mac，即可在这里预览对方屏幕、打开远程桌面或把对方应用拉到本机桌面独立运行。")
+                } actions: {
+                    Button("打开设备页", action: openDevices)
+                        .buttonStyle(.df(.primary))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                peerToolbar
+
+                if let remote = selectedRemoteLink {
+                    RemotePeerWorkspaceView(link: remote)
+                        .id(ObjectIdentifier(remote))
+                } else if let peer = selectedPeer {
+                    RemotePeerUnavailableView(
+                        peer: peer,
+                        session: selectedSession,
+                        openDevices: openDevices
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, DFMetrics.pageInset)
+        .padding(.top, DFSpace.xs)
+        .padding(.bottom, DFMetrics.pageInset)
+        .onAppear {
+            observer.sync(sessions: model.sessions)
+            ensureValidSelection()
+        }
+        .onChange(of: syncKey) { _, _ in
+            observer.sync(sessions: model.sessions)
+            ensureValidSelection()
+        }
+        .task(id: model.peers.map { $0.deviceID.fingerprint }) {
+            ensureValidSelection()
+        }
+    }
+
+    private var peerToolbar: some View {
+        HStack(spacing: DFSpace.s + 2) {
+            ScrollView(.horizontal) {
+                DFGlassCapsuleTrack(padding: 3, luminous: true) {
+                    HStack(spacing: 2) {
+                        ForEach(model.peers, id: \.deviceID.fingerprint) { peer in
+                            peerTabButton(peer)
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.never)
+
+            Spacer(minLength: DFSpace.s)
+
+            ForEach(sharingLinks, id: \.peerID) { link in
+                RemoteHostSharingControls(link: link)
+            }
+
+            if let link = selectedRemoteLink {
+                let busy = link.loadingDisplays || link.loadingApplications
+                Button {
+                    link.refreshDisplays()
+                    link.refreshApplications()
+                } label: {
+                    if busy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        DFIcon(.refreshCw, size: 13.5)
+                    }
+                }
+                .buttonStyle(.dfGlassIcon(size: 30))
+                .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .disabled(busy)
+                .accessibilityLabel("刷新屏幕与应用")
+            }
+        }
+        .frame(height: 34)
+    }
+
+    private func peerTabButton(_ peer: TrustedPeer) -> some View {
+        let isSelected = selectedPeer?.deviceID == peer.deviceID
+        let session = model.session(for: peer)
+        let online = session?.mainActive == true
+        let reconnecting = session?.reconnecting == true
+        let openCount = openWindowCount(for: peer.deviceID)
+        let dotColor: Color = online
+            ? DFPalette.success
+            : (reconnecting ? DFPalette.warning : DFPalette.tertiaryText(scheme))
+
+        return Button {
+            withMotion(DFMotion.snappy) {
+                selection = peer.deviceID.fingerprint
+            }
+        } label: {
+            HStack(spacing: DFSpace.xs + 2) {
+                DeviceProductIconView(displayName: peer.name, size: 16)
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                Text(peer.name)
+                    .font(isSelected ? DFType.detail.weight(.semibold) : DFType.detail.weight(.medium))
+                    .foregroundStyle(isSelected ? Color.primary : DFPalette.secondaryText(scheme))
+                    .lineLimit(1)
+                if !online {
+                    Text(reconnecting ? "重连中" : "离线")
+                        .font(DFType.tiny)
+                        .foregroundStyle(DFPalette.tertiaryText(scheme))
+                } else if model.peers.count == 1, let rtt = session?.controlRoundTripMilliseconds {
+                    Text(rtt == 0 ? "<1 ms" : "\(rtt) ms")
+                        .font(DFType.tiny)
+                        .monospacedDigit()
+                        .foregroundStyle(DFPalette.tertiaryText(scheme))
+                }
+                if openCount > 0 {
+                    DFGlassMicroBadge("\(openCount)", tint: DFPalette.systemAccent)
+                }
+            }
+            .padding(.horizontal, DFSpace.s + 3)
+            .frame(height: 28)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(DFPalette.glassActivePill(scheme))
+                        .overlay {
+                            Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3, y: 1)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func openWindowCount(for peerID: DeviceID) -> Int {
+        let desktops = windows.openDesktopDisplaysByPeer[peerID]?.count ?? 0
+        let virtual = windows.hasVirtualDesktopOpen(for: peerID) ? 1 : 0
+        let apps = windows.openAppKeysByPeer[peerID]?.count ?? 0
+        return desktops + virtual + apps
+    }
+
+    private func ensureValidSelection() {
+        if model.peers.contains(where: { $0.deviceID.fingerprint == selection }) {
+            return
+        }
+        if let online = model.peers.first(where: { model.session(for: $0)?.mainActive == true }) {
+            selection = online.deviceID.fingerprint
+        } else if let first = model.peers.first {
+            selection = first.deviceID.fingerprint
+        }
+    }
+}
+
+/// Bridges nested `DevicesPeerSession` & `RemoteComputerSession` objectWillChange signals
+/// into a single flat observer so peer online state and remote catalogs stay in sync.
+@MainActor
+private final class RemoteSessionsObserver: ObservableObject {
+    private var cancellables: [AnyCancellable] = []
+    private var observedIDs: [ObjectIdentifier] = []
+
+    func sync(sessions: [DevicesPeerSession]) {
+        let remotes = sessions.compactMap(\.remoteComputer)
+        let ids = sessions.map(ObjectIdentifier.init) + remotes.map(ObjectIdentifier.init)
+        guard ids != observedIDs else { return }
+        observedIDs = ids
+        cancellables.removeAll()
+
+        for peerSession in sessions {
+            peerSession.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &cancellables)
+        }
+        for remote in remotes {
+            remote.objectWillChange
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &cancellables)
+        }
+    }
+}
+
+private struct RemotePeerUnavailableView: View {
+    let peer: TrustedPeer
+    let session: DevicesPeerSession?
+    let openDevices: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let unsupported = session?.mainActive == true && session?.remoteComputer == nil
+
+        DFGlassCanvasWell {
+            VStack(spacing: DFSpace.m) {
+                DeviceProductIconView(displayName: peer.name, size: 68)
+                VStack(spacing: DFSpace.xs) {
+                    Text(unsupported ? "对方尚不支持新版远程控制" : "「\(peer.name)」当前未连接")
+                        .font(DFType.title)
+                    Text(
+                        unsupported
+                            ? "请在两台 Mac 上升级到同一版本的 DeskFuse 并重新连接。"
+                            : "连接这台 Mac 后，可在这里预览并打开它的屏幕桌面，或将对方应用以独立窗口拉到本机运行。"
+                    )
+                    .font(DFType.detail)
+                    .foregroundStyle(DFPalette.secondaryText(scheme))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 400)
+                }
+                HStack(spacing: DFSpace.s) {
+                    if !unsupported, let session, session.canReconnect {
+                        Button("重新连接") {
+                            Task { await session.reconnect() }
+                        }
+                        .buttonStyle(.df(.primary))
+                        Button("打开设备页", action: openDevices)
+                            .buttonStyle(.dfGlassSecondary)
+                    } else {
+                        Button("打开设备页", action: openDevices)
+                            .buttonStyle(.df(.primary))
+                    }
+                }
+            }
+            .padding(DFSpace.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - 单台远程电脑融合工作台：上方远程桌面，下方远程应用
+
+private struct RemotePeerWorkspaceView: View {
+    @ObservedObject var link: RemoteComputerSession
+    @ObservedObject private var windows = RemoteWindowManager.shared
+    @State private var selectedDisplayID: String?
+    @State private var query = ""
+    @State private var category: RemoteAppCategoryFilter = .all
+
+    private var displayEntries: [RemoteDisplayStageEntry] {
+        let groupID = link.peerID.fingerprint
+        if !link.displays.isEmpty {
+            return link.displays.map { display in
+                RemoteDisplayStageEntry(
+                    id: "display:\(groupID):\(display.displayID)",
+                    groupID: groupID,
+                    peerName: link.peerName,
+                    kind: .display(display, isOpen: windows.isDesktopOpen(displayID: display.displayID, peerID: link.peerID))
+                )
+            }
+        }
+        if link.loadingDisplays {
+            return [RemoteDisplayStageEntry(id: "loading:\(groupID)", groupID: groupID, peerName: link.peerName, kind: .loading)]
+        }
+        if let notice = link.displaysNotice {
+            return [RemoteDisplayStageEntry(id: "error:\(groupID)", groupID: groupID, peerName: link.peerName, kind: .error(notice))]
+        }
+        return [
+            RemoteDisplayStageEntry(
+                id: "headless:\(groupID)",
+                groupID: groupID,
+                peerName: link.peerName,
+                kind: .headless(virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID))
+            ),
+        ]
+    }
+
+    private var filteredApps: [RemoteAppInfo] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return link.applications.filter { app in
+            if category == .running, !app.isRunning { return false }
+            if category != .all && category != .running && RemoteAppCategoryFilter.category(for: app) != category {
+                return false
+            }
+            if trimmed.isEmpty { return true }
+            return app.name.localizedCaseInsensitiveContains(trimmed)
+                || (app.bundleIdentifier?.localizedCaseInsensitiveContains(trimmed) == true)
+        }
+    }
+
+    private var categoryCounts: [RemoteAppCategoryFilter: Int] {
+        var counts: [RemoteAppCategoryFilter: Int] = [.all: link.applications.count]
+        for app in link.applications {
+            if app.isRunning {
+                counts[.running, default: 0] += 1
+            }
+            counts[RemoteAppCategoryFilter.category(for: app), default: 0] += 1
+        }
+        return counts
+    }
+
+    var body: some View {
+        RemoteUnifiedWorkspace(
+            peerName: link.peerName,
+            displayEntries: displayEntries,
+            selectedDisplayID: $selectedDisplayID,
+            virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID),
+            openDisplayWindow: { openDisplay(id: $0, fullScreen: false) },
+            openDisplayFullScreen: { openDisplay(id: $0, fullScreen: true) },
+            openVirtualDesktop: { windows.openVirtualDesktop(session: link, startInFullScreen: false) },
+            refreshDisplays: { link.refreshDisplays() },
+            runningApps: filteredApps.filter(\.isRunning),
+            installedApps: filteredApps.filter { !$0.isRunning },
+            totalAppCount: link.applications.count,
+            runningAppCount: categoryCounts[.running] ?? 0,
+            loadingApps: link.loadingApplications,
+            appsNotice: link.applicationsNotice,
+            query: $query,
+            category: $category,
+            categoryCounts: categoryCounts,
+            refreshApps: { link.refreshApplications() },
+            isAppOpen: { windows.isApplicationOpen($0, peerID: link.peerID) },
+            openApp: { windows.openApplication($0, session: link) }
+        )
+        .onAppear { keepDisplaySelectionValid() }
+        .onChange(of: displayEntries.map(\.id)) { _, _ in keepDisplaySelectionValid() }
+        .task(id: ObjectIdentifier(link)) {
+            requestInitialCatalogIfNeeded()
+        }
+    }
+
+    private func keepDisplaySelectionValid() {
+        let ids = displayEntries.map(\.id)
+        if let selectedDisplayID, ids.contains(selectedDisplayID) { return }
+        selectedDisplayID = displayEntries.first(where: { $0.display != nil })?.id ?? ids.first
+    }
+
+    private func openDisplay(id: String, fullScreen: Bool) {
+        guard let entry = displayEntries.first(where: { $0.id == id }),
+              let display = entry.display else {
+            return
+        }
+        windows.openDesktop(
+            display: display,
+            allDisplays: link.displays,
+            session: link,
+            startInFullScreen: fullScreen
+        )
+    }
+
+    private func requestInitialCatalogIfNeeded() {
+        if link.displays.isEmpty {
+            if !link.loadingDisplays && link.displaysNotice == nil {
+                link.refreshDisplays()
+            }
+        } else if !link.loadingDisplays {
+            let stale = link.lastDisplaysUpdatedAt.map { Date().timeIntervalSince($0) > 20 } ?? true
+            if stale {
+                link.refreshDisplays()
+            }
+        }
+        if link.applications.isEmpty && !link.loadingApplications && link.applicationsNotice == nil {
+            link.refreshApplications()
+        }
+    }
+}
+
+/// 纯视图容器（方便单测和视觉快照直接渲染完整融合工作台）。
+struct RemoteUnifiedWorkspace: View {
+    let peerName: String
+    let displayEntries: [RemoteDisplayStageEntry]
+    @Binding var selectedDisplayID: String?
+    let virtualDesktopOpen: Bool
+    let openDisplayWindow: (String) -> Void
+    let openDisplayFullScreen: (String) -> Void
+    let openVirtualDesktop: () -> Void
+    let refreshDisplays: () -> Void
+
+    let runningApps: [RemoteAppInfo]
+    let installedApps: [RemoteAppInfo]
+    let totalAppCount: Int
+    let runningAppCount: Int
+    let loadingApps: Bool
+    let appsNotice: String?
+    @Binding var query: String
+    @Binding var category: RemoteAppCategoryFilter
+    let categoryCounts: [RemoteAppCategoryFilter: Int]
+    let refreshApps: () -> Void
+    let isAppOpen: (RemoteAppInfo) -> Bool
+    let openApp: (RemoteAppInfo) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private static let desktopWellHeight: CGFloat = 286
+
+    private var displayCount: Int {
+        displayEntries.reduce(0) { count, entry in
+            entry.display != nil ? count + 1 : count
+        }
+    }
+
+    var body: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: DFSpace.m) {
+                DFGlassCanvasWell {
+                    RemoteDisplaysStage(
+                        entries: displayEntries,
+                        selection: $selectedDisplayID,
+                        compact: true,
+                        openWindow: openDisplayWindow,
+                        openFullScreen: openDisplayFullScreen,
+                        statusPrimary: { runDisplayStatusAction(id: $0, primary: true) },
+                        statusSecondary: { runDisplayStatusAction(id: $0, primary: false) },
+                        controls: { desktopStageControls }
+                    )
+                }
+                .frame(height: Self.desktopWellHeight)
+
+                DFGlassCanvasWell {
+                    RemoteApplicationsCatalog(
+                        peerName: peerName,
+                        running: runningApps,
+                        installed: installedApps,
+                        totalCount: totalAppCount,
+                        runningCount: runningAppCount,
+                        isLoading: loadingApps,
+                        notice: appsNotice,
+                        embedded: true,
+                        query: $query,
+                        category: $category,
+                        counts: categoryCounts,
+                        refresh: refreshApps,
+                        isOpen: isAppOpen,
+                        open: openApp
+                    )
+                }
+                .frame(minHeight: 320, alignment: .topLeading)
+            }
+            .padding(.bottom, DFSpace.xs)
+        }
+        .scrollIndicators(.never)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var desktopStageControls: some View {
+        HStack(spacing: DFSpace.s) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(displayCount > 0 ? DFPalette.success : DFPalette.warning)
+                    .frame(width: 7, height: 7)
+                Text("远程桌面")
+                    .font(DFType.caption.weight(.semibold))
+                Text("·")
+                    .font(DFType.caption)
+                    .foregroundStyle(DFPalette.tertiaryText(scheme))
+                if displayCount > 0 {
+                    Text("\(displayCount)")
+                        .font(DFType.caption.weight(.semibold))
+                        .monospacedDigit()
+                    Text("台显示器")
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                } else {
+                    Text(displayEntries.first?.statusShort ?? "等待画面")
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .background(DFPalette.glassStageTrackFill(scheme), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+            }
+
+            Button(action: openVirtualDesktop) {
+                HStack(spacing: 4) {
+                    DFIcon(.plus, size: 11.5, lineWidth: 2.1)
+                    Text(virtualDesktopOpen ? "切到虚拟显示器" : "新建虚拟显示器")
+                }
+            }
+            .buttonStyle(.dfGlassSecondary(compact: true))
+
+            Spacer(minLength: DFSpace.s)
+
+            if displayCount > 0 {
+                Text("点选查看，再点打开")
+                    .font(DFType.tiny)
+                    .foregroundStyle(DFPalette.tertiaryText(scheme))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func runDisplayStatusAction(id: String, primary: Bool) {
+        guard let entry = displayEntries.first(where: { $0.id == id }) else { return }
+        switch entry.kind {
+        case .display, .loading:
+            return
+        case .headless:
+            if primary { openVirtualDesktop() } else { refreshDisplays() }
+        case .error:
+            if primary { refreshDisplays() } else { openVirtualDesktop() }
+        }
+    }
+}
+
+// MARK: - 远程桌面舞台：精准屏幕排布 + 右侧检查器
+
+/// 画布上的一台屏幕，或对端暂时没有屏幕时的状态占位。
+struct RemoteDisplayStageEntry: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case display(RemoteDisplayInfo, isOpen: Bool)
+        case loading
+        case headless(virtualDesktopOpen: Bool)
+        case error(String)
+    }
+
+    let id: String
+    let groupID: String
+    let peerName: String
+    let kind: Kind
+
+    init(id: String, groupID: String = "", peerName: String, kind: Kind) {
+        self.id = id
+        self.groupID = groupID.isEmpty ? peerName : groupID
+        self.peerName = peerName
+        self.kind = kind
+    }
+
+    var display: RemoteDisplayInfo? {
+        if case let .display(info, _) = kind { return info }
+        return nil
+    }
+
+    var isOpen: Bool {
+        if case let .display(_, open) = kind { return open }
+        return false
+    }
+
+    var statusShort: String {
+        switch kind {
+        case .display: "在线"
+        case .loading: "获取中…"
+        case .headless: "无物理显示器"
+        case .error: "读取失败"
+        }
+    }
+
+    var statusTitle: String? {
+        switch kind {
+        case .display: nil
+        case .loading: "正在获取屏幕预览…"
+        case .headless: "未检测到物理显示器"
+        case .error: "暂时无法获取屏幕"
+        }
+    }
+
+    var statusDetail: String? {
+        switch kind {
+        case .display: nil
+        case .loading: "正在读取「\(peerName)」的在线显示器画面"
+        case .headless: "对方可能处于无显示器或合盖状态，可直接新建虚拟显示器。"
+        case let .error(message): message
+        }
+    }
+
+    var primaryLabel: String? {
+        switch kind {
+        case .display, .loading: nil
+        case let .headless(virtualDesktopOpen): virtualDesktopOpen ? "切到虚拟显示器" : "新建虚拟显示器"
+        case .error: "重试"
+        }
+    }
+
+    var secondaryLabel: String? {
+        switch kind {
+        case .display, .loading: nil
+        case .headless: "刷新"
+        case .error: "新建虚拟显示器"
+        }
+    }
+}
+
+/// 屏幕按对方桌面上的真实排布等比摆在画布上；右侧检查器显示选中屏幕的参数与操作。
+struct RemoteDisplaysStage<Controls: View>: View {
+    let entries: [RemoteDisplayStageEntry]
+    @Binding var selection: String?
+    var compact: Bool = false
+    let openWindow: (String) -> Void
+    let openFullScreen: (String) -> Void
+    let statusPrimary: (String) -> Void
+    let statusSecondary: (String) -> Void
+    @ViewBuilder let controls: () -> Controls
+    @Environment(\.colorScheme) private var scheme
+
+    private var topInset: CGFloat { compact ? 46 : 52 }
+    private var bottomInset: CGFloat { compact ? 8 : 40 }
+
+    private var screens: [(entry: RemoteDisplayStageEntry, display: RemoteDisplayInfo)] {
+        entries.compactMap { entry in entry.display.map { (entry, $0) } }
+    }
+
+    private var selectedScreen: (entry: RemoteDisplayStageEntry, display: RemoteDisplayInfo)? {
+        screens.first { $0.entry.id == selection }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ZStack(alignment: .bottomLeading) {
+                ZStack(alignment: .topLeading) {
+                    canvas
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    controls()
+                        .padding(.top, DFSpace.m)
+                        .padding(.horizontal, DFSpace.l)
+                }
+                if !compact, !screens.isEmpty {
+                    Text("点选屏幕查看参数，再点一次直接打开远程桌面")
+                        .font(DFType.tiny)
+                        .foregroundStyle(DFPalette.tertiaryText(scheme))
+                        .padding(.leading, DFSpace.l + 2)
+                        .padding(.bottom, DFSpace.m + 2)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if let selectedScreen {
+                RemoteDisplayInspector(
+                    peerName: selectedScreen.entry.peerName,
+                    display: selectedScreen.display,
+                    isOpen: selectedScreen.entry.isOpen,
+                    compact: compact,
+                    openWindow: { openWindow(selectedScreen.entry.id) },
+                    openFullScreen: { openFullScreen(selectedScreen.entry.id) }
+                )
+                .frame(width: 248)
+                .padding(DFSpace.m)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var canvas: some View {
+        if screens.isEmpty {
+            VStack(spacing: DFSpace.l) {
+                ForEach(entries) { entry in
+                    RemoteDesktopStatusTile(
+                        entry: entry,
+                        compact: compact,
+                        primary: { statusPrimary(entry.id) },
+                        secondary: { statusSecondary(entry.id) }
+                    )
+                }
+            }
+            .padding(.top, topInset)
+            .padding(.bottom, DFSpace.m)
+            .padding(.horizontal, DFSpace.l)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            GeometryReader { geometry in
+                let stageSize = CGSize(
+                    width: max(120, geometry.size.width),
+                    height: max(110, geometry.size.height - topInset - bottomInset)
+                )
+                let items = screens.map { screen in
+                    RemoteDisplayStageItem(
+                        id: screen.entry.id,
+                        groupID: screen.entry.groupID,
+                        width: Double(screen.display.width),
+                        height: Double(screen.display.height),
+                        originX: screen.display.originX,
+                        originY: screen.display.originY
+                    )
+                }
+                let frames = RemoteDisplayStagePlanner.frames(for: items, in: stageSize)
+                let boxWidth = frames.map(\.maxX).max() ?? 0
+                let boxHeight = (frames.map(\.maxY).max() ?? 0) + RemoteDisplayStagePlanner.captionHeight
+                let singleScreen = screens.count == 1
+
+                ZStack(alignment: .topLeading) {
+                    ForEach(Array(zip(screens, frames)), id: \.0.entry.id) { screen, frame in
+                        RemoteDisplayScreen(
+                            peerName: screen.entry.peerName,
+                            display: screen.display,
+                            isOpen: screen.entry.isOpen,
+                            isSelected: selection == screen.entry.id,
+                            size: CGSize(width: frame.width, height: frame.height),
+                            captionWidth: singleScreen ? max(frame.width, 240) : frame.width,
+                            select: { selection = screen.entry.id },
+                            open: { openWindow(screen.entry.id) },
+                            openFullScreen: { openFullScreen(screen.entry.id) }
+                        )
+                        .frame(width: frame.width, alignment: .top)
+                        .offset(x: frame.x, y: frame.y)
+                        .zIndex(selection == screen.entry.id ? 2 : 1)
+                    }
+                }
+                .frame(width: boxWidth, height: boxHeight, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .padding(.top, topInset)
+                .padding(.bottom, bottomInset)
+            }
+        }
+    }
+}
+
+struct RemoteDisplayScreen: View {
+    let peerName: String
+    let display: RemoteDisplayInfo
+    let isOpen: Bool
+    let isSelected: Bool
+    let size: CGSize
+    let captionWidth: CGFloat
+    let select: () -> Void
+    let open: () -> Void
+    let openFullScreen: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var previewImage: NSImage?
+    @State private var hovering = false
+
+    init(
+        peerName: String,
+        display: RemoteDisplayInfo,
+        isOpen: Bool,
+        isSelected: Bool,
+        size: CGSize,
+        captionWidth: CGFloat? = nil,
+        select: @escaping () -> Void,
+        open: @escaping () -> Void,
+        openFullScreen: @escaping () -> Void = {}
+    ) {
+        self.peerName = peerName
+        self.display = display
+        self.isOpen = isOpen
+        self.isSelected = isSelected
+        self.size = size
+        self.captionWidth = captionWidth ?? size.width
+        self.select = select
+        self.open = open
+        self.openFullScreen = openFullScreen
+        _previewImage = State(initialValue: display.previewJPEG.flatMap { NSImage(data: $0) })
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+
+        Button {
+            if isSelected {
+                open()
+            } else {
+                withMotion(DFMotion.snappy) {
+                    select()
+                }
+            }
+        } label: {
+            VStack(spacing: DFSpace.xs + 2) {
+                ZStack {
+                    shape.fill(DFPalette.remoteScreenPlaceholderTop(scheme))
+                    if let previewImage {
+                        Image(nsImage: previewImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: size.width, height: size.height)
+                            .clipped()
+                    } else {
+                        placeholder
+                    }
+                }
+                .frame(width: size.width, height: size.height)
+                .clipShape(shape)
+                .overlay {
+                    shape.strokeBorder(Color.white.opacity(scheme == .dark ? 0.14 : 0.22), lineWidth: DFMetrics.hairline)
+                }
+                .overlay {
+                    shape.strokeBorder(
+                        isSelected
+                            ? DFPalette.glassSelectionBorder(scheme)
+                            : (hovering ? DFPalette.line(scheme) : DFPalette.glassBlockBorder(scheme)),
+                        lineWidth: isSelected ? 2 : 0.75
+                    )
+                }
+                .overlay {
+                    if isSelected {
+                        shape.strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
+                            .padding(-6)
+                    }
+                }
+                .shadow(
+                    color: isSelected
+                        ? DFPalette.glassSelectionShadow(scheme)
+                        : Color.black.opacity(scheme == .dark ? 0.34 : 0.14),
+                    radius: isSelected ? 12 : (hovering ? 12 : 9),
+                    y: isSelected ? 5 : 4
+                )
+
+                VStack(spacing: 1) {
+                    HStack(spacing: DFSpace.xs) {
+                        Text(display.name)
+                            .font(DFType.detail.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if display.isVirtual {
+                            DFBadge(text: "虚拟屏", tone: .accent)
+                                .fixedSize()
+                        } else if display.isMain {
+                            DFBadge(text: "主屏", tone: .accent)
+                                .fixedSize()
+                        }
+                        if isOpen {
+                            DFBadge(text: "已打开", tone: .success)
+                                .fixedSize()
+                        }
+                    }
+                    Text(subtitle)
+                        .font(DFType.tiny)
+                        .monospacedDigit()
+                        .foregroundStyle(DFPalette.tertiaryText(scheme))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(width: captionWidth, alignment: .center)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .contextMenu {
+            Button(isOpen ? "切到远程桌面窗口" : "打开远程桌面", action: open)
+            Button("全屏打开", action: openFullScreen)
+        }
+        .accessibilityLabel("\(peerName) \(display.name)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onChange(of: display.previewJPEG) { _, newData in
+            previewImage = newData.flatMap { NSImage(data: $0) }
+        }
+    }
+
+    private var placeholder: some View {
+        ZStack {
+            LinearGradient(
+                stops: [
+                    .init(color: DFPalette.remoteScreenPlaceholderTop(scheme), location: 0),
+                    .init(color: DFPalette.remoteScreenPlaceholderMid(scheme), location: 0.55),
+                    .init(color: DFPalette.remoteScreenPlaceholderBottom(scheme), location: 1),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            // 顶部极淡菜单栏轮廓，无实时截图时依然清晰传达“显示器桌面”视觉语境。
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(Color.white.opacity(0.09))
+                    .frame(height: max(5, min(10, size.height * 0.06)))
+                Spacer(minLength: 0)
+            }
+            VStack(spacing: DFSpace.xs + 2) {
+                Image(systemName: "display")
+                    .font(DFType.icon(size.height >= 120 ? .large : .medium, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.86))
+                Text("\(display.pixelWidth.formatted()) × \(display.pixelHeight.formatted())")
+                    .font(DFType.caption.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white.opacity(0.88))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, DFSpace.s)
+        }
+    }
+
+    private var subtitle: String {
+        let scaleText = display.scaleFactor > 1.05 ? String(format: "Retina %.0f×", display.scaleFactor) : "1×"
+        return "\(display.pixelWidth.formatted()) × \(display.pixelHeight.formatted()) · \(scaleText) · \(Int(display.refreshHz.rounded())) Hz"
+    }
+}
+
+struct RemoteDisplayInspector: View {
+    let peerName: String
+    let display: RemoteDisplayInfo
+    let isOpen: Bool
+    var compact: Bool = false
+    let openWindow: () -> Void
+    let openFullScreen: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if compact {
+                HStack(spacing: DFSpace.s + 2) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                            .fill(DFPalette.accentSoft)
+                        Image(systemName: "display")
+                            .font(DFType.icon(.medium, weight: .medium))
+                            .foregroundStyle(DFPalette.accent)
+                    }
+                    .frame(width: 38, height: 38)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(display.name)
+                            .font(DFType.title)
+                            .lineLimit(1)
+                        Text(subtitle)
+                            .font(DFType.caption)
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                            .lineLimit(1)
+                    }
+                }
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                        .fill(DFPalette.accentSoft)
+                    Image(systemName: "display")
+                        .font(DFType.icon(.large, weight: .medium))
+                        .foregroundStyle(DFPalette.accent)
+                }
+                .frame(width: 44, height: 44)
+
+                Text(display.name)
+                    .font(DFType.title)
+                    .lineLimit(2)
+                    .padding(.top, DFSpace.s + 2)
+                Text(subtitle)
+                    .font(DFType.caption)
+                    .foregroundStyle(DFPalette.secondaryText(scheme))
+                    .padding(.top, 2)
+            }
+
+            DFGlassDivider()
+                .padding(.vertical, compact ? DFSpace.s + 2 : DFSpace.m)
+
+            if compact {
+                row("分辨率", "\(display.pixelWidth.formatted()) × \(display.pixelHeight.formatted()) px", height: 22)
+                row("缩放 · 刷新", "\(scaleLabel) · \(Int(display.refreshHz.rounded())) Hz", height: 22)
+                row("类型", display.isVirtual ? "虚拟显示器" : "物理显示器", height: 22)
+            } else {
+                row("分辨率", "\(display.pixelWidth.formatted()) × \(display.pixelHeight.formatted()) px", height: 26)
+                row("缩放", scaleLabel, height: 26)
+                row("刷新率", "\(Int(display.refreshHz.rounded())) Hz", height: 26)
+                row("类型", display.isVirtual ? "虚拟显示器" : "物理显示器", height: 26)
+            }
+
+            Spacer(minLength: DFSpace.s)
+
+            VStack(spacing: DFSpace.s + 2) {
+                Button(action: openWindow) {
+                    Text(isOpen ? "切到窗口" : "打开远程桌面")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.df(.primary))
+
+                Button(action: openFullScreen) {
+                    Text("全屏打开")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.dfGlassSecondary)
+            }
+        }
+        .padding(compact ? DFSpace.m + 2 : DFSpace.l)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .dfCard(radius: DFRadius.panel)
+    }
+
+    private var scaleLabel: String {
+        display.scaleFactor > 1.05 ? String(format: "Retina %.0f×", display.scaleFactor) : "1×"
+    }
+
+    private var subtitle: String {
+        var parts = [peerName]
+        if display.isVirtual {
+            parts.append("虚拟屏")
+        } else if display.isMain {
+            parts.append("主屏")
+        }
+        if isOpen {
+            parts.append("已打开")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func row(_ label: String, _ value: String, height: CGFloat) -> some View {
+        HStack(spacing: DFSpace.s) {
+            Text(label)
+                .font(DFType.detail)
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+            Spacer(minLength: DFSpace.s)
+            Text(value)
+                .font(DFType.detail)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        .frame(minHeight: height)
+    }
+}
+
+struct RemoteDesktopStatusTile: View {
+    let entry: RemoteDisplayStageEntry
+    var compact: Bool = false
+    let primary: () -> Void
+    let secondary: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+        if compact {
+            HStack(spacing: DFSpace.l) {
+                ZStack {
+                    shape.fill(DFPalette.glassStagePillFill(scheme))
+                    shape.strokeBorder(DFPalette.glassBlockBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    if case .loading = entry.kind {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "display")
+                            .font(DFType.icon(.hero, weight: .medium))
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                    }
+                }
+                .frame(width: 156, height: 96)
+
+                VStack(alignment: .leading, spacing: DFSpace.xs + 2) {
+                    Text(entry.statusTitle ?? "")
+                        .font(DFType.title)
+                    Text(entry.statusDetail ?? "")
+                        .font(DFType.detail)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 380, alignment: .leading)
+
+                    if entry.primaryLabel != nil || entry.secondaryLabel != nil {
+                        HStack(spacing: DFSpace.s) {
+                            if let label = entry.primaryLabel {
+                                Button(label, action: primary)
+                                    .buttonStyle(.df(.primary, compact: true))
+                            }
+                            if let label = entry.secondaryLabel {
+                                Button(label, action: secondary)
+                                    .buttonStyle(.dfGlassSecondary(compact: true))
+                            }
+                        }
+                        .padding(.top, DFSpace.xs)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+        } else {
+            VStack(spacing: DFSpace.m) {
+                ZStack {
+                    shape.fill(DFPalette.glassStagePillFill(scheme))
+                    shape.strokeBorder(DFPalette.glassBlockBorder(scheme), style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                    VStack(spacing: DFSpace.s) {
+                        if case .loading = entry.kind {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "display")
+                                .font(DFType.icon(.large, weight: .medium))
+                                .foregroundStyle(DFPalette.secondaryText(scheme))
+                        }
+                        Text(entry.statusTitle ?? "")
+                            .font(DFType.detail.weight(.medium))
+                    }
+                }
+                .frame(width: 320, height: 180)
+
+                VStack(spacing: 2) {
+                    HStack(spacing: DFSpace.xs + 2) {
+                        Circle()
+                            .fill(DFPalette.success)
+                            .frame(width: 7, height: 7)
+                        Text(entry.peerName)
+                            .font(DFType.bodyMedium)
+                            .lineLimit(1)
+                    }
+                    Text(entry.statusDetail ?? "")
+                        .font(DFType.caption)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 360)
+                }
+
+                if entry.primaryLabel != nil || entry.secondaryLabel != nil {
+                    HStack(spacing: DFSpace.s) {
+                        if let label = entry.primaryLabel {
+                            Button(label, action: primary)
+                                .buttonStyle(.df(.primary, compact: true))
+                        }
+                        if let label = entry.secondaryLabel {
+                            Button(label, action: secondary)
+                                .buttonStyle(.df(.secondary, compact: true))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 远程应用区：运行中窗口卡片 + 已安装应用图标网格
+
+struct RemoteApplicationsCatalog: View {
+    let peerName: String
+    let running: [RemoteAppInfo]
+    let installed: [RemoteAppInfo]
+    /// 未筛选前的应用总数，用来区分「还没有应用」和「筛选后没有结果」。
+    let totalCount: Int
+    var runningCount: Int = 0
+    let isLoading: Bool
+    var notice: String? = nil
+    /// 嵌入融合页外层 ScrollView 时关闭内层嵌套滚动，避免滚动冲突。
+    var embedded: Bool = false
+    @Binding var query: String
+    @Binding var category: RemoteAppCategoryFilter
+    let counts: [RemoteAppCategoryFilter: Int]
+    let refresh: () -> Void
+    let isOpen: (RemoteAppInfo) -> Bool
+    let open: (RemoteAppInfo) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            topBand
+            if let notice, totalCount > 0 {
+                RemoteNoticeBannerView(text: notice, retry: refresh)
+                    .padding(.horizontal, DFSpace.l)
+                    .padding(.bottom, DFSpace.s)
+            }
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var topBand: some View {
+        HStack(spacing: DFSpace.s + 2) {
+            if embedded {
+                HStack(spacing: 5) {
+                    DFIcon(.grid, size: 12.5)
+                        .foregroundStyle(DFPalette.accent)
+                    Text("远程应用")
+                        .font(DFType.caption.weight(.semibold))
+                    if totalCount > 0 {
+                        Text("·")
+                            .font(DFType.caption)
+                            .foregroundStyle(DFPalette.tertiaryText(scheme))
+                        Text("\(runningCount > 0 ? runningCount : totalCount)")
+                            .font(DFType.caption.weight(.semibold))
+                            .monospacedDigit()
+                        Text(runningCount > 0 ? "运行中" : "个应用")
+                            .font(DFType.caption)
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                    }
+                }
+                .padding(.horizontal, 11)
+                .frame(height: 28)
+                .background(DFPalette.glassStageTrackFill(scheme), in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .fixedSize()
+            }
+
+            DFGlassSearchField(placeholder: embedded ? "搜索应用…" : "搜索远程应用…", text: $query, shortcut: nil, height: 30)
+                .frame(width: embedded ? 164 : 216)
+
+            ScrollView(.horizontal) {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    DFGlassCapsuleTrack(padding: 3, luminous: true) {
+                        HStack(spacing: 2) {
+                            ForEach(RemoteAppCategoryFilter.allCases) { item in
+                                categoryChip(item, count: counts[item] ?? 0)
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollIndicators(.never)
+
+            if !embedded {
+                Button(action: refresh) {
+                    if isLoading {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        DFIcon(.refreshCw, size: 13.5)
+                    }
+                }
+                .buttonStyle(.dfGlassIcon(size: 30))
+                .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
+                .overlay {
+                    Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .disabled(isLoading)
+                .accessibilityLabel("刷新应用")
+            }
+        }
+        .padding(.horizontal, DFSpace.l)
+        .padding(.top, DFSpace.m + 2)
+        .padding(.bottom, DFSpace.s)
+    }
+
+    private func categoryChip(_ item: RemoteAppCategoryFilter, count: Int) -> some View {
+        let selected = category == item
+        return Button {
+            withMotion(DFMotion.snappy) {
+                category = item
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(item.rawValue)
+                    .font(selected ? DFType.caption.weight(.semibold) : DFType.caption)
+                Text("\(count)")
+                    .font(DFType.tiny.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? DFPalette.accent : DFPalette.tertiaryText(scheme))
+            }
+            .foregroundStyle(selected ? Color.primary : DFPalette.secondaryText(scheme))
+            .padding(.horizontal, DFSpace.s + 1)
+            .frame(height: 24)
+            .background {
+                if selected {
+                    Capsule()
+                        .fill(DFPalette.glassActivePill(scheme))
+                        .overlay {
+                            Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                        }
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if isLoading && totalCount == 0 {
+            VStack(spacing: DFSpace.s) {
+                ProgressView()
+                Text("正在读取「\(peerName)」的应用列表…")
+                    .font(DFType.detail)
+                    .foregroundStyle(DFPalette.secondaryText(scheme))
+            }
+            .frame(maxWidth: .infinity, minHeight: embedded ? 220 : nil, maxHeight: embedded ? nil : .infinity)
+        } else if totalCount == 0 {
+            ContentUnavailableView {
+                Label("暂无可打开的远程应用", systemImage: "macwindow.on.rectangle")
+            } description: {
+                Text(notice ?? "点击右上角刷新，读取对端 Mac 上运行中和已安装的桌面应用。")
+            } actions: {
+                Button("刷新应用", action: refresh)
+                    .buttonStyle(.df(.primary))
+            }
+            .frame(maxWidth: .infinity, minHeight: embedded ? 220 : nil, maxHeight: embedded ? nil : .infinity)
+        } else if running.isEmpty && installed.isEmpty {
+            ContentUnavailableView.search(text: query)
+                .frame(maxWidth: .infinity, minHeight: embedded ? 220 : nil, maxHeight: embedded ? nil : .infinity)
+        } else if embedded {
+            appsGridBody
+        } else {
+            ScrollView {
+                appsGridBody
+            }
+            .scrollIndicators(.never)
+        }
+    }
+
+    private var appsGridBody: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !running.isEmpty {
+                sectionLabel("正在运行", count: running.count)
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 156, maximum: 250), spacing: DFSpace.m)],
+                    spacing: DFSpace.m
+                ) {
+                    ForEach(running) { app in
+                        RemoteRunningAppCard(app: app, isOpen: isOpen(app)) { open(app) }
+                    }
+                }
+            }
+            if !installed.isEmpty {
+                sectionLabel("已安装应用", count: installed.count)
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 92, maximum: 122), spacing: DFSpace.xxs)],
+                    spacing: DFSpace.xs
+                ) {
+                    ForEach(installed) { app in
+                        RemoteAppTile(app: app, isOpen: isOpen(app)) { open(app) }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, DFSpace.l)
+        .padding(.bottom, DFSpace.l)
+    }
+
+    private func sectionLabel(_ title: String, count: Int) -> some View {
+        HStack(spacing: DFSpace.xs + 2) {
+            Text(title)
+                .font(DFType.section)
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+            Text("\(count)")
+                .font(DFType.tiny.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(DFPalette.tertiaryText(scheme))
+        }
+        .frame(height: 24)
+        .padding(.top, DFSpace.s)
+        .padding(.bottom, DFSpace.s)
+        .padding(.leading, 2)
+    }
+}
+
+/// 运行中的应用：带标题栏的小窗口，已在本机打开的加选中光圈。
+struct RemoteRunningAppCard: View {
+    let app: RemoteAppInfo
+    let isOpen: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var iconImage: NSImage?
+
+    init(app: RemoteAppInfo, isOpen: Bool, action: @escaping () -> Void) {
+        self.app = app
+        self.isOpen = isOpen
+        self.action = action
+        _iconImage = State(initialValue: app.iconPNG.flatMap { NSImage(data: $0) })
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+
+        Button(action: action) {
+            VStack(spacing: 0) {
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Circle()
+                            .fill(DFPalette.tertiaryText(scheme).opacity(0.38))
+                            .frame(width: 7, height: 7)
+                    }
+                    Spacer(minLength: 0)
+                    DFGlassMicroBadge(isOpen ? "已打开" : "运行中", tint: isOpen ? DFPalette.systemAccent : DFPalette.success)
+                }
+                .padding(.horizontal, DFSpace.s + 2)
+                .frame(height: 24)
+                .overlay(alignment: .bottom) {
+                    DFGlassDivider()
+                }
+
+                VStack(spacing: 7) {
+                    if let iconImage {
+                        Image(nsImage: iconImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: 50, height: 50)
+                    } else {
+                        Image(systemName: "app.fill")
+                            .resizable()
+                            .scaledToFit()
+                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                            .padding(DFSpace.xs)
+                            .frame(width: 50, height: 50)
+                    }
+                    Text(app.name)
+                        .font(DFType.detail.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(height: 112)
+            .background(shape.fill(DFPalette.glassStagePillFill(scheme)))
+            .overlay {
+                if isOpen {
+                    shape.strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
+                        .padding(-6)
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    isOpen ? DFPalette.glassSelectionBorder(scheme) : DFPalette.glassBlockBorder(scheme),
+                    lineWidth: isOpen ? 1.75 : 0.75
+                )
+            }
+            .shadow(
+                color: isOpen ? DFPalette.glassSelectionShadow(scheme) : DFPalette.glassAmbientShadow(scheme),
+                radius: isOpen ? 10 : 5,
+                y: isOpen ? 3 : 2
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.dfPressScale)
+        .onChange(of: app.iconPNG) { _, newData in
+            iconImage = newData.flatMap { NSImage(data: $0) }
+        }
+    }
+}
+
+struct RemoteAppTile: View {
+    let app: RemoteAppInfo
+    let isOpen: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+    @State private var iconImage: NSImage?
+
+    init(app: RemoteAppInfo, isOpen: Bool, action: @escaping () -> Void) {
+        self.app = app
+        self.isOpen = isOpen
+        self.action = action
+        _iconImage = State(initialValue: app.iconPNG.flatMap { NSImage(data: $0) })
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+
+        Button(action: action) {
+            VStack(spacing: 6) {
+                if let iconImage {
+                    Image(nsImage: iconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 46, height: 46)
+                } else {
+                    Image(systemName: "app.fill")
+                        .resizable()
+                        .scaledToFit()
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .padding(DFSpace.xs)
+                        .frame(width: 46, height: 46)
+                }
+                Text(app.name)
+                    .font(DFType.caption)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, DFSpace.xs)
+            .frame(maxWidth: .infinity)
+            .frame(height: 78)
+            .background(
+                isOpen
+                    ? DFPalette.glassSelectionWash(scheme)
+                    : (hovering ? DFPalette.glassSidebarHover(scheme) : Color.clear),
+                in: shape
+            )
+            .overlay {
+                if isOpen {
+                    shape.strokeBorder(DFPalette.glassSelectionBorder(scheme), lineWidth: 1.25)
+                }
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.dfPressScale)
+        .onHover { hovering = $0 }
+        .onChange(of: app.iconPNG) { _, newData in
+            iconImage = newData.flatMap { NSImage(data: $0) }
+        }
+    }
+}
+
+// MARK: - Shared Host Sharing Controls & Notice Banner
+
+private struct RemoteHostSharingControls: View {
+    @ObservedObject var link: RemoteComputerSession
+
+    var body: some View {
+        HStack(spacing: DFSpace.s) {
+            if link.sharing {
+                Button {
+                    link.stopSharing()
+                } label: {
+                    Label("停止向对方共享（\(link.sharingCount)）", systemImage: "stop.circle")
+                }
+                .buttonStyle(.df(.destructive, compact: true))
+            }
+            if link.sharingPaused {
+                Button {
+                    link.allowSharing()
+                } label: {
+                    Label("恢复允许对方连接", systemImage: "play.circle")
+                }
+                .buttonStyle(.df(.primary, compact: true))
+            }
+        }
+    }
+}
+
+private struct RemoteNoticeBannerView: View {
+    let text: String
+    let retry: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: DFSpace.s) {
+            Image(systemName: "info.circle")
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+            Text(text)
+                .font(DFType.detail)
+                .foregroundStyle(DFPalette.secondaryText(scheme))
+                .textSelection(.enabled)
+            Spacer(minLength: DFSpace.s)
+            Button("重试", action: retry)
+                .buttonStyle(.df(.secondary, compact: true))
+        }
+        .padding(.horizontal, DFSpace.m)
+        .padding(.vertical, DFSpace.s)
+        .dfControlSurface()
+    }
+}

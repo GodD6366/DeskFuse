@@ -64,6 +64,15 @@ struct MainReconnectPolicyTests {
         #expect(!MainReconnectPolicy.shouldFallbackToEphemeralPort(accepting: true, bindHostPresent: false, attempts: 4, lastReason: "transport:heartbeatTimeout"))
     }
 
+    @Test func automaticRetriesPauseAfterTenMinutesOfFailure() {
+        let start: UInt64 = 1_000_000
+        #expect(!MainReconnectPolicy.shouldPause(failingSince: start, now: start))
+        #expect(!MainReconnectPolicy.shouldPause(failingSince: start, now: start + 599_999))
+        #expect(MainReconnectPolicy.shouldPause(failingSince: start, now: start + 600_000))
+        // A clock that appears to run backwards never pauses.
+        #expect(!MainReconnectPolicy.shouldPause(failingSince: start, now: start - 1))
+    }
+
     @Test func exponentialBackoffIsBoundedAndSupportsImmediateRetry() {
         #expect(MainReconnectPolicy.delaySeconds(forAttempt: 1, immediate: true) == 0)
         #expect(MainReconnectPolicy.delaySeconds(forAttempt: 1, immediate: false) == 1)

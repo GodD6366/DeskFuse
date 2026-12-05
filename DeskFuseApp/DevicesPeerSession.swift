@@ -176,6 +176,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var reconnectPlan: ReconnectPlan?
     private var reconnectArmed = false
     private var reconnectAttempts = 0
+    /// Start of the current run of failed automatic reconnects.
+    private var reconnectFailingSince: UInt64?
     private var reconnectGeneration = 0
     private var reconnectTask: Task<Void, Never>?
     private var reconnectCleanup: Task<Void, Never>?
@@ -201,6 +203,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var mainReadyAt: UInt64?
     private var mainPreparing: Task<NativeMainNode, any Error>?
     private var main: NativeMainNode?
+    @Published private(set) var remoteComputer: RemoteComputerSession?
     private var mainGeneration = 0
     private var stopping = false
     private func notifyCoordinator() {
@@ -287,7 +290,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
         guard !busy, !stopping, !hasMainAttempt else { return }
         if !isRecovery {
-            cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect
+            cancelReconnect(); reconnectAttempts = 0; reconnectFailingSince = nil; reconnectArmed = automaticReconnect
             recoveryMessage = nil
         }
         busy = true; mainError = nil
@@ -356,6 +359,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             capabilities.insert(.audio)
             capabilities.insert([.updates, .updateVersion, .updatePull])
             capabilities.insert(.routeProbe)
+            if runtime != nil { capabilities.insert(.remoteView) }
             let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let preparation = Task {
                 try await NativeMainNode.open(
@@ -403,6 +407,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     Task { await self.updateClipboardFileAvailability() }
                     self.persistConnection()
                     self.mainReadyAt = NativePairingClock.milliseconds
+                    self.reconnectFailingSince = nil
                     if isRecovery {
                         self.recoveryMessage = "连接已恢复。剪贴板按原设置同步，文件可从保存进度继续。"
                     }
@@ -422,6 +427,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.coordinator?.sessionDidActivate(self)
                     self.coordinator?.remoteTopologyChanged(self)
                     self.attachRouteProbing(to: opened)
+                    if opened.supportsRemoteView {
+                        self.remoteComputer = RemoteComputerSession(peerID: self.peer.deviceID, peerName: self.peer.name, main: opened)
+                        do { try opened.prepareView() } catch { self.remoteComputer?.disconnect(); self.remoteComputer = nil }
+                    }
                     self.confirmAutoUpgradeLanding()
                     self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
                 }
@@ -541,7 +550,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func reconnect() async {
         guard canReconnect, let plan = reconnectPlan else { return }
-        cancelReconnect(); reconnectAttempts = 0; reconnectArmed = automaticReconnect
+        cancelReconnect(); reconnectAttempts = 0; reconnectFailingSince = nil; reconnectArmed = automaticReconnect
         let mainBeforeAttempt = main
         await begin(
             accepting: plan.accepting,
@@ -588,6 +597,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func resumeReconnectIfArmed() {
         guard automaticReconnect, reconnectArmed, reconnectPlan != nil, !hasMainAttempt,
               coordinator?.connectionBlocksAreEmpty == true else { return }
+        restartReconnectWindow()
         scheduleReconnect(reason: "transport:environment-resumed")
     }
 
@@ -600,6 +610,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private func stateChanged() {
         notifyCoordinator()
         coordinator?.clipboardSyncStateChanged()
+        coordinator?.syncLanBeaconAdvertisements()
     }
 
     func retire(reason: String = "local-unpaired") async {
@@ -780,9 +791,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             guard !Task.isCancelled, self.mainActive else { return }
             self.probedRoutes = results.sorted {
-                ($0.reachable ? 0 : 1, $0.rttMilliseconds ?? UInt64.max, $0.rank, $0.interfaceName)
-                < ($1.reachable ? 0 : 1, $1.rttMilliseconds ?? UInt64.max, $1.rank, $1.interfaceName)
+                ($0.reachable ? 0 : 1, $0.rank, $0.rttMilliseconds ?? UInt64.max, $0.interfaceName)
+                < ($1.reachable ? 0 : 1, $1.rank, $1.rttMilliseconds ?? UInt64.max, $1.interfaceName)
             }
+            DFLog.info("peer", "\(self.logTag) route probe active=\(self.activeInterfaceNames.first ?? "none") "
+                + self.probedRoutes.map { "\($0.interfaceName)=\($0.rttMilliseconds.map { "\($0)ms" } ?? "unreachable")" }.joined(separator: " "))
             if autoUpgrade {
                 self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
             }
@@ -806,6 +819,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     attemptedTokens: suppressedAutoUpgradeTokens
                 )?.interfaceName
             }
+            // A live session is only torn down for a route the probe proved reachable;
+            // rank alone dropped healthy sessions for routes that then failed to dial.
+            guard !mainActive else { return nil }
             return MainRouteUpgradePolicy.preferredUpgradeCandidate(
                 activeInterfaceName: activeName,
                 selectedInterfaceName: coordinator?.selectedNetworkInterface ?? "",
@@ -843,7 +859,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                    ) {
                     return (lowest.interfaceName, lowest.interfaceIndex, lowest.kind)
                 }
-                if !hasProbed,
+                if !hasProbed, !self.mainActive,
                    let fallback = MainRouteUpgradePolicy.preferredUpgradeCandidate(
                        activeInterfaceName: latestActive,
                        selectedInterfaceName: coordinator.selectedNetworkInterface,
@@ -908,13 +924,28 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard !busy, !hasMainAttempt else { return }
         guard reconnectTask != nil else { resumeReconnectIfArmed(); return }
         cancelReconnect()
+        restartReconnectWindow()
         scheduleReconnect(reason: "transport:network-changed", immediate: true)
+    }
+
+    private func restartReconnectWindow() {
+        if reconnectFailingSince != nil { reconnectAttempts = 0 }
+        reconnectFailingSince = nil
     }
 
     private func scheduleReconnect(reason: String, immediate: Bool = false) {
         guard coordinator?.connectionBlocksAreEmpty == true, automaticReconnect, reconnectArmed, !stopping,
               reconnectTask == nil, let plan = reconnectPlan,
               MainReconnectPolicy.shouldReconnect(forReason: reason) else { return }
+        let now = NativePairingClock.milliseconds
+        let failingSince = reconnectFailingSince ?? now
+        reconnectFailingSince = failingSince
+        if MainReconnectPolicy.shouldPause(failingSince: failingSince, now: now) {
+            reconnecting = false
+            recoveryMessage = "10 分钟内都没连上对方，已暂停自动重连。网络变化后会自动再试，也可以手动重新连接。"
+            DFLog.warning("peer", "\(logTag) reconnect paused after \((now - failingSince) / 1000)s attempts=\(reconnectAttempts) reason=\(reason)")
+            return
+        }
         reconnectAttempts += 1; reconnecting = true
         if reconnectAttempts > 3 { recoveryMessage = "暂时连不上对方，会在网络恢复或每 30 秒自动再试。" }
         reconnectGeneration += 1
@@ -2293,6 +2324,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopBusinessOwners() {
+        RemoteWindowManager.shared.closeWindows(for: id)
+        remoteComputer?.disconnect(); remoteComputer = nil
         routeReevaluationTask?.cancel(); routeReevaluationTask = nil
         routeProbeTask?.cancel(); routeProbeTask = nil
         routeProbeServer?.stop(); routeProbeServer = nil

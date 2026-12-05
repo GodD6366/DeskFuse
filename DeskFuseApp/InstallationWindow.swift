@@ -102,7 +102,7 @@ final class InstallationModel {
                     self.phase = .installed
                 } else {
                     self.phase = .installed
-                    NSApp.terminate(nil)
+                    MainRunLoopTerminationScheduler.scheduleDefaultTerminate()
                 }
             }
         }

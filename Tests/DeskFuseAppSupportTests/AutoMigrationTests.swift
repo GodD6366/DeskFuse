@@ -349,6 +349,35 @@ struct AutoMigrationTests {
         #expect(try NativeRuntimeLocationStore.importedHistoryUsage(target: prepared.target).entries == prepared.importedEntries)
     }
 
+    @Test func legacyCompletedSelectionSurvivesPostMigrationHistoryGrowthBeyondDefaultEntryLimit() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (base, _, _, prepared) = try await prepareWithHistoryOverDefaultQuota(at: root)
+
+        let preferencesStore = NativePreferencesStore(directory: prepared.target.appendingPathComponent("Settings"))
+        try await preferencesStore.save(NativePreferences())
+        await preferencesStore.close()
+
+        // Simulate a legacy (activeKind == nil) completed migration whose original importedEntries (4752)
+        // fit within preferences.historyEntries (5000), while live history.sqlite later grew past 5000 rows
+        // (e.g. due to pinned/favorite items). Startup must NOT reject the adopted v2 directory.
+        let targetID = prepared.target.lastPathComponent
+        let selectorDir = base.appendingPathComponent("RuntimeSelection", isDirectory: true)
+        try FileManager.default.createDirectory(at: selectorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try NativeAutoMigrationStore.saveRecord(
+            NativeAutoMigrationRecord(status: .completed, targetID: targetID, importedEntries: 4752),
+            base: base
+        )
+        let legacySelector = Data(#"{"schema":1,"active":"\#(targetID)"}"#.utf8)
+        let selectorURL = selectorDir.appendingPathComponent("active.json")
+        try legacySelector.write(to: selectorURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: selectorURL.path)
+
+        let loaded = try NativeRuntimeLocationStore.loadRuntime(base: base)
+        #expect(!loaded.rejectedSelection)
+        #expect(loaded.directory.standardizedFileURL == prepared.target.standardizedFileURL)
+    }
+
     private enum InterruptedAdoption: Error { case stopped }
 
     private func prepareWithHistoryOverDefaultQuota(at root: URL) async throws -> (URL, URL, String, NativeAutoMigrationPrepared) {

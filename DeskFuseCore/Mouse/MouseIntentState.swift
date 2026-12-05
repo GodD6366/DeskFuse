@@ -7,6 +7,22 @@ public struct MouseIntentState: Sendable {
     private var presses: [Key: MouseIntentEvent] = [:]
     public var isEmpty: Bool { presses.isEmpty }
     public init() {}
+    public func captured(_ input: SemanticInput, profile: MouseProfile?, bypassPrimary: Bool = false) throws -> SemanticInput {
+        switch input {
+        case let .press(.button(button)):
+            guard !(button == 0 && bypassPrimary), let profile, profile.mapsStandardButton(button),
+                  let control = StandardMouseControl.id(forButton: button) else { return input }
+            return .mouseIntent(try MouseIntentEvent(profileID: profile.id, profileVersion: profile.version,
+                                                      controlID: control, phase: .down))
+        case let .release(.button(button)):
+            guard let control = StandardMouseControl.id(forButton: button),
+                  let down = presses.values.first(where: { $0.controlID == control }) else { return input }
+            return .mouseIntent(try MouseIntentEvent(profileID: down.profileID, profileVersion: down.profileVersion,
+                                                      controlID: control, phase: .up))
+        default: return input
+        }
+    }
+
     public mutating func apply(_ event: MouseIntentEvent) throws {
         try event.validate()
         let key = Key(profile: event.profileID, control: event.controlID)

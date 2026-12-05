@@ -465,7 +465,7 @@ struct NativeDiscoveryTests {
     }
 
     @Test
-    func lowestLatencyPolicyPrefersFastestReachableRouteWithHysteresis() {
+    func autoRoutePolicyPrefersMediumThenLatencyWithHysteresis() {
         let bridge = NativeNetworkInterface(name: "bridge0", index: 17, kind: "雷电", rank: 0)
         let wired = NativeNetworkInterface(name: "en0", index: 7, kind: "有线", rank: 1)
         let wifi = NativeNetworkInterface(name: "en1", index: 16, kind: "Wi-Fi", rank: 2)
@@ -490,7 +490,7 @@ struct NativeDiscoveryTests {
         )
         #expect(pickBridge?.interfaceName == "bridge0")
 
-        // 2. bridge0 unreachable, en0 at 73 ms, en1 at 4 ms -> chooses en1 (4 ms)
+        // 2. bridge0 unreachable, en0 at 73 ms, en1 at 4 ms -> stays on wired en0 (medium first)
         let bridgeUnreachable = [
             PeerRouteProbeResult(interfaceName: "bridge0", interfaceIndex: 17, kind: "雷电", rank: 0, localAddress: "10.10.10.4", remoteAddress: "10.10.10.1", rttMilliseconds: nil, reachable: false),
             PeerRouteProbeResult(interfaceName: "en0", interfaceIndex: 7, kind: "有线", rank: 1, localAddress: "10.0.0.44", remoteAddress: "10.0.0.144", rttMilliseconds: 73, reachable: true),
@@ -507,7 +507,40 @@ struct NativeDiscoveryTests {
             availableInterfaces: interfaces,
             attemptedTokens: []
         )
-        #expect(pickWifi?.interfaceName == "en1")
+        #expect(pickWifi == nil)
+
+        // 2b. On Thunderbolt 30 ms while wired 3 ms / Wi-Fi 2 ms -> stays on bridge0:
+        // a faster lower medium never pulls a reachable Thunderbolt session down.
+        let onBridge = [
+            PeerRouteProbeResult(interfaceName: "bridge0", interfaceIndex: 17, kind: "雷电", rank: 0, localAddress: "10.10.10.4", remoteAddress: "10.10.10.1", rttMilliseconds: 30, reachable: true),
+            PeerRouteProbeResult(interfaceName: "en0", interfaceIndex: 7, kind: "有线", rank: 1, localAddress: "10.0.0.44", remoteAddress: "10.0.0.144", rttMilliseconds: 3, reachable: true),
+            PeerRouteProbeResult(interfaceName: "en1", interfaceIndex: 16, kind: "Wi-Fi", rank: 2, localAddress: "10.0.0.244", remoteAddress: "10.0.0.144", rttMilliseconds: 2, reachable: true),
+        ]
+        #expect(MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+            activeInterfaceName: "bridge0", activeRTTMilliseconds: 30, selectedInterfaceName: "",
+            canSwitchRoute: true, isManualEndpoint: false, isBusyOrStreaming: false,
+            probedRoutes: onBridge, availableInterfaces: interfaces, attemptedTokens: []
+        ) == nil)
+
+        // 2c. Wi-Fi active but slower Thunderbolt reachable -> upgrades to bridge0 anyway.
+        #expect(MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+            activeInterfaceName: "en1", activeRTTMilliseconds: 2, selectedInterfaceName: "",
+            canSwitchRoute: true, isManualEndpoint: false, isBusyOrStreaming: false,
+            probedRoutes: onBridge, availableInterfaces: interfaces, attemptedTokens: []
+        )?.interfaceName == "bridge0")
+
+        // 2d. Same medium: a clearly faster sibling still wins on latency.
+        let wiredA = NativeNetworkInterface(name: "en0", index: 7, kind: "有线", rank: 1)
+        let wiredB = NativeNetworkInterface(name: "en5", index: 9, kind: "有线", rank: 1)
+        let sameMedium = [
+            PeerRouteProbeResult(interfaceName: "en0", interfaceIndex: 7, kind: "有线", rank: 1, localAddress: "10.0.0.44", remoteAddress: "10.0.0.144", rttMilliseconds: 40, reachable: true),
+            PeerRouteProbeResult(interfaceName: "en5", interfaceIndex: 9, kind: "有线", rank: 1, localAddress: "10.0.1.44", remoteAddress: "10.0.1.144", rttMilliseconds: 3, reachable: true),
+        ]
+        #expect(MainRouteUpgradePolicy.preferredLowestLatencyCandidate(
+            activeInterfaceName: "en0", activeRTTMilliseconds: 40, selectedInterfaceName: "",
+            canSwitchRoute: true, isManualEndpoint: false, isBusyOrStreaming: false,
+            probedRoutes: sameMedium, availableInterfaces: [wiredA, wiredB], attemptedTokens: []
+        )?.interfaceName == "en5")
 
         // 3. Hysteresis: en0 at 3 ms vs en1 at 2 ms (1ms jitter, worse rank) -> stays on en0
         let jitterOnly = [
@@ -638,5 +671,265 @@ struct NativeDiscoveryTests {
 
         dialer.close(reason: "test-done")
         acceptor.close(reason: "test-done")
+    }
+
+    @Test
+    func lanDiscoveryPacketRoundTripsAndRejectsMalformedPayloads() throws {
+        let sender = try Self.randomDeviceID()
+        let peer = try Self.randomDeviceID()
+
+        let query = LanDiscoveryPacket.query(sender: sender, nonce: 0x0123_4567_89AB_CDEF)
+        #expect(try LanDiscoveryPacket.decode(query.encoded()) == query)
+
+        let presence = LanDiscoveryPacket.announce(sender: sender, purpose: .presence, tcpPort: 0, intendedPeer: nil, name: "moninla的MacBook Air (2)")
+        #expect(try LanDiscoveryPacket.decode(presence.encoded()) == presence)
+
+        let pairing = LanDiscoveryPacket.announce(sender: sender, purpose: .pairing, tcpPort: 51234, intendedPeer: nil, name: "moninla的Mac mini (2)")
+        #expect(try LanDiscoveryPacket.decode(pairing.encoded()) == pairing)
+
+        let main = LanDiscoveryPacket.announce(sender: sender, purpose: .main, tcpPort: 54321, intendedPeer: peer, name: "Mac Studio")
+        #expect(try LanDiscoveryPacket.decode(main.encoded()) == main)
+
+        let wake = LanDiscoveryPacket.pairRequest(sender: sender, nonce: 42)
+        #expect(try LanDiscoveryPacket.decode(wake.encoded()) == wake)
+
+        #expect(throws: PairingWireError.self) {
+            _ = try LanDiscoveryPacket.announce(sender: sender, purpose: .pairing, tcpPort: 0, intendedPeer: nil, name: "Bad").encoded()
+        }
+        #expect(throws: PairingWireError.self) {
+            _ = try LanDiscoveryPacket.announce(sender: sender, purpose: .main, tcpPort: 1234, intendedPeer: nil, name: "Bad").encoded()
+        }
+        #expect(throws: PairingWireError.self) {
+            _ = try LanDiscoveryPacket.decode(Data("INVALID!".utf8))
+        }
+    }
+
+    @Test
+    func subnetScanTargetsCoverEnterpriseSlash22AndBoundLargeSubnets() {
+        #expect(!LanDiscoveryNetworking.isLikelyVMBridge("bridge0"))
+        #expect(!LanDiscoveryNetworking.isLikelyVMBridge("en0"))
+        #expect(LanDiscoveryNetworking.isLikelyVMBridge("bridge100"))
+        #expect(LanDiscoveryNetworking.isLikelyVMBridge("bridge102"))
+
+        let targets22 = LanDiscoveryNetworking.subnetScanTargets(
+            ip: "172.18.237.149",
+            netmask: "255.255.252.0",
+            excluding: ["172.18.237.149", "172.18.238.215"],
+            maxHosts: 1024
+        )
+        #expect(targets22.count == 1020)
+        #expect(targets22.contains("172.18.236.18"))
+        #expect(!targets22.contains("172.18.237.149"))
+        #expect(!targets22.contains("172.18.238.215"))
+        #expect(!targets22.contains("172.18.236.0"))
+        #expect(!targets22.contains("172.18.239.255"))
+
+        let targets16 = LanDiscoveryNetworking.subnetScanTargets(
+            ip: "10.20.30.40",
+            netmask: "255.255.0.0",
+            excluding: ["10.20.30.40"],
+            maxHosts: 1024
+        )
+        #expect(targets16.count <= 1024)
+        #expect(targets16.contains("10.20.30.41"))
+        #expect(!targets16.contains("10.20.30.40"))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor
+    func lanBeaconDiscoversPresenceAndWakesPairingWindowOverUnicastUDP() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskfuse-v2-lan-wake-\(UUID().uuidString)")
+        let acceptorDir = root.appendingPathComponent("acceptor")
+        let initiatorDir = root.appendingPathComponent("initiator")
+        try FileManager.default.createDirectory(at: acceptorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(at: initiatorDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let acceptorIdentity = try NativeIdentity.ephemeral()
+        let initiatorIdentity = try NativeIdentity.ephemeral()
+        let acceptorName = "moninla的MacBook Air (2)"
+        let initiatorName = "moninla的Mac mini (2)"
+
+        // Peer B opens the app in presence mode only (no open pairing listener yet).
+        let beacon = NativeLanBeacon(local: acceptorIdentity.deviceID, port: 0, bindAddress: "127.0.0.1")
+        #expect(beacon.start())
+        defer { beacon.stop() }
+        beacon.updateAdvertisements([
+            LanDiscoveryAdvertisement(purpose: .presence, tcpPort: 0, name: acceptorName),
+        ], broadcastUpdate: false)
+
+        var acceptorNode: NativePairingNode?
+        var acceptorCommitted: TrustedPeer?
+        var approvedContext: Data?
+        beacon.onPairRequest = { sender, host, port, _ in
+            guard sender == initiatorIdentity.deviceID, acceptorNode == nil else { return }
+            Task { @MainActor in
+                do {
+                    let opened = try await NativePairingNode.open(
+                        identity: acceptorIdentity,
+                        role: .acceptor,
+                        directory: acceptorDir,
+                        bindHost: .ipv4(.loopback),
+                        duration: 30_000,
+                        approval: .receiverConfirmation,
+                        localName: acceptorName
+                    )
+                    acceptorNode = opened
+                    opened.onLocalTrustCommitted = { acceptorCommitted = $0 }
+                    opened.onSnapshot = { [weak opened] snapshot in
+                        if snapshot.phase == .peerObserved, snapshot.peerConfirmed,
+                           let contextID = snapshot.contextID, approvedContext != contextID {
+                            approvedContext = contextID
+                            opened?.approveLocally(contextID: contextID)
+                        }
+                    }
+                    let tcpPort = try await opened.startAccepting()
+                    beacon.sendAnnounce(
+                        LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: tcpPort, name: acceptorName),
+                        toHost: host,
+                        port: port
+                    )
+                } catch {
+                    Issue.record(error)
+                }
+            }
+        }
+
+        // Peer A discovers Peer B via unicast LAN scanner even without mDNS.
+        let discovery = NativeDiscovery(
+            local: initiatorIdentity.deviceID,
+            enableLanProbe: true,
+            lanBeaconPort: beacon.listeningPort,
+            lanEnableSubnetSweep: false,
+            lanExtraTargets: [("127.0.0.1", beacon.listeningPort)]
+        )
+        defer { discovery.stop() }
+        var discovered: [DiscoveredDevice] = []
+        discovery.onDevices = { discovered = $0 }
+        discovery.start()
+
+        let discoverDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !discovered.contains(where: { $0.advertisedIdentity == acceptorIdentity.deviceID && $0.purpose == .presence })
+            && ContinuousClock.now < discoverDeadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+
+        let addable = discovered.nearbyAddable(excluding: [])
+        let target = try #require(addable.first { $0.advertisedIdentity == acceptorIdentity.deviceID })
+        #expect(target.purpose == .presence)
+        #expect(target.name == acceptorName)
+        #expect(target.discoveryHost == "127.0.0.1")
+
+        // Peer A clicks "添加", waking Peer B's pairing window over UDP and completing mTLS pairing.
+        let targetHost = try #require(target.discoveryHost)
+        let wokenPortValue = await NativeLanScanner.requestPairingWindow(
+            local: initiatorIdentity.deviceID,
+            host: targetHost,
+            peer: target.advertisedIdentity,
+            beaconPort: target.beaconPort
+        )
+        let wokenPort = try #require(wokenPortValue)
+
+        let initiator = try await NativePairingNode.open(
+            identity: initiatorIdentity,
+            role: .initiator,
+            directory: initiatorDir,
+            bindHost: nil,
+            duration: 30_000,
+            approval: .receiverConfirmation,
+            localName: initiatorName
+        )
+        var initiatorCommitted: TrustedPeer?
+        initiator.onLocalTrustCommitted = { initiatorCommitted = $0 }
+        try initiator.connect(host: .ipv4(.loopback), port: wokenPort)
+
+        let pairDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while (acceptorCommitted == nil || initiatorCommitted == nil) && ContinuousClock.now < pairDeadline {
+            try await Task.sleep(for: .milliseconds(40))
+        }
+
+        await initiator.close()
+        await acceptorNode?.close()
+
+        #expect(acceptorCommitted?.deviceID == initiatorIdentity.deviceID)
+        #expect(initiatorCommitted?.deviceID == acceptorIdentity.deviceID)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor
+    func lanBeaconFiltersMainAdvertisementByIntendedPeer() async throws {
+        let hostID = try Self.randomDeviceID()
+        let allowedPeer = try Self.randomDeviceID()
+        let otherPeer = try Self.randomDeviceID()
+
+        let beacon = NativeLanBeacon(local: hostID, port: 0, bindAddress: "127.0.0.1")
+        #expect(beacon.start())
+        defer { beacon.stop() }
+        beacon.updateAdvertisements([
+            LanDiscoveryAdvertisement(purpose: .main, tcpPort: 54321, intendedPeer: allowedPeer, name: "Host Mac"),
+        ], broadcastUpdate: false)
+
+        let allowedScanner = NativeLanScanner(
+            local: allowedPeer,
+            beaconPort: beacon.listeningPort,
+            enableSubnetSweep: false,
+            extraTargets: [("127.0.0.1", beacon.listeningPort)]
+        )
+        let otherScanner = NativeLanScanner(
+            local: otherPeer,
+            beaconPort: beacon.listeningPort,
+            enableSubnetSweep: false,
+            extraTargets: [("127.0.0.1", beacon.listeningPort)]
+        )
+        defer { allowedScanner.stop(); otherScanner.stop() }
+
+        var allowedFound: [DiscoveredDevice] = []
+        var otherFound: [DiscoveredDevice] = []
+        allowedScanner.onDevices = { allowedFound = $0 }
+        otherScanner.onDevices = { otherFound = $0 }
+        allowedScanner.start()
+        otherScanner.start()
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while allowedFound.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+
+        #expect(allowedFound.count == 1)
+        #expect(allowedFound.first?.purpose == .main)
+        #expect(allowedFound.first?.intendedPeer == allowedPeer)
+        #expect(otherFound.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor
+    func bonjourPresenceRegistersCallbackAndIsDiscoveredWithoutIsolationCrash() async throws {
+        let local = try Self.randomDeviceID()
+        let peer = try Self.randomDeviceID()
+        let peerName = "Bonjour Presence Mac"
+
+        let presence = NativeBonjourPresence(identity: peer, name: peerName, port: 47652)
+        var registrationCode: Int32?
+        presence.onRegistrationResult = { registrationCode = $0 }
+        presence.start()
+        defer { presence.stop() }
+
+        let discovery = NativeDiscovery(local: local, enableLanProbe: false)
+        var latestDevices: [DiscoveredDevice] = []
+        discovery.onDevices = { latestDevices = $0 }
+        discovery.start()
+        defer { discovery.stop() }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while (registrationCode == nil || !latestDevices.contains(where: { $0.advertisedIdentity == peer && $0.purpose == .presence }))
+            && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        #expect(registrationCode == 0)
+        let discovered = try #require(latestDevices.first { $0.advertisedIdentity == peer && $0.purpose == .presence })
+        #expect(discovered.name == peerName)
     }
 }

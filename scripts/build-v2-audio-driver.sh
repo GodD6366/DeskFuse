@@ -93,7 +93,7 @@ printf 'BNDL????' > "$STAGE/Contents/PkgInfo"
   -fvisibility=hidden \
   -fno-common \
   -Wall -Wextra -Werror \
-  -mmacosx-version-min=15.0 \
+  -mmacosx-version-min=14.0 \
   -isysroot "$SDKROOT" \
   "${ARCH_FLAGS[@]}" \
   "${OPTIMIZATION[@]}" \

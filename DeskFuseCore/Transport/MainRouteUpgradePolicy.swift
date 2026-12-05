@@ -95,8 +95,10 @@ public enum MainRouteUpgradePolicy: Sendable {
         return nil
     }
 
-    /// Selects the lowest-latency reachable route when `.routeProbe` measurements exist,
-    /// applying hysteresis so minor jitter never causes reconnect flapping.
+    /// Selects the preferred reachable route when `.routeProbe` measurements exist.
+    /// Medium decides first (`雷电 > 有线 > Wi-Fi`); latency only breaks ties within the
+    /// same medium, with hysteresis so minor jitter never causes reconnect flapping.
+    /// A reachable higher-priority medium is never abandoned for a faster lower one.
     public static func preferredLowestLatencyCandidate(
         activeInterfaceName: String?,
         activeRTTMilliseconds: UInt64?,
@@ -117,27 +119,25 @@ public enum MainRouteUpgradePolicy: Sendable {
 
         let reachable = probedRoutes
             .filter { $0.reachable && $0.rttMilliseconds != nil && !NativeNetworkInterfaces.isSystemVirtualInterface($0.interfaceName) }
-            .sorted { ($0.rttMilliseconds ?? UInt64.max, $0.rank, $0.interfaceName) < ($1.rttMilliseconds ?? UInt64.max, $1.rank, $1.interfaceName) }
+            .sorted { ($0.rank, $0.rttMilliseconds ?? UInt64.max, $0.interfaceName) < ($1.rank, $1.rttMilliseconds ?? UInt64.max, $1.interfaceName) }
 
         let currentRank = rank(for: activeInterfaceName, in: availableInterfaces)
         let currentRTT = probedRoutes.first(where: { $0.interfaceName == activeInterfaceName && $0.reachable })?.rttMilliseconds
             ?? activeRTTMilliseconds
 
-        // Walk candidates fastest-first: a suppressed (recently attempted) best route must
-        // not hide the next-best route that still beats the active one.
+        // Walk candidates best-medium-first, fastest within a medium: a suppressed (recently
+        // attempted) best route must not hide the next-best route that still beats the active one.
         for candidate in reachable {
             guard let candidateRTT = candidate.rttMilliseconds else { continue }
             if candidate.interfaceName == activeInterfaceName { return nil }
+            if candidate.rank > currentRank { return nil }
             let token = "\(candidate.interfaceName):\(candidate.interfaceIndex)"
             if attemptedTokens.contains(token) { continue }
-            if let currentRTT {
-                let clearlyFaster = currentRTT >= candidateRTT + 5
-                let twiceFaster = currentRTT >= 10 && candidateRTT * 2 <= currentRTT
-                let betterMediumNotSlower = candidate.rank < currentRank && candidateRTT <= currentRTT + 2
-                if clearlyFaster || twiceFaster || betterMediumNotSlower { return candidate }
-            } else if candidate.rank < currentRank {
-                return candidate
-            }
+            if candidate.rank < currentRank { return candidate }
+            guard let currentRTT else { continue }
+            let clearlyFaster = currentRTT >= candidateRTT + 5
+            let twiceFaster = currentRTT >= 10 && candidateRTT * 2 <= currentRTT
+            if clearlyFaster || twiceFaster { return candidate }
         }
         return nil
     }

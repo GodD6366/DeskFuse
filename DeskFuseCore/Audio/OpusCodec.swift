@@ -1,6 +1,5 @@
 import COpus
 import Foundation
-import Synchronization
 
 /// Opus application hint passed to the encoder.
 public enum OpusApplication: Int32, Sendable {

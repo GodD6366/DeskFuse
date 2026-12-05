@@ -1,7 +1,6 @@
 import CoreGraphics
 import DeskFuseCore
 import Foundation
-import Synchronization
 
 private final class InspectionLog: Sendable {
     struct Storage {

@@ -17,6 +17,7 @@ public struct HistoryClock: Sendable {
 public struct HistoryLimits: Sendable {
     public static let defaultSyncBufferBytes = 1_073_741_824
     public let entries: Int
+    public let unlimitedEntries: Bool
     /// Logical Blob payload ceiling. NativePreferences keeps writing this value
     /// as `historyPayloadBytes`, so existing explicit configuration is unchanged.
     public let bytes: Int
@@ -31,6 +32,7 @@ public struct HistoryLimits: Sendable {
     public let collections: HistoryCollectionLimits
     public init(
         entries: Int = 5000,
+        unlimitedEntries: Bool = false,
         bytes: Int = HistoryDiskBudget.defaultPayloadBytes,
         unlimitedBytes: Bool = false,
         syncBufferBytes: Int = HistoryLimits.defaultSyncBufferBytes,
@@ -43,6 +45,7 @@ public struct HistoryLimits: Sendable {
         let resolved = try disk ?? HistoryDiskBudget(payloadBytes: bytes, isUnlimited: unlimitedBytes)
         guard resolved.payloadBytes == bytes else { throw HistoryError.invalidData }
         self.entries = entries
+        self.unlimitedEntries = unlimitedEntries
         self.bytes = bytes
         self.unlimitedBytes = unlimitedBytes || resolved.isUnlimited
         self.syncBufferBytes = syncBufferBytes
@@ -341,12 +344,22 @@ public actor ClipboardHistoryStore {
                 }
                 let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 if !alreadyOffered {
-                    if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
-                        try pruneExpiredAliases(now: now.uptimeMilliseconds)
-                        try dropOrphanBlobs()
-                        requiresReconcile = true
+                    if !limits.unlimitedEntries {
+                        if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
+                            try pruneExpiredAliases(now: now.uptimeMilliseconds)
+                            try dropOrphanBlobs()
+                            requiresReconcile = true
+                        }
+                        guard try db.scalar("SELECT COUNT(*) FROM offers") < Int64(limits.entries * 4) else { throw HistoryError.protectedCapacity }
+                    } else {
+                        let offerCount = try db.scalar("SELECT COUNT(*) FROM offers")
+                        let historyCount = try db.scalar("SELECT COUNT(*) FROM history")
+                        if offerCount >= max(Int64(limits.entries * 4), historyCount * 4 + 1024) {
+                            try pruneExpiredAliases(now: now.uptimeMilliseconds)
+                            try dropOrphanBlobs()
+                            requiresReconcile = true
+                        }
                     }
-                    guard try db.scalar("SELECT COUNT(*) FROM offers") < Int64(limits.entries * 4) else { throw HistoryError.protectedCapacity }
                     try db.execute("INSERT INTO offers(id,history_id,source,retention,withdrawn) VALUES(?,?,?,?,0)",
                                    [.text(offer.entryID.uuidString), .text(id), .blob(Data(offer.source.spkiSHA256)), .integer(Int64(offer.retentionMilliseconds))])
                     for representation in offer.representations {
@@ -387,10 +400,9 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
-                       favoritesOnly: Bool = false, listID: String? = nil,
-                       kind: HistoryKind? = nil) throws -> [HistoryEntry] {
-        guard query.utf8.count <= 4096, (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
+    private func searchFilter(_ query: String, favoritesOnly: Bool, listID: String?,
+                              kind: HistoryKind?) throws -> (join: String, whereClause: String, arguments: [SQLiteValue]) {
+        guard query.utf8.count <= 4096 else { throw HistoryError.invalidData }
         var predicates: [String] = []
         var arguments: [SQLiteValue] = []
         if favoritesOnly { predicates.append("h.favorite=1") }
@@ -414,6 +426,23 @@ public actor ClipboardHistoryStore {
             }
         }
         let filter = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
+        return (membershipJoin, filter, arguments)
+    }
+
+    public func searchCount(_ query: String = "", favoritesOnly: Bool = false,
+                            listID: String? = nil, kind: HistoryKind? = nil) throws -> Int {
+        let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
+        return Int(try db.scalar("SELECT COUNT(*) FROM history h\(clause.join)\(clause.whereClause)", clause.arguments))
+    }
+
+    public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
+                       favoritesOnly: Bool = false, listID: String? = nil,
+                       kind: HistoryKind? = nil) throws -> [HistoryEntry] {
+        guard (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
+        let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
+        let membershipJoin = clause.join
+        let filter = clause.whereClause
+        var arguments = clause.arguments
         let order = listID == nil ? "h.last_used DESC,h.id" : "m.position,h.id"
         let position = listID == nil ? "" : ",m.position AS sort_position"
         let pageOrder = listID == nil ? "page.last_used DESC,page.id" : "page.sort_position,page.id"
@@ -596,6 +625,19 @@ public actor ClipboardHistoryStore {
         case .rich: return rich
         case .link: return "NOT \(kindPredicate(.file)) AND NOT \(image) AND NOT \(rich) AND \(link)"
         case .text: return "NOT \(kindPredicate(.file)) AND NOT \(image) AND NOT \(rich) AND NOT \(link)"
+        }
+    }
+
+    /// Moves an existing history entry to the head of the recency queue when
+    /// the user re-pastes or re-copies it. Guarantees strictly greater
+    /// `last_used` than every other entry even within the same millisecond.
+    public func markUsed(_ id: UUID) throws {
+        try requireHistory(id)
+        let now = try instant().wallMilliseconds
+        try db.transaction {
+            let currentMax = try db.scalar("SELECT COALESCE(MAX(last_used), 0) FROM history")
+            let updated = max(now, currentMax + 1)
+            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(updated), .text(id.uuidString)])
         }
     }
 
@@ -867,7 +909,9 @@ public actor ClipboardHistoryStore {
         }
         try db.transaction {
             try db.execute("INSERT INTO history_ocr(history_id,image_hash,text,truncated) VALUES(?,?,?,?) ON CONFLICT(history_id) DO UPDATE SET image_hash=excluded.image_hash,text=excluded.text,truncated=excluded.truncated", [.text(id.uuidString), .blob(result.imageSHA256), .text(result.text), .integer(result.truncated ? 1 : 0)])
-            guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
+            if !limits.unlimitedBytes {
+                guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
+            }
             try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id.uuidString)])
             try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [.text(id.uuidString), .text(result.text)])
         }
@@ -1054,6 +1098,10 @@ public actor ClipboardHistoryStore {
     public func updateLimits(_ newLimits: HistoryLimits) throws {
         let now = try instant()
         limits = newLimits
+        invalidateDiskUsage()
+        // Release or adjust SQLite max_page_count BEFORE running maintenance so
+        // relaxing a tight budget to unlimited never fails with SQLITE_FULL.
+        try refreshDatabasePageLimit()
         try db.transaction {
             try retireExpiredOffers(now: now.uptimeMilliseconds)
             _ = try enforceSyncBufferLimit(excluding: nil, now: now.uptimeMilliseconds)
@@ -1063,6 +1111,7 @@ public actor ClipboardHistoryStore {
         try sweepFiles()
         try reconcileDeadlines()
         invalidateDiskUsage()
+        try refreshDatabasePageLimit()
     }
 
     public func collect(maximumEntries: Int = 512) throws {
@@ -1436,7 +1485,8 @@ public actor ClipboardHistoryStore {
         var entries = try db.scalar("SELECT COUNT(*) FROM history")
         var payload = try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
         func overLimit() -> Bool {
-            entries > limits.entries || (!limits.unlimitedBytes && payload > limits.bytes)
+            (!limits.unlimitedEntries && entries > limits.entries)
+                || (!limits.unlimitedBytes && payload > limits.bytes)
         }
         guard overLimit() else { return changed }
         let candidates = try trimCandidates(excluding: incoming, now: now)

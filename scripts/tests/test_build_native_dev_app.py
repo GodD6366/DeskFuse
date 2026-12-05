@@ -115,6 +115,34 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
         sleep_mock.assert_not_called()
         self.assertIn("-10810", str(ctx.exception))
 
+    def test_dev_bundle_versions_align_with_workspace_version_and_release_descriptor(self):
+        with mock.patch.object(self.mod, "NATIVE_VERSION", "0.9.2"), \
+             mock.patch.object(self.mod, "workspace_release_descriptor", return_value={"version": "0.9.2", "build_number": 484, "release_id": "id"}):
+            self.assertEqual(self.mod.resolve_dev_bundle_versions(), ("0.9.2", "484"))
+            self.assertEqual(self.mod.resolve_dev_bundle_versions("1.2.3", "999"), ("1.2.3", "999"))
+
+    def test_default_zip_name_and_path_include_build_number(self):
+        self.assertEqual(
+            self.mod.default_zip_name("0.9.2", "485", "arm64"),
+            "DeskFuse-0.9.2-build485-arm64.zip",
+        )
+        self.assertEqual(
+            self.mod.default_zip_path("0.9.2", "485", "arm64", root=Path("/tmp/df")),
+            Path("/tmp/df/dist/0.9.2-build485/DeskFuse-0.9.2-build485-arm64.zip"),
+        )
+
+    def test_no_install_prevents_overwriting_applications_even_with_production_auto(self):
+        self.assertTrue(
+            self.mod.should_install_to_applications(
+                install=False, no_install=False, auto_replace=True, is_production=True
+            )
+        )
+        self.assertFalse(
+            self.mod.should_install_to_applications(
+                install=False, no_install=True, auto_replace=True, is_production=True
+            )
+        )
+
     def test_help_advertises_auto_flag(self):
         result = subprocess.run(
             ["python3", str(SCRIPT_PATH), "--help"],
@@ -123,6 +151,7 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
             check=True,
         )
         self.assertIn("--auto", result.stdout)
+        self.assertIn("--no-install", result.stdout)
 
 
 if __name__ == "__main__":

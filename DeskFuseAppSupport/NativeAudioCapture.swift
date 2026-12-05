@@ -4,7 +4,6 @@ import CAudioRing
 import CoreAudio
 import DeskFuseCore
 import Foundation
-import Synchronization
 
 public enum NativeAudioPermission: Sendable, Equatable {
     case notDetermined

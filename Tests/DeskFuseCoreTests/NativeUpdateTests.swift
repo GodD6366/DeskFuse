@@ -130,6 +130,83 @@ struct NativeUpdateTests {
         }
     }
 
+    @Test func githubParserAcceptsBothCanonicalAndLegacyDarwinTargetsAndRejectsWrongArch() throws {
+        let releaseID = UUID().uuidString.lowercased()
+        let releaseBytes = Data("""
+        {"version":"0.9.3","build_number":499,"release_id":"\(releaseID)"}
+        """.utf8)
+        let zipHash = String(repeating: "a", count: 64)
+
+        for (arch, zipName, validTargets, wrongTarget) in [
+            (UpdateArchitecture.arm64, "DeskFuse-0.9.3-arm64.zip", ["macos-arm64", "aarch64-apple-darwin"], "macos-x86_64"),
+            (UpdateArchitecture.x86_64, "DeskFuse-0.9.3-x86_64.zip", ["macos-x86_64", "x86_64-apple-darwin"], "aarch64-apple-darwin"),
+        ] {
+            for targetName in validTargets {
+                let buildInfoBytes = Data("""
+                {
+                  "release": {"version":"0.9.3","build_number":499,"release_id":"\(releaseID)"},
+                  "targets": [
+                    {"asset":"\(zipName)","target":"\(targetName)","sha256":"\(zipHash)","signing":"developer-id","notarized":true}
+                  ]
+                }
+                """.utf8)
+                let fakeHash: (Data) -> String = { data in
+                    data == releaseBytes ? String(repeating: "b", count: 64) : String(repeating: "c", count: 64)
+                }
+                let sumsText = """
+                \(zipHash)  \(zipName)
+                \(String(repeating: "b", count: 64))  release.json
+                \(String(repeating: "c", count: 64))  build-info.json
+                """
+                let verified = try GitHubReleaseParser.verifyMetadata(
+                    tagName: "v0.9.3",
+                    zipAssetName: zipName,
+                    zipAssetSize: 4096,
+                    packageDownloadURL: "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.3/\(zipName)",
+                    releasePageURL: "https://github.com/GodD6366/DeskFuse/releases/tag/v0.9.3",
+                    architecture: arch,
+                    sha256SumsText: sumsText,
+                    releaseJSONBytes: releaseBytes,
+                    buildInfoBytes: buildInfoBytes,
+                    sha256Hex: fakeHash
+                )
+                #expect(verified.release.version == "0.9.3")
+                #expect(verified.developerID == true)
+            }
+
+            let wrongBuildInfo = Data("""
+            {
+              "release": {"version":"0.9.3","build_number":499,"release_id":"\(releaseID)"},
+              "targets": [
+                {"asset":"\(zipName)","target":"\(wrongTarget)","sha256":"\(zipHash)","signing":"developer-id","notarized":true}
+              ]
+            }
+            """.utf8)
+            let fakeHash: (Data) -> String = { data in
+                data == releaseBytes ? String(repeating: "b", count: 64) : String(repeating: "c", count: 64)
+            }
+            let sumsText = """
+            \(zipHash)  \(zipName)
+            \(String(repeating: "b", count: 64))  release.json
+            \(String(repeating: "c", count: 64))  build-info.json
+            """
+            #expect(throws: UpdateModelError.self) {
+                _ = try GitHubReleaseParser.verifyMetadata(
+                    tagName: "v0.9.3",
+                    zipAssetName: zipName,
+                    zipAssetSize: 4096,
+                    packageDownloadURL: "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.3/\(zipName)",
+                    releasePageURL: "https://github.com/GodD6366/DeskFuse/releases/tag/v0.9.3",
+                    architecture: arch,
+                    sha256SumsText: sumsText,
+                    releaseJSONBytes: releaseBytes,
+                    buildInfoBytes: wrongBuildInfo,
+                    sha256Hex: fakeHash
+                )
+            }
+        }
+    }
+
     @Test func wireMessagesRoundTripAndRejectMalformedPayloads() throws {
         let releaseID = UUID()
         let offer = PeerUpdateOffer(
