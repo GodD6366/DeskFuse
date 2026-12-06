@@ -841,7 +841,7 @@ struct HistoryPanelView: View {
     }
 
     private var columnToolCluster: some View {
-        DFGlassCapsuleTrack(padding: 3) {
+        DFGlassCapsuleTrack(padding: 3, legible: true) {
             HStack(spacing: 2) {
                 ForEach(ClipboardPresentation.allCases, id: \.self) { value in
                     let active = displayMode == value
@@ -850,7 +850,7 @@ struct HistoryPanelView: View {
                     } label: {
                         DFIcon(value == .list ? .list : .grid, size: 13)
                             .frame(width: 28, height: 26)
-                            .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+                            .foregroundStyle(active ? Color.primary : DFPalette.glassLegibleText(scheme))
                             .background {
                                 if active {
                                     Capsule()
@@ -886,7 +886,7 @@ struct HistoryPanelView: View {
         Button(action: onToggleLayout) {
             Image(systemName: model.isDockMode ? "rectangle.split.1x2" : "rectangle.split.3x1")
                 .font(DFType.scaledIcon(12.5, weight: .medium))
-                .foregroundStyle(DFPalette.secondaryText(scheme))
+                .foregroundStyle(DFPalette.glassLegibleText(scheme))
                 .frame(width: 28, height: 26)
                 .contentShape(Capsule())
         }
@@ -1070,7 +1070,7 @@ struct HistoryPanelView: View {
             if let peerName = primaryPeerName {
                 DFGlassStatPill(label: "已同步", value: peerName)
             }
-            DFGlassCapsuleTrack(padding: 3) {
+            DFGlassCapsuleTrack(padding: 3, legible: true) {
                 HStack(spacing: 2) {
                     layoutToggleButton
                     moreMenu
@@ -1286,7 +1286,7 @@ struct HistoryPanelView: View {
 
     private func filterTabs(compact: Bool) -> some View {
         ScrollView(.horizontal) {
-            DFGlassCapsuleTrack(padding: 3) {
+            DFGlassCapsuleTrack(padding: 3, legible: true) {
                 HStack(spacing: 2) {
                     tabPill(
                         key: "all",
@@ -2278,7 +2278,7 @@ private struct HistoryPanelTabPill: View {
                         .lineLimit(1)
                 }
             }
-            .foregroundStyle(active ? Color.primary : (hovering ? Color.primary : DFPalette.secondaryText(scheme)))
+            .foregroundStyle(active ? Color.primary : (hovering ? Color.primary : DFPalette.glassLegibleText(scheme)))
             .padding(.horizontal, active ? (compact ? 10 : 11) : (compact ? 8 : 9))
             .frame(height: 26)
             .background {
@@ -2314,7 +2314,7 @@ private struct HistoryPanelMoreIcon: View {
 
     var body: some View {
         DFIcon(.ellipsis, size: 14)
-            .foregroundStyle(hovering ? Color.primary : DFPalette.secondaryText(scheme))
+            .foregroundStyle(hovering ? Color.primary : DFPalette.glassLegibleText(scheme))
             .frame(width: 28, height: 26)
             .background(
                 hovering ? DFPalette.sidebarHover(scheme) : Color.clear,
