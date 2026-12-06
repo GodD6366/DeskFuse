@@ -8,8 +8,10 @@
 
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
+#include "app/engine.hpp"
 #include "app/file_transfer.hpp"
 #include "app/screen_layout.hpp"
+#include "platform/platform.hpp"
 #include "common/crypto.hpp"
 #include "common/json.hpp"
 #include "common/tls.hpp"
@@ -1763,6 +1765,619 @@ static void testClipboardHistoryCollectionSyncBatchDeleteAndMigration() {
     std::filesystem::remove_all(base, ec);
 }
 
+namespace {
+
+std::uint32_t testCrc32(const std::uint8_t* data, std::size_t len) {
+    std::uint32_t crc = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+std::uint32_t testLoadBE32(const std::uint8_t* p) {
+    return (static_cast<std::uint32_t>(p[0]) << 24) |
+           (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
+}
+
+void testAppendBE32(Bytes& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+bool verifyPngChunksAndGeometry(const Bytes& png, std::uint32_t expectedWidth,
+                                std::uint32_t expectedHeight) {
+    std::uint32_t w = 0, h = 0;
+    if (!isValidPngHeader(png, png.size(), &w, &h)) return false;
+    if (w != expectedWidth || h != expectedHeight) return false;
+    std::size_t pos = 8;
+    bool sawIhdr = false;
+    bool sawIdat = false;
+    bool sawIend = false;
+    while (pos + 12 <= png.size()) {
+        const std::uint32_t len = testLoadBE32(png.data() + pos);
+        if (pos + 12u + len > png.size()) return false;
+        const std::uint8_t* typePtr = png.data() + pos + 4;
+        const std::uint32_t expectedCrc = testLoadBE32(png.data() + pos + 8u + len);
+        const std::uint32_t actualCrc = testCrc32(typePtr, 4u + len);
+        if (expectedCrc != actualCrc) return false;
+        if (std::memcmp(typePtr, "IHDR", 4) == 0) sawIhdr = true;
+        else if (std::memcmp(typePtr, "IDAT", 4) == 0) sawIdat = true;
+        else if (std::memcmp(typePtr, "IEND", 4) == 0) {
+            sawIend = true;
+            pos += 12u + len;
+            break;
+        }
+        pos += 12u + len;
+    }
+    return sawIhdr && sawIdat && sawIend && pos == png.size();
+}
+
+// Builds a structurally valid PNG with exact dimensions and exact total byte size
+// (using an ancillary tEXt chunk to pad up to targetSize when targetSize > minimal PNG).
+Bytes buildSizedValidPng(std::uint32_t width, std::uint32_t height, std::size_t targetSize) {
+    Bytes out;
+    out.reserve(targetSize);
+    static constexpr std::uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    out.insert(out.end(), kSig, kSig + 8);
+    auto appendChunk = [&](const char type[4], const std::uint8_t* data, std::size_t len) {
+        testAppendBE32(out, static_cast<std::uint32_t>(len));
+        const std::size_t typePos = out.size();
+        out.insert(out.end(), type, type + 4);
+        if (len > 0 && data) out.insert(out.end(), data, data + len);
+        testAppendBE32(out, testCrc32(out.data() + typePos, 4u + len));
+    };
+
+    Bytes ihdr;
+    testAppendBE32(ihdr, width);
+    testAppendBE32(ihdr, height);
+    ihdr.push_back(8);  // bit depth
+    ihdr.push_back(6);  // RGBA
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    ihdr.push_back(0);
+    appendChunk("IHDR", ihdr.data(), ihdr.size());
+
+    // Minimal IDAT placeholder + optional tEXt padding so total length equals targetSize exactly.
+    const std::size_t iendSize = 12;
+    const std::size_t idatOverhead = 12;
+    const Bytes idatPayload = {0x78, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01};
+    const std::size_t baseSize = out.size() + idatOverhead + idatPayload.size() + iendSize;
+    if (targetSize >= baseSize + 12u) {
+        const std::size_t textDataLen = targetSize - baseSize - 12u;
+        Bytes textData(textDataLen, static_cast<std::uint8_t>('A'));
+        if (textDataLen >= 5) {
+            textData[0] = 'P';
+            textData[1] = 'a';
+            textData[2] = 'd';
+            textData[3] = 0;
+        }
+        appendChunk("tEXt", textData.data(), textData.size());
+    }
+    appendChunk("IDAT", idatPayload.data(), idatPayload.size());
+    appendChunk("IEND", nullptr, 0);
+    return out;
+}
+
+// Builds a Windows DIB (BITMAPINFOHEADER=40 or BITMAPV5HEADER=124) with BI_RGB (0)
+// or BI_BITFIELDS (3), 24bpp or 32bpp, bottom-up or top-down.
+Bytes buildTestDib(std::uint32_t width, std::uint32_t height, std::uint32_t headerSize,
+                   std::uint32_t compression, bool topDown, std::uint16_t bpp,
+                   std::uint32_t aMask = 0xFF000000u, std::uint8_t alphaValue = 255u) {
+    const bool append12ByteMasks = (headerSize == 40u && compression == 3u);
+    const std::size_t pixelOffset = headerSize + (append12ByteMasks ? 12u : 0u);
+    const std::size_t stride = ((static_cast<std::size_t>(width) * bpp + 31u) / 32u) * 4u;
+    const std::size_t pixelBytes = stride * height;
+    Bytes dib(pixelOffset + pixelBytes, 0);
+
+    auto writeLE16 = [&](std::size_t off, std::uint16_t v) {
+        dib[off + 0] = static_cast<std::uint8_t>(v & 0xFFu);
+        dib[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+    };
+    auto writeLE32 = [&](std::size_t off, std::uint32_t v) {
+        dib[off + 0] = static_cast<std::uint8_t>(v & 0xFFu);
+        dib[off + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
+        dib[off + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
+        dib[off + 3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+    };
+
+    writeLE32(0, headerSize);
+    writeLE32(4, width);
+    const std::int32_t signedHeight =
+        topDown ? -static_cast<std::int32_t>(height) : static_cast<std::int32_t>(height);
+    writeLE32(8, static_cast<std::uint32_t>(signedHeight));
+    writeLE16(12, 1);
+    writeLE16(14, bpp);
+    writeLE32(16, compression);
+    writeLE32(20, static_cast<std::uint32_t>(pixelBytes));
+    if (compression == 3u) {
+        writeLE32(40, 0x00FF0000u);  // R mask
+        writeLE32(44, 0x0000FF00u);  // G mask
+        writeLE32(48, 0x000000FFu);  // B mask
+        if (headerSize >= 56u) {
+            writeLE32(52, aMask);
+        }
+    }
+
+    // Fill with a horizontal gradient + flat spans so encoding stays compact while
+    // exercising row flip, channel ordering, and alpha handling.
+    std::uint8_t* pixels = dib.data() + pixelOffset;
+    for (std::uint32_t y = 0; y < height; ++y) {
+        std::uint8_t* row = pixels + static_cast<std::size_t>(y) * stride;
+        const std::uint8_t gVal = static_cast<std::uint8_t>(y & 0xFFu);
+        const std::uint8_t bVal = static_cast<std::uint8_t>((y >> 3) & 0xFFu);
+        if (bpp == 32) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                row[x * 4u + 0] = bVal;
+                row[x * 4u + 1] = gVal;
+                row[x * 4u + 2] = static_cast<std::uint8_t>((x >> 4) & 0xFFu);
+                row[x * 4u + 3] = alphaValue;
+            }
+        } else {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                row[x * 3u + 0] = bVal;
+                row[x * 3u + 1] = gVal;
+                row[x * 3u + 2] = static_cast<std::uint8_t>((x >> 4) & 0xFFu);
+            }
+        }
+    }
+    return dib;
+}
+
+class MockClipboardPlatform final : public Platform {
+  public:
+    explicit MockClipboardPlatform(std::string dir) : dir_(std::move(dir)) {}
+
+    std::vector<DisplayDescriptor> displays() override { return {}; }
+    std::uint64_t clipboardSerial() override { return serial; }
+    ClipboardReadResult readClipboard() override {
+        ++readCalls;
+        if (onRead) return onRead();
+        return {};
+    }
+    bool writeClipboard(const std::map<std::string, Bytes>&) override { return true; }
+    void applyInput(const InjectionBatch&) override {}
+    void releaseInput() override {}
+    std::string dataDirectory() override { return dir_; }
+    void log(const std::string& line) override { logs.push_back(line); }
+
+    std::uint64_t serial = 1;
+    int readCalls = 0;
+    std::function<ClipboardReadResult()> onRead;
+    std::vector<std::string> logs;
+
+  private:
+    std::string dir_;
+};
+
+}  // namespace
+
+static void testEngineClipboardBusyRetryAndLimits() {
+    const auto base =
+        std::filesystem::temp_directory_path() / ("dfw_clip_retry_" + uuidString(randomUuid()));
+    std::filesystem::create_directories(base);
+
+    MockClipboardPlatform platform(base.string());
+    Engine engine(platform, base.string());
+
+    // Initial serial = 1 (empty), establishes baseline.
+    platform.serial = 1;
+    platform.onRead = []() {
+        ClipboardReadResult r;
+        r.status = ClipboardReadStatus::empty;
+        return r;
+    };
+    engine.stepClipboardPollForTest(1000);
+    CHECK(platform.readCalls == 1);
+
+    // 1. Screenshot arrives (serial=2): poll 1 fails to open (busy), poll 2 succeeds -> enters history.
+    const Bytes smallShot = buildSizedValidPng(1280, 720, 4096);
+    platform.serial = 2;
+    int serial2Attempts = 0;
+    platform.onRead = [&]() {
+        ++serial2Attempts;
+        ClipboardReadResult r;
+        if (serial2Attempts == 1) {
+            r.status = ClipboardReadStatus::openFailed;
+            r.diagnostic = "OpenClipboard 失败 (err=5)";
+            return r;
+        }
+        r.status = ClipboardReadStatus::ok;
+        r.snapshot.serial = 2;
+        r.snapshot.formats["public.png"] = smallShot;
+        r.captureSummary = "格式=PNG (" + std::to_string(smallShot.size()) + " bytes)";
+        return r;
+    };
+
+    engine.stepClipboardPollForTest(1200);
+    CHECK(serial2Attempts == 1);
+    auto jsonAfterBusy = Json::parse(engine.historyJson());
+    CHECK(jsonAfterBusy && jsonAfterBusy->find("items")->asArray().empty());
+
+    // Next poll 200ms later retries same serial=2 and succeeds.
+    engine.stepClipboardPollForTest(1400);
+    CHECK(serial2Attempts == 2);
+    auto jsonAfterRetry = Json::parse(engine.historyJson());
+    CHECK(jsonAfterRetry && jsonAfterRetry->find("items")->asArray().size() == 1);
+    if (jsonAfterRetry && jsonAfterRetry->find("items")->asArray().size() == 1) {
+        const auto& item = jsonAfterRetry->find("items")->asArray()[0];
+        CHECK(item.find("kind")->asString() == "image");
+        CHECK(item.find("imageWidth")->asInt() == 1280);
+        CHECK(item.find("imageHeight")->asInt() == 720);
+    }
+
+    // Subsequent poll on same serial=2 must not re-read.
+    engine.stepClipboardPollForTest(1600);
+    CHECK(serial2Attempts == 2);
+
+    bool sawBusyLog = false;
+    bool sawRecoveredLog = false;
+    bool sawCapturedSummary = false;
+    for (const auto& line : platform.logs) {
+        if (line.find("暂时被其他程序占用") != std::string::npos &&
+            line.find("serial=2") != std::string::npos)
+            sawBusyLog = true;
+        if (line.find("补读成功") != std::string::npos &&
+            line.find("serial=2") != std::string::npos)
+            sawRecoveredLog = true;
+        if (line.find("剪贴板已入库") != std::string::npos &&
+            line.find("PNG (4096 bytes)") != std::string::npos)
+            sawCapturedSummary = true;
+    }
+    CHECK(sawBusyLog && sawRecoveredLog && sawCapturedSummary);
+
+    // 2. Retry ceiling boundary: persistently locked clipboard (serial=3) stops at max attempts
+    //    without spamming logs or wedging subsequent clipboard changes.
+    platform.logs.clear();
+    platform.serial = 3;
+    int serial3Attempts = 0;
+    platform.onRead = [&]() {
+        ++serial3Attempts;
+        ClipboardReadResult r;
+        r.status = ClipboardReadStatus::openFailed;
+        r.diagnostic = "OpenClipboard 失败 (err=5)";
+        return r;
+    };
+    std::uint64_t t = 2000;
+    for (std::uint32_t i = 0; i < Engine::clipboardOpenMaxAttempts + 5; ++i) {
+        engine.stepClipboardPollForTest(t);
+        t += 200;
+    }
+    CHECK(serial3Attempts == static_cast<int>(Engine::clipboardOpenMaxAttempts));
+    int firstBusyLogs = 0;
+    int abandonLogs = 0;
+    for (const auto& line : platform.logs) {
+        if (line.find("暂时被其他程序占用") != std::string::npos) ++firstBusyLogs;
+        if (line.find("放弃本次变更") != std::string::npos &&
+            line.find("serial=3") != std::string::npos)
+            ++abandonLogs;
+    }
+    CHECK(firstBusyLogs == 1);
+    CHECK(abandonLogs == 1);
+
+    // New serial=4 still captures normally after serial=3 hit the ceiling.
+    platform.serial = 4;
+    platform.onRead = []() {
+        ClipboardReadResult r;
+        r.status = ClipboardReadStatus::ok;
+        r.snapshot.serial = 4;
+        const std::string text = "recovered-after-busy-cap";
+        r.snapshot.formats["public.utf8-plain-text"] = Bytes(text.begin(), text.end());
+        r.captureSummary = "格式=public.utf8-plain-text (24 bytes)";
+        return r;
+    };
+    engine.stepClipboardPollForTest(t);
+    t += 200;
+    auto jsonAfter4 = Json::parse(engine.historyJson());
+    CHECK(jsonAfter4 && jsonAfter4->find("items")->asArray().size() == 2);
+
+    // 3. Clean empty clipboard (serial=5) is NOT retried as busy, and logs diagnostic.
+    platform.logs.clear();
+    platform.serial = 5;
+    int serial5Calls = 0;
+    platform.onRead = [&]() {
+        ++serial5Calls;
+        ClipboardReadResult r;
+        r.status = ClipboardReadStatus::empty;
+        r.diagnostic = "CF_DIBV5 解码不支持 (1024 bytes): test";
+        return r;
+    };
+    engine.stepClipboardPollForTest(t);
+    t += 200;
+    engine.stepClipboardPollForTest(t);
+    t += 200;
+    CHECK(serial5Calls == 1);
+    bool sawEmptyDiag = false;
+    for (const auto& line : platform.logs) {
+        if (line.find("CF_DIBV5 解码不支持") != std::string::npos) sawEmptyDiag = true;
+    }
+    CHECK(sawEmptyDiag);
+
+    // 4. Encoded PNG exceeding unified 160 MiB cap is skipped by history store with clear log.
+    platform.logs.clear();
+    platform.serial = 6;
+    platform.onRead = []() {
+        ClipboardReadResult r;
+        r.status = ClipboardReadStatus::ok;
+        r.snapshot.serial = 6;
+        r.snapshot.formats["public.png"] = Bytes(kClipboardHistoryMaxBlobBytes + 1u, 0x5Au);
+        return r;
+    };
+    engine.stepClipboardPollForTest(t);
+    auto jsonAfterOversize = Json::parse(engine.historyJson());
+    CHECK(jsonAfterOversize && jsonAfterOversize->find("items")->asArray().size() == 2);
+    bool sawHistoryCapLog = false;
+    for (const auto& line : platform.logs) {
+        if (line.find("public.png") != std::string::npos &&
+            line.find("超过历史记录") != std::string::npos &&
+            line.find("160.0 MiB") != std::string::npos) {
+            sawHistoryCapLog = true;
+        }
+    }
+    CHECK(sawHistoryCapLog);
+
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+}
+
+static void testClipboard5KRealWorldScenariosAndDibToPng() {
+    CHECK(kClipboardMaxImageBytes == 160u * 1024u * 1024u);
+    CHECK(kClipboardMaxRawDibBytes == 160u * 1024u * 1024u);
+    CHECK(kClipboardMaxRawPngBytes == 160u * 1024u * 1024u);
+    CHECK(kClipboardHistoryMaxBlobBytes == 160u * 1024u * 1024u);
+    CHECK(kClipboardMaxImagePixels == 64ULL * 1024ULL * 1024ULL);
+
+    const auto base =
+        std::filesystem::temp_directory_path() / ("dfw_clip_5k_" + uuidString(randomUuid()));
+    std::filesystem::create_directories(base);
+
+    // Scenario 1 (Windows 5K real-world measurement): High-detail 5K full-screen screenshot
+    // PNG = 50,425,259 B (~48.1 MiB) + DIBV5 = 58,982,536 B (~56.25 MiB).
+    // Must use PNG path directly (never re-encoding DIB) and persist cleanly into history.
+    {
+        constexpr std::size_t kMeasured5KHighDetailPngBytes = 50425259u;
+        constexpr std::size_t kMeasured5KDibV5Bytes = 58982536u;
+        const Bytes highDetailPng = buildSizedValidPng(5120, 2880, kMeasured5KHighDetailPngBytes);
+        CHECK(highDetailPng.size() == kMeasured5KHighDetailPngBytes);
+        CHECK(verifyPngChunksAndGeometry(highDetailPng, 5120, 2880));
+
+        int dibV5Reads = 0;
+        int dibReads = 0;
+        ClipboardImageFormatSource pngSrc{
+            .available = true,
+            .rawSize = highDetailPng.size(),
+            .readBytes = [&]() { return highDetailPng; },
+        };
+        ClipboardImageFormatSource dibV5Src{
+            .available = true,
+            .rawSize = kMeasured5KDibV5Bytes,
+            .readBytes = [&]() {
+                ++dibV5Reads;
+                return Bytes{};
+            },
+        };
+        ClipboardImageFormatSource dibSrc{
+            .available = true,
+            .rawSize = kMeasured5KDibV5Bytes,
+            .readBytes = [&]() {
+                ++dibReads;
+                return Bytes{};
+            },
+        };
+        auto resolved = resolveClipboardImage(pngSrc, dibV5Src, dibSrc);
+        CHECK(resolved.sourceFormat == "PNG");
+        CHECK(!resolved.reencodedFromDib);
+        CHECK(resolved.rawBytes == kMeasured5KHighDetailPngBytes);
+        CHECK(resolved.png.size() == kMeasured5KHighDetailPngBytes);
+        CHECK(dibV5Reads == 0 && dibReads == 0);
+
+        MockClipboardPlatform platform((base / "s1").string());
+        Engine engine(platform, (base / "s1").string());
+        platform.serial = 10;
+        platform.onRead = [&]() {
+            ClipboardReadResult r;
+            r.status = ClipboardReadStatus::ok;
+            r.snapshot.serial = 10;
+            r.snapshot.formats["public.png"] = resolved.png;
+            r.captureSummary = "格式=PNG (" + std::to_string(resolved.png.size()) + " bytes / " +
+                               formatByteSizeMiB(resolved.png.size()) + ")";
+            return r;
+        };
+        engine.stepClipboardPollForTest(1000);
+
+        auto parsed = Json::parse(engine.historyJson());
+        CHECK(parsed && parsed->find("items")->asArray().size() == 1);
+        if (parsed && parsed->find("items")->asArray().size() == 1) {
+            const auto& item = parsed->find("items")->asArray()[0];
+            CHECK(item.find("kind")->asString() == "image");
+            CHECK(item.find("imageWidth")->asInt() == 5120);
+            CHECK(item.find("imageHeight")->asInt() == 2880);
+            CHECK(item.find("byteCount")->asInt() ==
+                  static_cast<std::int64_t>(kMeasured5KHighDetailPngBytes));
+        }
+        ClipboardHistoryStore reload((base / "s1").string());
+        reload.load();
+        CHECK(reload.items().size() == 1);
+        if (reload.items().size() == 1) {
+            auto loaded = reload.loadFormats(reload.items()[0].id);
+            CHECK(loaded.has_value() && loaded->contains("public.png") &&
+                  (*loaded)["public.png"].size() == kMeasured5KHighDetailPngBytes);
+        }
+    }
+
+    // Scenario 2 (Windows 5K real-world measurement): Solid-color 5K full-screen screenshot
+    // Small PNG (~64 KiB) + 56 MiB DIB -> MUST take PNG path (zero DIB reads/re-encodes) and persist.
+    {
+        constexpr std::size_t kSolid5KPngBytes = 65536u;
+        constexpr std::size_t kMeasured5KDibV5Bytes = 58982536u;
+        const Bytes solidPng = buildSizedValidPng(5120, 2880, kSolid5KPngBytes);
+        CHECK(solidPng.size() == kSolid5KPngBytes);
+
+        int dibV5Reads = 0;
+        int dibReads = 0;
+        auto resolved = resolveClipboardImage(
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = solidPng.size(),
+                .readBytes = [&]() { return solidPng; },
+            },
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = kMeasured5KDibV5Bytes,
+                .readBytes = [&]() {
+                    ++dibV5Reads;
+                    return Bytes{};
+                },
+            },
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = kMeasured5KDibV5Bytes,
+                .readBytes = [&]() {
+                    ++dibReads;
+                    return Bytes{};
+                },
+            });
+        CHECK(resolved.sourceFormat == "PNG");
+        CHECK(!resolved.reencodedFromDib);
+        CHECK(resolved.png.size() == kSolid5KPngBytes);
+        CHECK(dibV5Reads == 0 && dibReads == 0);
+
+        ClipboardHistoryStore store((base / "s2").string());
+        store.load();
+        auto id = store.record({{"public.png", resolved.png}}, "本机", false, 1700000001000ULL);
+        CHECK(id.has_value());
+        CHECK(store.items().size() == 1);
+        if (store.items().size() == 1) {
+            CHECK(store.items()[0].imageWidth == 5120);
+            CHECK(store.items()[0].imageHeight == 2880);
+            CHECK(store.items()[0].byteCount == kSolid5KPngBytes);
+        }
+    }
+
+    // Scenario 3a: 4K 33 MB+ BI_BITFIELDS BITMAPV5HEADER DIB (3840x2160x4 = 33,177,600 B + 124B)
+    // with oversized PNG (>160 MiB) -> falls back to CF_DIBV5, decodes BI_BITFIELDS, encodes valid PNG, persists.
+    {
+        const Bytes dib4k = buildTestDib(3840, 2160, /*headerSize=*/124, /*BI_BITFIELDS=*/3,
+                                         /*topDown=*/false, /*bpp=*/32, /*aMask=*/0xFF000000u,
+                                         /*alphaValue=*/0u);
+        CHECK(dib4k.size() == 124u + 3840u * 2160u * 4u);  // 33,177,724 B (> old 16 MiB cap)
+
+        auto resolved = resolveClipboardImage(
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = kClipboardMaxRawPngBytes + 1024u,  // oversized PNG forces fallback
+            },
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = dib4k.size(),
+                .readBytes = [&]() { return dib4k; },
+            },
+            ClipboardImageFormatSource{.available = false});
+        CHECK(resolved.sourceFormat == "CF_DIBV5");
+        CHECK(resolved.reencodedFromDib);
+        CHECK(!resolved.png.empty());
+        CHECK(resolved.png.size() < 16u * 1024u * 1024u);
+        CHECK(verifyPngChunksAndGeometry(resolved.png, 3840, 2160));
+        CHECK(!resolved.diagnostics.empty());
+
+        ClipboardHistoryStore store((base / "s3a").string());
+        store.load();
+        auto id = store.record({{"public.png", resolved.png}}, "本机", false, 1700000002000ULL);
+        CHECK(id.has_value());
+        CHECK(store.items().size() == 1);
+        if (store.items().size() == 1) {
+            CHECK(store.items()[0].imageWidth == 3840);
+            CHECK(store.items()[0].imageHeight == 2160);
+        }
+    }
+
+    // Scenario 3b: Corrupted PNG + unsupported CF_DIBV5 (BI_JPEG=4) -> falls back to CF_DIB
+    // with BITMAPINFOHEADER (40B) + 12B BI_BITFIELDS masks (partial screenshot 1280x720, top-down).
+    {
+        const Bytes badPng = {'N', 'O', 'T', '_', 'A', '_', 'P', 'N', 'G'};
+        Bytes unsupportedV5 = buildTestDib(16, 16, 124, /*BI_RGB=*/0, false, 32);
+        // Patch biCompression to BI_JPEG (4).
+        unsupportedV5[16] = 4;
+
+        const Bytes partialBitfieldsDib =
+            buildTestDib(1280, 720, /*headerSize=*/40, /*BI_BITFIELDS=*/3, /*topDown=*/true,
+                         /*bpp=*/32, /*aMask=*/0u, /*alphaValue=*/0u);
+        CHECK(partialBitfieldsDib.size() == 40u + 12u + 1280u * 720u * 4u);
+
+        auto resolved = resolveClipboardImage(
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = badPng.size(),
+                .readBytes = [&]() { return badPng; },
+            },
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = unsupportedV5.size(),
+                .readBytes = [&]() { return unsupportedV5; },
+            },
+            ClipboardImageFormatSource{
+                .available = true,
+                .rawSize = partialBitfieldsDib.size(),
+                .readBytes = [&]() { return partialBitfieldsDib; },
+            });
+        CHECK(resolved.sourceFormat == "CF_DIB");
+        CHECK(resolved.reencodedFromDib);
+        CHECK(verifyPngChunksAndGeometry(resolved.png, 1280, 720));
+        bool sawPngFail = false;
+        bool sawV5Fail = false;
+        bool sawFallbackOk = false;
+        for (const auto& d : resolved.diagnostics) {
+            if (d.find("PNG 校验失败") != std::string::npos) sawPngFail = true;
+            if (d.find("CF_DIBV5") != std::string::npos) sawV5Fail = true;
+            if (d.find("已回退使用 CF_DIB") != std::string::npos) sawFallbackOk = true;
+        }
+        CHECK(sawPngFail && sawV5Fail && sawFallbackOk);
+
+        // Verify odd-width 24bpp BI_RGB stride padding and opaque alpha normalization.
+        const Bytes dib24 = buildTestDib(13, 9, 40, /*BI_RGB=*/0, false, 24);
+        auto decoded24 = decodeDibToBgra(dib24);
+        CHECK(decoded24.has_value() && decoded24->width == 13 && decoded24->height == 9);
+        if (decoded24) {
+            CHECK(decoded24->bgra.size() == 13u * 9u * 4u);
+            CHECK(decoded24->bgra[3] == 255u);
+        }
+        // Verify all-zero 32bpp alpha becomes opaque 255, while real non-zero alpha is preserved.
+        const Bytes dibZeroAlpha = buildTestDib(4, 4, 124, 3, true, 32, 0xFF000000u, 0u);
+        auto decOpaque = decodeDibToBgra(dibZeroAlpha);
+        CHECK(decOpaque.has_value() && decOpaque->bgra[3] == 255u);
+        Bytes dibSemiAlpha = buildTestDib(4, 4, 124, 3, true, 32, 0xFF000000u, 0u);
+        dibSemiAlpha[124u + 3u] = 128u;  // pixel (0,0) has alpha=128, pixel (1,0) stays 0
+        auto decSemi = decodeDibToBgra(dibSemiAlpha);
+        CHECK(decSemi.has_value() && decSemi->bgra[3] == 128u && decSemi->bgra[7] == 0u);
+    }
+
+    // Scenario 3c: 8K full-screen DIB (7680x4320x4 = 132,710,400 B ~126.6 MiB) succeeds under 160 MiB,
+    // while > 160 MiB DIB is cleanly rejected.
+    {
+        const Bytes dib8k = buildTestDib(7680, 4320, 124, /*BI_BITFIELDS=*/3, false, 32);
+        CHECK(dib8k.size() == 124u + 7680u * 4320u * 4u);
+        std::string err8k;
+        const Bytes png8k = convertDibToPng(dib8k, &err8k);
+        CHECK(!png8k.empty());
+        CHECK(verifyPngChunksAndGeometry(png8k, 7680, 4320));
+
+        std::string overErr;
+        CHECK(!isSupportedDibHeader(
+            std::span<const std::uint8_t>(dib8k.data(), 128u), kClipboardMaxRawDibBytes + 1u,
+            &overErr));
+        CHECK(overErr.find("160.0 MiB") != std::string::npos);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+}
+
 int main() {
     testSha();
     testBase64();
@@ -1787,6 +2402,8 @@ int main() {
     testClipboardEchoGuardAndLoopBreaker();
     testClipboardCollectionSyncWireAndDigestVector();
     testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
+    testEngineClipboardBusyRetryAndLimits();
+    testClipboard5KRealWorldScenariosAndDibToPng();
     if (failures == 0) {
         std::printf("dfw tests: all passed\n");
         return 0;

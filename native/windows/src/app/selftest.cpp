@@ -70,9 +70,9 @@ int main() {
     Sleep(80);
     auto readBack = platform->readClipboard();
     const bool textOk =
-        readBack && readBack->formats.contains("public.utf8-plain-text") &&
-        std::string(readBack->formats.at("public.utf8-plain-text").begin(),
-                    readBack->formats.at("public.utf8-plain-text").end()) == marker;
+        readBack.hasSnapshot() && readBack.snapshot.formats.contains("public.utf8-plain-text") &&
+        std::string(readBack.snapshot.formats.at("public.utf8-plain-text").begin(),
+                    readBack.snapshot.formats.at("public.utf8-plain-text").end()) == marker;
     check(textOk, "clipboard text readback");
 
     std::map<std::string, Bytes> htmlFormats;
@@ -83,9 +83,10 @@ int main() {
     Sleep(80);
     auto htmlBack = platform->readClipboard();
     const bool htmlOk =
-        htmlBack && htmlBack->isOwnPublication && htmlBack->formats.contains("public.html") &&
-        std::string(htmlBack->formats.at("public.html").begin(),
-                    htmlBack->formats.at("public.html").end()) == htmlFragment;
+        htmlBack.hasSnapshot() && htmlBack.snapshot.isOwnPublication &&
+        htmlBack.snapshot.formats.contains("public.html") &&
+        std::string(htmlBack.snapshot.formats.at("public.html").begin(),
+                    htmlBack.snapshot.formats.at("public.html").end()) == htmlFragment;
     check(htmlOk, "clipboard HTML roundtrip + origin marker");
 
     std::map<std::string, Bytes> image;
@@ -93,14 +94,14 @@ int main() {
     check(platform->writeClipboard(image), "clipboard PNG write");
     Sleep(80);
     auto imageBack = platform->readClipboard();
-    check(imageBack && imageBack->formats.contains("public.png") &&
-              !imageBack->formats.at("public.png").empty() &&
+    check(imageBack.hasSnapshot() && imageBack.snapshot.formats.contains("public.png") &&
+              !imageBack.snapshot.formats.at("public.png").empty() &&
               platform->imagePixelHash(image["public.png"]) ==
-                  platform->imagePixelHash(imageBack->formats.at("public.png")),
+                  platform->imagePixelHash(imageBack.snapshot.formats.at("public.png")),
           "clipboard PNG/DIB roundtrip + pixel hash");
 
-    if (previous) {
-        platform->writeClipboard(previous->formats);
+    if (previous.hasSnapshot()) {
+        platform->writeClipboard(previous.snapshot.formats);
     } else {
         std::map<std::string, Bytes> empty;
         (void)empty;
