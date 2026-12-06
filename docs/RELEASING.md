@@ -2,7 +2,7 @@
 
 ## 仓库现状
 
-- `main` 是重写的原生实现（v2，单个 SwiftPM package，运行目标 macOS 14+），使用 `.github/workflows/release.yml`、`scripts/package-macos.sh`、`scripts/verify-dmg.sh`、`scripts/release.py`、`scripts/update-cask.py` 与 `scripts/distribution-config.py` 完成双架构打包、签名、公证、Release 发布、Homebrew cask 更新和站点部署。
+- `main` 同时包含 macOS 原生实现（v2，SwiftPM package，macOS 14+）与 Windows 11 原生客户端（`native/windows/`，C++23 协议核心 + WinUI 3），使用 `.github/workflows/release.yml`、`scripts/package-macos.sh`、`scripts/verify-dmg.sh`、`scripts/release.py`、`scripts/update-cask.py` 与 `scripts/distribution-config.py` 完成双架构 macOS 打包、签名、公证，Windows 安装包构建，Release 发布、Homebrew cask 更新和站点部署。
 - v1（`0.8.3` 及更早）的 Rust/Go/Windows 源码与旧发行脚本归档在 `v1-mygo` 分支。
 
 ## 资产契约（继续有效）
@@ -14,6 +14,7 @@
 | `DeskFuse-<version>-arm64.zip` | 签过名的 `DeskFuse.app`；已安装的正式版用它直接替换应用 |
 | `DeskFuse-<version>-x86_64.zip` | Intel 应用包；当前自动更新只在 Apple Silicon 上静默安装 |
 | `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg` | 仅供只认磁盘映像的旧客户端；`build-info.json` 的 `dmg_sha256` 固定指 arm64 DMG |
+| `DeskFuse-windows-x64-setup.exe` | Windows 11 x64 安装包（NSIS，按用户目录安装）；未做 Authenticode 签名，`.manifest.json` 如实记录 `authenticode` 与 `release_signed: false`，`build-info.json` 中该目标为 `not-signed` |
 | `release.json` | 版本、单调构建号和唯一发行 ID；与 bundle 内副本一致 |
 | `build-info.json` | 源 commit、Swift 工具链、各目标签名状态与资产哈希，`minimum_macos` 为 `14.0` |
 | `SHA256SUMS` | 上述资产的 SHA-256；校验和本身不是发行签名 |
@@ -29,17 +30,18 @@
 5. 运行 `python3 scripts/release.py validate`。
 6. 提交并推送 main，等待 main CI 通过。
 7. 只从包含上述全部版本文件的最新提交创建 `vX.Y.Z` tag 并推送。
-8. 等待发行 workflow 的 preflight、打包（arm64 + x86_64）、公证、publish、cask 和 pages 全部成功；随后直接请求自定义域名的 `/api/releases.json` 与 `api/releases/vX.Y.Z/{SHA256SUMS,release.json,build-info.json}` 确认线上元数据已经更新。
+8. 等待发行 workflow 的 preflight、打包（macOS arm64 + x86_64、Windows x64）、公证、publish、cask 和 pages 全部成功；随后直接请求自定义域名的 `/api/releases.json` 与 `api/releases/vX.Y.Z/{SHA256SUMS,release.json,build-info.json}` 确认线上元数据已经更新。
 
 tag 必须同时满足：tag 为 `vX.Y.Z`、tag 提交内 `VERSION` 为 `X.Y.Z`、`release.json.version` 为 `X.Y.Z`。`release.py verify-ci` 会核对 tag 提交上 `macOS arm64 checks` 的结论，重命名 CI job 时必须同步修改。
 
 ## v2 发行流水线要点
 
 1. **打包与签名**：`scripts/package-macos.sh --homebrew` 调用 `interop/build-native-dev-app.py --production --release --arch <arm64|x86_64>` 生成带 `release.json`、许可证、AppIntents 元数据与音频组件的 `DeskFuse.app`，清理非系统 `LC_RPATH` 并完成 Developer ID + hardened runtime 签名。
-2. **磁盘映像与校验**：打包脚本生成 `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg`，由 `scripts/verify-dmg.sh` 校验架构、最低系统 `14.0`、动态库、rpath、签名与元数据一致性。
-3. **公证与离线票据**：`scripts/notarize-macos.sh` 提交 DMG 至 Apple notarytool 并 staple，再对同一签名的 `DeskFuse.app` staple 后重建 `DeskFuse-<version>-<arch>.zip`。
-4. **发布、Cask 与站点**：`.github/workflows/release.yml` 在 `ubuntu-24.04` 上汇总双架构产物，通过 `scripts/release.py inventory --swift ... --macos-only` 与 `publish` 发布 GitHub Prerelease，更新 `Casks/deskfuse.rb` 与 `web/src/config/distribution.json`，并显式触发 `pages.yml` 部署。
-5. **实机验收**：CI 通过不等于实机双设备验收通过；签名包上的剪贴板、文件传输、输入共享与自动更新需单独验收。
+2. **Windows 安装包**：`windows-core` job 在 macOS runner 上用 MinGW 交叉编译 `dfw_native.dll`，`windows-package` job 在 Windows runner 上执行 `native/windows/scripts/package-windows.ps1`：`dotnet publish` 产出 WinUI 3 应用目录，NSIS（`native/windows/installer/DeskFuse.nsi`）打成按用户目录安装的 `DeskFuse-windows-x64-setup.exe`，并写出 `.manifest.json` 与 `.sha256`。当前没有代码签名证书，因此该产物固定为 `not-signed`；`scripts/release.py` 只要求签名声明与 Authenticode 实际状态一致，不会把未签名包当作签名包发布。
+3. **磁盘映像与校验**：打包脚本生成 `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg`，由 `scripts/verify-dmg.sh` 校验架构、最低系统 `14.0`、动态库、rpath、签名与元数据一致性。
+4. **公证与离线票据**：`scripts/notarize-macos.sh` 提交 DMG 至 Apple notarytool 并 staple，再对同一签名的 `DeskFuse.app` staple 后重建 `DeskFuse-<version>-<arch>.zip`。
+5. **发布、Cask 与站点**：`.github/workflows/release.yml` 在 `ubuntu-24.04` 上汇总双架构产物，通过 `scripts/release.py inventory --swift ...` 与 `publish` 把 macOS 与 Windows 产物一起发布为 GitHub Prerelease，更新 `Casks/deskfuse.rb` 与 `web/src/config/distribution.json`，并显式触发 `pages.yml` 部署。
+6. **实机验收**：CI 通过不等于实机双设备验收通过；签名包上的剪贴板、文件传输、输入共享与自动更新需单独验收。
 
 ## 发行仓库合并
 

@@ -5,6 +5,7 @@ import {
   INTEL_DISK_IMAGE,
   REPOSITORY_URL,
   macAppDownload,
+  windowsDownload,
 } from '../config/distribution'
 import { useLatestRelease } from './useLatestRelease'
 
@@ -28,9 +29,10 @@ export function useDownloads() {
   const intel = computed(() =>
     macAppDownload(release.value?.assets, tag.value, INTEL_DISK_IMAGE, 'x86_64'),
   )
-  // Windows 客户端尚未发布，官网只展示「即将推出」，不拼接安装包地址。
+  const windows = computed(() => windowsDownload(release.value?.assets))
   const arm64Size = computed(() => formatSize(arm64.value.size))
   const intelSize = computed(() => formatSize(intel.value.size))
+  const windowsSize = computed(() => formatSize(windows.value.size))
   const date = computed(() => {
     const raw = release.value?.publishedAt
     if (!raw) return ''
@@ -48,6 +50,8 @@ export function useDownloads() {
     intel,
     arm64Size,
     intelSize,
+    windows,
+    windowsSize,
     date,
   }
 }

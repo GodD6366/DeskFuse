@@ -30,6 +30,7 @@ export interface MacDownload {
 
 export const ARM64_DISK_IMAGE = config.assets.arm64
 export const INTEL_DISK_IMAGE = config.assets.x86_64
+export const WINDOWS_INSTALLER = config.assets.windows_x64
 
 /** 与打包脚本一致：`DeskFuse-<version>-<arch>.zip`。 */
 export function appPackageName(tag: string, arch: 'arm64' | 'x86_64'): string {
@@ -39,6 +40,15 @@ export function appPackageName(tag: string, arch: 'arm64' | 'x86_64'): string {
 /** v0.8.0 及更早的 zip 文件名，仍需可读。 */
 export function legacyAppPackageName(arch: 'arm64' | 'x86_64'): string {
   return `DeskFuse-${arch}-update.zip`
+}
+
+/** Windows 安装包固定文件名，未签名，首次运行需在 SmartScreen 里选「仍要运行」。 */
+export function windowsDownload(
+  assets: readonly DownloadAsset[] | null | undefined,
+): DownloadAsset {
+  const installer = assets?.find((asset) => asset.name === WINDOWS_INSTALLER && asset.url)
+  if (installer) return installer
+  return { name: WINDOWS_INSTALLER, url: fallbackAssetUrl(WINDOWS_INSTALLER) }
 }
 
 /**

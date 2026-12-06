@@ -452,7 +452,12 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         });
         var txt = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         txt.Children.Add(new TextBlock { Text = "DeskFuse for Windows", FontSize = 17, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });
-        txt.Children.Add(new TextBlock { Text = "v2 原生预览版 · C++23 核心协议栈 + WinUI 3 界面", FontSize = 12.5, Foreground = DFTheme.Brush("DFSecondaryTextBrush") });
+        var informational = typeof(App).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion;
+        var version = (informational ?? "0.0.0").Split('+')[0];
+        txt.Children.Add(new TextBlock { Text = $"v{version} · C++23 核心协议栈 + WinUI 3 界面", FontSize = 12.5, Foreground = DFTheme.Brush("DFSecondaryTextBrush") });
         row.Children.Add(txt);
         hero.Child = row;
         _contentStack.Children.Add(hero);

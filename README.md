@@ -6,9 +6,9 @@ DeskFuse 使用独立的应用身份、协议和数据目录。首次启动可�
 
 DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享与远程控制。原生界面与交互契约见 [DESIGN.md](DESIGN.md)。
 
-> **仓库状态**：`main` 是重写的 macOS 原生实现（v2，最低系统 macOS 14），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go/Windows 源码与历史发行入口归档在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
+> **仓库状态**：`main` 同时包含 macOS 原生实现（v2，最低系统 macOS 14）与 Windows 11 原生客户端（C++23 协议核心 + WinUI 3），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go 源码与历史发行入口归档在 `v1-mygo` 分支。开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
 
-> 已发布版本：GitHub 提供 macOS arm64、macOS Intel 和 Windows x64 安装包；Windows x64 为 Beta，安装器必须通过 Authenticode 门禁，构建通过不代表安装、NLA 或真实两机验收。
+> 已发布版本：GitHub 提供 macOS arm64、macOS Intel 和 Windows x64 安装包；Windows x64 仍为 Beta，安装器暂未做 Authenticode 签名（首次运行会出现 SmartScreen「未知发布者」提示），构建通过不代表真实两机验收。
 
 ## 能做什么
 
@@ -45,7 +45,7 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 | macOS 14+、Apple Silicon | 主目标平台（v2 原生实现）：发行 arm64 应用包（zip）；DMG 仅供旧客户端兼容 |
 | macOS 26+ | 导航与操作层使用原生 Liquid Glass，旧系统回退标准材质 |
 | macOS 14+、Intel Mac | 发行 x86_64 应用包（zip）与 DMG，功能和实机验收与 arm64 分开记录 |
-| Windows x64 | Beta；提供 Authenticode 签名安装器；安装、SCM、NLA、RemoteApp 和实机验收单独记录 |
+| Windows 11 x64 | Beta：原生客户端与安装包随版本发布；安装包暂未签名，安装、键鼠共享与真实两机验收单独记录 |
 | Linux | 不在首发范围 |
 
 ## 下载与安装
@@ -121,8 +121,8 @@ web/ Casks/         产品站点（含更新镜像）与公开 Homebrew cask
 
 ## 已知限制
 
-- `main` 的 v2 实现尚未做双机实机验收，不能替换现用客户端；已发布版本仍是 v1 构建。
-- v1 的 Windows 安装器为离线桌面包；安装、SCM、会话切换、NLA 和跨平台功能需独立验收。
+- 双机行为仍以真实设备验收为准：CI 通过不代表剪贴板、跨屏、文件传输与自动更新的实机结论。
+- Windows 安装包未做 Authenticode 签名，首次运行需在 SmartScreen 里选「仍要运行」；Windows 端实机验收记录单独维护。
 - 原生 Finder 粘贴、拖出、权限变化、Wi-Fi 键鼠跨屏和真实两机行为不能由 CI 代替。
 - GitHub CI 不签发局域网更新载荷；本机协调端正式包支持 macOS 局域网自动更新，旧版需先手动安装一次基础包，见[发行指南](docs/RELEASING.md)。
 - 日志只记录元数据、状态和哈希；提交问题前检查附件，不上传剪贴板内容、设备密钥或凭据。

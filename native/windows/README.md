@@ -27,7 +27,28 @@ native/windows/scripts/build-windows.sh
 
 产物：`native/windows/artifacts/DeskFuse-Windows-x64.zip`，内含 `DeskFuseWin.exe` 与
 `DeskFuseSelfTest.exe`。exe 为静态链接，除 Windows 系统 DLL 和 UCRT 外不需要额外运行时。
-当前没有签名、安装器和 ARM64 包。
+这是在 macOS 上交叉编译出的核心与旧 Win32 外壳，用于排查协议问题；正式发布的 WinUI 3 客户端
+见下一节。当前没有 Authenticode 签名，也没有 ARM64 包。
+
+### WinUI 3 客户端与安装包
+
+正式发布的 Windows 应用由 WinUI 3 工程（`native/windows/ui/`）构建，需要在 Windows 上执行：
+
+```powershell
+# 在 macOS 上先交叉编译核心：native/windows/scripts/build-windows.sh
+# 产物 native/windows/build/windows-x64/libdfw_native.dll 拷到 Windows 后：
+.\native\windows\scripts\package-windows.ps1 `
+    -ProjectRoot . `
+    -ReleaseMetadata .\release.json `
+    -NativeLibrary C:\path\to\dfw_native.dll `
+    -OutputDirectory dist\windows
+```
+
+脚本先 `dotnet publish` 生成自包含应用目录，再用 NSIS（`native/windows/installer/DeskFuse.nsi`）
+打成按用户目录安装的 `DeskFuse-windows-x64-setup.exe`（装到
+`%LOCALAPPDATA%\Programs\DeskFuse`，不需要管理员权限，卸载保留 `%APPDATA%\DeskFuse`），
+并写出 `.manifest.json` 与 `.sha256`。安装包未做 Authenticode 签名，首次运行会出现
+SmartScreen「未知发布者」，需要选「更多信息 → 仍要运行」。
 
 本机协议回归（macOS 上运行，不需要 Windows）：
 
