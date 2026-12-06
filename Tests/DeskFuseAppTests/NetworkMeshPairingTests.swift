@@ -18,30 +18,50 @@ struct NetworkMeshPairingTests {
         return url
     }
 
-    private func waitUntil(timeout: Duration = .seconds(12), _ condition: () -> Bool) async throws {
+    private func waitUntil(
+        _ stage: String,
+        timeout: Duration = .seconds(12),
+        models: [DevicesModel] = [],
+        _ condition: () -> Bool
+    ) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(30))
         }
-        try #require(condition())
+        try #require(condition(), "\(stage) timed out after \(timeout)\n\(Self.describe(models))")
+    }
+
+    /// Who each model trusts and which main sessions are up, so a timeout says where the mesh stalled.
+    private static func describe(_ models: [DevicesModel]) -> String {
+        let names = Dictionary(uniqueKeysWithValues: models.enumerated().compactMap { index, model in
+            model.identity.map { ($0.deviceID, String(UnicodeScalar(UInt8(65 + index)))) }
+        })
+        return models.enumerated().map { index, model in
+            let peers = model.peers.map { peer in
+                let session = model.pool.session(for: peer.deviceID)
+                let state = session.map { $0.mainActive ? "active" : "session" } ?? "none"
+                return "\(names[peer.deviceID] ?? "?")=\(state)"
+            }
+            return "\(model.identity.flatMap { names[$0.deviceID] } ?? "\(index)"): peers[\(peers.joined(separator: " "))] pairingRequest=\(model.pairingRequest != nil)"
+        }.joined(separator: "\n")
     }
 
     /// Runs the full real product pairing flow (`NativePairingNode` + approval +
     /// pinned reconnect + automatic main connection) between `initiator` and `acceptor`.
-    private func pairAndConnect(initiator: DevicesModel, acceptor: DevicesModel) async throws {
+    private func pairAndConnect(initiator: DevicesModel, acceptor: DevicesModel, all: [DevicesModel]) async throws {
         await acceptor.beginAccepting(bindHost: .ipv4(.loopback))
         let pairingPort = try #require(acceptor.port)
         initiator.host = "127.0.0.1"
         initiator.remotePort = String(pairingPort)
         await initiator.beginConnecting()
 
-        try await waitUntil { acceptor.pairingRequest != nil }
+        try await waitUntil("pairing request", models: all) { acceptor.pairingRequest != nil }
         let request = try #require(acceptor.pairingRequest)
         acceptor.approvePairing(request)
 
         let initiatorID = try #require(initiator.identity?.deviceID)
         let acceptorID = try #require(acceptor.identity?.deviceID)
-        try await waitUntil {
+        try await waitUntil("paired main session", models: all) {
             initiator.peers.contains(where: { $0.deviceID == acceptorID })
                 && acceptor.peers.contains(where: { $0.deviceID == initiatorID })
                 && initiator.pool.session(for: acceptorID)?.mainActive == true
@@ -73,15 +93,15 @@ struct NetworkMeshPairingTests {
             let idC = try #require(modelC.identity?.deviceID)
 
             // 1. Pair A <-> B
-            try await pairAndConnect(initiator: modelA, acceptor: modelB)
+            try await pairAndConnect(initiator: modelA, acceptor: modelB, all: [modelA, modelB, modelC])
             #expect(modelA.peers.map(\.deviceID) == [idB])
             #expect(modelB.peers.map(\.deviceID) == [idA])
 
             // 2. Pair A <-> C (B and C are NEVER manually paired)
-            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+            try await pairAndConnect(initiator: modelA, acceptor: modelC, all: [modelA, modelB, modelC])
 
             // 3. B and C must automatically trust each other AND establish a direct mTLS session.
-            try await waitUntil(timeout: .seconds(15)) {
+            try await waitUntil("B-C mesh link", timeout: .seconds(15), models: [modelA, modelB, modelC]) {
                 modelB.peers.contains(where: { $0.deviceID == idC && $0.introducedBy == idA })
                     && modelC.peers.contains(where: { $0.deviceID == idB && $0.introducedBy == idA })
                     && modelB.pool.session(for: idC)?.mainActive == true
@@ -138,17 +158,17 @@ struct NetworkMeshPairingTests {
             let idC = try #require(modelC.identity?.deviceID)
 
             // Pair A <-> B, then disconnect A <-> B to simulate B going offline.
-            try await pairAndConnect(initiator: modelA, acceptor: modelB)
+            try await pairAndConnect(initiator: modelA, acceptor: modelB, all: [modelA, modelB, modelC])
             modelA.pool.session(for: idB)?.disconnect()
             modelB.pool.session(for: idA)?.disconnect()
-            try await waitUntil {
+            try await waitUntil("A-B disconnected", models: [modelA, modelB]) {
                 modelA.pool.session(for: idB)?.mainActive == false
                     && modelB.pool.session(for: idA)?.mainActive == false
             }
 
             // While B is offline, A pairs with C -> C immediately learns B.
-            try await pairAndConnect(initiator: modelA, acceptor: modelC)
-            try await waitUntil {
+            try await pairAndConnect(initiator: modelA, acceptor: modelC, all: [modelA, modelB, modelC])
+            try await waitUntil("C learns B", models: [modelA, modelB, modelC]) {
                 modelC.peers.contains(where: { $0.deviceID == idB && $0.introducedBy == idA })
             }
             #expect(!modelB.peers.contains(where: { $0.deviceID == idC }))
@@ -167,7 +187,7 @@ struct NetworkMeshPairingTests {
                 mode: .automatic
             )
 
-            try await waitUntil(timeout: .seconds(15)) {
+            try await waitUntil("B reconnects and links C", timeout: .seconds(15), models: [modelA, modelB, modelC]) {
                 modelB.peers.contains(where: { $0.deviceID == idC && $0.introducedBy == idA })
                     && modelB.pool.session(for: idC)?.mainActive == true
                     && modelC.pool.session(for: idB)?.mainActive == true
@@ -204,9 +224,9 @@ struct NetworkMeshPairingTests {
             let idB = try #require(modelB.identity?.deviceID)
             let idC = try #require(modelC.identity?.deviceID)
 
-            try await pairAndConnect(initiator: modelA, acceptor: modelB)
-            try await pairAndConnect(initiator: modelA, acceptor: modelC)
-            try await waitUntil(timeout: .seconds(15)) {
+            try await pairAndConnect(initiator: modelA, acceptor: modelB, all: [modelA, modelB, modelC])
+            try await pairAndConnect(initiator: modelA, acceptor: modelC, all: [modelA, modelB, modelC])
+            try await waitUntil("B-C mesh link", timeout: .seconds(15), models: [modelA, modelB, modelC]) {
                 modelB.pool.session(for: idC)?.mainActive == true
                     && modelC.pool.session(for: idB)?.mainActive == true
             }
@@ -218,8 +238,8 @@ struct NetworkMeshPairingTests {
             await modelA.forget(staleC)
 
             // Re-pair A <-> C; C's tombstones were cleared on leave, so C automatically re-pairs with B.
-            try await pairAndConnect(initiator: modelA, acceptor: modelC)
-            try await waitUntil(timeout: .seconds(15)) {
+            try await pairAndConnect(initiator: modelA, acceptor: modelC, all: [modelA, modelB, modelC])
+            try await waitUntil("C rejoins and links B", timeout: .seconds(15), models: [modelA, modelB, modelC]) {
                 modelC.peers.contains(where: { $0.deviceID == idB && $0.introducedBy == idA })
                     && modelB.pool.session(for: idC)?.mainActive == true
                     && modelC.pool.session(for: idB)?.mainActive == true
@@ -256,14 +276,14 @@ struct NetworkMeshPairingTests {
             let idD = try #require(modelD.identity?.deviceID)
 
             // Network 1: A <-> B; Network 2: C <-> D
-            try await pairAndConnect(initiator: modelA, acceptor: modelB)
-            try await pairAndConnect(initiator: modelC, acceptor: modelD)
+            try await pairAndConnect(initiator: modelA, acceptor: modelB, all: [modelA, modelB, modelC, modelD])
+            try await pairAndConnect(initiator: modelC, acceptor: modelD, all: [modelA, modelB, modelC, modelD])
 
             // Bridge the two networks by pairing A <-> C only.
-            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+            try await pairAndConnect(initiator: modelA, acceptor: modelC, all: [modelA, modelB, modelC, modelD])
 
             // All 4 nodes must automatically learn and connect to every other node (6 links total).
-            try await waitUntil(timeout: .seconds(20)) {
+            try await waitUntil("four-node mesh", timeout: .seconds(20), models: [modelA, modelB, modelC, modelD]) {
                 Set(modelA.peers.map(\.deviceID)) == Set([idB, idC, idD])
                     && Set(modelB.peers.map(\.deviceID)) == Set([idA, idC, idD])
                     && Set(modelC.peers.map(\.deviceID)) == Set([idA, idB, idD])

@@ -1259,6 +1259,10 @@ final class DevicesModel: ObservableObject {
     func ensureMeshSession(for peer: TrustedPeer, hintAddresses: [String] = []) async {
         guard meshAutoConnectEnabled, !stopping, connectionBlocks.isEmpty, let identity,
               peers.contains(where: { $0.deviceID == peer.deviceID }) else { return }
+        // The pairing in progress opens this link itself: its initiator dials the acceptor. A mesh
+        // session opened first would listen (shouldDial follows device IDs), the pairing dial then
+        // finds a session already attempting, and both ends wait for each other.
+        guard node == nil || snapshot?.peer != peer.deviceID else { return }
         if let existing = pool.session(for: peer.deviceID) {
             existing.update(peer: peer)
             existing.wakeDialerIfIdle(hintAddresses: hintAddresses)
