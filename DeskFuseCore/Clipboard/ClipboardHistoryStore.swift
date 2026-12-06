@@ -142,6 +142,41 @@ public struct HistoryEntry: Sendable {
         self.listIDs = listIDs
         self.ocrMatched = ocrMatched
     }
+
+    /// Whether this entry is protected by user organization (favorite or custom list membership).
+    public var isCollectionProtected: Bool { favorite || !listIDs.isEmpty }
+}
+
+public struct HistoryRemovalOptions: OptionSet, Sendable, Equatable {
+    public let rawValue: Int
+
+    public init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    /// Withdraw active offers and cancel in-flight readers/writers for the removed entries.
+    public static let withdrawActiveOffers = HistoryRemovalOptions(rawValue: 1 << 0)
+    /// Release durable current-clipboard protection pins on the removed entries.
+    public static let releaseCurrentPin = HistoryRemovalOptions(rawValue: 1 << 1)
+    /// Allow deleting entries that are favorited or belong to custom lists.
+    public static let includeProtectedCollections = HistoryRemovalOptions(rawValue: 1 << 2)
+
+    /// Explicit deletion for regular history entries (non-favorite and not in any custom list).
+    public static let explicitUnprotected: HistoryRemovalOptions = [.withdrawActiveOffers, .releaseCurrentPin]
+    /// Explicit confirmed deletion for any selected entries, including favorites and custom lists.
+    public static let explicitForce: HistoryRemovalOptions = [.withdrawActiveOffers, .releaseCurrentPin, .includeProtectedCollections]
+}
+
+public struct HistoryRemovalResult: Sendable, Equatable {
+    public let removedIDs: [UUID]
+    public let skippedProtectedIDs: [UUID]
+    public let missingIDs: [UUID]
+
+    public init(removedIDs: [UUID], skippedProtectedIDs: [UUID], missingIDs: [UUID]) {
+        self.removedIDs = removedIDs
+        self.skippedProtectedIDs = skippedProtectedIDs
+        self.missingIDs = missingIDs
+    }
 }
 public struct HistoryStatistics: Codable, Sendable {
     public let entries: Int
@@ -216,22 +251,27 @@ public actor ClipboardHistoryStore {
     private let directoryLease: HistoryDirectoryLease
     private let rootDirectory: URL
     private let databaseURL: URL
-    private let db: HistorySQLite
-    private let blobDirectory: URL
-    private var limits: HistoryLimits
+    let db: HistorySQLite
+    let blobDirectory: URL
+    var limits: HistoryLimits
     private let clock: @Sendable () -> HistoryClock
-    private var deadlines: [UUID: UInt64] = [:]
+    var syncActorID: String = "local"
+    var deadlines: [UUID: UInt64] = [:]
     private var streamWriters: [UUID: HistoryBlobWriter] = [:]
     private var streamReaders: [UUID: HistoryBlobReader] = [:]
     public static let maximumStreamReaders = 4
     public static let maximumStreamWriters = 4
     public static let maximumStreamChunkBytes = 64 * 1024
     public static let streamWriterIdleMilliseconds: UInt64 = 10_000
-    private var readers: [UUID: UUID] = [:] // token -> immutable offer ID
+    var readers: [UUID: UUID] = [:] // token -> immutable offer ID
     private var lastUptime: UInt64
     private var cachedDiskUsage: HistoryDiskUsage?
     public private(set) var maintenanceFailure: String?
     public static let inlineLimit = 64 * 1024
+
+    public func setSyncDeviceID(_ deviceID: DeviceID) {
+        syncActorID = ClipboardCollectionSyncCodec.actorID(for: deviceID)
+    }
 
     public init(directory: URL, limits: HistoryLimits = try! HistoryLimits(), clock: @escaping @Sendable () -> HistoryClock = { .now }) throws {
         try Self.privateDirectory(directory)
@@ -645,6 +685,7 @@ public actor ClipboardHistoryStore {
     /// Offer, Blob, content hash or the original text index.
     public func setTitle(_ id: UUID, title: String?) throws {
         try requireHistory(id)
+        let now = try instant()
         let value = try HistoryCollectionValidation.title(title, limits: limits.collections)
         let old = try db.rows("SELECT title FROM history WHERE id=?", [.text(id.uuidString)]).first?["title"]?.text ?? ""
         let growth = HistoryDiskEstimate.titleGrowth(oldByteCount: old.utf8.count, newByteCount: value.utf8.count)
@@ -659,6 +700,7 @@ public actor ClipboardHistoryStore {
             try db.execute("UPDATE history SET title=? WHERE id=?", [.text(value), .text(id.uuidString)])
             try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id.uuidString)])
             try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(id.uuidString), .text(value)])
+            try recordSyncTitle(historyID: id.uuidString, title: value, now: now.wallMilliseconds)
         }
         bestEffortPostWriteMaintenance()
     }
@@ -730,6 +772,7 @@ public actor ClipboardHistoryStore {
                 "INSERT INTO history_lists(id,name,position,created_at,updated_at) VALUES(?,?,?,?,?)",
                 [.text(id), .text(name), .integer(position), .integer(now.wallMilliseconds), .integer(now.wallMilliseconds)]
             )
+            try recordSyncListUpsert(listID: id, name: name, position: position, createdAt: now.wallMilliseconds, now: now.wallMilliseconds)
             return HistoryList(
                 id: id, name: name, position: position,
                 createdAtMilliseconds: now.wallMilliseconds, updatedAtMilliseconds: now.wallMilliseconds,
@@ -754,17 +797,30 @@ public actor ClipboardHistoryStore {
         } else {
             try refreshDatabasePageLimit()
         }
-        try db.execute(
-            "UPDATE history_lists SET name=?,updated_at=? WHERE id=?",
-            [.text(name), .integer(now.wallMilliseconds), .text(listID)]
-        )
+        try db.transaction {
+            try db.execute(
+                "UPDATE history_lists SET name=?,updated_at=? WHERE id=?",
+                [.text(name), .integer(now.wallMilliseconds), .text(listID)]
+            )
+            if let row = try db.rows("SELECT position,created_at FROM history_lists WHERE id=?", [.text(listID)]).first {
+                try recordSyncListUpsert(
+                    listID: listID,
+                    name: name,
+                    position: row["position"]?.int ?? 0,
+                    createdAt: row["created_at"]?.int ?? now.wallMilliseconds,
+                    now: now.wallMilliseconds
+                )
+            }
+        }
         bestEffortPostWriteMaintenance()
     }
 
     public func deleteList(_ id: String) throws {
         let listID = try HistoryCollectionValidation.listID(id, limits: limits.collections)
         try requireList(listID)
+        let now = try instant()
         try db.transaction {
+            try recordSyncListDelete(listID: listID, now: now.wallMilliseconds)
             try db.execute("DELETE FROM history_list_members WHERE list_id=?", [.text(listID)])
             try db.execute("DELETE FROM history_lists WHERE id=?", [.text(listID)])
         }
@@ -774,11 +830,22 @@ public actor ClipboardHistoryStore {
     public func reorderLists(_ ids: [String]) throws {
         let listIDs = try ids.map { try HistoryCollectionValidation.listID($0, limits: limits.collections) }
         guard Set(listIDs).count == listIDs.count else { throw HistoryError.invalidData }
+        let now = try instant()
         try db.transaction {
             let existing = Set(try db.rows("SELECT id FROM history_lists").compactMap { $0["id"]?.text })
             guard existing == Set(listIDs) else { throw HistoryError.missingEntry }
             for (position, id) in listIDs.enumerated() {
                 try db.execute("UPDATE history_lists SET position=? WHERE id=?", [.integer(Int64(position)), .text(id)])
+                if let row = try db.rows("SELECT name,created_at FROM history_lists WHERE id=?", [.text(id)]).first,
+                   let name = row["name"]?.text {
+                    try recordSyncListUpsert(
+                        listID: id,
+                        name: name,
+                        position: Int64(position),
+                        createdAt: row["created_at"]?.int ?? now.wallMilliseconds,
+                        now: now.wallMilliseconds
+                    )
+                }
             }
         }
         bestEffortPostWriteMaintenance()
@@ -813,6 +880,7 @@ public actor ClipboardHistoryStore {
                 [.text(listID), .text(historyID.uuidString), .integer(position), .integer(now.wallMilliseconds)]
             )
             try db.execute("UPDATE history_lists SET updated_at=? WHERE id=?", [.integer(now.wallMilliseconds), .text(listID)])
+            try recordSyncMembership(historyID: historyID.uuidString, listID: listID, present: true, position: position, now: now.wallMilliseconds)
         }
         bestEffortPostWriteMaintenance()
     }
@@ -826,6 +894,7 @@ public actor ClipboardHistoryStore {
         ) == 1 else { throw HistoryError.missingEntry }
         let now = try instant()
         try db.transaction {
+            try recordSyncMembership(historyID: historyID.uuidString, listID: listID, present: false, position: 0, now: now.wallMilliseconds)
             try db.execute(
                 "DELETE FROM history_list_members WHERE list_id=? AND history_id=?",
                 [.text(listID), .text(historyID.uuidString)]
@@ -848,6 +917,7 @@ public actor ClipboardHistoryStore {
         try requireList(listID)
         let values = historyIDs.map(\.uuidString)
         guard Set(values).count == values.count else { throw HistoryError.invalidData }
+        let now = try instant()
         try db.transaction {
             let existing = Set(try db.rows(
                 "SELECT history_id FROM history_list_members WHERE list_id=?", [.text(listID)]
@@ -858,6 +928,7 @@ public actor ClipboardHistoryStore {
                     "UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
                     [.integer(Int64(position)), .text(listID), .text(id)]
                 )
+                try recordSyncMembership(historyID: id, listID: listID, present: true, position: Int64(position), now: now.wallMilliseconds)
             }
         }
         bestEffortPostWriteMaintenance()
@@ -920,14 +991,18 @@ public actor ClipboardHistoryStore {
 
     public func favorite(_ id: UUID, mode: HistoryFavorite) throws {
         try requireHistory(id)
+        let now = try instant()
         if mode == .offline {
             guard try availability(id.uuidString) == .local else { throw HistoryError.referenceOnly }
             _ = try prepare(id) // Verify actual bytes, not just cached metadata.
         }
         try refreshDatabasePageLimit()
-        try db.execute("UPDATE history SET favorite=?,offline_favorite=? WHERE id=?", [
-            .integer(mode == .none ? 0 : 1), .integer(mode == .offline ? 1 : 0), .text(id.uuidString),
-        ])
+        try db.transaction {
+            try db.execute("UPDATE history SET favorite=?,offline_favorite=? WHERE id=?", [
+                .integer(mode == .none ? 0 : 1), .integer(mode == .offline ? 1 : 0), .text(id.uuidString),
+            ])
+            try recordSyncFavorite(historyID: id.uuidString, favorite: mode != .none, now: now.wallMilliseconds)
+        }
     }
 
     /// Persistent current-clipboard protection. The owner releases this when the
@@ -1055,15 +1130,100 @@ public actor ClipboardHistoryStore {
         return projection
     }
 
-    public func remove(_ historyID: UUID) throws {
-        try requireHistory(historyID)
+    public func remove(_ historyID: UUID, options: HistoryRemovalOptions = []) throws {
+        let result = try remove([historyID], options: options)
+        if result.missingIDs.contains(historyID) { throw HistoryError.missingEntry }
+        if result.skippedProtectedIDs.contains(historyID) { throw HistoryError.protectedEntry }
+    }
+
+    /// Removes multiple history entries in a single transaction and maintenance pass.
+    /// Entries skipped because of protection rules or missing IDs are reported in the result.
+    @discardableResult
+    public func remove(_ historyIDs: [UUID], options: HistoryRemovalOptions = []) throws -> HistoryRemovalResult {
         let now = try instant()
-        guard try !isProtected(historyID.uuidString, now: now.uptimeMilliseconds) else { throw HistoryError.protectedEntry }
-        try db.transaction { try delete(historyID.uuidString); try dropOrphanBlobs() }
-        try sweepFiles()
-        try checkpointDatabase(.truncate)
-        try reclaimPages(maximumPages: 2048)
-        invalidateDiskUsage()
+        guard !historyIDs.isEmpty else {
+            return HistoryRemovalResult(removedIDs: [], skippedProtectedIDs: [], missingIDs: [])
+        }
+        var seen = Set<UUID>()
+        let uniqueIDs = historyIDs.filter { seen.insert($0).inserted }
+        var removedIDs: [UUID] = []
+        var skippedProtectedIDs: [UUID] = []
+        var missingIDs: [UUID] = []
+        var removedOfferIDs = Set<UUID>()
+        var affectedListIDs = Set<String>()
+
+        try db.transaction {
+            for id in uniqueIDs {
+                let key = id.uuidString
+                guard try db.scalar("SELECT COUNT(*) FROM history WHERE id=?", [.text(key)]) == 1 else {
+                    missingIDs.append(id)
+                    continue
+                }
+                if try isProtected(key, now: now.uptimeMilliseconds, options: options) {
+                    skippedProtectedIDs.append(id)
+                    continue
+                }
+                for row in try db.rows("SELECT id FROM offers WHERE history_id=?", [.text(key)]) {
+                    if let offerID = row["id"]?.text.flatMap(UUID.init(uuidString:)) {
+                        removedOfferIDs.insert(offerID)
+                    }
+                }
+                for row in try db.rows("SELECT DISTINCT list_id FROM history_list_members WHERE history_id=?", [.text(key)]) {
+                    if let listID = row["list_id"]?.text {
+                        affectedListIDs.insert(listID)
+                    }
+                }
+                try recordSyncEntryDeletion(historyID: key, now: now.wallMilliseconds)
+                try delete(key)
+                removedIDs.append(id)
+            }
+            for listID in affectedListIDs.sorted() {
+                let ordered = try db.rows(
+                    "SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id",
+                    [.text(listID)]
+                )
+                for (index, row) in ordered.enumerated() {
+                    guard let memberID = row["history_id"]?.text else { throw HistoryError.invalidData }
+                    try db.execute(
+                        "UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
+                        [.integer(Int64(index)), .text(listID), .text(memberID)]
+                    )
+                }
+                try db.execute(
+                    "UPDATE history_lists SET updated_at=? WHERE id=?",
+                    [.integer(now.wallMilliseconds), .text(listID)]
+                )
+            }
+            if !removedIDs.isEmpty {
+                try dropOrphanBlobs()
+            }
+        }
+
+        if !removedIDs.isEmpty {
+            if !removedOfferIDs.isEmpty {
+                for token in streamReaders.filter({ readers[$0.key].map(removedOfferIDs.contains) == true }).map(\.key) {
+                    streamReaders.removeValue(forKey: token)?.close()
+                }
+                readers = readers.filter { !removedOfferIDs.contains($0.value) }
+                for token in streamWriters.filter({ removedOfferIDs.contains($0.value.offerID) }).map(\.key) {
+                    streamWriters.removeValue(forKey: token)?.discard()
+                }
+                for offerID in removedOfferIDs {
+                    deadlines.removeValue(forKey: offerID)
+                }
+            }
+            try sweepFiles()
+            try reconcileDeadlines()
+            try checkpointDatabase(.truncate)
+            try reclaimPages(maximumPages: 2048)
+            invalidateDiskUsage()
+        }
+
+        return HistoryRemovalResult(
+            removedIDs: removedIDs,
+            skippedProtectedIDs: skippedProtectedIDs,
+            missingIDs: missingIDs
+        )
     }
     /// Bounded age-based maintenance; favorites, named lists, readers/writers,
     /// the current clipboard and unexpired offers always take precedence.
@@ -1429,7 +1589,7 @@ public actor ClipboardHistoryStore {
         return data
     }
 
-    private func saveBlob(_ metadata: ClipboardRepresentation, bytes: Data) throws {
+    func saveBlob(_ metadata: ClipboardRepresentation, bytes: Data) throws {
         guard bytes.count == metadata.byteCount, Data(SHA256.hash(data: bytes)) == metadata.sha256 else { throw HistoryError.integrityFailure }
         let hash = metadata.sha256.hex
         if bytes.count > Self.inlineLimit {
@@ -1463,14 +1623,23 @@ public actor ClipboardHistoryStore {
         let local = counts?["local"]?.int ?? 0
         return local == 0 ? .referenceOnly : local == total ? .local : .partial
     }
-    private func isProtected(_ id: String, now: UInt64) throws -> Bool {
-        if try db.scalar("SELECT favorite FROM history WHERE id=?", [.text(id)]) == 1 { return true }
-        if try db.scalar("SELECT COUNT(*) FROM protections WHERE history_id=?", [.text(id)]) > 0 { return true }
-        if try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE history_id=?", [.text(id)]) > 0 { return true }
-        return try db.rows("SELECT id FROM offers WHERE history_id=? AND withdrawn=0", [.text(id)]).contains { row in
-            guard let offer = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { return true }
-            return (deadlines[offer] ?? UInt64.max) > now
+    private func isProtected(_ id: String, now: UInt64, options: HistoryRemovalOptions = []) throws -> Bool {
+        if !options.contains(.includeProtectedCollections) {
+            if try db.scalar("SELECT favorite FROM history WHERE id=?", [.text(id)]) == 1 { return true }
+            if try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE history_id=?", [.text(id)]) > 0 { return true }
         }
+        if !options.contains(.releaseCurrentPin) {
+            if try db.scalar("SELECT COUNT(*) FROM protections WHERE history_id=? AND kind='current'", [.text(id)]) > 0 { return true }
+        }
+        if !options.contains(.withdrawActiveOffers) {
+            if try db.scalar("SELECT COUNT(*) FROM protections WHERE history_id=? AND kind!='current'", [.text(id)]) > 0 { return true }
+            let hasLiveOffer = try db.rows("SELECT id FROM offers WHERE history_id=? AND withdrawn=0", [.text(id)]).contains { row in
+                guard let offer = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { return true }
+                return (deadlines[offer] ?? UInt64.max) > now
+            }
+            if hasLiveOffer { return true }
+        }
+        return false
     }
     /// Delete only unprotected history, oldest first. Protected IDs are
     /// collected once, so trimming one victim does not rescan every row and
@@ -1522,7 +1691,7 @@ public actor ClipboardHistoryStore {
         return (payload, external)
     }
 
-    private func indexText(_ bytes: Data, for id: String) throws {
+    func indexText(_ bytes: Data, for id: String) throws {
         let text = String(decoding: bytes.prefix(HistoryDiskEstimate.maximumIndexedTextBytes), as: UTF8.self)
         try db.execute("UPDATE history SET preview=? WHERE id=?", [.text(String(text.prefix(16_384))), .text(id)])
         try db.execute("UPDATE history_fts SET text=? WHERE id=?", [.text(text), .text(id)])
@@ -1662,15 +1831,15 @@ public actor ClipboardHistoryStore {
             }
         }
     }
-    private func delete(_ id: String) throws {
+    func delete(_ id: String) throws {
         try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id)])
         try db.execute("DELETE FROM history_fts WHERE id=?", [.text(id)])
         try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id)])
         try db.execute("DELETE FROM history_list_members WHERE history_id=?", [.text(id)])
         try db.execute("DELETE FROM history WHERE id=?", [.text(id)])
     }
-    private func dropOrphanBlobs() throws { try db.execute("DELETE FROM blobs WHERE hash NOT IN (SELECT hash FROM representations)") }
-    private func reconcileDeadlines() throws {
+    func dropOrphanBlobs() throws { try db.execute("DELETE FROM blobs WHERE hash NOT IN (SELECT hash FROM representations)") }
+    func reconcileDeadlines() throws {
         let live = Set(try db.rows("SELECT id FROM offers WHERE withdrawn=0").compactMap { $0["id"]?.text.flatMap(UUID.init(uuidString:)) })
         deadlines = deadlines.filter { live.contains($0.key) }
     }
@@ -1691,7 +1860,7 @@ public actor ClipboardHistoryStore {
             memberCount: Int(members)
         )
     }
-    private func instant() throws -> HistoryClock {
+    func instant() throws -> HistoryClock {
         guard !db.isClosed else { throw HistoryError.cancelled }
         let now = clock()
         guard now.uptimeMilliseconds >= lastUptime, now.wallMilliseconds >= 0 else { throw HistoryError.invalidData }
@@ -1705,7 +1874,7 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    private func invalidateDiskUsage() { cachedDiskUsage = nil }
+    func invalidateDiskUsage() { cachedDiskUsage = nil }
 
     private func diskUsage(force: Bool = false) throws -> HistoryDiskUsage {
         if !force, let cachedDiskUsage { return cachedDiskUsage }
@@ -1857,7 +2026,7 @@ public actor ClipboardHistoryStore {
         _ = try db.scalar("PRAGMA max_page_count = \(pages)")
     }
 
-    private func refreshDatabasePageLimit() throws {
+    func refreshDatabasePageLimit() throws {
         let usage = try diskUsage()
         try applyDatabasePageLimit(additionalExternalBytes: 0, usage: usage)
     }
@@ -1885,7 +2054,7 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    private func bestEffortPostWriteMaintenance() {
+    func bestEffortPostWriteMaintenance() {
         do {
             try finishWriteMaintenance()
             maintenanceFailure = nil
@@ -1943,7 +2112,7 @@ public actor ClipboardHistoryStore {
               metadata.st_mode & S_IFMT == S_IFDIR,
               (metadata.st_mode & 0o077) == 0 else { throw HistoryError.unsafeDirectory }
     }
-    private func sweepFiles() throws {
+    func sweepFiles() throws {
         try Self.sweepFiles(db: db, directory: blobDirectory, preserving: Set(streamWriters.values.map { $0.temporary.lastPathComponent }))
         invalidateDiskUsage()
     }
@@ -2003,6 +2172,10 @@ public actor ClipboardHistoryStore {
             try db.execute("CREATE INDEX IF NOT EXISTS history_lists_order ON history_lists(position,id)")
             try db.execute("CREATE INDEX IF NOT EXISTS history_list_members_order ON history_list_members(list_id,position,history_id)")
             try db.execute("CREATE INDEX IF NOT EXISTS history_list_members_history ON history_list_members(history_id)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_list_sync(list_id TEXT PRIMARY KEY,name TEXT NOT NULL,position INTEGER NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,updated_by TEXT NOT NULL,deleted INTEGER NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_entry_sync(content_hash TEXT PRIMARY KEY,favorite INTEGER NOT NULL,favorite_updated_at INTEGER NOT NULL,favorite_updated_by TEXT NOT NULL,title TEXT NOT NULL,title_updated_at INTEGER NOT NULL,title_updated_by TEXT NOT NULL,deleted_at INTEGER NOT NULL,deleted_by TEXT NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_member_sync(list_id TEXT NOT NULL,content_hash TEXT NOT NULL,present INTEGER NOT NULL,position INTEGER NOT NULL,updated_at INTEGER NOT NULL,updated_by TEXT NOT NULL,PRIMARY KEY(list_id,content_hash))")
+            try db.execute("CREATE INDEX IF NOT EXISTS history_member_sync_hash ON history_member_sync(content_hash)")
             if version < 3 {
                 try db.execute("DELETE FROM history_title_fts")
                 try db.execute("INSERT INTO history_title_fts(id,title) SELECT id,title FROM history WHERE title<>''")
@@ -2031,10 +2204,10 @@ private final class HistoryDirectoryLease {
     deinit { release() }
 }
 
-private extension Sequence where Element == UInt8 {
+extension Sequence where Element == UInt8 {
     var hex: String { map { String(format: "%02x", $0) }.joined() }
 }
-private extension Data {
+extension Data {
     init?(hex: String) {
         guard hex.utf8.count == 64, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         let chars = Array(hex)

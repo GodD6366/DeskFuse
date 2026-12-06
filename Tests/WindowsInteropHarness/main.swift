@@ -1,4 +1,5 @@
 import CryptoKit
+import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
 
@@ -28,8 +29,11 @@ private final class Harness {
     let initialText: String?
     let autoInput: Bool
     let targetOnly: Bool
+    let syncCollections: Bool
     var pairing: NativePairingNode?
     var main: NativeMainNode?
+    var historySession: HistorySession?
+    var collectionSync: ClipboardCollectionSyncConnection?
     var approvedContext: Data?
     var peerDevice: DeviceID?
     var targets: [InputDisplayDescriptor] = []
@@ -47,17 +51,21 @@ private final class Harness {
     var targetLease: InputLease?
     var targetDisplayID = "mac-harness-display"
 
-    init(identity: NativeIdentity, directory: URL, localName: String, initialText: String?, autoInput: Bool, targetOnly: Bool) {
+    init(identity: NativeIdentity, directory: URL, localName: String, initialText: String?, autoInput: Bool, targetOnly: Bool, syncCollections: Bool = false) {
         self.identity = identity
         peerDirectory = directory
         self.localName = localName
         self.initialText = initialText
         self.autoInput = autoInput
         self.targetOnly = targetOnly
+        self.syncCollections = syncCollections
     }
 
     func start() async throws {
         try FileManager.default.createDirectory(at: peerDirectory, withIntermediateDirectories: true)
+        if syncCollections {
+            try await seedCollectionHistory()
+        }
         let node = try await NativePairingNode.open(
             identity: identity, role: .acceptor, directory: peerDirectory,
             duration: 120_000, approval: .receiverConfirmation, localName: localName
@@ -84,10 +92,50 @@ private final class Harness {
         hlog("PAIR listening port=\(port) device=\(DeviceID.description(identity.deviceID)) name=\(localName)")
     }
 
+    func seedCollectionHistory() async throws {
+        let histDir = peerDirectory.appendingPathComponent("History", isDirectory: true)
+        let store = try ClipboardHistoryStore(directory: histDir)
+        await store.setSyncDeviceID(identity.deviceID)
+
+        let localOnly = try LocalClipboardSnapshot(source: identity.deviceID, bytes: ["public.utf8-plain-text": Data("mac-local-only".utf8)])
+        _ = try await store.store(try PreparedClipboard(offer: localOnly.offer, downloaded: localOnly.bytes))
+
+        let favSnap = try LocalClipboardSnapshot(source: identity.deviceID, bytes: ["public.utf8-plain-text": Data("mac-fav-text".utf8)])
+        let favID = try await store.store(try PreparedClipboard(offer: favSnap.offer, downloaded: favSnap.bytes))
+        try await store.favorite(favID, mode: .offline)
+        try await store.setTitle(favID, title: "Mac收藏笔记")
+
+        var bigPng = Data(count: 130 * 1024)
+        for i in 0..<bigPng.count { bigPng[i] = UInt8((i * 19 + 5) & 0xFF) }
+        let imgSnap = try LocalClipboardSnapshot(source: identity.deviceID, bytes: ["public.png": bigPng])
+        let imgID = try await store.store(try PreparedClipboard(offer: imgSnap.offer, downloaded: imgSnap.bytes))
+        let list = try await store.createList(name: "Mac列表")
+        try await store.addListMember(imgID, to: list.id)
+        try await store.close()
+
+        historySession = try await HistorySession.open(directory: peerDirectory)
+        hlog("COLLECTION_SEEDED digest=\(try await historySession!.collectionSyncDigest())")
+    }
+
+    func logCollectionStatus(_ state: ClipboardCollectionSyncState) {
+        guard let session = historySession else { return }
+        Task { @MainActor in
+            let lists = (try? await session.lists()) ?? []
+            let rows = (try? await session.rows(query: "", favorites: false, limit: 100)) ?? []
+            let missing = (try? await session.missingCollectionBlobs()) ?? []
+            let digest = (try? await session.collectionSyncDigest()) ?? "-"
+            let listNames = lists.map(\.name).sorted().joined(separator: ",")
+            let previews = rows.map(\.preview).joined(separator: "|")
+            hlog("COLLECTION_SYNC state=\(state) digest=\(digest) lists=\(listNames) items=\(rows.count) missing=\(missing.count) previews=\(previews)")
+        }
+    }
+
     func openMain(peer: TrustedPeer) async {
         do {
+            var caps: ControlCapabilities = [.heartbeat, .clipboard, .input]
+            if syncCollections { caps.insert(.clipboardCollections) }
             let options = ControlSessionOptions(
-                capabilities: [.heartbeat, .clipboard, .input],
+                capabilities: caps,
                 required: [.heartbeat],
                 receiveMaximum: 2 * 1024 * 1024
             )
@@ -101,6 +149,22 @@ private final class Harness {
                 hlog("MAIN phase=\(snapshot.phase.rawValue) transport=\(snapshot.transport.rawValue) port=\(snapshot.listeningPort.map(String.init) ?? "-")")
                 if snapshot.phase == .active, !self.initialOfferSent {
                     self.initialOfferSent = true
+                    if self.syncCollections, let session = self.historySession, node.clipboardCollectionsAvailable {
+                        do {
+                            let sync = try ClipboardCollectionSyncConnection(main: node, peerDeviceID: peer.deviceID, session: session)
+                            sync.onChanged = { [weak self] state in
+                                self?.logCollectionStatus(state)
+                            }
+                            sync.onLibraryUpdated = { [weak self] in
+                                if let current = self?.collectionSync?.state {
+                                    self?.logCollectionStatus(current)
+                                }
+                            }
+                            self.collectionSync = sync
+                        } catch {
+                            hlog("COLLECTION_SYNC init failed \(error)")
+                        }
+                    }
                     if self.targetOnly {
                         self.announceTargets()
                         Task { [weak self] in
@@ -472,10 +536,11 @@ struct HarnessMain {
         let initialText = arguments.count > 3 && !arguments[3].isEmpty ? arguments[3] : nil
         let autoInput = arguments.contains("--auto-input")
         let targetOnly = arguments.contains("--target-only")
+        let syncCollections = arguments.contains("--sync-collections")
         do {
             let identity = try NativeIdentity.loadOrCreate(fileURL: directory.appendingPathComponent("identity.key"))
             hlog("IDENTITY device=\(DeviceID.description(identity.deviceID))")
-            let harness = Harness(identity: identity, directory: directory, localName: name, initialText: initialText, autoInput: autoInput, targetOnly: targetOnly)
+            let harness = Harness(identity: identity, directory: directory, localName: name, initialText: initialText, autoInput: autoInput, targetOnly: targetOnly, syncCollections: syncCollections)
             try await harness.start()
             while true { try await Task.sleep(for: .seconds(3600)) }
         } catch {

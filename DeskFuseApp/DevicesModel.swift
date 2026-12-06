@@ -397,6 +397,12 @@ final class DevicesModel: ObservableObject {
         }
     }
 
+    func notifyClipboardCollectionsChanged() {
+        for session in sessions {
+            session.notifyClipboardCollectionsChanged()
+        }
+    }
+
     func localClipboardChanged(_ observation: ObservedClipboard) {
         guard !stopping else { return }
         let recipients = sessions.compactMap { session -> (session: DevicesPeerSession, epoch: UInt64)? in

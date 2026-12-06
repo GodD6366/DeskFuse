@@ -613,4 +613,101 @@ struct ClipboardHistoryTests {
         #expect(try await store.search("", listID: list.id).map(\.id) == [idA, idB])
         try await store.close()
     }
+
+    @Test func explicitUnprotectedRemovalDeletesWithinRetentionWindowAndCurrentPinWhileProtectingFavoritesAndLists() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try f.store()
+        let list = try await store.createList(name: "保留列表")
+
+        // Default 10-minute retention window (600_000 ms); do not advance the clock.
+        let plainSnap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("plain recent item".utf8)])
+        let pinnedSnap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("pinned recent item".utf8)])
+        let favSnap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("favorite item".utf8)])
+        let listSnap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("listed item".utf8)])
+
+        let plainID = try await store.store(prepared(plainSnap))
+        let pinnedID = try await store.store(prepared(pinnedSnap))
+        let favID = try await store.store(prepared(favSnap))
+        let listEntryID = try await store.store(prepared(listSnap))
+        let missingID = UUID()
+
+        _ = try await store.protectCurrent(pinnedID)
+        try await store.favorite(favID, mode: .reference)
+        try await store.addListMember(listEntryID, to: list.id)
+
+        // Default low-level remove still respects retention and pins.
+        await #expect(throws: HistoryError.protectedEntry) { try await store.remove(plainID) }
+
+        // Explicit unprotected batch removal deletes recent & current-pinned plain entries
+        // while keeping favorites and custom-list members protected.
+        let result = try await store.remove(
+            [plainID, pinnedID, favID, listEntryID, plainID, missingID],
+            options: .explicitUnprotected
+        )
+        #expect(result.removedIDs == [plainID, pinnedID])
+        #expect(result.skippedProtectedIDs == [favID, listEntryID])
+        #expect(result.missingIDs == [missingID])
+
+        let remaining = try await store.search("")
+        #expect(Set(remaining.map(\.id)) == [favID, listEntryID])
+        #expect(try await store.search("plain recent").isEmpty)
+        #expect(try await store.search("pinned recent").isEmpty)
+        try await store.close()
+    }
+
+    @Test func explicitForceRemovalDeletesProtectedCollectionsAndCompactsListPositions() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try f.store()
+        let list = try await store.createList(name: "常用")
+
+        let idA = try await store.store(prepared(try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("alpha".utf8)])))
+        let idB = try await store.store(prepared(try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("beta".utf8)])))
+        let idC = try await store.store(prepared(try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("gamma".utf8)])))
+        let idD = try await store.store(prepared(try LocalClipboardSnapshot(source: historySource, bytes: ["public.utf8-plain-text": Data("delta".utf8)])))
+
+        try await store.favorite(idB, mode: .reference)
+        try await store.addListMember(idA, to: list.id)
+        try await store.addListMember(idB, to: list.id)
+        try await store.addListMember(idC, to: list.id)
+
+        let result = try await store.remove([idA, idB], options: .explicitForce)
+        #expect(result.removedIDs == [idA, idB])
+        #expect(result.skippedProtectedIDs.isEmpty)
+        #expect(result.missingIDs.isEmpty)
+
+        try await store.addListMember(idD, to: list.id)
+        let contents = try await store.list(list.id)
+        #expect(contents.members.map(\.historyID) == [idC, idD])
+        #expect(contents.members.map(\.position) == [0, 1])
+        try await store.close()
+    }
+
+    @Test func explicitRemovalCancelsInFlightOfferReaderAndBlobWriter() async throws {
+        let f = HistoryFixture()
+        defer { f.remove() }
+        let store = try f.store()
+
+        let readableSnap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.png": Data(repeating: 3, count: 70_000)])
+        let readableID = try await store.store(prepared(readableSnap))
+        let readToken = try await store.beginOfferRead(readableSnap.offer.entryID)
+
+        let writableSnap = try LocalClipboardSnapshot(source: historySource, bytes: ["public.png": Data(repeating: 7, count: 70_000)])
+        let writableID = try await store.store(PreparedClipboard(offer: writableSnap.offer))
+        let writeToken = try await store.beginBlobWrite(offerID: writableSnap.offer.entryID, type: "public.png")
+        try await store.appendBlobWrite(writeToken, offset: 0, bytes: Data(repeating: 7, count: 1024))
+
+        let result = try await store.remove([readableID, writableID], options: .explicitUnprotected)
+        #expect(result.removedIDs == [readableID, writableID])
+        await #expect(throws: HistoryError.cancelled) { try await store.read(readToken, type: "public.png") }
+        await #expect(throws: HistoryError.cancelled) { try await store.appendBlobWrite(writeToken, offset: 1024, bytes: Data([7])) }
+
+        let partialStreams = try FileManager.default.contentsOfDirectory(
+            atPath: f.directory.appendingPathComponent("blobs").path
+        ).filter { $0.hasSuffix(".stream") }
+        #expect(partialStreams.isEmpty)
+        #expect(try await store.statistics().entries == 0)
+        try await store.close()
+    }
 }

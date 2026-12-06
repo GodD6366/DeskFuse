@@ -78,9 +78,12 @@ DFW_API void dfw_decline_file(DfwHandle* handle);
 DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id);
 DFW_API void dfw_toggle_favorite(DfwHandle* handle, const char* item_id);
 DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id);
+DFW_API void dfw_delete_history_items(DfwHandle* handle, const char* item_ids_json_utf8,
+                                      int include_protected);
 DFW_API void dfw_clear_history(DfwHandle* handle);
 DFW_API void dfw_create_list(DfwHandle* handle, const char* name_utf8);
 DFW_API void dfw_create_list_with_item(DfwHandle* handle, const char* name_utf8, const char* item_id);
+DFW_API void dfw_rename_list(DfwHandle* handle, const char* list_id, const char* name_utf8);
 DFW_API void dfw_delete_list(DfwHandle* handle, const char* list_id);
 DFW_API void dfw_toggle_item_list(DfwHandle* handle, const char* item_id, const char* list_id);
 

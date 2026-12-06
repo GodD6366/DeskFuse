@@ -25,6 +25,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private string _searchQuery = "";
     private bool _gridMode = true;     // 2-column grid matches macOS screenshot default
     private string? _selectedItemId;
+    private bool _selectionMode;
+    private readonly HashSet<string> _selectedIds = new();
+    private string? _selectionAnchorId;
+    private bool _deleteDialogOpen;
 
     private EngineState _state = new();
     private ClipboardHistoryData _history = new();
@@ -40,10 +44,17 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private readonly Button _syncToggleBtn = new();
     private readonly TextBox _searchBox = new();
     private readonly StackPanel _filterChipsHost = new() { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _selectModeBtn = new();
     private readonly Button _listModeBtn = new();
     private readonly Button _gridModeBtn = new();
     private readonly Grid _cardsHost = new();
     private readonly ScrollViewer _cardsScroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    private readonly Border _batchBar = new() { Visibility = Visibility.Collapsed };
+    private readonly TextBlock _batchCountText = new() { FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _batchProtectedHint = new() { FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _batchSelectAllBtn = new();
+    private readonly Button _batchDeleteBtn = new();
+    private readonly Button _batchDoneBtn = new();
 
     // Right inspector UI
     private readonly Grid _inspectorRoot = new();
@@ -80,6 +91,46 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private Border? _searchIconWrap;
 
     public ClipboardItem? SelectedItem => _filteredItems.FirstOrDefault(i => i.Id == _selectedItemId);
+    public bool IsSelectionMode => _selectionMode;
+
+    public void ExitSelectionMode()
+    {
+        if (!_selectionMode && _selectedIds.Count == 0) return;
+        _selectionMode = false;
+        _selectedIds.Clear();
+        _selectionAnchorId = null;
+        RenderToolbar();
+        RenderHistoryCards();
+        UpdateBatchBar();
+    }
+
+    public void SelectAllVisible()
+    {
+        if (_filteredItems.Count == 0) return;
+        _selectionMode = true;
+        foreach (var item in _filteredItems)
+        {
+            _selectedIds.Add(item.Id);
+        }
+        _selectionAnchorId = _filteredItems[0].Id;
+        RenderToolbar();
+        RenderHistoryCards();
+        UpdateBatchBar();
+    }
+
+    public void HandleDeleteShortcut()
+    {
+        if (_selectionMode)
+        {
+            var targets = _filteredItems.Where(i => _selectedIds.Contains(i.Id)).ToList();
+            if (targets.Count > 0) RequestDeleteItems(targets);
+            return;
+        }
+        if (SelectedItem is not null)
+        {
+            RequestDeleteItems(new[] { SelectedItem });
+        }
+    }
 
     public ClipboardPage(IAppShell shell)
     {
@@ -133,6 +184,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         {
             _searchIconWrap.Child = DFIcons.Make(DFIconKind.Search, 14, DFTheme.Brush("DFSecondaryTextBrush"));
         }
+        _batchBar.Background = DFTheme.Brush("DFCardBackgroundBrush");
+        _batchBar.BorderBrush = DFTheme.Brush("DFBorderBrush");
+        _batchCountText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
+        _batchProtectedHint.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
     }
 
     private void BuildLayout()
@@ -245,7 +300,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _searchBox.TextChanged += (_, _) =>
         {
             _searchQuery = _searchBox.Text.Trim();
+            ResetSelectionOnFilterChange();
+            RenderToolbar();
             RenderHistoryCards();
+            UpdateBatchBar();
             RenderInspector();
         };
         searchContainer.Children.Add(_searchBox);
@@ -305,16 +363,48 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         modeStack.Children.Add(_listModeBtn);
         modeStack.Children.Add(_gridModeBtn);
         modeSwitchWrap.Child = modeStack;
-        Grid.SetColumn(modeSwitchWrap, 1);
-        toolbar.Children.Add(modeSwitchWrap);
+
+        _selectModeBtn.Style = DFTheme.Style("DFSecondaryButton");
+        _selectModeBtn.Padding = new Thickness(10, 4, 10, 4);
+        _selectModeBtn.MinHeight = 28;
+        _selectModeBtn.CornerRadius = new CornerRadius(9);
+        _selectModeBtn.FontSize = 12;
+        _selectModeBtn.Click += (_, _) =>
+        {
+            if (_selectionMode)
+            {
+                ExitSelectionMode();
+            }
+            else
+            {
+                _selectionMode = true;
+                _selectedIds.Clear();
+                _selectionAnchorId = _selectedItemId;
+                RenderToolbar();
+                RenderHistoryCards();
+                UpdateBatchBar();
+            }
+        };
+
+        var toolbarRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        toolbarRight.Children.Add(_selectModeBtn);
+        toolbarRight.Children.Add(modeSwitchWrap);
+        Grid.SetColumn(toolbarRight, 1);
+        toolbar.Children.Add(toolbarRight);
         Grid.SetRow(toolbar, 2);
         midGrid.Children.Add(toolbar);
 
-        // Cards ScrollViewer
+        // Cards ScrollViewer + floating batch action bar
+        var cardsArea = new Grid();
         _cardsScroll.Padding = new Thickness(18, 2, 18, 18);
         _cardsScroll.Content = _cardsHost;
-        Grid.SetRow(_cardsScroll, 3);
-        midGrid.Children.Add(_cardsScroll);
+        cardsArea.Children.Add(_cardsScroll);
+
+        BuildBatchBar();
+        cardsArea.Children.Add(_batchBar);
+
+        Grid.SetRow(cardsArea, 3);
+        midGrid.Children.Add(cardsArea);
 
         midBorder.Child = midGrid;
         Grid.SetColumn(midBorder, 1);
@@ -527,12 +617,121 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         Child = text,
     };
 
+    private void BuildBatchBar()
+    {
+        _batchBar.CornerRadius = new CornerRadius(12);
+        _batchBar.Padding = new Thickness(12, 8, 12, 8);
+        _batchBar.Margin = new Thickness(18, 0, 18, 14);
+        _batchBar.BorderThickness = new Thickness(1);
+        _batchBar.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _batchBar.VerticalAlignment = VerticalAlignment.Bottom;
+        _batchBar.Background = DFTheme.Brush("DFCardBackgroundBrush");
+        _batchBar.BorderBrush = DFTheme.Brush("DFBorderBrush");
+
+        var barGrid = new Grid();
+        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var leftInfo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        leftInfo.Children.Add(_batchCountText);
+        leftInfo.Children.Add(_batchProtectedHint);
+        Grid.SetColumn(leftInfo, 0);
+        barGrid.Children.Add(leftInfo);
+
+        var rightBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+
+        _batchSelectAllBtn.Style = DFTheme.Style("DFSecondaryButton");
+        _batchSelectAllBtn.Padding = new Thickness(10, 4, 10, 4);
+        _batchSelectAllBtn.MinHeight = 28;
+        _batchSelectAllBtn.FontSize = 12;
+        _batchSelectAllBtn.Click += (_, _) =>
+        {
+            bool allSelected = _filteredItems.Count > 0 && _filteredItems.All(i => _selectedIds.Contains(i.Id));
+            if (allSelected)
+            {
+                _selectedIds.Clear();
+            }
+            else
+            {
+                foreach (var item in _filteredItems) _selectedIds.Add(item.Id);
+            }
+            RenderHistoryCards();
+            UpdateBatchBar();
+        };
+
+        _batchDeleteBtn.Style = DFTheme.Style("DFDangerSolidButton");
+        _batchDeleteBtn.Padding = new Thickness(12, 4, 12, 4);
+        _batchDeleteBtn.MinHeight = 28;
+        _batchDeleteBtn.FontSize = 12;
+        _batchDeleteBtn.Click += (_, _) =>
+        {
+            var targets = _filteredItems.Where(i => _selectedIds.Contains(i.Id)).ToList();
+            if (targets.Count > 0) RequestDeleteItems(targets);
+        };
+
+        _batchDoneBtn.Style = DFTheme.Style("DFSecondaryButton");
+        _batchDoneBtn.Padding = new Thickness(10, 4, 10, 4);
+        _batchDoneBtn.MinHeight = 28;
+        _batchDoneBtn.FontSize = 12;
+        _batchDoneBtn.Content = "完成";
+        _batchDoneBtn.Click += (_, _) => ExitSelectionMode();
+
+        rightBtns.Children.Add(_batchSelectAllBtn);
+        rightBtns.Children.Add(_batchDeleteBtn);
+        rightBtns.Children.Add(_batchDoneBtn);
+        Grid.SetColumn(rightBtns, 1);
+        barGrid.Children.Add(rightBtns);
+
+        _batchBar.Child = barGrid;
+    }
+
+    private void ResetSelectionOnFilterChange()
+    {
+        if (!_selectionMode && _selectedIds.Count == 0) return;
+        _selectionMode = false;
+        _selectedIds.Clear();
+        _selectionAnchorId = null;
+    }
+
+    private static bool IsProtectedItem(ClipboardItem item) =>
+        item.Favorite || (item.ListIds is not null && item.ListIds.Count > 0);
+
+    private void UpdateBatchBar()
+    {
+        _cardsScroll.Padding = _selectionMode
+            ? new Thickness(18, 2, 18, 76)
+            : new Thickness(18, 2, 18, 18);
+        if (!_selectionMode)
+        {
+            _batchBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        _batchBar.Visibility = Visibility.Visible;
+        var selectedItems = _filteredItems.Where(i => _selectedIds.Contains(i.Id)).ToList();
+        int count = selectedItems.Count;
+        int protectedCount = selectedItems.Count(IsProtectedItem);
+
+        _batchCountText.Text = $"已选 {count} 条";
+        _batchCountText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
+        _batchProtectedHint.Text = protectedCount > 0 ? $"含 {protectedCount} 条收藏/列表" : "";
+        _batchProtectedHint.Visibility = protectedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _batchProtectedHint.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
+
+        bool allSelected = _filteredItems.Count > 0 && count == _filteredItems.Count;
+        _batchSelectAllBtn.Content = allSelected ? "取消全选" : "全选";
+        _batchSelectAllBtn.IsEnabled = _filteredItems.Count > 0;
+
+        _batchDeleteBtn.Content = count > 0 ? $"删除 ({count})" : "删除";
+        _batchDeleteBtn.IsEnabled = count > 0;
+    }
+
     private void RefreshAll()
     {
         UpdateSyncHeader();
         RenderRail();
         RenderToolbar();
         RenderHistoryCards();
+        UpdateBatchBar();
         RenderInspector();
     }
 
@@ -589,24 +788,24 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
         _railListPanel.Children.Add(MakeRailRow("全部", DFIconKind.Inbox, c.Total,
             _kindFilter is null && !_favoritesOnly && _listFilterId is null,
-            () => { _kindFilter = null; _favoritesOnly = false; _listFilterId = null; RefreshAll(); }));
+            () => { _kindFilter = null; _favoritesOnly = false; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); }));
 
         _railListPanel.Children.Add(MakeRailSection("类型"));
         _railListPanel.Children.Add(MakeRailRow("文字", DFIconKind.AlignLeft, c.Text,
             _kindFilter == "text",
-            () => { _kindFilter = "text"; _favoritesOnly = false; _listFilterId = null; RefreshAll(); }));
+            () => { _kindFilter = "text"; _favoritesOnly = false; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); }));
         _railListPanel.Children.Add(MakeRailRow("图片", DFIconKind.Image, c.Image,
             _kindFilter == "image",
-            () => { _kindFilter = "image"; _favoritesOnly = false; _listFilterId = null; RefreshAll(); }));
+            () => { _kindFilter = "image"; _favoritesOnly = false; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); }));
         _railListPanel.Children.Add(MakeRailRow("富文本", DFIconKind.FileText, c.Rich,
             _kindFilter == "rich",
-            () => { _kindFilter = "rich"; _favoritesOnly = false; _listFilterId = null; RefreshAll(); }));
+            () => { _kindFilter = "rich"; _favoritesOnly = false; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); }));
         _railListPanel.Children.Add(MakeRailRow("链接", DFIconKind.Link, c.Link,
             _kindFilter == "link",
-            () => { _kindFilter = "link"; _favoritesOnly = false; _listFilterId = null; RefreshAll(); }));
+            () => { _kindFilter = "link"; _favoritesOnly = false; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); }));
         _railListPanel.Children.Add(MakeRailRow("收藏", DFIconKind.Star, c.Favorite,
             _favoritesOnly,
-            () => { _kindFilter = null; _favoritesOnly = true; _listFilterId = null; RefreshAll(); }));
+            () => { _kindFilter = null; _favoritesOnly = true; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); }));
 
         _railListPanel.Children.Add(MakeRailSection("我的列表"));
         foreach (var list in _history.Lists)
@@ -614,9 +813,13 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             var listCopy = list;
             var rowBtn = MakeRailRow(list.Name, DFIconKind.Folder, list.Count,
                 _listFilterId == list.Id,
-                () => { _kindFilter = null; _favoritesOnly = false; _listFilterId = listCopy.Id; RefreshAll(); });
+                () => { _kindFilter = null; _favoritesOnly = false; _listFilterId = listCopy.Id; ResetSelectionOnFilterChange(); RefreshAll(); });
 
             var ctx = new MenuFlyout();
+            var renameItem = new MenuFlyoutItem { Text = "重命名列表…" };
+            renameItem.Click += (_, _) => PromptRenameList(listCopy);
+            ctx.Items.Add(renameItem);
+
             var delItem = new MenuFlyoutItem { Text = $"删除列表「{list.Name}」" };
             delItem.Click += (_, _) =>
             {
@@ -756,7 +959,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             });
             chipRow.Children.Add(DFIcons.Make(DFIconKind.X, 11.5, DFTheme.Brush("DFAccentBrush")));
             chipBtn.Content = chipRow;
-            chipBtn.Click += (_, _) => { _kindFilter = null; _favoritesOnly = false; _listFilterId = null; RefreshAll(); };
+            chipBtn.Click += (_, _) => { _kindFilter = null; _favoritesOnly = false; _listFilterId = null; ResetSelectionOnFilterChange(); RefreshAll(); };
             _filterChipsHost.Children.Add(chipBtn);
         }
         else
@@ -770,6 +973,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             });
         }
 
+        _selectModeBtn.Content = _selectionMode ? "完成" : "多选";
+        _selectModeBtn.IsEnabled = _history.Items.Count > 0 || _selectionMode;
         _listModeBtn.Background = !_gridMode ? DFTheme.Brush("DFCardBackgroundBrush") : new SolidColorBrush(Colors.Transparent);
         _gridModeBtn.Background = _gridMode ? DFTheme.Brush("DFCardBackgroundBrush") : new SolidColorBrush(Colors.Transparent);
         _listModeBtn.Content = DFIcons.Make(DFIconKind.List, 13.5, !_gridMode ? DFTheme.Brush("DFPrimaryTextBrush") : DFTheme.Brush("DFGlassLegibleTextBrush"));
@@ -796,10 +1001,21 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         if (_filteredItems.Count == 0)
         {
             _selectedItemId = null;
+            _selectedIds.Clear();
+            _selectionAnchorId = null;
         }
-        else if (_selectedItemId is null || _filteredItems.All(i => i.Id != _selectedItemId))
+        else
         {
-            _selectedItemId = _filteredItems[0].Id;
+            var visibleSet = new HashSet<string>(_filteredItems.Select(i => i.Id));
+            _selectedIds.RemoveWhere(id => !visibleSet.Contains(id));
+            if (_selectionAnchorId is not null && !visibleSet.Contains(_selectionAnchorId))
+            {
+                _selectionAnchorId = null;
+            }
+            if (_selectedItemId is null || !visibleSet.Contains(_selectedItemId))
+            {
+                _selectedItemId = _filteredItems[0].Id;
+            }
         }
     }
 
@@ -892,14 +1108,30 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         }
     }
 
+    private Border BuildSelectionBadge(bool isChecked)
+    {
+        return new Border
+        {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(9),
+            Background = isChecked ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFCardBackgroundBrush"),
+            BorderBrush = isChecked ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
+            BorderThickness = new Thickness(1.5),
+            Child = isChecked ? DFIcons.Make(DFIconKind.Check, 11, new SolidColorBrush(Colors.White)) : null,
+            IsHitTestVisible = false,
+        };
+    }
+
     private Border BuildGridCard(ClipboardItem item)
     {
-        bool selected = item.Id == _selectedItemId;
+        bool isMultiSelected = _selectionMode && _selectedIds.Contains(item.Id);
+        bool selected = isMultiSelected || (!_selectionMode && item.Id == _selectedItemId);
         var card = new Border
         {
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(13, 11, 13, 10),
-            Background = selected ? DFTheme.Brush("DFCardBackgroundBrush") : DFTheme.Brush("DFCardBackgroundBrush"),
+            Background = DFTheme.Brush("DFCardBackgroundBrush"),
             BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(selected ? 1.6 : 1),
         };
@@ -992,6 +1224,14 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         stack.Children.Add(foot);
 
         outer.Children.Add(stack);
+        if (_selectionMode)
+        {
+            var badge = BuildSelectionBadge(isMultiSelected);
+            badge.HorizontalAlignment = HorizontalAlignment.Right;
+            badge.VerticalAlignment = VerticalAlignment.Top;
+            badge.Margin = new Thickness(0, -3, -3, 0);
+            outer.Children.Add(badge);
+        }
         card.Child = outer;
         AttachCardInteractions(card, item);
         return card;
@@ -999,7 +1239,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     private Border BuildListCard(ClipboardItem item)
     {
-        bool selected = item.Id == _selectedItemId;
+        bool isMultiSelected = _selectionMode && _selectedIds.Contains(item.Id);
+        bool selected = isMultiSelected || (!_selectionMode && item.Id == _selectedItemId);
         var card = new Border
         {
             CornerRadius = new CornerRadius(10),
@@ -1014,17 +1255,22 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        var leading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+        if (_selectionMode)
+        {
+            leading.Children.Add(BuildSelectionBadge(isMultiSelected));
+        }
         var badge = new Border
         {
             Width = 32,
             Height = 32,
             CornerRadius = new CornerRadius(8),
             Background = DFTheme.Brush("DFSubtleSurfaceBrush"),
-            Margin = new Thickness(0, 0, 10, 0),
             Child = DFIcons.Make(DFFormat.KindIcon(item.Kind), 14, DFTheme.Brush("DFAccentBrush")),
         };
-        Grid.SetColumn(badge, 0);
-        g.Children.Add(badge);
+        leading.Children.Add(badge);
+        Grid.SetColumn(leading, 0);
+        g.Children.Add(leading);
 
         var textCol = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         textCol.Children.Add(new TextBlock
@@ -1064,8 +1310,63 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private void AttachCardInteractions(Border card, ClipboardItem item)
     {
         var itemCopy = item;
-        card.PointerPressed += (_, _) =>
+        card.PointerPressed += (_, e) =>
         {
+            if (!e.GetCurrentPoint(card).Properties.IsLeftButtonPressed) return;
+            var ctrlDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Control)
+                & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+            var shiftDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Shift)
+                & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+
+            if (shiftDown)
+            {
+                _selectionMode = true;
+                var anchorId = _selectionAnchorId ?? _selectedItemId ?? itemCopy.Id;
+                int startIdx = _filteredItems.FindIndex(i => i.Id == anchorId);
+                int endIdx = _filteredItems.FindIndex(i => i.Id == itemCopy.Id);
+                if (startIdx >= 0 && endIdx >= 0)
+                {
+                    int lo = Math.Min(startIdx, endIdx);
+                    int hi = Math.Max(startIdx, endIdx);
+                    for (int idx = lo; idx <= hi; idx++)
+                    {
+                        _selectedIds.Add(_filteredItems[idx].Id);
+                    }
+                }
+                else
+                {
+                    _selectedIds.Add(itemCopy.Id);
+                }
+                _selectionAnchorId ??= itemCopy.Id;
+                _selectedItemId = itemCopy.Id;
+                RenderToolbar();
+                RenderHistoryCards();
+                UpdateBatchBar();
+                RenderInspector();
+                return;
+            }
+
+            if (ctrlDown || _selectionMode)
+            {
+                if (!_selectionMode)
+                {
+                    _selectionMode = true;
+                    _selectedIds.Clear();
+                }
+                if (!_selectedIds.Add(itemCopy.Id))
+                {
+                    _selectedIds.Remove(itemCopy.Id);
+                }
+                _selectionAnchorId = itemCopy.Id;
+                _selectedItemId = itemCopy.Id;
+                RenderToolbar();
+                RenderHistoryCards();
+                UpdateBatchBar();
+                RenderInspector();
+                return;
+            }
+
+            _selectionAnchorId = itemCopy.Id;
             if (_selectedItemId != itemCopy.Id)
             {
                 _selectedItemId = itemCopy.Id;
@@ -1075,12 +1376,13 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         };
         card.DoubleTapped += (_, _) =>
         {
+            if (_selectionMode) return;
             _selectedItemId = itemCopy.Id;
             CopySelectedItem();
         };
         card.RightTapped += (_, e) =>
         {
-            if (_selectedItemId != itemCopy.Id)
+            if (!(_selectionMode && _selectedIds.Contains(itemCopy.Id)) && _selectedItemId != itemCopy.Id)
             {
                 _selectedItemId = itemCopy.Id;
                 RenderHistoryCards();
@@ -1270,14 +1572,36 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         flyout.Items.Add(BuildAddToListSubMenu(itemCopy));
         flyout.Items.Add(new MenuFlyoutSeparator());
 
-        var del = new MenuFlyoutItem { Text = "删除这条记录" };
-        del.Click += (_, _) =>
+        if (_selectionMode && _selectedIds.Contains(itemCopy.Id) && _selectedIds.Count > 1)
         {
-            _shell.Engine.DeleteHistoryItem(itemCopy.Id);
-            _shell.ShowToast("已删除剪贴板记录");
-            _shell.RefreshNow();
-        };
-        flyout.Items.Add(del);
+            var targets = _filteredItems.Where(i => _selectedIds.Contains(i.Id)).ToList();
+            var batchDel = new MenuFlyoutItem { Text = $"删除已选中的 {targets.Count} 条" };
+            batchDel.Click += (_, _) => RequestDeleteItems(targets);
+            flyout.Items.Add(batchDel);
+
+            var exitSel = new MenuFlyoutItem { Text = "退出多选" };
+            exitSel.Click += (_, _) => ExitSelectionMode();
+            flyout.Items.Add(exitSel);
+        }
+        else
+        {
+            var multiSelect = new MenuFlyoutItem { Text = "批量选择" };
+            multiSelect.Click += (_, _) =>
+            {
+                _selectionMode = true;
+                _selectedIds.Clear();
+                _selectedIds.Add(itemCopy.Id);
+                _selectionAnchorId = itemCopy.Id;
+                RenderToolbar();
+                RenderHistoryCards();
+                UpdateBatchBar();
+            };
+            flyout.Items.Add(multiSelect);
+
+            var del = new MenuFlyoutItem { Text = "删除这条记录" };
+            del.Click += (_, _) => RequestDeleteItems(new[] { itemCopy });
+            flyout.Items.Add(del);
+        }
         return flyout;
     }
 
@@ -1290,14 +1614,121 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         flyout.Items.Add(new MenuFlyoutSeparator());
 
         var del = new MenuFlyoutItem { Text = "删除这条记录" };
-        del.Click += (_, _) =>
-        {
-            _shell.Engine.DeleteHistoryItem(item.Id);
-            _shell.ShowToast("已删除剪贴板记录");
-            _shell.RefreshNow();
-        };
+        del.Click += (_, _) => RequestDeleteItems(new[] { item });
         flyout.Items.Add(del);
         flyout.ShowAt(_moreBtn);
+    }
+
+    private async void RequestDeleteItems(IReadOnlyList<ClipboardItem> rawTargets)
+    {
+        var seen = new HashSet<string>();
+        var targets = new List<ClipboardItem>();
+        foreach (var item in rawTargets)
+        {
+            if (seen.Add(item.Id)) targets.Add(item);
+        }
+        if (targets.Count == 0) return;
+
+        var protectedItems = targets.Where(IsProtectedItem).ToList();
+        var unprotectedItems = targets.Where(i => !IsProtectedItem(i)).ToList();
+
+        if (protectedItems.Count == 0)
+        {
+            var ids = targets.Select(i => i.Id).ToList();
+            _shell.Engine.DeleteHistoryItems(ids, includeProtected: false);
+            foreach (var id in ids) _selectedIds.Remove(id);
+            if (_selectionMode && _selectedIds.Count == 0) ExitSelectionMode();
+            _shell.ShowToast(ids.Count == 1 ? "已删除剪贴板记录" : $"已删除 {ids.Count} 条记录");
+            _shell.RefreshNow();
+            return;
+        }
+
+        if (_deleteDialogOpen || XamlRoot is null) return;
+        _deleteDialogOpen = true;
+        try
+        {
+            int favCount = protectedItems.Count(i => i.Favorite);
+            int listCount = protectedItems.Count(i => i.ListIds is not null && i.ListIds.Count > 0);
+            string detail;
+            if (targets.Count == 1)
+            {
+                if (favCount > 0 && listCount > 0) detail = "这条记录已收藏且已加入自定义列表，删除后将从收藏和列表中移除并同步到已配对设备。";
+                else if (favCount > 0) detail = "这条记录已收藏，删除后将从收藏中移除并同步到已配对设备。";
+                else detail = "这条记录已加入自定义列表，删除后将从所属列表移除并同步到已配对设备。";
+            }
+            else
+            {
+                detail = $"选中的 {targets.Count} 条记录中包含 {protectedItems.Count} 条已收藏或已加入列表的记录，删除后将一并移除并同步到已配对设备。";
+            }
+
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                Title = targets.Count == 1 ? "确认删除受保护记录？" : $"确认删除 {targets.Count} 条记录？",
+                Content = detail,
+                PrimaryButtonText = targets.Count == 1 ? "仍要删除" : $"删除全部 {targets.Count} 条",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+            };
+            if (unprotectedItems.Count > 0)
+            {
+                dialog.SecondaryButtonText = $"仅删除未收藏和未分组的 {unprotectedItems.Count} 条";
+            }
+
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary)
+            {
+                var ids = targets.Select(i => i.Id).ToList();
+                _shell.Engine.DeleteHistoryItems(ids, includeProtected: true);
+                foreach (var id in ids) _selectedIds.Remove(id);
+                if (_selectionMode && _selectedIds.Count == 0) ExitSelectionMode();
+                _shell.ShowToast(ids.Count == 1 ? "已删除剪贴板记录" : $"已删除 {ids.Count} 条记录");
+                _shell.RefreshNow();
+            }
+            else if (result == ContentDialogResult.Secondary && unprotectedItems.Count > 0)
+            {
+                var ids = unprotectedItems.Select(i => i.Id).ToList();
+                _shell.Engine.DeleteHistoryItems(ids, includeProtected: false);
+                foreach (var id in ids) _selectedIds.Remove(id);
+                if (_selectionMode && _selectedIds.Count == 0) ExitSelectionMode();
+                _shell.ShowToast($"已删除 {ids.Count} 条未收藏和未分组记录");
+                _shell.RefreshNow();
+            }
+        }
+        finally
+        {
+            _deleteDialogOpen = false;
+        }
+    }
+
+    private async void PromptRenameList(ClipboardListInfo list)
+    {
+        if (XamlRoot is null) return;
+        var box = new TextBox { Text = list.Name, PlaceholderText = "输入新的列表名称", Width = 320 };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "重命名列表",
+            Content = box,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+        };
+        dialog.PrimaryButtonClick += (_, args) =>
+        {
+            var name = box.Text.Trim();
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                args.Cancel = true;
+                return;
+            }
+            _shell.Engine.RenameList(list.Id, name);
+            _shell.ShowToast($"已重命名列表为「{name}」");
+            _shell.RefreshNow();
+        };
+        await dialog.ShowAsync();
     }
 
     private async void PromptCreateList(ClipboardItem? addingItem = null)

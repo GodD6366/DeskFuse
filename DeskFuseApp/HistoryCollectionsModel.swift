@@ -112,11 +112,10 @@ extension HistoryModel {
             try await session.deleteList(id)
             if listID == id {
                 listID = nil
-                await refreshLists()
-                await refresh()
-            } else {
-                await refreshLists()
             }
+            runtime.historyChanged()
+            await refreshLists()
+            await refresh()
             showCollectionNotice("已删除列表，历史内容仍保留")
             return true
         } catch is CancellationError {
@@ -170,10 +169,9 @@ extension HistoryModel {
         defer { actionBusy = false }
         do {
             try await session.addListMember(historyID, to: target)
+            runtime.historyChanged()
             await refreshLists()
-            if listID == target {
-                await refresh()
-            }
+            await refresh()
             showCollectionNotice("已加入“\(targetName)”")
             return true
         } catch is CancellationError {
@@ -196,10 +194,9 @@ extension HistoryModel {
         defer { actionBusy = false }
         do {
             try await session.removeListMember(historyID, from: target)
+            runtime.historyChanged()
             await refreshLists()
-            if self.listID == target {
-                await refresh()
-            }
+            await refresh()
             showCollectionNotice("已从“\(targetName)”移除")
             return true
         } catch is CancellationError {

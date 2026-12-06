@@ -24,7 +24,8 @@ constexpr std::uint32_t transferCapabilities = capTransfer | capBulk | capDataSt
 constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInput |
                                             transferCapabilities | capRemoteView |
                                             capScreenLayoutSync | capWallpaperPull |
-                                            capInputEnvironment | capNetworkMembership;
+                                            capInputEnvironment | capNetworkMembership |
+                                            capClipboardCollections;
 
 std::string sanitizeWallpaperId(const std::string& id) {
     std::string out;
@@ -275,6 +276,7 @@ void Engine::run() {
     localDeviceName_ = sanitizeLocalDeviceName(platform_.deviceName());
     {
         std::lock_guard lock(historyMutex_);
+        history_.setSyncActorId(clipboardCollectionActorId(identity_->deviceId));
         history_.load();
     }
     screenCrossingEnabled_ = config_.screenCrossingEnabled;
@@ -519,6 +521,14 @@ void Engine::handleCommand(const EngineCommand& command) {
             config_.clipboardEnabled = command.enabled;
             saveConfig();
             appendLog(command.enabled ? "剪贴板同步已开启" : "剪贴板同步已关闭");
+            if (command.enabled) {
+                triggerCollectionSyncNow();
+            } else {
+                primaryCollectionSync_.reset();
+                for (auto& [_, session] : meshSessions_) {
+                    session.collectionSync.reset();
+                }
+            }
             break;
         case EngineCommand::Kind::setInput:
             config_.inputAllowed = command.enabled;
@@ -707,13 +717,30 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         }
         case EngineCommand::Kind::toggleFavorite: {
-            std::lock_guard lock(historyMutex_);
-            history_.toggleFavorite(command.itemId);
+            bool changed = false;
+            {
+                std::lock_guard lock(historyMutex_);
+                changed = history_.toggleFavorite(command.itemId, epochMs());
+            }
+            if (changed) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::deleteHistoryItem: {
-            std::lock_guard lock(historyMutex_);
-            history_.deleteItem(command.itemId);
+            bool changed = false;
+            {
+                std::lock_guard lock(historyMutex_);
+                changed = history_.deleteItem(command.itemId, epochMs());
+            }
+            if (changed) triggerCollectionSyncNow();
+            break;
+        }
+        case EngineCommand::Kind::deleteHistoryItems: {
+            std::size_t removed = 0;
+            {
+                std::lock_guard lock(historyMutex_);
+                removed = history_.deleteItems(command.itemIds, command.enabled, epochMs());
+            }
+            if (removed > 0) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::clearHistory: {
@@ -726,23 +753,48 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         }
         case EngineCommand::Kind::createList: {
-            std::lock_guard lock(historyMutex_);
-            history_.createList(command.auxText, epochMs());
+            std::string createdId;
+            {
+                std::lock_guard lock(historyMutex_);
+                createdId = history_.createList(command.auxText, epochMs());
+            }
+            if (!createdId.empty()) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::createListWithItem: {
-            std::lock_guard lock(historyMutex_);
-            history_.createListWithItem(command.auxText, command.itemId, epochMs());
+            std::string createdId;
+            {
+                std::lock_guard lock(historyMutex_);
+                createdId = history_.createListWithItem(command.auxText, command.itemId, epochMs());
+            }
+            if (!createdId.empty()) triggerCollectionSyncNow();
+            break;
+        }
+        case EngineCommand::Kind::renameList: {
+            bool changed = false;
+            {
+                std::lock_guard lock(historyMutex_);
+                changed = history_.renameList(command.itemId, command.auxText, epochMs());
+            }
+            if (changed) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::deleteList: {
-            std::lock_guard lock(historyMutex_);
-            history_.deleteList(command.itemId);
+            bool changed = false;
+            {
+                std::lock_guard lock(historyMutex_);
+                changed = history_.deleteList(command.itemId, epochMs());
+            }
+            if (changed) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::toggleItemInList: {
-            std::lock_guard lock(historyMutex_);
-            history_.toggleItemInList(command.itemId, command.auxText);
+            bool changed = false;
+            {
+                std::lock_guard lock(historyMutex_);
+                changed = history_.toggleItemInList(command.itemId, command.auxText, epochMs());
+            }
+            if (changed) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::refreshDiscovery:
@@ -1304,6 +1356,7 @@ void Engine::disconnect(bool keepTrust) {
     mainReadySent_ = false;
     outgoingClip_.reset();
     incomingClip_.reset();
+    primaryCollectionSync_.reset();
     pairConfirmReceived_ = false;
     pairPinnedEndpointReceived_ = false;
     pairCompleteSent_ = false;
@@ -1919,6 +1972,7 @@ void Engine::closeMainFeatures() {
     closingRemoteStream_ = 0;
     bulk_.reset();
     transfer_.disconnect();
+    primaryCollectionSync_.reset();
     stopControlMac(false);
     roleMachine_.setPeerDisconnected();
     syncEdgeMonitor();
@@ -2316,6 +2370,8 @@ void Engine::commitPairing() {
         demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
         demoted.pingRttMs = pingRttMs_;
         demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
+        demoted.collectionSync = std::move(primaryCollectionSync_);
+        primaryCollectionSync_.reset();
         demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
         if (mainListener_.isOpen()) {
             mainListener_.close();
@@ -2510,6 +2566,16 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
                 config_.peer, config_.peerName.empty() ? "Mac" : config_.peerName, envelope.payload);
             break;
         }
+        case 17: {
+            if (!mainActive_ || (mainCapabilities_ & capClipboardCollections) == 0 ||
+                !config_.clipboardEnabled) {
+                break;
+            }
+            handleCollectionSyncMessage(
+                link, mainBinding_, mainPeerReceiveMaximum_, primaryCollectionSync_, config_.peer,
+                config_.peerName.empty() ? "Mac" : config_.peerName, envelope.payload, nowMs());
+            break;
+        }
         default:
             break;
     }
@@ -2569,6 +2635,11 @@ void Engine::activateMain() {
     controllerCapturing_ = false;
     pendingCrossEntry_.reset();
     broadcastNetworkMembership();
+    primaryCollectionSync_.reset();
+    if (config_.clipboardEnabled && (mainCapabilities_ & capClipboardCollections) != 0 && mainLink_) {
+        pollCollectionSyncPeer(*mainLink_, mainBinding_, mainPeerReceiveMaximum_,
+                               primaryCollectionSync_, nowMs(), true);
+    }
     rebuildScreenLayout();
     syncEdgeMonitor();
 }
@@ -3412,6 +3483,7 @@ void Engine::tick(std::uint64_t now) {
     if (supportsTransfer()) transfer_.tick(now);
     observeTransferHistory();
     clipboardTick(now);
+    pollAllCollectionSync(now);
     if (now - lastDisplayPoll_ >= 10000) {
         lastDisplayPoll_ = now;
         refreshLocalDisplays();
@@ -4379,6 +4451,426 @@ void Engine::startMeshClipboardDownload(MeshPeerSession& session, IncomingClip& 
     session.incomingClip.reset();
 }
 
+bool Engine::sendCollectionSyncOnLink(Link& link, const Binding& binding,
+                                      std::uint32_t peerReceiveMaximum,
+                                      const ClipboardCollectionSyncMessage& message) {
+    if (link.failed || link.controlId == 0) return false;
+    try {
+        const auto payload = encodeClipboardCollectionSyncMessage(message);
+        const auto body = encodeControlClipboardCollections(binding, payload);
+        if (peerReceiveMaximum > 0 && body.size() > peerReceiveMaximum) {
+            appendLog("收藏与列表同步消息超出对端接收上限");
+            return false;
+        }
+        sendControlOnLink(link, body);
+        return true;
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送收藏与列表同步消息失败: ") + e.what());
+        return false;
+    }
+}
+
+void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
+                                         std::uint32_t peerReceiveMaximum,
+                                         CollectionSyncPeerState& state, const DeviceId& peerId,
+                                         const std::string& peerName, const Bytes& payload,
+                                         std::uint64_t now) {
+    ClipboardCollectionSyncMessage msg;
+    try {
+        msg = decodeClipboardCollectionSyncMessage(payload);
+    } catch (const std::exception& e) {
+        appendLog(std::string("忽略无效的收藏与列表同步消息: ") + e.what());
+        state.inbound.reset();
+        state.activeBlobFetch.reset();
+        return;
+    }
+
+    auto blobKey = [](const std::string& contentHash, const std::string& type) {
+        return contentHash + "|" + type;
+    };
+
+    try {
+        switch (msg.kind) {
+            case ClipboardCollectionMessageKind::summary: {
+                std::string localDigest;
+                {
+                    std::lock_guard lock(historyMutex_);
+                    localDigest = history_.collectionSyncDigest();
+                }
+                if (msg.digest == localDigest) {
+                    ClipboardCollectionSyncMessage ack;
+                    ack.kind = ClipboardCollectionMessageKind::ack;
+                    ack.digest = localDigest;
+                    sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, ack);
+                    enqueueMissingCollectionBlobs(link, binding, peerReceiveMaximum, state,
+                                                  std::nullopt, now);
+                } else {
+                    state.peerAcknowledged.clear();
+                    if (!state.inbound) {
+                        const auto round = uuidString(randomUuid());
+                        state.inbound = CollectionSyncInboundRound{
+                            .round = round,
+                            .expectedCursor = 0,
+                            .digest = std::nullopt,
+                            .count = 0,
+                            .expiresMs = now + 30000,
+                        };
+                        ClipboardCollectionSyncMessage req;
+                        req.kind = ClipboardCollectionMessageKind::request;
+                        req.round = round;
+                        req.cursor = 0;
+                        sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, req);
+                    }
+                }
+                break;
+            }
+            case ClipboardCollectionMessageKind::request: {
+                if (msg.cursor == 0) {
+                    if (state.outbound && state.outbound->round != msg.round &&
+                        now < state.outbound->expiresMs) {
+                        ClipboardCollectionSyncMessage unavail;
+                        unavail.kind = ClipboardCollectionMessageKind::unavailable;
+                        unavail.round = msg.round;
+                        sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, unavail);
+                        return;
+                    }
+                    if (!state.outbound || state.outbound->round != msg.round) {
+                        ClipboardCollectionSnapshot snap;
+                        {
+                            std::lock_guard lock(historyMutex_);
+                            snap = history_.exportCollectionSyncSnapshot(true);
+                        }
+                        state.outbound = CollectionSyncOutboundRound{
+                            .round = msg.round,
+                            .snapshot = std::move(snap),
+                            .nextCursor = 0,
+                            .expiresMs = now + 30000,
+                        };
+                    }
+                }
+                if (!state.outbound || state.outbound->round != msg.round ||
+                    state.outbound->nextCursor != msg.cursor || now >= state.outbound->expiresMs) {
+                    ClipboardCollectionSyncMessage unavail;
+                    unavail.kind = ClipboardCollectionMessageKind::unavailable;
+                    unavail.round = msg.round;
+                    sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, unavail);
+                    return;
+                }
+                auto page = ClipboardHistoryStore::buildCollectionSyncPage(
+                    state.outbound->snapshot, msg.round, msg.cursor);
+                if (page.more) {
+                    state.outbound->nextCursor = page.nextCursor;
+                    state.outbound->expiresMs = now + 30000;
+                } else {
+                    state.outbound.reset();
+                }
+                sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, page);
+                break;
+            }
+            case ClipboardCollectionMessageKind::page: {
+                if (state.abandonedRounds.contains(msg.round)) return;
+                if (!state.inbound || state.inbound->round != msg.round ||
+                    state.inbound->expectedCursor != msg.cursor ||
+                    (state.inbound->digest && *state.inbound->digest != msg.digest) ||
+                    state.inbound->count + msg.entries.size() > kClipboardCollectionsMaxEntries ||
+                    now >= state.inbound->expiresMs) {
+                    state.inbound.reset();
+                    return;
+                }
+                ClipboardCollectionMergeOutcome outcome;
+                {
+                    std::lock_guard lock(historyMutex_);
+                    outcome = history_.mergeCollectionSync(msg.lists, msg.entries, peerName,
+                                                           epochMs());
+                }
+                if (outcome.changed) {
+                    updateSnapshot();
+                    triggerCollectionSyncNow(peerId);
+                }
+                if (msg.more) {
+                    state.inbound->expectedCursor = msg.nextCursor;
+                    state.inbound->digest = msg.digest;
+                    state.inbound->count += msg.entries.size();
+                    state.inbound->expiresMs = now + 30000;
+                    ClipboardCollectionSyncMessage req;
+                    req.kind = ClipboardCollectionMessageKind::request;
+                    req.round = msg.round;
+                    req.cursor = msg.nextCursor;
+                    sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, req);
+                } else {
+                    state.inbound.reset();
+                    std::string currentDigest;
+                    {
+                        std::lock_guard lock(historyMutex_);
+                        currentDigest = history_.collectionSyncDigest();
+                    }
+                    if (currentDigest == msg.digest) {
+                        ClipboardCollectionSyncMessage ack;
+                        ack.kind = ClipboardCollectionMessageKind::ack;
+                        ack.digest = currentDigest;
+                        sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, ack);
+                    }
+                    if (state.lastSentDigest != currentDigest || currentDigest != msg.digest) {
+                        ClipboardCollectionSyncMessage summary;
+                        summary.kind = ClipboardCollectionMessageKind::summary;
+                        summary.digest = currentDigest;
+                        if (sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, summary)) {
+                            state.lastSentDigest = currentDigest;
+                        }
+                    }
+                    enqueueMissingCollectionBlobs(link, binding, peerReceiveMaximum, state,
+                                                  std::move(outcome.missingBlobs), now);
+                }
+                break;
+            }
+            case ClipboardCollectionMessageKind::ack: {
+                std::string localDigest;
+                {
+                    std::lock_guard lock(historyMutex_);
+                    localDigest = history_.collectionSyncDigest();
+                }
+                if (localDigest == msg.digest) {
+                    state.peerAcknowledged = msg.digest;
+                }
+                enqueueMissingCollectionBlobs(link, binding, peerReceiveMaximum, state,
+                                              std::nullopt, now);
+                break;
+            }
+            case ClipboardCollectionMessageKind::unavailable: {
+                if (state.inbound && state.inbound->round == msg.round) {
+                    if (state.abandonedRounds.size() < 1024) {
+                        state.abandonedRounds.insert(msg.round);
+                    }
+                    state.inbound.reset();
+                }
+                break;
+            }
+            case ClipboardCollectionMessageKind::blobRequest: {
+                std::optional<ClipboardCollectionSyncMessage> chunk;
+                {
+                    std::lock_guard lock(historyMutex_);
+                    chunk = history_.readCollectionBlobChunk(msg.contentHash, msg.type, msg.offset,
+                                                             kClipboardCollectionsMaxChunkBytes);
+                }
+                if (chunk) {
+                    sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, *chunk);
+                } else {
+                    ClipboardCollectionSyncMessage unavail;
+                    unavail.kind = ClipboardCollectionMessageKind::blobUnavailable;
+                    unavail.contentHash = msg.contentHash;
+                    unavail.type = msg.type;
+                    sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, unavail);
+                }
+                break;
+            }
+            case ClipboardCollectionMessageKind::blobChunk: {
+                if (!state.activeBlobFetch) return;
+                auto& fetch = *state.activeBlobFetch;
+                if (fetch.target.contentHash != msg.contentHash ||
+                    fetch.target.type != msg.type ||
+                    fetch.target.sha256 != msg.sha256 ||
+                    fetch.target.byteCount != msg.totalBytes ||
+                    static_cast<std::size_t>(msg.offset) != fetch.buffer.size()) {
+                    return;
+                }
+                if (fetch.buffer.size() + msg.data.size() > kClipboardCollectionsMaxBlobBytes) {
+                    state.unavailableBlobs[blobKey(fetch.target.contentHash, fetch.target.type)] =
+                        now + 30000;
+                    state.activeBlobFetch.reset();
+                    pumpNextCollectionBlob(link, binding, peerReceiveMaximum, state, now);
+                    return;
+                }
+                append(fetch.buffer, msg.data);
+                fetch.expiresMs = now + 20000;
+                if (msg.finalChunk) {
+                    auto completed = std::move(*state.activeBlobFetch);
+                    state.activeBlobFetch.reset();
+                    bool committed = false;
+                    if (completed.buffer.size() ==
+                        static_cast<std::size_t>(completed.target.byteCount)) {
+                        std::lock_guard lock(historyMutex_);
+                        committed = history_.commitCollectionBlob(
+                            completed.target.contentHash, completed.target.type,
+                            completed.target.sha256, completed.buffer);
+                    }
+                    if (committed) {
+                        updateSnapshot();
+                    } else {
+                        state.unavailableBlobs[blobKey(completed.target.contentHash,
+                                                       completed.target.type)] = now + 30000;
+                    }
+                    pumpNextCollectionBlob(link, binding, peerReceiveMaximum, state, now);
+                } else {
+                    ClipboardCollectionSyncMessage nextReq;
+                    nextReq.kind = ClipboardCollectionMessageKind::blobRequest;
+                    nextReq.contentHash = fetch.target.contentHash;
+                    nextReq.type = fetch.target.type;
+                    nextReq.offset = static_cast<std::uint32_t>(fetch.buffer.size());
+                    sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, nextReq);
+                }
+                break;
+            }
+            case ClipboardCollectionMessageKind::blobUnavailable: {
+                if (state.activeBlobFetch &&
+                    state.activeBlobFetch->target.contentHash == msg.contentHash &&
+                    state.activeBlobFetch->target.type == msg.type) {
+                    state.unavailableBlobs[blobKey(msg.contentHash, msg.type)] = now + 30000;
+                    state.activeBlobFetch.reset();
+                    pumpNextCollectionBlob(link, binding, peerReceiveMaximum, state, now);
+                }
+                break;
+            }
+        }
+    } catch (const std::exception& e) {
+        appendLog(std::string("收藏与列表同步处理失败: ") + e.what());
+        state.inbound.reset();
+        state.activeBlobFetch.reset();
+    }
+}
+
+void Engine::pollCollectionSyncPeer(Link& link, const Binding& binding,
+                                    std::uint32_t peerReceiveMaximum,
+                                    CollectionSyncPeerState& state, std::uint64_t now, bool force) {
+    if (!force && state.lastPollMs != 0 && now >= state.lastPollMs &&
+        now - state.lastPollMs < 2000) {
+        return;
+    }
+    state.lastPollMs = now;
+    if (state.inbound && now >= state.inbound->expiresMs) {
+        if (state.abandonedRounds.size() < 1024) {
+            state.abandonedRounds.insert(state.inbound->round);
+        }
+        state.inbound.reset();
+    }
+    if (state.outbound && now >= state.outbound->expiresMs) {
+        state.outbound.reset();
+    }
+    if (state.activeBlobFetch && now >= state.activeBlobFetch->expiresMs) {
+        const auto key =
+            state.activeBlobFetch->target.contentHash + "|" + state.activeBlobFetch->target.type;
+        state.unavailableBlobs[key] = now + 30000;
+        state.activeBlobFetch.reset();
+    }
+    std::string digest;
+    {
+        std::lock_guard lock(historyMutex_);
+        digest = history_.collectionSyncDigest();
+    }
+    if (state.lastSentDigest != digest || state.peerAcknowledged != digest) {
+        ClipboardCollectionSyncMessage summary;
+        summary.kind = ClipboardCollectionMessageKind::summary;
+        summary.digest = digest;
+        if (sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, summary)) {
+            state.lastSentDigest = digest;
+        }
+    }
+    enqueueMissingCollectionBlobs(link, binding, peerReceiveMaximum, state, std::nullopt, now);
+}
+
+void Engine::pollAllCollectionSync(std::uint64_t now) {
+    if (!config_.clipboardEnabled) return;
+    if (mainActive_ && mainLink_ && !mainLink_->failed &&
+        (mainCapabilities_ & capClipboardCollections) != 0) {
+        pollCollectionSyncPeer(*mainLink_, mainBinding_, mainPeerReceiveMaximum_,
+                               primaryCollectionSync_, now, false);
+    }
+    for (auto& [peerId, session] : meshSessions_) {
+        if (!session.active || !session.link || session.link->failed) continue;
+        if ((session.capabilities & capClipboardCollections) == 0) continue;
+        const auto* rec = trustStore_.findTrusted(peerId);
+        if (rec && !rec->clipboardEnabled) continue;
+        pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
+                               session.collectionSync, now, false);
+    }
+}
+
+void Engine::triggerCollectionSyncNow(std::optional<DeviceId> excludePeer) {
+    if (!config_.clipboardEnabled) return;
+    const auto now = nowMs();
+    if (mainActive_ && mainLink_ && !mainLink_->failed &&
+        (mainCapabilities_ & capClipboardCollections) != 0 &&
+        (!excludePeer || !config_.trusted || *excludePeer != config_.peer)) {
+        pollCollectionSyncPeer(*mainLink_, mainBinding_, mainPeerReceiveMaximum_,
+                               primaryCollectionSync_, now, true);
+    }
+    for (auto& [peerId, session] : meshSessions_) {
+        if (excludePeer && peerId == *excludePeer) continue;
+        if (!session.active || !session.link || session.link->failed) continue;
+        if ((session.capabilities & capClipboardCollections) == 0) continue;
+        const auto* rec = trustStore_.findTrusted(peerId);
+        if (rec && !rec->clipboardEnabled) continue;
+        pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
+                               session.collectionSync, now, true);
+    }
+}
+
+void Engine::enqueueMissingCollectionBlobs(
+    Link& link, const Binding& binding, std::uint32_t peerReceiveMaximum,
+    CollectionSyncPeerState& state, std::optional<std::vector<CollectionBlobTarget>> precomputed,
+    std::uint64_t now) {
+    for (auto it = state.unavailableBlobs.begin(); it != state.unavailableBlobs.end();) {
+        if (it->second <= now) {
+            it = state.unavailableBlobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::vector<CollectionBlobTarget> missing;
+    if (precomputed) {
+        missing = std::move(*precomputed);
+    } else {
+        std::lock_guard lock(historyMutex_);
+        missing = history_.missingCollectionBlobs();
+    }
+    std::set<std::string> existingKeys;
+    for (const auto& t : state.pendingBlobs) {
+        existingKeys.insert(t.contentHash + "|" + t.type);
+    }
+    if (state.activeBlobFetch) {
+        existingKeys.insert(state.activeBlobFetch->target.contentHash + "|" +
+                            state.activeBlobFetch->target.type);
+    }
+    for (const auto& target : missing) {
+        const auto key = target.contentHash + "|" + target.type;
+        if (existingKeys.contains(key) || state.unavailableBlobs.contains(key)) continue;
+        existingKeys.insert(key);
+        state.pendingBlobs.push_back(target);
+    }
+    pumpNextCollectionBlob(link, binding, peerReceiveMaximum, state, now);
+}
+
+void Engine::pumpNextCollectionBlob(Link& link, const Binding& binding,
+                                    std::uint32_t peerReceiveMaximum,
+                                    CollectionSyncPeerState& state, std::uint64_t now) {
+    if (state.activeBlobFetch) return;
+    while (!state.pendingBlobs.empty()) {
+        auto next = std::move(state.pendingBlobs.front());
+        state.pendingBlobs.pop_front();
+        const auto key = next.contentHash + "|" + next.type;
+        if (auto it = state.unavailableBlobs.find(key);
+            it != state.unavailableBlobs.end() && it->second > now) {
+            continue;
+        }
+        CollectionSyncActiveBlobFetch fetch;
+        fetch.target = next;
+        fetch.buffer.reserve(
+            std::min<std::size_t>(static_cast<std::size_t>(std::max<std::int64_t>(0, next.byteCount)),
+                                  kClipboardCollectionsMaxBlobBytes));
+        fetch.expiresMs = now + 20000;
+        state.activeBlobFetch = std::move(fetch);
+        ClipboardCollectionSyncMessage req;
+        req.kind = ClipboardCollectionMessageKind::blobRequest;
+        req.contentHash = next.contentHash;
+        req.type = next.type;
+        req.offset = 0;
+        if (!sendCollectionSyncOnLink(link, binding, peerReceiveMaximum, req)) {
+            state.activeBlobFetch.reset();
+            state.unavailableBlobs[key] = now + 30000;
+        }
+        return;
+    }
+}
+
 std::vector<std::string> Engine::knownHintsForPeer(const DeviceId& peerId) const {
     std::vector<std::string> raw;
     if (config_.trusted && peerId == config_.peer) {
@@ -4678,6 +5170,7 @@ void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) 
     session.lastSentNetworkMembershipPayload.clear();
     session.outgoingClip.reset();
     session.incomingClip.reset();
+    session.collectionSync.reset();
     (void)reason;
 }
 
@@ -4814,6 +5307,19 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
                 session.peerId, rec ? rec->name() : std::string("Mac"), envelope.payload);
             break;
         }
+        case 17: {
+            if (!session.active || (session.capabilities & capClipboardCollections) == 0 ||
+                !config_.clipboardEnabled) {
+                break;
+            }
+            const auto* rec = trustStore_.findTrusted(session.peerId);
+            if (rec && !rec->clipboardEnabled) break;
+            handleCollectionSyncMessage(link, session.binding, session.peerReceiveMaximum,
+                                        session.collectionSync, session.peerId,
+                                        rec ? rec->name() : std::string("Mac"), envelope.payload,
+                                        nowMs());
+            break;
+        }
         default:
             break;
     }
@@ -4842,6 +5348,12 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
     const auto* rec = trustStore_.findTrusted(session.peerId);
     appendLog("网内设备「" + (rec ? rec->name() : std::string("Mac")) + "」直连主会话已激活");
     broadcastNetworkMembership();
+    session.collectionSync.reset();
+    if (config_.clipboardEnabled && (!rec || rec->clipboardEnabled) &&
+        (session.capabilities & capClipboardCollections) != 0 && session.link) {
+        pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
+                               session.collectionSync, nowMs(), true);
+    }
     updateSnapshot();
 }
 
@@ -5030,6 +5542,8 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
         demoted.pingRttMs = pingRttMs_;
         demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
+        demoted.collectionSync = std::move(primaryCollectionSync_);
+        primaryCollectionSync_.reset();
         demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
         if (mainListener_.isOpen()) {
             mainListener_.close();
@@ -5076,6 +5590,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         pendingHeartbeatAt_ = promoted.pendingHeartbeatAt;
         pingRttMs_ = promoted.pingRttMs;
         primaryLastSentMembership_ = std::move(promoted.lastSentNetworkMembershipPayload);
+        primaryCollectionSync_ = std::move(promoted.collectionSync);
         primaryHintAddresses_ = std::move(promoted.hintAddresses);
         meshSessions_.erase(it);
         if (mainActive_) {

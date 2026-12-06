@@ -48,6 +48,8 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let remoteView = Self(rawValue: 4_194_304)
     /// Exchanges trusted network membership roster so peers sharing a member auto-pair and mesh.
     public static let networkMembership = Self(rawValue: 8_388_608)
+    /// Replicates favorited entries, custom lists, memberships, and their payloads across reconnects.
+    public static let clipboardCollections = Self(rawValue: 16_777_216)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -99,6 +101,7 @@ public enum ControlMessage: Equatable, Sendable {
     case update(ControlBinding, UpdateWireMessage)
     case routeEndpoints(ControlBinding, PeerRouteAdvertisement)
     case networkMembership(ControlBinding, NetworkMembershipMessage)
+    case clipboardCollections(ControlBinding, ClipboardCollectionSyncMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -128,6 +131,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .update(binding, message): body = Data([14]) + binding.encoded + (try message.encoded())
         case let .routeEndpoints(binding, ad): body = Data([15]) + binding.encoded + (try ad.encoded())
         case let .networkMembership(binding, message): body = Data([16]) + binding.encoded + (try message.encoded())
+        case let .clipboardCollections(binding, message): body = Data([17]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -180,6 +184,9 @@ public enum ControlMessage: Equatable, Sendable {
         case 16:
             guard data.count <= 25 + NetworkMembershipMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
             return .networkMembership(binding, try NetworkMembershipMessage.decode(Data(data.dropFirst(25))))
+        case 17:
+            guard data.count <= 25 + ClipboardCollectionSyncMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
+            return .clipboardCollections(binding, try ClipboardCollectionSyncMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }

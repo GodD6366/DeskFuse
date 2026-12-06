@@ -25,9 +25,11 @@ constexpr std::uint32_t capInputEnvironment = 1u << 19;
 constexpr std::uint32_t capInputMacAux = 1u << 20;
 constexpr std::uint32_t capRemoteView = 1u << 22;
 constexpr std::uint32_t capNetworkMembership = 1u << 23;
+constexpr std::uint32_t capClipboardCollections = 1u << 24;
 
 constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
 constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;
+constexpr std::uint32_t clipboardCollectionsMaximumBody = 512 * 1024;
 constexpr std::uint32_t inputWallpaperMaximum = 96 * 1024;
 constexpr std::size_t inputSsidMaximum = 32;
 
@@ -74,6 +76,7 @@ Bytes encodeControlClipboard(const Binding& binding, std::span<const std::uint8_
 Bytes encodeControlInputLease(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlTransfer(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlNetworkMembership(const Binding& binding, std::span<const std::uint8_t> message);
+Bytes encodeControlClipboardCollections(const Binding& binding, std::span<const std::uint8_t> message);
 ControlEnvelope decodeControl(std::span<const std::uint8_t> body);
 
 // Pairing messages, restricted to the single Control stream of a pairing link.

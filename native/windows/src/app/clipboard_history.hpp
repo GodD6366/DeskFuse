@@ -9,6 +9,7 @@
 
 #include "common/bytes.hpp"
 #include "common/json.hpp"
+#include "protocol/clipboard_collections.hpp"
 
 namespace dfw {
 
@@ -16,12 +17,15 @@ struct ClipboardList {
     std::string id;
     std::string name;
     std::uint64_t createdAtMs = 0;
+    std::int64_t position = 0;
+    std::uint64_t updatedAtMs = 0;
 };
 
 struct ClipboardHistoryItem {
     std::string id;
     std::string kind;         // "text", "image", "rich", "link"
     std::string title;        // single-line summary
+    std::string customTitle;  // user-authored custom title (synced across devices)
     std::string preview;      // card preview text
     std::string formatLabel;  // human-readable format label
     std::string source;       // "本机" or peer name
@@ -37,12 +41,25 @@ struct ClipboardHistoryItem {
     std::string htmlBlobFile;
     std::uint32_t imageWidth = 0;
     std::uint32_t imageHeight = 0;
+    std::vector<SyncedClipboardFormat> expectedFormats;
+};
+
+struct ClipboardCollectionSnapshot {
+    std::string digest;
+    std::vector<SyncedClipboardList> lists;
+    std::vector<SyncedClipboardEntry> entries;
+};
+
+struct ClipboardCollectionMergeOutcome {
+    bool changed = false;
+    std::vector<CollectionBlobTarget> missingBlobs;
 };
 
 class ClipboardHistoryStore {
   public:
     explicit ClipboardHistoryStore(std::string dataDirectory);
 
+    void setSyncActorId(std::string actorId);
     void load();
     void save() const;
 
@@ -55,19 +72,41 @@ class ClipboardHistoryStore {
     std::optional<std::map<std::string, Bytes>> loadFormats(const std::string& itemId) const;
     std::string loadText(const std::string& itemId) const;
 
-    bool toggleFavorite(const std::string& itemId);
-    bool deleteItem(const std::string& itemId);
+    bool toggleFavorite(const std::string& itemId, std::uint64_t nowEpochMs = 0);
+    bool deleteItem(const std::string& itemId, std::uint64_t nowEpochMs = 0);
+    std::size_t deleteItems(const std::vector<std::string>& itemIds, bool includeProtected,
+                            std::uint64_t nowEpochMs = 0);
     std::size_t clearNonProtected();
 
     std::string createList(const std::string& name, std::uint64_t nowEpochMs);
     std::string createListWithItem(const std::string& name, const std::string& itemId,
                                    std::uint64_t nowEpochMs);
-    bool deleteList(const std::string& listId);
-    bool toggleItemInList(const std::string& itemId, const std::string& listId);
+    bool renameList(const std::string& listId, const std::string& newName,
+                    std::uint64_t nowEpochMs = 0);
+    bool deleteList(const std::string& listId, std::uint64_t nowEpochMs = 0);
+    bool toggleItemInList(const std::string& itemId, const std::string& listId,
+                          std::uint64_t nowEpochMs = 0);
+
+    // Cross-device collection replication (favorites + custom lists + payloads).
+    std::string collectionSyncDigest();
+    ClipboardCollectionSnapshot exportCollectionSyncSnapshot(bool includePayloads = true);
+    static ClipboardCollectionSyncMessage buildCollectionSyncPage(
+        const ClipboardCollectionSnapshot& snapshot, const std::string& round, std::int64_t cursor);
+    ClipboardCollectionMergeOutcome mergeCollectionSync(
+        const std::vector<SyncedClipboardList>& remoteLists,
+        const std::vector<SyncedClipboardEntry>& remoteEntries,
+        const std::string& peerName, std::uint64_t nowEpochMs);
+    std::vector<CollectionBlobTarget> missingCollectionBlobs() const;
+    std::optional<ClipboardCollectionSyncMessage> readCollectionBlobChunk(
+        const std::string& contentHash, const std::string& type, std::uint32_t offset,
+        std::size_t maxLength = kClipboardCollectionsMaxChunkBytes) const;
+    bool commitCollectionBlob(const std::string& contentHash, const std::string& type,
+                              const std::string& expectedSha256, const Bytes& bytes);
 
     const std::vector<ClipboardHistoryItem>& items() const { return items_; }
     const std::vector<ClipboardList>& lists() const { return lists_; }
     std::uint64_t revision() const { return revision_; }
+    std::uint64_t collectionRevision() const { return collectionRevision_; }
 
     Json toJson() const;
 
@@ -78,10 +117,31 @@ class ClipboardHistoryStore {
     void removeBlobsFor(const ClipboardHistoryItem& item) const;
     void pruneIfNeeded();
 
+    std::int64_t nextSyncTs(std::uint64_t nowEpochMs, std::int64_t previous) const;
+    void ensureBackfilledSyncMetadata();
+    void recordListUpsertLocked(const ClipboardList& list, std::uint64_t nowEpochMs);
+    void recordListDeleteLocked(const std::string& listId, std::uint64_t nowEpochMs);
+    void recordFavoriteLocked(const ClipboardHistoryItem& item, bool favorite,
+                              std::uint64_t nowEpochMs);
+    void recordMembershipLocked(const ClipboardHistoryItem& item, const std::string& listId,
+                                bool present, std::int64_t position, std::uint64_t nowEpochMs);
+    void recordEntryDeletionLocked(const ClipboardHistoryItem& item, std::uint64_t nowEpochMs);
+    void populateItemMetadataFromFormats(ClipboardHistoryItem& item,
+                                         const std::map<std::string, Bytes>& usable) const;
+    void persistItemFormats(ClipboardHistoryItem& item,
+                            const std::map<std::string, Bytes>& usable) const;
+    bool itemHasLocalFormat(const ClipboardHistoryItem& item, const std::string& type) const;
+    std::optional<Bytes> loadItemFormatBytes(const ClipboardHistoryItem& item,
+                                             const std::string& type) const;
+
     std::string directory_;
+    std::string syncActorId_ = "local";
     std::vector<ClipboardHistoryItem> items_;
     std::vector<ClipboardList> lists_;
+    std::map<std::string, SyncedClipboardList> listSyncs_;
+    std::map<std::string, SyncedClipboardEntry> entrySyncs_;
     std::uint64_t revision_ = 0;
+    std::uint64_t collectionRevision_ = 0;
 };
 
 }  // namespace dfw

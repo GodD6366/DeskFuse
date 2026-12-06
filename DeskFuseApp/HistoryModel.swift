@@ -489,6 +489,16 @@ final class AppRuntime: ObservableObject {
     func historyChanged() {
         historyRevision += 1
         scheduleAutomaticOCR()
+        devices?.notifyClipboardCollectionsChanged()
+    }
+
+    func handleHistoryRemoved(_ removedIDs: Set<UUID>) {
+        guard !removedIDs.isEmpty else { return }
+        if let publishedHistoryID, removedIDs.contains(publishedHistoryID) {
+            self.publishedHistoryID = nil
+            self.currentProtection = nil
+        }
+        historyChanged()
     }
 
     private var allowsAutomaticOCR: Bool {
@@ -1206,6 +1216,26 @@ final class AppRuntime: ObservableObject {
 
 @MainActor
 final class HistoryModel: ObservableObject {
+    struct PendingDeletion {
+        let entries: [HistoryEntry]
+
+        var allIDs: [UUID] { entries.map(\.id) }
+        var protectedEntries: [HistoryEntry] { entries.filter(\.isCollectionProtected) }
+        var unprotectedEntries: [HistoryEntry] { entries.filter { !$0.isCollectionProtected } }
+        var unprotectedIDs: [UUID] { unprotectedEntries.map(\.id) }
+        var requiresConfirmation: Bool { !protectedEntries.isEmpty }
+        var totalCount: Int { entries.count }
+        var protectedCount: Int { protectedEntries.count }
+        var unprotectedCount: Int { unprotectedEntries.count }
+    }
+
+    static func deletionPlan(for entries: [HistoryEntry]) -> PendingDeletion? {
+        var seen = Set<UUID>()
+        let unique = entries.filter { seen.insert($0.id).inserted }
+        guard !unique.isEmpty else { return nil }
+        return PendingDeletion(entries: unique)
+    }
+
     @Published var query = ""
     @Published var favorites = false
     @Published var kind: HistoryKind?
@@ -1214,6 +1244,9 @@ final class HistoryModel: ObservableObject {
     @Published var listID: String?
     @Published var rows: [HistoryEntry] = []
     @Published var selection: UUID?
+    @Published var isSelecting = false
+    @Published var selectedIDs: Set<UUID> = []
+    @Published var pendingDeletion: PendingDeletion?
     @Published var detail: HistoryDetail?
     @Published var thumbnail: NSImage?
     @Published var loading = false
@@ -1229,6 +1262,7 @@ final class HistoryModel: ObservableObject {
     private var searchGeneration = 0
     private var detailGeneration = 0
     private var pendingSelection: UUID?
+    private var selectionAnchorID: UUID?
     private let pageSize = 100
     private var pagination = HistoryPagination()
     var currentSearch: HistoryPagination.Query {
@@ -1240,6 +1274,9 @@ final class HistoryModel: ObservableObject {
     private var noticeTask: Task<Void, Never>?
     private var released = false
     var selected: HistoryEntry? { rows.first { $0.id == selection } }
+    var selectedEntries: [HistoryEntry] { rows.filter { selectedIDs.contains($0.id) } }
+    var selectedProtectedCount: Int { selectedEntries.filter(\.isCollectionProtected).count }
+    var allVisibleSelected: Bool { !rows.isEmpty && rows.allSatisfy { selectedIDs.contains($0.id) } }
     var nextPage: HistoryPagination.Request? {
         guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return nil }
         return pagination.next
@@ -1286,12 +1323,24 @@ final class HistoryModel: ObservableObject {
                 nextOffset = page.nextOffset
                 pageCount += 1
             }
+            let sameSearch = search == loadedSearch
+            if !sameSearch {
+                exitSelectionMode()
+                pendingDeletion = nil
+            }
             var unique = Set<UUID>()
             loadedSearch = search
             loadedRevision = revision
             loadedPages = pageCount
             pagination.publish(nextOffset: nextOffset, generation: generation)
             rows = fetched.filter { unique.insert($0.id).inserted }
+            if !selectedIDs.isEmpty {
+                let visibleIDs = Set(rows.map(\.id))
+                selectedIDs = selectedIDs.intersection(visibleIDs)
+                if let anchor = selectionAnchorID, !visibleIDs.contains(anchor) {
+                    selectionAnchorID = nil
+                }
+            }
             if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
             else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             pendingSelection = nil
@@ -1455,25 +1504,167 @@ final class HistoryModel: ObservableObject {
             self.error = HistoryPresentation.recovery(error)
         }
     }
-    func remove(_ id: UUID) async {
-        guard let session = runtime.session else { return }
-        await action {
-            try await session.remove(id)
-            if self.selection == id {
-                self.detailGeneration += 1
-                self.detail = nil
-                self.thumbnail = nil
-                self.loadingDetail = false
-                self.selection = nil
+    func enterSelectionMode(preselecting id: UUID? = nil) {
+        isSelecting = true
+        if let id, rows.contains(where: { $0.id == id }) {
+            selectedIDs.insert(id)
+            selection = id
+            selectionAnchorID = id
+        }
+    }
+
+    func exitSelectionMode() {
+        isSelecting = false
+        selectedIDs.removeAll()
+        selectionAnchorID = nil
+    }
+
+    func toggleBatchSelection(_ id: UUID) {
+        isSelecting = true
+        if selectedIDs.contains(id) {
+            selectedIDs.remove(id)
+        } else {
+            selectedIDs.insert(id)
+        }
+        selection = id
+        selectionAnchorID = id
+    }
+
+    func selectRange(to id: UUID) {
+        guard let targetIndex = rows.firstIndex(where: { $0.id == id }) else { return }
+        let anchorID = selectionAnchorID ?? selection ?? id
+        let anchorIndex = rows.firstIndex(where: { $0.id == anchorID }) ?? targetIndex
+        let lower = min(anchorIndex, targetIndex)
+        let upper = max(anchorIndex, targetIndex)
+        isSelecting = true
+        for index in lower...upper {
+            selectedIDs.insert(rows[index].id)
+        }
+        selection = id
+        if selectionAnchorID == nil {
+            selectionAnchorID = anchorID
+        }
+    }
+
+    func handleItemClick(_ id: UUID, modifiers: NSEvent.ModifierFlags) {
+        let relevant = modifiers.intersection([.command, .shift])
+        if relevant.contains(.shift) {
+            selectRange(to: id)
+            return
+        }
+        if relevant.contains(.command) {
+            if !isSelecting {
+                isSelecting = true
+                if let current = selection, current != id, rows.contains(where: { $0.id == current }) {
+                    selectedIDs.insert(current)
+                }
             }
-            self.runtime.historyChanged()
-            await self.refresh()
-            self.showNotice("已删除历史记录")
+            toggleBatchSelection(id)
+            return
+        }
+        if isSelecting {
+            toggleBatchSelection(id)
+        } else {
+            selection = id
+            selectionAnchorID = id
+        }
+    }
+
+    func selectAllVisible() {
+        guard !rows.isEmpty else { return }
+        isSelecting = true
+        selectedIDs = Set(rows.map(\.id))
+        if selection == nil {
+            selection = rows.first?.id
+        }
+    }
+
+    func toggleSelectAllVisible() {
+        if allVisibleSelected {
+            selectedIDs.removeAll()
+        } else {
+            selectAllVisible()
+        }
+    }
+
+    func requestDelete(_ entries: [HistoryEntry]) {
+        guard !actionBusy, let plan = Self.deletionPlan(for: entries) else { return }
+        if plan.requiresConfirmation {
+            pendingDeletion = plan
+        } else {
+            Task { await removeEntries(plan.allIDs, includeProtected: false) }
+        }
+    }
+
+    func requestDeleteSelected() {
+        if isSelecting {
+            requestDelete(selectedEntries)
+        } else if let entry = selected {
+            requestDelete([entry])
+        }
+    }
+
+    func remove(_ id: UUID, includeProtected: Bool = false) async {
+        await removeEntries([id], includeProtected: includeProtected)
+    }
+
+    func removeEntries(_ ids: [UUID], includeProtected: Bool) async {
+        guard let session = runtime.session, !ids.isEmpty else { return }
+        let targetSet = Set(ids)
+        let fallbackSelection: UUID? = {
+            guard let current = selection, targetSet.contains(current) else { return selection }
+            guard let currentIndex = rows.firstIndex(where: { $0.id == current }) else {
+                return rows.first(where: { !targetSet.contains($0.id) })?.id
+            }
+            let after = rows[(currentIndex + 1)...].first { !targetSet.contains($0.id) }
+            if let after { return after.id }
+            return rows[..<currentIndex].last { !targetSet.contains($0.id) }?.id
+        }()
+        let options: HistoryRemovalOptions = includeProtected ? .explicitForce : .explicitUnprotected
+        await action {
+            let result = try await session.remove(ids, options: options)
+            let removedSet = Set(result.removedIDs)
+            if !removedSet.isEmpty {
+                self.selectedIDs.subtract(removedSet)
+                if self.isSelecting && self.selectedIDs.isEmpty {
+                    self.exitSelectionMode()
+                }
+                if let current = self.selection, removedSet.contains(current) {
+                    self.detailGeneration += 1
+                    self.detail = nil
+                    self.thumbnail = nil
+                    self.loadingDetail = false
+                    self.selection = nil
+                }
+                self.runtime.handleHistoryRemoved(removedSet)
+                await self.refresh(select: fallbackSelection)
+            } else if !result.skippedProtectedIDs.isEmpty {
+                await self.refresh()
+                let refreshed = self.rows.filter { result.skippedProtectedIDs.contains($0.id) }
+                if let plan = Self.deletionPlan(for: refreshed), plan.requiresConfirmation {
+                    self.pendingDeletion = plan
+                } else {
+                    self.error = HistoryPresentation.recovery(HistoryError.protectedEntry)
+                }
+                return
+            }
+
+            if !result.removedIDs.isEmpty && !result.skippedProtectedIDs.isEmpty {
+                self.showNotice("已删除 \(result.removedIDs.count) 条，跳过 \(result.skippedProtectedIDs.count) 条受保护记录")
+            } else if result.removedIDs.count == 1 {
+                self.showNotice("已删除历史记录")
+            } else if result.removedIDs.count > 1 {
+                self.showNotice("已删除 \(result.removedIDs.count) 条历史记录")
+            }
         }
     }
     func favorite(_ mode: HistoryFavorite) async {
         guard let selection, let session = runtime.session else { return }
-        await action { try await session.favorite(selection, mode: mode); await self.refresh() }
+        await action {
+            try await session.favorite(selection, mode: mode)
+            self.runtime.historyChanged()
+            await self.refresh()
+        }
     }
     func recognizeText() async {
         guard let selection, let session = runtime.session else { return }
@@ -1502,6 +1693,8 @@ final class HistoryModel: ObservableObject {
         detail = nil
         thumbnail = nil
         rows = []
+        exitSelectionMode()
+        pendingDeletion = nil
     }
     private func action(_ work: () async throws -> Void) async {
         guard !actionBusy else { return }

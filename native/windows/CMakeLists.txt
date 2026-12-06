@@ -14,6 +14,7 @@ set(DFW_CORE_SOURCES
     src/protocol/mux.cpp
     src/protocol/lan_discovery.cpp
     src/protocol/network_membership.cpp
+    src/protocol/clipboard_collections.cpp
     src/app/clipboard_format.cpp
     src/app/clipboard_history.cpp
     src/app/engine.cpp
