@@ -296,7 +296,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), !DFDeveloper.galleryCapture {
             let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: DFMetrics.windowDefault))
             glass.style = .regular
             glass.cornerRadius = 0
