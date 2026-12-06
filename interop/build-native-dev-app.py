@@ -58,6 +58,10 @@ HELPER_PRODUCTS: dict[str, tuple[str, ...]] = {
         "DeskFuseAppSupport",
         "DeskFuseUpdateHelper",
     ),
+    "DeskFuseRemoteAppDock": (
+        "Package.swift",
+        "DeskFuseRemoteAppDock",
+    ),
     "deskfuse": (
         "Package.swift",
         "CSQLite",

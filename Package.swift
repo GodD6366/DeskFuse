@@ -14,6 +14,7 @@ let package = Package(
         .executable(name: "deskfuse-migration", targets: ["DeskFuseMigrationTool"]),
         .executable(name: "DeskFuseHIDRecoveryHelper", targets: ["DeskFuseHIDRecoveryHelper"]),
         .executable(name: "DeskFuseUpdateHelper", targets: ["DeskFuseUpdateHelper"]),
+        .executable(name: "DeskFuseRemoteAppDock", targets: ["DeskFuseRemoteAppDock"]),
         .executable(name: "deskfuse", targets: ["DeskFuseCLI"]),
     ],
     targets: [
@@ -50,6 +51,7 @@ let package = Package(
         .executableTarget(name: "DeskFuseMigrationTool", dependencies: ["DeskFuseCore"], path: "DeskFuseMigrationTool"),
         .executableTarget(name: "DeskFuseHIDRecoveryHelper", dependencies: ["DeskFuseCore"], path: "DeskFuseHIDRecoveryHelper"),
         .executableTarget(name: "DeskFuseUpdateHelper", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "DeskFuseUpdateHelper"),
+        .executableTarget(name: "DeskFuseRemoteAppDock", path: "DeskFuseRemoteAppDock"),
         .executableTarget(name: "DeskFuseCLI", dependencies: ["DeskFuseCore"], path: "DeskFuseCLI"),
         .testTarget(name: "DeskFuseAppTests", dependencies: ["DeskFuseApp", "DeskFuseAppSupport", "DeskFuseCore"], path: "Tests/DeskFuseAppTests"),
         .testTarget(name: "DeskFuseCoreTests", dependencies: ["DeskFuseCore"], path: "Tests/DeskFuseCoreTests"),
