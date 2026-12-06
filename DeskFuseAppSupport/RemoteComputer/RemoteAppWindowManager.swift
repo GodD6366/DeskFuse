@@ -17,6 +17,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
         public let primaryTitle: String
         public let availableWindows: [RemoteAppWindowInfo]
         public let visibleWindowCount: Int
+        public let pinnedPrimaryFrame: CGRect?
     }
 
     private let pid: pid_t
@@ -179,14 +180,18 @@ public final class RemoteAppVirtualSpaceCoordinator {
         case needsReconcile
     }
 
+    public var currentPinnedFrame: CGRect? { pinnedFrame }
+
     /// Background-safe WindowServer precheck using `CGWindowListCopyWindowInfo` (no AX Mach IPC
     /// to target app's main thread). Returns `.steady` only when the process is alive, every
-    /// visible window stays inside `displayBounds`, and window IDs/titles match the last snapshot.
+    /// visible window stays inside `displayBounds`, the primary window has not moved off its
+    /// pinned frame, and window IDs/titles match the last snapshot.
     public nonisolated static func quickWindowCheck(
         pid: pid_t,
         displayBounds: CGRect,
         expectedPrimaryID: UInt32?,
         expectedPrimaryTitle: String,
+        expectedPrimaryPinnedFrame: CGRect?,
         expectedWindows: [RemoteAppWindowInfo]
     ) -> QuickWindowCheckResult {
         if kill(pid, 0) != 0 && errno == ESRCH { return .needsReconcile }
@@ -212,6 +217,9 @@ public final class RemoteAppVirtualSpaceCoordinator {
             foundIDs.insert(wid)
             if let expectedPrimaryID, wid == expectedPrimaryID {
                 primaryFound = true
+                if let expectedPrimaryPinnedFrame, Self.isMove(from: expectedPrimaryPinnedFrame, to: bounds) {
+                    return .needsReconcile
+                }
                 if let name = info[kCGWindowName as String] as? String, !name.isEmpty, name != expectedPrimaryTitle {
                     return .needsReconcile
                 }
@@ -236,7 +244,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
                 primaryWindowID: nil,
                 primaryTitle: appName,
                 availableWindows: [],
-                visibleWindowCount: 0
+                visibleWindowCount: 0,
+                pinnedPrimaryFrame: nil
             )
         }
 
@@ -434,7 +443,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
                 primaryWindowID: nil,
                 primaryTitle: appName,
                 availableWindows: [],
-                visibleWindowCount: 0
+                visibleWindowCount: 0,
+                pinnedPrimaryFrame: nil
             )
         }
 
@@ -458,7 +468,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
             primaryWindowID: active?.windowID,
             primaryTitle: title,
             availableWindows: infos,
-            visibleWindowCount: windowsForList.count
+            visibleWindowCount: windowsForList.count,
+            pinnedPrimaryFrame: pinnedFrame
         )
     }
 
