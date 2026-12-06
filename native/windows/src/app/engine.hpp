@@ -371,6 +371,7 @@ class Engine {
     void sendPairing(Link& link, const PairingMessage& message);
     void sendControl(const Bytes& body);
     void sendLease(const InputLeaseMessage& message);
+    void sendEnvironmentLease(const InputLeaseMessage& message);
     void sendInputPacket(const InputPacket& packet);
     void activateMain();
     bool supportsTransfer() const;
