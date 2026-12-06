@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,13 +12,17 @@ namespace DeskFuse.Windows;
 
 public partial class App : Application
 {
+    public const string AppUserModelId = "cc.godd.deskfuse";
+
     private Mutex? _singleton;
     private EventWaitHandle? _activateEvent;
+    private EventWaitHandle? _quitEvent;
     private CancellationTokenSource? _activationCts;
     private MainWindow? _window;
 
     public App()
     {
+        try { SetCurrentProcessExplicitAppUserModelID(AppUserModelId); } catch { }
         InitializeComponent();
     }
 
@@ -36,6 +41,7 @@ public partial class App : Application
             var instanceName = $"Local\\DeskFuse.Windows.V2.{user}.{Process.GetCurrentProcess().SessionId}";
             _singleton = new Mutex(true, instanceName, out var first);
             _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Activate");
+            _quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, instanceName + ".Quit");
             if (!first)
             {
                 _activateEvent.Set();
@@ -48,16 +54,31 @@ public partial class App : Application
         _window = new MainWindow(cmdArgs);
         _window.Closed += (_, _) => Cleanup();
 
-        if (_activateEvent is not null)
+        if (_activateEvent is not null && _quitEvent is not null)
         {
             _activationCts = new CancellationTokenSource();
             var token = _activationCts.Token;
-            var evt = _activateEvent;
+            var activateEvt = _activateEvent;
+            var quitEvt = _quitEvent;
             _ = Task.Run(() =>
             {
-                while (WaitHandle.WaitAny(new[] { evt, token.WaitHandle }) == 0)
+                var handles = new WaitHandle[] { activateEvt, quitEvt, token.WaitHandle };
+                while (true)
                 {
-                    dispatcher.TryEnqueue(() => _window?.BringToFront());
+                    int idx = WaitHandle.WaitAny(handles);
+                    if (idx == 0)
+                    {
+                        dispatcher.TryEnqueue(() => _window?.BringToFront());
+                    }
+                    else if (idx == 1)
+                    {
+                        dispatcher.TryEnqueue(() => _window?.RequestExit());
+                        break;
+                    }
+                    else
+                    {
+                        break;
+                    }
                 }
             });
         }
@@ -74,6 +95,10 @@ public partial class App : Application
         _activationCts?.Cancel();
         _activationCts?.Dispose();
         _activateEvent?.Dispose();
+        _quitEvent?.Dispose();
         _singleton?.Dispose();
     }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 }

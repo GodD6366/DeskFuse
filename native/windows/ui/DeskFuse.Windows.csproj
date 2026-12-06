@@ -26,7 +26,11 @@
 
   <ItemGroup>
     <Content Include="Assets\DeskFuse.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\DeskFuse-tray-light.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\DeskFuse-tray-dark.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\DeskFuse-icon.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\DeskFuse-icon-light.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\DeskFuse-icon-dark.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\Devices\*.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
