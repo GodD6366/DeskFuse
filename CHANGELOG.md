@@ -4,8 +4,6 @@
 
 ## [Unreleased]
 
-## [0.12.0] — 2026-12-06 · Windows 原生客户端随版本发布、配对即组网
-
 - Windows 原生客户端（x64）首次随版本发布：C++23 协议核心 + WinUI 3 界面，与 macOS 端直接互通，覆盖 P-256 双向认证与配对、剪贴板历史与跨设备同步、双向键鼠共享、查看 Mac 桌面、局域网文件传输，以及系统托盘与剪贴板快捷面板。安装包 `DeskFuse-windows-x64-setup.exe` 按用户目录安装（`%LOCALAPPDATA%\Programs\DeskFuse`），不需要管理员权限，卸载会保留 `%APPDATA%\DeskFuse` 里的历史与配对信息。
 - Windows 安装包未做 Authenticode 签名：首次运行会出现 SmartScreen「未知发布者」，需要点「更多信息 → 仍要运行」。SHA-256 与签名状态分别记录在同目录的 `.sha256` 与 `.manifest.json` 中；发行元数据里该产物标注为 `not-signed`，不与签名版混为一谈。
 - 配对即加入网络：A- B、A- C 配对后，B 与 C 自动互信并直连，不必逐对再配对；退出一台设备不会把它在别处的可信关系连带清掉。
