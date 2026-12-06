@@ -16,6 +16,11 @@ python3 "$ROOT_DIR/scripts/check-repository.py" --worktree
 printf '== script tests ==\n'
 python3 -m unittest discover -s "$ROOT_DIR/scripts/tests" -v
 
+if command -v node >/dev/null 2>&1; then
+  printf '== lan web pagination tests ==\n'
+  node --test "$ROOT_DIR/Tests/LanWebPagination.test.mjs"
+fi
+
 # Loopback TCP/QUIC suites own real sockets and deadlines; running them in
 # parallel oversubscribes the runner and turns timing assertions into flakes.
 printf '== swift test ==\n'
