@@ -571,10 +571,10 @@ void Engine::handleCommand(const EngineCommand& command) {
             if (!command.enabled) {
                 if (lease_) revokeLease(3);
                 auto msg = roleMachine_.closeIncomingControl();
-                if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+                sendEnvironmentLease(msg);
             } else {
                 auto msg = roleMachine_.resumeIncomingControl();
-                if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+                sendEnvironmentLease(msg);
                 if (mainActive_) announceTargets(true);
             }
             appendLog(command.enabled ? "已允许远程键鼠控制" : "已停止远程键鼠控制");
@@ -586,9 +586,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             config_.localControllerEnabled = true;
             config_.localClaimedAtMs = roleMachine_.localClaimedAtMs().value_or(epochMs());
             saveConfig();
-            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
-                for (const auto& m : msgs) sendLease(m);
-            }
+            for (const auto& m : msgs) sendEnvironmentLease(m);
             rebuildScreenLayout();
             syncEdgeMonitor();
             appendLog("已在此 Windows 启用键鼠主控");
@@ -600,9 +598,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             config_.localControllerEnabled = false;
             config_.localClaimedAtMs = 0;
             saveConfig();
-            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
-                for (const auto& m : msgs) sendLease(m);
-            }
+            for (const auto& m : msgs) sendEnvironmentLease(m);
             syncEdgeMonitor();
             appendLog("已结束本机主控");
             break;
@@ -610,13 +606,13 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::closeIncomingControl: {
             if (lease_) revokeLease(3);
             const auto msg = roleMachine_.closeIncomingControl();
-            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+            sendEnvironmentLease(msg);
             appendLog("已关闭远程控制");
             break;
         }
         case EngineCommand::Kind::resumeIncomingControl: {
             const auto msg = roleMachine_.resumeIncomingControl();
-            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+            sendEnvironmentLease(msg);
             appendLog("已恢复接受远程控制");
             break;
         }
@@ -3681,8 +3677,8 @@ void Engine::tick(std::uint64_t now) {
         }
     }
     roleMachine_.tick(now, mainActive_, lease_.has_value());
-    if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0 &&
-        now - lastPresenceSent_ >= 2000) {
+    // Macs drop a presence after 12s, mesh Macs included.
+    if (now - lastPresenceSent_ >= 2000) {
         broadcastControllerPresence(false);
     }
     if ((controllerCapturing_ || controllerRequesting_) &&
@@ -4067,15 +4063,27 @@ void Engine::rebuildScreenLayout() {
 }
 
 void Engine::broadcastControllerPresence(bool force) {
-    if (!mainActive_ || !mainLink_ || !identity_ ||
-        (mainCapabilities_ & capInputEnvironment) == 0) {
-        return;
-    }
+    if (!identity_) return;
     (void)force;
     lastPresenceSent_ = nowMs();
     try {
-        sendLease(roleMachine_.presenceMessage(identity_->deviceId));
+        sendEnvironmentLease(roleMachine_.presenceMessage(identity_->deviceId));
     } catch (...) {
+    }
+}
+
+// Every Mac elects the controller from all peers' presence. A mesh link that advertises
+// capInputEnvironment but stays silent splits the election: one Mac elects us, another never sees us.
+void Engine::sendEnvironmentLease(const InputLeaseMessage& message) {
+    if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(message);
+    try {
+        const auto encoded = encodeInputLease(message);
+        for (auto& [_, session] : meshSessions_) {
+            if (!session.active || !session.link || (session.capabilities & capInputEnvironment) == 0) continue;
+            sendControlOnLink(*session.link, encodeControlInputLease(session.binding, encoded));
+        }
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送网内设备主控状态失败: ") + e.what());
     }
 }
 
@@ -5452,6 +5460,7 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
     const auto* rec = trustStore_.findTrusted(session.peerId);
     appendLog("网内设备「" + (rec ? rec->name() : std::string("Mac")) + "」直连主会话已激活");
     broadcastNetworkMembership();
+    broadcastControllerPresence(true);
     session.collectionSync.reset();
     if (config_.clipboardEnabled && (!rec || rec->clipboardEnabled) &&
         (session.capabilities & capClipboardCollections) != 0 && session.link) {
