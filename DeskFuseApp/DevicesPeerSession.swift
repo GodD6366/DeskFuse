@@ -206,6 +206,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     @Published private(set) var remoteComputer: RemoteComputerSession?
     private var mainGeneration = 0
     private var stopping = false
+    private var lastSentNetworkMembership: NetworkMembershipMessage?
+    private var meshHintAddresses: [String] = []
+    private var lastDialWakeAt: UInt64 = 0
     private func notifyCoordinator() {
         coordinator?.objectWillChange.send()
     }
@@ -275,6 +278,61 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         coordinatorObservation = objectWillChange.sink { [weak self] in self?.notifyCoordinator() }
     }
 
+    var networkMembershipAvailable: Bool {
+        mainActive && main?.networkMembershipAvailable == true
+    }
+
+    var knownHintAddresses: [String] {
+        var candidates: [String] = []
+        if let advertised = peerRouteAdvertisement?.addresses {
+            candidates.append(contentsOf: advertised)
+        }
+        if let host = main?.bulkConnectHost, case .ipv4 = host {
+            candidates.append(NativeConnectionRoute.nwEndpointHostString(host))
+        }
+        if let raw = activeRemoteEndpoint, let split = raw.lastIndex(of: ":") {
+            candidates.append(String(raw[..<split]))
+        }
+        if !meshHintAddresses.isEmpty {
+            candidates.append(contentsOf: meshHintAddresses)
+        }
+        return NetworkMeshPlanner.sanitizeHintAddresses(candidates)
+    }
+
+    func updateMeshHintAddresses(_ addresses: [String]) {
+        let sanitized = NetworkMeshPlanner.sanitizeHintAddresses(addresses)
+        if !sanitized.isEmpty {
+            meshHintAddresses = sanitized
+        }
+    }
+
+    func sendNetworkMembershipIfNeeded(_ message: NetworkMembershipMessage) {
+        guard !stopping, let main, main.isActive, main.networkMembershipAvailable else { return }
+        guard lastSentNetworkMembership != message else { return }
+        lastSentNetworkMembership = message
+        Task { @MainActor [weak self, weak main] in
+            guard let self, let main, self.main === main else { return }
+            do {
+                try await main.sendNetworkMembership(message)
+            } catch {
+                if self.main === main, self.lastSentNetworkMembership == message {
+                    self.lastSentNetworkMembership = nil
+                }
+            }
+        }
+    }
+
+    func wakeDialerIfIdle(hintAddresses: [String] = []) {
+        updateMeshHintAddresses(hintAddresses)
+        guard !stopping, !mainActive, !busy, !hasMainAttempt,
+              automaticReconnect, reconnectArmed,
+              let plan = reconnectPlan, !plan.accepting else { return }
+        let now = NativePairingClock.milliseconds
+        guard now &- lastDialWakeAt >= 5_000 else { return }
+        lastDialWakeAt = now
+        retryReconnectNow()
+    }
+
     func update(peer: TrustedPeer) {
         guard peer.deviceID == id else { return }
         self.peer = peer
@@ -282,7 +340,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func begin(accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint?, mode: MainTransportMode,
                listenPort: UInt16? = nil, isRecovery: Bool = false,
-               interfaceBinding: NativeInterfaceBinding? = nil, discoverOnly: Bool = false) async {
+               interfaceBinding: NativeInterfaceBinding? = nil, discoverOnly: Bool = false,
+               discoverFirst: Bool = false, persistInitialPlan: Bool = false) async {
         await coordinator?.environmentSettled()
         guard coordinator?.connectionBlocksAreEmpty == true else {
             mainError = "请解锁并恢复当前用户会话后再连接。"
@@ -300,8 +359,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         do {
             var binding = try interfaceBinding ?? coordinator?.connectionBinding()
             try binding?.validate()
-            let found = !accepting && (isRecovery || discoverOnly)
-                ? await coordinator?.rediscoverEndpoint(for: id) : nil
+            let found = !accepting && (isRecovery || discoverOnly || discoverFirst)
+                ? await coordinator?.rediscoverEndpoint(for: id, hintHosts: meshHintAddresses) : nil
             let discovered = found?.endpoint
             guard operation == mainGeneration, !stopping, !Task.isCancelled else { return }
             routeInterface = binding?.name
@@ -339,7 +398,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 mainError = "未发现这台已配对的设备。请在对端开启等待连接，或手动更改地址。"
                 return
             }
-            let endpoint = switch discovered ?? endpoint {
+            let planEndpoint: NWEndpoint? = {
+                if case .service? = endpoint { return endpoint }
+                return discovered ?? endpoint
+            }()
+            let resolvedEndpoint: NWEndpoint? = switch discovered ?? endpoint {
             case let .service(name, type, domain, _): NWEndpoint.service(name: name, type: type, domain: domain, interface: binding?.interface)
             case let other: other
             }
@@ -348,7 +411,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let dialEndpoint: NWEndpoint? = preferredDirectRoute.flatMap { direct -> NWEndpoint? in
                 guard direct.interfaceName == binding?.name, let port = NWEndpoint.Port(rawValue: direct.port) else { return nil }
                 return NWEndpoint.hostPort(host: NWEndpoint.Host(direct.host), port: port)
-            } ?? endpoint
+            } ?? resolvedEndpoint
             preferredDirectRoute = nil
             DFLog.info("peer", "\(logTag) dialing via \(routeInterface ?? "system-route") attempt=\(reconnectAttempts) direct=\(dialEndpoint.map { "\($0)" } ?? "none")")
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
@@ -359,6 +422,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             capabilities.insert(.audio)
             capabilities.insert([.updates, .updateVersion, .updatePull])
             capabilities.insert(.routeProbe)
+            capabilities.insert(.networkMembership)
             if runtime != nil { capabilities.insert(.remoteView) }
             let options = ControlSessionOptions(capabilities: capabilities, receiveMaximum: 2 * 1024 * 1024)
             let preparation = Task {
@@ -376,10 +440,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
             main = opened
+            lastSentNetworkMembership = nil
             mainSnapshot = opened.snapshot
             reconnectPlan = ReconnectPlan(accepting: accepting, bindHost: bindHost,
-                                          endpoint: accepting ? nil : endpoint, mode: mode, port: listenPort)
+                                          endpoint: accepting ? nil : planEndpoint, mode: mode, port: listenPort)
+            if persistInitialPlan { persistConnection() }
             mainReadyAt = nil
+            opened.onNetworkMembership = { [weak self, weak opened] message in
+                guard let self, self.main === opened else { return }
+                self.coordinator?.receiveNetworkMembership(message, from: self)
+            }
             if let exchange {
                 attachClipboard(exchange, to: opened, bindHost: bindHost)
                 await setAutomaticClipboardSync(runtime?.preferences.allowsClipboardSync(for: id) == true)
@@ -672,6 +742,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard let self, self.main === opened else { return }
             self.peerRouteAdvertisement = advertisement
             self.probeAllIPv4Routes(autoUpgrade: true)
+            self.coordinator?.broadcastNetworkMembership()
         }
         if opened.routeProbeAvailable, let sessionID = opened.snapshot.binding?.sessionID {
             let server = routeProbeServer ?? NativeRouteProbeServer(sessionID: sessionID)
@@ -2335,6 +2406,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopBusinessOwners() {
+        lastSentNetworkMembership = nil
         RemoteWindowManager.shared.closeWindows(for: id)
         remoteComputer?.disconnect(); remoteComputer = nil
         routeReevaluationTask?.cancel(); routeReevaluationTask = nil

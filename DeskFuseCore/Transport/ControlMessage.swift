@@ -46,6 +46,8 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     /// Exchanges peer IPv4 addresses and UDP echo probe port for lowest-latency link selection.
     public static let routeProbe = Self(rawValue: 2_097_152)
     public static let remoteView = Self(rawValue: 4_194_304)
+    /// Exchanges trusted network membership roster so peers sharing a member auto-pair and mesh.
+    public static let networkMembership = Self(rawValue: 8_388_608)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -96,6 +98,7 @@ public enum ControlMessage: Equatable, Sendable {
     case workflowRemote(ControlBinding, WorkflowRemoteMessage)
     case update(ControlBinding, UpdateWireMessage)
     case routeEndpoints(ControlBinding, PeerRouteAdvertisement)
+    case networkMembership(ControlBinding, NetworkMembershipMessage)
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -124,6 +127,7 @@ public enum ControlMessage: Equatable, Sendable {
         case let .workflowRemote(binding, message): body = Data([13]) + binding.encoded + (try message.encoded())
         case let .update(binding, message): body = Data([14]) + binding.encoded + (try message.encoded())
         case let .routeEndpoints(binding, ad): body = Data([15]) + binding.encoded + (try ad.encoded())
+        case let .networkMembership(binding, message): body = Data([16]) + binding.encoded + (try message.encoded())
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -173,6 +177,9 @@ public enum ControlMessage: Equatable, Sendable {
         case 15:
             guard data.count <= 25 + PeerRouteAdvertisement.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
             return .routeEndpoints(binding, try PeerRouteAdvertisement.decode(Data(data.dropFirst(25))))
+        case 16:
+            guard data.count <= 25 + NetworkMembershipMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
+            return .networkMembership(binding, try NetworkMembershipMessage.decode(Data(data.dropFirst(25))))
         default: throw ControlProtocolError.malformed
         }
     }
