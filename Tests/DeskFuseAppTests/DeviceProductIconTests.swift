@@ -26,4 +26,16 @@ struct DeviceProductIconTests {
         let m2Model = DeviceProductIconResolver.iconURL(for: "Mac mini", modelIdentifier: "Mac14,3")
         #expect(m2Model?.lastPathComponent == "com.apple.macmini-2020.icns")
     }
+
+    @Test
+    func resolvesWindowsPCNameToBundledIcon() {
+        let pc = DeviceProductIconResolver.iconURL(for: "PC")
+        #expect(pc?.lastPathComponent == "windows-pc.png")
+
+        let desktop = DeviceProductIconResolver.iconURL(for: "DESKTOP-STUDIO01")
+        #expect(desktop?.lastPathComponent == "windows-pc.png")
+
+        let win = DeviceProductIconResolver.iconURL(for: "Windows PC")
+        #expect(win?.lastPathComponent == "windows-pc.png")
+    }
 }

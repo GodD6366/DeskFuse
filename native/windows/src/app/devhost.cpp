@@ -1,0 +1,138 @@
+// Console harness for the portable core. On macOS it pairs with the
+// deskfuse-windows-interop peer to prove the real DeskFuse v2 wire protocol.
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "app/engine.hpp"
+#include "platform/dev_platform.hpp"
+#include "platform/platform.hpp"
+
+int main(int argc, char** argv) {
+    using namespace dfw;
+    std::string directory = "/tmp/deskfuse-win-devhost";
+    std::string clipboardPath = "/tmp/deskfuse-win-devhost/clipboard.txt";
+    std::string pairTarget;
+    std::string connectHost;
+    std::uint16_t connectPort = 0;
+    bool allowInput = false;
+    bool control = false;
+    int seconds = 60;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (arg == "--dir") directory = next();
+        else if (arg == "--clipboard") clipboardPath = next();
+        else if (arg == "--pair") pairTarget = next();
+        else if (arg == "--allow-input") allowInput = true;
+        else if (arg == "--control") control = true;
+        else if (arg == "--seconds") seconds = std::atoi(next().c_str());
+        else if (arg == "--connect") {
+            auto value = next();
+            auto colon = value.find(':');
+            if (colon != std::string::npos) {
+                connectHost = value.substr(0, colon);
+                connectPort = static_cast<std::uint16_t>(std::atoi(value.c_str() + colon + 1));
+            }
+        }
+    }
+    auto platform = makeDevPlatform(directory, clipboardPath);
+    Engine engine(*platform, directory);
+    engine.start();
+    if (allowInput) {
+        EngineCommand command;
+        command.kind = EngineCommand::Kind::setInput;
+        command.enabled = true;
+        engine.post(command);
+    }
+    if (!pairTarget.empty()) {
+        auto colon = pairTarget.find(':');
+        EngineCommand command;
+        command.kind = EngineCommand::Kind::pair;
+        command.host = pairTarget.substr(0, colon);
+        command.port = static_cast<std::uint16_t>(std::atoi(pairTarget.c_str() + colon + 1));
+        engine.post(command);
+    } else if (!connectHost.empty()) {
+        EngineCommand address;
+        address.kind = EngineCommand::Kind::setAddress;
+        address.host = connectHost;
+        address.port = connectPort;
+        engine.post(address);
+        EngineCommand command;
+        command.kind = EngineCommand::Kind::connect;
+        engine.post(command);
+    }
+    std::thread inputThread([&] {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            std::cerr << "[dev] stdin " << line << "\n";
+            std::istringstream stream(line);
+            std::string command;
+            stream >> command;
+            if (command == "move") {
+                CaptureEvent event;
+                event.kind = CaptureEvent::Kind::move;
+                stream >> event.dx >> event.dy;
+                devSimulateCapture(*platform, event);
+            } else if (command == "key") {
+                int usage = 0;
+                std::string direction;
+                stream >> usage >> direction;
+                CaptureEvent event;
+                event.kind = direction == "up" ? CaptureEvent::Kind::keyUp
+                                               : CaptureEvent::Kind::keyDown;
+                event.control = InputControl::key(7, static_cast<std::uint16_t>(usage));
+                devSimulateCapture(*platform, event);
+            } else if (command == "button") {
+                int button = 0;
+                std::string direction;
+                stream >> button >> direction;
+                CaptureEvent event;
+                event.kind = direction == "up" ? CaptureEvent::Kind::buttonUp
+                                               : CaptureEvent::Kind::buttonDown;
+                event.control = InputControl::mouseButton(static_cast<std::uint8_t>(button));
+                devSimulateCapture(*platform, event);
+            } else if (command == "scroll") {
+                CaptureEvent event;
+                event.kind = CaptureEvent::Kind::scroll;
+                stream >> event.scrollX >> event.scrollY;
+                devSimulateCapture(*platform, event);
+            } else if (command == "emergency") {
+                CaptureEvent event;
+                event.kind = CaptureEvent::Kind::emergency;
+                devSimulateCapture(*platform, event);
+            } else if (command == "control") {
+                EngineCommand commandMessage;
+                commandMessage.kind = EngineCommand::Kind::controlMac;
+                engine.post(commandMessage);
+            }
+        }
+    });
+    inputThread.detach();
+    if (control) {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        EngineCommand commandMessage;
+        commandMessage.kind = EngineCommand::Kind::controlMac;
+        engine.post(commandMessage);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        auto snapshot = engine.snapshot();
+        std::printf("STATE phase=%d connected=%d trusted=%d input=%d clip=%d status=%s\n",
+                    static_cast<int>(snapshot.phase), snapshot.connected, snapshot.trusted,
+                    snapshot.inputAllowed, snapshot.clipboardEnabled, snapshot.status.c_str());
+        std::fflush(stdout);
+        if (snapshot.phase == EnginePhase::error) {
+            // Keep running so the caller can inspect repeated failures.
+        }
+    }
+    engine.post({EngineCommand::Kind::quit, "", 0, false});
+    engine.stop();
+    return 0;
+}

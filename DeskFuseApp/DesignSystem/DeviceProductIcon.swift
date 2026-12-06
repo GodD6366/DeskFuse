@@ -112,6 +112,10 @@ enum DeviceProductIconResolver {
         } else if value.contains("mac pro") || value.contains("macpro") {
             candidates = [("com.apple.macpro-2019", "com.apple.macpro-2019.icns")]
         } else {
+            if isWindowsPC(value: value, tokens: tokens),
+               let bundled = bundledDeviceIconURL(named: "windows-pc") {
+                return bundled
+            }
             candidates = []
         }
 
@@ -122,6 +126,31 @@ enum DeviceProductIconResolver {
             if let fileName = candidate.fallbackFile {
                 let url = coreTypesResources.appendingPathComponent(fileName)
                 if FileManager.default.fileExists(atPath: url.path) { return url }
+            }
+        }
+        return nil
+    }
+
+    private static func isWindowsPC(value: String, tokens: Set<String>) -> Bool {
+        if value.contains("windows") || value.contains("desktop") || value.contains("台式") ||
+            value.contains("thinkpad") || value.contains("surface") || value.contains("win10") ||
+            value.contains("win11") {
+            return true
+        }
+        return !tokens.isDisjoint(with: ["pc", "win", "windows", "desktop", "workstation", "laptop"])
+    }
+
+    private static func bundledDeviceIconURL(named name: String) -> URL? {
+        let candidates: [URL?] = [
+            Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "Resources/Devices"),
+            Bundle.module.url(forResource: name, withExtension: "png", subdirectory: "Devices"),
+            Bundle.module.resourceURL?.appendingPathComponent("Resources/Devices/\(name).png"),
+            Bundle.main.url(forResource: name, withExtension: "png", subdirectory: "Devices"),
+            Bundle.main.url(forResource: name, withExtension: "png"),
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
             }
         }
         return nil

@@ -1,0 +1,48 @@
+using System;
+using System.Threading.Tasks;
+
+namespace DeskFuse.Windows;
+
+public enum NavPage
+{
+    Clipboard,
+    Input,
+    RemoteControl,
+    Files,
+    Devices,
+    Settings,
+}
+
+public enum SettingsTab
+{
+    General,
+    Clipboard,
+    Logs,
+    About,
+}
+
+public interface IAppShell
+{
+    NativeBridge Engine { get; }
+    EngineState CurrentState { get; }
+    ClipboardHistoryData CurrentHistory { get; }
+    IntPtr WindowHandle { get; }
+
+    void Navigate(NavPage page);
+    void SetSettingsBreadcrumb(SettingsTab tab);
+    void ShowToast(string message);
+    void OpenQuickPreview(ClipboardItem item);
+    void OpenPairDialog();
+    void ApplyThemePreference(string mode); // "system", "light", "dark"
+    string ThemePreference { get; }
+    Task<string?> PickOpenFileAsync();
+    Task<string?> PickSaveFileAsync(string suggestedFileName);
+    void OpenFolderInExplorer(string path);
+    void RefreshNow();
+}
+
+public interface IRefreshablePage
+{
+    void UpdateState(EngineState state, ClipboardHistoryData history);
+    void OnThemeChanged();
+}

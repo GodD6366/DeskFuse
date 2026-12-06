@@ -1,0 +1,87 @@
+#pragma once
+
+#include <cstdint>
+
+#ifdef _WIN32
+#ifdef DFW_NATIVE_EXPORTS
+#define DFW_API __declspec(dllexport)
+#else
+#define DFW_API __declspec(dllimport)
+#endif
+#else
+#define DFW_API
+#endif
+
+extern "C" {
+
+typedef struct DfwHandle DfwHandle;
+
+DFW_API DfwHandle* dfw_create(const char* data_dir_utf8);
+DFW_API void dfw_destroy(DfwHandle* handle);
+
+// Returned strings are UTF-8 heap allocations; release with dfw_free_string.
+DFW_API char* dfw_get_state_json(DfwHandle* handle);
+DFW_API char* dfw_get_history_json(DfwHandle* handle);
+DFW_API char* dfw_get_history_text(DfwHandle* handle, const char* item_id);
+DFW_API void dfw_free_string(char* str);
+
+// Connection, LAN discovery & bidirectional pairing
+DFW_API void dfw_pair(DfwHandle* handle, const char* host_utf8, std::uint16_t port);
+DFW_API void dfw_connect(DfwHandle* handle, const char* host_utf8, std::uint16_t main_port);
+DFW_API void dfw_disconnect(DfwHandle* handle);
+DFW_API void dfw_forget_pairing(DfwHandle* handle);
+DFW_API void dfw_refresh_discovery(DfwHandle* handle);
+DFW_API void dfw_pair_discovered(DfwHandle* handle, const char* device_key_utf8);
+DFW_API void dfw_start_pairing_window(DfwHandle* handle);
+DFW_API void dfw_stop_pairing_window(DfwHandle* handle);
+DFW_API void dfw_approve_pairing(DfwHandle* handle, const char* context_hex);
+DFW_API void dfw_reject_pairing(DfwHandle* handle, const char* context_hex);
+DFW_API void dfw_wait_for_connection(DfwHandle* handle);
+
+// Multi-peer mesh management
+DFW_API void dfw_select_peer(DfwHandle* handle, const char* device_key_utf8);
+DFW_API void dfw_connect_peer(DfwHandle* handle, const char* device_key_utf8,
+                              const char* host_utf8, std::uint16_t main_port);
+DFW_API void dfw_disconnect_peer(DfwHandle* handle, const char* device_key_utf8);
+DFW_API void dfw_forget_peer(DfwHandle* handle, const char* device_key_utf8);
+DFW_API void dfw_forget_all_peers(DfwHandle* handle);
+DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_key_utf8);
+
+// Core features: clipboard, input, remote desktop, file transfer
+DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled);
+DFW_API void dfw_set_input_allowed(DfwHandle* handle, int enabled);
+DFW_API void dfw_toggle_control_mac(DfwHandle* handle);
+
+// Mac-parity input sharing role, 2D screen layout, and seamless edge crossing
+DFW_API void dfw_enable_local_controller(DfwHandle* handle);
+DFW_API void dfw_stop_local_controller(DfwHandle* handle);
+DFW_API void dfw_close_incoming_control(DfwHandle* handle);
+DFW_API void dfw_resume_incoming_control(DfwHandle* handle);
+DFW_API void dfw_set_screen_crossing(DfwHandle* handle, int enabled);
+DFW_API void dfw_return_to_local(DfwHandle* handle);
+DFW_API void dfw_set_peer_in_layout(DfwHandle* handle, int included);
+DFW_API char* dfw_preview_move_peer_json(DfwHandle* handle, double dx, double dy, double snap_distance);
+DFW_API void dfw_move_peer_layout(DfwHandle* handle, double dx, double dy);
+DFW_API void dfw_request_wallpapers(DfwHandle* handle);
+
+// Must be called on the Windows UI thread that owns owner_hwnd.
+DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd);
+DFW_API void dfw_close_remote_desktop(DfwHandle* handle);
+// Pump incoming remote video frames on the UI thread (~16ms timer). Returns 1 if window is open.
+DFW_API int dfw_pump_remote_desktop(DfwHandle* handle);
+
+DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
+DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8);
+DFW_API void dfw_decline_file(DfwHandle* handle);
+
+// Clipboard history mutations
+DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id);
+DFW_API void dfw_toggle_favorite(DfwHandle* handle, const char* item_id);
+DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id);
+DFW_API void dfw_clear_history(DfwHandle* handle);
+DFW_API void dfw_create_list(DfwHandle* handle, const char* name_utf8);
+DFW_API void dfw_create_list_with_item(DfwHandle* handle, const char* name_utf8, const char* item_id);
+DFW_API void dfw_delete_list(DfwHandle* handle, const char* list_id);
+DFW_API void dfw_toggle_item_list(DfwHandle* handle, const char* item_id, const char* list_id);
+
+}  // extern "C"

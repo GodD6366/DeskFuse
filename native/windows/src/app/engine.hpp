@@ -1,0 +1,569 @@
+#pragma once
+
+#include <atomic>
+#include <deque>
+#include <filesystem>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "app/clipboard_history.hpp"
+#include "app/file_transfer.hpp"
+#include "app/screen_layout.hpp"
+#include "common/json.hpp"
+#include "common/tls.hpp"
+#include "platform/platform.hpp"
+#include "protocol/lan_discovery.hpp"
+#include "protocol/mux.hpp"
+#include "protocol/network_membership.hpp"
+#include "protocol/wire.hpp"
+
+namespace dfw {
+
+enum class EnginePhase {
+    stopped,
+    idle,
+    pairing,
+    connecting,
+    active,
+    error,
+};
+
+struct TransferRecord {
+    std::string id;
+    std::string filename;
+    bool outgoing = false;
+    FileTransferPhase phase = FileTransferPhase::completed;
+    std::uint64_t totalBytes = 0;
+    std::string savedPath;
+    std::string error;
+    std::uint64_t completedAtMs = 0;
+};
+
+struct PendingPairRequest {
+    std::string contextHex;
+    std::string peerName;
+    std::string peerFingerprint;
+};
+
+struct PeerStateSnapshot {
+    std::string deviceKey;
+    std::string name;
+    bool connected = false;
+    bool connecting = false;
+    bool waitingForConnection = false;
+    bool isPrimary = false;
+    bool isNetworkIntroduced = false;
+    std::string introducedByKey;
+    std::string introducedByName;
+    std::int64_t trustedAtEpochSeconds = 0;
+    std::int64_t pingRttMs = -1;
+    std::uint32_t mainCapabilities = 0;
+    std::string host;
+    std::uint16_t mainPort = 0;
+    std::uint16_t listenPort = 0;
+    bool clipboardEnabled = true;
+    bool inputAllowed = false;
+    std::string status;
+};
+
+struct EngineSnapshot {
+    EnginePhase phase = EnginePhase::idle;
+    std::string status;
+    std::string localDeviceName;
+    std::string dataDirectory;
+    std::string peerName;
+    std::string peerFingerprint;
+    std::string localFingerprint;
+    bool trusted = false;
+    bool connected = false;
+    bool discoveryReady = false;
+    bool pairingWindowOpen = false;
+    std::uint16_t pairingListenPort = 0;
+    std::uint16_t mainListenPort = 0;
+    bool waitingForPeerConnection = false;
+    std::optional<PendingPairRequest> pendingPairRequest;
+    std::vector<DiscoveredDevice> nearbyDevices;
+    std::vector<LocalIPv4Interface> localAddresses;
+    bool clipboardEnabled = true;
+    bool inputAllowed = false;
+    bool canControl = false;
+    bool controlling = false;
+    bool controlledByMac = false;
+    InputRoleState inputRoleState = InputRoleState::waitingForController;
+    bool localControllerEnabled = false;
+    bool screenCrossingEnabled = true;
+    bool peerIncludedInLayout = true;
+    bool peerReceiverPaused = false;
+    std::string activeRemoteDisplayId;
+    std::string localWallpaperPath;
+    std::map<std::string, std::string> remoteWallpapers;
+    std::uint64_t wallpaperRevision = 0;
+    std::uint64_t layoutRevision = 0;
+    Json screenLayout;
+    bool remoteViewAvailable = false;
+    bool transferAvailable = false;
+    std::int64_t pingRttMs = -1;
+    std::uint32_t mainCapabilities = 0;
+    std::uint64_t historyRevision = 0;
+    std::vector<DisplayDescriptor> localDisplays;
+    std::vector<DisplayDescriptor> peerDisplays;
+    FileTransferSnapshot transfer;
+    std::vector<TransferRecord> transferHistory;
+    std::string host;
+    std::uint16_t mainPort = 0;
+    std::uint64_t receivedControl = 0;
+    std::uint64_t sentControl = 0;
+    std::vector<PeerStateSnapshot> peers;
+    std::string activePeerKey;
+    std::size_t onlinePeerCount = 0;
+    std::size_t totalPeerCount = 0;
+    std::vector<std::string> log;
+};
+
+struct EngineCommand {
+    enum class Kind {
+        pair,
+        connect,
+        disconnect,
+        forgetPairing,
+        setClipboard,
+        setInput,
+        setAddress,
+        controlMac,
+        capture,
+        quit,
+        openRemote,
+        sendRemote,
+        closeRemote,
+        sendFile,
+        acceptFile,
+        declineFile,
+        copyHistoryItem,
+        toggleFavorite,
+        deleteHistoryItem,
+        clearHistory,
+        createList,
+        deleteList,
+        toggleItemInList,
+        enableLocalController,
+        stopLocalController,
+        closeIncomingControl,
+        resumeIncomingControl,
+        setScreenCrossing,
+        returnToLocal,
+        setPeerInLayout,
+        movePeerLayout,
+        requestWallpapers,
+        edgeSample,
+        refreshDiscovery,
+        pairDiscovered,
+        startPairingWindow,
+        stopPairingWindow,
+        approvePairing,
+        rejectPairing,
+        waitForConnection,
+        selectPeer,
+        connectPeer,
+        disconnectPeer,
+        forgetPeer,
+        forgetAllPeers,
+        waitForPeerConnection,
+        createListWithItem,
+    };
+    Kind kind = Kind::disconnect;
+    std::string host;
+    std::uint16_t port = 0;
+    bool enabled = false;
+    CaptureEvent capture;
+    EdgeSample edgeSample;
+    double dx = 0;
+    double dy = 0;
+    Bytes data;
+    std::filesystem::path path;
+    Uuid offerId{};
+    std::string itemId;
+    std::string auxText;
+};
+
+struct StoredConfig {
+    bool trusted = false;
+    DeviceId peer{};
+    Bytes pairingContext;
+    std::string peerName;
+    std::string host;
+    std::uint16_t mainPort = 0;
+    bool clipboardEnabled = true;
+    bool inputAllowed = false;
+    bool localControllerEnabled = false;
+    std::uint64_t localClaimedAtMs = 0;
+    bool screenCrossingEnabled = true;
+    bool peerIncludedInLayout = true;
+    bool hasPeerLayoutOffset = false;
+    double peerLayoutOffsetX = 0;
+    double peerLayoutOffsetY = 0;
+    std::vector<DisplayDescriptor> cachedPeerDisplays;
+};
+
+class Engine {
+  public:
+    Engine(Platform& platform, std::string dataDirectory);
+    ~Engine();
+    void start();
+    void stop();
+    void post(EngineCommand command);
+    EngineSnapshot snapshot();
+    SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
+    std::string historyJson() const;
+    std::string historyItemText(const std::string& itemId) const;
+    std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
+
+  private:
+    struct Link;
+    struct BulkLink;
+    struct OutgoingClip {
+        ClipboardOffer offer;
+        std::map<Uuid, Bytes> blobs;
+        std::uint64_t deadline = 0;
+    };
+    struct IncomingClip {
+        ClipboardOffer offer;
+        std::map<std::string, Bytes> downloaded;
+        std::string currentType;
+        Uuid requestId{};
+        Bytes currentBytes;
+        std::uint64_t deadline = 0;
+        std::uint64_t baseLocalSerial = 0;
+        std::string sourceName;
+        bool applied = false;
+    };
+    struct MeshPeerSession {
+        DeviceId peerId{};
+        std::unique_ptr<Link> link;
+        TlsListener listener;
+        bool isInitiator = true;
+        bool helloReceived = false;
+        bool readyReceived = false;
+        bool readySent = false;
+        bool active = false;
+        Binding binding;
+        std::uint32_t capabilities = 0;
+        std::uint32_t peerReceiveMaximum = 0;
+        std::uint64_t startedAt = 0;
+        std::uint64_t lastHeartbeat = 0;
+        std::uint64_t pendingHeartbeat = 0;
+        std::uint64_t pendingHeartbeatAt = 0;
+        std::int64_t pingRttMs = -1;
+        Bytes lastSentNetworkMembershipPayload;
+        std::vector<std::string> hintAddresses;
+        std::uint64_t lastDialAttemptAt = 0;
+        std::uint64_t lastDialWakeAt = 0;
+        std::uint64_t lastHintProbeAt = 0;
+        std::string lastError;
+        std::optional<OutgoingClip> outgoingClip;
+        std::optional<IncomingClip> incomingClip;
+        Bytes lastOfferedHash;
+    };
+    struct LeaseState {
+        Uuid leaseId{};
+        std::string displayId;
+        std::uint64_t topology = 0;
+        std::uint64_t expiresAt = 0;
+        std::uint64_t ttl = 0;
+    };
+
+    void run();
+    void step();
+    void handleCommand(const EngineCommand& command);
+    void beginPairing(const std::string& host, std::uint16_t port);
+    void beginAcceptingPairing(std::uint64_t durationMs = 120000);
+    void stopPairingWindow(const std::string& reason = "local-window-closed");
+    void approvePairing(const std::string& contextHex);
+    void rejectPairing(const std::string& contextHex);
+    void pairDiscovered(const std::string& fingerprint);
+    void beginMain(const std::string& host, std::uint16_t port);
+    void beginWaitForMain();
+    void stopMainListener();
+    void startAcceptorMainAfterPairing();
+    void syncDiscoveryAdvertisements();
+    void pollListeners(std::uint64_t now);
+    void failPairing(const std::string& statusMessage);
+    void commitPairing();
+    void disconnect(bool keepTrust);
+    void loadConfig();
+    void saveConfig();
+    bool loadTrustedConfig();
+    void setPhase(EnginePhase phase, const std::string& status);
+
+    std::unique_ptr<Link> makeLink(const std::string& host, std::uint16_t port,
+                                   const std::string& alpn,
+                                   std::optional<DeviceId> expectedPin,
+                                   const std::string& label);
+    std::unique_ptr<Link> acceptLink(std::unique_ptr<TlsLink> tls, const std::string& label);
+    void closeLink(std::unique_ptr<Link>& link, const std::string& reason);
+    void pollLink(Link& link);
+    void pumpWrites(Link& link);
+    void handleFrame(Link& link, const MuxEvent& event);
+    void handleDataFrame(Link& link, const MuxEvent& event);
+    void onLinkFailure(Link& link);
+    void handleBody(Link& link, Channel channel, const Bytes& body);
+    void handlePairingBody(Link& link, const Bytes& body);
+    void handleControlBody(Link& link, const Bytes& body);
+    void handleInputBody(Link& link, Channel channel, const Bytes& body);
+    void sendPairing(Link& link, const PairingMessage& message);
+    void sendControl(const Bytes& body);
+    void sendLease(const InputLeaseMessage& message);
+    void sendInputPacket(const InputPacket& packet);
+    void activateMain();
+    bool supportsTransfer() const;
+    bool supportsRemoteView() const;
+    void stopRemoteView(bool flush = false);
+    void closeMainFeatures();
+    void handleBulkControl(Link& link, const Bytes& bytes);
+    void pollBulk(std::uint64_t now);
+    void queueBulk(Bytes body);
+    bool sendBulkSignal(const Bytes& payload);
+    void tick(std::uint64_t now);
+    void announceTargets(bool force = false);
+    void handleLease(const InputLeaseMessage& message);
+    void handleIncomingPacket(const InputPacket& packet);
+    void revokeLease(std::uint8_t reason);
+    void toggleControlMac();
+    void startControlMac(const std::string& displayId = {},
+                         std::optional<std::pair<double, double>> entryPoint = std::nullopt);
+    void stopControlMac(bool notifyPeer);
+    void beginControllerGrant(const InputLeaseMessage& grant);
+    void handleCapture(const CaptureEvent& event);
+    void handleEdgeSample(const EdgeSample& sample);
+    void syncEdgeMonitor();
+    void rebuildScreenLayout();
+    void broadcastControllerPresence(bool force = false);
+    void sendLocalWallpapers();
+    void requestPeerWallpapers();
+    void refreshLocalWallpaper();
+    void sendControllerTransition(std::optional<SemanticInput> semantic, bool leave);
+    void sendControllerMotion();
+    void sendControllerEnter();
+    void clipboardTick(std::uint64_t now);
+    void sendLocalClipboard(bool force = false);
+    void receiveClipboard(const ClipboardMessage& message);
+    void startClipboardDownload(IncomingClip& job);
+    void applyIncomingClipboard(IncomingClip& job);
+    void sendControlOnLink(Link& link, const Bytes& body);
+    void sendMeshClipboardOffer(MeshPeerSession& session,
+                                const std::map<std::string, Bytes>& usable,
+                                const ClipboardOffer& baseOffer,
+                                const std::map<Uuid, Bytes>& blobs, bool force);
+    void receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessage& message);
+    void startMeshClipboardDownload(MeshPeerSession& session, IncomingClip& job);
+    void broadcastNetworkMembership();
+    void handleNetworkMembershipMessage(const DeviceId& sender, const std::string& senderName,
+                                        const Bytes& payload);
+    void ensureMeshSession(const DeviceId& peerId, const std::vector<std::string>& hintAddresses = {});
+    void ensureAllMeshSessions();
+    void beginMeshDial(MeshPeerSession& session, const std::string& host, std::uint16_t port);
+    void beginMeshListen(MeshPeerSession& session);
+    void closeMeshLink(MeshPeerSession& session, const std::string& reason);
+    void handleMeshControlBody(MeshPeerSession& session, Link& link, const Bytes& body);
+    void activateMeshSession(MeshPeerSession& session);
+    void pollMeshSessions(std::uint64_t now);
+    void tickMeshSessions(std::uint64_t now);
+    void handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host);
+    void syncPrimaryToTrustStore();
+    void loadPrimaryFromTrustStore(const DeviceId& peerId);
+    bool switchPrimaryPeer(const DeviceId& targetPeer);
+    void forgetSinglePeer(const DeviceId& targetPeer);
+    void forgetAllTrustedPeers();
+    std::optional<DeviceId> parsePeerKey(const std::string& key) const;
+    std::vector<std::string> knownHintsForPeer(const DeviceId& peerId) const;
+    void appendLog(const std::string& line);
+    void updateSnapshot();
+    void observeTransferHistory();
+    void refreshLocalDisplays();
+
+    Platform& platform_;
+    std::string directory_;
+    std::string localDeviceName_;
+    StoredConfig config_;
+    PeerTrustStore trustStore_;
+    std::map<DeviceId, MeshPeerSession> meshSessions_;
+    Bytes primaryLastSentMembership_;
+    std::vector<std::string> primaryHintAddresses_;
+    std::uint64_t primaryLastDialWakeAt_ = 0;
+    std::string pairTargetHost_;
+    std::optional<Identity> identity_;
+    mutable std::mutex historyMutex_;
+    ClipboardHistoryStore history_;
+
+    std::thread thread_;
+    std::mutex commandMutex_;
+    std::deque<EngineCommand> commands_;
+    std::mutex snapshotMutex_;
+    EngineSnapshot snapshot_;
+    std::atomic<bool> stop_{false};
+    std::size_t pendingRemoteBytes_ = 0;
+    std::mutex remoteMutex_;
+    std::deque<Bytes> remoteData_;
+    std::size_t remoteDataBytes_ = 0;
+    std::uint64_t remoteDisconnects_ = 0;
+    std::uint32_t remoteStream_ = 0;
+    std::uint32_t closingRemoteStream_ = 0;
+    std::uint64_t remoteCloseAt_ = 0;
+    FileTransfer transfer_;
+    FileTransferPhase lastTransferPhase_ = FileTransferPhase::disconnected;
+    Uuid lastTransferOfferId_{};
+    std::deque<TransferRecord> transferHistory_;
+    std::vector<DisplayDescriptor> localDisplays_;
+    std::uint64_t lastDisplayPoll_ = 0;
+    std::int64_t pingRttMs_ = -1;
+    std::unique_ptr<BulkLink> bulk_;
+    std::future<std::unique_ptr<TlsLink>> bulkDial_;
+
+    std::unique_ptr<Link> initialLink_;
+    std::unique_ptr<Link> pinnedLink_;
+    std::unique_ptr<Link> mainLink_;
+    EnginePhase phase_ = EnginePhase::idle;
+    std::string status_;
+    std::uint64_t phaseStarted_ = 0;
+    std::uint64_t pairDeadline_ = 0;
+    std::uint64_t lastClipboardPoll_ = 0;
+    std::uint64_t lastHeartbeat_ = 0;
+    std::uint64_t lastLeaseCheck_ = 0;
+    std::uint64_t lastSnapshot_ = 0;
+    std::uint64_t autoConnectAt_ = 0;
+    bool autoConnectAttempted_ = false;
+
+    // LAN discovery & local listeners (strict DF2DISC1 + bidirectional TLS 1.3)
+    LanDiscoveryService discovery_;
+    std::vector<DiscoveredDevice> discoveredDevices_;
+    std::vector<LocalIPv4Interface> localAddresses_;
+    std::uint64_t lastInterfacePoll_ = 0;
+    bool pairingAsAcceptor_ = false;
+    TlsListener pairingListener_;
+    TlsListener pinnedListener_;
+    TlsListener mainListener_;
+    std::optional<PendingPairRequest> pendingPairRequest_;
+    bool pairLocalApproved_ = false;
+    bool pairInitialHelloSent_ = false;
+    bool pairPinnedCompleteSent_ = false;
+    std::uint16_t pairPendingMainPort_ = 0;
+    std::string pairPendingPeerHost_;
+    bool mainIsInitiator_ = true;
+    std::map<DeviceId, std::uint64_t> rejectedPairWakeCooldown_;
+    std::map<DeviceId, std::uint64_t> lastPairWakeBySender_;
+    std::uint64_t lastPairWakeGlobalAt_ = 0;
+    std::uint64_t lastAutoConnectDiscoveredAt_ = 0;
+
+    // Pairing progress
+    DeviceId pairingPeer_{};
+    Bytes pairingInitiatorNonce_;
+    Bytes pairingAcceptorNonce_;
+    Bytes pairingContext_;
+    std::string pairingPeerName_;
+    bool pairHelloReceived_ = false;
+    bool pairConfirmReceived_ = false;
+    bool pairPinnedEndpointReceived_ = false;
+    bool pairCompleteSent_ = false;
+    bool pairCompleteReceived_ = false;
+    bool pairCommitted_ = false;
+    std::uint64_t pairPinnedDeadline_ = 0;
+    std::uint16_t pairPinnedPort_ = 0;
+
+    // Main session
+    bool mainHelloReceived_ = false;
+    bool mainReadyReceived_ = false;
+    bool mainReadySent_ = false;
+    bool mainActive_ = false;
+    Binding mainBinding_;
+    std::uint32_t mainCapabilities_ = 0;
+    std::uint32_t mainPeerReceiveMaximum_ = 0;
+    std::uint64_t heartbeatNonce_ = 0;
+    std::uint64_t pendingHeartbeat_ = 0;
+    std::uint64_t pendingHeartbeatAt_ = 0;
+    std::uint64_t receivedControl_ = 0;
+    std::uint64_t sentControl_ = 0;
+
+    // Clipboard
+    std::uint64_t clipboardSerialSeen_ = 0;
+    std::uint64_t clipboardAppliedSerial_ = 0;
+    std::uint64_t clipboardSuppressedUntil_ = 0;
+    Bytes lastOfferedHash_;
+    Bytes lastAppliedHash_;
+    std::optional<OutgoingClip> outgoingClip_;
+    std::optional<IncomingClip> incomingClip_;
+    std::uint64_t clipboardPollAt_ = 0;
+
+    // Input target
+    bool inputAllowed_ = false;
+    std::uint64_t topologyGeneration_ = 0;
+    std::optional<LeaseState> lease_;
+    std::uint64_t controlSequence_ = 0;
+    std::uint64_t motionSequence_ = 0;
+    std::uint64_t epoch_ = 0;
+    double appliedDx_ = 0;
+    double appliedDy_ = 0;
+    double appliedScrollX_ = 0;
+    double appliedScrollY_ = 0;
+    bool motionGate_ = false;
+    std::set<InputControl> held_;
+    std::map<std::uint64_t, std::pair<MotionSample, std::uint64_t>> futureMotion_;
+
+    // Windows controller state (Windows -> Mac).
+    std::vector<DisplayDescriptor> peerTargets_;
+    std::uint64_t peerTopology_ = 0;
+    Uuid controllerRequestId_{};
+    Uuid controllerLeaseId_{};
+    std::string controllerDisplayId_;
+    std::uint64_t controllerTtl_ = 0;
+    std::uint64_t controllerExpiry_ = 0;
+    std::uint64_t controllerRenewAt_ = 0;
+    double controllerAnchorX_ = 0;
+    double controllerAnchorY_ = 0;
+    double controllerBoundsX_ = 0;
+    double controllerBoundsY_ = 0;
+    double controllerBoundsW_ = 1920;
+    double controllerBoundsH_ = 1080;
+    std::uint64_t controllerEpoch_ = 0;
+    std::uint64_t controllerControlSeq_ = 0;
+    std::uint64_t controllerMotionSeq_ = 0;
+    double controllerDx_ = 0;
+    double controllerDy_ = 0;
+    double controllerScrollX_ = 0;
+    double controllerScrollY_ = 0;
+    double controllerLastSentDx_ = 0;
+    double controllerLastSentDy_ = 0;
+    double controllerLastSentScrollX_ = 0;
+    double controllerLastSentScrollY_ = 0;
+    std::set<InputControl> controllerHeld_;
+    bool controllerRequesting_ = false;
+    bool controllerCapturing_ = false;
+    bool controllerMotionDirty_ = false;
+    std::uint64_t controllerLastMotionAt_ = 0;
+    std::optional<std::pair<double, double>> pendingCrossEntry_;
+    std::uint64_t boundaryCooldownUntil_ = 0;
+
+    // Input role machine, 2D screen layout, edge monitor, and wallpaper thumbnails
+    mutable std::mutex layoutMutex_;
+    ScreenLayoutEngine screenLayout_;
+    InputRoleMachine roleMachine_;
+    double localDisplayScale_ = 1.0;
+    std::uint64_t layoutRevision_ = 0;
+    std::uint64_t lastPresenceSent_ = 0;
+    bool edgeMonitorRunning_ = false;
+    bool screenCrossingEnabled_ = true;
+    std::string localWallpaperPath_;
+    Bytes localWallpaperBytes_;
+    std::map<std::string, std::string> remoteWallpapers_;
+    std::uint64_t wallpaperRevision_ = 0;
+
+    std::deque<std::string> log_;
+    std::string lastSnapshotSignature_;
+};
+
+}  // namespace dfw
