@@ -6,7 +6,9 @@ import Testing
 private struct StreamingFixture {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-streaming-history-\(UUID())")
     let source = try! DeviceID(spkiSHA256: Array(repeating: 101, count: 32))
-    func offer(bytes: Data, type: String = "public.png", retention: UInt64 = 100) throws -> ClipboardOffer {
+    // Tests on the real clock must not race the Offer deadline: retireExpiredOffers withdraws an
+    // Offer once it passes, so a short default fails whenever a slow machine takes longer than it.
+    func offer(bytes: Data, type: String = "public.png", retention: UInt64 = 600_000) throws -> ClipboardOffer {
         try ClipboardOffer(entryID: UUID(), source: source, representations: [.init(type: type, blobID: UUID(), byteCount: bytes.count, sha256: Data(SHA256.hash(data: bytes)))], retentionMilliseconds: retention)
     }
     func remove() { try? FileManager.default.removeItem(at: directory) }
@@ -22,7 +24,7 @@ struct StreamingHistoryTests {
         var hash = SHA256()
         for _ in 0..<count { hash.update(data: chunk) }
         let digest = Data(hash.finalize())
-        let offer = try ClipboardOffer(entryID: UUID(), source: f.source, representations: [.init(type: "public.png", blobID: UUID(), byteCount: chunk.count * count, sha256: digest)], retentionMilliseconds: 100)
+        let offer = try ClipboardOffer(entryID: UUID(), source: f.source, representations: [.init(type: "public.png", blobID: UUID(), byteCount: chunk.count * count, sha256: digest)], retentionMilliseconds: 600_000)
         let historyID = try await store.store(PreparedClipboard(offer: offer))
         let token = try await store.beginBlobWrite(offerID: offer.entryID, type: "public.png")
         for index in 0..<count { try await store.appendBlobWrite(token, offset: index * chunk.count, bytes: chunk) }
@@ -78,7 +80,7 @@ struct StreamingHistoryTests {
         let f = StreamingFixture(); defer { f.remove() }
         let clock = Mutex<UInt64>(100)
         let store = try ClipboardHistoryStore(directory: f.directory, limits: .init(entries: 1, bytes: 1_000), clock: { .init(wallMilliseconds: 1_000, uptimeMilliseconds: clock.withLock { $0 }) })
-        let bytes = Data(repeating: 7, count: 400), offer = try f.offer(bytes: bytes)
+        let bytes = Data(repeating: 7, count: 400), offer = try f.offer(bytes: bytes, retention: 100)
         let id = try await store.store(PreparedClipboard(offer: offer))
         let token = try await store.beginBlobWrite(offerID: offer.entryID, type: "public.png")
         try await store.appendBlobWrite(token, offset: 0, bytes: Data(bytes.prefix(200)))
