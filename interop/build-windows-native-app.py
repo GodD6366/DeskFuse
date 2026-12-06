@@ -417,9 +417,16 @@ if ($procs.Count -eq 0) {{
     exit 0
 }}
 foreach ($p in $procs) {{
+    try {{
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $quitName = "Local\\DeskFuse.Windows.V2.$sid.$($p.SessionId).Quit"
+        $ev = [System.Threading.EventWaitHandle]::OpenExisting($quitName)
+        $ev.Set() | Out-Null
+        $ev.Dispose()
+    }} catch {{}}
     try {{ $p.CloseMainWindow() | Out-Null }} catch {{}}
 }}
-Start-Sleep -Milliseconds 600
+Start-Sleep -Milliseconds 800
 foreach ($p in $procs) {{
     if (-not $p.HasExited) {{
         try {{ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }} catch {{}}
@@ -498,8 +505,8 @@ $sc.Description = 'DeskFuse'
 if (Test-Path $icon) {{ $sc.IconLocation = "$icon,0" }}
 $sc.Save()
 
-if ({desktop_flag}) {{
-    $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DeskFuse.lnk'
+$deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'DeskFuse.lnk'
+if ({desktop_flag} -or (Test-Path $deskLnk)) {{
     $dsc = $shell.CreateShortcut($deskLnk)
     $dsc.TargetPath = $exe
     $dsc.WorkingDirectory = $work
@@ -521,6 +528,18 @@ if (Test-Path $icon) {{
 }}
 Set-ItemProperty -Path $regPath -Name 'NoModify' -Value 1 -Type DWord
 Set-ItemProperty -Path $regPath -Name 'NoRepair' -Value 1 -Type DWord
+
+try {{
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ShellIconRefresh {{
+    [DllImport("shell32.dll")]
+    public static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+}}
+"@ -ErrorAction SilentlyContinue
+    [ShellIconRefresh]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+}} catch {{}}
 """
     subprocess.run(
         ["powershell.exe", "-NoProfile", "-Command", ps_script],

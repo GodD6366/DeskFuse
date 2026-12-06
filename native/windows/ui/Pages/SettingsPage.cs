@@ -338,16 +338,13 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             Padding = new Thickness(24),
         };
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(new Border
+        row.Children.Add(new Image
         {
             Width = 54,
             Height = 54,
-            CornerRadius = new CornerRadius(13),
-            Child = new Image
-            {
-                Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri("ms-appx:///Assets/DeskFuse-icon.png")),
-                Stretch = Stretch.UniformToFill,
-            },
+            Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(
+                new Uri(DFTheme.IsDark ? "ms-appx:///Assets/DeskFuse-icon-dark.png" : "ms-appx:///Assets/DeskFuse-icon-light.png")),
+            Stretch = Stretch.Uniform,
         });
         var txt = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         txt.Children.Add(new TextBlock { Text = "DeskFuse for Windows", FontSize = 17, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });

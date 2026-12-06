@@ -29,6 +29,13 @@ namespace DeskFuse.Windows;
 public sealed partial class MainWindow : Window, IAppShell
 {
     private const int WmGetMinMaxInfo = 0x0024;
+    private const uint WmQueryEndSession = 0x0011;
+    private const uint WmEndSession = 0x0016;
+    private const uint WmSetIcon = 0x0080;
+    private const uint ImageIcon = 1;
+    private const uint LrLoadFromFile = 0x00000010;
+    private const int SmCxIcon = 11;
+    private const int SmCxSmIcon = 49;
     private const int GwlWndProc = -4;
 
     private readonly NativeBridge _engine;
@@ -44,6 +51,10 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private WndProcDelegate? _wndProcDelegate;
     private IntPtr _prevWndProc = IntPtr.Zero;
+    private IntPtr _hIconBig = IntPtr.Zero;
+    private IntPtr _hIconSmall = IntPtr.Zero;
+    private TrayIconController? _trayIcon;
+    private bool _allowRealClose;
 
     private NavPage _currentPage = NavPage.Clipboard;
     private SettingsTab _settingsTab = SettingsTab.General;
@@ -88,6 +99,15 @@ public sealed partial class MainWindow : Window, IAppShell
         ConfigureTitleBar();
         ConfigureInitialBounds();
         InstallWndProcHook();
+        _appWindow.Closing += OnAppWindowClosing;
+        if (string.IsNullOrWhiteSpace(_captureDir))
+        {
+            _trayIcon = new TrayIconController(
+                _hwnd,
+                onOpen: () => DispatcherQueue.TryEnqueue(BringToFront),
+                onNavigate: page => DispatcherQueue.TryEnqueue(() => Navigate(page)),
+                onExit: () => DispatcherQueue.TryEnqueue(RequestExit));
+        }
 
         LoadThemePreference();
         ApplyThemeVisuals();
@@ -138,7 +158,27 @@ public sealed partial class MainWindow : Window, IAppShell
         try
         {
             var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "DeskFuse.ico");
-            if (File.Exists(icoPath)) _appWindow.SetIcon(icoPath);
+            if (!File.Exists(icoPath)) return;
+
+            _appWindow.SetIcon(icoPath);
+
+            var dpi = GetDpiForWindow(_hwnd);
+            if (dpi == 0) dpi = 96;
+            var bigSize = GetSystemMetricsForDpi(SmCxIcon, dpi);
+            var smallSize = GetSystemMetricsForDpi(SmCxSmIcon, dpi);
+            if (bigSize <= 0) bigSize = 32;
+            if (smallSize <= 0) smallSize = 16;
+
+            var oldBig = _hIconBig;
+            var oldSmall = _hIconSmall;
+            _hIconBig = LoadImageW(IntPtr.Zero, icoPath, ImageIcon, bigSize, bigSize, LrLoadFromFile);
+            _hIconSmall = LoadImageW(IntPtr.Zero, icoPath, ImageIcon, smallSize, smallSize, LrLoadFromFile);
+
+            if (_hIconBig != IntPtr.Zero) SendMessageW(_hwnd, WmSetIcon, (IntPtr)1, _hIconBig);
+            if (_hIconSmall != IntPtr.Zero) SendMessageW(_hwnd, WmSetIcon, IntPtr.Zero, _hIconSmall);
+
+            if (oldBig != IntPtr.Zero) DestroyIcon(oldBig);
+            if (oldSmall != IntPtr.Zero) DestroyIcon(oldSmall);
         }
         catch { }
     }
@@ -180,6 +220,14 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private IntPtr WindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (msg == WmQueryEndSession || msg == WmEndSession)
+        {
+            _allowRealClose = true;
+        }
+        if (_trayIcon is not null && _trayIcon.HandleWindowMessage(msg, wParam, lParam))
+        {
+            return IntPtr.Zero;
+        }
         if (msg == WmGetMinMaxInfo)
         {
             var dpi = GetDpiForWindow(hwnd);
@@ -193,11 +241,30 @@ public sealed partial class MainWindow : Window, IAppShell
         return CallWindowProc(_prevWndProc, hwnd, msg, wParam, lParam);
     }
 
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (!_allowRealClose && _trayIcon is not null)
+        {
+            args.Cancel = true;
+            _appWindow.Hide();
+        }
+    }
+
+    public void RequestExit()
+    {
+        _allowRealClose = true;
+        Close();
+    }
+
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _pollTimer.Stop();
         _remoteTimer.Stop();
         _toastTimer.Stop();
+        _trayIcon?.Dispose();
+        _trayIcon = null;
+        if (_hIconBig != IntPtr.Zero) { DestroyIcon(_hIconBig); _hIconBig = IntPtr.Zero; }
+        if (_hIconSmall != IntPtr.Zero) { DestroyIcon(_hIconSmall); _hIconSmall = IntPtr.Zero; }
         if (_prevWndProc != IntPtr.Zero)
         {
             SetWindowLongPtr(_hwnd, GwlWndProc, _prevWndProc);
@@ -209,6 +276,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public void BringToFront()
     {
+        try { _appWindow.Show(); } catch { }
         ShowWindow(_hwnd, 9); // SW_RESTORE
         SetForegroundWindow(_hwnd);
         Activate();
@@ -289,6 +357,10 @@ public sealed partial class MainWindow : Window, IAppShell
 
         UpdateStatusIndicators();
         UpdateNavigationVisuals();
+        _trayIcon?.UpdateTooltip(
+            CurrentState.OnlinePeerCount > 0
+                ? $"DeskFuse · 已连接 {CurrentState.OnlinePeerCount} 台设备"
+                : (CurrentState.Trusted ? "DeskFuse · 等待连接" : "DeskFuse"));
 
         if (_pages.TryGetValue(_currentPage, out var active) && active is IRefreshablePage rp)
         {
@@ -530,6 +602,8 @@ public sealed partial class MainWindow : Window, IAppShell
         };
         DFTheme.IsDark = useDark;
         RootGrid.RequestedTheme = useDark ? ElementTheme.Dark : ElementTheme.Light;
+        BrandMarkImage.Source = new BitmapImage(
+            new Uri(useDark ? "ms-appx:///Assets/DeskFuse-icon-dark.png" : "ms-appx:///Assets/DeskFuse-icon-light.png"));
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
@@ -1478,7 +1552,7 @@ public sealed partial class MainWindow : Window, IAppShell
         }
         finally
         {
-            Close();
+            RequestExit();
         }
     }
 
@@ -1524,6 +1598,10 @@ public sealed partial class MainWindow : Window, IAppShell
     }
 
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr LoadImageW(IntPtr hInst, string lpszName, uint uType, int cxDesired, int cyDesired, uint fuLoad);
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
     [DllImport("user32.dll")] private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
