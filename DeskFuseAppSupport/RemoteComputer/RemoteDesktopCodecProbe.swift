@@ -65,7 +65,9 @@ public enum RemoteDesktopCodecProbe {
               let codecWidth = Int32(exactly: width), let codecHeight = Int32(exactly: height) else {
             throw Failure.invalidInput
         }
-        let progress = Progress(timeout: .seconds(3))
+        // A hang guard, not a speed requirement: the first hardware encoder in a process can take ~3 s
+        // to create on a loaded machine (CI saw encode finish at 2.97 s), which a 3 s budget turned red.
+        let progress = Progress(timeout: .seconds(20))
         let frame = ReadOnlyFrame(buffer: image)
         let output = try runner.start(progress) { () throws -> Output in
             let sample = try encode(frame.buffer, width: codecWidth, height: codecHeight, progress: progress)

@@ -22,6 +22,16 @@ struct WorkerFixture {
     }
     func sleepingWorker() throws -> URL { try script("echo $$ > '\(pidFile.path)'\nexec /bin/sleep 5") }
     func pid() throws -> Int32 { try #require(Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))) }
+    /// The shell creates the pid file before writing to it, so wait for a parsable pid, not the file.
+    func waitForPID() async throws -> Int32 {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while ContinuousClock.now < deadline {
+            if let pid = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let value = Int32(pid) { return value }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return try pid()
+    }
     func remove() { try? FileManager.default.removeItem(at: directory) }
 }
 
@@ -51,9 +61,7 @@ struct OCRWorkerTests {
         defer { fixture.remove() }
         let client = OCRWorkerClient(executable: try fixture.sleepingWorker())
         let task = Task { try await client.recognize(Data([1])) }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !FileManager.default.fileExists(atPath: fixture.pidFile.path), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let pid = try fixture.pid()
+        let pid = try await fixture.waitForPID()
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(kill(pid, 0) == -1 && errno == ESRCH)
@@ -64,9 +72,7 @@ struct OCRWorkerTests {
         defer { fixture.remove() }
         let client = OCRWorkerClient(executable: try fixture.sleepingWorker())
         let task = Task { try await client.recognize(Data([1])) }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !FileManager.default.fileExists(atPath: fixture.pidFile.path), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let pid = try fixture.pid()
+        let pid = try await fixture.waitForPID()
         await #expect(throws: LocalOCRError.busy) { try await client.recognize(Data([2])) }
         let closing = Task {
             withUnsafeCurrentTask { $0?.cancel() }
