@@ -9,6 +9,9 @@ import Foundation
 final class MouseProfilesModel: ObservableObject {
     private static let standardEnabledKey = "standardMouseMappingEnabled"
     static var storedStandardEnabled: Bool { UserDefaults.standard.bool(forKey: standardEnabledKey) }
+    private static let reverseWheelKey = "reverseMouseWheel"
+    @Published private(set) var reverseWheel = UserDefaults.standard.bool(forKey: MouseProfilesModel.reverseWheelKey)
+    private let wheelReverser = MacScrollReverser()
     @Published private(set) var profiles: [MouseProfile] = []
     @Published private(set) var busy = false
     @Published private(set) var loaded = false
@@ -58,6 +61,14 @@ final class MouseProfilesModel: ObservableObject {
     func setFeatureAllowsMapping(_ allowed: Bool) {
         featureAllowsMapping = allowed
         reconcileStandardMapping()
+        wheelReverser.setEnabled(reverseWheel && allowed && !closed)
+    }
+
+    func setReverseWheel(_ enabled: Bool) {
+        guard reverseWheel != enabled else { return }
+        reverseWheel = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.reverseWheelKey)
+        wheelReverser.setEnabled(enabled && featureAllowsMapping && !closed)
     }
 
     private func reconcileStandardMapping() {
@@ -248,6 +259,7 @@ final class MouseProfilesModel: ObservableObject {
         environmentMonitor?.cancel()
         environmentMonitor = nil
         standardMapper.close()
+        wheelReverser.setEnabled(false)
         await store.close()
     }
 
