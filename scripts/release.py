@@ -175,8 +175,11 @@ def inventory(directory: Path, commit: str, include_windows: bool = True,
                         or any(manifest.get(key) != value for key, value in release.items())):
                     raise ValueError("Windows installer manifest conflicts with asset")
                 authenticode = manifest.get("authenticode", "unknown")
-                if manifest.get("release_signed") is not True:
-                    raise ValueError("Windows installer payload is not release signed")
+                # The Windows payload is published unsigned until there is a
+                # code-signing certificate; the manifest has to say so instead of
+                # claiming a signature that smart-screen cannot verify.
+                if manifest.get("release_signed") is not (authenticode == "Valid"):
+                    raise ValueError("Windows installer signing claim conflicts with Authenticode")
             target_info = {
                 "asset": name,
                 "target": target,
@@ -257,7 +260,8 @@ def verify_inventory(directory: Path, release: dict, commit: str, include_window
         if target_info["notarized"] and target_info["signing"] != "developer-id":
             raise ValueError("existing build information conflicts with source")
         if asset == DISTRIBUTION["assets"]["windows_x64"]:
-            if target_info.get("signing") != "authenticode" or target_info.get("authenticode") != "Valid":
+            signed = target_info.get("authenticode") == "Valid"
+            if target_info.get("signing") != ("authenticode" if signed else "not-signed"):
                 raise ValueError("Windows installer signing metadata is invalid")
         by_asset[asset] = target_info
     if set(by_asset) != set(target_map):

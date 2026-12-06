@@ -5,7 +5,8 @@ import { useDownloads } from '../../composables/useDownloads'
 import { HOMEBREW_SCRIPT } from '../../config/install'
 import { REPOSITORY_URL } from '../../config/distribution'
 
-const { tag, prerelease, releaseUrl, arm64, intel, arm64Size, intelSize, date } = useDownloads()
+const { tag, prerelease, releaseUrl, arm64, intel, windows, arm64Size, intelSize, windowsSize, date } =
+  useDownloads()
 const { copied, copy } = useCopy()
 const releasesUrl = `${REPOSITORY_URL}/releases`
 const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
@@ -44,11 +45,11 @@ const steps = [
           <small>{{ kindLabel(intel.kind) }}<template v-if="intelSize"> · {{ intelSize }}</template></small>
           <span class="dl__go"><GlyphIcon name="download" :size="20" />下载</span>
         </a>
-        <div class="dl__card dl__card--soon reveal" aria-disabled="true">
+        <a class="dl__card reveal" :href="windows.url">
           <strong>Windows x64</strong>
-          <small>客户端正在开发</small>
-          <span class="dl__go">即将推出</span>
-        </div>
+          <small>Windows 11 · 安装包<template v-if="windowsSize"> · {{ windowsSize }}</template></small>
+          <span class="dl__go"><GlyphIcon name="download" :size="20" />下载</span>
+        </a>
       </div>
 
       <div class="dl__brew reveal">
@@ -61,7 +62,8 @@ const steps = [
         </button>
       </div>
       <p class="dl__fine">
-        Homebrew 仅支持 Apple 芯片。旧 tap 用户先执行 <code>brew untap godd6366/deskfuse</code>。签名状态与安装指引以
+        Homebrew 仅支持 Apple 芯片。旧 tap 用户先执行 <code>brew untap godd6366/deskfuse</code>。Windows 安装包暂未做代码签名，
+        首次运行会看到 SmartScreen「未知发布者」，选「更多信息 › 仍要运行」即可；SHA-256 与签名状态以
         <a class="link" :href="releasesUrl" target="_blank" rel="noopener">Release 说明</a>为准。
       </p>
 
@@ -178,22 +180,8 @@ const steps = [
   transform: scale(0.985);
 }
 
-.dl__card--soon {
-  border-style: dashed;
-  background: transparent;
-  color: var(--text-2);
-}
-
-.dl__card--soon .dl__go {
-  color: var(--text-3);
-}
-
-.dl__card--soon:active {
-  transform: none;
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .dl__card:not(.dl__card--soon):hover {
+  .dl__card:hover {
     border-color: var(--signal);
     background: #12160f;
     transform: translateY(-3px);

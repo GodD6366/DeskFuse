@@ -407,7 +407,7 @@ onBeforeUnmount(stop)
 
           <span class="dlabel" :class="{ 'is-on': cursor.side === 'local' }" :style="labelAt('local')">Mac mini</span>
           <span class="dlabel dlabel--remote" :class="{ 'is-on': cursor.side === 'remote' }" :style="labelAt('remote')">MacBook Pro</span>
-          <span class="dlabel dlabel--win" :class="{ 'is-on': cursor.side === 'win' }" :style="labelAt('win')">Windows<small>即将推出</small></span>
+          <span class="dlabel dlabel--win" :class="{ 'is-on': cursor.side === 'win' }" :style="labelAt('win')">Windows</span>
         </div>
 
         <div class="hero__hud">

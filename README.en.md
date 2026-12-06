@@ -6,9 +6,9 @@ DeskFuse has its own application identity, protocol and data directory. First la
 
 A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse or view remote screens between trusted devices. The native interface and interaction contract lives in [DESIGN.md](DESIGN.md).
 
-> **Repository state**: `main` is the rewritten macOS native implementation (v2, macOS 14+), shipping signed and notarized dual-architecture builds from `0.9.0`. The v1 Rust/Go/Windows sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
+> **Repository state**: `main` holds both the macOS native implementation (v2, macOS 14+) and the native Windows 11 client (C++23 protocol core + WinUI 3), shipping signed and notarized macOS builds from `0.9.0`. The v1 Rust/Go sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
 
-> Released builds: GitHub ships macOS arm64 and Intel installers; Windows support is Beta, and a passing build is not two-device acceptance.
+> Released builds: GitHub ships macOS arm64, macOS Intel and Windows x64 installers. The Windows x64 client is Beta and its installer is not Authenticode-signed yet, so the first run shows a SmartScreen "unknown publisher" prompt; a passing build is not two-device acceptance.
 
 ## What it does
 
@@ -45,7 +45,7 @@ Sources (2026-09-15): [Apple Universal Control](https://support.apple.com/en-us/
 | macOS 14+, Apple Silicon | Primary target (v2 native): arm64 app package (zip); DMG kept for older clients |
 | macOS 26+ | Native Liquid Glass for navigation and actions; standard materials on older systems |
 | macOS 14+, Intel Mac | x86_64 app package (zip) and DMG are released; behavior and device acceptance are tracked separately from arm64 |
-| Windows x64 | Beta; Authenticode-signed installer; installation, SCM, NLA, RemoteApp and device acceptance are tracked separately |
+| Windows 11 x64 | Beta: the native client and installer ship with each release; the installer is unsigned, and installation, input sharing and device acceptance are tracked separately |
 | Linux | Not a first-release target |
 
 ## Download and install
@@ -122,7 +122,8 @@ web/ Casks/         Product site (with the update mirror) and the public Homebre
 ## Known limitations
 
 - The v2 implementation on `main` has no two-device acceptance yet and cannot replace the installed client; released builds are still v1.
-- The v1 Windows installer is an experimental offline desktop package; installation, SCM, session switching and cross-platform features need separate acceptance.
+- Two-device behaviour is only proven on real hardware: CI passing says nothing about clipboard, edge crossing, file transfer or self-update acceptance.
+- The Windows installer is unsigned, so the first run needs "More info > Run anyway" in SmartScreen; Windows device acceptance is tracked separately.
 - Native Finder paste, drag-out, permission changes, Wi-Fi input crossing and real two-device behavior cannot be replaced by CI.
 - GitHub CI does not sign LAN update payloads; the coordinator build supports automatic macOS LAN updates, and older versions need one manual base install, see [RELEASING.md](docs/RELEASING.md).
 - Logs contain metadata, state and hashes only; check attachments before filing issues and never upload clipboard contents, device keys or credentials.

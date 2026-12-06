@@ -8,3 +8,6 @@ self-hosted-runner:
     - ARM64
     - deskfuse-macos
     - xcode-27
+    - Windows
+    - X64
+    - unidesk-windows

@@ -184,6 +184,21 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Windows installer required"):
             release.verify_inventory(self.root, {**self.data, "version": "0.4.6"}, self.commit)
 
+    def test_unsigned_windows_installer_is_recorded_as_not_signed(self):
+        self.make_inventory()
+        path = self.root / "DeskFuse-windows-x64-setup.exe.manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+        manifest.update({"authenticode": "NotSigned", "release_signed": False})
+        path.write_text(json.dumps(manifest), encoding="utf-8-sig")
+        with patch.object(release, "version", return_value=self.data["version"]), patch.object(release.subprocess, "check_output", return_value="Apple Swift version test\nTarget: arm64-apple-macosx"):
+            release.inventory(self.root, self.commit)
+        info = json.loads((self.root / "build-info.json").read_text())
+        windows = next(item for item in info["targets"] if item["target"] == "win-x64")
+        self.assertEqual(windows["signing"], "not-signed")
+        self.assertEqual(windows["authenticode"], "NotSigned")
+        self.assertFalse(windows["notarized"])
+        release.verify_inventory(self.root, self.data, self.commit)
+
     def test_windows_manifest_must_match_release_and_signed_payload(self):
         self.make_inventory()
         path = self.root / "DeskFuse-windows-x64-setup.exe.manifest.json"
