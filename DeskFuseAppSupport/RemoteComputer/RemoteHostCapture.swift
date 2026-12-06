@@ -621,6 +621,12 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         emitSurface(availableDisplays: nil, availableWindows: nil)
     }
 
+    /// See `RemoteAppVirtualSpaceCoordinator.restoreDraggedPrimaryWindow()`.
+    public func restoreDraggedPrimaryWindow() async -> Bool {
+        guard kind == .application else { return false }
+        return await MainActor.run { self.appCoordinator?.restoreDraggedPrimaryWindow() ?? false }
+    }
+
     public func activateOrNewWindow() async {
         guard kind == .application else { return }
         let (displayID, showBar) = stateLock.withLock { (currentDisplayID, showsMenuBar) }
