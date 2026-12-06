@@ -220,7 +220,7 @@ if [[ "${DESKFUSE_REQUIRE_NOTARIZE:-0}" == "1" ]]; then
 fi
 
 python3 - "$APP_BUNDLE" "$INFO_PLIST" "$CONTENTS_DIR/Resources/release.json" <<'PYPLIST'
-import json, plistlib, subprocess, sys, uuid
+import json, plistlib, re, subprocess, sys, uuid
 app_bundle, info_plist, release_json = sys.argv[1:4]
 entitlements = plistlib.loads(
     subprocess.run(["codesign", "-d", "--entitlements", ":-", app_bundle], capture_output=True, check=True).stdout
@@ -248,15 +248,23 @@ for key in ("NSLocalNetworkUsageDescription", "NSMicrophoneUsageDescription"):
 if "_deskfuse2._tcp" not in (info.get("NSBonjourServices") or []):
     raise SystemExit("error: missing _deskfuse2._tcp Bonjour service")
 release = json.loads(open(release_json, encoding="utf-8").read())
-if set(release) != {"version", "build_number", "release_id"}:
+required_fields = {"version", "build_number", "release_id"}
+allowed_fields = required_fields | {"commit"}
+if not required_fields.issubset(release) or not set(release).issubset(allowed_fields):
     raise SystemExit("error: invalid bundled release.json fields")
+if "commit" in release and (
+    not isinstance(release["commit"], str)
+    or not re.fullmatch(r"[0-9a-f]{40,64}(?:-dirty)?", release["commit"])
+):
+    raise SystemExit("error: invalid bundled release.json commit")
 if type(release["build_number"]) is not int or release["build_number"] <= 0:
     raise SystemExit("error: invalid bundled build_number")
 if release["version"] != info["CFBundleShortVersionString"] or str(release["build_number"]) != info["CFBundleVersion"]:
     raise SystemExit("error: release.json disagrees with Info.plist")
 if not uuid.UUID(release["release_id"]).int:
     raise SystemExit("error: empty release_id")
-print(f"release: {release['version']} build {release['build_number']} ({release['release_id']})")
+commit_info = f", commit {release['commit']}" if "commit" in release else ""
+print(f"release: {release['version']} build {release['build_number']} ({release['release_id']}{commit_info})")
 PYPLIST
 
 echo "verified: $DMG_PATH"

@@ -29,7 +29,45 @@ APP_EXE_NAME = "DeskFuseWin.exe"
 VCPKG_TRIPLET = "x64-windows-static"
 
 
-def workspace_release_descriptor() -> dict[str, object]:
+def resolve_source_commit(repo_root: Path | None = None) -> str | None:
+    """Return `<sha>` (or `<sha>-dirty` if uncommitted changes exist), or None if unavailable."""
+    root = ROOT if repo_root is None else repo_root
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.DEVNULL,
+        ).strip().lower()
+    except Exception:
+        return None
+    if not sha:
+        return None
+    try:
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return sha
+    return f"{sha}-dirty" if status.strip() else sha
+
+
+def with_source_commit(descriptor: dict[str, object], repo_root: Path | None = None) -> dict[str, object]:
+    result = dict(descriptor)
+    commit = resolve_source_commit(repo_root)
+    if commit:
+        result["commit"] = commit
+    return result
+
+
+def _read_workspace_release_base() -> dict[str, object]:
     release_json = ROOT / "release.json"
     if release_json.is_file():
         try:
@@ -52,6 +90,10 @@ def workspace_release_descriptor() -> dict[str, object]:
     }
 
 
+def workspace_release_descriptor() -> dict[str, object]:
+    return with_source_commit(_read_workspace_release_base())
+
+
 def ledger_root() -> Path:
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
@@ -66,9 +108,26 @@ def default_install_dir() -> Path:
     return Path.home() / "AppData/Local/Programs/DeskFuse"
 
 
-def prepare_lan_release_descriptor() -> dict[str, object]:
+def installed_build_number(install_dir: Path) -> int:
+    release_json = install_dir / "release.json"
+    if not release_json.is_file():
+        return 0
+    try:
+        payload = json.loads(release_json.read_text(encoding="utf-8-sig"))
+        if not isinstance(payload, dict):
+            return 0
+        raw_build = payload.get("build_number", 0)
+        if isinstance(raw_build, bool):
+            return 0
+        build_number = int(raw_build)
+        return build_number if build_number > 0 else 0
+    except Exception:
+        return 0
+
+
+def prepare_lan_release_descriptor(install_dir: Path | None = None) -> dict[str, object]:
     """Allocate a monotonically bumped build_number + fresh release_id for a LAN package."""
-    base = workspace_release_descriptor()
+    base = _read_workspace_release_base()
     ledger_dir = ledger_root()
     ledger_dir.mkdir(parents=True, exist_ok=True)
     counter_path = ledger_dir / "native-lan-build-number"
@@ -95,16 +154,22 @@ def prepare_lan_release_descriptor() -> dict[str, object]:
             if match:
                 prev = max(prev, int(match.group(1)))
 
+    install_dirs = [default_install_dir()]
+    if install_dir is not None:
+        install_dirs.append(install_dir)
+    for candidate in install_dirs:
+        prev = max(prev, installed_build_number(candidate))
+
     next_build = prev + 1
     counter_path.write_text(f"{next_build}\n", encoding="utf-8")
     with ledger_path.open("a", encoding="utf-8") as handle:
         handle.write(f"{next_build}\n")
 
-    return {
+    return with_source_commit({
         "version": NATIVE_VERSION or str(base["version"]),
         "build_number": next_build,
         "release_id": str(uuid.uuid4()),
-    }
+    })
 
 
 def default_zip_name(short_version: str, bundle_version: str, arch_label: str = "windows-x64") -> str:
@@ -344,6 +409,24 @@ def build_native_core(
     return build_dir / cmake_cfg
 
 
+def write_release_metadata(
+    staging_dir: Path,
+    release_descriptor: dict[str, object],
+    channel: str,
+    repo_root: Path | None = None,
+) -> dict[str, object]:
+    descriptor = dict(release_descriptor)
+    if not descriptor.get("commit"):
+        descriptor = with_source_commit(descriptor, repo_root=repo_root)
+    (staging_dir / "release.json").write_text(
+        json.dumps(descriptor, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (staging_dir / "update-channel").write_text(f"{channel}\n", encoding="utf-8", newline="\n")
+    return descriptor
+
+
 def publish_winui_app(
     native_bin_dir: Path,
     staging_dir: Path,
@@ -394,12 +477,7 @@ def publish_winui_app(
         if src.is_file():
             shutil.copy2(src, staging_dir / license_name)
 
-    (staging_dir / "release.json").write_text(
-        json.dumps(release_descriptor, indent=2) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (staging_dir / "update-channel").write_text(f"{channel}\n", encoding="utf-8", newline="\n")
+    write_release_metadata(staging_dir, release_descriptor, channel)
 
 
 def stop_running_install(install_dir: Path, timeout_sec: float = 12.0) -> bool:
@@ -617,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     native_bin_dir = build_native_core(configuration=configuration, run_tests=not args.skip_tests)
 
     if is_lan:
-        release_descriptor = prepare_lan_release_descriptor()
+        release_descriptor = prepare_lan_release_descriptor(install_dir=args.install_dir)
     else:
         release_descriptor = workspace_release_descriptor()
 
@@ -643,7 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         atomic_replace_dir(staging_dir, output_dir)
 
     print(f"Built app ({channel}, {configuration}): {output_dir}")
-    print(f"Release: {short_version} (build {bundle_version}, id {release_descriptor['release_id']})")
+    commit_suffix = f", commit {release_descriptor['commit']}" if release_descriptor.get("commit") else ""
+    print(f"Release: {short_version} (build {bundle_version}, id {release_descriptor['release_id']}{commit_suffix})")
 
     if not args.no_zip and (is_lan or args.zip_output is not None):
         zip_path = (args.zip_output or default_zip_path(short_version, bundle_version, "windows-x64")).resolve()
