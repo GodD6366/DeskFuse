@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include "app/clipboard_format.hpp"
+#include "common/crypto.hpp"
 #include "platform/platform.hpp"
 
 namespace dfw {
@@ -268,14 +270,16 @@ Bytes dibToPng(const std::uint8_t* data, std::size_t size) {
     return encodePngFromBgra(factory.get(), bgra, width, height);
 }
 
-Bytes imageToDib(const Bytes& png) {
+Bytes decodeImageToBgra(const Bytes& imageBytes, UINT& width, UINT& height) {
+    width = 0;
+    height = 0;
     auto factory = wicFactory();
-    if (!factory || png.empty()) return {};
+    if (!factory || imageBytes.empty()) return {};
     ComPtr<IStream> stream;
     if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put()))) return {};
     ULONG written = 0;
-    if (FAILED(stream->Write(png.data(), static_cast<ULONG>(png.size()), &written)) ||
-        written != png.size())
+    if (FAILED(stream->Write(imageBytes.data(), static_cast<ULONG>(imageBytes.size()), &written)) ||
+        written != imageBytes.size())
         return {};
     LARGE_INTEGER zero{};
     stream->Seek(zero, STREAM_SEEK_SET, nullptr);
@@ -285,10 +289,10 @@ Bytes imageToDib(const Bytes& png) {
         return {};
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, frame.put()))) return {};
-    UINT width = 0, height = 0;
     if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0 ||
         width > 32768 || height > 32768)
         return {};
+    if (static_cast<std::uint64_t>(width) * height > 32ull * 1024ull * 1024ull) return {};
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(converter.put()))) return {};
     if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA,
@@ -299,6 +303,14 @@ Bytes imageToDib(const Bytes& png) {
     Bytes bgra(static_cast<std::size_t>(stride) * height);
     if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(bgra.size()), bgra.data())))
         return {};
+    return bgra;
+}
+
+Bytes imageToDib(const Bytes& png) {
+    UINT width = 0, height = 0;
+    Bytes bgra = decodeImageToBgra(png, width, height);
+    if (bgra.empty()) return {};
+    const UINT stride = width * 4;
     const std::size_t headerSize = sizeof(BITMAPV5HEADER);
     Bytes out(headerSize + bgra.size());
     auto* header = reinterpret_cast<BITMAPV5HEADER*>(out.data());
@@ -321,53 +333,6 @@ Bytes imageToDib(const Bytes& png) {
         std::memcpy(out.data() + headerSize + static_cast<std::size_t>(targetRow) * stride,
                     bgra.data() + static_cast<std::size_t>(sourceRow) * stride, stride);
     }
-    return out;
-}
-
-std::string stripHtmlHeader(const std::string& raw) {
-    auto findOffset = [&](const std::string& key) -> std::size_t {
-        const auto position = raw.find(key);
-        if (position == std::string::npos) return std::string::npos;
-        auto start = position + key.size();
-        while (start < raw.size() && raw[start] == ' ') ++start;
-        std::size_t end = start;
-        while (end < raw.size() && raw[end] >= '0' && raw[end] <= '9') ++end;
-        if (end == start) return std::string::npos;
-        return static_cast<std::size_t>(std::strtoull(raw.substr(start, end - start).c_str(),
-                                                     nullptr, 10));
-    };
-    const auto endFragment = findOffset("EndFragment:");
-    if (endFragment != std::string::npos && endFragment <= raw.size())
-        return raw.substr(0, endFragment);
-    const auto startFragment = findOffset("StartFragment:");
-    if (startFragment != std::string::npos && startFragment < raw.size())
-        return raw.substr(startFragment);
-    return raw;
-}
-
-std::string wrapHtml(const std::string& html) {
-    const std::string placeholder =
-        "Version:0.9\r\n"
-        "StartHTML:0000000000\r\n"
-        "EndHTML:0000000000\r\n"
-        "StartFragment:0000000000\r\n"
-        "EndFragment:0000000000\r\n";
-    char buffer[512];
-    const auto headerSize = placeholder.size();
-    const auto startHtml = headerSize;
-    const auto endHtml = headerSize + html.size();
-    const auto startFragment = headerSize;
-    const auto endFragment = headerSize + html.size();
-    std::snprintf(buffer, sizeof(buffer),
-                  "Version:0.9\r\nStartHTML:%010llu\r\nEndHTML:%010llu\r\n"
-                  "StartFragment:%010llu\r\nEndFragment:%010llu\r\n",
-                  static_cast<unsigned long long>(startHtml),
-                  static_cast<unsigned long long>(endHtml),
-                  static_cast<unsigned long long>(startFragment),
-                  static_cast<unsigned long long>(endFragment));
-    std::string out(buffer);
-    if (out.size() < headerSize) out.append(headerSize - out.size(), ' ');
-    out += html;
     return out;
 }
 
@@ -507,6 +472,10 @@ class Win32Platform final : public Platform {
         htmlFormat_ = RegisterClipboardFormatW(L"HTML Format");
         rtfFormat_ = RegisterClipboardFormatW(L"Rich Text Format");
         pngFormat_ = RegisterClipboardFormatW(L"PNG");
+        deskfuseOriginFormat_ = RegisterClipboardFormatW(L"cc.godd.deskfuse.origin");
+        canUploadCloudFormat_ = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+        excludeMonitorFormat_ =
+            RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(utf8ToWide(dataDirectory_)), ec);
         logPath_ = dataDirectory_ + "/deskfuse.log";
@@ -599,6 +568,8 @@ class Win32Platform final : public Platform {
         if (!openClipboard()) return std::nullopt;
         ClipboardSnapshot snapshot;
         snapshot.serial = clipboardSerial();
+        snapshot.isOwnPublication =
+            deskfuseOriginFormat_ != 0 && IsClipboardFormatAvailable(deskfuseOriginFormat_) != FALSE;
         auto readHandle = [&](UINT format, SIZE_T limit = 8 * 1024 * 1024) -> Bytes {
             HANDLE handle = GetClipboardData(format);
             if (!handle) return {};
@@ -629,13 +600,14 @@ class Win32Platform final : public Platform {
         if (!text.empty()) snapshot.formats["public.utf8-plain-text"] =
             Bytes(text.begin(), text.end());
         if (rtfFormat_ && IsClipboardFormatAvailable(rtfFormat_)) {
-            auto raw = readHandle(rtfFormat_);
+            auto raw = trimTrailingNuls(readHandle(rtfFormat_));
             if (!raw.empty()) snapshot.formats["public.rtf"] = std::move(raw);
         }
         if (htmlFormat_ && IsClipboardFormatAvailable(htmlFormat_)) {
             auto raw = readHandle(htmlFormat_);
             if (!raw.empty()) {
-                std::string html = stripHtmlHeader(std::string(raw.begin(), raw.end()));
+                std::string html = stripCfHtmlHeader(std::string_view(
+                    reinterpret_cast<const char*>(raw.data()), raw.size()));
                 if (!html.empty())
                     snapshot.formats["public.html"] = Bytes(html.begin(), html.end());
             }
@@ -717,14 +689,49 @@ class Win32Platform final : public Platform {
             }
         }
         if (auto it = formats.find("public.html"); it != formats.end()) {
-            const auto wrapped = wrapHtml(std::string(it->second.begin(), it->second.end()));
-            wrote |= setBytes(htmlFormat_, Bytes(wrapped.begin(), wrapped.end()));
+            const auto wrapped = wrapCfHtml(std::string_view(
+                reinterpret_cast<const char*>(it->second.data()), it->second.size()));
+            Bytes htmlBytes(wrapped.begin(), wrapped.end());
+            htmlBytes.push_back(0);
+            wrote |= setBytes(htmlFormat_, htmlBytes);
         }
         if (auto it = formats.find("public.rtf"); it != formats.end()) {
-            wrote |= setBytes(rtfFormat_, it->second);
+            Bytes rtfBytes = trimTrailingNuls(it->second);
+            if (!rtfBytes.empty()) {
+                rtfBytes.push_back(0);
+                wrote |= setBytes(rtfFormat_, rtfBytes);
+            }
+        }
+        if (wrote) {
+            if (deskfuseOriginFormat_) setBytes(deskfuseOriginFormat_, Bytes{'1'});
+            if (canUploadCloudFormat_) {
+                const std::uint32_t zero = 0;
+                Bytes flag(sizeof(zero));
+                std::memcpy(flag.data(), &zero, sizeof(zero));
+                setBytes(canUploadCloudFormat_, flag);
+            }
+            if (excludeMonitorFormat_) {
+                const std::uint32_t one = 1;
+                Bytes flag(sizeof(one));
+                std::memcpy(flag.data(), &one, sizeof(one));
+                setBytes(excludeMonitorFormat_, flag);
+            }
         }
         CloseClipboard();
         return wrote;
+    }
+
+    Bytes imagePixelHash(const Bytes& imageBytes) override {
+        UINT width = 0, height = 0;
+        const Bytes bgra = decodeImageToBgra(imageBytes, width, height);
+        if (bgra.empty()) return {};
+        const Bytes pixelDigest = sha256(bgra);
+        Bytes combined;
+        combined.reserve(8 + pixelDigest.size());
+        storeLE32(combined, static_cast<std::uint32_t>(width));
+        storeLE32(combined, static_cast<std::uint32_t>(height));
+        append(combined, pixelDigest);
+        return sha256(combined);
     }
 
     void applyInput(const InjectionBatch& batch) override {
@@ -1047,6 +1054,9 @@ class Win32Platform final : public Platform {
     UINT htmlFormat_ = 0;
     UINT rtfFormat_ = 0;
     UINT pngFormat_ = 0;
+    UINT deskfuseOriginFormat_ = 0;
+    UINT canUploadCloudFormat_ = 0;
+    UINT excludeMonitorFormat_ = 0;
     std::set<std::uint16_t> pressedKeys_;
     std::set<std::uint8_t> pressedButtons_;
     double moveRemainderX_ = 0;

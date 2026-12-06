@@ -14,6 +14,7 @@ namespace dfw {
 struct ClipboardSnapshot {
     std::uint64_t serial = 0;
     std::map<std::string, Bytes> formats;
+    bool isOwnPublication = false;
 };
 
 struct InjectionEvent {
@@ -67,6 +68,10 @@ class Platform {
     virtual std::uint64_t clipboardSerial() = 0;
     virtual std::optional<ClipboardSnapshot> readClipboard() = 0;
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;
+    virtual Bytes imagePixelHash(const Bytes& imageBytes) {
+        (void)imageBytes;
+        return {};
+    }
     virtual void applyInput(const InjectionBatch& batch) = 0;
     virtual void releaseInput() = 0;
     virtual void setCursorPosition(double x, double y) {
