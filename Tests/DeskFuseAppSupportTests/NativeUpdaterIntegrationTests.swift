@@ -154,6 +154,9 @@ struct NativeUpdaterIntegrationTests {
         let feedBytes = Data("""
         [{
           "tag_name": "v0.8.5",
+          "name": "DeskFuse v0.8.5 (prerelease)",
+          "published_at": "2026-12-06T10:00:00Z",
+          "body": "macOS 14+ · Apple Silicon\\n\\nThe app zip is not a LAN-signed manifest.\\n\\n— 2026-12-06 · 自动更新弹窗\\n\\n- 新增每 12 小时自动检查更新。",
           "draft": false,
           "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.8.5",
           "assets": [
@@ -182,6 +185,9 @@ struct NativeUpdaterIntegrationTests {
         }
         let primaryOffer = try #require(await primaryClient.checkLatest(architecture: .arm64))
         #expect(primaryOffer.release.version == "0.8.5")
+        #expect(primaryOffer.releaseTitle == "DeskFuse v0.8.5 (prerelease)")
+        #expect(primaryOffer.parsedReleaseNotes.headline == "自动更新弹窗")
+        #expect(primaryOffer.parsedReleaseNotes.blocks == [.bullet("新增每 12 小时自动检查更新。")])
         let recordedPrimary = await primaryRequests.urls
         #expect(recordedPrimary.allSatisfy { !$0.contains("deskfuse.godd.cc") })
 
@@ -204,6 +210,7 @@ struct NativeUpdaterIntegrationTests {
         }
         let fallbackOffer = try #require(await fallbackClient.checkLatest(architecture: .arm64))
         #expect(fallbackOffer.release.version == "0.8.5")
+        #expect(fallbackOffer.parsedReleaseNotes.headline == "自动更新弹窗")
         let recordedFallback = await fallbackRequests.urls
         #expect(recordedFallback.first?.contains("api.github.com") == true)
         #expect(recordedFallback.contains(where: { $0.contains("deskfuse.godd.cc/api/releases.json") }))

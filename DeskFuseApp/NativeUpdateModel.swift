@@ -46,15 +46,60 @@ final class NativeUpdateModel: ObservableObject {
         var deadline: Task<Void, Never>?
     }
 
+    /// Automatic public release check cadence (every 12 hours).
+    static let defaultAutomaticCheckInterval: TimeInterval = 12 * 60 * 60
+    static let defaultInitialCheckDelay: Duration = .seconds(3)
+    static let defaultWakeSettleDelay: Duration = .seconds(5)
+    private static let dismissedReleaseDefaultsKey = "df.native.update.dismissedReleaseID"
+
+    struct UpdatePrompt: Equatable {
+        enum Source: Equatable {
+            case github(GitHubReleaseParser.VerifiedGitHubOffer)
+            case lanOffer(PeerUpdateState)
+            case lanVersion(peerID: String, peerName: String, info: PeerUpdateVersion)
+        }
+
+        let source: Source
+        let release: ReleaseVersion
+        let releaseNotes: ParsedReleaseNotes
+        let packageSize: UInt64?
+        let releasePageURL: URL?
+        let sourceLabel: String
+        let canStartDirectInstall: Bool
+        let isManualDownloadOnly: Bool
+
+        var releaseID: String { release.releaseID }
+        var versionText: String { "v\(release.version)" }
+
+        var cardHeadline: String {
+            if let headline = releaseNotes.headline, !headline.isEmpty {
+                return headline
+            }
+            switch source {
+            case .github:
+                return "点击查看更新内容"
+            case let .lanOffer(peer):
+                return "来自「\(peer.peerName)」· 点击更新"
+            case let .lanVersion(_, peerName, _):
+                return "来自「\(peerName)」· 点击更新"
+            }
+        }
+    }
+
     let channel: UpdateChannel
     let currentRelease: ReleaseVersion?
     let currentBundleURL: URL?
     let architecture: UpdateArchitecture = .current
+    let automaticCheckInterval: TimeInterval
 
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var isBackgroundChecking = false
+    @Published private(set) var lastFailureWasInstall = false
+    @Published private(set) var dismissedReleaseID: String?
     private(set) var localPackage: NativeUpdateConnection.LocalPackage?
     @Published private(set) var githubOffer: GitHubReleaseParser.VerifiedGitHubOffer?
     @Published private(set) var lastCheckedAt: Date?
+    private(set) var lastCheckAttemptAt: Date?
     @Published private(set) var statusNote: String? {
         didSet { DFLog.change("update", "statusNote", from: oldValue, to: statusNote, level: .info) }
     }
@@ -82,20 +127,37 @@ final class NativeUpdateModel: ObservableObject {
 
     private weak var runtime: AppRuntime?
     private var started = false
+    private var isEphemeral = false
     private var activeTask: Task<Void, Never>?
     private var activePeerDownloadSession: DevicesPeerSession?
     private var localPackageTask: Task<NativeUpdateConnection.LocalPackage, any Error>?
-    private var startupCheckTask: Task<Void, Never>?
+    private var periodicCheckTask: Task<Void, Never>?
+    private var wakeCheckTask: Task<Void, Never>?
+    private var wakeObserver: (any NSObjectProtocol)?
     private let githubClient: NativeGitHubUpdateClient
+    private let initialCheckDelay: Duration
+    private let wakeSettleDelay: Duration
+    private let now: @MainActor () -> Date
+    private let userDefaults: UserDefaults
 
     init(
         runtime: AppRuntime,
         bundleURL: URL? = try? NativeUpdateInstaller.currentBundle(),
-        githubClient: NativeGitHubUpdateClient = NativeGitHubUpdateClient()
+        githubClient: NativeGitHubUpdateClient = NativeGitHubUpdateClient(),
+        automaticCheckInterval: TimeInterval = NativeUpdateModel.defaultAutomaticCheckInterval,
+        initialCheckDelay: Duration = NativeUpdateModel.defaultInitialCheckDelay,
+        wakeSettleDelay: Duration = NativeUpdateModel.defaultWakeSettleDelay,
+        now: @escaping @MainActor () -> Date = Date.init,
+        userDefaults: UserDefaults = .standard
     ) {
         self.runtime = runtime
         self.currentBundleURL = bundleURL
         self.githubClient = githubClient
+        self.automaticCheckInterval = max(0.01, automaticCheckInterval)
+        self.initialCheckDelay = initialCheckDelay
+        self.wakeSettleDelay = wakeSettleDelay
+        self.now = now
+        self.userDefaults = userDefaults
         if let bundleURL {
             self.channel = UpdateChannel.read(fromBundle: bundleURL)
             self.currentRelease = try? ReleaseVersion.read(fromBundle: bundleURL)
@@ -164,6 +226,101 @@ final class NativeUpdateModel: ObservableObject {
         (channel == .github && hasNewerGitHubOffer) || newerPeerOffer != nil || newerPeerVersion != nil
     }
 
+    /// Primary installable/notifiable update shown by the bottom-left sidebar update card.
+    var activeUpdatePrompt: UpdatePrompt? {
+        let publicOffer = (channel == .github && hasNewerGitHubOffer) ? githubOffer : nil
+        if let peer = newerPeerOffer {
+            if let publicOffer, publicOffer.release.isNewer(than: peer.offer.release) {
+                return makeGitHubPrompt(publicOffer)
+            }
+            let matchingNotes = githubOffer.flatMap {
+                $0.release.version == peer.offer.release.version ? $0.parsedReleaseNotes : nil
+            } ?? ParsedReleaseNotes(headline: nil, publishedDate: nil, blocks: [])
+            let matchingURL = githubOffer.flatMap {
+                $0.release.version == peer.offer.release.version ? URL(string: $0.releasePageURL) : nil
+            }
+            return UpdatePrompt(
+                source: .lanOffer(peer),
+                release: peer.offer.release,
+                releaseNotes: matchingNotes,
+                packageSize: peer.offer.size,
+                releasePageURL: matchingURL,
+                sourceLabel: "局域网 · \(peer.peerName)",
+                canStartDirectInstall: canAutoInstall && runtime?.peerSession(forFingerprint: peer.peerID) != nil,
+                isManualDownloadOnly: false
+            )
+        }
+        if let publicOffer {
+            return makeGitHubPrompt(publicOffer)
+        }
+        if let peer = newerPeerVersion {
+            let name = peerName(peer.peerID)
+            let session = runtime?.peerSession(forFingerprint: peer.peerID)
+            let matchingNotes = githubOffer.flatMap {
+                $0.release.version == peer.info.release.version ? $0.parsedReleaseNotes : nil
+            } ?? ParsedReleaseNotes(headline: nil, publishedDate: nil, blocks: [])
+            let matchingURL = githubOffer.flatMap {
+                $0.release.version == peer.info.release.version ? URL(string: $0.releasePageURL) : nil
+            }
+            return UpdatePrompt(
+                source: .lanVersion(peerID: peer.peerID, peerName: name, info: peer.info),
+                release: peer.info.release,
+                releaseNotes: matchingNotes,
+                packageSize: nil,
+                releasePageURL: matchingURL,
+                sourceLabel: "局域网 · \(name)",
+                canStartDirectInstall: canAutoInstall && session?.canRequestPeerOffer == true,
+                isManualDownloadOnly: false
+            )
+        }
+        return nil
+    }
+
+    /// Update displayed inside the release-notes sheet (also supports viewing a GitHub offer checked manually in dev builds).
+    var sheetUpdatePrompt: UpdatePrompt? {
+        if let activeUpdatePrompt {
+            return activeUpdatePrompt
+        }
+        if hasNewerGitHubOffer, let offer = githubOffer {
+            return makeGitHubPrompt(offer)
+        }
+        return nil
+    }
+
+    var isUpdateInstallActive: Bool {
+        switch phase {
+        case .downloading, .staging, .waitingForIdle, .launchingHelper:
+            return true
+        case .idle, .checking, .failed:
+            return false
+        }
+    }
+
+    var shouldShowSidebarUpdateCard: Bool {
+        if isUpdateInstallActive {
+            return true
+        }
+        if case .failed = phase, lastFailureWasInstall {
+            return true
+        }
+        guard let prompt = activeUpdatePrompt else { return false }
+        return dismissedReleaseID != prompt.releaseID
+    }
+
+    private func makeGitHubPrompt(_ offer: GitHubReleaseParser.VerifiedGitHubOffer) -> UpdatePrompt {
+        let direct = channel == .github && canAutoInstall
+        return UpdatePrompt(
+            source: .github(offer),
+            release: offer.release,
+            releaseNotes: offer.parsedReleaseNotes,
+            packageSize: offer.size,
+            releasePageURL: URL(string: offer.releasePageURL),
+            sourceLabel: "GitHub 发行版",
+            canStartDirectInstall: direct,
+            isManualDownloadOnly: !direct
+        )
+    }
+
     var currentVersionLabel: String {
         if let currentRelease {
             return currentRelease.displayLabel
@@ -192,28 +349,150 @@ final class NativeUpdateModel: ObservableObject {
     func start(ephemeral: Bool) {
         guard !started else { return }
         started = true
+        isEphemeral = ephemeral
         guard !ephemeral else { return }
+
+        dismissedReleaseID = userDefaults.string(forKey: Self.dismissedReleaseDefaultsKey)
 
         if let result = NativeUpdateInstaller.recover() {
             recoveryError = result.failureNotice
             updatedNotice = result.successNotice
         }
         if channel == .github {
-            startupCheckTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                await self?.checkGitHubUpdates(userInitiated: false)
-            }
+            startPeriodicGitHubChecks()
+            installWakeObserver()
         }
     }
 
     func stop() {
-        startupCheckTask?.cancel()
-        startupCheckTask = nil
+        periodicCheckTask?.cancel()
+        periodicCheckTask = nil
+        wakeCheckTask?.cancel()
+        wakeCheckTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
         for task in autoPushTasks.values { task.cancel() }
         autoPushTasks.removeAll()
         for peerID in Array(pushes.keys) { cancelPush(peerID: peerID) }
         cancelActiveUpdate()
+    }
+
+    func dismissUpdateCard() {
+        guard !isUpdateInstallActive else { return }
+        if case .failed = phase {
+            phase = .idle
+            lastFailureWasInstall = false
+        }
+        guard let prompt = activeUpdatePrompt else { return }
+        dismissedReleaseID = prompt.releaseID
+        if !isEphemeral {
+            userDefaults.set(prompt.releaseID, forKey: Self.dismissedReleaseDefaultsKey)
+        }
+    }
+
+    private func clearDismissedUpdateCard() {
+        dismissedReleaseID = nil
+        if !isEphemeral {
+            userDefaults.removeObject(forKey: Self.dismissedReleaseDefaultsKey)
+        }
+    }
+
+    /// Runs the standard update flow for the currently prompted release.
+    func startPromptedUpdate() {
+        guard let prompt = activeUpdatePrompt else { return }
+        switch prompt.source {
+        case .github:
+            installGitHubUpdate()
+        case let .lanOffer(peer):
+            if let session = runtime?.peerSession(forFingerprint: peer.peerID) {
+                installFromPeer(peerID: peer.peerID, session: session)
+            } else {
+                lastFailureWasInstall = true
+                phase = .failed("对端设备「\(peer.peerName)」当前未连接，无法开始局域网更新")
+            }
+        case let .lanVersion(peerID, peerName, _):
+            if let session = runtime?.peerSession(forFingerprint: peerID), session.canRequestPeerOffer {
+                requestUpdate(fromPeer: peerID, session: session)
+            } else {
+                lastFailureWasInstall = true
+                phase = .failed("无法向「\(peerName)」请求更新包，请在对方设备上推送")
+            }
+        }
+    }
+
+    /// Triggered after macOS wakes from sleep so long sleeps immediately catch up on the 12-hour schedule.
+    func handleSystemWake() {
+        guard started, !isEphemeral, channel == .github else { return }
+        wakeCheckTask?.cancel()
+        let settle = wakeSettleDelay
+        wakeCheckTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: settle)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.runScheduledGitHubCheckIfDue(forceInitial: false)
+        }
+    }
+
+    private func startPeriodicGitHubChecks() {
+        periodicCheckTask?.cancel()
+        let delay = initialCheckDelay
+        periodicCheckTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.runScheduledGitHubCheckIfDue(forceInitial: self.lastCheckAttemptAt == nil)
+                let waitSeconds = self.secondsUntilNextScheduledCheck()
+                do {
+                    try await Task.sleep(for: .seconds(waitSeconds))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func installWakeObserver() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWake()
+            }
+        }
+    }
+
+    private func secondsUntilNextScheduledCheck() -> TimeInterval {
+        guard let lastAttempt = lastCheckAttemptAt else {
+            return automaticCheckInterval
+        }
+        let elapsed = max(0, now().timeIntervalSince(lastAttempt))
+        let remaining = automaticCheckInterval - elapsed
+        if remaining > 0.005 {
+            return remaining
+        }
+        // If a scheduled tick was skipped while busy, retry soon instead of spinning tightly.
+        return min(60, automaticCheckInterval)
+    }
+
+    private func runScheduledGitHubCheckIfDue(forceInitial: Bool) async {
+        guard channel == .github, !isBusy, !isBackgroundChecking else { return }
+        if !forceInitial, let lastAttempt = lastCheckAttemptAt {
+            let elapsed = now().timeIntervalSince(lastAttempt)
+            guard elapsed >= automaticCheckInterval else { return }
+        }
+        await checkGitHubUpdates(userInitiated: false)
     }
 
     func automaticPeerUpdateChanged(enabled: Bool) {
@@ -296,6 +575,7 @@ final class NativeUpdateModel: ObservableObject {
     /// GitHub (when this channel uses it) plus every connected peer's reported version.
     func checkForUpdates() async {
         guard !isBusy else { return }
+        clearDismissedUpdateCard()
         if channel == .github || channel == .development {
             await checkGitHubUpdates(userInitiated: true)
             if hasNewerGitHubOffer { return }
@@ -322,19 +602,43 @@ final class NativeUpdateModel: ObservableObject {
     }
 
     func checkGitHubUpdates(userInitiated: Bool = true) async {
-        guard !isBusy else { return }
-        phase = .checking
-        statusNote = nil
+        guard !isBusy, !isBackgroundChecking else { return }
+        lastCheckAttemptAt = now()
+        if userInitiated {
+            clearDismissedUpdateCard()
+            lastFailureWasInstall = false
+            phase = .checking
+            statusNote = nil
+        } else {
+            isBackgroundChecking = true
+        }
+        defer {
+            if !userInitiated {
+                isBackgroundChecking = false
+            }
+        }
+        let previousOfferID = githubOffer?.release.releaseID
         do {
             let latest = try await githubClient.checkLatest(architecture: architecture)
-            lastCheckedAt = Date()
+            lastCheckedAt = now()
             githubOffer = latest
-            phase = .idle
+            if userInitiated {
+                phase = .idle
+            } else if case .failed = phase {
+                if !lastFailureWasInstall || latest?.release.releaseID != previousOfferID {
+                    phase = .idle
+                    lastFailureWasInstall = false
+                }
+            }
             if let latest {
                 if NativeUpdateInstaller.isQuarantined(latest.release.releaseID) {
-                    statusNote = "版本 \(latest.release.displayLabel) 上次验证失败，已跳过"
+                    if userInitiated {
+                        statusNote = "版本 \(latest.release.displayLabel) 上次验证失败，已跳过"
+                    }
                 } else if let currentRelease, !latest.release.isNewer(than: currentRelease) {
-                    statusNote = "已是最新版本"
+                    if userInitiated {
+                        statusNote = "已是最新版本"
+                    }
                 } else {
                     statusNote = "发现新版本 \(latest.release.displayLabel)"
                 }
@@ -343,9 +647,8 @@ final class NativeUpdateModel: ObservableObject {
             }
         } catch {
             if userInitiated {
+                lastFailureWasInstall = false
                 phase = .failed(error.localizedDescription)
-            } else {
-                phase = .idle
             }
         }
     }
@@ -353,21 +656,26 @@ final class NativeUpdateModel: ObservableObject {
     func installGitHubUpdate() {
         guard !isBusy, let offer = githubOffer else { return }
         guard channel == .github else {
+            lastFailureWasInstall = true
             phase = .failed("当前为\(channel.displayTitle)，请使用对应通道或手动下载安装")
             return
         }
         guard canAutoInstall else {
+            lastFailureWasInstall = true
             phase = .failed(installLocationHint)
             return
         }
         guard !NativeUpdateInstaller.isQuarantined(offer.release.releaseID) else {
+            lastFailureWasInstall = true
             phase = .failed("该版本上次验证失败，请等待后续版本或手动安装")
             return
         }
         guard let currentRelease, offer.release.isNewer(than: currentRelease) else {
+            lastFailureWasInstall = true
             phase = .failed("当前已安装不低于该版本的 DeskFuse")
             return
         }
+        lastFailureWasInstall = false
         statusNote = nil
         phase = .downloading(source: "GitHub", received: 0, total: offer.size)
         let client = githubClient
@@ -522,25 +830,31 @@ final class NativeUpdateModel: ObservableObject {
         guard !isBusy, let state = peerStates[peerID] else { return }
         let offer = state.offer
         guard offer.channel == channel else {
+            lastFailureWasInstall = true
             phase = .failed("对端更新通道（\(offer.channel.displayTitle)）与本机不一致")
             return
         }
         guard offer.architecture == architecture else {
+            lastFailureWasInstall = true
             phase = .failed("对端安装包架构（\(offer.architecture.rawValue)）与本机不一致")
             return
         }
         guard canAutoInstall else {
+            lastFailureWasInstall = true
             phase = .failed(installLocationHint)
             return
         }
         guard !NativeUpdateInstaller.isQuarantined(offer.release.releaseID) else {
+            lastFailureWasInstall = true
             phase = .failed("该版本上次验证失败，请等待后续版本或手动安装")
             return
         }
         guard let currentRelease, offer.release.isNewer(than: currentRelease) else {
+            lastFailureWasInstall = true
             phase = .failed("本机版本已不低于对端")
             return
         }
+        lastFailureWasInstall = false
         statusNote = nil
         phase = .downloading(source: state.peerName, received: 0, total: offer.size)
         activePeerDownloadSession = session
@@ -762,6 +1076,7 @@ final class NativeUpdateModel: ObservableObject {
     }
 
     private func reportInstallFailure(_ error: any Error, release: ReleaseVersion) {
+        lastFailureWasInstall = true
         phase = .failed(error.localizedDescription)
         guard let error = error as? NativeUpdateError, error.invalidatesRelease else { return }
         do { try NativeUpdateInstaller.quarantineRelease(release.releaseID) }
@@ -821,6 +1136,7 @@ final class NativeUpdateModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let notice = NativeUpdateInstaller.recover()?.failureNotice ?? "更新助手未能完成安装，请重试"
+                self.lastFailureWasInstall = true
                 self.phase = .failed(notice)
                 self.handoffToHelper = false
             }

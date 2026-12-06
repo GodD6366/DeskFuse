@@ -85,6 +85,9 @@ public struct NativeGitHubUpdateClient: Sendable {
             sha256SumsText: sha256Text,
             releaseJSONBytes: releaseData,
             buildInfoBytes: buildInfoData,
+            releaseTitle: candidate.release.name ?? "",
+            releaseNotes: candidate.release.body ?? "",
+            publishedAt: candidate.release.publishedAt,
             sha256Hex: { NativeUpdateInstaller.sha256Hex(of: $0) }
         )
     }

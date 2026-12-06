@@ -10,6 +10,7 @@ struct SettingsPageView: View {
     var openAudioComponents: () -> Void = {}
     var openMigration: () -> Void = {}
     var openCleanup: (() -> Void)?
+    var openUpdateSheet: () -> Void = {}
     @ObservedObject private var hotKeyRegistration = NativeHistoryPanelHotKey.shared
     @ObservedObject private var shelfHotKeyRegistration = NativeHistoryPanelHotKey.shelf
     @Environment(\.colorScheme) private var scheme
@@ -404,7 +405,7 @@ struct SettingsPageView: View {
 
     @ViewBuilder private var about: some View {
         AboutHeaderCard(updates: runtime.updates)
-        AboutUpdateSection(runtime: runtime, updates: runtime.updates)
+        AboutUpdateSection(runtime: runtime, updates: runtime.updates, openUpdateSheet: openUpdateSheet)
 
         DFSection("帮助与反馈", icon: .circleHelp) {
             DFSettingRow(title: "反馈问题", detail: "自动生成最近 30 分钟日志的诊断包并在访达中选中，拖入 Issue 即可。") {
@@ -682,6 +683,7 @@ private struct AboutHeaderCard: View {
 private struct AboutUpdateSection: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var updates: NativeUpdateModel
+    var openUpdateSheet: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
@@ -776,7 +778,7 @@ private struct AboutUpdateSection: View {
     private var sectionFooter: String {
         switch updates.channel {
         case .github:
-            return "优先从 GitHub Releases 检查正式版本，无法连接时回退独立站点镜像；安装包校验通过后在外部助手中安全替换。"
+            return "每 12 小时自动从 GitHub Releases 检查正式版本，无法连接时回退独立站点镜像；安装包校验通过后在外部助手中安全替换。"
         case .lan:
             return "局域网内部版在同通道已配对的 Mac 之间比较版本、互传更新包，经过签名与 SHA-256 校验后自动替换。"
         case .manual:
@@ -857,6 +859,8 @@ private struct AboutUpdateSection: View {
                     : "当前为\(updates.channel.displayTitle)，可在发行说明页查看公开版本。"
             ) {
                 HStack(spacing: DFSpace.s) {
+                    Button("查看更新内容") { openUpdateSheet() }
+                        .buttonStyle(.df(.secondary, compact: true))
                     if updates.channel == .github, updates.canAutoInstall {
                         Button("立即更新") { updates.installGitHubUpdate() }
                             .buttonStyle(.df(.primary, compact: true))

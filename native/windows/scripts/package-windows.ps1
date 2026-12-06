@@ -65,6 +65,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $stage 'DeskFuseWin.exe'))) {
 if (-not (Test-Path -LiteralPath (Join-Path $stage 'dfw_native.dll'))) {
     throw 'dfw_native.dll is missing from the published application'
 }
+Copy-Item -LiteralPath $ReleaseMetadata -Destination (Join-Path $stage 'release.json') -Force
 
 & $Makensis "/DAPP_VERSION=$version" "/DSTAGE_DIR=$stage" "/DOUTPUT_DIR=$outDir" $installer
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }

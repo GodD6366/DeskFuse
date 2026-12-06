@@ -148,9 +148,34 @@
         </Grid>
       </TitleBar.Content>
 
-      <!-- Right: Always-Visible Connection Status Pill + Overflow Menu -->
+      <!-- Right: Optional Collapsed Update Pill + Always-Visible Connection Status Pill + Overflow Menu -->
       <TitleBar.RightHeader>
         <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+          <Button x:Name="TopBarUpdateButton"
+                  Click="TopBarUpdateButton_Click"
+                  Background="Transparent"
+                  BorderThickness="0"
+                  Padding="0"
+                  CornerRadius="14"
+                  Visibility="Collapsed"
+                  ToolTipService.ToolTip="查看软件更新">
+            <Border x:Name="TopBarUpdatePill"
+                    Background="{ThemeResource DFAccentSoftBrush}"
+                    BorderBrush="{ThemeResource DFAccentBrush}"
+                    BorderThickness="1"
+                    CornerRadius="14"
+                    Padding="9,4">
+              <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                <ContentPresenter x:Name="TopBarUpdateIconHost" VerticalAlignment="Center" />
+                <TextBlock x:Name="TopBarUpdateText"
+                           Text="有新版本"
+                           FontSize="11.5"
+                           FontWeight="SemiBold"
+                           Foreground="{ThemeResource DFAccentBrush}" />
+              </StackPanel>
+            </Border>
+          </Button>
+
           <Button x:Name="TopBarStatusButton"
                   Click="StatusPill_Click"
                   Background="Transparent"
@@ -201,6 +226,7 @@
       <Grid.RowDefinitions>
         <RowDefinition Height="*" />
         <RowDefinition Height="Auto" />
+        <RowDefinition Height="Auto" />
       </Grid.RowDefinitions>
 
       <!-- Navigation List -->
@@ -223,8 +249,14 @@
         </StackPanel>
       </ScrollViewer>
 
+      <!-- Bottom-Left Update Notification Card -->
+      <Border x:Name="SidebarUpdateCardHost"
+              Grid.Row="1"
+              Margin="10,0,10,8"
+              Visibility="Collapsed" />
+
       <!-- Sidebar Footer: Theme Toggle + Help -->
-      <Border Grid.Row="1"
+      <Border Grid.Row="2"
               BorderBrush="{ThemeResource DFDividerBrush}"
               BorderThickness="0,1,0,0"
               Padding="10,10,10,12">
@@ -323,6 +355,138 @@
               <Button x:Name="QuickPreviewFavBtn" Style="{StaticResource DFSecondaryButton}" Click="QuickPreviewFav_Click" />
               <Button x:Name="QuickPreviewCopyBtn" Style="{StaticResource DFPrimaryCtaButton}" Click="QuickPreviewCopy_Click" />
             </StackPanel>
+          </Grid>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <!-- Full-Window Release Notes & Standard Update Flow Overlay -->
+    <Grid x:Name="UpdateReleaseOverlay"
+          Grid.Row="0"
+          Grid.RowSpan="2"
+          Grid.Column="0"
+          Grid.ColumnSpan="2"
+          Background="{ThemeResource DFOverlayScrimBrush}"
+          Visibility="Collapsed"
+          Tapped="UpdateOverlayBackdrop_Tapped">
+      <Border x:Name="UpdateReleaseCard"
+              Width="540"
+              MinHeight="420"
+              MaxHeight="580"
+              Margin="32"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              CornerRadius="18"
+              Background="{ThemeResource DFCardBackgroundBrush}"
+              BorderBrush="{ThemeResource DFBorderBrush}"
+              BorderThickness="1"
+              Tapped="UpdateOverlayCard_Tapped">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+
+          <!-- Header -->
+          <Grid Grid.Row="0"
+                Padding="20,16,14,14"
+                BorderBrush="{ThemeResource DFDividerBrush}"
+                BorderThickness="0,0,0,1"
+                ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Image x:Name="UpdateOverlayBrandImage"
+                   Grid.Column="0"
+                   Width="38"
+                   Height="38"
+                   Source="ms-appx:///Assets/DeskFuse-icon-light.png"
+                   Stretch="Uniform"
+                   VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+              <TextBlock x:Name="UpdateOverlayTitle"
+                         Text="发现新版本"
+                         FontSize="15"
+                         FontWeight="SemiBold"
+                         Foreground="{ThemeResource DFPrimaryTextBrush}" />
+              <StackPanel x:Name="UpdateOverlayVersionRow"
+                          Orientation="Horizontal"
+                          Spacing="6"
+                          VerticalAlignment="Center" />
+              <TextBlock x:Name="UpdateOverlayMeta"
+                         FontSize="11.5"
+                         Foreground="{ThemeResource DFSecondaryTextBrush}" />
+            </StackPanel>
+            <Button x:Name="UpdateOverlayCloseBtn"
+                    Grid.Column="2"
+                    Style="{StaticResource DFGhostIconButton}"
+                    VerticalAlignment="Top"
+                    Click="CloseUpdateOverlay_Click" />
+          </Grid>
+
+          <!-- Body -->
+          <Grid Grid.Row="1" Padding="20,14,20,14" RowSpacing="12">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <StackPanel x:Name="UpdateOverlayNoticeHost"
+                        Grid.Row="0"
+                        Spacing="8"
+                        Visibility="Collapsed" />
+
+            <Border x:Name="UpdateOverlayProgressHost"
+                    Grid.Row="1"
+                    Background="{ThemeResource DFStageBackgroundBrush}"
+                    BorderBrush="{ThemeResource DFAccentBrush}"
+                    BorderThickness="1"
+                    CornerRadius="12"
+                    Padding="14,12"
+                    Visibility="Collapsed" />
+
+            <Grid Grid.Row="2" RowSpacing="8">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+              </Grid.RowDefinitions>
+              <TextBlock Grid.Row="0"
+                         Text="更新内容"
+                         FontSize="12.5"
+                         FontWeight="SemiBold"
+                         Foreground="{ThemeResource DFSecondaryTextBrush}" />
+              <Border Grid.Row="1"
+                      Background="{ThemeResource DFStageBackgroundBrush}"
+                      BorderBrush="{ThemeResource DFBorderBrush}"
+                      BorderThickness="1"
+                      CornerRadius="12">
+                <ScrollViewer x:Name="UpdateOverlayNotesScroll"
+                              VerticalScrollBarVisibility="Auto"
+                              Padding="14,12">
+                  <StackPanel x:Name="UpdateOverlayNotesStack" Spacing="10" />
+                </ScrollViewer>
+              </Border>
+            </Grid>
+          </Grid>
+
+          <!-- Footer -->
+          <Grid Grid.Row="2"
+                Padding="20,12"
+                BorderBrush="{ThemeResource DFDividerBrush}"
+                BorderThickness="0,1,0,0">
+            <Button x:Name="UpdateOverlayLinkBtn"
+                    Style="{StaticResource DFSecondaryButton}"
+                    Content="完整发行说明"
+                    HorizontalAlignment="Left"
+                    Click="UpdateOverlayOpenReleasePage_Click" />
+            <StackPanel x:Name="UpdateOverlayActions"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        Spacing="8" />
           </Grid>
         </Grid>
       </Border>
