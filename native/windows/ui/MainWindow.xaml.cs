@@ -114,10 +114,13 @@ public sealed partial class MainWindow : Window, IAppShell
                 _hwnd,
                 onOpen: () => DispatcherQueue.TryEnqueue(BringToFront),
                 onNavigate: page => DispatcherQueue.TryEnqueue(() => Navigate(page)),
+                onClipboardHistory: previous => DispatcherQueue.TryEnqueue(() => ToggleClipboardHistory(previous)),
                 onExit: () => DispatcherQueue.TryEnqueue(RequestExit));
         }
 
-        LoadThemePreference();
+        CurrentState = _engine.GetState();
+        LoadUiPreferences(dataDirOverride);
+        if (string.IsNullOrWhiteSpace(_captureDir)) ApplyHistoryHotkey();
         ApplyThemeVisuals();
         RebuildShellIcons();
         BuildPages();
@@ -340,6 +343,11 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             _allowRealClose = true;
         }
+        if (msg == WmHotkey && wParam.ToInt64() == HistoryHotkeyId && _historyHotkeyRegistered)
+        {
+            DispatcherQueue.TryEnqueue(() => ToggleClipboardHistory());
+            return IntPtr.Zero;
+        }
         if (_trayIcon is not null && _trayIcon.HandleWindowMessage(msg, wParam, lParam))
         {
             return IntPtr.Zero;
@@ -369,6 +377,8 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot.Changed -= OnXamlRootChanged;
             _trackedXamlRoot = null;
         }
+        _historyWindow?.Close();
+        UnregisterHistoryHotkey();
         _pollTimer.Stop();
         _remoteTimer.Stop();
         _toastTimer.Stop();
@@ -451,13 +461,14 @@ public sealed partial class MainWindow : Window, IAppShell
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));
         var localAddrSig = string.Join(",", state.LocalAddresses.Select(a => $"{a.Label}:{a.Address}"));
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";
-        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.Host}|{state.MainPort}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
+        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
 
         bool historyChanged = force || state.HistoryRevision != _lastHistoryRevision;
         if (historyChanged)
         {
             CurrentHistory = _engine.GetHistory();
             _lastHistoryRevision = state.HistoryRevision;
+            _historyWindow?.UpdateHistory(CurrentHistory);
         }
 
         if (!force && !historyChanged && stateSig == _lastStateSignature) return;
@@ -735,6 +746,7 @@ public sealed partial class MainWindow : Window, IAppShell
         };
         DFTheme.IsDark = useDark;
         RootGrid.RequestedTheme = useDark ? ElementTheme.Dark : ElementTheme.Light;
+        _historyWindow?.ApplyTheme(_themePreference);
         BrandMarkImage.Source = new BitmapImage(
             new Uri(useDark ? "ms-appx:///Assets/DeskFuse-icon-dark.png" : "ms-appx:///Assets/DeskFuse-icon-light.png"));
 
@@ -1537,6 +1549,7 @@ public sealed partial class MainWindow : Window, IAppShell
         var rows = new (string Keys, string Desc)[]
         {
             ("Ctrl + 1 ~ 6", "快速切换 剪贴板 / 键鼠共享 / 远程控制 / 局域网传输 / 设备 / 设置"),
+            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 剪贴板）"),
             ("Ctrl + F", "在剪贴板页面快速聚焦搜索框"),
             ("Space", "快速预览选中的剪贴板文字或原比例图片"),
             ("Ctrl + Alt + F11", "全局切换将本机键鼠共享到 Mac"),

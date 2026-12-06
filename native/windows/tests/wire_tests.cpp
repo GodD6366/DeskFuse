@@ -5,6 +5,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
@@ -1935,7 +1936,14 @@ class MockClipboardPlatform final : public Platform {
     explicit MockClipboardPlatform(std::string dir) : dir_(std::move(dir)) {}
 
     std::vector<DisplayDescriptor> displays() override { return {}; }
-    std::uint64_t clipboardSerial() override { return serial; }
+    bool clipboardMayHaveChanged() override {
+        if (!useNotifications) return true;
+        return std::exchange(pendingNotification, false);
+    }
+    std::uint64_t clipboardSerial() override {
+        ++serialReads;
+        return serial;
+    }
     ClipboardReadResult readClipboard() override {
         ++readCalls;
         if (onRead) return onRead();
@@ -1948,6 +1956,9 @@ class MockClipboardPlatform final : public Platform {
     void log(const std::string& line) override { logs.push_back(line); }
 
     std::uint64_t serial = 1;
+    bool useNotifications = false;
+    bool pendingNotification = false;
+    int serialReads = 0;
     int readCalls = 0;
     std::function<ClipboardReadResult()> onRead;
     std::vector<std::string> logs;
@@ -1976,7 +1987,13 @@ static void testEngineClipboardBusyRetryAndLimits() {
     engine.stepClipboardPollForTest(1000);
     CHECK(platform.readCalls == 1);
 
-    // 1. Screenshot arrives (serial=2): poll 1 fails to open (busy), poll 2 succeeds -> enters history.
+    // With a native listener active, idle ticks never query the system clipboard.
+    platform.useNotifications = true;
+    engine.stepClipboardPollForTest(1200);
+    CHECK(platform.serialReads == 1 && platform.readCalls == 1);
+
+    // A single notification starts capture. A busy clipboard retries without a second notification.
+    platform.pendingNotification = true;
     const Bytes smallShot = buildSizedValidPng(1280, 720, 4096);
     platform.serial = 2;
     int serial2Attempts = 0;
@@ -1995,13 +2012,13 @@ static void testEngineClipboardBusyRetryAndLimits() {
         return r;
     };
 
-    engine.stepClipboardPollForTest(1200);
+    engine.stepClipboardPollForTest(1400);
     CHECK(serial2Attempts == 1);
     auto jsonAfterBusy = Json::parse(engine.historyJson());
     CHECK(jsonAfterBusy && jsonAfterBusy->find("items")->asArray().empty());
 
-    // Next poll 200ms later retries same serial=2 and succeeds.
-    engine.stepClipboardPollForTest(1400);
+    // The next tick retries the same serial even though no new notification arrived.
+    engine.stepClipboardPollForTest(1600);
     CHECK(serial2Attempts == 2);
     auto jsonAfterRetry = Json::parse(engine.historyJson());
     CHECK(jsonAfterRetry && jsonAfterRetry->find("items")->asArray().size() == 1);
@@ -2012,9 +2029,11 @@ static void testEngineClipboardBusyRetryAndLimits() {
         CHECK(item.find("imageHeight")->asInt() == 720);
     }
 
-    // Subsequent poll on same serial=2 must not re-read.
-    engine.stepClipboardPollForTest(1600);
-    CHECK(serial2Attempts == 2);
+    // A duplicate notification for the same serial must not read the contents again.
+    platform.pendingNotification = true;
+    engine.stepClipboardPollForTest(1800);
+    CHECK(platform.serialReads == 4 && serial2Attempts == 2);
+    platform.useNotifications = false;
 
     bool sawBusyLog = false;
     bool sawRecoveredLog = false;

@@ -76,6 +76,8 @@ DFW_API void dfw_decline_file(DfwHandle* handle);
 
 // Clipboard history mutations
 DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id);
+DFW_API void dfw_copy_history_item_with_result(DfwHandle* handle, const char* item_id,
+                                               void (*completion)(std::uint32_t));
 DFW_API void dfw_toggle_favorite(DfwHandle* handle, const char* item_id);
 DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id);
 DFW_API void dfw_delete_history_items(DfwHandle* handle, const char* item_ids_json_utf8,

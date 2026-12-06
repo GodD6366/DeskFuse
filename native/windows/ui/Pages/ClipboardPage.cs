@@ -143,9 +143,13 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
+        var historyChanged = !ReferenceEquals(_history, history);
+        var syncChanged = (_state.ClipboardEnabled, _state.Trusted, _state.Connected, _state.OnlinePeerCount, _state.DisplayPeerName) !=
+            (state.ClipboardEnabled, state.Trusted, state.Connected, state.OnlinePeerCount, state.DisplayPeerName);
         _state = state;
         _history = history;
-        RefreshAll();
+        if (historyChanged) RefreshAll();
+        else if (syncChanged) UpdateSyncHeader();
     }
 
     public void OnThemeChanged()

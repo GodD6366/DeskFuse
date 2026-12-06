@@ -82,6 +82,10 @@ class Platform {
     virtual std::vector<DisplayDescriptor> displays() = 0;
     virtual double displayScale() { return 1.0; }
     virtual Bytes localWallpaperJpeg() { return {}; }
+    virtual bool startClipboardNotifications() { return false; }
+    virtual void stopClipboardNotifications() {}
+    // Consume queued notifications. Without a listener, the engine checks the serial.
+    virtual bool clipboardMayHaveChanged() { return true; }
     virtual std::uint64_t clipboardSerial() = 0;
     virtual ClipboardReadResult readClipboard() = 0;
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;

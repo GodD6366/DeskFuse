@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using Windows.System;
 
 namespace DeskFuse.Windows;
 
@@ -35,6 +36,14 @@ public interface IAppShell
     void OpenPairDialog();
     void ApplyThemePreference(string mode); // "system", "light", "dark"
     string ThemePreference { get; }
+    bool HistoryHotkeyEnabled { get; }
+    bool HistoryHotkeyRegistered { get; }
+    bool HistoryHotkeyIsDefault { get; }
+    string HistoryHotkeyLabel { get; }
+    string? SetHistoryHotkeyEnabled(bool enabled);
+    string? SetHistoryHotkey(uint modifiers, VirtualKey key);
+    string? ResetHistoryHotkey();
+    void SetHistoryHotkeyRecording(bool recording);
     Task<string?> PickOpenFileAsync();
     Task<string?> PickSaveFileAsync(string suggestedFileName);
     void OpenFolderInExplorer(string path);

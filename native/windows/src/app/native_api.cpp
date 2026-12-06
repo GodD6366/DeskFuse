@@ -669,6 +669,20 @@ DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id) {
     });
 }
 
+DFW_API void dfw_copy_history_item_with_result(DfwHandle* handle, const char* item_id,
+                                               void (*completion)(std::uint32_t)) {
+    if (!completion) return;
+    if (!handle || !handle->engine || !item_id) {
+        completion(0);
+        return;
+    }
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::copyHistoryItem,
+        .itemId = item_id,
+        .clipboardCopyResult = completion,
+    });
+}
+
 DFW_API void dfw_toggle_favorite(DfwHandle* handle, const char* item_id) {
     if (!handle || !handle->engine || !item_id) return;
     handle->engine->post(EngineCommand{

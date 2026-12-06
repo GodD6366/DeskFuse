@@ -5,6 +5,8 @@ using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Automation;
+using Windows.System;
 using Windows.ApplicationModel.DataTransfer;
 
 namespace DeskFuse.Windows;
@@ -33,9 +35,19 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
+        var refresh = _tab switch
+        {
+            SettingsTab.General => (_state.ClipboardEnabled, _state.InputRoleState, _state.ScreenCrossingEnabled,
+                _state.DisplayPeerName, _state.LocalDeviceName, _state.DataDirectory) !=
+                (state.ClipboardEnabled, state.InputRoleState, state.ScreenCrossingEnabled,
+                state.DisplayPeerName, state.LocalDeviceName, state.DataDirectory),
+            SettingsTab.Clipboard => !ReferenceEquals(_history, history) || _state.ClipboardEnabled != state.ClipboardEnabled,
+            SettingsTab.Logs => !_state.Log.SequenceEqual(state.Log),
+            _ => false,
+        };
         _state = state;
         _history = history;
-        Rebuild();
+        if (refresh || _contentStack.Children.Count == 0) Rebuild();
     }
 
     public void OnThemeChanged()
@@ -240,6 +252,59 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             }
         };
 
+        var shortcutError = new TextBlock
+        {
+            Foreground = DFTheme.Brush("DFWarningBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        void ReportShortcutResult(string? message)
+        {
+            if (message is null) { Rebuild(); return; }
+            shortcutError.Text = message;
+            shortcutError.Visibility = Visibility.Visible;
+        }
+
+        var shortcutSwitch = new ToggleSwitch { IsOn = _shell.HistoryHotkeyEnabled, OnContent = "", OffContent = "", MinWidth = 0 };
+        AutomationProperties.SetName(shortcutSwitch, "启用剪贴板历史快捷键");
+        shortcutSwitch.Toggled += OnShortcutToggled;
+        void OnShortcutToggled(object sender, RoutedEventArgs args)
+        {
+            var result = _shell.SetHistoryHotkeyEnabled(shortcutSwitch.IsOn);
+            if (result is not null)
+            {
+                shortcutSwitch.Toggled -= OnShortcutToggled;
+                shortcutSwitch.IsOn = _shell.HistoryHotkeyEnabled;
+                shortcutSwitch.Toggled += OnShortcutToggled;
+            }
+            ReportShortcutResult(result);
+        }
+
+        var shortcutButton = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = _shell.HistoryHotkeyLabel };
+        AutomationProperties.SetName(shortcutButton, "录制剪贴板历史快捷键");
+        shortcutButton.Click += async (_, _) =>
+        {
+            var error = await RecordHistoryHotkeyAsync();
+            if (error is not null) ReportShortcutResult(error);
+            else Rebuild();
+        };
+        var shortcutActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        shortcutActions.Children.Add(shortcutButton);
+        if (!_shell.HistoryHotkeyIsDefault)
+        {
+            var reset = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "恢复默认" };
+            reset.Click += (_, _) => ReportShortcutResult(_shell.ResetHistoryHotkey());
+            shortcutActions.Children.Add(reset);
+        }
+
+        var shortcutRows = new System.Collections.Generic.List<UIElement>
+        {
+            MakeSettingRow("全局快捷键", "在其他应用中打开剪贴板历史。", shortcutSwitch),
+            MakeSettingRow("唤出快捷键", _shell.HistoryHotkeyEnabled && !_shell.HistoryHotkeyRegistered
+                ? "当前组合键无法使用，请换一个。" : "点击组合键重新录制。", shortcutActions),
+            shortcutError,
+        };
+        _contentStack.Children.Add(MakeSection("剪贴板历史弹窗", shortcutRows.ToArray()));
         _contentStack.Children.Add(MakeSection("剪贴板同步与历史", new UIElement[]
         {
             MakeSettingRow("跨设备同步文本与图片", "单次跨设备同步上限 1 MiB；本地历史记录仍会保留全部常规复制内容。", clipToggle),
@@ -247,6 +312,45 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeValueRow("收藏与列表", $"已收藏 {_history.Counts.Favorite} 条 · 自定义列表 {_history.Lists.Count} 个"),
             MakeSettingRow("清理本地历史缓存", "释放历史磁盘空间，不会删除已收藏或列表中的条目。", clearBtn),
         }));
+    }
+
+    private async System.Threading.Tasks.Task<string?> RecordHistoryHotkeyAsync()
+    {
+        uint modifiers = 0;
+        VirtualKey key = VirtualKey.None;
+        var prompt = new Button { Content = "按下新的组合键", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot,
+            Title = "录制剪贴板历史快捷键",
+            Content = prompt,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            IsPrimaryButtonEnabled = false,
+            RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+        };
+        dialog.Opened += (_, _) => prompt.Focus(FocusState.Programmatic);
+        static bool Down(VirtualKey value) => (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(value) &
+            global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        prompt.PreviewKeyDown += (_, args) =>
+        {
+            var pressed = args.OriginalKey;
+            if (pressed is VirtualKey.Escape or VirtualKey.Tab or VirtualKey.Enter) return;
+            var mods = (Down(VirtualKey.Control) ? MainWindow.ModControl : 0) |
+                       (Down(VirtualKey.Menu) ? MainWindow.ModAlt : 0) |
+                       (Down(VirtualKey.Shift) ? MainWindow.ModShift : 0) |
+                       (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows) ? MainWindow.ModWindows : 0);
+            args.Handled = true;
+            if (!MainWindow.IsHistoryHotkeyValid(mods, pressed)) return;
+            (modifiers, key) = (mods, pressed);
+            prompt.Content = MainWindow.DescribeHistoryHotkey(mods, pressed);
+            dialog.IsPrimaryButtonEnabled = true;
+        };
+        _shell.SetHistoryHotkeyRecording(true);
+        ContentDialogResult result;
+        try { result = await dialog.ShowAsync(); }
+        finally { _shell.SetHistoryHotkeyRecording(false); }
+        return result == ContentDialogResult.Primary ? _shell.SetHistoryHotkey(modifiers, key) : null;
     }
 
     private void BuildLogs()

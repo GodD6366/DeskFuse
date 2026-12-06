@@ -546,6 +546,36 @@ class Win32Platform final : public Platform {
         return search.displays;
     }
 
+    bool startClipboardNotifications() override {
+        if (clipboardWindow_) return true;
+        // The engine thread owns this message-only window and consumes its notifications.
+        clipboardWindow_ = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0,
+                                           HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (!clipboardWindow_) return false;
+        if (AddClipboardFormatListener(clipboardWindow_)) return true;
+        DestroyWindow(clipboardWindow_);
+        clipboardWindow_ = nullptr;
+        return false;
+    }
+
+    void stopClipboardNotifications() override {
+        if (!clipboardWindow_) return;
+        RemoveClipboardFormatListener(clipboardWindow_);
+        DestroyWindow(clipboardWindow_);
+        clipboardWindow_ = nullptr;
+    }
+
+    bool clipboardMayHaveChanged() override {
+        if (!clipboardWindow_) return true;
+        MSG message{};
+        bool changed = false;
+        while (PeekMessageW(&message, clipboardWindow_, WM_CLIPBOARDUPDATE, WM_CLIPBOARDUPDATE,
+                            PM_REMOVE)) {
+            if (message.message == WM_CLIPBOARDUPDATE) changed = true;
+        }
+        return changed;
+    }
+
     std::uint64_t clipboardSerial() override { return GetClipboardSequenceNumber(); }
 
     ClipboardReadResult readClipboard() override {
@@ -1243,6 +1273,7 @@ class Win32Platform final : public Platform {
 
     std::string dataDirectory_;
     std::string logPath_;
+    HWND clipboardWindow_ = nullptr;
     UINT htmlFormat_ = 0;
     UINT rtfFormat_ = 0;
     UINT pngFormat_ = 0;
