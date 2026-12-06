@@ -47,12 +47,21 @@ struct DeviceProductIconView: View {
 
 enum DeviceProductIconResolver {
     private static let coreTypesResources = URL(filePath: "/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources")
+    private nonisolated(unsafe) static let imageCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     static func image(for displayName: String, modelIdentifier: String? = nil) -> NSImage? {
-        guard let url = iconURL(for: displayName, modelIdentifier: modelIdentifier),
-              let image = NSImage(contentsOf: url)
-        else { return nil }
+        guard let url = iconURL(for: displayName, modelIdentifier: modelIdentifier) else { return nil }
+        let key = url.path as NSString
+        if let cached = imageCache.object(forKey: key) {
+            return cached
+        }
+        guard let image = NSImage(contentsOf: url) else { return nil }
         image.isTemplate = false
+        imageCache.setObject(image, forKey: key)
         return image
     }
 
@@ -64,14 +73,14 @@ enum DeviceProductIconResolver {
         return .laptop
     }
 
-    static var localModelIdentifier: String? {
+    static let localModelIdentifier: String? = {
         var size = 0
         guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 else { return nil }
         var buffer = [CChar](repeating: 0, count: size)
         guard sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 else { return nil }
         let bytes = buffer.prefix { $0 != 0 }.map(UInt8.init)
         return String(decoding: bytes, as: UTF8.self)
-    }
+    }()
 
     static func iconURL(for displayName: String, modelIdentifier: String? = nil) -> URL? {
         if let modelIdentifier,

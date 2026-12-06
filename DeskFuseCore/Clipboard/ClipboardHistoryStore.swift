@@ -244,6 +244,17 @@ public struct HistoryDiagnostics: Codable, Sendable {
     public let schemaVersion: Int
 }
 
+public enum HistoryImageSource: Sendable {
+    case file(url: URL, sha256: String, expectedSize: Int64)
+    case inline(data: Data, sha256: String)
+
+    public var sha256: String {
+        switch self {
+        case let .file(_, sha256, _), let .inline(_, sha256): sha256
+        }
+    }
+}
+
 /// Single-writer SQLite WAL/FTS5 store in a dedicated v2 directory. Offers retain
 /// immutable IDs separately from deduplicated history rows. No v1 migration or
 /// general pasteboard access occurs here. Heavy disk/hash work stays off MainActor.
@@ -1082,6 +1093,29 @@ public actor ClipboardHistoryStore {
         var cached: [String: Data] = [:]
         for item in offer.representations { cached[item.type] = try bytes(id, type: item.type) }
         return try PreparedClipboard(offer: offer, downloaded: cached)
+    }
+
+    /// Lightweight image locator for concurrent thumbnail decoding: avoids reading
+    /// sibling clipboard formats, copying full images into memory, or recomputing
+    /// full-file SHA-256 on every thumbnail request.
+    public func imageSource(_ historyID: UUID) throws -> HistoryImageSource? {
+        let rows = try db.rows("""
+            SELECT r.type, b.hash, b.size, b.inline_data
+            FROM offers o
+            JOIN representations r ON r.offer_id = o.id
+            JOIN blobs b ON b.hash = r.hash
+            WHERE o.history_id = ? AND r.type IN ('public.png', 'public.tiff')
+            ORDER BY CASE r.type WHEN 'public.png' THEN 0 ELSE 1 END, o.id
+            LIMIT 1
+            """, [.text(historyID.uuidString)])
+        guard let row = rows.first, let hash = row["hash"]?.text, let size = row["size"]?.int else { return nil }
+        if let inline = row["inline_data"]?.bytes {
+            return .inline(data: inline, sha256: hash)
+        }
+        guard size > Self.inlineLimit, hash.count == 64, Data(hex: hash) != nil else { return nil }
+        let url = blobDirectory.appendingPathComponent(hash)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return .file(url: url, sha256: hash, expectedSize: size)
     }
 
     /// Local history publication may outlive the remote retention promise. It

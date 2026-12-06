@@ -276,18 +276,130 @@ public actor HistorySession {
     }
 
     /// Generates a PNG thumbnail for an image history entry without acquiring the
-    /// payload preparation slot, so masonry cards, dock cards, and LAN web clients
-    /// load concurrently with a selected detail.
-    public func thumbnail(for id: UUID, maxPixelSize: Int = 480) async throws -> Data? {
+    /// payload preparation slot or reading unrelated clipboard formats.
+    public nonisolated func thumbnail(for id: UUID, maxPixelSize: Int = 480) async throws -> Data? {
+        let source = try await locateImageSource(for: id)
+        guard let source else { return nil }
+        try Task.checkCancellation()
+        let clamped = max(120, min(maxPixelSize, 2048))
+        return try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return Self.renderThumbnailData(from: source, maxPixelSize: clamped, asJPEG: false)
+        }.value
+    }
+
+    /// Generates a JPEG thumbnail for LAN Web or remote previews with disk caching.
+    public nonisolated func thumbnailJPEG(for id: UUID, maxPixelSize: Int = 480) async throws -> (data: Data, sha256: String)? {
+        let source = try await locateImageSource(for: id)
+        guard let source else { return nil }
+        try Task.checkCancellation()
+        let clamped = max(120, min(maxPixelSize, 2048))
+        return try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            if let cached = Self.loadDiskThumbnail(sha256: source.sha256, maxPixelSize: clamped) {
+                return (cached, source.sha256)
+            }
+            guard let jpeg = Self.renderThumbnailData(from: source, maxPixelSize: clamped, asJPEG: true) else {
+                return nil
+            }
+            Self.saveDiskThumbnail(jpeg, sha256: source.sha256, maxPixelSize: clamped)
+            return (jpeg, source.sha256)
+        }.value
+    }
+
+    /// Decodes a ready-to-display `CGImage` off-actor using streaming ImageIO
+    /// downsampling and persistent disk JPEG thumbnails, avoiding the actor serial
+    /// bottleneck, duplicate SHA-256 passes, and PNG encode/re-decode roundtrips.
+    public nonisolated func renderThumbnailImage(for id: UUID, maxPixelSize: Int = 480) async throws -> CGImage? {
+        let source = try await locateImageSource(for: id)
+        guard let source else { return nil }
+        try Task.checkCancellation()
+        let clamped = max(120, min(maxPixelSize, 2048))
+        return try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            if let cached = Self.loadDiskThumbnail(sha256: source.sha256, maxPixelSize: clamped),
+               let cgSource = CGImageSourceCreateWithData(cached as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+               let image = CGImageSourceCreateImageAtIndex(cgSource, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) {
+                return image
+            }
+            guard let cgImage = Self.decodeDownsampledImage(from: source, maxPixelSize: clamped) else {
+                return nil
+            }
+            if let jpeg = Self.encodeJPEG(cgImage) {
+                Self.saveDiskThumbnail(jpeg, sha256: source.sha256, maxPixelSize: clamped)
+            }
+            return cgImage
+        }.value
+    }
+
+    private func locateImageSource(for id: UUID) async throws -> HistoryImageSource? {
         try requireOpen()
         try Task.checkCancellation()
-        let materialized = try await store.materialize(id)
-        try Task.checkCancellation()
-        guard let image = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"] else {
+        return try await store.imageSource(id)
+    }
+
+    private static let diskThumbnailDirectory: URL? = {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = caches.appendingPathComponent("DeskFuse/HistoryThumbnails", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private nonisolated static func diskThumbnailURL(sha256: String, maxPixelSize: Int) -> URL? {
+        guard let dir = diskThumbnailDirectory, sha256.count == 64 else { return nil }
+        return dir.appendingPathComponent("\(sha256)-\(maxPixelSize).jpg")
+    }
+
+    private nonisolated static func loadDiskThumbnail(sha256: String, maxPixelSize: Int) -> Data? {
+        guard let url = diskThumbnailURL(sha256: sha256, maxPixelSize: maxPixelSize) else { return nil }
+        return try? Data(contentsOf: url, options: .mappedIfSafe)
+    }
+
+    private nonisolated static func saveDiskThumbnail(_ data: Data, sha256: String, maxPixelSize: Int) {
+        guard let url = diskThumbnailURL(sha256: sha256, maxPixelSize: maxPixelSize) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private nonisolated static func decodeDownsampledImage(from source: HistoryImageSource, maxPixelSize: Int) -> CGImage? {
+        let createOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        let imageSource: CGImageSource?
+        switch source {
+        case let .file(url, _, _):
+            imageSource = CGImageSourceCreateWithURL(url as CFURL, createOptions)
+        case let .inline(data, _):
+            imageSource = CGImageSourceCreateWithData(data as CFData, createOptions)
+        }
+        guard let cgSource = imageSource,
+              let dimensions = imageDimensions(cgSource),
+              withinImageLimits(dimensions) else { return nil }
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ] as CFDictionary
+        return CGImageSourceCreateThumbnailAtIndex(cgSource, 0, options)
+    }
+
+    private nonisolated static func encodeJPEG(_ image: CGImage) -> Data? {
+        let encoded = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(encoded, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil
         }
-        let clamped = max(120, min(maxPixelSize, 2048))
-        return Self.renderThumbnailPNG(image, maxPixelSize: clamped)
+        let properties = [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary
+        CGImageDestinationAddImage(destination, image, properties)
+        return CGImageDestinationFinalize(destination) ? (encoded as Data) : nil
+    }
+
+    private nonisolated static func renderThumbnailData(from source: HistoryImageSource, maxPixelSize: Int, asJPEG: Bool) -> Data? {
+        guard let scaled = decodeDownsampledImage(from: source, maxPixelSize: maxPixelSize) else { return nil }
+        if asJPEG { return encodeJPEG(scaled) }
+        let encoded = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(encoded, "public.png" as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(destination, scaled, nil)
+        return CGImageDestinationFinalize(destination) ? (encoded as Data) : nil
     }
 
     /// Returns downloadable bytes, MIME type, and suggested filename for a history entry.

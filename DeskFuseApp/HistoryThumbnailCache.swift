@@ -21,8 +21,6 @@ final class HistoryThumbnailCache: NSObject {
 
     private override init() {
         super.init()
-        NotificationCenter.default.addObserver(self, selector: #selector(clear),
-                                               name: NSApplication.didResignActiveNotification, object: nil)
     }
 
     func cached(_ id: UUID, maxPixelSize: Int = 480) -> NSImage? {
@@ -30,7 +28,8 @@ final class HistoryThumbnailCache: NSObject {
     }
 
     func thumbnail(for id: UUID, session: HistorySession, maxPixelSize: Int = 480) async -> NSImage? {
-        let cacheKey = key(id, maxPixelSize: maxPixelSize)
+        let bucket = Self.cacheBucket(for: maxPixelSize)
+        let cacheKey = key(id, maxPixelSize: bucket)
         if let existing = cache.object(forKey: cacheKey as NSString) {
             return existing
         }
@@ -39,14 +38,12 @@ final class HistoryThumbnailCache: NSObject {
         }
         let generation = self.generation
         let task = Task<NSImage?, Never> {
-            guard let data = try? await session.thumbnail(for: id, maxPixelSize: maxPixelSize),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            guard let image = try? await session.renderThumbnailImage(for: id, maxPixelSize: bucket) else {
                 return nil
             }
             let result = NSImage(cgImage: image, size: .zero)
             let cost = image.bytesPerRow * image.height
-            if generation == self.generation, NSApp.isActive, cost <= self.cache.totalCostLimit {
+            if generation == self.generation, cost <= self.cache.totalCostLimit {
                 self.cache.setObject(result, forKey: cacheKey as NSString, cost: cost)
             }
             return result
@@ -62,7 +59,11 @@ final class HistoryThumbnailCache: NSObject {
         cache.removeAllObjects()
     }
 
+    private static func cacheBucket(for maxPixelSize: Int) -> Int {
+        maxPixelSize <= 480 ? 480 : max(120, min(maxPixelSize, 2048))
+    }
+
     private func key(_ id: UUID, maxPixelSize: Int) -> String {
-        "\(id.uuidString)-\(maxPixelSize)"
+        "\(id.uuidString)-\(Self.cacheBucket(for: maxPixelSize))"
     }
 }

@@ -45,7 +45,7 @@ public enum NativeAudioConnectionError: LocalizedError, Sendable {
     }
 }
 
-public struct NativeAudioConnectionSnapshot: Sendable {
+public struct NativeAudioConnectionSnapshot: Sendable, Equatable {
     public let captureAllowed: Bool
     public let receivingAllowed: Bool
     public let capture: AudioSessionPhase?
@@ -55,6 +55,16 @@ public struct NativeAudioConnectionSnapshot: Sendable {
     public let captureLevel: Float
     public let playbackLevel: Float
     public let playbackReaderAttached: Bool
+
+    public func differsOnlyInAudioLevels(from other: Self) -> Bool {
+        captureAllowed == other.captureAllowed
+            && receivingAllowed == other.receivingAllowed
+            && capture == other.capture
+            && playback == other.playback
+            && muted == other.muted
+            && error == other.error
+            && playbackReaderAttached == other.playbackReaderAttached
+    }
 
     public init(
         captureAllowed: Bool,
@@ -91,7 +101,10 @@ public final class NativeAudioConnection {
         var phase: AudioSessionPhase = .negotiating
         var prepared = false
     }
-    public var onChanged: @MainActor (NativeAudioConnectionSnapshot) -> Void = { _ in }
+    public var onChanged: @MainActor (NativeAudioConnectionSnapshot) -> Void = { _ in } {
+        didSet { lastPublishedSnapshot = nil }
+    }
+    private var lastPublishedSnapshot: NativeAudioConnectionSnapshot?
     private let main: NativeMainNode
     private let control: ControlBinding
     private let binding: AudioPeerSession
@@ -173,7 +186,35 @@ public final class NativeAudioConnection {
     }
     private var current: Bool { main.isActive && main.snapshot.binding == control }
     private func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
-    private func changed() { onChanged(snapshot) }
+    private func changed() {
+        let next = snapshot
+        guard next != lastPublishedSnapshot else { return }
+        lastPublishedSnapshot = next
+        onChanged(next)
+    }
+
+    private func ensurePollTimer() {
+        guard !stopped, !runs.isEmpty, timer == nil else { return }
+        timer = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, !self.stopped, !self.runs.isEmpty else {
+                    self?.timer = nil
+                    return
+                }
+                let interval = self.runs.values.contains(where: { $0.phase == .active }) ? 50 : 100
+                do { try await Task.sleep(for: .milliseconds(interval)) } catch { return }
+                guard !self.stopped else { return }
+                await self.poll()
+            }
+        }
+    }
+
+    private func stopPollTimerIfIdle() {
+        if runs.isEmpty {
+            timer?.cancel()
+            timer = nil
+        }
+    }
 
     private func start() throws {
         closeToken = try main.observeClose { [weak self] _ in self?.beginClose() }
@@ -198,14 +239,6 @@ public final class NativeAudioConnection {
             self.changed()
         }
         try observer.start(); environment = observer
-        timer = Task { [weak self] in
-            while !Task.isCancelled {
-                let interval = (self?.runs.values.contains(where: { $0.phase == .active }) == true) ? 50 : 100
-                do { try await Task.sleep(for: .milliseconds(interval)) } catch { return }
-                guard let self, !self.stopped else { return }
-                await self.poll()
-            }
-        }
     }
 
     /// Consent is not persisted or copied to another main session. Enabling
@@ -245,6 +278,7 @@ public final class NativeAudioConnection {
         let request = try tracker.makeRequest(direction: direction, transport: transport,
             mediaSessionID: .systemRandom(), parameters: parameters, nowNanos: now())
         runs[direction] = Run(request: request, locallyRequested: true, startedAt: now())
+        ensurePollTimer()
         changed()
         do {
             try await prepare(direction, request: request)
@@ -356,6 +390,7 @@ public final class NativeAudioConnection {
                 try requirePermission(direction)
                 guard runs[direction] == nil else { throw NativeAudioConnectionError.busy }
                 runs[direction] = Run(request: request, locallyRequested: false, startedAt: now())
+                ensurePollTimer()
                 lastError = nil
                 changed()
                 try await prepare(direction, request: request)
@@ -446,6 +481,7 @@ public final class NativeAudioConnection {
 
     private func poll() async {
         guard !stopped, current else { beginClose(); return }
+        guard !runs.isEmpty else { stopPollTimerIfIdle(); return }
         for timeout in tracker.tick(nowNanos: now()) {
             if runs[timeout.direction]?.request.mediaSessionID == timeout.mediaSessionID {
                 stop(timeout.direction, reason: .timeout); lastError = "音频协商超时，请重试。"
@@ -472,10 +508,12 @@ public final class NativeAudioConnection {
             }
         }
         changed()
+        stopPollTimerIfIdle()
     }
 
     private func stop(_ direction: AudioDirection, reason: AudioControlReason, notify: Bool = true) {
         guard let run = runs.removeValue(forKey: direction) else { return }
+        stopPollTimerIfIdle()
         tracker.cancel(direction: direction)
         if direction == .playback {
             mediaQueue.removeAll()

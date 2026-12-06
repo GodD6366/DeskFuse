@@ -19,6 +19,8 @@ public struct NativeVirtualMicrophoneReaderProcess: Equatable, Sendable {
 public final class NativeVirtualMicrophoneUsageObserver {
     public private(set) var inUse = false
     private let onChange: @MainActor (Bool) -> Void
+    private let probeQueue = DispatchQueue(label: "cc.godd.deskfuse.v2.vmic-usage", qos: .utility)
+    private var probeGeneration = 0
     private var device = AudioObjectID(kAudioObjectUnknown)
     private var deviceListener: AudioObjectPropertyListenerBlock?
     private var deviceRunningHereListener: AudioObjectPropertyListenerBlock?
@@ -43,17 +45,19 @@ public final class NativeVirtualMicrophoneUsageObserver {
             devicesListener = listener
         }
         bind()
-        // Lightweight read-only fallback poll so sleep/wake or coreaudiod
-        // reloads never leave `inUse` stale if a property notification is lost.
+        // Low-frequency fallback poll only as safety net for sleep/wake or coreaudiod
+        // reloads; steady-state changes are driven by CoreAudio property listeners.
         refreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                let hasDevice = self?.device != AudioObjectID(kAudioObjectUnknown)
+                do { try await Task.sleep(for: .seconds(hasDevice ? 10 : 3)) } catch { return }
                 self?.bind()
             }
         }
     }
 
     public func stop() {
+        probeGeneration &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         unbindDevice()
@@ -65,26 +69,33 @@ public final class NativeVirtualMicrophoneUsageObserver {
     }
 
     private func bind() {
-        let found = Self.deviceID()
-        if found != device {
-            unbindDevice()
-            device = found
-            if found != AudioObjectID(kAudioObjectUnknown) {
-                let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                    MainActor.assumeIsolated { self?.refresh() }
+        probeGeneration &+= 1
+        let generation = probeGeneration
+        probeQueue.async { [weak self] in
+            let found = Self.deviceID()
+            Task { @MainActor [weak self] in
+                guard let self, self.probeGeneration == generation else { return }
+                if found != self.device {
+                    self.unbindDevice()
+                    self.device = found
+                    if found != AudioObjectID(kAudioObjectUnknown) {
+                        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                            MainActor.assumeIsolated { self?.refresh() }
+                        }
+                        if AudioObjectAddPropertyListenerBlock(found, &self.runningAddress, .main, listener) == noErr {
+                            self.deviceListener = listener
+                        }
+                        let localListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                            MainActor.assumeIsolated { self?.refresh() }
+                        }
+                        if AudioObjectAddPropertyListenerBlock(found, &self.runningHereAddress, .main, localListener) == noErr {
+                            self.deviceRunningHereListener = localListener
+                        }
+                    }
                 }
-                if AudioObjectAddPropertyListenerBlock(found, &runningAddress, .main, listener) == noErr {
-                    deviceListener = listener
-                }
-                let localListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                    MainActor.assumeIsolated { self?.refresh() }
-                }
-                if AudioObjectAddPropertyListenerBlock(found, &runningHereAddress, .main, localListener) == noErr {
-                    deviceRunningHereListener = localListener
-                }
+                self.refresh()
             }
         }
-        refresh()
     }
 
     private func unbindDevice() {
@@ -100,23 +111,42 @@ public final class NativeVirtualMicrophoneUsageObserver {
     }
 
     private func refresh() {
-        guard device != AudioObjectID(kAudioObjectUnknown) else {
+        let currentDevice = device
+        guard currentDevice != AudioObjectID(kAudioObjectUnknown) else {
             update(false)
             return
         }
+        probeGeneration &+= 1
+        let generation = probeGeneration
+        let runningAddr = runningAddress
+        let runningHereAddr = runningHereAddress
+        probeQueue.async { [weak self] in
+            let active = Self.isDeviceRunning(currentDevice, runningAddress: runningAddr, runningHereAddress: runningHereAddr)
+            Task { @MainActor [weak self] in
+                guard let self, self.probeGeneration == generation, self.device == currentDevice else { return }
+                self.update(active)
+            }
+        }
+    }
+
+    private nonisolated static func isDeviceRunning(
+        _ device: AudioObjectID,
+        runningAddress: AudioObjectPropertyAddress,
+        runningHereAddress: AudioObjectPropertyAddress
+    ) -> Bool {
+        var addr1 = runningAddress
         var running: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
-        if AudioObjectGetPropertyData(device, &runningAddress, 0, nil, &size, &running) == noErr, running != 0 {
-            update(true)
-            return
+        if AudioObjectGetPropertyData(device, &addr1, 0, nil, &size, &running) == noErr, running != 0 {
+            return true
         }
+        var addr2 = runningHereAddress
         running = 0
         size = UInt32(MemoryLayout<UInt32>.size)
-        if AudioObjectGetPropertyData(device, &runningHereAddress, 0, nil, &size, &running) == noErr, running != 0 {
-            update(true)
-            return
+        if AudioObjectGetPropertyData(device, &addr2, 0, nil, &size, &running) == noErr, running != 0 {
+            return true
         }
-        update(!Self.activeReaderProcesses().isEmpty)
+        return false
     }
 
     private func update(_ value: Bool) {

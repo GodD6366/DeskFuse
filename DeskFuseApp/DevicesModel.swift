@@ -947,12 +947,16 @@ final class DevicesModel: ObservableObject {
         node.cancelLocally()
     }
 
-    static func localDeviceName() -> String {
+    private static let cachedLocalDeviceName: String = {
         let raw = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         var name = String(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
             .trimmingCharacters(in: .whitespacesAndNewlines)
         while name.utf8.count > 128 { name.removeLast() }
         return PairingMessage.validDeviceName(name) ? name : "Mac"
+    }()
+
+    static func localDeviceName() -> String {
+        cachedLocalDeviceName
     }
 
     static func localInputDisplays() throws -> [InputDisplayDescriptor] {

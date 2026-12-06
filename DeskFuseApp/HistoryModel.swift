@@ -1270,6 +1270,7 @@ final class HistoryModel: ObservableObject {
     }
     private var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
+    private var loadedMetadataRevision: Int?
     private var loadedPages = 0
     private var noticeTask: Task<Void, Never>?
     private var released = false
@@ -1298,19 +1299,26 @@ final class HistoryModel: ObservableObject {
         loading = true
         defer { if generation == searchGeneration { loading = false } }
         do {
-            let collections = try await session.lists()
-            try Task.checkCancellation()
-            guard generation == searchGeneration else { return }
-            lists = collections
-            if let listID = search.listID, !collections.contains(where: { $0.id == listID }) {
+            if loadedMetadataRevision != revision || kindCounts == nil {
+                let collections = try await session.lists()
+                try Task.checkCancellation()
+                guard generation == searchGeneration else { return }
+                lists = collections
+                if let listID = search.listID, !collections.contains(where: { $0.id == listID }) {
+                    self.listID = nil
+                    await refresh()
+                    return
+                }
+                let counts = try await session.kindCounts()
+                try Task.checkCancellation()
+                guard generation == searchGeneration else { return }
+                kindCounts = counts
+                loadedMetadataRevision = revision
+            } else if let listID = search.listID, !lists.contains(where: { $0.id == listID }) {
                 self.listID = nil
                 await refresh()
                 return
             }
-            let counts = try await session.kindCounts()
-            try Task.checkCancellation()
-            guard generation == searchGeneration else { return }
-            kindCounts = counts
             var fetched: [HistoryEntry] = []
             var nextOffset: Int? = 0
             var pageCount = 0

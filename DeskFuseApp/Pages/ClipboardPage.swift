@@ -25,8 +25,8 @@ struct ClipboardPageView: View {
     @State private var listEditor: ListEditor?
     @State private var titleEditor: TitleEditor?
     @State private var searchFocus = false
+    @State private var lastRefreshedQuery = ""
     @State private var hoveredRailTitle: String?
-    @State private var hoveredHistoryID: AnyHashable?
     @State private var hostWindow: NSWindow?
     @State private var keyMonitor: Any?
     @Namespace private var railSelectionNS
@@ -103,6 +103,12 @@ struct ClipboardPageView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: refreshKey) {
             guard runtime.isReady else { return }
+            let currentQuery = model.query
+            if currentQuery != lastRefreshedQuery && !currentQuery.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard !Task.isCancelled else { return }
+            }
+            lastRefreshedQuery = currentQuery
             await model.refresh()
         }
         .task(id: DetailKey(id: model.selection, availability: model.selected?.availability)) {
@@ -272,7 +278,6 @@ struct ClipboardPageView: View {
                         model.favorites = false
                         model.kind = nil
                         model.listID = nil
-                        Task { await model.refresh() }
                     }
 
                     DFGlassDivider()
@@ -286,7 +291,6 @@ struct ClipboardPageView: View {
                             model.favorites = false
                             model.listID = nil
                             model.kind = model.kind == kind ? nil : kind
-                            Task { await model.refresh() }
                         }
                     }
                     railRow(title: "收藏", icon: .star, count: nil,
@@ -294,7 +298,6 @@ struct ClipboardPageView: View {
                         model.kind = nil
                         model.listID = nil
                         model.favorites.toggle()
-                        Task { await model.refresh() }
                     }
 
                     DFGlassDivider()
@@ -746,90 +749,24 @@ struct ClipboardPageView: View {
         model.kind = nil
         model.favorites = false
         model.listID = nil
-        Task { await model.refresh() }
     }
 
     private func clipboardRow(_ entry: HistoryEntry) -> some View {
         let checked = model.selectedIDs.contains(entry.id)
         let selected = model.isSelecting ? checked : (model.selection == entry.id)
-        let hovering = hoveredHistoryID == AnyHashable(entry.id)
-        let kind = HistoryDisplay.kind(entry)
-        let tint = DFPalette.clipTint(kind.rawValue, scheme)
-        let cardShape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-        return Button {
-            resignTextEditorFocus()
-            let modifiers = NSApp.currentEvent?.modifierFlags ?? []
-            withMotion(DFMotion.snappy) { model.handleItemClick(entry.id, modifiers: modifiers) }
-        } label: {
-            HStack(alignment: .top, spacing: DFSpace.s + 2) {
-                if model.isSelecting {
-                    ClipboardSelectionIndicator(checked: checked)
-                        .padding(.top, 4)
-                }
-                DFIcon(HistoryDisplay.icon(kind), size: 13)
-                    .foregroundStyle(tint)
-                    .frame(width: 26, height: 26)
-                    .background(
-                        tint.opacity(scheme == .dark ? 0.18 : DFOpacity.soft),
-                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                    )
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(HistoryDisplay.title(entry))
-                        .font(DFType.body)
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    HStack(spacing: 5) {
-                        Text(HistoryDisplay.time(entry))
-                            .font(DFType.tiny)
-                            .monospacedDigit()
-                            .foregroundStyle(DFPalette.tertiaryText(scheme))
-                        if entry.favorite {
-                            DFIcon(.star, size: 10, filled: true)
-                                .foregroundStyle(DFPalette.warning)
-                        }
-                        if let recognized = entry.recognizedPreview, !recognized.isEmpty {
-                            DFGlassMicroBadge("OCR", tint: DFPalette.success)
-                        }
-                        if entry.availability != .local {
-                            DFIcon(.download, size: 10.5)
-                                .foregroundStyle(DFPalette.tertiaryText(scheme))
-                        }
-                    }
-                }
-                Spacer(minLength: hovering && !model.isSelecting ? 28 : 0)
-            }
-            .padding(.horizontal, DFSpace.m)
-            .padding(.vertical, 10)
-            .background(alignment: .bottomTrailing) { rowWatermark(for: entry) }
-            .dfGlassBlock(cornerRadius: DFRadius.card, selected: selected, hovering: hovering)
-            .contentShape(cardShape)
-        }
-        .buttonStyle(.dfPressScale)
-        .overlay(alignment: .trailing) {
-            if hovering && !model.isSelecting {
-                Button {
-                    model.requestDelete([entry])
-                } label: {
-                    DFIcon(.trash, size: 12, lineWidth: 1.9)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.primary)
-                .background(DFPalette.glassSelectedBlockFill(scheme), in: Circle())
-                .overlay { Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75) }
-                .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
-                .padding(.trailing, DFSpace.s + 2)
-                .accessibilityLabel("删除")
-                .transition(.opacity)
-            }
-        }
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
-        .onHover { hoveredHistoryID = $0 ? AnyHashable(entry.id) : (hoveredHistoryID == AnyHashable(entry.id) ? nil : hoveredHistoryID) }
-        .contextMenu { contextMenu(for: entry) }
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        return ClipboardHistoryRowView(
+            entry: entry,
+            selected: selected,
+            checked: checked,
+            isSelecting: model.isSelecting,
+            onTap: {
+                resignTextEditorFocus()
+                let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+                withMotion(DFMotion.snappy) { model.handleItemClick(entry.id, modifiers: modifiers) }
+            },
+            onDelete: { model.requestDelete([entry]) },
+            menuContent: { contextMenu(for: entry) }
+        )
     }
 
     @ViewBuilder private func rowWatermark(for entry: HistoryEntry) -> some View {
@@ -1426,39 +1363,7 @@ struct ClipboardPageView: View {
     }
 
     private func richText(_ detail: HistoryDetail) -> AttributedString? {
-        let html = detail.prepared.cachedBytes["public.html"]
-        let rtf = detail.prepared.cachedBytes["public.rtf"]
-        let documentType: NSAttributedString.DocumentType?
-        let data: Data?
-        if let html { data = html; documentType = .html }
-        else if let rtf { data = rtf; documentType = .rtf }
-        else { return nil }
-        guard let data, let type = documentType,
-              let parsed = try? NSAttributedString(data: data,
-                                                   options: [.documentType: type],
-                                                   documentAttributes: nil) else { return nil }
-        let display: NSAttributedString
-        if scheme == .dark {
-            let mutable = NSMutableAttributedString(attributedString: parsed)
-            let fullRange = NSRange(location: 0, length: mutable.length)
-            mutable.removeAttribute(.backgroundColor, range: fullRange)
-            mutable.enumerateAttribute(.foregroundColor, in: fullRange) { value, range, _ in
-                guard let color = value as? NSColor,
-                      let rgb = color.usingColorSpace(.sRGB) else {
-                    mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
-                    return
-                }
-                let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
-                if luminance < 0.35 {
-                    mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
-                }
-            }
-            display = mutable
-        } else {
-            display = parsed
-        }
-        guard let attributed = try? AttributedString(display, including: \.appKit) else { return nil }
-        return attributed
+        ClipboardRichTextCache.shared.attributedText(for: detail, darkMode: scheme == .dark)
     }
 
     // MARK: - 列表/标题编辑
@@ -1672,6 +1577,166 @@ private struct ClipboardWindowAccessor: NSViewRepresentable {
         DispatchQueue.main.async { [weak nsView] in
             onResolve(nsView?.window)
         }
+    }
+}
+
+private struct ClipboardHistoryRowView<MenuContent: View>: View {
+    let entry: HistoryEntry
+    let selected: Bool
+    let checked: Bool
+    let isSelecting: Bool
+    let onTap: () -> Void
+    let onDelete: () -> Void
+    @ViewBuilder let menuContent: () -> MenuContent
+
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let kind = HistoryDisplay.kind(entry)
+        let tint = DFPalette.clipTint(kind.rawValue, scheme)
+        let cardShape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+        Button(action: onTap) {
+            HStack(alignment: .top, spacing: DFSpace.s + 2) {
+                if isSelecting {
+                    ClipboardSelectionIndicator(checked: checked)
+                        .padding(.top, 4)
+                }
+                DFIcon(HistoryDisplay.icon(kind), size: 13)
+                    .foregroundStyle(tint)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        tint.opacity(scheme == .dark ? 0.18 : DFOpacity.soft),
+                        in: RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
+                    )
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(HistoryDisplay.title(entry))
+                        .font(DFType.body)
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    HStack(spacing: 5) {
+                        Text(HistoryDisplay.time(entry))
+                            .font(DFType.tiny)
+                            .monospacedDigit()
+                            .foregroundStyle(DFPalette.tertiaryText(scheme))
+                        if entry.favorite {
+                            DFIcon(.star, size: 10, filled: true)
+                                .foregroundStyle(DFPalette.warning)
+                        }
+                        if let recognized = entry.recognizedPreview, !recognized.isEmpty {
+                            DFGlassMicroBadge("OCR", tint: DFPalette.success)
+                        }
+                        if entry.availability != .local {
+                            DFIcon(.download, size: 10.5)
+                                .foregroundStyle(DFPalette.tertiaryText(scheme))
+                        }
+                    }
+                }
+                Spacer(minLength: hovering && !isSelecting ? 28 : 0)
+            }
+            .padding(.horizontal, DFSpace.m)
+            .padding(.vertical, 10)
+            .background(alignment: .bottomTrailing) {
+                if let icon = ClipboardAppInfoCache.shared.icon(for: entry.sourceAppID) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 54, height: 54)
+                        .rotationEffect(.degrees(-32))
+                        .offset(x: 14, y: 14)
+                        .opacity(scheme == .dark ? 0.09 : 0.07)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .dfGlassBlock(cornerRadius: DFRadius.card, selected: selected, hovering: hovering)
+            .contentShape(cardShape)
+        }
+        .buttonStyle(.dfPressScale)
+        .overlay(alignment: .trailing) {
+            if hovering && !isSelecting {
+                Button(action: onDelete) {
+                    DFIcon(.trash, size: 12, lineWidth: 1.9)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.primary)
+                .background(DFPalette.glassSelectedBlockFill(scheme), in: Circle())
+                .overlay { Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75) }
+                .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
+                .padding(.trailing, DFSpace.s + 2)
+                .accessibilityLabel("删除")
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .onHover { hovering = $0 }
+        .contextMenu { menuContent() }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+@MainActor
+private final class ClipboardRichTextCache {
+    static let shared = ClipboardRichTextCache()
+
+    private final class Entry: NSObject {
+        let attributed: AttributedString?
+        init(_ attributed: AttributedString?) { self.attributed = attributed }
+    }
+
+    private let cache: NSCache<NSString, Entry> = {
+        let store = NSCache<NSString, Entry>()
+        store.countLimit = 32
+        return store
+    }()
+
+    func attributedText(for detail: HistoryDetail, darkMode: Bool) -> AttributedString? {
+        let html = detail.prepared.cachedBytes["public.html"]
+        let rtf = detail.prepared.cachedBytes["public.rtf"]
+        let documentType: NSAttributedString.DocumentType?
+        let data: Data?
+        if let html { data = html; documentType = .html }
+        else if let rtf { data = rtf; documentType = .rtf }
+        else { return nil }
+        guard let data, let type = documentType else { return nil }
+        let key = "\(detail.historyID.uuidString)-\(data.count)-\(darkMode ? "d" : "l")" as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit.attributed
+        }
+        guard let parsed = try? NSAttributedString(data: data,
+                                                   options: [.documentType: type],
+                                                   documentAttributes: nil) else {
+            cache.setObject(Entry(nil), forKey: key)
+            return nil
+        }
+        let display: NSAttributedString
+        if darkMode {
+            let mutable = NSMutableAttributedString(attributedString: parsed)
+            let fullRange = NSRange(location: 0, length: mutable.length)
+            mutable.removeAttribute(.backgroundColor, range: fullRange)
+            mutable.enumerateAttribute(.foregroundColor, in: fullRange) { value, range, _ in
+                guard let color = value as? NSColor,
+                      let rgb = color.usingColorSpace(.sRGB) else {
+                    mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
+                    return
+                }
+                let luminance = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+                if luminance < 0.35 {
+                    mutable.addAttribute(.foregroundColor, value: NSColor.labelColor, range: range)
+                }
+            }
+            display = mutable
+        } else {
+            display = parsed
+        }
+        let attributed = try? AttributedString(display, including: \.appKit)
+        cache.setObject(Entry(attributed), forKey: key)
+        return attributed
     }
 }
 
