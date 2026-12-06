@@ -965,11 +965,9 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     public static func listDisplays() async throws -> [RemoteDisplayInfo] {
         try checkAccess()
         let content = try await fetchShareableContent()
-        let hiddenAppDisplays = await MainActor.run { RemoteVirtualDisplayManager.shared.ownedApplicationDisplayIDs }
-        let visibleDisplays = content.displays.filter { !hiddenAppDisplays.contains($0.displayID) }
-
+        let visibleDisplays = content.displays.filter { !RemoteVirtualDisplayManager.isApplicationDisplay($0.displayID) }
         let previews = await capturePreviewThumbnails(for: Array(visibleDisplays.prefix(16)))
-        return await MainActor.run { buildDesktopDisplayInfos(from: content.displays, previews: previews) }
+        return await MainActor.run { buildDesktopDisplayInfos(from: visibleDisplays, previews: previews) }
     }
 
     private static func capturePreviewThumbnails(for displays: [SCDisplay]) async -> [UInt32: Data] {
@@ -1079,7 +1077,6 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         from displays: [SCDisplay],
         previews: [UInt32: Data] = [:]
     ) -> [RemoteDisplayInfo] {
-        let hiddenAppDisplays = RemoteVirtualDisplayManager.shared.ownedApplicationDisplayIDs
         let ownedVirtual = RemoteVirtualDisplayManager.shared.ownedVirtualDisplayIDs
         let mainID = CGMainDisplayID()
         let screensByID: [UInt32: NSScreen] = Dictionary(uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
@@ -1087,7 +1084,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             return (id.uint32Value, screen)
         })
 
-        let filtered = displays.filter { !hiddenAppDisplays.contains($0.displayID) }
+        let filtered = displays.filter { !RemoteVirtualDisplayManager.isApplicationDisplay($0.displayID) }
         return filtered.prefix(16).enumerated().map { idx, display in
             let id = display.displayID
             let bounds = CGDisplayBounds(id)

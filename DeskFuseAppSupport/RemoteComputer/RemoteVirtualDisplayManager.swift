@@ -375,8 +375,14 @@ public final class RemoteVirtualDisplayManager {
 
     public static var isSupported: Bool { DynamicCGVirtualDisplay.isSupported }
 
-    public var ownedApplicationDisplayIDs: Set<UInt32> {
-        Set(entriesBySession.values.compactMap { $0.handle.kind == .application ? $0.handle.displayID : nil })
+    nonisolated private static let vendorID: UInt32 = 0xDF02
+    nonisolated private static let applicationProductID: UInt32 = 0x2001
+    private static let desktopProductID: UInt32 = 0x2002
+
+    /// Matches by EDID identity, not bookkeeping: WindowServer keeps a released display alive briefly,
+    /// and it must never surface as a shareable screen in that window.
+    nonisolated public static func isApplicationDisplay(_ displayID: UInt32) -> Bool {
+        CGDisplayVendorNumber(displayID) == vendorID && CGDisplayModelNumber(displayID) == applicationProductID
     }
 
     public var ownedVirtualDisplayIDs: Set<UInt32> {
@@ -421,11 +427,11 @@ public final class RemoteVirtualDisplayManager {
         let slotIndex = allocateSlotIndex()
         nextSerial &+= 1
         let serial = nextSerial
-        let productID: UInt32 = kind == .application ? 0x2001 : 0x2002
+        let productID = kind == .application ? Self.applicationProductID : Self.desktopProductID
 
         let display = try DynamicCGVirtualDisplay(
             name: name,
-            vendorID: 0xDF02,
+            vendorID: Self.vendorID,
             productID: productID,
             serialNumber: serial,
             logicalWidth: normalized.width,
