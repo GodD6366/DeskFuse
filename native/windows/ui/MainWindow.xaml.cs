@@ -23,6 +23,7 @@ using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
 using WinRT.Interop;
+using DispatcherQueuePriority = Microsoft.UI.Dispatching.DispatcherQueuePriority;
 
 namespace DeskFuse.Windows;
 
