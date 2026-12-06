@@ -21,7 +21,6 @@ struct ClipboardPageView: View {
 
     @AppStorage("deskfuse.clipboard.textDisplayMode") private var textPresentationRaw = ClipboardPresentation.list.rawValue
     @AppStorage("deskfuse.clipboard.imageDisplayMode") private var imagePresentationRaw = ClipboardPresentation.grid.rawValue
-    @State private var pendingDelete: HistoryEntry?
     @State private var pendingListDelete: HistoryList?
     @State private var listEditor: ListEditor?
     @State private var titleEditor: TitleEditor?
@@ -130,19 +129,36 @@ struct ClipboardPageView: View {
         })
         .sheet(item: $listEditor) { editor in listSheet(editor) }
         .sheet(item: $titleEditor) { editor in titleSheet(editor) }
-        .confirmationDialog("删除这条历史记录？", isPresented: Binding(
-            get: { pendingDelete != nil },
-            set: { if !$0 { pendingDelete = nil } }
-        ), titleVisibility: .visible) {
-            if let entry = pendingDelete {
-                Button("删除记录", role: .destructive) {
-                    pendingDelete = nil
-                    Task { await model.remove(entry.id) }
+        .confirmationDialog(
+            deletionDialogTitle,
+            isPresented: Binding(
+                get: { model.pendingDeletion != nil },
+                set: { if !$0 { model.pendingDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let plan = model.pendingDeletion {
+                if plan.totalCount == 1 {
+                    Button("删除记录", role: .destructive) {
+                        model.pendingDeletion = nil
+                        Task { await model.removeEntries(plan.allIDs, includeProtected: true) }
+                    }
+                } else {
+                    Button("删除全部 \(plan.totalCount) 条", role: .destructive) {
+                        model.pendingDeletion = nil
+                        Task { await model.removeEntries(plan.allIDs, includeProtected: true) }
+                    }
+                    if plan.unprotectedCount > 0 {
+                        Button("仅删除未收藏和未分组的 \(plan.unprotectedCount) 条") {
+                            model.pendingDeletion = nil
+                            Task { await model.removeEntries(plan.unprotectedIDs, includeProtected: false) }
+                        }
+                    }
                 }
             }
-            Button("取消", role: .cancel) { pendingDelete = nil }
+            Button("取消", role: .cancel) { model.pendingDeletion = nil }
         } message: {
-            Text("删除后无法恢复。收藏、列表成员、当前剪贴板和正在读取的内容受保护，不能删除。")
+            Text(deletionDialogMessage)
         }
         .confirmationDialog("删除这个列表？", isPresented: Binding(
             get: { pendingListDelete != nil },
@@ -175,13 +191,52 @@ struct ClipboardPageView: View {
         let availability: HistoryAvailability?
     }
 
+    private var deletionDialogTitle: String {
+        guard let plan = model.pendingDeletion else { return "删除历史记录？" }
+        if plan.totalCount == 1 {
+            return "删除这条受保护的历史记录？"
+        }
+        if plan.unprotectedCount == 0 {
+            return "删除已选中的 \(plan.totalCount) 条受保护记录？"
+        }
+        return "删除已选中的 \(plan.totalCount) 条历史记录？"
+    }
+
+    private var deletionDialogMessage: String {
+        guard let plan = model.pendingDeletion else { return "删除后无法恢复。" }
+        if plan.totalCount == 1, let entry = plan.entries.first {
+            let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
+            switch (entry.favorite, !entry.listIDs.isEmpty) {
+            case (true, true):
+                let listsText = listNames.isEmpty ? "自定义列表" : "列表「\(listNames.joined(separator: "、"))」"
+                return "这条记录已收藏且属于\(listsText)。删除后将同时取消收藏并移出列表，且无法恢复。"
+            case (true, false):
+                return "这条记录已收藏。删除后将同时取消收藏，且无法恢复。"
+            case (false, true):
+                let listsText = listNames.isEmpty ? "自定义列表" : "列表「\(listNames.joined(separator: "、"))」"
+                return "这条记录属于\(listsText)。删除后将同时从列表中移除，且无法恢复。"
+            case (false, false):
+                return "删除后无法恢复。"
+            }
+        }
+        if plan.unprotectedCount == 0 {
+            return "这 \(plan.totalCount) 条记录均已收藏或属于自定义列表，删除后将同时取消收藏并从列表中移除，且无法恢复。"
+        }
+        return "其中 \(plan.protectedCount) 条已收藏或属于自定义列表，删除后将同时取消收藏并从列表中移除，且无法恢复。"
+    }
+
     @ViewBuilder private var captureNotice: some View {
         if let notice = runtime.historyCaptureNotice {
             DFNotice(tone: .warning, title: "未自动记录", message: notice,
                      actionTitle: "清理历史",
                      action: {
-                         if let entry = model.selected { pendingDelete = entry }
-                         else { clearFilters() }
+                         if !model.rows.isEmpty {
+                             withMotion(DFMotion.snappy) {
+                                 model.enterSelectionMode(preselecting: model.selection)
+                             }
+                         } else {
+                             clearFilters()
+                         }
                      })
                 .padding(.horizontal, DFMetrics.pageInset)
                 .padding(.top, DFSpace.s)
@@ -371,6 +426,18 @@ struct ClipboardPageView: View {
                         compactFilterMenu
                     }
                     Menu {
+                        Button(model.isSelecting ? "退出批量选择" : "批量选择") {
+                            withMotion(DFMotion.snappy) {
+                                if model.isSelecting { model.exitSelectionMode() }
+                                else { model.enterSelectionMode() }
+                            }
+                        }
+                        .disabled(model.rows.isEmpty && !model.isSelecting)
+                        Button(model.allVisibleSelected ? "取消全选" : "全选当前列表") {
+                            withMotion(DFMotion.snappy) { model.toggleSelectAllVisible() }
+                        }
+                        .disabled(model.rows.isEmpty)
+                        Divider()
                         Button("刷新") { Task { await model.refresh() } }
                         Button("清除筛选") { clearFilters() }
                             .disabled(model.kind == nil && !model.favorites && model.listID == nil && model.query.isEmpty)
@@ -396,7 +463,8 @@ struct ClipboardPageView: View {
 
                 HStack(spacing: DFSpace.s) {
                     filterChip
-                    Spacer()
+                    Spacer(minLength: DFSpace.xs)
+                    selectionToggleButton
                     DFGlassCapsuleTrack(padding: 3, luminous: true) {
                         HStack(spacing: 2) {
                             ForEach(ClipboardPresentation.allCases, id: \.self) { value in
@@ -469,16 +537,21 @@ struct ClipboardPageView: View {
                                 entry: entry,
                                 selected: model.selection == entry.id,
                                 session: runtime.session,
+                                selectionMode: model.isSelecting,
+                                checked: model.selectedIDs.contains(entry.id),
                                 onSelect: {
                                     resignTextEditorFocus()
-                                    model.selection = entry.id
+                                    let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+                                    withMotion(DFMotion.snappy) {
+                                        model.handleItemClick(entry.id, modifiers: modifiers)
+                                    }
                                 },
                                 onCopy: {
                                     resignTextEditorFocus()
                                     model.selection = entry.id
                                     Task { await model.copy() }
                                 },
-                                onDelete: { pendingDelete = entry }
+                                onDelete: { model.requestDelete([entry]) }
                             )
                             .contextMenu { contextMenu(for: entry) }
                         }
@@ -498,10 +571,124 @@ struct ClipboardPageView: View {
                     }
                 }
                 .scrollIndicators(.never)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if model.isSelecting {
+                        batchActionBar
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
                 .animation(DFMotion.settle, value: presentation)
+                .animation(reduceMotion ? nil : DFMotion.snappy, value: model.isSelecting)
             }
         }
         .background(Color.clear)
+    }
+
+    private var selectionToggleButton: some View {
+        let active = model.isSelecting
+        return Button {
+            resignTextEditorFocus()
+            withMotion(DFMotion.snappy) {
+                if active {
+                    model.exitSelectionMode()
+                } else {
+                    model.enterSelectionMode()
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                DFIcon(active ? .check : .checkCircle, size: 12.5)
+                Text(active ? "完成" : "多选")
+                    .font(DFType.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? DFPalette.systemAccent : DFPalette.secondaryText(scheme))
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(
+                active
+                    ? DFPalette.systemAccent.opacity(scheme == .dark ? 0.20 : 0.12)
+                    : DFPalette.glassStagePillFill(scheme),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule().strokeBorder(
+                    active ? DFPalette.systemAccent.opacity(0.28) : DFPalette.glassBlockBorder(scheme),
+                    lineWidth: DFMetrics.hairline
+                )
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.dfPressScale)
+        .disabled(model.rows.isEmpty && !active)
+        .opacity(model.rows.isEmpty && !active ? 0.45 : 1)
+        .fixedSize()
+        .accessibilityLabel(active ? "完成批量选择" : "批量选择")
+    }
+
+    private var batchActionBar: some View {
+        let count = model.selectedIDs.count
+        let protectedCount = model.selectedProtectedCount
+        return VStack(alignment: .leading, spacing: 6) {
+            if protectedCount > 0 {
+                HStack(spacing: 5) {
+                    DFIcon(.star, size: 10.5, filled: true)
+                        .foregroundStyle(DFPalette.warning)
+                    Text("含 \(protectedCount) 条收藏或自定义列表，删除前会确认")
+                        .font(DFType.tiny)
+                        .dfSecondaryText()
+                        .lineLimit(1)
+                }
+            }
+            HStack(spacing: DFSpace.s) {
+                Text("已选 \(count) 项")
+                    .font(DFType.caption.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(count > 0 ? Color.primary : DFPalette.secondaryText(scheme))
+                    .lineLimit(1)
+
+                Button {
+                    withMotion(DFMotion.snappy) { model.toggleSelectAllVisible() }
+                } label: {
+                    Text(model.allVisibleSelected ? "取消全选" : "全选")
+                        .font(DFType.caption.weight(.medium))
+                        .foregroundStyle(DFPalette.systemAccent)
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 26)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.rows.isEmpty)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    model.requestDeleteSelected()
+                } label: {
+                    HStack(spacing: 4) {
+                        DFIcon(.trash, size: 12, lineWidth: 1.9)
+                        Text("删除")
+                    }
+                }
+                .buttonStyle(.df(.destructive, compact: true))
+                .disabled(count == 0 || model.actionBusy)
+                .accessibilityLabel("批量删除已选记录")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            DFPalette.glassSelectedBlockFill(scheme),
+            in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+        }
+        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 10, y: 3)
+        .padding(.horizontal, 12)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
     private var filterChip: some View {
@@ -563,16 +750,22 @@ struct ClipboardPageView: View {
     }
 
     private func clipboardRow(_ entry: HistoryEntry) -> some View {
-        let selected = model.selection == entry.id
+        let checked = model.selectedIDs.contains(entry.id)
+        let selected = model.isSelecting ? checked : (model.selection == entry.id)
         let hovering = hoveredHistoryID == AnyHashable(entry.id)
         let kind = HistoryDisplay.kind(entry)
         let tint = DFPalette.clipTint(kind.rawValue, scheme)
         let cardShape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
         return Button {
             resignTextEditorFocus()
-            withMotion(DFMotion.snappy) { model.selection = entry.id }
+            let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+            withMotion(DFMotion.snappy) { model.handleItemClick(entry.id, modifiers: modifiers) }
         } label: {
             HStack(alignment: .top, spacing: DFSpace.s + 2) {
+                if model.isSelecting {
+                    ClipboardSelectionIndicator(checked: checked)
+                        .padding(.top, 4)
+                }
                 DFIcon(HistoryDisplay.icon(kind), size: 13)
                     .foregroundStyle(tint)
                     .frame(width: 26, height: 26)
@@ -604,7 +797,7 @@ struct ClipboardPageView: View {
                         }
                     }
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: hovering && !model.isSelecting ? 28 : 0)
             }
             .padding(.horizontal, DFSpace.m)
             .padding(.vertical, 10)
@@ -613,6 +806,25 @@ struct ClipboardPageView: View {
             .contentShape(cardShape)
         }
         .buttonStyle(.dfPressScale)
+        .overlay(alignment: .trailing) {
+            if hovering && !model.isSelecting {
+                Button {
+                    model.requestDelete([entry])
+                } label: {
+                    DFIcon(.trash, size: 12, lineWidth: 1.9)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.primary)
+                .background(DFPalette.glassSelectedBlockFill(scheme), in: Circle())
+                .overlay { Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75) }
+                .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
+                .padding(.trailing, DFSpace.s + 2)
+                .accessibilityLabel("删除")
+                .transition(.opacity)
+            }
+        }
         .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .onHover { hoveredHistoryID = $0 ? AnyHashable(entry.id) : (hoveredHistoryID == AnyHashable(entry.id) ? nil : hoveredHistoryID) }
@@ -635,28 +847,44 @@ struct ClipboardPageView: View {
     }
 
     @ViewBuilder private func contextMenu(for entry: HistoryEntry) -> some View {
-        Button("复制") { model.selection = entry.id; Task { await model.copy() } }
-            .disabled(entry.availability != .local)
-        Button(entry.favorite ? "取消收藏" : "收藏") {
-            model.selection = entry.id
-            Task { await model.favorite(entry.favorite ? .none : .reference) }
-        }
-        Menu("加入列表") {
-            if model.lists.isEmpty {
-                Button("还没有列表") {}.disabled(true)
-            } else {
-                ForEach(model.lists, id: \.id) { list in
-                    Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
-                }
+        if model.isSelecting, model.selectedIDs.contains(entry.id), model.selectedIDs.count > 1 {
+            let count = model.selectedIDs.count
+            let needsConfirm = model.selectedProtectedCount > 0
+            Button(needsConfirm ? "删除已选中的 \(count) 条…" : "删除已选中的 \(count) 条", role: .destructive) {
+                model.requestDeleteSelected()
             }
-            Button("新建列表…") { listEditor = .createAdding(entry) }
+            Button("取消选择") {
+                withMotion(DFMotion.snappy) { model.exitSelectionMode() }
+            }
+        } else {
+            Button("复制") { model.selection = entry.id; Task { await model.copy() } }
+                .disabled(entry.availability != .local)
+            Button(entry.favorite ? "取消收藏" : "收藏") {
+                model.selection = entry.id
+                Task { await model.favorite(entry.favorite ? .none : .reference) }
+            }
+            Menu("加入列表") {
+                if model.lists.isEmpty {
+                    Button("还没有列表") {}.disabled(true)
+                } else {
+                    ForEach(model.lists, id: \.id) { list in
+                        Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
+                    }
+                }
+                Button("新建列表…") { listEditor = .createAdding(entry) }
+            }
+            Button("编辑标题…") { titleEditor = TitleEditor(entry: entry) }
+            if canSystemQuickLook(entry) {
+                Button("在快速查看中打开") { openQuickLook(entry) }
+            }
+            Divider()
+            Button("批量选择") {
+                withMotion(DFMotion.snappy) { model.enterSelectionMode(preselecting: entry.id) }
+            }
+            Button(entry.isCollectionProtected ? "删除…" : "删除", role: .destructive) {
+                model.requestDelete([entry])
+            }
         }
-        Button("编辑标题…") { titleEditor = TitleEditor(entry: entry) }
-        if canSystemQuickLook(entry) {
-            Button("在快速查看中打开") { openQuickLook(entry) }
-        }
-        Divider()
-        Button("删除…", role: .destructive) { pendingDelete = entry }
     }
 
     // MARK: - 预览
@@ -1064,7 +1292,9 @@ struct ClipboardPageView: View {
                 Button("在快速查看中打开") { openQuickLook(entry) }
             }
             Divider()
-            Button("删除记录…", role: .destructive) { pendingDelete = entry }
+            Button(entry.isCollectionProtected ? "删除记录…" : "删除记录", role: .destructive) {
+                model.requestDelete([entry])
+            }
         } label: {
             DFIcon(.ellipsis, size: 14)
                 .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.78 : 0.68))
@@ -1122,7 +1352,6 @@ struct ClipboardPageView: View {
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
-        guard modifiers.isEmpty else { return false }
 
         let targetWindow = hostWindow ?? NSApp.keyWindow
         let quickLookWindow = HistoryPanelSystemQuickLook.shared.window
@@ -1132,7 +1361,7 @@ struct ClipboardPageView: View {
 
         if isMainWindow {
             if targetWindow?.attachedSheet != nil
-                || pendingDelete != nil
+                || model.pendingDeletion != nil
                 || pendingListDelete != nil
                 || listEditor != nil
                 || titleEditor != nil {
@@ -1143,6 +1372,15 @@ struct ClipboardPageView: View {
                 return false
             }
         }
+
+        if modifiers == .command, isMainWindow,
+           event.charactersIgnoringModifiers?.lowercased() == "a" {
+            guard !model.rows.isEmpty else { return false }
+            withMotion(DFMotion.snappy) { model.selectAllVisible() }
+            return true
+        }
+
+        guard modifiers.isEmpty else { return false }
 
         switch event.keyCode {
         case 123, 124:
@@ -1161,8 +1399,27 @@ struct ClipboardPageView: View {
                 return true
             }
             return false
-        case 53: // Esc: 若系统快速查看已打开则优先关闭
-            return HistoryPanelSystemQuickLook.shared.close()
+        case 51, 117: // Backspace / Forward Delete
+            guard isMainWindow else { return false }
+            if model.isSelecting {
+                guard !model.selectedIDs.isEmpty else { return false }
+                model.requestDeleteSelected()
+                return true
+            }
+            if let entry = model.selected {
+                model.requestDelete([entry])
+                return true
+            }
+            return false
+        case 53: // Esc: 先关快速查看，再退出批量选择
+            if HistoryPanelSystemQuickLook.shared.close() {
+                return true
+            }
+            if isMainWindow && model.isSelecting {
+                withMotion(DFMotion.snappy) { model.exitSelectionMode() }
+                return true
+            }
+            return false
         default:
             return false
         }

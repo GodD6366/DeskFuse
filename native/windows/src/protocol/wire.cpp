@@ -151,6 +151,15 @@ Bytes encodeControlNetworkMembership(const Binding& binding, std::span<const std
     return out;
 }
 
+Bytes encodeControlClipboardCollections(const Binding& binding, std::span<const std::uint8_t> message) {
+    if (message.empty() || message.size() > clipboardCollectionsMaximumBody)
+        throw WireError("clipboard collections size");
+    Bytes out{17};
+    appendBinding(out, binding);
+    append(out, message);
+    return out;
+}
+
 ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
     Reader reader(body);
     ControlEnvelope envelope;
@@ -201,7 +210,8 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
         case 7:
         case 8:
         case 9:
-        case 16: {
+        case 16:
+        case 17: {
             if (reader.remaining() == 0) throw WireError("empty payload");
             auto payload = reader.take(reader.remaining());
             envelope.payload.assign(payload.begin(), payload.end());
@@ -215,6 +225,8 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
                 throw WireError("transfer size");
             if (envelope.tag == 16 && envelope.payload.size() > networkMembershipMaximumBody)
                 throw WireError("network membership too large");
+            if (envelope.tag == 17 && envelope.payload.size() > clipboardCollectionsMaximumBody)
+                throw WireError("clipboard collections too large");
             return envelope;
         }
         default:

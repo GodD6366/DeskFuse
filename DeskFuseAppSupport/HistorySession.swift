@@ -57,8 +57,10 @@ public actor HistorySession {
         let hasImported = FileManager.default.fileExists(atPath: importedHistory.path)
         guard !(hasRoot && hasImported) else { throw HistoryError.immutableConflict }
         let historyDirectory = hasImported ? importedHistory.deletingLastPathComponent() : directory
-        return try HistorySession(store: ClipboardHistoryStore(directory: historyDirectory, limits: limits), source: identity.deviceID,
-                                  workerExecutable: workerExecutable, clipboardWorkerExecutable: clipboardWorker)
+        let store = try ClipboardHistoryStore(directory: historyDirectory, limits: limits)
+        await store.setSyncDeviceID(identity.deviceID)
+        return HistorySession(store: store, source: identity.deviceID,
+                              workerExecutable: workerExecutable, clipboardWorkerExecutable: clipboardWorker)
     }
 
     public func clipboardExchange(local: DeviceID, peer: DeviceID) throws -> ClipboardExchange {
@@ -83,7 +85,15 @@ public actor HistorySession {
         try requireOpen()
         return try await store.kindCounts()
     }
-    public func remove(_ id: UUID) async throws { try requireOpen(); try await store.remove(id) }
+    public func remove(_ id: UUID, options: HistoryRemovalOptions = []) async throws {
+        try requireOpen()
+        try await store.remove(id, options: options)
+    }
+    @discardableResult
+    public func remove(_ ids: [UUID], options: HistoryRemovalOptions = []) async throws -> HistoryRemovalResult {
+        try requireOpen()
+        return try await store.remove(ids, options: options)
+    }
     public func markUsed(_ id: UUID) async throws { try requireOpen(); try await store.markUsed(id) }
     public func setTitle(_ id: UUID, title: String?) async throws { try requireOpen(); try await store.setTitle(id, title: title) }
     public func lists() async throws -> [HistoryList] { try requireOpen(); return try await store.lists() }
@@ -93,6 +103,46 @@ public actor HistorySession {
     public func deleteList(_ id: String) async throws { try requireOpen(); try await store.deleteList(id) }
     public func addListMember(_ historyID: UUID, to listID: String) async throws { try requireOpen(); try await store.addListMember(historyID, to: listID) }
     public func removeListMember(_ historyID: UUID, from listID: String) async throws { try requireOpen(); try await store.removeListMember(historyID, from: listID) }
+    public func collectionSyncSnapshot(includePayloads: Bool = true) async throws -> ClipboardCollectionSyncSnapshot {
+        try requireOpen()
+        return try await store.collectionSyncSnapshot(includePayloads: includePayloads)
+    }
+    public func collectionSyncDigest() async throws -> String {
+        try requireOpen()
+        return try await store.collectionSyncDigest()
+    }
+    @discardableResult
+    public func mergeCollectionSync(
+        lists: [SyncedClipboardList],
+        entries: [SyncedClipboardEntry],
+        peerDeviceID: DeviceID
+    ) async throws -> ClipboardCollectionMergeResult {
+        try requireOpen()
+        return try await store.mergeCollectionSync(lists: lists, entries: entries, peerDeviceID: peerDeviceID)
+    }
+    public func missingCollectionBlobs() async throws -> [CollectionBlobTarget] {
+        try requireOpen()
+        return try await store.missingCollectionBlobs()
+    }
+    public func readCollectionBlobChunk(
+        contentHash: String,
+        type: String,
+        offset: UInt32,
+        maxLength: Int = ClipboardCollectionSyncMessage.maximumChunkBytes
+    ) async throws -> CollectionBlobChunkData? {
+        try requireOpen()
+        return try await store.readCollectionBlobChunk(contentHash: contentHash, type: type, offset: offset, maxLength: maxLength)
+    }
+    @discardableResult
+    public func commitCollectionBlob(
+        contentHash: String,
+        type: String,
+        expectedSHA256: String,
+        bytes: Data
+    ) async throws -> Bool {
+        try requireOpen()
+        return try await store.commitCollectionBlob(contentHash: contentHash, type: type, expectedSHA256: expectedSHA256, bytes: bytes)
+    }
     private func requireOpen() throws { guard !closed else { throw HistoryError.cancelled } }
 
     public func capture(pasteboardName: String, expectedChangeCount: Int? = nil, sourceAppID: String? = nil) async throws -> UUID {
@@ -175,7 +225,7 @@ public actor HistorySession {
             for listID in listIDs {
                 try? await store.removeListMember(id, from: listID)
             }
-            try? await store.remove(id)
+            try? await store.remove(id, options: .explicitUnprotected)
         }
         return nextID
     }
@@ -565,7 +615,7 @@ public enum HistoryPresentation {
         if let error = error as? HistoryError {
             switch error {
             case .protectedCapacity: return "剪贴板历史已达上限，且剩余内容受收藏、列表或正在同步的内容保护。可在「设置 → 通用 → 剪贴板历史」调大上限或设置保存时间。"
-            case .protectedEntry: return "当前内容受收藏、列表、剪贴板或正在读取的任务保护。请取消收藏、移出列表或复制其他内容后再试。"
+            case .protectedEntry: return "当前内容受收藏或自定义列表保护。请取消收藏、移出列表或确认后再删除。"
             case .missingBlob, .referenceOnly: return "内容尚未保存在本机。来源设备未连接或引用已过期，请在对端重新复制；引用仍保留。"
             case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"
             case .alreadyOpen: return "这份历史库正由另一个实例使用。退出另一个开发版实例后重试。"

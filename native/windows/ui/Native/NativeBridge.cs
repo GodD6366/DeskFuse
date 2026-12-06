@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -285,6 +286,19 @@ public sealed class NativeBridge : IDisposable
         InvokeWithUtf8(itemId, ptr => { dfw_delete_history_item(_handle, ptr); return 0; });
     }
 
+    public void DeleteHistoryItems(IEnumerable<string> itemIds, bool includeProtected)
+    {
+        if (_handle == IntPtr.Zero || itemIds is null) return;
+        var list = new List<string>();
+        foreach (var id in itemIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id)) list.Add(id);
+        }
+        if (list.Count == 0) return;
+        var json = JsonSerializer.Serialize(list);
+        InvokeWithUtf8(json, ptr => { dfw_delete_history_items(_handle, ptr, includeProtected ? 1 : 0); return 0; });
+    }
+
     public void ClearHistory()
     {
         if (_handle != IntPtr.Zero) dfw_clear_history(_handle);
@@ -301,6 +315,13 @@ public sealed class NativeBridge : IDisposable
         if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(name)) return;
         InvokeWithUtf8(name, pName =>
             InvokeWithUtf8(itemId ?? "", pItem => { dfw_create_list_with_item(_handle, pName, pItem); return 0; }));
+    }
+
+    public void RenameList(string listId, string name)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(listId) || string.IsNullOrWhiteSpace(name)) return;
+        InvokeWithUtf8(listId, pId =>
+            InvokeWithUtf8(name, pName => { dfw_rename_list(_handle, pId, pName); return 0; }));
     }
 
     public void DeleteList(string listId)
@@ -493,6 +514,9 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_delete_history_item(IntPtr handle, IntPtr itemId);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_delete_history_items(IntPtr handle, IntPtr itemIdsJsonUtf8, int includeProtected);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_clear_history(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -500,6 +524,9 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_create_list_with_item(IntPtr handle, IntPtr nameUtf8, IntPtr itemId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_rename_list(IntPtr handle, IntPtr listId, IntPtr nameUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_delete_list(IntPtr handle, IntPtr listId);

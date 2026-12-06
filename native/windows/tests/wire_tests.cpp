@@ -13,6 +13,7 @@
 #include "common/crypto.hpp"
 #include "common/json.hpp"
 #include "common/tls.hpp"
+#include "protocol/clipboard_collections.hpp"
 #include "protocol/lan_discovery.hpp"
 #include "protocol/mux.hpp"
 #include "protocol/network_membership.hpp"
@@ -1441,6 +1442,327 @@ static void testClipboardEchoGuardAndLoopBreaker() {
     }
 }
 
+static std::string lowerHex(std::span<const std::uint8_t> bytes) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (auto b : bytes) {
+        out.push_back(digits[b >> 4]);
+        out.push_back(digits[b & 15]);
+    }
+    return out;
+}
+
+static void testClipboardCollectionSyncWireAndDigestVector() {
+    std::string actorA(64, 'a');
+    std::string actorB(64, 'b');
+    std::string hash1(64, '1');
+    std::string hash2(64, '2');
+
+    SyncedClipboardList listBeta;
+    listBeta.id = "list-beta";
+    listBeta.name = "已删除";
+    listBeta.position = 1;
+    listBeta.createdAtMs = 1700000000000LL;
+    listBeta.updatedAtMs = 1700000002000LL;
+    listBeta.updatedBy = actorB;
+    listBeta.deleted = true;
+
+    SyncedClipboardList listAlpha;
+    listAlpha.id = "list-alpha";
+    listAlpha.name = "常用命令";
+    listAlpha.position = 0;
+    listAlpha.createdAtMs = 1700000000000LL;
+    listAlpha.updatedAtMs = 1700000001000LL;
+    listAlpha.updatedBy = actorA;
+    listAlpha.deleted = false;
+
+    SyncedClipboardEntry entry2;
+    entry2.contentHash = hash2;
+    entry2.favorite = false;
+    entry2.favoriteUpdatedAtMs = 1700000006000LL;
+    entry2.favoriteUpdatedBy = actorB;
+    entry2.deletedAtMs = 1700000007000LL;
+    entry2.deletedBy = actorB;
+    entry2.lastUsedMs = 1700000005000LL;
+
+    SyncedClipboardEntry entry1;
+    entry1.contentHash = hash1;
+    entry1.title = "构建脚本";
+    entry1.titleUpdatedAtMs = 1700000004000LL;
+    entry1.titleUpdatedBy = actorB;
+    entry1.favorite = true;
+    entry1.favoriteUpdatedAtMs = 1700000003000LL;
+    entry1.favoriteUpdatedBy = actorA;
+    entry1.lastUsedMs = 1700000003000LL;
+    entry1.sourceAppID = "com.apple.Terminal";
+    entry1.memberships.push_back(SyncedClipboardMembership{
+        .listID = "list-alpha",
+        .present = true,
+        .position = 0,
+        .updatedAtMs = 1700000005000LL,
+        .updatedBy = actorA,
+    });
+    const Bytes helloBytes = {'h', 'e', 'l', 'l', 'o'};
+    entry1.formats.push_back(SyncedClipboardFormat{
+        .type = "public.utf8-plain-text",
+        .byteCount = 5,
+        .sha256 = lowerHex(sha256(helloBytes)),
+    });
+    entry1.inlinePayloads["public.utf8-plain-text"] = base64Encode(helloBytes);
+
+    // Must match Swift ClipboardCollectionSyncCodec.digest byte-for-byte!
+    const auto digest = computeClipboardCollectionsDigest({listBeta, listAlpha}, {entry2, entry1});
+    CHECK(digest == "cd009f48dbc482596cb478f5e5afa2bae3864bc80c526730c8264483410f1126");
+
+    std::vector<ClipboardCollectionSyncMessage> messages;
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::summary;
+        m.digest = digest;
+        messages.push_back(m);
+    }
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::ack;
+        m.digest = digest;
+        messages.push_back(m);
+    }
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::request;
+        m.round = "round-01";
+        m.cursor = 0;
+        messages.push_back(m);
+    }
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::page;
+        m.round = "round-01";
+        m.cursor = 0;
+        m.nextCursor = 2;
+        m.digest = digest;
+        m.more = false;
+        m.lists = {listAlpha, listBeta};
+        m.entries = {entry1, entry2};
+        messages.push_back(m);
+    }
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::unavailable;
+        m.round = "round-01";
+        messages.push_back(m);
+    }
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::blobRequest;
+        m.contentHash = hash1;
+        m.type = "public.png";
+        m.offset = 65536;
+        messages.push_back(m);
+    }
+    {
+        const Bytes chunkBytes = {1, 2, 3, 4};
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::blobChunk;
+        m.contentHash = hash1;
+        m.type = "public.png";
+        m.offset = 0;
+        m.totalBytes = 4;
+        m.sha256 = lowerHex(sha256(chunkBytes));
+        m.data = chunkBytes;
+        m.finalChunk = true;
+        messages.push_back(m);
+    }
+    {
+        ClipboardCollectionSyncMessage m;
+        m.kind = ClipboardCollectionMessageKind::blobUnavailable;
+        m.contentHash = hash1;
+        m.type = "public.png";
+        messages.push_back(m);
+    }
+
+    Binding binding;
+    binding.session = randomUuid();
+    binding.generation = 7;
+    for (const auto& msg : messages) {
+        const auto encoded = encodeClipboardCollectionSyncMessage(msg);
+        const auto decoded = decodeClipboardCollectionSyncMessage(encoded);
+        CHECK(decoded == msg);
+
+        const auto controlBody = encodeControlClipboardCollections(binding, encoded);
+        const auto env = decodeControl(controlBody);
+        CHECK(env.tag == 17);
+        CHECK(env.binding.session == binding.session);
+        CHECK(env.binding.generation == binding.generation);
+        CHECK(decodeClipboardCollectionSyncMessage(env.payload) == msg);
+    }
+}
+
+static void testClipboardHistoryCollectionSyncBatchDeleteAndMigration() {
+    const auto base = std::filesystem::temp_directory_path() / ("dfw_col_sync_" + uuidString(randomUuid()));
+    const auto dirA = (base / "winA").string();
+    const auto dirB = (base / "winB").string();
+    std::filesystem::create_directories(base);
+
+    auto makeText = [](const std::string& s) {
+        return std::map<std::string, Bytes>{
+            {"public.utf8-plain-text", Bytes(s.begin(), s.end())},
+        };
+    };
+
+    // 1. Test schema v1 -> v2 content hash migration on load.
+    {
+        std::filesystem::create_directories(base / "migrate" / "history" / "blobs");
+        const Bytes payload = {'m', 'i', 'g', 'r', 'a', 't', 'e'};
+        {
+            std::ofstream out(base / "migrate" / "history" / "blobs" / "item1.txt",
+                              std::ios::binary);
+            out.write(reinterpret_cast<const char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size()));
+        }
+        Json::Object itemObj;
+        itemObj["id"] = Json("item1");
+        itemObj["kind"] = Json("text");
+        itemObj["title"] = Json("migrate");
+        itemObj["preview"] = Json("migrate");
+        itemObj["formatLabel"] = Json("纯文本");
+        itemObj["source"] = Json("本机");
+        itemObj["isRemote"] = Json(false);
+        itemObj["byteCount"] = Json(static_cast<std::int64_t>(payload.size()));
+        itemObj["createdAtMs"] = Json(static_cast<std::int64_t>(1700000000000LL));
+        itemObj["favorite"] = Json(true);
+        itemObj["contentHashHex"] = Json(std::string(64, '0'));  // legacy hash
+        itemObj["textBlobFile"] = Json("item1.txt");
+        itemObj["listIds"] = Json(Json::Array{});
+        Json::Object root;
+        root["schema"] = Json(1);
+        root["lists"] = Json(Json::Array{});
+        root["items"] = Json(Json::Array{Json(std::move(itemObj))});
+        {
+            std::ofstream out(base / "migrate" / "history" / "index.json", std::ios::binary);
+            const auto text = Json(std::move(root)).dump();
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        }
+        ClipboardHistoryStore migrated((base / "migrate").string());
+        migrated.setSyncActorId(std::string(64, 'c'));
+        migrated.load();
+        CHECK(migrated.items().size() == 1);
+        if (migrated.items().size() == 1) {
+            ClipboardOffer expectedOffer;
+            expectedOffer.representations.push_back(ClipboardRepresentation{
+                .type = "public.utf8-plain-text",
+                .byteCount = static_cast<std::uint32_t>(payload.size()),
+                .sha256 = sha256(payload),
+            });
+            CHECK(migrated.items()[0].contentHashHex == lowerHex(computeClipboardContentHash(expectedOffer)));
+        }
+    }
+
+    // 2. Test batch delete (unprotected vs protected) + renameList + offline LWW collection sync + large blob chunks.
+    {
+        ClipboardHistoryStore winA(dirA);
+        ClipboardHistoryStore winB(dirB);
+        winA.setSyncActorId(std::string(64, 'a'));
+        winB.setSyncActorId(std::string(64, 'b'));
+        winA.load();
+        winB.load();
+
+        const auto idRegular1 = winA.record(makeText("plain-1"), "本机", false, 1700000001000ULL);
+        const auto idRegular2 = winA.record(makeText("plain-2"), "本机", false, 1700000002000ULL);
+        const auto idFav = winA.record(makeText("favorite-note"), "本机", false, 1700000003000ULL);
+        CHECK(idRegular1 && idRegular2 && idFav);
+        CHECK(winA.toggleFavorite(*idFav, 1700000004000ULL));
+
+        // Batch delete without includeProtected deletes unprotected items only and preserves favorite.
+        CHECK(winA.deleteItems({*idRegular1, *idFav}, false, 1700000005000ULL) == 1);
+        CHECK(winA.items().size() == 2);  // idRegular2 + idFav
+
+        // Create list, rename it, and add a 150 KiB PNG blob (> 64 KiB inline threshold).
+        const auto listA = winA.createList("草稿列表", 1700000006000ULL);
+        CHECK(winA.renameList(listA, "设计图片", 1700000007000ULL));
+
+        Bytes bigPng(150 * 1024);
+        for (std::size_t i = 0; i < bigPng.size(); ++i) {
+            bigPng[i] = static_cast<std::uint8_t>((i * 29 + 11) & 0xFF);
+        }
+        const auto idBigImg = winA.record({{"public.png", bigPng}}, "本机", false, 1700000008000ULL);
+        CHECK(idBigImg.has_value());
+        CHECK(winA.toggleItemInList(*idBigImg, listA, 1700000009000ULL));
+
+        // Offline side B has its own list and favorite item.
+        const auto idWorkB = winB.record(makeText("work-item"), "本机", false, 1700000010000ULL);
+        CHECK(idWorkB.has_value());
+        const auto listB = winB.createListWithItem("工作", *idWorkB, 1700000011000ULL);
+        CHECK(!listB.empty());
+
+        // Exchange snapshots via paginated messages.
+        const auto snapA = winA.exportCollectionSyncSnapshot(true);
+        const auto snapB = winB.exportCollectionSyncSnapshot(true);
+        CHECK(snapA.entries.size() == 2);  // idRegular2 excluded!
+        CHECK(snapB.entries.size() == 1);
+
+        const auto pageA = ClipboardHistoryStore::buildCollectionSyncPage(snapA, "r1", 0);
+        const auto pageB = ClipboardHistoryStore::buildCollectionSyncPage(snapB, "r2", 0);
+        CHECK(!pageA.more && !pageB.more);
+
+        const auto outB = winB.mergeCollectionSync(pageA.lists, pageA.entries, "WinA", 1700000012000ULL);
+        const auto outA = winA.mergeCollectionSync(pageB.lists, pageB.entries, "WinB", 1700000012000ULL);
+        CHECK(outB.changed && outA.changed);
+        CHECK(winA.collectionSyncDigest() == winB.collectionSyncDigest());
+        CHECK(winB.items().size() == 3);  // work-item + favorite-note + bigImg (plain-2 excluded)
+        CHECK(winB.lists().size() == 2);
+        CHECK(outB.missingBlobs.size() == 1);
+        CHECK(outB.missingBlobs[0].type == "public.png");
+        CHECK(outB.missingBlobs[0].byteCount == static_cast<std::int64_t>(bigPng.size()));
+
+        // Chunked pull of the 150 KiB PNG blob from winA -> winB.
+        const auto& target = outB.missingBlobs[0];
+        Bytes assembled;
+        std::uint32_t offset = 0;
+        int chunks = 0;
+        while (true) {
+            auto chunk = winA.readCollectionBlobChunk(target.contentHash, target.type, offset);
+            CHECK(chunk.has_value());
+            if (!chunk) break;
+            append(assembled, chunk->data);
+            ++chunks;
+            if (chunk->finalChunk) break;
+            offset = static_cast<std::uint32_t>(assembled.size());
+        }
+        CHECK(chunks == 3);
+        CHECK(assembled == bigPng);
+
+        // Tampered blob must fail commit.
+        Bytes tampered = assembled;
+        tampered[0] ^= 0xFF;
+        CHECK(!winB.commitCollectionBlob(target.contentHash, target.type, target.sha256, tampered));
+        CHECK(winB.commitCollectionBlob(target.contentHash, target.type, target.sha256, assembled));
+        CHECK(winB.missingCollectionBlobs().empty());
+
+        // Verify winB can load the exact 150 KiB PNG from local store.
+        std::string syncedImgIdB;
+        for (const auto& item : winB.items()) {
+            if (item.contentHashHex == target.contentHash) syncedImgIdB = item.id;
+        }
+        CHECK(!syncedImgIdB.empty());
+        auto loaded = winB.loadFormats(syncedImgIdB);
+        CHECK(loaded.has_value() && loaded->contains("public.png") && (*loaded)["public.png"] == bigPng);
+
+        // Confirmed deletion of protected item + list deletion on winB syncs back to winA.
+        CHECK(winB.deleteItems({syncedImgIdB}, true, 1700000020000ULL) == 1);
+        CHECK(winB.deleteList(listA, 1700000021000ULL));
+        const auto snapB2 = winB.exportCollectionSyncSnapshot(true);
+        const auto outA2 = winA.mergeCollectionSync(snapB2.lists, snapB2.entries, "WinB", 1700000022000ULL);
+        CHECK(outA2.changed);
+        CHECK(winA.collectionSyncDigest() == winB.collectionSyncDigest());
+        CHECK(winA.lists().size() == 1 && winA.lists()[0].id == listB);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+}
+
 int main() {
     testSha();
     testBase64();
@@ -1463,6 +1785,8 @@ int main() {
     testClipboardHistoryCreateListWithItem();
     testCfHtmlStripAndWrapRoundTrip();
     testClipboardEchoGuardAndLoopBreaker();
+    testClipboardCollectionSyncWireAndDigestVector();
+    testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
     if (failures == 0) {
         std::printf("dfw tests: all passed\n");
         return 0;

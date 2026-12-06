@@ -51,6 +51,7 @@ public final class NativeMainNode {
     public var onUpdate: @MainActor (UpdateWireMessage) -> Void = { _ in }
     public var onRouteEndpoints: @MainActor (PeerRouteAdvertisement) -> Void = { _ in }
     public var onNetworkMembership: @MainActor (NetworkMembershipMessage) -> Void = { _ in }
+    public var onClipboardCollections: @MainActor (ClipboardCollectionSyncMessage) -> Void = { _ in }
     /// Independent bounded file streams on the authenticated main. A stream
     /// failure is delivered here and never closes Control/Input by itself.
     public var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void = { _ in }
@@ -116,6 +117,7 @@ public final class NativeMainNode {
     public var updatesAvailable: Bool { isActive && socket?.updatesAvailable == true }
     public var routeProbeAvailable: Bool { isActive && socket?.routeProbeAvailable == true }
     public var networkMembershipAvailable: Bool { isActive && socket?.networkMembershipAvailable == true }
+    public var clipboardCollectionsAvailable: Bool { isActive && socket?.clipboardCollectionsAvailable == true }
     public var updateVersionAvailable: Bool { isActive && socket?.updateVersionAvailable == true }
     public var updatePullAvailable: Bool { isActive && socket?.updatePullAvailable == true }
     public var updateSendChunkMaximum: Int { socket?.updateSendChunkMaximum ?? 0 }
@@ -160,7 +162,7 @@ public final class NativeMainNode {
     private var finalPongs = 0
     private var started = false
     private var closeObservers: [UUID: @MainActor (String) -> Void] = [:]
-    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), workflowRemote(WorkflowRemoteMessage), audio(AudioControlMessage), update(UpdateWireMessage), routeEndpoints(PeerRouteAdvertisement), networkMembership(NetworkMembershipMessage) }
+    private enum PendingDelivery { case probe(Data), clipboard(ClipboardWireMessage), inputLease(InputLeaseWireMessage), bulk(BulkControlMessage), transfer(TransferControlMessage), mouseProfile(MouseProfileWireMessage), workflow(WorkflowSyncMessage), workflowRemote(WorkflowRemoteMessage), audio(AudioControlMessage), update(UpdateWireMessage), routeEndpoints(PeerRouteAdvertisement), networkMembership(NetworkMembershipMessage), clipboardCollections(ClipboardCollectionSyncMessage) }
     private var pendingDeliveries: [PendingDelivery] = []
     private var pendingDeliveryBytes = 0
     /// A peer can open its first file stream immediately after Ready while
@@ -371,6 +373,12 @@ public final class NativeMainNode {
         guard isActive, let socket, admitted(), socket.networkMembershipAvailable else { throw ControlProtocolError.notReady }
         try socket.sendNetworkMembership(message)
     }
+    public func sendClipboardCollections(_ message: ClipboardCollectionSyncMessage, admitted: @MainActor () -> Bool = { true }) async throws {
+        guard isActive else { throw ControlProtocolError.notReady }
+        try await validateTrust()
+        guard isActive, let socket, admitted(), socket.clipboardCollectionsAvailable else { throw ControlProtocolError.notReady }
+        try socket.sendClipboardCollections(message)
+    }
     /// Audio Control is carried on the same authenticated Control stream. The
     /// caller still owns the local `AudioAuthorization` grant; sending a
     /// request does not enable media by itself.
@@ -525,6 +533,7 @@ public final class NativeMainNode {
                         case let .update(message): self.onUpdate(message)
                         case let .routeEndpoints(ad): self.onRouteEndpoints(ad)
                         case let .networkMembership(message): self.onNetworkMembership(message)
+                        case let .clipboardCollections(message): self.onClipboardCollections(message)
                         }
                     }
                     let streamEvents = self.pendingDataStreamEvents
@@ -615,6 +624,16 @@ public final class NativeMainNode {
             }
             guard self.isActive else { return }
             self.onNetworkMembership(message)
+        }
+        peer.onClipboardCollections = { [weak self] message in
+            guard let self, !self.isStopped else { return }
+            if self.snapshot.phase == .checkingTrust {
+                let bytes = (try? message.encoded().count) ?? 0
+                try? self.queue(.clipboardCollections(message), bytes: bytes)
+                return
+            }
+            guard self.isActive else { return }
+            self.onClipboardCollections(message)
         }
         peer.onDataStream = { [weak self] event in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }

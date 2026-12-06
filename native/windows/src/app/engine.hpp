@@ -149,8 +149,10 @@ struct EngineCommand {
         copyHistoryItem,
         toggleFavorite,
         deleteHistoryItem,
+        deleteHistoryItems,
         clearHistory,
         createList,
+        renameList,
         deleteList,
         toggleItemInList,
         enableLocalController,
@@ -190,6 +192,7 @@ struct EngineCommand {
     std::filesystem::path path;
     Uuid offerId{};
     std::string itemId;
+    std::vector<std::string> itemIds;
     std::string auxText;
 };
 
@@ -244,6 +247,47 @@ class Engine {
         std::string sourceName;
         bool applied = false;
     };
+    struct CollectionSyncOutboundRound {
+        std::string round;
+        ClipboardCollectionSnapshot snapshot;
+        std::int64_t nextCursor = 0;
+        std::uint64_t expiresMs = 0;
+    };
+    struct CollectionSyncInboundRound {
+        std::string round;
+        std::int64_t expectedCursor = 0;
+        std::optional<std::string> digest;
+        std::size_t count = 0;
+        std::uint64_t expiresMs = 0;
+    };
+    struct CollectionSyncActiveBlobFetch {
+        CollectionBlobTarget target;
+        Bytes buffer;
+        std::uint64_t expiresMs = 0;
+    };
+    struct CollectionSyncPeerState {
+        std::optional<CollectionSyncOutboundRound> outbound;
+        std::optional<CollectionSyncInboundRound> inbound;
+        std::set<std::string> abandonedRounds;
+        std::string lastSentDigest;
+        std::string peerAcknowledged;
+        std::uint64_t lastPollMs = 0;
+        std::deque<CollectionBlobTarget> pendingBlobs;
+        std::map<std::string, std::uint64_t> unavailableBlobs;
+        std::optional<CollectionSyncActiveBlobFetch> activeBlobFetch;
+
+        void reset() {
+            outbound.reset();
+            inbound.reset();
+            abandonedRounds.clear();
+            lastSentDigest.clear();
+            peerAcknowledged.clear();
+            lastPollMs = 0;
+            pendingBlobs.clear();
+            unavailableBlobs.clear();
+            activeBlobFetch.reset();
+        }
+    };
     struct MeshPeerSession {
         DeviceId peerId{};
         std::unique_ptr<Link> link;
@@ -270,6 +314,7 @@ class Engine {
         std::optional<OutgoingClip> outgoingClip;
         std::optional<IncomingClip> incomingClip;
         Bytes lastOfferedHash;
+        CollectionSyncPeerState collectionSync;
     };
     struct LeaseState {
         Uuid leaseId{};
@@ -366,6 +411,28 @@ class Engine {
                                 const std::map<Uuid, Bytes>& blobs, bool force);
     void receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessage& message);
     void startMeshClipboardDownload(MeshPeerSession& session, IncomingClip& job);
+    bool sendCollectionSyncOnLink(Link& link, const Binding& binding,
+                                  std::uint32_t peerReceiveMaximum,
+                                  const ClipboardCollectionSyncMessage& message);
+    void handleCollectionSyncMessage(Link& link, const Binding& binding,
+                                     std::uint32_t peerReceiveMaximum,
+                                     CollectionSyncPeerState& state, const DeviceId& peerId,
+                                     const std::string& peerName, const Bytes& payload,
+                                     std::uint64_t now);
+    void pollCollectionSyncPeer(Link& link, const Binding& binding,
+                                std::uint32_t peerReceiveMaximum,
+                                CollectionSyncPeerState& state, std::uint64_t now,
+                                bool force = false);
+    void pollAllCollectionSync(std::uint64_t now);
+    void triggerCollectionSyncNow(std::optional<DeviceId> excludePeer = std::nullopt);
+    void enqueueMissingCollectionBlobs(Link& link, const Binding& binding,
+                                       std::uint32_t peerReceiveMaximum,
+                                       CollectionSyncPeerState& state,
+                                       std::optional<std::vector<CollectionBlobTarget>> precomputed,
+                                       std::uint64_t now);
+    void pumpNextCollectionBlob(Link& link, const Binding& binding,
+                                std::uint32_t peerReceiveMaximum,
+                                CollectionSyncPeerState& state, std::uint64_t now);
     void broadcastNetworkMembership();
     void handleNetworkMembershipMessage(const DeviceId& sender, const std::string& senderName,
                                         const Bytes& payload);
@@ -503,6 +570,7 @@ class Engine {
     std::optional<OutgoingClip> outgoingClip_;
     std::optional<IncomingClip> incomingClip_;
     std::uint64_t clipboardPollAt_ = 0;
+    CollectionSyncPeerState primaryCollectionSync_;
 
     // Input target
     bool inputAllowed_ = false;

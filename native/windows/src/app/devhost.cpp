@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
     std::uint16_t connectPort = 0;
     bool allowInput = false;
     bool control = false;
+    bool seedCollection = false;
     int seconds = 60;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -31,6 +32,7 @@ int main(int argc, char** argv) {
         else if (arg == "--pair") pairTarget = next();
         else if (arg == "--allow-input") allowInput = true;
         else if (arg == "--control") control = true;
+        else if (arg == "--seed-collection") seedCollection = true;
         else if (arg == "--seconds") seconds = std::atoi(next().c_str());
         else if (arg == "--connect") {
             auto value = next();
@@ -39,6 +41,22 @@ int main(int argc, char** argv) {
                 connectHost = value.substr(0, colon);
                 connectPort = static_cast<std::uint16_t>(std::atoi(value.c_str() + colon + 1));
             }
+        }
+    }
+    if (seedCollection) {
+        ClipboardHistoryStore seed(directory);
+        seed.load();
+        const auto nowEpoch = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        auto toBytes = [](const std::string& s) { return Bytes(s.begin(), s.end()); };
+        seed.record({{"public.utf8-plain-text", toBytes("win-local-only")}}, "本机", false, nowEpoch - 3000);
+        if (auto favId = seed.record({{"public.utf8-plain-text", toBytes("win-fav-text")}}, "本机", false, nowEpoch - 2000)) {
+            seed.toggleFavorite(*favId, nowEpoch - 1900);
+        }
+        if (auto listItemId = seed.record({{"public.utf8-plain-text", toBytes("win-list-item")}}, "本机", false, nowEpoch - 1000)) {
+            seed.createListWithItem("Win列表", *listItemId, nowEpoch - 900);
         }
     }
     auto platform = makeDevPlatform(directory, clipboardPath);
@@ -115,18 +133,26 @@ int main(int argc, char** argv) {
     });
     inputThread.detach();
     if (control) {
+        EngineCommand enableCmd;
+        enableCmd.kind = EngineCommand::Kind::enableLocalController;
+        engine.post(enableCmd);
         std::this_thread::sleep_for(std::chrono::seconds(3));
         EngineCommand commandMessage;
         commandMessage.kind = EngineCommand::Kind::controlMac;
         engine.post(commandMessage);
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    std::uint64_t lastHistoryRev = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         auto snapshot = engine.snapshot();
         std::printf("STATE phase=%d connected=%d trusted=%d input=%d clip=%d status=%s\n",
                     static_cast<int>(snapshot.phase), snapshot.connected, snapshot.trusted,
                     snapshot.inputAllowed, snapshot.clipboardEnabled, snapshot.status.c_str());
+        if (seedCollection && snapshot.historyRevision != lastHistoryRev) {
+            lastHistoryRev = snapshot.historyRevision;
+            std::printf("HISTORY_JSON %s\n", engine.historyJson().c_str());
+        }
         std::fflush(stdout);
         if (snapshot.phase == EnginePhase::error) {
             // Keep running so the caller can inspect repeated failures.

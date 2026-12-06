@@ -35,6 +35,8 @@ struct ClipboardMasonryCard: View {
     let entry: HistoryEntry
     let selected: Bool
     let session: HistorySession?
+    var selectionMode: Bool = false
+    var checked: Bool = false
     var shortcutIndex: Int? = nil
     var showShortcut: Bool = false
     let onSelect: () -> Void
@@ -59,13 +61,14 @@ struct ClipboardMasonryCard: View {
 
     var body: some View {
         let cardShape = RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
+        let visuallySelected = selectionMode ? checked : selected
         VStack(alignment: .leading, spacing: 0) {
             if let customTitle {
                 HStack(spacing: DFSpace.xs) {
                     Text(customTitle)
                         .font(DFType.caption.weight(.semibold))
                         .lineLimit(1)
-                        .foregroundStyle(selected ? DFPalette.systemAccent : Color.primary)
+                        .foregroundStyle(visuallySelected ? DFPalette.systemAccent : Color.primary)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)
@@ -79,22 +82,32 @@ struct ClipboardMasonryCard: View {
                 footer
             }
             .padding(10)
+            .padding(.trailing, selectionMode ? 20 : 0)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(alignment: .bottomTrailing) { sourceAppWatermark }
-        .dfGlassBlock(cornerRadius: DFRadius.block, selected: selected, hovering: hovering)
-        .offset(y: hovering && !selected ? -1 : 0)
-        .animation(DFMotion.snappy, value: selected)
+        .dfGlassBlock(cornerRadius: DFRadius.block, selected: visuallySelected, hovering: hovering)
+        .offset(y: hovering && !visuallySelected ? -1 : 0)
+        .animation(DFMotion.snappy, value: visuallySelected)
         .contentShape(cardShape)
         .onTapGesture(perform: onSelect)
         .simultaneousGesture(TapGesture(count: 2).onEnded {
+            guard !selectionMode else { return }
             onPaste?()
         })
         .onHover { over in withMotion(DFMotion.snappy) { hovering = over } }
-        .overlay(alignment: .topTrailing) { hoverActions }
+        .overlay(alignment: .topTrailing) {
+            if selectionMode {
+                ClipboardSelectionIndicator(checked: checked)
+                    .padding(8)
+                    .allowsHitTesting(false)
+            } else {
+                hoverActions
+            }
+        }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(HistoryDisplay.title(entry))
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(visuallySelected ? .isSelected : [])
         .task(id: "\(entry.id.uuidString)-\(entry.availability)") {
             guard cardKind == .image, entry.availability == .local, let session else { return }
             if let cached = HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 480) {
@@ -302,5 +315,26 @@ private struct ClipboardHoverActionButton: View {
         .overlay { Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75) }
         .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 4, y: 1.5)
         .accessibilityLabel(help)
+    }
+}
+
+struct ClipboardSelectionIndicator: View {
+    let checked: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(checked ? DFPalette.systemAccent : DFPalette.glassBlockFill(scheme))
+            if checked {
+                DFIcon(.check, size: 11, lineWidth: 2.3)
+                    .foregroundStyle(Color.white)
+            } else {
+                Circle()
+                    .strokeBorder(DFPalette.line(scheme), lineWidth: 1.25)
+            }
+        }
+        .frame(width: 18, height: 18)
+        .accessibilityHidden(true)
     }
 }

@@ -217,6 +217,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var transferCleanup: Task<Void, Never>?
     private var clipboard: ClipboardConnection?
     private var clipboardBulk: ClipboardBulkTransport?
+    private var clipboardCollectionSync: ClipboardCollectionSyncConnection?
     private var clipboardCleanup: Task<Void, Never>?
     private var clipboardConfiguration = 0
     private var clipboardSyncBaseline: Int?
@@ -418,6 +419,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
             if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles]) }
+            if exchange != nil { capabilities.insert(.clipboardCollections) }
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)
             capabilities.insert([.updates, .updateVersion, .updatePull])
@@ -485,6 +487,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                         do {
                             try self.attachInput(to: opened)
                             try self.attachWorkflowSync(to: opened)
+                            self.syncClipboardCollectionAttachment()
                             self.attachRemoteWorkflows(to: opened)
                             self.attachAudio(to: opened)
                             self.attachUpdates(to: opened)
@@ -1344,7 +1347,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         syncEpoch += 1; automaticClipboardSync = false
         automaticIncoming = nil
         if !receiving { receiveClipboard = false }
-        defer { stateChanged(); Task { await updateClipboardFileAvailability() } }
+        defer {
+            stateChanged()
+            syncClipboardCollectionAttachment()
+            Task { await updateClipboardFileAvailability() }
+        }
         do {
             try await bridge.setReceiveAllowed(receiving)
             guard clipboard === bridge, clipboardConfiguration == configuration else { return }
@@ -1739,6 +1746,41 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         case .expired: "对端保留期已到，请让对端重新发送。"
         case .unavailable: "对端内容不可用、格式不受支持或下载超时。请让对端重新发送。"
         case .failed: "对端保存失败。请检查对端的剪贴板历史占用和磁盘空间，再重新发送。"
+        }
+    }
+
+    func notifyClipboardCollectionsChanged() {
+        clipboardCollectionSync?.triggerSync()
+    }
+
+    private func syncClipboardCollectionAttachment() {
+        let allowed = mainActive
+            && runtime?.preferences.allowsClipboardSync(for: id) == true
+            && main?.clipboardCollectionsAvailable == true
+        guard allowed, let opened = main, let session = runtime?.session else {
+            clipboardCollectionSync?.close()
+            clipboardCollectionSync = nil
+            return
+        }
+        guard clipboardCollectionSync == nil else { return }
+        do {
+            let connection = try ClipboardCollectionSyncConnection(
+                main: opened,
+                peerDeviceID: id,
+                session: session
+            )
+            connection.onLibraryUpdated = { [weak self] in
+                self?.runtime?.historyChanged()
+            }
+            connection.onChanged = { [weak self, weak connection] state in
+                guard let self, self.clipboardCollectionSync === connection else { return }
+                if case let .failed(reason) = state {
+                    self.coordinator?.recordDiagnostic("clipboard-collections: \(reason)")
+                }
+            }
+            clipboardCollectionSync = connection
+        } catch {
+            coordinator?.recordDiagnostic("clipboard-collections-attach: \(error)")
         }
     }
 
@@ -2418,6 +2460,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         stopUpdateConnection()
         stopAudioConnection()
         workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
+        clipboardCollectionSync?.close(); clipboardCollectionSync = nil
         stopRemoteWorkflows()
         mouseForeground?.close(); mouseForeground = nil
         coordinator?.detachMouseProfiles(self)

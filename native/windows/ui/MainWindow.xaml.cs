@@ -1470,15 +1470,37 @@ public sealed partial class MainWindow : Window, IAppShell
                         e.Handled = true;
                     }
                     return;
+                case VirtualKey.A:
+                    if (_currentPage == NavPage.Clipboard &&
+                        FocusManager.GetFocusedElement(RootGrid.XamlRoot) is not TextBox &&
+                        _pages[NavPage.Clipboard] is ClipboardPage cpAll)
+                    {
+                        cpAll.SelectAllVisible();
+                        e.Handled = true;
+                    }
+                    return;
             }
         }
 
-        if (e.Key == VirtualKey.Space && _currentPage == NavPage.Clipboard &&
-            FocusManager.GetFocusedElement(RootGrid.XamlRoot) is not TextBox)
+        if (_currentPage == NavPage.Clipboard &&
+            FocusManager.GetFocusedElement(RootGrid.XamlRoot) is not TextBox &&
+            _pages[NavPage.Clipboard] is ClipboardPage clipboardPage)
         {
-            if (_pages[NavPage.Clipboard] is ClipboardPage cp && cp.SelectedItem is not null)
+            if (e.Key == VirtualKey.Escape && clipboardPage.IsSelectionMode)
             {
-                OpenQuickPreview(cp.SelectedItem);
+                clipboardPage.ExitSelectionMode();
+                e.Handled = true;
+                return;
+            }
+            if (e.Key is VirtualKey.Delete or VirtualKey.Back)
+            {
+                clipboardPage.HandleDeleteShortcut();
+                e.Handled = true;
+                return;
+            }
+            if (e.Key == VirtualKey.Space && clipboardPage.SelectedItem is not null)
+            {
+                OpenQuickPreview(clipboardPage.SelectedItem);
                 e.Handled = true;
             }
         }

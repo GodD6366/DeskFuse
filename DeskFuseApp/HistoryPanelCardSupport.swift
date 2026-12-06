@@ -205,7 +205,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 add("新建列表…", to: child, image: "plus", action: value.onCreateList)
             }
             menu.addItem(.separator())
-            add("删除", to: menu, image: "delete.left", action: value.onDelete)
+            add(entry.isCollectionProtected ? "删除…" : "删除", to: menu, image: "delete.left", action: value.onDelete)
             menu.addItem(.separator())
 
             if value.showsPreview {

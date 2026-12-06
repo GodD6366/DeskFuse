@@ -45,7 +45,7 @@ let package = Package(
         .executableTarget(name: "DeskFuseOCRWorker", dependencies: ["DeskFuseCore", "DeskFuseOCR"], path: "DeskFuseOCRWorker"),
         .executableTarget(name: "DeskFuseClipboardWorker", dependencies: ["DeskFuseCore"], path: "DeskFuseClipboardWorker"),
         .executableTarget(name: "DeskFuseApp", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "DeskFuseApp", resources: [.copy("Resources")]),
-        .executableTarget(name: "WindowsInteropHarness", dependencies: ["DeskFuseCore"], path: "Tests/WindowsInteropHarness"),
+        .executableTarget(name: "WindowsInteropHarness", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "Tests/WindowsInteropHarness"),
         .executableTarget(name: "RemoteDesktopPoC", dependencies: ["DeskFuseCore", "DeskFuseAppSupport"], path: "Tests/RemoteDesktopPoC"),
         .executableTarget(name: "DeskFuseMigrationTool", dependencies: ["DeskFuseCore"], path: "DeskFuseMigrationTool"),
         .executableTarget(name: "DeskFuseHIDRecoveryHelper", dependencies: ["DeskFuseCore"], path: "DeskFuseHIDRecoveryHelper"),

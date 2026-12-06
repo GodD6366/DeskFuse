@@ -25,6 +25,7 @@ public struct ControlEffects: Sendable {
     public var update: UpdateWireMessage?
     public var routeEndpoints: PeerRouteAdvertisement?
     public var networkMembership: NetworkMembershipMessage?
+    public var clipboardCollections: ClipboardCollectionSyncMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -175,6 +176,11 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.networkMembership) else { throw ControlProtocolError.unsupportedCapability }
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(networkMembership: message)
+            case let .clipboardCollections(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains(.clipboardCollections) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(clipboardCollections: message)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -264,6 +270,12 @@ public struct ControlSession: Sendable {
         guard negotiated.contains(.networkMembership) else { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .networkMembership(binding, message)
+    }
+    public func clipboardCollections(_ message: ClipboardCollectionSyncMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.clipboardCollections) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .clipboardCollections(binding, message)
     }
     private func requireUpdateCapability(for message: UpdateWireMessage) throws {
         guard negotiated.contains(.updates) else { throw ControlProtocolError.unsupportedCapability }

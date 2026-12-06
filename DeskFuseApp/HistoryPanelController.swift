@@ -607,6 +607,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     // MARK: - Keyboard Contract (与 v1 MenuBarClipboardView.handleKey 完全对齐)
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
+        if window?.attachedSheet != nil || model.pendingDeleteEntry != nil { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let fieldEditor = window?.firstResponder as? NSTextView
         if fieldEditor?.hasMarkedText() == true { return false }

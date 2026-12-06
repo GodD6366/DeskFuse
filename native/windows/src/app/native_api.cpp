@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "app/engine.hpp"
 #include "app/remote_view.hpp"
@@ -684,6 +685,31 @@ DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id) {
     });
 }
 
+DFW_API void dfw_delete_history_items(DfwHandle* handle, const char* item_ids_json_utf8,
+                                      int include_protected) {
+    if (!handle || !handle->engine || !item_ids_json_utf8) return;
+    std::vector<std::string> ids;
+    try {
+        const auto parsed = Json::parse(item_ids_json_utf8);
+        if (parsed && parsed->isArray()) {
+            ids.reserve(parsed->asArray().size());
+            for (const auto& entry : parsed->asArray()) {
+                if (entry.isString() && !entry.asString().empty()) {
+                    ids.push_back(entry.asString());
+                }
+            }
+        }
+    } catch (...) {
+        return;
+    }
+    if (ids.empty()) return;
+    EngineCommand cmd;
+    cmd.kind = EngineCommand::Kind::deleteHistoryItems;
+    cmd.itemIds = std::move(ids);
+    cmd.enabled = include_protected != 0;
+    handle->engine->post(std::move(cmd));
+}
+
 DFW_API void dfw_clear_history(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::clearHistory});
@@ -702,6 +728,15 @@ DFW_API void dfw_create_list_with_item(DfwHandle* handle, const char* name_utf8,
     handle->engine->post(EngineCommand{
         .kind = EngineCommand::Kind::createListWithItem,
         .itemId = item_id ? std::string(item_id) : std::string(),
+        .auxText = name_utf8,
+    });
+}
+
+DFW_API void dfw_rename_list(DfwHandle* handle, const char* list_id, const char* name_utf8) {
+    if (!handle || !handle->engine || !list_id || !name_utf8) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::renameList,
+        .itemId = list_id,
         .auxText = name_utf8,
     });
 }

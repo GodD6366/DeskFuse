@@ -34,6 +34,7 @@ final class HistoryPanelModel: ObservableObject {
     @Published var pasteTargetName: String?
     @Published var editingTitleEntry: HistoryEntry?
     @Published var creatingListEntry: HistoryEntry?
+    @Published var pendingDeleteEntry: HistoryEntry?
     @Published private(set) var previewingID: UUID?
     @Published private(set) var appearance: NativeAppearanceMode
 
@@ -130,6 +131,7 @@ final class HistoryPanelModel: ObservableObject {
         copying = false
         editingTitleEntry = nil
         creatingListEntry = nil
+        pendingDeleteEntry = nil
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
@@ -524,6 +526,19 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        if let entry = rows.first(where: { $0.id == id }), entry.isCollectionProtected {
+            pendingDeleteEntry = entry
+            return
+        }
+        performDelete(id, includeProtected: false)
+    }
+
+    func confirmDelete(_ entry: HistoryEntry) {
+        pendingDeleteEntry = nil
+        performDelete(entry.id, includeProtected: true)
+    }
+
+    private func performDelete(_ id: UUID, includeProtected: Bool) {
         guard let session = runtime.session else { return }
         let currentIndex = rows.firstIndex { $0.id == id }
         let wasSelected = selection == id
@@ -536,13 +551,21 @@ final class HistoryPanelModel: ObservableObject {
         if previewingID == id {
             dismissBubblePreview()
         }
+        let options: HistoryRemovalOptions = includeProtected ? .explicitForce : .explicitUnprotected
         Task { [weak self] in
             do {
-                try await session.remove(id)
+                try await session.remove(id, options: options)
                 if wasSelected {
                     self?.selection = fallbackID
                 }
-                self?.runtime.historyChanged()
+                self?.runtime.handleHistoryRemoved([id])
+            } catch HistoryError.protectedEntry where !includeProtected {
+                self?.reload(immediate: true)
+                if let entry = self?.rows.first(where: { $0.id == id }) {
+                    self?.pendingDeleteEntry = entry
+                } else {
+                    self?.showStatus(HistoryPresentation.recovery(HistoryError.protectedEntry), error: true)
+                }
             } catch {
                 self?.showStatus(HistoryPresentation.recovery(error), error: true)
             }
@@ -753,6 +776,7 @@ final class HistoryPanelModel: ObservableObject {
         HistoryPanelQuickPreviewController.shared.close()
         editingTitleEntry = nil
         creatingListEntry = nil
+        pendingDeleteEntry = nil
         loading = false
         commandHeld = false
         copying = false
@@ -842,6 +866,25 @@ struct HistoryPanelView: View {
                 model.createList(named: name, adding: item.entry)
             }
         }
+        .confirmationDialog(
+            "删除这条受保护的历史记录？",
+            isPresented: Binding(
+                get: { model.pendingDeleteEntry != nil },
+                set: { if !$0 { model.pendingDeleteEntry = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let entry = model.pendingDeleteEntry {
+                Button("删除记录", role: .destructive) {
+                    model.confirmDelete(entry)
+                }
+            }
+            Button("取消", role: .cancel) {
+                model.pendingDeleteEntry = nil
+            }
+        } message: {
+            Text(panelDeleteMessage)
+        }
         .onChange(of: model.focusToken) { _, _ in
             searchFocused = true
         }
@@ -853,6 +896,23 @@ struct HistoryPanelView: View {
     private struct TitleSheetItem: Identifiable {
         let entry: HistoryEntry
         var id: UUID { entry.id }
+    }
+
+    private var panelDeleteMessage: String {
+        guard let entry = model.pendingDeleteEntry else { return "删除后无法恢复。" }
+        let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
+        switch (entry.favorite, !entry.listIDs.isEmpty) {
+        case (true, true):
+            let listsText = listNames.isEmpty ? "自定义列表" : "列表「\(listNames.joined(separator: "、"))」"
+            return "这条记录已收藏且属于\(listsText)。删除后将同时取消收藏并移出列表，且无法恢复。"
+        case (true, false):
+            return "这条记录已收藏。删除后将同时取消收藏，且无法恢复。"
+        case (false, true):
+            let listsText = listNames.isEmpty ? "自定义列表" : "列表「\(listNames.joined(separator: "、"))」"
+            return "这条记录属于\(listsText)。删除后将同时从列表中移除，且无法恢复。"
+        case (false, false):
+            return "删除后无法恢复。"
+        }
     }
 
     // MARK: - 竖版浮窗（柔雾瓷块：微液态玻璃外框 + 纯白大圆角块 + 两列瀑布流/单列列表）
