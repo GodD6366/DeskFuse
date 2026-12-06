@@ -1,10 +1,13 @@
 import importlib.util
+import json
+import os
 from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "interop/build-native-dev-app.py"
@@ -152,6 +155,219 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
         )
         self.assertIn("--auto", result.stdout)
         self.assertIn("--no-install", result.stdout)
+
+
+def _git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
+        env.pop(key, None)
+    return env
+
+
+def _init_temp_git_repo(repo_dir: Path) -> str:
+    env = _git_env()
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_dir, check=True, env=env)
+    (repo_dir / "README.md").write_text("deskfuse macos test\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True, env=env)
+    subprocess.run(
+        [
+            "git",
+            "-c", "user.name=DeskFuse Test",
+            "-c", "user.email=test@deskfuse.local",
+            "-c", "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m", "initial commit",
+        ],
+        cwd=repo_dir,
+        check=True,
+        env=env,
+    )
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_dir,
+        text=True,
+        env=env,
+    ).strip().lower()
+
+
+class BuildNativeDevAppReleaseMetadataTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_module()
+
+    def test_prepare_lan_release_descriptor_respects_installed_app_floor_in_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / "repo"
+            fake_root.mkdir()
+            (fake_root / "release.json").write_text(
+                json.dumps({"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}),
+                encoding="utf-8",
+            )
+            (fake_root / "dist/0.11.0-build558").mkdir(parents=True)
+
+            ledger_dir = tmp_path / "DeskFuse-release"
+            ledger_dir.mkdir()
+            (ledger_dir / "native-lan-build-number").write_text("557\n", encoding="utf-8")
+            (ledger_dir / "build-ledger").write_text("556\n558\n", encoding="utf-8")
+
+            installed_app = tmp_path / "DeskFuse.app"
+            (installed_app / "Contents/Resources").mkdir(parents=True)
+            (installed_app / "Contents/Resources/release.json").write_text(
+                json.dumps({"version": "0.11.0", "build_number": 569, "release_id": str(uuid.uuid4())}),
+                encoding="utf-8",
+            )
+            meta_tmp = tmp_path / "meta"
+            meta_tmp.mkdir()
+
+            with mock.patch.object(self.mod, "ROOT", fake_root), \
+                 mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
+                 mock.patch.object(self.mod, "ledger_root", return_value=ledger_dir), \
+                 mock.patch.object(self.mod, "resolve_source_commit", return_value="c" * 40):
+                first = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
+                second = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
+
+            self.assertEqual(first["build_number"], 570)
+            self.assertEqual(first["commit"], "c" * 40)
+            self.assertEqual(second["build_number"], 571)
+            self.assertEqual((ledger_dir / "native-lan-build-number").read_text(encoding="utf-8").strip(), "571")
+
+    def test_prepare_lan_release_descriptor_guards_prepare_script_against_installed_app_floor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / "repo"
+            (fake_root / "scripts").mkdir(parents=True)
+            (fake_root / "release.json").write_text(
+                json.dumps({"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}),
+                encoding="utf-8",
+            )
+            prepare_script = fake_root / "scripts/prepare-release.sh"
+            prepare_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            prepare_script.chmod(0o755)
+
+            ledger_dir = tmp_path / "DeskFuse-release"
+            installed_app = tmp_path / "DeskFuse.app"
+            (installed_app / "Contents/Resources").mkdir(parents=True)
+            (installed_app / "Contents/Resources/release.json").write_text(
+                json.dumps({"version": "0.11.0", "build_number": 569, "release_id": str(uuid.uuid4())}),
+                encoding="utf-8",
+            )
+
+            def write_script_descriptor(build_num: int):
+                def _runner(cmd, **kwargs):
+                    out_path = Path(cmd[cmd.index("--descriptor") + 1])
+                    out_path.write_text(
+                        json.dumps({"version": "0.11.0", "build_number": build_num, "release_id": str(uuid.uuid4())}),
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return _runner
+
+            meta_tmp = tmp_path / "meta"
+            meta_tmp.mkdir()
+            with mock.patch.object(self.mod, "ROOT", fake_root), \
+                 mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
+                 mock.patch.object(self.mod, "ledger_root", return_value=ledger_dir), \
+                 mock.patch.object(self.mod, "resolve_source_commit", return_value="d" * 40):
+                # Script lags behind installed 569 -> bumped to 570
+                with mock.patch.object(subprocess, "run", side_effect=write_script_descriptor(560)):
+                    bumped = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
+                self.assertEqual(bumped["build_number"], 570)
+                self.assertEqual(bumped["commit"], "d" * 40)
+
+                # Script exceeds installed 569 -> preserved and stamped with commit
+                with mock.patch.object(subprocess, "run", side_effect=write_script_descriptor(575)):
+                    accepted = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
+                self.assertEqual(accepted["build_number"], 575)
+                self.assertEqual(accepted["commit"], "d" * 40)
+
+    def test_source_commit_clean_and_dirty_in_isolated_git_repo_and_written_to_release_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "git-repo"
+            repo.mkdir()
+            _init_temp_git_repo(repo)
+            (repo / "release.json").write_text(
+                json.dumps({"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}),
+                encoding="utf-8",
+            )
+            env = _git_env()
+            subprocess.run(["git", "add", "release.json"], cwd=repo, check=True, env=env)
+            subprocess.run(
+                [
+                    "git",
+                    "-c", "user.name=DeskFuse Test",
+                    "-c", "user.email=test@deskfuse.local",
+                    "-c", "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m", "add release descriptor",
+                ],
+                cwd=repo,
+                check=True,
+                env=env,
+            )
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, env=env).strip().lower()
+
+            ledger_dir = tmp_path / "DeskFuse-release"
+            installed_app = tmp_path / "NoInstalled.app"
+            meta_tmp = tmp_path / "meta"
+            meta_tmp.mkdir()
+            clean_res = tmp_path / "clean-resources"
+            clean_res.mkdir()
+            dirty_res = tmp_path / "dirty-resources"
+            dirty_res.mkdir()
+
+            with mock.patch.object(self.mod, "ROOT", repo), \
+                 mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
+                 mock.patch.object(self.mod, "ledger_root", return_value=ledger_dir):
+                self.assertEqual(self.mod.resolve_source_commit(repo), sha)
+                lan_desc = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
+                self.assertEqual(lan_desc["commit"], sha)
+
+                self.mod.write_release_metadata(clean_res, lan_desc, "lan")
+                written_clean = json.loads((clean_res / "release.json").read_text(encoding="utf-8"))
+                self.assertEqual(written_clean["commit"], sha)
+                self.assertEqual(written_clean["build_number"], 557)
+                self.assertEqual((clean_res / "update-channel").read_text(encoding="utf-8"), "lan\n")
+
+                # Dirty worktree appends -dirty
+                (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+                self.assertEqual(self.mod.resolve_source_commit(repo), f"{sha}-dirty")
+                dev_desc = self.mod.workspace_release_descriptor()
+                self.assertEqual(dev_desc["commit"], f"{sha}-dirty")
+
+                # Bare descriptor (e.g. --release-descriptor) also receives commit when written
+                bare = {"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}
+                self.mod.write_release_metadata(dirty_res, bare, "development")
+                written_dirty = json.loads((dirty_res / "release.json").read_text(encoding="utf-8"))
+                self.assertEqual(written_dirty["commit"], f"{sha}-dirty")
+                self.assertEqual((dirty_res / "update-channel").read_text(encoding="utf-8"), "development\n")
+
+    def test_source_commit_fallback_outside_git_repo_or_git_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            non_git = Path(tmp) / "plain"
+            non_git.mkdir()
+            res_dir = Path(tmp) / "resources"
+            res_dir.mkdir()
+
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve())}, clear=False):
+                self.assertIsNone(self.mod.resolve_source_commit(non_git))
+                bare = {"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}
+                written = self.mod.write_release_metadata(res_dir, bare, "development", repo_root=non_git)
+
+            self.assertNotIn("commit", written)
+            payload = json.loads((res_dir / "release.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(payload.keys()), {"version", "build_number", "release_id"})
+
+            with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError("git missing")):
+                self.assertIsNone(self.mod.resolve_source_commit(non_git))
+
+    def test_verify_dmg_allows_optional_commit_field_in_bundled_release_json(self):
+        verify_script = (ROOT / "scripts/verify-dmg.sh").read_text(encoding="utf-8")
+        self.assertIn('allowed_fields = required_fields | {"commit"}', verify_script)
+        self.assertIn('r"[0-9a-f]{40,64}(?:-dirty)?"', verify_script)
 
 
 if __name__ == "__main__":
