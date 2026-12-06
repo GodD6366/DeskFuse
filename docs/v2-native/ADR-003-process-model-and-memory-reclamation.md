@@ -33,13 +33,13 @@
 
 ## 验收
 
-UI 高负载、窗口反复创建销毁、OCR 后回落、队列溢出、输入线程异常、App/Agent 强杀、HAL 重启、锁屏与会话切换均需覆盖。基础正确性先达标，再根据 [开发计划](DEVELOPMENT_PLAN.md) 冻结有环境条件的性能门禁。
+UI 高负载、窗口反复创建销毁、OCR 后回落、队列溢出、输入线程异常、App/Agent 强杀、HAL 重启、锁屏与会话切换均需覆盖。基础正确性先达标，再结合实测冻结有环境条件的性能门禁。
 
 ## Phase 0A 首次原生 App 基线（2026-11-22）
 
 已有真实 AppKit/SwiftUI+SQLite+同进程双 loopback mTLS Control 端点。20 次关窗后的 NSWindow/Controller/Model 弱引用均释放，首次及 5 张批量 Vision OCR 各测至 5min。关窗空闲 30s RSS 为122.8MiB；首次 OCR 后5min RSS为29.6MiB，而 physical footprint仍222.7MiB，批量后5min footprint约220.2MiB。候选空闲预算未通过，不能把系统压缩后的 RSS 当总内存已归还。
 
-原始口径与曲线见 [OCR/资源证据](evidence/2026-11-22-local-ocr-resources/README.md)。这是本机单次进程基线，不含系统服务成本、不含输入/HAL/文件负载，尚未改变默认进程图。下一步按本 ADR 第2节评估按需 OCR helper，明确受控 IPC、私有数据/身份边界、退出/取消/失败回收和主进程+helper总预算，再决定是否采用；窗口/框架冷启本身超预算也要单独分析。
+早期 Phase 0A 原始采样与曲线归档于 Git 历史。这是本机单次进程基线，不含系统服务成本、不含输入/HAL/文件负载，尚未改变默认进程图。下一步按本 ADR 第2节评估按需 OCR helper，明确受控 IPC、私有数据/身份边界、退出/取消/失败回收和主进程+helper总预算，再决定是否采用；窗口/框架冷启本身超预算也要单独分析。
 
 ## 按需 OCR helper 评估边界
 
@@ -59,4 +59,4 @@ worker 不接收文件路径、网络地址、Keychain 身份、历史数据库�
 
 继续复用原测量环境：同进程网络/SQLite、窗口开关、首次与批量OCR后30s/5min，同时记录每个worker退出前RSS/footprint及reap状态。worker退出前快照不是峰值；主进程与worker的跨时刻样本不能相加冒充同时总量，也不能隐去系统服务成本。只有与原基线对照后再决定采用；30MiB候选值仍不放宽。
 
-本批对照已执行完毕，见 [按需OCR证据](evidence/2026-11-22-ocr-helper/README.md)。122项测试通过、6个worker全部reap；首次OCR后5min主Appfootprint由前批222.7MiB变为51.4MiB，批量后5min为56.2MiB。worker退出前footprint约241.6–241.9MiB，识别活跃成本依然存在，且启动使本次5张批量耗时由390ms变为1337ms。保留按需helper方向以回收主App模型留存，仍属于Phase0A的开发实现；空闲30s RSS123.9MiB未通过候选值，活跃峰值/同时总量/系统服务/CPU能耗与生产签名沙箱均未验收。
+本批对照已执行完毕（原始采样归档于 Git 历史）。122项测试通过、6个worker全部reap；首次OCR后5min主Appfootprint由前批222.7MiB变为51.4MiB，批量后5min为56.2MiB。worker退出前footprint约241.6–241.9MiB，识别活跃成本依然存在，且启动使本次5张批量耗时由390ms变为1337ms。保留按需helper方向以回收主App模型留存，仍属于Phase0A的开发实现；空闲30s RSS123.9MiB未通过候选值，活跃峰值/同时总量/系统服务/CPU能耗与生产签名沙箱均未验收。
