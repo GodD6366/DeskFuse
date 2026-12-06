@@ -307,12 +307,28 @@ public struct InputWireEnvelope: Equatable, Sendable {
 }
 
 private struct InputWriter {
-    var bytes = Data()
+    var bytes: Data = {
+        var d = Data()
+        d.reserveCapacity(96)
+        return d
+    }()
     mutating func byte(_ value: UInt8) { bytes.append(value) }
-    mutating func u16(_ value: UInt16) { byte(UInt8(truncatingIfNeeded: value)); byte(UInt8(truncatingIfNeeded: value >> 8)) }
-    mutating func u32(_ value: UInt32) { bytes.append(contentsOf: (0..<4).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }) }
-    mutating func u64(_ value: UInt64) { bytes.append(contentsOf: (0..<8).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }) }
-    mutating func uuid(_ value: UUID) { var raw = value.uuid; bytes.append(withUnsafeBytes(of: &raw) { Data($0) }) }
+    mutating func u16(_ value: UInt16) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+    }
+    mutating func u32(_ value: UInt32) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+    }
+    mutating func u64(_ value: UInt64) {
+        var le = value.littleEndian
+        withUnsafeBytes(of: &le) { bytes.append(contentsOf: $0) }
+    }
+    mutating func uuid(_ value: UUID) {
+        var raw = value.uuid
+        withUnsafeBytes(of: &raw) { bytes.append(contentsOf: $0) }
+    }
     mutating func sequence(_ value: UInt64) throws { guard value > 0, value < .max else { throw InputWireError.invalidPayload }; u64(value) }
     mutating func ttl(_ value: UInt64) throws { guard (1...InputReceiver.maximumLeaseTTL).contains(value) else { throw InputWireError.invalidPayload }; u64(value) }
     mutating func target(_ display: String, topology: UInt64, ttl: UInt64) throws {
@@ -360,19 +376,61 @@ private struct InputWriter {
 }
 private struct InputReader {
     private let bytes: Data
-    private var offset = 0
-    init(_ bytes: Data) { self.bytes = Data(bytes) }
-    mutating func data(_ count: Int) throws -> Data {
-        guard count >= 0, count <= bytes.count - offset else { throw InputWireError.malformed }
-        defer { offset += count }; return bytes.subdata(in: offset..<(offset + count))
+    private var offset: Int
+    init(_ bytes: Data) {
+        self.bytes = bytes
+        self.offset = bytes.startIndex
     }
-    mutating func byte() throws -> UInt8 { try data(1)[0] }
-    mutating func u16() throws -> UInt16 { let bytes = try data(2); return UInt16(bytes[0]) | UInt16(bytes[1]) << 8 }
-    mutating func u32() throws -> UInt32 { let bytes = try data(4); return (0..<4).reduce(0) { $0 | UInt32(bytes[$1]) << ($1 * 8) } }
-    mutating func u64() throws -> UInt64 { let bytes = try data(8); return (0..<8).reduce(0) { $0 | UInt64(bytes[$1]) << ($1 * 8) } }
+    mutating func data(_ count: Int) throws -> Data {
+        guard count >= 0, count <= bytes.endIndex - offset else { throw InputWireError.malformed }
+        let slice = bytes[offset..<(offset + count)]
+        offset += count
+        return Data(slice)
+    }
+    mutating func byte() throws -> UInt8 {
+        guard offset < bytes.endIndex else { throw InputWireError.malformed }
+        let value = bytes[offset]
+        offset += 1
+        return value
+    }
+    mutating func u16() throws -> UInt16 {
+        guard bytes.endIndex - offset >= 2 else { throw InputWireError.malformed }
+        let value = UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        offset += 2
+        return value
+    }
+    mutating func u32() throws -> UInt32 {
+        guard bytes.endIndex - offset >= 4 else { throw InputWireError.malformed }
+        let value = UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+        offset += 4
+        return value
+    }
+    mutating func u64() throws -> UInt64 {
+        guard bytes.endIndex - offset >= 8 else { throw InputWireError.malformed }
+        let lo = UInt64(bytes[offset])
+            | (UInt64(bytes[offset + 1]) << 8)
+            | (UInt64(bytes[offset + 2]) << 16)
+            | (UInt64(bytes[offset + 3]) << 24)
+        let hi = UInt64(bytes[offset + 4])
+            | (UInt64(bytes[offset + 5]) << 8)
+            | (UInt64(bytes[offset + 6]) << 16)
+            | (UInt64(bytes[offset + 7]) << 24)
+        offset += 8
+        return lo | (hi << 32)
+    }
     mutating func uuid() throws -> UUID {
-        let b = try data(16)
-        return UUID(uuid: (b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]))
+        guard bytes.endIndex - offset >= 16 else { throw InputWireError.malformed }
+        let i = offset
+        offset += 16
+        return UUID(uuid: (
+            bytes[i], bytes[i+1], bytes[i+2], bytes[i+3],
+            bytes[i+4], bytes[i+5], bytes[i+6], bytes[i+7],
+            bytes[i+8], bytes[i+9], bytes[i+10], bytes[i+11],
+            bytes[i+12], bytes[i+13], bytes[i+14], bytes[i+15]
+        ))
     }
     mutating func sequence() throws -> UInt64 { let value = try u64(); guard value > 0, value < .max else { throw InputWireError.invalidPayload }; return value }
     mutating func ttl() throws -> UInt64 { let value = try u64(); guard (1...InputReceiver.maximumLeaseTTL).contains(value) else { throw InputWireError.invalidPayload }; return value }

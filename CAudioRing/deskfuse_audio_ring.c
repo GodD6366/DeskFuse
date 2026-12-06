@@ -77,8 +77,16 @@ static uint64_t now_ticks(void)
 
 static uint64_t nanoseconds_to_ticks(uint64_t nanoseconds)
 {
-    mach_timebase_info_data_t timebase = {0, 0};
-    if (mach_timebase_info(&timebase) != KERN_SUCCESS || timebase.numer == 0) {
+    static mach_timebase_info_data_t timebase = {0, 0};
+    static int initialized = 0;
+    if (!initialized) {
+        mach_timebase_info_data_t info = {0, 0};
+        if (mach_timebase_info(&info) == KERN_SUCCESS && info.numer != 0) {
+            timebase = info;
+        }
+        initialized = 1;
+    }
+    if (timebase.numer == 0) {
         return nanoseconds;
     }
     return nanoseconds * timebase.denom / timebase.numer;

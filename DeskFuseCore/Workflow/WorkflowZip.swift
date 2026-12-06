@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import zlib
 
 /// Minimal deterministic ZIP writer. The product contract is hierarchy
 /// preservation, not shell invocation, so archives are written directly in
@@ -23,11 +24,28 @@ struct WorkflowZipWriter {
     private struct Sink {
         let handle: FileHandle
         var offset: UInt64 = 0
+        private var buffer = Data()
+        private static let bufferCapacity = 64 * 1024
 
         mutating func write(_ data: Data) throws {
             guard !data.isEmpty else { return }
-            try handle.write(contentsOf: data)
+            if data.count >= Self.bufferCapacity {
+                try flush()
+                try handle.write(contentsOf: data)
+            } else {
+                if buffer.isEmpty { buffer.reserveCapacity(Self.bufferCapacity) }
+                if buffer.count + data.count > Self.bufferCapacity {
+                    try flush()
+                }
+                buffer.append(data)
+            }
             offset += UInt64(data.count)
+        }
+
+        mutating func flush() throws {
+            guard !buffer.isEmpty else { return }
+            try handle.write(contentsOf: buffer)
+            buffer.removeAll(keepingCapacity: true)
         }
 
         mutating func u16(_ value: UInt16) throws {
@@ -46,8 +64,15 @@ struct WorkflowZipWriter {
         }
 
         private mutating func writerBytes<T>(_ value: inout T) throws {
-            let data = withUnsafeBytes(of: &value) { Data($0) }
-            try write(data)
+            let size = MemoryLayout<T>.size
+            if buffer.isEmpty { buffer.reserveCapacity(Self.bufferCapacity) }
+            if buffer.count + size > Self.bufferCapacity {
+                try flush()
+            }
+            withUnsafeBytes(of: &value) { raw in
+                buffer.append(contentsOf: raw)
+            }
+            offset += UInt64(size)
         }
 
         mutating func requireDataCapacity(_ size: UInt64) throws {
@@ -102,6 +127,7 @@ struct WorkflowZipWriter {
                 centralSize: centralSize,
                 sink: &sink
             )
+            try sink.flush()
             try handle.synchronize()
             try handle.close()
             try directory.synchronize()
@@ -365,27 +391,24 @@ struct WorkflowZipWriter {
     }
 
     struct CRC32 {
-        private static let table: [UInt32] = (0..<256).map { index in
-            var value = UInt32(index)
-            for _ in 0..<8 {
-                value = (value & 1) == 1 ? 0xEDB8_8320 ^ (value >> 1) : value >> 1
-            }
-            return value
-        }
-
-        private var value: UInt32 = 0xFFFF_FFFF
+        private var value: uLong = zlib.crc32(0, nil, 0)
 
         mutating func update(_ data: Data) {
-            var current = value
-            for byte in data {
-                current = Self.table[Int((current ^ UInt32(byte)) & 0xFF)] ^ (current >> 8)
+            guard !data.isEmpty else { return }
+            data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return }
+                var offset = 0
+                let total = raw.count
+                while offset < total {
+                    let step = min(total - offset, Int(uInt.max))
+                    value = zlib.crc32(value, base.advanced(by: offset), uInt(step))
+                    offset += step
+                }
             }
-            value = current
         }
 
         mutating func finalize() -> UInt32 {
-            value ^= 0xFFFF_FFFF
-            return value
+            UInt32(truncatingIfNeeded: value)
         }
     }
 }

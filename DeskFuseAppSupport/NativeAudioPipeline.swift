@@ -111,6 +111,8 @@ public actor NativeAudioPipeline {
     private var outboundBytes = 0
     private var nextRenderNanos: UInt64 = 0
     private var lastCaptureNanos: UInt64 = 0
+    private var lastPermissionCheckNanos: UInt64 = 0
+    private var cachedPermission: NativeAudioPermission = .authorized
     private var closed = false
     private var lastFailure: String?
     private var muted = false
@@ -286,10 +288,20 @@ public actor NativeAudioPipeline {
         guard pump == nil else { return }
         pump = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self, await self.pumpOnce() else { return }
-                do { try await Task.sleep(for: .milliseconds(2)) } catch { return }
+                guard let self else { return }
+                let sleepMs = await self.pumpOnceAndNextIntervalMs()
+                guard sleepMs > 0 else { return }
+                do { try await Task.sleep(for: .milliseconds(sleepMs)) } catch { return }
             }
         }
+    }
+
+    private func pumpOnceAndNextIntervalMs() -> Int {
+        guard pumpOnce() else { return 0 }
+        let frameNanos = coordinator.sourceState?.grant.parameters.frameDuration.nanoseconds
+            ?? coordinator.sinkState?.grant.parameters.frameDuration.nanoseconds
+            ?? 20_000_000
+        return frameNanos <= 10_000_000 ? 2 : 5
     }
 
     private func pumpOnce() -> Bool {
@@ -308,7 +320,11 @@ public actor NativeAudioPipeline {
                         throw error
                     }
                 }
-                guard capture.device.permission == .authorized, capture.device.isRunning,
+                if lastPermissionCheckNanos == 0 || time >= lastPermissionCheckNanos + 100_000_000 {
+                    cachedPermission = capture.device.permission
+                    lastPermissionCheckNanos = time
+                }
+                guard cachedPermission == .authorized, capture.device.isRunning,
                       time >= lastCaptureNanos, time - lastCaptureNanos < AudioSessionTimers.mediaStallNanos else {
                     throw AudioSessionFailure.mediaStall
                 }

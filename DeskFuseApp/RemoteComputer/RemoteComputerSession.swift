@@ -151,7 +151,8 @@ final class RemoteComputerSession: ObservableObject {
         let coalescingSessionID: UUID?
     }
     private var controlQueue: [OutgoingControl] = []
-    private var videoOutbox = RemoteVideoOutbox()
+    private var videoOutbox = RemoteVideoOutbox(maxPendingPerSession: 4)
+    private var lastKeyFrameRequestAt: [UUID: CFAbsoluteTime] = [:]
     private var writerTask: Task<Void, Never>?
 
     private static let maximumDesktopHostStreams = 2
@@ -492,7 +493,12 @@ final class RemoteComputerSession: ObservableObject {
     private func enqueueVideoFrame(_ frame: RemoteStreamFrame) {
         guard main != nil else { return }
         if videoOutbox.enqueue(frame) {
-            hostStreams[frame.sessionID]?.requestKeyFrame()
+            let now = CFAbsoluteTimeGetCurrent()
+            let last = lastKeyFrameRequestAt[frame.sessionID] ?? 0
+            if now - last >= 0.65 {
+                lastKeyFrameRequestAt[frame.sessionID] = now
+                hostStreams[frame.sessionID]?.requestKeyFrame()
+            }
         }
         startWriterIfNeeded()
     }
@@ -583,8 +589,12 @@ final class RemoteComputerSession: ObservableObject {
                 enqueueControl(.failure(sessionID: requestID, message: "对方已暂停远程共享。", code: .generic))
                 return
             }
-            let items = catalog.listApplications()
-            enqueueControl(.applications(requestID: requestID, items: items))
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let items = await self.catalog.listApplicationsAsync()
+                guard !self.sharingPaused else { return }
+                self.enqueueControl(.applications(requestID: requestID, items: items))
+            }
 
         case let .startDesktop(sessionID, displayID, quality):
             guard !sharingPaused else {

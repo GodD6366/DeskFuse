@@ -80,6 +80,37 @@ public enum WorkflowImageProcessor {
               data.count <= WorkflowImageLimits.maximumEncodedBytes else {
             throw WorkflowError.imageTooLarge
         }
+        // Fast header-only inspection avoids decoding multi-megapixel bitmaps on no-op passthroughs.
+        if let header = inspectHeader(data) {
+            try checkDimensions(width: header.width, height: header.height)
+            if step.kind == .compress,
+               let targetBytes = step.targetBytes,
+               let sourceFormat = header.format,
+               UInt64(data.count) <= targetBytes {
+                return WorkflowImageOutput(
+                    data: data,
+                    format: sourceFormat,
+                    width: header.width,
+                    height: header.height
+                )
+            }
+            if step.kind == .resize, let sourceFormat = header.format {
+                let longest = max(header.width, header.height)
+                let ratio: Double = if let edge = step.maxEdge {
+                    min(1, Double(edge) / Double(longest))
+                } else {
+                    min(1, Double(step.scalePercent ?? 100) / 100)
+                }
+                if ratio >= 1 {
+                    return WorkflowImageOutput(
+                        data: data,
+                        format: sourceFormat,
+                        width: header.width,
+                        height: header.height
+                    )
+                }
+            }
+        }
         let decoded = try decode(data)
         let fallback = decoded.format ?? (decoded.hasAlpha ? .png : .jpeg)
 
@@ -108,6 +139,8 @@ public enum WorkflowImageProcessor {
             format = fallback
         }
 
+        let targetOpaque = format == .jpeg || format == .heic
+        var rendered: CGImage
         if step.kind == .resize {
             let width = decoded.image.width
             let height = decoded.image.height
@@ -131,16 +164,16 @@ public enum WorkflowImageProcessor {
             }
             let targetWidth = max(1, Int((Double(width) * ratio).rounded()))
             let targetHeight = max(1, Int((Double(height) * ratio).rounded()))
-            image = try rasterize(image, width: targetWidth, height: targetHeight, opaque: false)
+            rendered = try rasterize(image, width: targetWidth, height: targetHeight, opaque: targetOpaque)
+        } else {
+            try cancellation.check()
+            rendered = try rasterize(
+                image,
+                width: image.width,
+                height: image.height,
+                opaque: targetOpaque
+            )
         }
-
-        try cancellation.check()
-        let rendered = try rasterize(
-            image,
-            width: image.width,
-            height: image.height,
-            opaque: format == .jpeg || format == .heic
-        )
 
         if let target {
             let fitted = try fit(
@@ -229,6 +262,27 @@ public enum WorkflowImageProcessor {
             WorkflowImageFormat(sourceType: $0 as String)
         }
         return Decoded(image: image, format: type, hasAlpha: hasAlpha)
+    }
+
+    private static func inspectHeader(_ data: Data) -> (width: Int, height: Int, format: WorkflowImageFormat?)? {
+        guard let source = CGImageSourceCreateWithData(
+            data as CFData,
+            [kCGImageSourceShouldCache: false] as CFDictionary
+        ),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              var width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              var height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else {
+            return nil
+        }
+        if let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue,
+           orientation >= 5 && orientation <= 8 {
+            swap(&width, &height)
+        }
+        let format = CGImageSourceGetType(source).flatMap {
+            WorkflowImageFormat(sourceType: $0 as String)
+        }
+        return (width, height, format)
     }
 
     private static func checkDimensions(width: Int, height: Int) throws {
@@ -361,7 +415,9 @@ public enum WorkflowImageProcessor {
 
             let edge = max(current.width, current.height)
             if edge <= floor { break }
-            let next = max(floor, Int((Double(edge) * 0.8).rounded(.down)))
+            let estimatedScale = sqrt(Double(target) / Double(max(1, first.count))) * 0.92
+            let scale = min(0.85, max(0.45, estimatedScale.isFinite ? estimatedScale : 0.8))
+            let next = max(floor, min(edge - 1, Int((Double(edge) * scale).rounded(.down))))
             let ratio = Double(next) / Double(edge)
             current = try rasterize(
                 current,
