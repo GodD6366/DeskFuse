@@ -644,19 +644,8 @@ struct DevicesPageView: View {
 
     // MARK: - 拓扑分页与连线状态
 
-    /// 在线设备优先排在前列，活跃链路先出现在当前页。
-    private var orderedTopologyPeers: [TrustedPeer] {
-        DevicesTopologyPlanner.orderedPeers(model.peers) { peer in
-            peerTopologyPriority(peer)
-        }
-    }
-
-    private func peerTopologyPriority(_ peer: TrustedPeer) -> Int {
-        guard let session = model.session(for: peer) else { return 2 }
-        if session.mainActive { return 0 }
-        if session.reconnecting { return 1 }
-        return 2
-    }
+    /// 固定按配对记录（设备指纹）排序：节点位置不随连接、重连或断线跳动。
+    private var orderedTopologyPeers: [TrustedPeer] { model.peers }
 
     private var topologyPageCount: Int {
         DevicesTopologyPlanner.pageCount(peerCount: orderedTopologyPeers.count)
@@ -2060,15 +2049,6 @@ enum DevicesTopologyPlanner {
     /// 连线止于图标边缘外 5pt。
     private static let tileClearance: CGFloat = 5
     private static let badgeT: CGFloat = 0.55
-
-    static func orderedPeers<T>(_ peers: [T], priority: (T) -> Int) -> [T] {
-        peers.enumerated().sorted { lhs, rhs in
-            let lPriority = priority(lhs.element)
-            let rPriority = priority(rhs.element)
-            if lPriority != rPriority { return lPriority < rPriority }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-    }
 
     static func pageCount(peerCount: Int) -> Int {
         max(1, (peerCount + pageSize - 1) / pageSize)
