@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <filesystem>
 #include <future>
@@ -227,6 +228,9 @@ class Engine {
     void stop();
     void post(EngineCommand command);
     EngineSnapshot snapshot();
+    std::uint64_t snapshotRevision() const {
+        return snapshotRevision_.load(std::memory_order_acquire);
+    }
     SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
     std::string historyJson() const;
     std::string historyItemText(const std::string& itemId) const;
@@ -278,6 +282,8 @@ class Engine {
         std::string lastSentDigest;
         std::string peerAcknowledged;
         std::uint64_t lastPollMs = 0;
+        std::uint64_t lastCheckedCollectionRevision = UINT64_MAX;
+        std::uint64_t lastCheckedHistoryRevision = UINT64_MAX;
         std::deque<CollectionBlobTarget> pendingBlobs;
         std::map<std::string, std::uint64_t> unavailableBlobs;
         std::optional<CollectionSyncActiveBlobFetch> activeBlobFetch;
@@ -289,6 +295,8 @@ class Engine {
             lastSentDigest.clear();
             peerAcknowledged.clear();
             lastPollMs = 0;
+            lastCheckedCollectionRevision = UINT64_MAX;
+            lastCheckedHistoryRevision = UINT64_MAX;
             pendingBlobs.clear();
             unavailableBlobs.clear();
             activeBlobFetch.reset();
@@ -359,8 +367,8 @@ class Engine {
                                    const std::string& label);
     std::unique_ptr<Link> acceptLink(std::unique_ptr<TlsLink> tls, const std::string& label);
     void closeLink(std::unique_ptr<Link>& link, const std::string& reason);
-    void pollLink(Link& link);
-    void pumpWrites(Link& link);
+    bool pollLink(Link& link);
+    bool pumpWrites(Link& link);
     void handleFrame(Link& link, const MuxEvent& event);
     void handleDataFrame(Link& link, const MuxEvent& event);
     void onLinkFailure(Link& link);
@@ -379,7 +387,7 @@ class Engine {
     void stopRemoteView(bool flush = false);
     void closeMainFeatures();
     void handleBulkControl(Link& link, const Bytes& bytes);
-    void pollBulk(std::uint64_t now);
+    bool pollBulk(std::uint64_t now);
     void queueBulk(Bytes body);
     bool sendBulkSignal(const Bytes& payload);
     void tick(std::uint64_t now);
@@ -453,7 +461,7 @@ class Engine {
     void closeMeshLink(MeshPeerSession& session, const std::string& reason);
     void handleMeshControlBody(MeshPeerSession& session, Link& link, const Bytes& body);
     void activateMeshSession(MeshPeerSession& session);
-    void pollMeshSessions(std::uint64_t now);
+    bool pollMeshSessions(std::uint64_t now);
     void tickMeshSessions(std::uint64_t now);
     void handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host);
     void syncPrimaryToTrustStore();
@@ -465,6 +473,7 @@ class Engine {
     std::vector<std::string> knownHintsForPeer(const DeviceId& peerId) const;
     void appendLog(const std::string& line);
     void updateSnapshot();
+    bool hasSnapshotChanges();
     void observeTransferHistory();
     void refreshLocalDisplays();
 
@@ -484,9 +493,12 @@ class Engine {
 
     std::thread thread_;
     std::mutex commandMutex_;
+    std::condition_variable commandCv_;
     std::deque<EngineCommand> commands_;
     std::mutex snapshotMutex_;
     EngineSnapshot snapshot_;
+    std::atomic<std::uint64_t> snapshotRevision_{1};
+    bool snapshotDirty_ = true;
     std::atomic<bool> stop_{false};
     std::size_t pendingRemoteBytes_ = 0;
     std::mutex remoteMutex_;

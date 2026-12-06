@@ -2397,6 +2397,202 @@ static void testClipboard5KRealWorldScenariosAndDibToPng() {
     std::filesystem::remove_all(base, ec);
 }
 
+static void testPhase5PerfRegressions() {
+    // 1. Mux Channel::data low-watermark windowUpdate coalescing + cursor consume
+    {
+        Mux mux(true);
+        const auto dataId = mux.open(Channel::data, Bytes{'D', 'F', '2'});
+        CHECK(mux.nextFrame(0)->operation == Operation::open);
+        Frame accept{Channel::data, Operation::open, dataId, {1}};
+        storeLE32(accept.payload, Mux::defaultWindow);
+        mux.receive(accept, 0);
+
+        // Deliver two 8 KiB chunks (16 KiB < defaultWindow / 4 = 32 KiB): should coalesce!
+        const Bytes block8k(8 * 1024, 0x5a);
+        mux.receive(Frame{Channel::data, Operation::data, dataId, block8k}, 1);
+        mux.receive(Frame{Channel::data, Operation::data, dataId, block8k}, 2);
+        auto c1 = mux.consume(dataId, 4 * 1024);
+        CHECK(c1.size() == 4 * 1024);
+        CHECK(!mux.nextFrame(2).has_value());
+        auto c2 = mux.consume(dataId, 12 * 1024);
+        CHECK(c2.size() == 12 * 1024);
+        CHECK(!mux.nextFrame(2).has_value());
+
+        // Deliver another 16 KiB -> total consumed reaches 32 KiB (25%): emits single coalesced update.
+        const Bytes block16k(16 * 1024, 0x7b);
+        mux.receive(Frame{Channel::data, Operation::data, dataId, block16k}, 3);
+        auto c3 = mux.consume(dataId, 16 * 1024);
+        CHECK(c3.size() == 16 * 1024);
+        auto wu = mux.nextFrame(3);
+        CHECK(wu.has_value() && wu->operation == Operation::windowUpdate);
+        if (wu && wu->payload.size() == 4) {
+            CHECK(loadLE32(wu->payload.data()) == 32 * 1024);
+        }
+        CHECK(!mux.nextFrame(3).has_value());
+    }
+
+    // 2. FileTransfer sliding window receiver (out-of-order delivery) & immediate sender pump
+    {
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("dfw-p5-xfer-" + uuidString(randomUuid()));
+        std::filesystem::create_directories(dir);
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } cleanup{dir};
+
+        const auto srcPath = dir / "payload.bin";
+        const auto dstPath = dir / "received.bin";
+        Bytes payload(100 * 1024);  // 7 chunks (6 * 16 KiB + 4 KiB)
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::uint8_t>((i * 37u + 13u) & 0xFFu);
+        }
+        {
+            std::ofstream out(srcPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size()));
+        }
+
+        Bytes offerControl;
+        std::vector<Bytes> senderOutputs;
+        FileTransfer sender({
+            .sendControl = [&](const Bytes& b) { offerControl = b; return true; },
+            .openData = [&](const Bytes&) -> std::optional<std::uint32_t> { return 9; },
+            .sendData = [&](std::uint32_t, const Bytes& b) { senderOutputs.push_back(b); return true; },
+            .finishData = [](std::uint32_t) {},
+            .resetData = [](std::uint32_t) {},
+            .canWrite = [](std::uint32_t, std::size_t) { return true; },
+            .sendBulkSignal = [](const Bytes&) { return true; },
+        });
+        const Binding binding{randomUuid(), 42};
+        sender.connect(binding);
+        CHECK(sender.send(srcPath));
+        sender.tick(nowMs());
+        CHECK(sender.snapshot().phase == FileTransferPhase::waitingForPeer);
+
+        // Verify immediate sender pump on onBulk (without waiting for tick)
+        const auto manifest = Json::parse(std::string(offerControl.begin() + 9, offerControl.end()));
+        CHECK(manifest.has_value());
+        if (manifest) {
+            const auto tid = parseUuid(manifest->find("transferID")->asString()).value();
+            const auto mhash = base64Decode(manifest->find("sha256")->asString()).value();
+            const auto req = randomUuid();
+            Bytes priming;
+            append(priming, std::string_view{"DF2FILE1"});
+            priming.push_back(1);
+            append(priming, tid);
+            append(priming, mhash);
+            append(priming, req);
+            storeLE32(priming, 0);
+            storeLE64(priming, 0);
+            sender.onBulk(priming);
+            CHECK(senderOutputs.size() == 1);
+            CHECK(senderOutputs[0] == testFileRecord(2, req, 0, std::span(payload).first(16384)));
+        }
+
+        // Verify sliding window receiver issues multiple pulls on accept() and handles out-of-order chunks
+        Bytes recvHeader;
+        std::vector<Bytes> recvPulls;
+        bool recvFinished = false;
+        FileTransfer receiver({
+            .sendControl = [](const Bytes&) { return true; },
+            .openData = [&](const Bytes& h) -> std::optional<std::uint32_t> { recvHeader = h; return 11; },
+            .sendData = [&](std::uint32_t, const Bytes& b) { recvPulls.push_back(b); return true; },
+            .finishData = [&](std::uint32_t) { recvFinished = true; },
+            .resetData = [](std::uint32_t) {},
+            .canWrite = [](std::uint32_t, std::size_t) { return true; },
+            .sendBulkSignal = [](const Bytes&) { return true; },
+        });
+        receiver.connect(binding);
+        receiver.onControl(offerControl);
+        CHECK(receiver.accept(dstPath));
+        // 7 chunks total < window(24), so all 7 pulls should be issued immediately!
+        CHECK(recvPulls.size() == 7);
+        Reader hdrReader(std::span<const std::uint8_t>(recvHeader).subspan(82));
+        const auto recvReq = hdrReader.uuid();
+
+        // Deliver chunks out of order: 2, 1, 0, 4, 3, 6, 5
+        const std::uint64_t order[] = {2, 1, 0, 4, 3, 6, 5};
+        for (auto idx : order) {
+            const std::size_t off = static_cast<std::size_t>(idx * 16384);
+            const std::size_t len = std::min<std::size_t>(16384, payload.size() - off);
+            receiver.onData(11, testFileRecord(2, recvReq, idx, std::span(payload).subspan(off, len)));
+        }
+        CHECK(recvFinished && receiver.snapshot().phase == FileTransferPhase::completed);
+        std::ifstream saved(dstPath, std::ios::binary);
+        const Bytes readBack(std::istreambuf_iterator<char>(saved), {});
+        CHECK(readBack == payload);
+    }
+
+    // 3. ClipboardHistoryStore cached collectionSyncDigest, streaming blob chunk, and single-format commit
+    {
+        const auto base = std::filesystem::temp_directory_path() /
+                          ("dfw-p5-col-" + uuidString(randomUuid()));
+        std::filesystem::create_directories(base);
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } cleanup{base};
+
+        ClipboardHistoryStore storeA((base / "a").string());
+        ClipboardHistoryStore storeB((base / "b").string());
+        storeA.setSyncActorId("actor-a");
+        storeB.setSyncActorId("actor-b");
+        storeA.load();
+        storeB.load();
+
+        Bytes bigBlob(300 * 1024);  // 5 chunks at 64 KiB
+        for (std::size_t i = 0; i < bigBlob.size(); ++i) {
+            bigBlob[i] = static_cast<std::uint8_t>((i * 17u + 5u) & 0xFFu);
+        }
+        const Bytes textBytes{'h', 'e', 'l', 'l', 'o', ' ', 'w', 'o', 'r', 'l', 'd'};
+        auto itemId = storeA.record(
+            {{"public.png", bigBlob}, {"public.utf8-plain-text", textBytes}},
+            "local", false, 10000);
+        CHECK(itemId.has_value());
+        CHECK(storeA.toggleFavorite(*itemId, 10001));
+
+        const auto d1 = storeA.collectionSyncDigest();
+        const auto d2 = storeA.collectionSyncDigest();
+        const auto snap = storeA.exportCollectionSyncSnapshot(true);
+        CHECK(!d1.empty() && d1 == d2 && d1 == snap.digest);
+
+        const auto page = ClipboardHistoryStore::buildCollectionSyncPage(snap, "r-p5", 0);
+        CHECK(page.entries.size() == 1);
+        const auto mergeRes = storeB.mergeCollectionSync(page.lists, page.entries, "PeerA", 10002);
+        CHECK(mergeRes.changed);
+        CHECK(mergeRes.missingBlobs.size() == 2);
+        CHECK(storeB.collectionSyncDigest() == d1);
+
+        // Stream every missing blob chunk-by-chunk and commit individually without clobbering siblings.
+        for (const auto& target : mergeRes.missingBlobs) {
+            Bytes assembled;
+            std::uint32_t offset = 0;
+            int chunks = 0;
+            while (true) {
+                auto chunk = storeA.readCollectionBlobChunk(target.contentHash, target.type, offset);
+                CHECK(chunk.has_value());
+                if (!chunk) break;
+                CHECK(chunk->sha256 == target.sha256);
+                assembled.insert(assembled.end(), chunk->data.begin(), chunk->data.end());
+                offset += static_cast<std::uint32_t>(chunk->data.size());
+                ++chunks;
+                if (chunk->finalChunk) break;
+            }
+            if (target.type == "public.png") CHECK(chunks == 5);
+            CHECK(storeB.commitCollectionBlob(target.contentHash, target.type, target.sha256, assembled));
+        }
+        CHECK(storeB.missingCollectionBlobs().empty());
+        CHECK(!storeB.items().empty());
+        auto loaded = storeB.loadFormats(storeB.items().front().id);
+        CHECK(loaded.has_value());
+        if (loaded) {
+            CHECK(loaded->at("public.png") == bigBlob);
+            CHECK(loaded->at("public.utf8-plain-text") == textBytes);
+        }
+    }
+}
+
 int main() {
     testSha();
     testBase64();
@@ -2423,6 +2619,7 @@ int main() {
     testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
     testEngineClipboardBusyRetryAndLimits();
     testClipboard5KRealWorldScenariosAndDibToPng();
+    testPhase5PerfRegressions();
     if (failures == 0) {
         std::printf("dfw tests: all passed\n");
         return 0;

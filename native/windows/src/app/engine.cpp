@@ -208,6 +208,7 @@ void Engine::start() {
 void Engine::stop() {
     if (!thread_.joinable()) return;
     stop_ = true;
+    commandCv_.notify_all();
     thread_.join();
     if (mainLink_) mainLink_->tls.close();
     if (pinnedLink_) pinnedLink_->tls.close();
@@ -222,15 +223,24 @@ void Engine::post(EngineCommand command) {
     {
         std::lock_guard lock(commandMutex_);
         if (command.kind == EngineCommand::Kind::sendRemote) {
+            const bool isMouseMove =
+                command.data.size() > 13 &&
+                std::memcmp(command.data.data() + 5, "{\"mouse\":", 9) == 0;
+            if (isMouseMove && pendingRemoteBytes_ >= remoteQueueLimit / 2) {
+                return;
+            }
             if (command.data.size() > remoteQueueLimit - pendingRemoteBytes_) {
+                if (isMouseMove) return;
                 if (commands_.empty() || commands_.back().kind != EngineCommand::Kind::closeRemote)
                     commands_.push_back(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
+                commandCv_.notify_one();
                 return;
             }
             pendingRemoteBytes_ += command.data.size();
         }
         commands_.push_back(std::move(command));
     }
+    commandCv_.notify_one();
 }
 
 EngineSnapshot Engine::snapshot() {
@@ -449,6 +459,7 @@ void Engine::run() {
 
     std::uint64_t lastTick = 0;
     while (!stop_) {
+        bool ioProgress = false;
         {
             std::deque<EngineCommand> pending;
             {
@@ -456,6 +467,7 @@ void Engine::run() {
                 pending.swap(commands_);
                 pendingRemoteBytes_ = 0;
             }
+            if (!pending.empty()) ioProgress = true;
             for (const auto& command : pending) {
                 handleCommand(command);
                 if (stop_) break;
@@ -464,6 +476,7 @@ void Engine::run() {
         if (stop_) break;
         const auto loopNow = nowMs();
         if (auto wake = discovery_.poll(loopNow); wake.has_value()) {
+            ioProgress = true;
             if (wake->status == LanDiscoveryService::WakeupResult::Status::ready) {
                 appendLog("对方已开启配对窗口 " + wake->host + ":" +
                           std::to_string(wake->pairingPort));
@@ -475,24 +488,46 @@ void Engine::run() {
             }
         }
         pollListeners(loopNow);
-        if (initialLink_) pollLink(*initialLink_);
-        if (pinnedLink_) pollLink(*pinnedLink_);
-        if (mainLink_) pollLink(*mainLink_);
-        pollMeshSessions(loopNow);
-        pollBulk(loopNow);
+        if (initialLink_ && pollLink(*initialLink_)) ioProgress = true;
+        if (pinnedLink_ && pollLink(*pinnedLink_)) ioProgress = true;
+        if (mainLink_ && pollLink(*mainLink_)) ioProgress = true;
+        if (pollMeshSessions(loopNow)) ioProgress = true;
+        if (pollBulk(loopNow)) {
+            ioProgress = true;
+            if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+        }
         if (initialLink_ && initialLink_->failed) closeLink(initialLink_, "连接中断");
         if (pinnedLink_ && pinnedLink_->failed) closeLink(pinnedLink_, "连接中断");
         if (mainLink_ && mainLink_->failed) closeLink(mainLink_, "连接中断");
         const auto now = nowMs();
+        if (supportsTransfer() && transfer_.snapshot().phase == FileTransferPhase::preparing) {
+            transfer_.tick(now);
+            if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            ioProgress = true;
+        }
         if (now - lastTick >= 20) {
             lastTick = now;
             tick(now);
         }
         if (now - lastSnapshot_ >= 150) {
             lastSnapshot_ = now;
-            updateSnapshot();
+            if (snapshotDirty_ || hasSnapshotChanges()) {
+                updateSnapshot();
+            }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (!ioProgress) {
+            const bool highPriority =
+                (supportsTransfer() && transfer_.isActiveTransfer()) ||
+                remoteStream_ != 0 || controllerCapturing_ || lease_.has_value();
+            const bool connectedOrPairing =
+                mainActive_ || mainLink_ != nullptr || initialLink_ != nullptr ||
+                pinnedLink_ != nullptr || !meshSessions_.empty();
+            const auto waitMs = highPriority ? std::chrono::milliseconds(1)
+                                             : (connectedOrPairing ? std::chrono::milliseconds(4)
+                                                                   : std::chrono::milliseconds(15));
+            std::unique_lock lock(commandMutex_);
+            commandCv_.wait_for(lock, waitMs, [this] { return stop_.load() || !commands_.empty(); });
+        }
     }
     platform_.stopClipboardNotifications();
     discovery_.stop();
@@ -663,9 +698,14 @@ void Engine::handleCommand(const EngineCommand& command) {
             refreshLocalWallpaper();
             requestPeerWallpapers();
             break;
-        case EngineCommand::Kind::edgeSample:
+        case EngineCommand::Kind::edgeSample: {
+            const bool wasControlling = controllerCapturing_ || controllerRequesting_;
             handleEdgeSample(command.edgeSample);
-            break;
+            if ((controllerCapturing_ || controllerRequesting_) != wasControlling) {
+                updateSnapshot();
+            }
+            return;
+        }
         case EngineCommand::Kind::setAddress:
             config_.host = command.host;
             if (command.port > 0) config_.mainPort = command.port;
@@ -674,9 +714,14 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::controlMac:
             toggleControlMac();
             break;
-        case EngineCommand::Kind::capture:
+        case EngineCommand::Kind::capture: {
+            const bool wasControlling = controllerCapturing_ || controllerRequesting_;
             handleCapture(command.capture);
-            break;
+            if ((controllerCapturing_ || controllerRequesting_) != wasControlling) {
+                updateSnapshot();
+            }
+            return;
+        }
         case EngineCommand::Kind::openRemote:
             try {
                 if (!supportsRemoteView() || remoteStream_) throw WireError("remote view unavailable");
@@ -701,22 +746,40 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         case EngineCommand::Kind::sendRemote:
             if (remoteStream_ && mainLink_) {
-                if (mainLink_->mux.canEnqueue(remoteStream_, command.data.size()))
+                if (!mainLink_->mux.canEnqueue(remoteStream_, command.data.size())) {
+                    pumpWrites(*mainLink_);
+                }
+                if (mainLink_->mux.canEnqueue(remoteStream_, command.data.size())) {
                     mainLink_->mux.enqueue(remoteStream_, command.data);
-                else stopRemoteView();
+                    pumpWrites(*mainLink_);
+                } else {
+                    const bool isMouseMove =
+                        command.data.size() > 13 &&
+                        std::memcmp(command.data.data() + 5, "{\"mouse\":", 9) == 0;
+                    if (!isMouseMove) stopRemoteView();
+                }
             }
             return;
         case EngineCommand::Kind::closeRemote:
             stopRemoteView(true);
             break;
         case EngineCommand::Kind::sendFile:
-            if (supportsTransfer()) transfer_.send(command.path);
+            if (supportsTransfer()) {
+                transfer_.send(command.path);
+                if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            }
             break;
         case EngineCommand::Kind::acceptFile:
-            if (supportsTransfer() && transfer_.snapshot().offerId == command.offerId) transfer_.accept(command.path);
+            if (supportsTransfer() && transfer_.snapshot().offerId == command.offerId) {
+                transfer_.accept(command.path);
+                if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            }
             break;
         case EngineCommand::Kind::declineFile:
-            if (supportsTransfer()) transfer_.decline();
+            if (supportsTransfer()) {
+                transfer_.decline();
+                if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            }
             break;
         case EngineCommand::Kind::copyHistoryItem: {
             std::uint32_t copiedSerial = 0;
@@ -1694,32 +1757,37 @@ void Engine::closeLink(std::unique_ptr<Link>& link, const std::string& reason) {
     link.reset();
 }
 
-void Engine::pollLink(Link& link) {
-    if (link.failed) return;
+bool Engine::pollLink(Link& link) {
+    if (link.failed) return false;
+    bool anyProgress = false;
     bool progress = true;
-    for (int batches = 0; progress && !link.failed && batches < 4; ++batches) {
+    for (int batches = 0; progress && !link.failed && batches < 16; ++batches) {
         progress = false;
-        pumpWrites(link);
-        if (link.failed) return;
+        if (pumpWrites(link)) {
+            progress = true;
+            anyProgress = true;
+        }
+        if (link.failed) return anyProgress;
         if (!link.tls.hasBufferedInput() && !link.tls.wait(false, 0)) break;
         std::uint8_t buffer[64 * 1024];
-        for (int reads = 0; reads < 8; ++reads) {
+        for (int reads = 0; reads < 16; ++reads) {
             std::size_t produced = 0;
             const auto status = link.tls.readSome(buffer, sizeof(buffer), &produced);
             if (status == IoStatus::ok && produced > 0) {
                 progress = true;
+                anyProgress = true;
                 try {
                     auto frames = link.decoder.append(std::span<const std::uint8_t>(buffer, produced));
                     for (const auto& frame : frames) {
                         auto events = link.mux.receive(frame, nowMs());
                         for (const auto& event : events) handleFrame(link, event);
-                        if (link.failed) return;
+                        if (link.failed) return anyProgress;
                     }
                 } catch (const std::exception& e) {
                     appendLog(link.label + " 协议错误: " + e.what());
                     link.failed = true;
                     onLinkFailure(link);
-                    return;
+                    return anyProgress;
                 }
                 continue;
             }
@@ -1727,40 +1795,53 @@ void Engine::pollLink(Link& link) {
             if (status == IoStatus::wantRead) break;
             link.failed = true;
             onLinkFailure(link);
-            return;
+            return anyProgress;
         }
     }
-    if (!link.failed) pumpWrites(link);
+    if (!link.failed && pumpWrites(link)) anyProgress = true;
+    return anyProgress;
 }
 
-void Engine::pumpWrites(Link& link) {
-    if (link.failed) return;
+bool Engine::pumpWrites(Link& link) {
+    if (link.failed) return false;
+    bool wroteAny = false;
+    constexpr std::size_t kCoalesceWriteTarget = 128 * 1024;
     while (true) {
         if (link.outOffset >= link.out.size()) {
             link.out.clear();
             link.outOffset = 0;
-            auto frame = link.mux.nextFrame(nowMs());
-            if (!frame) break;
-            try {
-                link.out = encodeFrame(*frame);
-            } catch (const std::exception& e) {
-                appendLog(link.label + " 编码失败: " + e.what());
-                link.failed = true;
-                onLinkFailure(link);
-                return;
+            const auto now = nowMs();
+            while (link.out.size() < kCoalesceWriteTarget) {
+                auto frame = link.mux.nextFrame(now);
+                if (!frame) break;
+                try {
+                    auto encoded = encodeFrame(*frame);
+                    if (link.out.empty()) {
+                        link.out = std::move(encoded);
+                    } else {
+                        link.out.insert(link.out.end(), encoded.begin(), encoded.end());
+                    }
+                } catch (const std::exception& e) {
+                    appendLog(link.label + " 编码失败: " + e.what());
+                    link.failed = true;
+                    onLinkFailure(link);
+                    return wroteAny;
+                }
             }
+            if (link.out.empty()) break;
         }
-        if (link.out.empty()) break;
         std::size_t consumed = 0;
         const auto status = link.tls.writeSome(link.out.data() + link.outOffset,
                                                link.out.size() - link.outOffset, &consumed);
         link.outOffset += consumed;
+        if (consumed > 0) wroteAny = true;
         if (status == IoStatus::ok) continue;
         if (status == IoStatus::wantWrite || status == IoStatus::wantRead) break;
         link.failed = true;
         onLinkFailure(link);
-        return;
+        return wroteAny;
     }
+    return wroteAny;
 }
 
 void Engine::onLinkFailure(Link& link) {
@@ -1949,20 +2030,32 @@ void Engine::handleBody(Link& link, Channel channel, const Bytes& body) {
 void Engine::handleDataFrame(Link& link, const MuxEvent& event) {
     if (link.label != "main") return;
     if (event.kind == MuxEvent::Kind::readable) {
-        auto bytes = link.mux.consume(event.streamId, Mux::maximumPayload);
-        if (bytes.empty()) return;
-        if (event.streamId == remoteStream_) {
-            {
-                std::lock_guard lock(remoteMutex_);
-                if (bytes.size() <= remoteQueueLimit - remoteDataBytes_) {
-                    remoteDataBytes_ += bytes.size();
-                    remoteData_.push_back(std::move(bytes));
-                    return;
+        while (true) {
+            auto bytes = link.mux.consume(event.streamId, Mux::maximumPayload);
+            if (bytes.empty()) break;
+            if (event.streamId == remoteStream_) {
+                bool accepted = false;
+                {
+                    std::lock_guard lock(remoteMutex_);
+                    if (bytes.size() <= remoteQueueLimit - remoteDataBytes_) {
+                        remoteDataBytes_ += bytes.size();
+                        remoteData_.push_back(std::move(bytes));
+                        accepted = true;
+                    }
                 }
+                if (!accepted) {
+                    stopRemoteView();
+                    break;
+                }
+            } else if (event.streamId != closingRemoteStream_ && supportsTransfer()) {
+                transfer_.onData(event.streamId, std::move(bytes));
             }
-            stopRemoteView();
-        } else if (event.streamId != closingRemoteStream_ && supportsTransfer()) {
-            transfer_.onData(event.streamId, std::move(bytes));
+        }
+        return;
+    }
+    if (event.kind == MuxEvent::Kind::writable) {
+        if (event.streamId != remoteStream_ && event.streamId != closingRemoteStream_ && supportsTransfer()) {
+            transfer_.onWritable(event.streamId);
         }
         return;
     }
@@ -2059,7 +2152,8 @@ bool Engine::sendBulkSignal(const Bytes& payload) {
     return true;
 }
 
-void Engine::pollBulk(std::uint64_t now) {
+bool Engine::pollBulk(std::uint64_t now) {
+    bool progress = false;
     try {
         if (bulkDial_.valid() && bulkDial_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             auto tls = bulkDial_.get();
@@ -2067,39 +2161,46 @@ void Engine::pollBulk(std::uint64_t now) {
                 if (!tls) throw WireError("bulk TLS failed");
                 bulk_->tls = std::move(tls);
                 queueBulk(bulkHandshake(1, mainBinding_, bulk_->ticket));
+                progress = true;
             }
         }
-        if (!bulk_) return;
+        if (!bulk_) return progress;
         if (now - bulk_->lastActivity > (bulk_->active ? 30000u : 8000u)) {
             bulk_.reset();
-            return;
+            return progress;
         }
-        if (!bulk_->tls) return;
+        if (!bulk_->tls) return progress;
         auto& bulk = *bulk_;
         if (bulk.confirmed && !bulk.readySent) {
             queueBulk(bulkHandshake(2, mainBinding_, bulk.ticket));
             bulk.readySent = true;
         }
-        if (!bulk.outgoing.empty()) {
+        while (!bulk.outgoing.empty()) {
             const auto& frame = bulk.outgoing.front();
             std::size_t sent = 0;
             const auto status = bulk.tls->writeSome(frame.data() + bulk.written,
                                                   frame.size() - bulk.written, &sent);
             if (status == IoStatus::closed || status == IoStatus::failed) throw WireError("bulk write failed");
-            if (status == IoStatus::ok) bulk.written += sent;
+            if (status == IoStatus::ok && sent > 0) {
+                bulk.written += sent;
+                progress = true;
+            } else {
+                break;
+            }
             if (bulk.written == frame.size()) {
                 bulk.queuedBytes -= frame.size();
                 bulk.written = 0;
                 bulk.outgoing.pop_front();
             }
         }
-        if (!bulk.tls->hasBufferedInput() && !bulk.tls->wait(false, 0)) return;
+        if (!bulk.tls->hasBufferedInput() && !bulk.tls->wait(false, 0)) return progress;
         std::uint8_t buffer[16 * 1024];
         std::size_t read = 0;
         const auto status = bulk.tls->readSome(buffer, sizeof(buffer), &read);
-        if (status == IoStatus::closed) { bulk_.reset(); return; }
+        if (status == IoStatus::closed) { bulk_.reset(); return progress; }
         if (status == IoStatus::failed) throw WireError("bulk read failed");
-        if (status != IoStatus::ok) return;
+        if (status != IoStatus::ok) return progress;
+        progress = true;
         bulk.incoming.insert(bulk.incoming.end(), buffer, buffer + read);
         std::size_t offset = 0;
         while (bulk.incoming.size() - offset >= 4) {
@@ -2126,6 +2227,7 @@ void Engine::pollBulk(std::uint64_t now) {
         bulk_.reset();
         appendLog(error.what());
     }
+    return progress;
 }
 
 void Engine::sendPairing(Link& link, const PairingMessage& message) {
@@ -4147,7 +4249,7 @@ void Engine::appendLog(const std::string& line) {
     log_.push_back(entry);
     while (log_.size() > 200) log_.pop_front();
     platform_.log(entry);
-    updateSnapshot();
+    snapshotDirty_ = true;
 }
 
 void Engine::setPhase(EnginePhase phase, const std::string& status) {
@@ -4188,6 +4290,45 @@ void Engine::observeTransferHistory() {
     }
     lastTransferPhase_ = snap.phase;
     lastTransferOfferId_ = snap.offerId;
+}
+
+bool Engine::hasSnapshotChanges() {
+    std::uint64_t histRev = 0;
+    {
+        std::lock_guard lock(historyMutex_);
+        histRev = history_.revision();
+    }
+    const auto xfer = transfer_.snapshot();
+    const auto roleState = roleMachine_.roleState(mainActive_, lease_.has_value());
+    const bool pairingOpen =
+        pairingListener_.isOpen() ||
+        (pairingAsAcceptor_ && (initialLink_ != nullptr || pinnedListener_.isOpen() ||
+                                pinnedLink_ != nullptr) &&
+         !pairCommitted_);
+    const std::int64_t currentPing = mainActive_ ? pingRttMs_ : -1;
+    std::lock_guard lock(snapshotMutex_);
+    if (snapshot_.phase != phase_ || snapshot_.connected != mainActive_ ||
+        snapshot_.historyRevision != histRev || snapshot_.pingRttMs != currentPing ||
+        snapshot_.wallpaperRevision != wallpaperRevision_ ||
+        snapshot_.layoutRevision != layoutRevision_ ||
+        snapshot_.pairingWindowOpen != pairingOpen ||
+        snapshot_.waitingForPeerConnection != (mainListener_.isOpen() && !mainActive_) ||
+        snapshot_.pendingPairRequest.has_value() != pendingPairRequest_.has_value() ||
+        snapshot_.controlling != (controllerCapturing_ || controllerRequesting_) ||
+        snapshot_.controlledByMac != lease_.has_value() ||
+        snapshot_.inputRoleState != roleState ||
+        snapshot_.remoteViewAvailable != supportsRemoteView() ||
+        snapshot_.transferAvailable != supportsTransfer() ||
+        snapshot_.transfer.phase != xfer.phase ||
+        snapshot_.transfer.transferredBytes != xfer.transferredBytes ||
+        snapshot_.transfer.totalBytes != xfer.totalBytes ||
+        snapshot_.transferHistory.size() != transferHistory_.size() ||
+        snapshot_.localDisplays.size() != localDisplays_.size() ||
+        snapshot_.localAddresses.size() != localAddresses_.size() ||
+        snapshot_.log.size() != log_.size()) {
+        return true;
+    }
+    return false;
 }
 
 void Engine::updateSnapshot() {
@@ -4337,6 +4478,8 @@ void Engine::updateSnapshot() {
     snapshot_.onlinePeerCount = onlineCount;
     snapshot_.totalPeerCount = sortedTrusted.size();
     snapshot_.log.assign(log_.begin(), log_.end());
+    snapshotDirty_ = false;
+    snapshotRevision_.fetch_add(1, std::memory_order_release);
 }
 
 void Engine::sendControlOnLink(Link& link, const Bytes& body) {
@@ -4847,7 +4990,26 @@ void Engine::pollCollectionSyncPeer(Link& link, const Binding& binding,
         now - state.lastPollMs < 2000) {
         return;
     }
+    std::uint64_t colRev = 0;
+    std::uint64_t histRev = 0;
+    {
+        std::lock_guard lock(historyMutex_);
+        colRev = history_.collectionRevision();
+        histRev = history_.revision();
+    }
+    const bool idleSynchronized =
+        !force && !state.inbound && !state.outbound && !state.activeBlobFetch &&
+        state.pendingBlobs.empty() && !state.peerAcknowledged.empty() &&
+        state.lastSentDigest == state.peerAcknowledged &&
+        state.lastCheckedCollectionRevision == colRev &&
+        state.lastCheckedHistoryRevision == histRev;
+    if (idleSynchronized && state.lastPollMs != 0 && now >= state.lastPollMs &&
+        now - state.lastPollMs < 30000) {
+        return;
+    }
     state.lastPollMs = now;
+    state.lastCheckedCollectionRevision = colRev;
+    state.lastCheckedHistoryRevision = histRev;
     if (state.inbound && now >= state.inbound->expiresMs) {
         if (state.abandonedRounds.size() < 1024) {
             state.abandonedRounds.insert(state.inbound->round);
@@ -5470,14 +5632,16 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
     updateSnapshot();
 }
 
-void Engine::pollMeshSessions(std::uint64_t now) {
-    if (!identity_) return;
+bool Engine::pollMeshSessions(std::uint64_t now) {
+    if (!identity_) return false;
+    bool progress = false;
     for (auto& [peerId, session] : meshSessions_) {
         if (session.listener.isOpen() && !session.link && trustStore_.findTrusted(peerId)) {
             std::string err;
             auto tls = session.listener.pollAccept(*identity_, std::string(mainAlpn), peerId, &err,
                                                    3000);
             if (tls) {
+                progress = true;
                 session.listener.close();
                 syncDiscoveryAdvertisements();
                 session.isInitiator = false;
@@ -5499,12 +5663,13 @@ void Engine::pollMeshSessions(std::uint64_t now) {
             }
         }
         if (session.link) {
-            pollLink(*session.link);
+            if (pollLink(*session.link)) progress = true;
             if (session.link && session.link->failed) {
                 closeMeshLink(session, "link-failed");
             }
         }
     }
+    return progress;
 }
 
 void Engine::tickMeshSessions(std::uint64_t now) {

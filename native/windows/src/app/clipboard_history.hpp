@@ -115,6 +115,11 @@ class ClipboardHistoryStore {
     Json toJson() const;
 
   private:
+    struct BlobMeta {
+        std::uint64_t byteCount = 0;
+        std::string sha256Hex;
+    };
+
     std::filesystem::path historyDir() const;
     std::filesystem::path blobsDir() const;
     std::filesystem::path indexPath() const;
@@ -134,6 +139,12 @@ class ClipboardHistoryStore {
                                          const std::map<std::string, Bytes>& usable) const;
     void persistItemFormats(ClipboardHistoryItem& item,
                             const std::map<std::string, Bytes>& usable) const;
+    bool persistSingleItemFormat(ClipboardHistoryItem& item, const std::string& type,
+                                 const Bytes& bytes,
+                                 const std::optional<std::string>& knownSha256Hex = std::nullopt) const;
+    std::string itemFormatBlobFilename(const ClipboardHistoryItem& item,
+                                       const std::string& type) const;
+    std::optional<BlobMeta> getBlobMeta(const std::string& filename) const;
     bool itemHasLocalFormat(const ClipboardHistoryItem& item, const std::string& type) const;
     std::optional<Bytes> loadItemFormatBytes(const ClipboardHistoryItem& item,
                                              const std::string& type) const;
@@ -146,6 +157,12 @@ class ClipboardHistoryStore {
     std::map<std::string, SyncedClipboardEntry> entrySyncs_;
     std::uint64_t revision_ = 0;
     std::uint64_t collectionRevision_ = 0;
+    bool syncMetadataBackfilled_ = false;
+    std::string cachedCollectionDigest_;
+    std::uint64_t cachedDigestCollectionRevision_ = UINT64_MAX;
+    mutable std::vector<CollectionBlobTarget> cachedMissingBlobs_;
+    mutable std::uint64_t cachedMissingBlobsRevision_ = UINT64_MAX;
+    mutable std::map<std::string, BlobMeta> blobMetaCache_;
 };
 
 }  // namespace dfw

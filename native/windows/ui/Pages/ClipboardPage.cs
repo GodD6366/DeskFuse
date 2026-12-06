@@ -33,6 +33,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private EngineState _state = new();
     private ClipboardHistoryData _history = new();
     private List<ClipboardItem> _filteredItems = new();
+    private readonly DispatcherTimer _searchDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(140) };
+    private readonly Dictionary<string, BitmapImage> _thumbnailCache = new(StringComparer.OrdinalIgnoreCase);
 
     // Rail UI
     private readonly StackPanel _railListPanel = new() { Spacing = 2 };
@@ -135,8 +137,35 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     public ClipboardPage(IAppShell shell)
     {
         _shell = shell;
+        _searchDebounceTimer.Tick += (_, _) =>
+        {
+            _searchDebounceTimer.Stop();
+            ApplySearchFilterNow();
+        };
         BuildLayout();
         ApplyStaticBrushes();
+    }
+
+    private void ApplySearchFilterNow()
+    {
+        var next = _searchBox.Text.Trim();
+        if (next == _searchQuery) return;
+        _searchQuery = next;
+        ResetSelectionOnFilterChange();
+        RenderToolbar();
+        RenderHistoryCards();
+        UpdateBatchBar();
+        RenderInspector();
+    }
+
+    private BitmapImage GetOrCreateThumbnail(string imagePath)
+    {
+        if (_thumbnailCache.TryGetValue(imagePath, out var cached)) return cached;
+        if (_thumbnailCache.Count >= 256) _thumbnailCache.Clear();
+        var bmp = new BitmapImage { DecodePixelWidth = 320 };
+        bmp.UriSource = new Uri(imagePath);
+        _thumbnailCache[imagePath] = bmp;
+        return bmp;
     }
 
     public void FocusSearch() => _searchBox.Focus(FocusState.Programmatic);
@@ -303,12 +332,16 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _searchBox.PlaceholderText = "搜索剪贴板";
         _searchBox.TextChanged += (_, _) =>
         {
-            _searchQuery = _searchBox.Text.Trim();
-            ResetSelectionOnFilterChange();
-            RenderToolbar();
-            RenderHistoryCards();
-            UpdateBatchBar();
-            RenderInspector();
+            var next = _searchBox.Text.Trim();
+            if (next == _searchQuery) return;
+            if (string.IsNullOrEmpty(next))
+            {
+                _searchDebounceTimer.Stop();
+                ApplySearchFilterNow();
+                return;
+            }
+            _searchDebounceTimer.Stop();
+            _searchDebounceTimer.Start();
         };
         searchContainer.Children.Add(_searchBox);
 
@@ -1163,9 +1196,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            var bmp = new BitmapImage { DecodePixelWidth = 320 };
-            bmp.UriSource = new Uri(item.ImagePath);
-            img.Source = bmp;
+            img.Source = GetOrCreateThumbnail(item.ImagePath);
             stack.Children.Add(new Border
             {
                 Height = 132,

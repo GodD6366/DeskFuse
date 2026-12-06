@@ -67,6 +67,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private bool _sidebarVisible = true;
     private bool _isNavigatingHistory;
     private string _themePreference = "light"; // Default matches macOS clean light look
+    private ulong _lastStateRevision;
     private string _lastStateSignature = "";
     private long _lastHistoryRevision = -1;
     private ClipboardItem? _quickPreviewItem;
@@ -475,7 +476,10 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void PollEngine(bool force = false)
     {
+        var rev = _engine.GetStateRevision();
+        if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
+        _lastStateRevision = rev;
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));
         var localAddrSig = string.Join(",", state.LocalAddresses.Select(a => $"{a.Label}:{a.Address}"));
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";

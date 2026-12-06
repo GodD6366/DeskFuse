@@ -6,7 +6,10 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <set>
+
+#include <openssl/evp.h>
 
 #include "common/crypto.hpp"
 
@@ -196,6 +199,72 @@ std::optional<Bytes> readBlobFile(const std::filesystem::path& path, std::size_t
     return out;
 }
 
+std::optional<std::pair<std::uint64_t, std::string>> hashBlobFileStreaming(
+    const std::filesystem::path& path, std::size_t limit) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz > limit) return std::nullopt;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    using MdCtx = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    MdCtx ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) return std::nullopt;
+    std::array<char, 64 * 1024> buf;
+    std::uint64_t total = 0;
+    while (total < sz) {
+        const auto want = static_cast<std::streamsize>(
+            std::min<std::uint64_t>(buf.size(), sz - total));
+        in.read(buf.data(), want);
+        const auto got = in.gcount();
+        if (got <= 0) return std::nullopt;
+        if (EVP_DigestUpdate(ctx.get(), buf.data(), static_cast<std::size_t>(got)) != 1)
+            return std::nullopt;
+        total += static_cast<std::uint64_t>(got);
+    }
+    std::array<std::uint8_t, 32> digest{};
+    unsigned int outLen = 0;
+    if (EVP_DigestFinal_ex(ctx.get(), digest.data(), &outLen) != 1 || outLen != digest.size())
+        return std::nullopt;
+    return std::make_pair(total, toHex(digest));
+}
+
+std::size_t estimateJsonEscapedStringBytes(const std::string& s) {
+    std::size_t bytes = 2;  // quotes
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') {
+            bytes += 2;
+        } else if (c < 0x20) {
+            bytes += 6;
+        } else {
+            ++bytes;
+        }
+    }
+    return bytes;
+}
+
+std::size_t estimateSyncedEntryJsonBytes(const SyncedClipboardEntry& e) {
+    // Fixed JSON keys, numbers (int64 up to 20 chars), booleans, punctuation.
+    std::size_t bytes = 320;
+    bytes += estimateJsonEscapedStringBytes(e.contentHash);
+    bytes += estimateJsonEscapedStringBytes(e.title);
+    bytes += estimateJsonEscapedStringBytes(e.titleUpdatedBy);
+    bytes += estimateJsonEscapedStringBytes(e.favoriteUpdatedBy);
+    bytes += estimateJsonEscapedStringBytes(e.deletedBy);
+    bytes += estimateJsonEscapedStringBytes(e.sourceAppID);
+    for (const auto& m : e.memberships) {
+        bytes += 120 + estimateJsonEscapedStringBytes(m.listID) +
+                 estimateJsonEscapedStringBytes(m.updatedBy);
+    }
+    for (const auto& f : e.formats) {
+        bytes += 80 + estimateJsonEscapedStringBytes(f.type) +
+                 estimateJsonEscapedStringBytes(f.sha256);
+    }
+    for (const auto& [k, v] : e.inlinePayloads) {
+        bytes += 8 + estimateJsonEscapedStringBytes(k) + v.size();
+    }
+    return bytes;
+}
+
 }  // namespace
 
 ClipboardHistoryStore::ClipboardHistoryStore(std::string dataDirectory)
@@ -228,9 +297,17 @@ void ClipboardHistoryStore::load() {
     lists_.clear();
     listSyncs_.clear();
     entrySyncs_.clear();
+    syncMetadataBackfilled_ = false;
+    cachedCollectionDigest_.clear();
+    cachedDigestCollectionRevision_ = UINT64_MAX;
+    cachedMissingBlobs_.clear();
+    cachedMissingBlobsRevision_ = UINT64_MAX;
+    blobMetaCache_.clear();
     std::error_code ec;
     const auto path = indexPath();
     if (!std::filesystem::exists(path, ec)) {
+        syncMetadataBackfilled_ = true;
+        ++collectionRevision_;
         ++revision_;
         return;
     }
@@ -394,6 +471,7 @@ void ClipboardHistoryStore::load() {
     }
     ensureBackfilledSyncMetadata();
     if (migrated) save();
+    ++collectionRevision_;
     ++revision_;
 }
 
@@ -561,52 +639,84 @@ void ClipboardHistoryStore::populateItemMetadataFromFormats(
 
 void ClipboardHistoryStore::persistItemFormats(ClipboardHistoryItem& item,
                                                const std::map<std::string, Bytes>& usable) const {
+    for (const auto& type : {"public.utf8-plain-text", "public.png", "public.rtf", "public.html"}) {
+        if (auto it = usable.find(type); it != usable.end()) {
+            persistSingleItemFormat(item, type, it->second);
+        }
+    }
+}
+
+bool ClipboardHistoryStore::persistSingleItemFormat(
+    ClipboardHistoryItem& item, const std::string& type, const Bytes& bytes,
+    const std::optional<std::string>& knownSha256Hex) const {
     const auto blobs = blobsDir();
-    if (auto it = usable.find("public.utf8-plain-text"); it != usable.end()) {
-        item.textBlobFile = item.id + ".txt";
-        if (!writeBlobFile(blobs / item.textBlobFile, it->second)) item.textBlobFile.clear();
+    std::string* field = nullptr;
+    std::string ext;
+    if (type == "public.utf8-plain-text") {
+        field = &item.textBlobFile;
+        ext = ".txt";
+    } else if (type == "public.png") {
+        field = &item.imageBlobFile;
+        ext = ".png";
+    } else if (type == "public.rtf") {
+        field = &item.rtfBlobFile;
+        ext = ".rtf";
+    } else if (type == "public.html") {
+        field = &item.htmlBlobFile;
+        ext = ".html";
+    } else {
+        return false;
     }
-    if (auto it = usable.find("public.png"); it != usable.end()) {
-        item.imageBlobFile = item.id + ".png";
-        if (!writeBlobFile(blobs / item.imageBlobFile, it->second)) item.imageBlobFile.clear();
+    const auto filename = item.id + ext;
+    if (!writeBlobFile(blobs / filename, bytes)) {
+        field->clear();
+        blobMetaCache_.erase(filename);
+        return false;
     }
-    if (auto it = usable.find("public.rtf"); it != usable.end()) {
-        item.rtfBlobFile = item.id + ".rtf";
-        if (!writeBlobFile(blobs / item.rtfBlobFile, it->second)) item.rtfBlobFile.clear();
+    *field = filename;
+    if (knownSha256Hex && !knownSha256Hex->empty()) {
+        blobMetaCache_[filename] = BlobMeta{static_cast<std::uint64_t>(bytes.size()), *knownSha256Hex};
+    } else {
+        blobMetaCache_.erase(filename);
     }
-    if (auto it = usable.find("public.html"); it != usable.end()) {
-        item.htmlBlobFile = item.id + ".html";
-        if (!writeBlobFile(blobs / item.htmlBlobFile, it->second)) item.htmlBlobFile.clear();
+    return true;
+}
+
+std::string ClipboardHistoryStore::itemFormatBlobFilename(const ClipboardHistoryItem& item,
+                                                          const std::string& type) const {
+    if (type == "public.utf8-plain-text") return item.textBlobFile;
+    if (type == "public.png") return item.imageBlobFile;
+    if (type == "public.rtf") return item.rtfBlobFile;
+    if (type == "public.html") return item.htmlBlobFile;
+    return {};
+}
+
+std::optional<ClipboardHistoryStore::BlobMeta> ClipboardHistoryStore::getBlobMeta(
+    const std::string& filename) const {
+    if (filename.empty()) return std::nullopt;
+    if (auto it = blobMetaCache_.find(filename); it != blobMetaCache_.end()) {
+        return it->second;
     }
+    auto hashed = hashBlobFileStreaming(blobsDir() / filename, kMaxBlobBytes);
+    if (!hashed) return std::nullopt;
+    BlobMeta meta{hashed->first, std::move(hashed->second)};
+    blobMetaCache_[filename] = meta;
+    return meta;
 }
 
 bool ClipboardHistoryStore::itemHasLocalFormat(const ClipboardHistoryItem& item,
                                                const std::string& type) const {
+    const auto filename = itemFormatBlobFilename(item, type);
+    if (filename.empty()) return false;
     std::error_code ec;
-    const auto blobs = blobsDir();
-    if (type == "public.utf8-plain-text")
-        return !item.textBlobFile.empty() && std::filesystem::exists(blobs / item.textBlobFile, ec);
-    if (type == "public.png")
-        return !item.imageBlobFile.empty() && std::filesystem::exists(blobs / item.imageBlobFile, ec);
-    if (type == "public.rtf")
-        return !item.rtfBlobFile.empty() && std::filesystem::exists(blobs / item.rtfBlobFile, ec);
-    if (type == "public.html")
-        return !item.htmlBlobFile.empty() && std::filesystem::exists(blobs / item.htmlBlobFile, ec);
-    return false;
+    return std::filesystem::exists(blobsDir() / filename, ec);
 }
 
 std::optional<Bytes> ClipboardHistoryStore::loadItemFormatBytes(const ClipboardHistoryItem& item,
                                                                 const std::string& type) const {
-    const auto blobs = blobsDir();
-    if (type == "public.utf8-plain-text" && !item.textBlobFile.empty())
-        return readBlobFile(blobs / item.textBlobFile, kMaxBlobBytes);
-    if (type == "public.png" && !item.imageBlobFile.empty())
-        return readBlobFile(blobs / item.imageBlobFile, kMaxBlobBytes);
-    if (type == "public.rtf" && !item.rtfBlobFile.empty())
-        return readBlobFile(blobs / item.rtfBlobFile, kMaxBlobBytes);
-    if (type == "public.html" && !item.htmlBlobFile.empty())
-        return readBlobFile(blobs / item.htmlBlobFile, kMaxBlobBytes);
-    return std::nullopt;
+    const auto filename = itemFormatBlobFilename(item, type);
+    if (filename.empty()) return std::nullopt;
+    return readBlobFile(blobsDir() / filename, kMaxBlobBytes);
 }
 
 std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::string, Bytes>& formats,
@@ -796,6 +906,8 @@ void ClipboardHistoryStore::recordEntryDeletionLocked(const ClipboardHistoryItem
 }
 
 void ClipboardHistoryStore::ensureBackfilledSyncMetadata() {
+    if (syncMetadataBackfilled_) return;
+    bool backfilled = false;
     for (std::size_t i = 0; i < lists_.size(); ++i) {
         auto& l = lists_[i];
         if (!listSyncs_.contains(l.id)) {
@@ -808,6 +920,7 @@ void ClipboardHistoryStore::ensureBackfilledSyncMetadata() {
             s.updatedBy = syncActorId_;
             s.deleted = false;
             listSyncs_[l.id] = std::move(s);
+            backfilled = true;
         }
     }
     for (const auto& item : items_) {
@@ -824,12 +937,14 @@ void ClipboardHistoryStore::ensureBackfilledSyncMetadata() {
             s.titleUpdatedAtMs = item.customTitle.empty() ? 0 : baseTs;
             s.titleUpdatedBy = item.customTitle.empty() ? "" : syncActorId_;
             s.lastUsedMs = baseTs;
+            backfilled = true;
         }
         for (const auto& lid : item.listIds) {
             auto it = std::find_if(s.memberships.begin(), s.memberships.end(),
                                    [&](const SyncedClipboardMembership& m) { return m.listID == lid; });
             if (it == s.memberships.end()) {
                 s.memberships.push_back(SyncedClipboardMembership{lid, true, 0, baseTs, syncActorId_});
+                backfilled = true;
             }
         }
         std::sort(s.memberships.begin(), s.memberships.end(),
@@ -837,6 +952,8 @@ void ClipboardHistoryStore::ensureBackfilledSyncMetadata() {
                       return a.listID < b.listID;
                   });
     }
+    syncMetadataBackfilled_ = true;
+    if (backfilled) ++collectionRevision_;
 }
 
 bool ClipboardHistoryStore::toggleFavorite(const std::string& itemId, std::uint64_t nowEpochMs) {
@@ -1009,8 +1126,19 @@ bool ClipboardHistoryStore::toggleItemInList(const std::string& itemId, const st
 }
 
 std::string ClipboardHistoryStore::collectionSyncDigest() {
-    auto snapshot = exportCollectionSyncSnapshot(false);
-    return snapshot.digest;
+    ensureBackfilledSyncMetadata();
+    if (cachedDigestCollectionRevision_ == collectionRevision_ && !cachedCollectionDigest_.empty()) {
+        return cachedCollectionDigest_;
+    }
+    std::vector<SyncedClipboardList> lists;
+    lists.reserve(listSyncs_.size());
+    for (const auto& [_, list] : listSyncs_) lists.push_back(list);
+    std::vector<SyncedClipboardEntry> entries;
+    entries.reserve(entrySyncs_.size());
+    for (const auto& [_, meta] : entrySyncs_) entries.push_back(meta);
+    cachedCollectionDigest_ = computeClipboardCollectionsDigest(lists, entries);
+    cachedDigestCollectionRevision_ = collectionRevision_;
+    return cachedCollectionDigest_;
 }
 
 ClipboardCollectionSnapshot ClipboardHistoryStore::exportCollectionSyncSnapshot(bool includePayloads) {
@@ -1018,18 +1146,18 @@ ClipboardCollectionSnapshot ClipboardHistoryStore::exportCollectionSyncSnapshot(
 
     ClipboardCollectionSnapshot snapshot;
     std::set<std::string> activeListIds;
+    snapshot.lists.reserve(listSyncs_.size());
     for (const auto& [_, list] : listSyncs_) {
         snapshot.lists.push_back(list);
         if (!list.deleted) activeListIds.insert(list.id);
     }
-    std::sort(snapshot.lists.begin(), snapshot.lists.end(),
-              [](const SyncedClipboardList& a, const SyncedClipboardList& b) { return a.id < b.id; });
 
     std::map<std::string, const ClipboardHistoryItem*> itemsByHash;
     for (const auto& item : items_) {
         if (isHex64(item.contentHashHex)) itemsByHash[item.contentHashHex] = &item;
     }
 
+    snapshot.entries.reserve(entrySyncs_.size());
     for (const auto& [hash, meta] : entrySyncs_) {
         SyncedClipboardEntry entry = meta;
         std::sort(entry.memberships.begin(), entry.memberships.end(),
@@ -1053,34 +1181,34 @@ ClipboardCollectionSnapshot ClipboardHistoryStore::exportCollectionSyncSnapshot(
                 const auto& item = *it->second;
                 entry.lastUsedMs = std::max<std::int64_t>(entry.lastUsedMs,
                                                           static_cast<std::int64_t>(item.createdAtMs));
-                if (auto formats = loadFormats(item.id); formats && !formats->empty()) {
-                    std::size_t totalBytes = 0;
-                    for (const auto& [type, bytes] : *formats) {
-                        if (!isSyncableCollectionFormat(type)) continue;
-                        if (bytes.size() > kClipboardCollectionsMaxBlobBytes) continue;
-                        entry.formats.push_back(SyncedClipboardFormat{
-                            type, static_cast<std::int64_t>(bytes.size()), toHex(sha256(bytes))});
-                        totalBytes += bytes.size();
-                    }
-                    if (includePayloads && !entry.formats.empty() &&
-                        totalBytes <= kClipboardCollectionsMaxInlineEntryBytes) {
-                        for (const auto& f : entry.formats) {
-                            entry.inlinePayloads[f.type] = base64Encode(formats->at(f.type));
+                std::size_t totalBytes = 0;
+                for (const auto& type : {"public.html", "public.png", "public.rtf", "public.utf8-plain-text"}) {
+                    if (!isSyncableCollectionFormat(type)) continue;
+                    const auto filename = itemFormatBlobFilename(item, type);
+                    if (filename.empty()) continue;
+                    auto blobMeta = getBlobMeta(filename);
+                    if (!blobMeta) continue;
+                    if (blobMeta->byteCount > kClipboardCollectionsMaxBlobBytes) continue;
+                    entry.formats.push_back(SyncedClipboardFormat{
+                        type, static_cast<std::int64_t>(blobMeta->byteCount), blobMeta->sha256Hex});
+                    totalBytes += static_cast<std::size_t>(blobMeta->byteCount);
+                }
+                if (entry.formats.empty() && !item.expectedFormats.empty()) {
+                    entry.formats = item.expectedFormats;
+                } else if (includePayloads && !entry.formats.empty() &&
+                           totalBytes <= kClipboardCollectionsMaxInlineEntryBytes) {
+                    for (const auto& f : entry.formats) {
+                        if (auto bytes = loadItemFormatBytes(item, f.type)) {
+                            entry.inlinePayloads[f.type] = base64Encode(*bytes);
                         }
                     }
-                } else if (!item.expectedFormats.empty()) {
-                    entry.formats = item.expectedFormats;
                 }
             }
         }
         snapshot.entries.push_back(std::move(entry));
     }
 
-    std::sort(snapshot.entries.begin(), snapshot.entries.end(),
-              [](const SyncedClipboardEntry& a, const SyncedClipboardEntry& b) {
-                  return a.contentHash < b.contentHash;
-              });
-    snapshot.digest = computeClipboardCollectionsDigest(snapshot.lists, snapshot.entries);
+    snapshot.digest = collectionSyncDigest();
     return snapshot;
 }
 
@@ -1105,27 +1233,50 @@ ClipboardCollectionSyncMessage ClipboardHistoryStore::buildCollectionSyncPage(
     }
     const std::size_t remaining = snapshot.entries.size() - start;
     const std::size_t limit = std::min(remaining, kClipboardCollectionsMaxEntriesPerPage);
+
+    msg.nextCursor = static_cast<std::int64_t>(start);
+    msg.more = true;
+    std::size_t estimatedBytes = 0;
+    try {
+        estimatedBytes = encodeClipboardCollectionSyncMessage(msg).size() + 32;
+    } catch (...) {
+        estimatedBytes = 512;
+    }
+
     std::vector<SyncedClipboardEntry> batch;
+    batch.reserve(limit);
     for (std::size_t i = 0; i < limit; ++i) {
-        auto candidateEntry = snapshot.entries[start + i];
-        auto candidate = msg;
-        candidate.entries = batch;
-        candidate.entries.push_back(candidateEntry);
-        candidate.nextCursor = static_cast<std::int64_t>(start + candidate.entries.size());
-        candidate.more = (start + candidate.entries.size()) < snapshot.entries.size();
+        const auto& candidateEntry = snapshot.entries[start + i];
+        const auto entryBytes = estimateSyncedEntryJsonBytes(candidateEntry) + 1;
+        if (!batch.empty() && estimatedBytes + entryBytes > kClipboardCollectionsMaxPageEncodedBytes) {
+            break;
+        }
+        batch.push_back(candidateEntry);
+        estimatedBytes += entryBytes;
+    }
+
+    auto fitsPage = [&](const std::vector<SyncedClipboardEntry>& entries) -> bool {
+        msg.entries = entries;
+        msg.nextCursor = static_cast<std::int64_t>(start + entries.size());
+        msg.more = static_cast<std::size_t>(msg.nextCursor) < snapshot.entries.size();
         try {
-            auto encoded = encodeClipboardCollectionSyncMessage(candidate);
-            if (encoded.size() <= kClipboardCollectionsMaxPageEncodedBytes) {
-                batch.push_back(std::move(candidateEntry));
-                continue;
-            }
+            return encodeClipboardCollectionSyncMessage(msg).size() <=
+                   kClipboardCollectionsMaxPageEncodedBytes;
         } catch (...) {
+            return false;
         }
-        if (batch.empty()) {
-            candidateEntry.inlinePayloads.clear();
-            batch.push_back(std::move(candidateEntry));
+    };
+
+    // Trim back only if the fast estimate was tighter than actual JSON size.
+    while (!batch.empty() && !fitsPage(batch)) {
+        if (batch.size() == 1) {
+            if (!batch[0].inlinePayloads.empty()) {
+                batch[0].inlinePayloads.clear();
+                if (fitsPage(batch)) break;
+            }
+            break;
         }
-        break;
+        batch.pop_back();
     }
     msg.entries = std::move(batch);
     msg.nextCursor = static_cast<std::int64_t>(start + msg.entries.size());
@@ -1361,6 +1512,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
     }
 
     if (changed) {
+        ++collectionRevision_;
         ++revision_;
         save();
     }
@@ -1368,6 +1520,9 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
 }
 
 std::vector<CollectionBlobTarget> ClipboardHistoryStore::missingCollectionBlobs() const {
+    if (cachedMissingBlobsRevision_ == revision_) {
+        return cachedMissingBlobs_;
+    }
     std::vector<CollectionBlobTarget> out;
     std::set<std::string> seen;
     for (const auto& item : items_) {
@@ -1383,6 +1538,8 @@ std::vector<CollectionBlobTarget> ClipboardHistoryStore::missingCollectionBlobs(
             out.push_back(CollectionBlobTarget{item.contentHashHex, f.type, f.byteCount, f.sha256});
         }
     }
+    cachedMissingBlobs_ = out;
+    cachedMissingBlobsRevision_ = revision_;
     return out;
 }
 
@@ -1395,20 +1552,32 @@ std::optional<ClipboardCollectionSyncMessage> ClipboardHistoryStore::readCollect
         return item.contentHashHex == contentHash && (item.favorite || !item.listIds.empty());
     });
     if (it == items_.end()) return std::nullopt;
-    auto raw = loadItemFormatBytes(*it, type);
-    if (!raw) return std::nullopt;
-    if (offset > raw->size()) return std::nullopt;
-    const auto len = std::min<std::size_t>(maxLength, raw->size() - offset);
+    const auto filename = itemFormatBlobFilename(*it, type);
+    if (filename.empty()) return std::nullopt;
+    const auto meta = getBlobMeta(filename);
+    if (!meta) return std::nullopt;
+    if (offset > meta->byteCount) return std::nullopt;
+    const auto len = std::min<std::size_t>(
+        maxLength, static_cast<std::size_t>(meta->byteCount - offset));
+
+    Bytes chunk(len);
+    if (len > 0) {
+        std::ifstream in(blobsDir() / filename, std::ios::binary);
+        if (!in) return std::nullopt;
+        in.seekg(static_cast<std::streamoff>(offset));
+        in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(len));
+        if (!in || static_cast<std::size_t>(in.gcount()) != len) return std::nullopt;
+    }
 
     ClipboardCollectionSyncMessage msg;
     msg.kind = ClipboardCollectionMessageKind::blobChunk;
     msg.contentHash = contentHash;
     msg.type = type;
     msg.offset = offset;
-    msg.totalBytes = static_cast<std::int64_t>(raw->size());
-    msg.sha256 = toHex(sha256(*raw));
-    msg.data.assign(raw->begin() + offset, raw->begin() + offset + len);
-    msg.finalChunk = (offset + len) == raw->size();
+    msg.totalBytes = static_cast<std::int64_t>(meta->byteCount);
+    msg.sha256 = meta->sha256Hex;
+    msg.data = std::move(chunk);
+    msg.finalChunk = (static_cast<std::uint64_t>(offset) + len) == meta->byteCount;
     return msg;
 }
 
@@ -1426,11 +1595,65 @@ bool ClipboardHistoryStore::commitCollectionBlob(const std::string& contentHash,
     });
     if (it == items_.end()) return false;
 
-    std::map<std::string, Bytes> existingFormats;
-    if (auto loaded = loadFormats(it->id)) existingFormats = std::move(*loaded);
-    existingFormats[type] = bytes;
-    persistItemFormats(*it, existingFormats);
-    populateItemMetadataFromFormats(*it, existingFormats);
+    if (!persistSingleItemFormat(*it, type, bytes, expectedSha256)) return false;
+
+    // Update item metadata without reloading or rewriting sibling blob files.
+    const auto blobs = blobsDir();
+    std::uint64_t totalBytes = 0;
+    for (const auto& ftype : {"public.utf8-plain-text", "public.png", "public.rtf", "public.html"}) {
+        const auto fn = itemFormatBlobFilename(*it, ftype);
+        if (fn.empty()) continue;
+        if (auto bm = blobMetaCache_.find(fn); bm != blobMetaCache_.end()) {
+            totalBytes += bm->second.byteCount;
+        } else {
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(blobs / fn, ec);
+            if (!ec) totalBytes += static_cast<std::uint64_t>(sz);
+        }
+    }
+    if (totalBytes > 0) it->byteCount = totalBytes;
+
+    const bool hasImage = !it->imageBlobFile.empty();
+    const bool hasHtml = !it->htmlBlobFile.empty();
+    const bool hasRtf = !it->rtfBlobFile.empty();
+    if (type == "public.png") {
+        it->kind = "image";
+        it->formatLabel = "PNG 图片";
+        parsePngSize(bytes, it->imageWidth, it->imageHeight);
+        if (it->imageWidth > 0 && it->imageHeight > 0) {
+            it->title = "图片 · " + std::to_string(it->imageWidth) + " × " +
+                        std::to_string(it->imageHeight);
+        } else {
+            it->title = "PNG 图片";
+        }
+        it->preview = it->title;
+    } else if (!hasImage) {
+        if (type == "public.utf8-plain-text") {
+            std::string plainText(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            if (!plainText.empty() && looksLikeLink(plainText)) {
+                it->kind = "link";
+                it->formatLabel = "链接";
+            } else if (hasHtml || hasRtf) {
+                it->kind = "rich";
+                it->formatLabel = hasHtml ? "富文本 (HTML)" : "富文本 (RTF)";
+            } else {
+                it->kind = "text";
+                it->formatLabel = "纯文本";
+            }
+            it->title = makeSingleLineTitle(plainText);
+            it->preview = makePreviewText(plainText);
+        } else if (type == "public.html" || type == "public.rtf") {
+            if (it->kind != "link") {
+                it->kind = "rich";
+                it->formatLabel = hasHtml ? "富文本 (HTML)" : "富文本 (RTF)";
+            }
+            if (it->textBlobFile.empty()) {
+                it->title = it->formatLabel;
+                it->preview = it->formatLabel;
+            }
+        }
+    }
+
     ++revision_;
     save();
     return true;
@@ -1439,10 +1662,22 @@ bool ClipboardHistoryStore::commitCollectionBlob(const std::string& contentHash,
 void ClipboardHistoryStore::removeBlobsFor(const ClipboardHistoryItem& item) const {
     std::error_code ec;
     const auto blobs = blobsDir();
-    if (!item.textBlobFile.empty()) std::filesystem::remove(blobs / item.textBlobFile, ec);
-    if (!item.imageBlobFile.empty()) std::filesystem::remove(blobs / item.imageBlobFile, ec);
-    if (!item.rtfBlobFile.empty()) std::filesystem::remove(blobs / item.rtfBlobFile, ec);
-    if (!item.htmlBlobFile.empty()) std::filesystem::remove(blobs / item.htmlBlobFile, ec);
+    if (!item.textBlobFile.empty()) {
+        std::filesystem::remove(blobs / item.textBlobFile, ec);
+        blobMetaCache_.erase(item.textBlobFile);
+    }
+    if (!item.imageBlobFile.empty()) {
+        std::filesystem::remove(blobs / item.imageBlobFile, ec);
+        blobMetaCache_.erase(item.imageBlobFile);
+    }
+    if (!item.rtfBlobFile.empty()) {
+        std::filesystem::remove(blobs / item.rtfBlobFile, ec);
+        blobMetaCache_.erase(item.rtfBlobFile);
+    }
+    if (!item.htmlBlobFile.empty()) {
+        std::filesystem::remove(blobs / item.htmlBlobFile, ec);
+        blobMetaCache_.erase(item.htmlBlobFile);
+    }
 }
 
 void ClipboardHistoryStore::pruneIfNeeded() {

@@ -19,6 +19,9 @@ typedef struct DfwHandle DfwHandle;
 DFW_API DfwHandle* dfw_create(const char* data_dir_utf8);
 DFW_API void dfw_destroy(DfwHandle* handle);
 
+// Monotonic state revision for zero-allocation idle polling; changes whenever engine state or remoteOpen updates.
+DFW_API std::uint64_t dfw_get_state_revision(DfwHandle* handle);
+
 // Returned strings are UTF-8 heap allocations; release with dfw_free_string.
 DFW_API char* dfw_get_state_json(DfwHandle* handle);
 DFW_API char* dfw_get_history_json(DfwHandle* handle);
