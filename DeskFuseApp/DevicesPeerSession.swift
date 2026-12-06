@@ -947,7 +947,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 return nil
             }()
-            guard let target else { return }
+            guard let target else {
+                self.scheduleRouteReevaluationAfterCooldown()
+                return
+            }
             let token = "\(target.name):\(target.index)"
             self.attemptedAutoUpgradeRoutes[token] = NativePairingClock.milliseconds
             self.pendingAutoUpgradeTarget = token
@@ -979,7 +982,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private func scheduleRouteReevaluationAfterCooldown() {
         routeReevaluationTask?.cancel(); routeReevaluationTask = nil
         guard mainActive, canSwitchRoute,
-              let delay = MainRouteUpgradePolicy.nextCooldownExpiry(attemptedAutoUpgradeRoutes, now: NativePairingClock.milliseconds)
+              let delay = MainRouteUpgradePolicy.reevaluationDelay(
+                  attemptedAutoUpgradeRoutes, now: NativePairingClock.milliseconds, isBusy: isBusyForAutoRouteUpgrade)
         else { return }
         routeReevaluationTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(delay) + 250))

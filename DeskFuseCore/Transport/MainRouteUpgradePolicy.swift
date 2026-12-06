@@ -53,6 +53,22 @@ public enum MainRouteUpgradePolicy: Sendable {
             .min()
     }
 
+    /// How long a session that is busy (input control, transfers, audio) waits before re-checking
+    /// for a better route. Busy only defers an upgrade; without a re-check the session stayed on
+    /// a slower medium for good once the user had crossed into the peer during evaluation.
+    public static let busyRecheckMilliseconds: UInt64 = 10_000
+
+    /// Delay before the next upgrade evaluation, or `nil` when nothing can change it.
+    public static func reevaluationDelay(
+        _ attempts: [String: UInt64],
+        now: UInt64,
+        isBusy: Bool
+    ) -> UInt64? {
+        let cooldown = nextCooldownExpiry(attempts, now: now)
+        guard isBusy else { return cooldown }
+        return min(cooldown ?? busyRecheckMilliseconds, busyRecheckMilliseconds)
+    }
+
     public static func rank(
         for interfaceName: String,
         in availableInterfaces: [NativeNetworkInterface]

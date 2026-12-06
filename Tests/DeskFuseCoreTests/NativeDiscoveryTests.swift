@@ -585,6 +585,20 @@ struct NativeDiscoveryTests {
     }
 
     @Test
+    func busySessionKeepsRecheckingSoItUpgradesOnceIdle() {
+        let busy = MainRouteUpgradePolicy.busyRecheckMilliseconds
+        // Busy with no cooldown used to schedule nothing, stranding the link on wired.
+        #expect(MainRouteUpgradePolicy.reevaluationDelay([:], now: 5_000, isBusy: true) == busy)
+        #expect(MainRouteUpgradePolicy.reevaluationDelay([:], now: 5_000, isBusy: false) == nil)
+        // A cooldown expiring sooner than the busy re-check still wins.
+        let attempts: [String: UInt64] = ["bridge0:17": 0]
+        let soon = MainRouteUpgradePolicy.attemptCooldownMilliseconds - 2_000
+        #expect(MainRouteUpgradePolicy.reevaluationDelay(attempts, now: soon, isBusy: true) == 2_000)
+        #expect(MainRouteUpgradePolicy.reevaluationDelay(attempts, now: soon, isBusy: false) == 2_000)
+        #expect(MainRouteUpgradePolicy.reevaluationDelay(attempts, now: 0, isBusy: true) == busy)
+    }
+
+    @Test
     func routeUpgradeAttemptsExpireAfterCooldownInsteadOfBlacklistingForever() {
         let cooldown = MainRouteUpgradePolicy.attemptCooldownMilliseconds
         let attempts: [String: UInt64] = ["bridge0:17": 1_000, "en0:7": 20_000]
