@@ -50,22 +50,32 @@ struct DFGlassPanelChrome: ViewModifier {
 struct DFGlassCapsuleTrack<Content: View>: View {
     let padding: CGFloat
     let luminous: Bool
+    let legible: Bool
     @ViewBuilder let content: () -> Content
     @Environment(\.colorScheme) private var scheme
 
-    init(padding: CGFloat = 3, luminous: Bool = false, @ViewBuilder content: @escaping () -> Content) {
+    init(
+        padding: CGFloat = 3,
+        luminous: Bool = false,
+        legible: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
         self.padding = padding
         self.luminous = luminous
+        self.legible = legible
         self.content = content
+    }
+
+    private var fill: Color {
+        if luminous { return DFPalette.glassStageTrackFill(scheme) }
+        if legible { return DFPalette.glassLegibleTrack(scheme) }
+        return DFPalette.glassTrack(scheme)
     }
 
     var body: some View {
         content()
             .padding(padding)
-            .background(
-                luminous ? DFPalette.glassStageTrackFill(scheme) : DFPalette.glassTrack(scheme),
-                in: Capsule()
-            )
+            .background(fill, in: Capsule())
             .overlay {
                 if luminous {
                     Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)

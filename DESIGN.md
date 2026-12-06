@@ -1,0 +1,120 @@
+# DeskFuse 设计系统与界面契约
+
+本文是 DeskFuse（macOS 14+ 原生 Swift 6 + SwiftUI/AppKit 客户端）唯一的界面与交互真相源。新增或修改任何 `DeskFuseApp/` 视图代码前先对照本文；产品官网的独立视觉规范见 [web/DESIGN.md](web/DESIGN.md)。
+
+## 1. 核心原则
+
+以「普通用户三分钟内连上第二台电脑并用起来」为唯一评判标准：
+
+1. **不用想就会用**：每个页面一眼回答「这是哪里、能做什么、下一步点哪」。直接操作优先于表单（点屏幕、鼠标热点、能力卡片或步骤节点），不发明多余开关。
+2. **出错不迷惑**：可操作错误常驻直到处理或显式关闭，讲清「发生了什么 + 现在能做什么」；原始诊断文本留在「复制详情 / 反馈问题」，且严格脱敏（不含剪贴板正文、设备私钥、身份或明文凭据）。
+3. **不虚构能力**：没有后端支持的能力不放死按钮；打开窗口不自动启动剪贴板采集、输入捕获、音频或网络监听，每次权限与连接方向均显式触发。
+4. **随时能反馈**：主窗口侧栏底部、菜单栏面板、安装窗口、错误提示和设置「关于」页的反馈入口一步可达。
+
+## 2. 窗口壳层与信息架构
+
+- **单主窗口**：由 `MainWindowController` 统一持有，侧栏导航和快捷键仅切页，不弹独立功能窗口。
+- **窗口尺寸**：默认 `1180 × 820 pt`，最小 `1000 × 660 pt`。所有分栏页面必须适配最小尺寸，空间不足时折叠侧栏或切换紧凑布局，禁止裁切。
+- **顶栏与去重**：212 pt 固定宽侧栏 + 44 pt 顶栏面包屑（`DFTopBar` 统一呈现 `分组 / 页面`）。**主内容区顶部禁止重复与当前页面同名的大号标题**（如 `DFType.display` / `DFType.pageTitle`），直接进入首块业务内容。
+
+侧栏结构（以 [MainWindow.swift](DeskFuseApp/MainWindow.swift) 为准）：
+
+```text
+DeskFuse
+ ├ 基础
+ │  ├ 剪贴板          clipboard
+ │  ├ 键鼠共享        input
+ │  └ 局域网传输      files
+ ├ 高级
+ │  ├ 麦克风共享      microphone
+ │  ├ 鼠标按键 Beta   mouse
+ │  ├ 远程桌面        remoteDesktop
+ │  ├ 远程应用        remoteApplications
+ │  ├ 工作流          workflows
+ │  └ AI 集成         ai
+ ├ 配置
+ │  └ 设备            devices
+ └ 设置               settings（通用 / 权限 / 关于）
+底部：整体健康指示（点击展开问题清单与修复动作）+ 帮助菜单
+```
+
+## 3. 材质层级与设计令牌
+
+**唯一令牌源**：[DFTokens.swift](DeskFuseApp/DesignSystem/DFTokens.swift)，共享原语位于 [DFComponents.swift](DeskFuseApp/DesignSystem/DFComponents.swift)、[DFButtons.swift](DeskFuseApp/DesignSystem/DFButtons.swift) 与 [DFGlassPanel.swift](DeskFuseApp/DesignSystem/DFGlassPanel.swift)。
+
+### 四层材质模型（Liquid Glass + 实体阅读面）
+
+| 层级 | 修饰器 / 容器 | 规则 |
+| :--- | :--- | :--- |
+| 整窗外框与侧栏 | `MainWindowController` + `dfGlassWindowChrome()` | macOS 26+ 使用 AppKit 原生 `NSGlassEffectView` + 轻垫层；macOS 14–15 降级为 `NSVisualEffectView(.sidebar)`；开启「降低透明度」退回不透明侧栏色。 |
+| 主内容舞台 | `dfGlassStageSheet()` | **实体纯净底板**（不透窗后杂色画面），保证文字与表格清晰度；连续圆角 `DFRadius.glassInner`（18 pt）+ 极细描边。 |
+| 内容卡片（柔雾瓷块） | `dfGlassBlock()` / `dfCard()` | 浅色高明度白块、深色深雾块 + 细腻镜面边；选中态使用系统强调色描边与柔和光晕，**不靠放大字号表达选中**。 |
+| 顶层悬浮胶囊 / 浮层 | `dfGlassPill()` / `dfGlassFloatingSurface()` / `DFGlassPanelChrome` | macOS 26+ 使用原生 `.glassEffect`（或 `NSGlassEffectView`）；macOS 14–15 降级 `.regularMaterial`；降低透明度退回 `DFPalette.elevated`。 |
+
+### 关键令牌速查
+
+| 维度 | 约定 |
+| :--- | :--- |
+| 字号（`DFType`） | `title` 15 semibold、`section` 12.5 semibold、`body` 13、`detail` 12、`caption` 11、`tiny` 10、`metric` 24 / `heroMetric` 40（均带 `.monospacedDigit()`）、`mono` 11.5、`keycap` 12 rounded。 |
+| 圆角（`DFRadius`） | 细条 4、徽标 6、控件 8、行 9、卡片 12、浮层/瓷块 16、舞台内圆角 18、浮窗外壳 24。 |
+| 间距（`DFSpace`） | 2 / 4 / 8 / 12 / 16 / 24 / 32 / 48；页内边距 `DFMetrics.pageInset`（20），表单最大宽 `DFMetrics.formMaxWidth`（720）。 |
+| 颜色（`DFPalette` / `DFTone`） | 强调色 `DFPalette.accent`（浅色 `#3276F3` / 深色 `#5C96FF`）；语义色 `success` / `warning` / `danger` / `beta`；有线链路 `linkWired`（青绿色，避免与在线绿混淆）。 |
+| 控件与行高（`DFMetrics`） | 常规控件 32 pt、紧凑 26 pt、图标按钮 28 pt、普通行 34 pt、卡片行 48 pt。 |
+| 动效（`DFMotion`） | `snappy`（0.24s 弹簧）用于交互反馈、`settle`（0.38s）用于状态落定、`page`（0.18s easeOut）用于切页；所有动效通过 `withMotion` 包装，开启「减弱动态效果」自动跳过。 |
+
+### 自动守卫（CI 强制拦截）
+
+[scripts/check-ui-tokens.sh](scripts/check-ui-tokens.sh) 禁止在 `DeskFuseApp/DesignSystem/` 之外出现：
+- `.font(.system(size: ...))` 或 `.font(.caption/.body/.headline/...)`（一律改用 `DFType`）
+- `cornerRadius: <数字>`（一律改用 `DFRadius`）
+- `Color.red` / `.orange` / `.blue` / `.gray` 等非语义调色（一律改用 `DFPalette` / `DFTone`）
+- `.borderedProminent`（改用 `.df(.primary)`）、`Color.accentColor`（改用 `DFPalette.accent`）、已废弃的 `.foregroundColor(`（改用 `.foregroundStyle`）
+- **任何位置的 `.help(` 或 `.accessibilityHint(`**：当前 macOS 构建下 SwiftUI tooltip 桥接在命中测试时会崩溃；纯图标按钮统一使用 `.accessibilityLabel` 或可见说明文字。
+
+单行确需豁免（如色板结构体字段）时在行尾标注 `// ui-tokens: allow <原因>`。
+
+## 4. 页面与核心领域约定
+
+- **剪贴板**：三栏布局（分类/列表 196 pt、历史 330/360 pt、预览自适应），支持列表与瀑布流；窄窗折叠左栏为筛选菜单。搜索框自动承接初始键盘焦点。同步开关只在页头一处；「复制」是主动作且不修改原条目；OCR 仅显式触发并保留未识别/无文字/部分结果/失败态。
+- **剪贴板历史预览（主窗口空格、眼睛按钮、格式菜单与悬浮窗）**：由对应应用窗口直接持有预览条目（禁止使用进程级 `QLPreviewPanel`，由 `scripts/tests/test_history_preview_ownership.py` 守卫）。普通内容居中大尺寸显示；图片按原比例撑满内容区，不裁切、不留侧栏，保留实况文本划选和复制。
+- **键鼠共享**：点阵画布承载真实显示器缩略图与拖拽排布、主控/接收显式控制、参与者列表，以及分开的「辅助功能」与「输入监控」权限行。本机接收与源端控制互斥；显示拓扑变更立即撤权停会，不静默续接拖动。
+- **局域网传输**：发送区（拖放/选文件 + 选设备）+ 不可变快照说明 + 传输队列（接收确认、取消、重试、清理）+ 手机扫码局域网快传。主动发送的文件落盘到对端「下载」，不覆盖剪贴板。
+- **麦克风共享**：接收端 / 提供端分段切换 + 双方 Mac 硬件底座（`DeviceProductIconView`）+ 实时声压电平舞台；驱动安装、修复、卸载与系统路径收进底部维护弹层，不占主画布。
+- **鼠标按键（Beta）**：点阵舞台展示 G502 / MX Master 实拍图（侧面/顶部）及通用鼠标俯视示意图、细线引出浮标卡片、按 App 配置文件切换器，以及底部悬浮胶囊控制栏（视角、DPI、SmartShift、同步）。
+- **远程桌面 & 远程应用**：按设备切换远端桌面或单应用窗口，硬件编解码承载画面并将键鼠/滚轮/系统快捷键作用于远端 Mac；分辨率、编码、帧率与诊断细节收进窗口次级菜单。
+- **工作流**：列表 + 步骤流水线 + 执行面板；自动规则采用 `触发 → 条件 → 动作` 结构。空库只展示一个全宽 `DFEmptyState`。
+- **AI 集成**：提供本地 `deskfuse` CLI / Skill 安装状态、能力一览与调用活动时间线。
+- **设备与配对**：
+  - 液态玻璃拓扑舞台（中心本机枢纽 + 曲线连接对端卡片，超出容量自动分页，底部聚焦操作栏）+ 路由/局域网更新/配对区域。
+  - 发起配对 → 对端弹出原生「允许 / 拒绝」确认窗（不展示也不要求核对指纹）；后台执行 SPKI 证书 pin、`PairingContext` 校验与新 pinned 连接完成持久化。
+  - 已保存信任列表只表示本机已记录信任，不表示在线或会话就绪；仅当双向 Ready 且重读信任有效才显示「已连接」。
+  - 关闭窗口停止未建立的等待/连接，保留活跃业务会话；解除配对是明确的本机操作（带原生确认），先关关联会话再移除本机信任，不宣称删除对端记录。
+  - 配对且双方支持时默认开启剪贴板自动同步，支持按单台设备暂停并跨重连/重启持久化；新下载不覆盖更新的本机复制。
+- **设置**：固定为「通用、权限、关于」三大分类。长路径在标签下方等宽折行，不撑坏数值行。
+
+## 5. 辅助窗口与浮层
+
+- **菜单栏剪贴板面板**：使用 `NSGlassEffectView` 液态玻璃外壳（`HistoryPanelController`），沿用与主窗口一致的行高、选中态、主「复制」动作与键盘契约（方向键 / Return / Option-Return / Escape）。
+- **方形文件暂存抽屉（File Shelf）**：紧凑态 `240 × 240 pt`（最近 3 项扇形叠放，最新居中置顶），展开态 `480 × 420 pt`（四列缩略图逐项管理）。macOS 26+ 使用 `.clear` 样式 `NSGlassEffectView`。默认不常驻，经拖拽晃动、菜单栏或快捷键在鼠标所在屏幕可用区唤出；拖入追加去重、小窗拖出全部、拖出完成后才移除；右上角纸飞机菜单提供单级在线设备整批发送（不展开二级菜单）。仅保留本机引用，不承诺持久化备份。
+- **独立安装窗口**：从 DMG 或 `/Applications` 之外启动发行版 `DeskFuse.app` 时优先弹出，不初始化主引擎；走「欢迎 → 签名校验并替换安装 → 打开」三步，安装中禁止重复操作。
+- **首次运行引导（`OnboardingFlow`）**：两步全页向导（1. 系统权限说明与逐项引导；2. 功能开关与循环演示动画）。完成后按当前引导版本记入 `UserDefaults`；日常权限坚持按需申请，仅在确实需要重启的权限（屏幕录制、完全磁盘访问）已授未生效时展示「重新打开」提示。
+
+## 6. 交互与热区铁律
+
+1. **热区必须覆盖完整视觉边界**：分段开关分格、胶囊、整行按钮、图标按钮绝不能只响应文字或图标像素。使用 `.buttonStyle(.plain)` 或透明态控件时，必须在最终 `padding` / `frame` 之后显式补 `.contentShape(...)`（`Rectangle()` / `Capsule()` / `RoundedRectangle(...)`）。图标按钮最小热区不低于 `22–28 pt`。
+2. **异步操作不卡主线程**：Keychain 访问、信任文件 fsync、大文件读写与 OCR 均在后台或独立 worker 执行，不在 UI 回调中同步阻塞。
+3. **空态必须给下一步**：所有空态统一用 `DFEmptyState`，说明为何为空并提供一个主动作。
+4. **错误先自助后求助**：按钮顺序为「重试 / 前往授权 / 复制详情」在前，「反馈问题…」在后。
+
+## 7. 视觉验证与验收边界
+
+```sh
+./scripts/check-ui-tokens.sh
+swift build --target DeskFuseApp
+# 批量渲染全页面截图（浅色 / 深色 / 1000×660 窄窗 / 辅助窗口）
+.build/debug/DeskFuseNativeApp --ui-gallery --developer --evidence-directory /tmp/deskfuse-ui
+# 交互式预览（临时历史库、内存身份、私有剪贴板，不碰 Keychain 与系统剪贴板）
+.build/debug/DeskFuseNativeApp --ui-preview
+```
+
+静态守卫、编译通过和 `--ui-gallery` 截图仅证明构建与渲染健康，不能替代真实菜单、指针热区、键盘焦点、VoiceOver、真实 TCC 权限、剪贴板预览实况文本与双 Mac 实机验收。

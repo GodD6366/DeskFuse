@@ -188,7 +188,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.view.autoresizingMask = [.width, .height]
         self.hostingController = hosting
-        if #available(macOS 26.0, *) {
+        if #available(macOS 26.0, *), !DFDeveloper.galleryCapture {
             let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: panel.frame.size))
             glass.style = .regular
             glass.cornerRadius = DFRadius.glassShell

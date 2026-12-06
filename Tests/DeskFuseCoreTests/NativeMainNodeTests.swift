@@ -465,7 +465,11 @@ struct NativeMainNodeTests {
         )
         defer { client.close(); server.close() }
         _ = try await server.startAccepting(bindHost: nil)
-        let serviceName = "DeskFuse-" + String(fixture.second.deviceID.fingerprint.prefix(12)) + "-main"
+        let serviceName = NativeDiscovery.serviceName(
+            identity: fixture.second.deviceID,
+            purpose: .main,
+            intendedPeer: fixture.first.deviceID
+        )
         let endpoint = NWEndpoint.service(name: serviceName, type: NativeDiscovery.serviceType, domain: "local.", interface: nil)
         try client.connect(endpoint: endpoint)
         try await fixture.wait { client.isActive && server.isActive }

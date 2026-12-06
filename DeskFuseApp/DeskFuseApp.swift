@@ -1226,8 +1226,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             try await waitForPairing { !devices.localFingerprint.isEmpty }
             report["step"] = "pair-peer"
             report["pairing"] = try await pairGalleryPeer(devices: devices, peer: peer)
+            // 没有辅助功能/输入监控授权的机器上主控无法启动，这里继续渲染其余页面而不是整体失败。
             devices.enableAsInputController()
-            try await waitForPairing { devices.routingLayout?.remoteDisplays.isEmpty == false }
+            try? await waitForPairing { devices.routingLayout?.remoteDisplays.isEmpty == false }
             // Seed a realistic asymmetric two-Mac flush layout (e.g. 1512x982 MacBook Pro bottom-aligned
             // flush left of the local screen) so the gallery screenshot verifies real proportional display
             // sizing and 2D alignment rather than loopback identical monitors.
@@ -1253,6 +1254,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                 ("clipboard", .clipboard),
                 ("input", .input),
                 ("files", .files),
+                ("remote", .remoteControl),
                 ("microphone", .microphone),
                 ("mouse", .mouse),
                 ("workflows", .workflows),
@@ -1281,7 +1283,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             }
             controller.window?.appearance = NSAppearance(named: .darkAqua)
             for (name, page) in [("clipboard", NativePage.clipboard), ("input", .input),
-                                 ("mouse", .mouse), ("devices", .devices)] {
+                                 ("mouse", .mouse), ("devices", .devices),
+                                 ("files", .files), ("remote", .remoteControl),
+                                 ("workflows", .workflows), ("ai", .ai)] {
                 images += try await galleryShot(controller, page: page, name: "\(name)-dark", evidence: evidence)
             }
             MicrophonePageView.galleryPreviewSide = "provider"
@@ -1323,7 +1327,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
             images += try await galleryAuxiliaryShots(controller: controller, devices: devices, evidence: evidence)
             report["images"] = images
-            report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 27
+            report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 31
         } catch {
             report["passed"] = false
             report["error"] = String(describing: error)
@@ -1434,7 +1438,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             ("https://github.com/GodD6366/DeskFuse\n项目问题与反馈入口", "com.apple.Safari"),
             ("func pair(_ peer: Peer) async throws -> Session {\n    try await peer.connect()\n}", "com.apple.Terminal"),
             ("会议记录\n讨论双机配对、撤权恢复与键盘共享的默认关闭行为。", "com.apple.TextEdit"),
-            (String(repeating: "长文本夹具：跨设备剪贴板只在明确接收后写入本机历史。\n", count: 40), "com.apple.finder"),
+            (Array(repeating: ["周三例会：确认剪贴板只在明确接收后写入本机历史。",
+                               "跨屏时指针从屏幕边缘滑出，就切换到下一台电脑。",
+                               "文件发送后直接落在对端的下载文件夹，不改动剪贴板。",
+                               "远程控制需要先在对端确认，之后每次打开自动连接。"], count: 10).joined().joined(separator: "\n"), "com.apple.finder"),
         ]
         for fixture in fixtures {
             _ = try await session.insertFixture(text: fixture.text, sourceAppID: fixture.appID)
@@ -1484,7 +1491,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if let category { controller.state.settingsCategory = category }
         controller.state.page = page
         if page.needsDevices { _ = controller.state.startDevices() }
-        try await Task.sleep(for: .milliseconds(700))
+        try await Task.sleep(for: .milliseconds(page == .remoteControl ? 4000 : 700))
         try snapshot(controller, at: evidence.appendingPathComponent("\(name).png"))
         return ["\(name).png"]
     }
@@ -1641,12 +1648,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     private func snapshot(_ controller: HistoryWindowController, at url: URL) throws {
-        guard let view = controller.window?.contentView else { throw AppActionError.sessionUnavailable }
-        view.layoutSubtreeIfNeeded()
-        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw AppActionError.sessionUnavailable }
-        view.cacheDisplay(in: view.bounds, to: bitmap)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw AppActionError.sessionUnavailable }
-        try data.write(to: url)
+        try snapshotWindow(controller, at: url)
     }
 
     private func loadSelectedDetail(_ id: UUID, model: HistoryModel) async throws {

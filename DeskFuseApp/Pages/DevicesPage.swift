@@ -79,7 +79,7 @@ struct DevicesPageView: View {
             }
             Button("取消", role: .cancel) { forgetting = nil }
         } message: {
-            Text("本机将移除信任记录，并关闭当前会话。对端的记录需要在对端单独解除；之后重新配对即可恢复。")
+            Text("本机将移除信任记录并关闭当前会话，且不会再自动重新加入这台设备。若需彻底断开，请在对端单独移除。")
         }
     }
 
@@ -940,6 +940,17 @@ private struct PeerDetailView: View {
         return session.mainError
     }
 
+    private var trustProvenanceLabel: String {
+        let date = peer.trustedAt.formatted(date: .abbreviated, time: .omitted)
+        if let introducerID = peer.introducedBy {
+            if let introducerName = model.peers.first(where: { $0.deviceID == introducerID })?.name {
+                return "经由「\(introducerName)」自动加入 · \(date)"
+            }
+            return "自动加入网络 · \(date)"
+        }
+        return "配对于 \(date)"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
             if let error = activeIssueMessage {
@@ -1009,7 +1020,7 @@ private struct PeerDetailView: View {
             DFGlassDivider()
 
             HStack(spacing: DFSpace.s) {
-                Text("配对于 \(peer.trustedAt.formatted(date: .abbreviated, time: .omitted))")
+                Text(trustProvenanceLabel)
                     .font(DFType.caption)
                     .dfSecondaryText()
                     .lineLimit(1)
@@ -1745,7 +1756,7 @@ struct AddDeviceSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: DFSpace.xs) {
                     Text("添加电脑").font(DFType.pageTitle)
-                    Text("在另一台 Mac 上打开 DeskFuse 即可发现。点「添加」后，在对端允许请求。")
+                    Text("在另一台 Mac 上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联，无需逐一配对。")
                         .font(DFType.detail).dfSecondaryText()
                 }
                 Spacer()
@@ -1785,8 +1796,8 @@ struct AddDeviceSheet: View {
                     DFIcon(.shield, size: 18)
                         .foregroundStyle(DFPalette.accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("「\(request.name)」请求配对").font(DFType.bodyMedium)
-                        Text("允许后将保存互信并建立连接。").font(DFType.caption).dfSecondaryText()
+                        Text("「\(request.name)」请求加入网络").font(DFType.bodyMedium)
+                        Text("允许后将保存互信，并与网内已配对设备自动互联。").font(DFType.caption).dfSecondaryText()
                     }
                     Spacer()
                     Button("拒绝") { model.rejectPairing(request) }

@@ -24,6 +24,7 @@ public struct ControlEffects: Sendable {
     public var audio: AudioControlMessage?
     public var update: UpdateWireMessage?
     public var routeEndpoints: PeerRouteAdvertisement?
+    public var networkMembership: NetworkMembershipMessage?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -169,6 +170,11 @@ public struct ControlSession: Sendable {
                 guard negotiated.contains(.routeProbe) else { throw ControlProtocolError.unsupportedCapability }
                 guard try ad.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(routeEndpoints: ad)
+            case let .networkMembership(remote, message):
+                try requireActive(remote)
+                guard negotiated.contains(.networkMembership) else { throw ControlProtocolError.unsupportedCapability }
+                guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
+                return ControlEffects(networkMembership: message)
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
@@ -252,6 +258,12 @@ public struct ControlSession: Sendable {
         guard negotiated.contains(.routeProbe) else { throw ControlProtocolError.unsupportedCapability }
         guard try ad.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .routeEndpoints(binding, ad)
+    }
+    public func networkMembership(_ message: NetworkMembershipMessage) throws -> ControlMessage {
+        guard isActive, let binding else { throw ControlProtocolError.notReady }
+        guard negotiated.contains(.networkMembership) else { throw ControlProtocolError.unsupportedCapability }
+        guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
+        return .networkMembership(binding, message)
     }
     private func requireUpdateCapability(for message: UpdateWireMessage) throws {
         guard negotiated.contains(.updates) else { throw ControlProtocolError.unsupportedCapability }

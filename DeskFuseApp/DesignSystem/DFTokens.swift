@@ -266,16 +266,28 @@ enum DFPalette {
 
     // MARK: - 剪贴板浮窗「柔雾瓷块」液态玻璃与卡片分层令牌
 
+    /// 剪贴板浮窗外壳垫层：原生玻璃会透出背后壁纸/窗口明暗，垫一层同向明度色把底色稳定在
+    /// 已知亮度区间，保证壳体上直接承载的标签与图标在任意背景下都可读。
     static func glassSurfaceScrim(_ scheme: ColorScheme) -> Color {
         scheme == .dark
-            ? Color.black.opacity(0.10)
-            : Color.black.opacity(0.032)
+            ? Color.black.opacity(0.25)
+            : Color.white.opacity(0.40)
     }
     static func glassTrack(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.068)
     }
     static func glassPill(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.058)
+    }
+    /// 直接压在浮窗玻璃上的胶囊轨道（筛选标签、工具岛），自带同向明度底，不依赖背后内容。
+    static func glassLegibleTrack(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.22) : Color.white.opacity(0.55)
+    }
+    /// 浮窗玻璃上未选中标签/图标的文字色，较 `secondaryText` 更高对比（最差背景下 ≥ 4.5:1）。
+    static func glassLegibleText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0xDA / 255.0, green: 0xDA / 255.0, blue: 0xDA / 255.0)
+            : Color(red: 0x3A / 255.0, green: 0x3A / 255.0, blue: 0x3A / 255.0)
     }
     static func glassActivePill(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0.27, green: 0.28, blue: 0.33) : .white

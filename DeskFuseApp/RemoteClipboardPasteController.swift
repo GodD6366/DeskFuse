@@ -33,8 +33,11 @@ final class RemoteClipboardPasteController: ObservableObject {
     @Published private(set) var receivedBytes = 0
     @Published private(set) var totalBytes = 0
     @Published private(set) var progress: Double?
+    /// True once Command-V opened the HUD: the offer is committed, so only
+    /// completion, a real failure, or the user's cancel may end the transfer.
     @Published private(set) var active = false
     @Published private(set) var failed = false
+    @Published private(set) var finished = false
 
     private let board: NSPasteboard
     private let isInputControlling: @MainActor () -> Bool
@@ -68,7 +71,7 @@ final class RemoteClipboardPasteController: ObservableObject {
     /// paste stale content or metadata text.
     @discardableResult
     func publish(_ offer: Offer, expectedGeneration: Int) -> Int? {
-        guard !stopped, incomingGeneration == expectedGeneration else { return nil }
+        guard !stopped, !active, incomingGeneration == expectedGeneration else { return nil }
         let markerID = UUID()
         let payload = RemoteClipboardPasteMarker.Payload(
             id: markerID,
@@ -95,13 +98,9 @@ final class RemoteClipboardPasteController: ObservableObject {
         receivedBytes = 0
         progress = nil
         failed = false
-        if active {
-            status = progressStatus(received: 0, total: offer.totalBytes)
-            showPanel()
-        } else {
-            status = nil
-            dismissPanel()
-        }
+        finished = false
+        status = nil
+        dismissPanel()
         refresh()
         return generation
     }
@@ -156,6 +155,29 @@ final class RemoteClipboardPasteController: ObservableObject {
     }
 
     func didFail(offerID: UUID, message: String) {
+        finish(offerID: offerID, message: message, isFailure: true)
+    }
+
+    /// The committed transfer ran to the end, but a newer local copy now owns
+    /// the clipboard: keep the user's copy and report completion instead of
+    /// pasting over it.
+    func didFinishWithoutPaste(offerID: UUID) {
+        guard placeholder?.offer.offerID == offerID else { return }
+        finished = true
+        finish(
+            offerID: offerID,
+            message: "传输完成。你刚复制的内容已保留；这份内容可在剪贴板历史中取用。",
+            isFailure: false
+        )
+    }
+
+    func clearIfOwned(offerID: UUID? = nil) {
+        guard let current = placeholder else { return }
+        if let offerID, current.offer.offerID != offerID { return }
+        finish(offerID: current.offer.offerID, message: "连接已断开，未能完成跨设备传输。", isFailure: true)
+    }
+
+    private func finish(offerID: UUID, message: String, isFailure: Bool) {
         guard placeholder?.offer.offerID == offerID else { return }
         let wasActive = active
         placeholder = nil
@@ -164,41 +186,23 @@ final class RemoteClipboardPasteController: ObservableObject {
         progress = nil
         stopTap()
         if wasActive {
-            showTransientNotice(message, isFailure: true)
-        } else {
-            dismissPanel()
-        }
-    }
-
-    func clearIfOwned(offerID: UUID? = nil) {
-        guard let current = placeholder else { return }
-        if let offerID, current.offer.offerID != offerID { return }
-        let wasActive = active
-        placeholder = nil
-        pendingPasteTarget = nil
-        active = false
-        progress = nil
-        stopTap()
-        if wasActive {
-            showTransientNotice("连接已断开，未能完成跨设备传输。", isFailure: true)
+            showTransientNotice(message, isFailure: isFailure)
         } else {
             dismissPanel()
         }
     }
 
     func refresh() {
-        if let current = placeholder, !ownsClipboard {
+        guard let current = placeholder else {
+            stopTap()
+            return
+        }
+        if !ownsClipboard, !active {
             placeholder = nil
             pendingPasteTarget = nil
-            active = false
             progress = nil
             stopTap()
             dismissPanel()
-            _ = current
-            return
-        }
-        guard let current = placeholder else {
-            stopTap()
             return
         }
         let available = current.offer.online()
@@ -231,8 +235,10 @@ final class RemoteClipboardPasteController: ObservableObject {
     /// Immediately retires any remote-transfer placeholder HUD and pending
     /// Command-V replay when the user explicitly copies/pastes another history
     /// entry locally, while letting the background history download finish into
-    /// SQLite without overwriting the user's new clipboard.
+    /// SQLite without overwriting the user's new clipboard. A committed HUD
+    /// transfer keeps running; its paste is skipped at the end.
     func supersedeByLocalCopy() {
+        guard !active else { return }
         placeholder = nil
         pendingPasteTarget = nil
         active = false
@@ -276,20 +282,21 @@ final class RemoteClipboardPasteController: ObservableObject {
         showPanel()
         dismissTask?.cancel()
         dismissTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(isFailure ? 4 : 2.5)) } catch { return }
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
             guard let self, !self.active else { return }
             self.dismissPanel()
         }
     }
 
     private func progressStatus(received: Int, total: Int) -> String {
-        guard total > 0 else { return "正在获取内容，完成后自动粘贴…" }
+        let ending = ownsClipboard ? "完成后自动粘贴" : "完成后存入剪贴板历史"
+        guard total > 0 else { return "正在获取内容，\(ending)" }
         if received >= total {
-            return "正在校验并写入剪贴板…"
+            return ownsClipboard ? "正在校验并写入剪贴板…" : "正在校验…"
         }
         let receivedText = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
         let totalText = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
-        return "正在传输 \(receivedText) / \(totalText)，完成后自动粘贴"
+        return "正在传输 \(receivedText) / \(totalText)，\(ending)"
     }
 
     private func startTap() {
@@ -352,6 +359,14 @@ final class RemoteClipboardPasteController: ObservableObject {
         ) else {
             return false
         }
+        return commitPaste(into: target)
+    }
+
+    /// Command-V on the placeholder commits the offer: the HUD opens, and from
+    /// here only completion, a real failure, or the user's cancel ends it.
+    @discardableResult
+    func commitPaste(into target: NativeWorkflowPasteTarget) -> Bool {
+        guard let placeholder else { return false }
         if active {
             pendingPasteTarget = target
             showPanel()
@@ -373,20 +388,29 @@ final class RemoteClipboardPasteController: ObservableObject {
             existing.orderFrontRegardless()
             return
         }
-        let rect = NSRect(x: 0, y: 0, width: 340, height: 148)
+        let rect = NSRect(x: 0, y: 0, width: 340, height: 124)
         let panel = NSPanel(
             contentRect: rect,
-            styleMask: [.titled, .nonactivatingPanel],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        panel.title = "跨设备粘贴"
         panel.level = .floating
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovable = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.contentView = NSHostingView(
-            rootView: RemoteClipboardPasteHUD(model: self).padding(DFSpace.m)
+        let hosting = NSHostingView(
+            rootView: RemoteClipboardPasteHUD(model: self)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(DFSpace.m)
+                .dfGlassFloatingSurface(cornerRadius: DFRadius.glassShell)
         )
+        // Frame-based hosting keeps the panel at one size; content constraints would resize the window on every status change.
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView = hosting
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main {
             panel.setFrameTopLeftPoint(.init(
                 x: screen.visibleFrame.maxX - rect.width - DFSpace.m,
@@ -400,30 +424,39 @@ final class RemoteClipboardPasteController: ObservableObject {
 
 private struct RemoteClipboardPasteHUD: View {
     @ObservedObject var model: RemoteClipboardPasteController
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.s) {
             HStack(spacing: DFSpace.xs) {
-                Text("正在接收\(model.title ?? "剪贴板内容")")
+                DFIcon(.download, size: 15)
+                    .foregroundStyle(DFPalette.accent)
+                Text("\(model.finished ? "已接收" : "正在接收")\(model.title ?? "剪贴板内容")")
                     .font(DFType.bodyMedium)
                     .lineLimit(1)
                 Spacer()
                 if let source = model.sourceName, !source.isEmpty {
                     Text(source)
                         .font(DFType.caption)
-                        .dfSecondaryText()
+                        .foregroundStyle(DFPalette.glassLegibleText(scheme))
                         .lineLimit(1)
                 }
             }
             if let status = model.status {
                 Text(status)
                     .font(DFType.detail)
-                    .foregroundStyle(model.failed ? DFPalette.warning : Color.secondary)
+                    .foregroundStyle(model.failed ? DFPalette.warning : DFPalette.glassLegibleText(scheme))
                     .lineLimit(2)
             }
             if model.active {
                 if let progress = model.progress {
-                    ProgressView(value: progress)
+                    GeometryReader { proxy in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(DFPalette.glassLegibleTrack(scheme))
+                            Capsule().fill(DFPalette.accent).frame(width: proxy.size.width * progress)
+                        }
+                    }
+                    .frame(height: 6)
                 } else {
                     ProgressView().controlSize(.small)
                 }

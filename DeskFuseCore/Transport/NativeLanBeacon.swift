@@ -554,8 +554,9 @@ public final class NativeLanBeacon {
             guard sender != localID else { return }
             onPeerSeen(sender, host)
             onPairRequest(sender, host, port, nonce)
-        case .announce:
-            break
+        case let .announce(sender, _, _, _, _):
+            guard sender != localID else { return }
+            onPeerSeen(sender, host)
         }
     }
 }
@@ -640,10 +641,10 @@ public final class NativeLanScanner {
         }
     }
 
-    public func probeHost(_ host: String) {
+    public func probeHost(_ host: String, force: Bool = false) {
         guard isRunning, fd >= 0, let payload = makeQueryPayload() else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        if let last = lastDirectProbeByHost[host], now &- last < Self.directProbeCooldownNanos {
+        if !force, let last = lastDirectProbeByHost[host], now &- last < Self.directProbeCooldownNanos {
             return
         }
         lastDirectProbeByHost[host] = now
