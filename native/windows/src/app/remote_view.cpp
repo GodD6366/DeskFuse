@@ -1,6 +1,8 @@
 #include "app/remote_view.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <map>
 #include <mfapi.h>
 #include <mferror.h>
@@ -32,10 +34,75 @@ void checked(HRESULT result) {
     if (FAILED(result)) throw WireError("无法解码 Mac 桌面视频");
 }
 
-void createSample(Com<IMFSample>& sample, DWORD capacity, std::span<const std::uint8_t> input = {}) {
+struct Nv12Lut {
+    std::array<int, 256> y{};
+    std::array<int, 256> cbToB{};
+    std::array<int, 256> cbToG{};
+    std::array<int, 256> crToG{};
+    std::array<int, 256> crToR{};
+    std::array<std::uint8_t, 1024> clamp{};
+
+    Nv12Lut() {
+        for (int i = 0; i < 256; ++i) {
+            y[i] = 298 * std::max(0, i - 16) + 128;
+            const int c = i - 128;
+            cbToB[i] = 541 * c;
+            cbToG[i] = -55 * c;
+            crToG[i] = -136 * c;
+            crToR[i] = 459 * c;
+        }
+        for (int i = 0; i < 1024; ++i) {
+            const int v = i - 384;
+            clamp[i] = static_cast<std::uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+        }
+    }
+};
+
+const Nv12Lut& nv12Lut() {
+    static const Nv12Lut lut;
+    return lut;
+}
+
+void convertNv12ToBgra32(const BYTE* data, UINT32 width, UINT32 height, UINT32 stride,
+                         std::uint32_t* outPixels) {
+    const auto& lut = nv12Lut();
+    const BYTE* uvBase = data + static_cast<std::size_t>(stride) * height;
+    // Process 2x2 pixel blocks so each shared (U, V) chroma sample is decoded once.
+    for (UINT32 row = 0; row < height; row += 2) {
+        const BYTE* yRow0 = data + static_cast<std::size_t>(row) * stride;
+        const BYTE* yRow1 = yRow0 + stride;
+        const BYTE* uvRow = uvBase + static_cast<std::size_t>(row >> 1) * stride;
+        std::uint32_t* dst0 = outPixels + static_cast<std::size_t>(row) * width;
+        std::uint32_t* dst1 = dst0 + width;
+        for (UINT32 col = 0; col < width; col += 2) {
+            const int u = uvRow[col];
+            const int v = uvRow[col + 1];
+            const int cB = lut.cbToB[u];
+            const int cG = lut.cbToG[u] + lut.crToG[v];
+            const int cR = lut.crToR[v];
+
+            const auto pack = [&](int yVal) -> std::uint32_t {
+                const int b = ((yVal + cB) >> 8) + 384;
+                const int g = ((yVal + cG) >> 8) + 384;
+                const int r = ((yVal + cR) >> 8) + 384;
+                return 0xFF000000u |
+                       (static_cast<std::uint32_t>(lut.clamp[r]) << 16) |
+                       (static_cast<std::uint32_t>(lut.clamp[g]) << 8) |
+                       static_cast<std::uint32_t>(lut.clamp[b]);
+            };
+
+            dst0[col] = pack(lut.y[yRow0[col]]);
+            dst0[col + 1] = pack(lut.y[yRow0[col + 1]]);
+            dst1[col] = pack(lut.y[yRow1[col]]);
+            dst1[col + 1] = pack(lut.y[yRow1[col + 1]]);
+        }
+    }
+}
+
+void createInputSample(Com<IMFSample>& sample, std::span<const std::uint8_t> input) {
     checked(MFCreateSample(sample.put()));
     Com<IMFMediaBuffer> buffer;
-    checked(MFCreateMemoryBuffer(capacity, buffer.put()));
+    checked(MFCreateMemoryBuffer(static_cast<DWORD>(input.size()), buffer.put()));
     if (!input.empty()) {
         BYTE* bytes = nullptr;
         checked(buffer->Lock(&bytes, nullptr, nullptr));
@@ -46,10 +113,35 @@ void createSample(Com<IMFSample>& sample, DWORD capacity, std::span<const std::u
     checked(sample->AddBuffer(buffer.ptr));
 }
 
+void ensureReusableOutputSample(Com<IMFSample>& sample, Com<IMFMediaBuffer>& buffer, DWORD& capacity,
+                                DWORD required) {
+    if (!sample.ptr || !buffer.ptr || capacity < required) {
+        sample.reset();
+        buffer.reset();
+        const DWORD allocSize = std::max<DWORD>(required, 64 * 1024);
+        checked(MFCreateSample(sample.put()));
+        checked(MFCreateMemoryBuffer(allocSize, buffer.put()));
+        checked(sample->AddBuffer(buffer.ptr));
+        capacity = allocSize;
+    }
+    checked(buffer->SetCurrentLength(0));
+}
+
 class Decoder {
   public:
     ~Decoder() { reset(); if (started) MFShutdown(); }
-    void reset() { transform.reset(); pixels.clear(); width = height = stride = 0; }
+
+    void reset() {
+        transform.reset();
+        for (int i = 0; i < 2; ++i) {
+            outputSamples[i].reset();
+            outputBuffers[i].reset();
+            outputCapacities[i] = 0;
+        }
+        releaseDib();
+        width = height = stride = 0;
+        hasFrame = false;
+    }
 
     void feed(std::span<const std::uint8_t> encoded, UINT32 frameWidth, UINT32 frameHeight, bool keyFrame,
               LONGLONG sampleTime) {
@@ -72,7 +164,7 @@ class Decoder {
             checked(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
         }
         Com<IMFSample> sample;
-        createSample(sample, static_cast<DWORD>(encoded.size()), encoded);
+        createInputSample(sample, encoded);
         checked(sample->SetSampleTime(sampleTime));
         checked(sample->SetSampleDuration(10000000 / 30));
         if (keyFrame) sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
@@ -83,12 +175,61 @@ class Decoder {
     }
 
     UINT32 width = 0, height = 0;
-    Bytes pixels;
+    HDC dibDc = nullptr;
+    HBITMAP dibBitmap = nullptr;
+    HGDIOBJ dibOldBitmap = nullptr;
+    std::uint32_t* dibPixels = nullptr;
+    UINT32 dibWidth = 0, dibHeight = 0;
+    bool hasFrame = false;
 
   private:
     bool started = false;
     Com<IMFTransform> transform;
+    Com<IMFSample> outputSamples[2];
+    Com<IMFMediaBuffer> outputBuffers[2];
+    DWORD outputCapacities[2] = {0, 0};
     UINT32 inputWidth = 0, inputHeight = 0, stride = 0;
+
+    void releaseDib() {
+        if (dibDc && dibOldBitmap) {
+            SelectObject(dibDc, dibOldBitmap);
+            dibOldBitmap = nullptr;
+        }
+        if (dibBitmap) {
+            DeleteObject(dibBitmap);
+            dibBitmap = nullptr;
+        }
+        if (dibDc) {
+            DeleteDC(dibDc);
+            dibDc = nullptr;
+        }
+        dibPixels = nullptr;
+        dibWidth = dibHeight = 0;
+    }
+
+    void ensureDib(UINT32 targetW, UINT32 targetH) {
+        if (dibBitmap && dibDc && dibPixels && dibWidth == targetW && dibHeight == targetH) return;
+        releaseDib();
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = static_cast<LONG>(targetW);
+        info.bmiHeader.biHeight = -static_cast<LONG>(targetH);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        dibDc = CreateCompatibleDC(nullptr);
+        if (!dibDc) throw WireError("无法创建桌面绘制上下文");
+        dibBitmap = CreateDIBSection(dibDc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dibBitmap || !bits) {
+            releaseDib();
+            throw WireError("无法分配桌面画面缓冲");
+        }
+        dibOldBitmap = SelectObject(dibDc, dibBitmap);
+        dibPixels = static_cast<std::uint32_t*>(bits);
+        dibWidth = targetW;
+        dibHeight = targetH;
+    }
 
     void selectOutput() {
         for (DWORD index = 0;; ++index) {
@@ -106,48 +247,64 @@ class Decoder {
     }
 
     void drain() {
+        Com<IMFSample> latestReturned;
+        int latestSlot = -1;
         for (int pass = 0; pass < 8; ++pass) {
             MFT_OUTPUT_STREAM_INFO info{};
             checked(transform->GetOutputStreamInfo(0, &info));
-            Com<IMFSample> allocated, returned;
+            const bool providesSamples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
             MFT_OUTPUT_DATA_BUFFER result{};
-            if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+            const int writeSlot = (latestSlot == 0) ? 1 : 0;
+            if (!providesSamples) {
                 if (info.cbSize > 16 * 1024 * 1024) throw WireError("桌面画面缓冲区过大");
-                createSample(allocated, std::max<DWORD>(info.cbSize, stride * height * 3 / 2));
-                result.pSample = allocated.ptr;
+                const DWORD needed = std::max<DWORD>(info.cbSize, stride * height * 3 / 2);
+                ensureReusableOutputSample(outputSamples[writeSlot], outputBuffers[writeSlot],
+                                           outputCapacities[writeSlot], needed);
+                result.pSample = outputSamples[writeSlot].ptr;
             }
             DWORD status = 0;
             const auto code = transform->ProcessOutput(0, 1, &result, &status);
-            if (result.pSample != allocated.ptr) returned.ptr = result.pSample;
             if (result.pEvents) result.pEvents->Release();
-            if (code == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
-            if (code == MF_E_TRANSFORM_STREAM_CHANGE) { selectOutput(); continue; }
-            checked(code);
-            if (!result.pSample) continue;
-            Com<IMFMediaBuffer> buffer;
-            checked(result.pSample->ConvertToContiguousBuffer(buffer.put()));
-            const auto luminanceBytes = stride * height;
-            const auto length = luminanceBytes * 3 / 2;
-            pixels.resize(static_cast<std::size_t>(width) * height * 4);
-            BYTE* data = nullptr;
-            DWORD available = 0;
-            checked(buffer->Lock(&data, nullptr, &available));
-            if (available < length) { buffer->Unlock(); throw WireError("桌面画面不完整"); }
-            const auto clamp = [](int value) { return static_cast<std::uint8_t>(std::clamp(value, 0, 255)); };
-            for (UINT32 row = 0; row < height; ++row) {
-                for (UINT32 column = 0; column < width; ++column) {
-                    const int luma = 298 * std::max(0, data[row * stride + column] - 16);
-                    const auto chroma = luminanceBytes + (row / 2) * stride + (column & ~1u);
-                    const int blue = data[chroma] - 128, red = data[chroma + 1] - 128;
-                    const auto offset = (row * width + column) * 4;
-                    pixels[offset] = clamp((luma + 541 * blue + 128) >> 8);
-                    pixels[offset + 1] = clamp((luma - 55 * blue - 136 * red + 128) >> 8);
-                    pixels[offset + 2] = clamp((luma + 459 * red + 128) >> 8);
-                    pixels[offset + 3] = 255;
-                }
+            if (code == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (providesSamples && result.pSample) result.pSample->Release();
+                break;
             }
-            buffer->Unlock();
+            if (code == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (providesSamples && result.pSample) result.pSample->Release();
+                latestReturned.reset();
+                latestSlot = -1;
+                selectOutput();
+                continue;
+            }
+            if (FAILED(code)) {
+                if (providesSamples && result.pSample) result.pSample->Release();
+                checked(code);
+            }
+            if (!result.pSample) continue;
+            if (!providesSamples && result.pSample == outputSamples[writeSlot].ptr) {
+                latestReturned.reset();
+                latestSlot = writeSlot;
+            } else {
+                latestReturned.reset();
+                latestReturned.ptr = result.pSample;
+                latestSlot = -1;
+            }
         }
+
+        IMFSample* sampleToConvert = (latestSlot >= 0) ? outputSamples[latestSlot].ptr : latestReturned.ptr;
+        if (!sampleToConvert) return;
+        Com<IMFMediaBuffer> buffer;
+        checked(sampleToConvert->ConvertToContiguousBuffer(buffer.put()));
+        const auto luminanceBytes = static_cast<std::size_t>(stride) * height;
+        const auto length = luminanceBytes * 3 / 2;
+        ensureDib(width, height);
+        BYTE* data = nullptr;
+        DWORD available = 0;
+        checked(buffer->Lock(&data, nullptr, &available));
+        if (available < length) { buffer->Unlock(); throw WireError("桌面画面不完整"); }
+        convertNv12ToBgra32(data, width, height, stride, dibPixels);
+        buffer->Unlock();
+        hasFrame = true;
     }
 };
 
@@ -207,11 +364,15 @@ struct RemoteViewWindow::Impl {
     std::function<void()> stopStream;
     std::wstring status;
     Bytes inbound;
+    std::size_t inboundOffset = 0;
+    Bytes encodedBuffer;
     Decoder decoder;
     Uuid request{}, session{};
     bool tracking = false, allowed = false, receivedSurface = false;
     bool needKeyFrame = true;
     std::uint64_t lastSequence = 0;
+    std::uint64_t lastKeyFrameRequestMs = 0;
+    std::uint64_t lastMouseMoveSentMs = 0;
     int button = -1;
 
     void send(const char* type, Json::Object values) {
@@ -228,8 +389,9 @@ struct RemoteViewWindow::Impl {
     }
 
     void begin() {
-        inbound.clear(); decoder.reset(); session = {}; request = randomUuid();
+        inbound.clear(); inboundOffset = 0; decoder.reset(); session = {}; request = randomUuid();
         allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
+        lastKeyFrameRequestMs = 0; lastMouseMoveSentMs = 0;
         status = L"正在连接 Mac 桌面…";
         SetTimer(window, 1, 15000, nullptr);
         InvalidateRect(window, nullptr, FALSE);
@@ -242,7 +404,7 @@ struct RemoteViewWindow::Impl {
         }
         tracking = allowed = receivedSurface = false; button = -1;
         if (GetCapture() == window) ReleaseCapture();
-        inbound.clear(); decoder.reset(); session = {};
+        inbound.clear(); inboundOffset = 0; decoder.reset(); session = {};
         status = std::move(message);
         if (window) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
     }
@@ -297,17 +459,24 @@ struct RemoteViewWindow::Impl {
             (key && (!sps || !pps)) || length > 3 * 1024 * 1024 || body.size() != 56u + sps + pps + length)
             throw WireError("Mac 桌面视频格式无效");
         if (!key && (needKeyFrame || sequence != lastSequence + 1)) {
-            if (!needKeyFrame) sessionCommand("requestKeyFrame");
+            const auto now = GetTickCount64();
+            if (!needKeyFrame || now - lastKeyFrameRequestMs >= 500) {
+                lastKeyFrameRequestMs = now;
+                sessionCommand("requestKeyFrame");
+            }
             needKeyFrame = true;
             return;
         }
         if (needKeyFrame) decoder.reset();
         needKeyFrame = false;
         lastSequence = sequence;
-        Bytes encoded;
-        encoded.reserve(length + sps + pps + 8);
+        encodedBuffer.clear();
+        encodedBuffer.reserve(length + sps + pps + 16);
         constexpr std::array<std::uint8_t, 4> start{0, 0, 0, 1};
-        const auto nal = [&](std::span<const std::uint8_t> bytes) { append(encoded, start); append(encoded, bytes); };
+        const auto nal = [&](std::span<const std::uint8_t> bytes) {
+            append(encodedBuffer, start);
+            append(encodedBuffer, bytes);
+        };
         if (sps) nal(body.subspan(56, sps));
         if (pps) nal(body.subspan(56 + sps, pps));
         auto avcc = body.subspan(56 + sps + pps);
@@ -318,10 +487,10 @@ struct RemoteViewWindow::Impl {
             if (size == 0 || size > avcc.size() - 4) throw WireError("视频数据长度无效");
             nal(avcc.subspan(4, size)); avcc = avcc.subspan(4 + size);
         }
-        if (encoded.empty()) return;
+        if (encodedBuffer.empty()) return;
         const auto nanos = static_cast<std::int64_t>(loadLE64(data + 30));
-        decoder.feed(encoded, width, height, key, std::max<std::int64_t>(nanos, 0) / 100);
-        if (!decoder.pixels.empty()) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
+        decoder.feed(encodedBuffer, width, height, key, std::max<std::int64_t>(nanos, 0) / 100);
+        if (decoder.hasFrame) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
     }
 
     RECT picture() const {
@@ -335,7 +504,12 @@ struct RemoteViewWindow::Impl {
     }
 
     void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
-        if (!tracking || !allowed || decoder.pixels.empty()) return;
+        if (!tracking || !allowed || !decoder.hasFrame) return;
+        if (message == WM_MOUSEMOVE) {
+            const auto now = GetTickCount64();
+            if (now - lastMouseMoveSentMs < 8) return;
+            lastMouseMoveSentMs = now;
+        }
         POINT point{GET_X_LPARAM(param), GET_Y_LPARAM(param)};
         const bool scroll = message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL;
         if (scroll) ScreenToClient(window, &point);
@@ -381,20 +555,39 @@ struct RemoteViewWindow::Impl {
                 PAINTSTRUCT paint{};
                 auto dc = BeginPaint(window, &paint);
                 RECT client{}; GetClientRect(window, &client);
-                FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-                if (decoder.pixels.empty()) {
+                auto black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+                if (!decoder.hasFrame || !decoder.dibDc) {
+                    FillRect(dc, &client, black);
                     SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
                     DrawTextW(dc, status.c_str(), -1, &client, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
                 } else {
                     const auto rect = picture();
-                    BITMAPINFO info{};
-                    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    info.bmiHeader.biWidth = decoder.width;
-                    info.bmiHeader.biHeight = -static_cast<LONG>(decoder.height);
-                    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
-                    info.bmiHeader.biCompression = BI_RGB;
-                    StretchDIBits(dc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                                  0, 0, decoder.width, decoder.height, decoder.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+                    // Fill only letterbox/pillarbox margins outside the video rect (no full-screen flash).
+                    if (rect.top > client.top) {
+                        RECT topBar{client.left, client.top, client.right, rect.top};
+                        FillRect(dc, &topBar, black);
+                    }
+                    if (rect.bottom < client.bottom) {
+                        RECT bottomBar{client.left, rect.bottom, client.right, client.bottom};
+                        FillRect(dc, &bottomBar, black);
+                    }
+                    if (rect.left > client.left) {
+                        RECT leftBar{client.left, rect.top, rect.left, rect.bottom};
+                        FillRect(dc, &leftBar, black);
+                    }
+                    if (rect.right < client.right) {
+                        RECT rightBar{rect.right, rect.top, client.right, rect.bottom};
+                        FillRect(dc, &rightBar, black);
+                    }
+                    const int dstW = rect.right - rect.left;
+                    const int dstH = rect.bottom - rect.top;
+                    if (dstW == static_cast<int>(decoder.width) && dstH == static_cast<int>(decoder.height)) {
+                        BitBlt(dc, rect.left, rect.top, dstW, dstH, decoder.dibDc, 0, 0, SRCCOPY);
+                    } else if (dstW > 0 && dstH > 0) {
+                        SetStretchBltMode(dc, COLORONCOLOR);
+                        StretchBlt(dc, rect.left, rect.top, dstW, dstH, decoder.dibDc, 0, 0,
+                                   static_cast<int>(decoder.width), static_cast<int>(decoder.height), SRCCOPY);
+                    }
                 }
                 EndPaint(window, &paint); return 0;
             }
@@ -404,7 +597,7 @@ struct RemoteViewWindow::Impl {
             case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: mouse(message, param, key); return 0;
             case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
                 if (key == VK_F4 && (param & (1 << 29))) break;
-                if (tracking && allowed && !decoder.pixels.empty()) {
+                if (tracking && allowed && decoder.hasFrame) {
                     if (const auto code = macKey(key, param)) {
                         const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
                         const bool modifier = key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU ||
@@ -464,17 +657,26 @@ void RemoteViewWindow::receive(Bytes bytes) {
     if (!view.tracking) return;
     try {
         append(view.inbound, bytes);
-        while (view.inbound.size() >= 4) {
-            const auto length = loadLE32(view.inbound.data());
+        while (view.inbound.size() - view.inboundOffset >= 4) {
+            const auto length = loadLE32(view.inbound.data() + view.inboundOffset);
             if (length < 2 || length > maxRecord) throw WireError("远程桌面消息过大或损坏");
-            if (view.inbound.size() < 4 + length) return;
-            const auto tag = view.inbound[4];
-            const Bytes body(view.inbound.begin() + 5, view.inbound.begin() + 4 + length);
-            view.inbound.erase(view.inbound.begin(), view.inbound.begin() + 4 + length);
-            if (tag == 1) view.control(body);
-            else if (tag == 2) view.video(body);
+            if (view.inbound.size() - view.inboundOffset < 4 + length) break;
+            const auto tag = view.inbound[view.inboundOffset + 4];
+            const auto bodySpan = std::span<const std::uint8_t>(
+                view.inbound.data() + view.inboundOffset + 5, length - 1);
+            view.inboundOffset += 4 + length;
+            if (tag == 1) view.control(bodySpan);
+            else if (tag == 2) view.video(bodySpan);
             else throw WireError("未知桌面消息");
             if (!view.tracking) return;
+        }
+        if (view.inboundOffset >= view.inbound.size()) {
+            view.inbound.clear();
+            view.inboundOffset = 0;
+        } else if (view.inboundOffset >= 256 * 1024) {
+            view.inbound.erase(view.inbound.begin(),
+                               view.inbound.begin() + static_cast<std::ptrdiff_t>(view.inboundOffset));
+            view.inboundOffset = 0;
         }
     } catch (const std::exception& error) { view.end(wide(error.what()), true); }
 }

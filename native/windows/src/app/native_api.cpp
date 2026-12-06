@@ -165,6 +165,12 @@ DFW_API void dfw_destroy(DfwHandle* handle) {
     delete handle;
 }
 
+DFW_API std::uint64_t dfw_get_state_revision(DfwHandle* handle) {
+    if (!handle || !handle->engine) return 0;
+    const auto rev = handle->engine->snapshotRevision();
+    return (rev << 1) | (handle->remoteOpen ? 1ULL : 0ULL);
+}
+
 DFW_API char* dfw_get_state_json(DfwHandle* handle) {
     if (!handle || !handle->engine) return dupString("{}");
     try {

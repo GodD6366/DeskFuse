@@ -46,10 +46,11 @@ Bytes encodeFrame(const Frame& frame);
 class FrameDecoder {
   public:
     std::vector<Frame> append(std::span<const std::uint8_t> bytes);
-    std::size_t buffered() const { return buffer_.size(); }
+    std::size_t buffered() const { return buffer_.size() - offset_; }
 
   private:
     Bytes buffer_;
+    std::size_t offset_ = 0;
 };
 
 struct MuxEvent {
@@ -105,6 +106,7 @@ class Mux {
         std::deque<Bytes> queue;
         std::size_t queuedBytes = 0;
         Bytes received;
+        std::size_t receivedOffset = 0;
         bool localFin = false;
         bool finSent = false;
         bool remoteFin = false;

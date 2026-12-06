@@ -396,26 +396,31 @@ std::string displayIdFor(const std::wstring& device) {
 }
 
 double monitorDpiScale(HMONITOR monitor) {
-    if (monitor) {
-        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-        if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
-            auto fn = reinterpret_cast<GetDpiForMonitorFn>(
-                GetProcAddress(shcore, "GetDpiForMonitor"));
-            UINT dpiX = 0;
-            UINT dpiY = 0;
-            if (fn && SUCCEEDED(fn(monitor, /*MDT_EFFECTIVE_DPI=*/0, &dpiX, &dpiY)) &&
-                dpiX >= 48 && dpiX <= 576) {
-                return static_cast<double>(dpiX) / 96.0;
-            }
+    using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+    static const GetDpiForMonitorFn getDpiForMonitor = []() -> GetDpiForMonitorFn {
+        HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        return shcore ? reinterpret_cast<GetDpiForMonitorFn>(
+                            GetProcAddress(shcore, "GetDpiForMonitor"))
+                      : nullptr;
+    }();
+    if (monitor && getDpiForMonitor) {
+        UINT dpiX = 0;
+        UINT dpiY = 0;
+        if (SUCCEEDED(getDpiForMonitor(monitor, /*MDT_EFFECTIVE_DPI=*/0, &dpiX, &dpiY)) &&
+            dpiX >= 48 && dpiX <= 576) {
+            return static_cast<double>(dpiX) / 96.0;
         }
     }
     using GetDpiForSystemFn = UINT(WINAPI*)();
-    if (auto* user32 = GetModuleHandleW(L"user32.dll")) {
-        if (auto fn = reinterpret_cast<GetDpiForSystemFn>(
-                GetProcAddress(user32, "GetDpiForSystem"))) {
-            const UINT dpi = fn();
-            if (dpi >= 48 && dpi <= 576) return static_cast<double>(dpi) / 96.0;
-        }
+    static const GetDpiForSystemFn getDpiForSystem = []() -> GetDpiForSystemFn {
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        return user32 ? reinterpret_cast<GetDpiForSystemFn>(
+                            GetProcAddress(user32, "GetDpiForSystem"))
+                      : nullptr;
+    }();
+    if (getDpiForSystem) {
+        const UINT dpi = getDpiForSystem();
+        if (dpi >= 48 && dpi <= 576) return static_cast<double>(dpi) / 96.0;
     }
     if (HDC dc = GetDC(nullptr)) {
         const int dpi = GetDeviceCaps(dc, LOGPIXELSX);
@@ -463,16 +468,27 @@ class Win32Platform final : public Platform {
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(utf8ToWide(dataDirectory_)), ec);
         logPath_ = dataDirectory_ + "/deskfuse.log";
+        logFilePath_ = std::filesystem::path(utf8ToWide(logPath_));
+        logRotatedPath_ = std::filesystem::path(utf8ToWide(logPath_ + ".1"));
+        const auto existingSize = std::filesystem::file_size(logFilePath_, ec);
+        if (!ec) logBytes_ = static_cast<std::uint64_t>(existingSize);
     }
 
     ~Win32Platform() override {
         stopCapture();
         stopEdgeMonitor();
+        std::lock_guard lock(logMutex_);
+        if (logStream_.is_open()) {
+            logStream_.flush();
+            logStream_.close();
+        }
     }
 
     double displayScale() override {
         HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-        return monitorDpiScale(primary);
+        const double scale = monitorDpiScale(primary);
+        cachedDisplayScale_ = scale;
+        return scale;
     }
 
     Bytes localWallpaperJpeg() override {
@@ -529,9 +545,8 @@ class Win32Platform final : public Platform {
     }
 
     std::vector<DisplayDescriptor> displays() override {
-        MonitorSearch search;
-        EnumDisplayMonitors(nullptr, nullptr, monitorCallback, reinterpret_cast<LPARAM>(&search));
-        if (search.displays.empty()) {
+        auto fresh = currentDisplays();
+        if (fresh.empty()) {
             DisplayDescriptor display;
             display.id = "display-1";
             display.name = "Display";
@@ -539,11 +554,19 @@ class Win32Platform final : public Platform {
             display.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
             display.width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
             display.height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-            search.displays.push_back(std::move(display));
+            fresh.push_back(std::move(display));
         }
-        std::sort(search.displays.begin(), search.displays.end(),
+        std::sort(fresh.begin(), fresh.end(),
                   [](const auto& a, const auto& b) { return a.id < b.id; });
-        return search.displays;
+        cachedDisplays_ = fresh;
+        HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        cachedDisplayScale_ = monitorDpiScale(primary);
+        cachedVirtualLeft_ = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        cachedVirtualTop_ = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        cachedVirtualWidth_ = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        cachedVirtualHeight_ = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        cachedDisplaysAtMs_ = GetTickCount64();
+        return fresh;
     }
 
     bool startClipboardNotifications() override {
@@ -954,12 +977,13 @@ class Win32Platform final : public Platform {
     }
 
     void applyInput(const InjectionBatch& batch) override {
+        ensureFreshDisplayCache();
         RECT bounds{};
-        double scale = displayScale();
+        double scale = cachedDisplayScale_;
         double logicalOriginX = 0.0;
         double logicalOriginY = 0.0;
         bool haveBounds = false;
-        for (const auto& display : currentDisplays()) {
+        for (const auto& display : cachedDisplays_) {
             if (display.id == batch.displayId) {
                 bounds.left = static_cast<LONG>(display.x);
                 bounds.top = static_cast<LONG>(display.y);
@@ -975,10 +999,10 @@ class Win32Platform final : public Platform {
             }
         }
         if (!haveBounds) {
-            bounds.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            bounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            bounds.right = bounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            bounds.bottom = bounds.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            bounds.left = cachedVirtualLeft_;
+            bounds.top = cachedVirtualTop_;
+            bounds.right = bounds.left + cachedVirtualWidth_;
+            bounds.bottom = bounds.top + cachedVirtualHeight_;
             logicalOriginX = std::round(bounds.left / scale);
             logicalOriginY = std::round(bounds.top / scale);
         }
@@ -1181,19 +1205,26 @@ class Win32Platform final : public Platform {
 
     void log(const std::string& line) override {
         OutputDebugStringW((L"[DeskFuse] " + utf8ToWide(line) + L"\n").c_str());
-        if (logPath_.empty()) return;
-        std::error_code ec;
-        const auto size = std::filesystem::file_size(std::filesystem::path(utf8ToWide(logPath_)), ec);
-        if (!ec && size > 2 * 1024 * 1024) {
-            auto rotated = utf8ToWide(logPath_ + ".1");
-            std::filesystem::rename(std::filesystem::path(utf8ToWide(logPath_)),
-                                    std::filesystem::path(rotated), ec);
+        if (logFilePath_.empty()) return;
+        std::lock_guard lock(logMutex_);
+        if (logBytes_ > 2 * 1024 * 1024) {
+            if (logStream_.is_open()) {
+                logStream_.flush();
+                logStream_.close();
+            }
+            std::error_code ec;
+            std::filesystem::remove(logRotatedPath_, ec);
+            std::filesystem::rename(logFilePath_, logRotatedPath_, ec);
+            logBytes_ = 0;
         }
-        std::ofstream out(std::filesystem::path(utf8ToWide(logPath_)),
-                          std::ios::binary | std::ios::app);
-        if (out) {
-            out << line << "\n";
-            out.flush();
+        if (!logStream_.is_open()) {
+            logStream_.open(logFilePath_, std::ios::binary | std::ios::app);
+        }
+        if (logStream_) {
+            logStream_.write(line.data(), static_cast<std::streamsize>(line.size()));
+            logStream_.put('\n');
+            logStream_.flush();
+            logBytes_ += static_cast<std::uint64_t>(line.size() + 1);
         }
     }
 
@@ -1209,6 +1240,22 @@ class Win32Platform final : public Platform {
         return false;
     }
 
+    void ensureFreshDisplayCache() {
+        const auto now = GetTickCount64();
+        if (!cachedDisplays_.empty() && cachedDisplaysAtMs_ != 0 && now >= cachedDisplaysAtMs_ &&
+            now - cachedDisplaysAtMs_ < 2000) {
+            return;
+        }
+        cachedDisplays_ = currentDisplays();
+        HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        cachedDisplayScale_ = monitorDpiScale(primary);
+        cachedVirtualLeft_ = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        cachedVirtualTop_ = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        cachedVirtualWidth_ = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        cachedVirtualHeight_ = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        cachedDisplaysAtMs_ = now;
+    }
+
     std::vector<DisplayDescriptor> currentDisplays() {
         MonitorSearch search;
         EnumDisplayMonitors(nullptr, nullptr, monitorCallback, reinterpret_cast<LPARAM>(&search));
@@ -1216,10 +1263,10 @@ class Win32Platform final : public Platform {
     }
 
     void moveAbsolute(const RECT& bounds, double x, double y) {
-        const int virtualWidth = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-        const int virtualHeight = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        const int virtualX = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int virtualY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int virtualWidth = std::max(1, cachedVirtualWidth_);
+        const int virtualHeight = std::max(1, cachedVirtualHeight_);
+        const int virtualX = cachedVirtualLeft_;
+        const int virtualY = cachedVirtualTop_;
         const double targetX = std::clamp(bounds.left + x, static_cast<double>(bounds.left),
                                           static_cast<double>(bounds.right - 1));
         const double targetY = std::clamp(bounds.top + y, static_cast<double>(bounds.top),
@@ -1273,6 +1320,18 @@ class Win32Platform final : public Platform {
 
     std::string dataDirectory_;
     std::string logPath_;
+    std::mutex logMutex_;
+    std::filesystem::path logFilePath_;
+    std::filesystem::path logRotatedPath_;
+    std::ofstream logStream_;
+    std::uint64_t logBytes_ = 0;
+    std::vector<DisplayDescriptor> cachedDisplays_;
+    double cachedDisplayScale_ = 1.0;
+    int cachedVirtualLeft_ = 0;
+    int cachedVirtualTop_ = 0;
+    int cachedVirtualWidth_ = 1920;
+    int cachedVirtualHeight_ = 1080;
+    std::uint64_t cachedDisplaysAtMs_ = 0;
     HWND clipboardWindow_ = nullptr;
     UINT htmlFormat_ = 0;
     UINT rtfFormat_ = 0;

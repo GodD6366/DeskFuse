@@ -28,9 +28,8 @@ std::vector<Frame> FrameDecoder::append(std::span<const std::uint8_t> bytes) {
     if (bytes.size() > 64 * 1024) throw WireError("frame batch too large");
     buffer_.insert(buffer_.end(), bytes.begin(), bytes.end());
     std::vector<Frame> frames;
-    std::size_t offset = 0;
-    while (buffer_.size() - offset >= 12) {
-        const auto* header = buffer_.data() + offset;
+    while (buffer_.size() - offset_ >= 12) {
+        const auto* header = buffer_.data() + offset_;
         if (!validChannel(header[0]) || !validOperation(header[1]) || header[2] != 0 ||
             header[3] != 0)
             throw WireError("malformed frame");
@@ -38,17 +37,23 @@ std::vector<Frame> FrameDecoder::append(std::span<const std::uint8_t> bytes) {
         const auto length = loadLE32(header + 8);
         if (streamId == 0) throw WireError("zero stream");
         if (length > Mux::maximumPayload) throw WireError("frame too large");
-        if (buffer_.size() - offset < 12 + length) break;
+        if (buffer_.size() - offset_ < 12 + length) break;
         Frame frame;
         frame.channel = static_cast<Channel>(header[0]);
         frame.operation = static_cast<Operation>(header[1]);
         frame.streamId = streamId;
-        frame.payload.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(offset + 12),
-                             buffer_.begin() + static_cast<std::ptrdiff_t>(offset + 12 + length));
+        frame.payload.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(offset_ + 12),
+                             buffer_.begin() + static_cast<std::ptrdiff_t>(offset_ + 12 + length));
         frames.push_back(std::move(frame));
-        offset += 12 + length;
+        offset_ += 12 + length;
     }
-    if (offset > 0) buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset));
+    if (offset_ >= buffer_.size()) {
+        buffer_.clear();
+        offset_ = 0;
+    } else if (offset_ >= 64 * 1024) {
+        buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(offset_));
+        offset_ = 0;
+    }
     return frames;
 }
 
@@ -116,16 +121,27 @@ void Mux::cancelData(std::uint32_t streamId, ResetReason reason) {
     stream.queue.clear();
     stream.queuedBytes = 0;
     stream.received.clear();
+    stream.receivedOffset = 0;
 }
 
 Bytes Mux::consume(std::uint32_t streamId, std::size_t maximum) {
     auto it = streams_.find(streamId);
     if (it == streams_.end() || maximum == 0 || it->second.cancelling()) return {};
     auto& stream = it->second;
-    const auto count = std::min(maximum, stream.received.size());
-    Bytes out(stream.received.begin(), stream.received.begin() + static_cast<std::ptrdiff_t>(count));
-    stream.received.erase(stream.received.begin(),
-                          stream.received.begin() + static_cast<std::ptrdiff_t>(count));
+    const auto available = stream.received.size() - stream.receivedOffset;
+    if (available == 0) return {};
+    const auto count = std::min(maximum, available);
+    Bytes out(stream.received.begin() + static_cast<std::ptrdiff_t>(stream.receivedOffset),
+              stream.received.begin() + static_cast<std::ptrdiff_t>(stream.receivedOffset + count));
+    stream.receivedOffset += count;
+    if (stream.receivedOffset >= stream.received.size()) {
+        stream.received.clear();
+        stream.receivedOffset = 0;
+    } else if (stream.receivedOffset >= 64 * 1024) {
+        stream.received.erase(stream.received.begin(),
+                              stream.received.begin() + static_cast<std::ptrdiff_t>(stream.receivedOffset));
+        stream.receivedOffset = 0;
+    }
     stream.consumedCredit += static_cast<std::uint32_t>(count);
     return out;
 }
@@ -180,15 +196,22 @@ std::optional<Frame> Mux::nextFrame(std::uint64_t now) {
             return frame;
         }
         if (stream.consumedCredit > 0) {
-            const auto credit = stream.consumedCredit;
-            stream.consumedCredit = 0;
-            stream.receiveCredit += credit;
-            Frame frame;
-            frame.channel = stream.channel;
-            frame.operation = Operation::windowUpdate;
-            frame.streamId = id;
-            storeLE32(frame.payload, credit);
-            return frame;
+            const bool shouldEmitWindowUpdate =
+                stream.channel != Channel::data ||
+                stream.consumedCredit >= stream.receiveWindow / 4 ||
+                stream.receiveCredit < maximumPayload ||
+                stream.remoteFin;
+            if (shouldEmitWindowUpdate) {
+                const auto credit = stream.consumedCredit;
+                stream.consumedCredit = 0;
+                stream.receiveCredit += credit;
+                Frame frame;
+                frame.channel = stream.channel;
+                frame.operation = Operation::windowUpdate;
+                frame.streamId = id;
+                storeLE32(frame.payload, credit);
+                return frame;
+            }
         }
     }
     const Channel order[] = {Channel::inputControl, Channel::control, Channel::motion, Channel::data};
@@ -205,13 +228,15 @@ std::optional<Frame> Mux::nextFrame(std::uint64_t now) {
                 frame.channel = stream.channel;
                 frame.operation = Operation::data;
                 frame.streamId = id;
-                frame.payload.assign(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(count));
                 stream.sendCredit -= static_cast<std::uint32_t>(count);
                 stream.sentOutstanding += static_cast<std::uint32_t>(count);
                 stream.queuedBytes -= count;
                 if (count == chunk.size()) {
+                    frame.payload = std::move(chunk);
                     stream.queue.pop_front();
                 } else {
+                    frame.payload.assign(chunk.begin(),
+                                         chunk.begin() + static_cast<std::ptrdiff_t>(count));
                     chunk.erase(chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(count));
                 }
                 if (channel == Channel::data) lastDataId_ = id;
@@ -357,6 +382,7 @@ std::vector<MuxEvent> Mux::receive(const Frame& frame, std::uint64_t now) {
                 stream.queue.clear();
                 stream.queuedBytes = 0;
                 stream.received.clear();
+                stream.receivedOffset = 0;
                 events.push_back(MuxEvent{MuxEvent::Kind::reset, frame.streamId, frame.channel, {}, reason});
             } else {
                 if (!stream.resetSent || stream.resetAcknowledged || stream.localReset != reason)

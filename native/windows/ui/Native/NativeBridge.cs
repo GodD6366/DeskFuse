@@ -31,6 +31,11 @@ public sealed class NativeBridge : IDisposable
         }
     }
 
+    public ulong GetStateRevision()
+    {
+        return _handle == IntPtr.Zero ? 0UL : dfw_get_state_revision(_handle);
+    }
+
     public EngineState GetState()
     {
         if (_handle == IntPtr.Zero) return new EngineState();
@@ -398,6 +403,9 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_destroy(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong dfw_get_state_revision(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dfw_get_state_json(IntPtr handle);

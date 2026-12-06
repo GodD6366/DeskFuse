@@ -47,8 +47,10 @@ class FileTransfer {
     void onControl(Bytes payload);
     void onBulk(const Bytes& payload);
     void onData(std::uint32_t stream, Bytes bytes);
+    void onWritable(std::uint32_t stream);
     void onClosed(std::uint32_t stream);
     void tick(std::uint64_t now);
+    bool isActiveTransfer() const;
     FileTransferSnapshot snapshot() const;
 
   private:

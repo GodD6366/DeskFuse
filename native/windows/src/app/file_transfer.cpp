@@ -1,8 +1,11 @@
 #include "app/file_transfer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <fstream>
+#include <map>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -18,6 +21,8 @@ namespace dfw {
 namespace {
 constexpr std::string_view controlMagic = "DF2XFER1", bulkMagic = "DF2FILE1";
 constexpr std::uint64_t chunkSize = 16384, maxSize = 8ULL * 1024 * 1024 * 1024;
+constexpr std::uint64_t kPullWindow = 24;
+constexpr std::size_t kIoBufferBytes = 256 * 1024;
 
 Bytes packet(std::string_view magic, std::uint8_t tag) {
     Bytes data;
@@ -161,21 +166,33 @@ bool publish(const std::filesystem::path& temporary, const std::filesystem::path
 }  // namespace
 
 struct FileTransfer::Impl {
-    explicit Impl(FileTransferCallbacks value) : callbacks(std::move(value)) {}
+    explicit Impl(FileTransferCallbacks value)
+        : callbacks(std::move(value)), sourceBuf(kIoBufferBytes), outputBuf(kIoBufferBytes) {}
     ~Impl() { clear(); }
     FileTransferCallbacks callbacks;
     std::optional<Binding> binding;
     FileTransferSnapshot state;
     std::optional<File> file;
+    // Buffers declared before fstreams so fstreams close/destroy before buffers.
+    std::vector<char> sourceBuf;
+    std::vector<char> outputBuf;
     std::ifstream source;
     std::ofstream output;
     std::filesystem::path temporary, destination;
     Digest digest{nullptr, EVP_MD_CTX_free};
-    std::uint64_t activity = 0, nextChunk = 0, hashed = 0;
+    std::uint64_t activity = 0, nextExpectedChunk = 0, nextPullChunk = 0, hashed = 0;
+    std::uint64_t sourceOffset = 0;
+    bool sourceOffsetValid = false;
     std::uint32_t stream = 0;
     Uuid request{};
     Bytes input;
+    std::size_t inputOffset = 0;
     std::deque<std::uint64_t> pulls;
+    std::map<std::uint64_t, Bytes> outOfOrderChunks;
+
+    std::uint64_t totalChunks() const {
+        return file && file->size ? (file->size + chunkSize - 1) / chunkSize : 1;
+    }
 
     void clear() {
         source.close(); output.close(); source.clear(); output.clear(); digest.reset();
@@ -184,7 +201,11 @@ struct FileTransfer::Impl {
             std::filesystem::remove(temporary, ignored);
             temporary.clear();
         }
-        destination.clear(); file.reset(); stream = 0; input.clear(); pulls.clear(); nextChunk = hashed = 0;
+        destination.clear(); file.reset(); stream = 0;
+        input.clear(); inputOffset = 0;
+        pulls.clear(); outOfOrderChunks.clear();
+        nextExpectedChunk = nextPullChunk = hashed = 0;
+        sourceOffset = 0; sourceOffsetValid = false;
     }
 
     void end(FileTransferPhase phase, std::string error = {}, bool notify = false) {
@@ -211,16 +232,60 @@ struct FileTransfer::Impl {
 
     bool write(const Bytes& body) {
         Bytes framed;
+        framed.reserve(4 + body.size());
         storeLE32(framed, static_cast<std::uint32_t>(body.size()));
         append(framed, body);
         return callbacks.sendData(stream, framed);
     }
 
-    void pull() {
-        auto body = packet(bulkMagic, 1);
-        append(body, file->id); append(body, file->hash); append(body, request);
-        storeLE32(body, 0); storeLE64(body, nextChunk);
-        if (!write(body)) throw WireError("文件连接已关闭");
+    void pullWindow() {
+        if (!file || state.outgoing || !stream) return;
+        const auto total = totalChunks();
+        while (nextPullChunk < total && nextPullChunk < nextExpectedChunk + kPullWindow) {
+            // Each pull record is 4 + 85 = 89 bytes.
+            if (nextPullChunk > nextExpectedChunk && !callbacks.canWrite(stream, 89)) break;
+            auto body = packet(bulkMagic, 1);
+            append(body, file->id); append(body, file->hash); append(body, request);
+            storeLE32(body, 0); storeLE64(body, nextPullChunk);
+            if (!write(body)) {
+                if (nextPullChunk == nextExpectedChunk) throw WireError("文件连接已关闭");
+                break;
+            }
+            ++nextPullChunk;
+        }
+    }
+
+    void pumpPulls(std::uint64_t now) {
+        for (int pass = 0; pass < 32 && !pulls.empty() && stream; ++pass) {
+            const auto index = pulls.front();
+            const auto length = file->length(index);
+            if (!callbacks.canWrite(stream, 37 + length)) break;
+            auto body = packet(bulkMagic, 2);
+            body.reserve(9 + 16 + 8 + length);
+            append(body, request);
+            storeLE64(body, index);
+            const auto offset = body.size();
+            body.resize(offset + length);
+            const auto targetOffset = index * chunkSize;
+            if (!sourceOffsetValid || sourceOffset != targetOffset) {
+                source.seekg(static_cast<std::streamoff>(targetOffset));
+                sourceOffset = targetOffset;
+                sourceOffsetValid = true;
+            }
+            if (length) {
+                source.read(reinterpret_cast<char*>(body.data() + offset),
+                            static_cast<std::streamsize>(length));
+                sourceOffset += length;
+            }
+            if (!source) {
+                sourceOffsetValid = false;
+                throw WireError("无法读取文件或文件已更改");
+            }
+            if (!write(body)) break;
+            pulls.pop_front();
+            activity = now;
+            state.transferredBytes = std::max(state.transferredBytes, targetOffset + length);
+        }
     }
 
     void handlePull(Reader& reader, bool priming) {
@@ -239,6 +304,7 @@ struct FileTransfer::Impl {
         if (!stream) { request = remoteRequest; openStream(1); }
         if (pulls.size() >= 64) throw WireError("文件请求过多");
         pulls.push_back(chunk); state.phase = FileTransferPhase::sending; activity = nowMs();
+        pumpPulls(activity);
     }
 
     void handleBody(const Bytes& body) {
@@ -249,15 +315,34 @@ struct FileTransfer::Impl {
         if (reader.uuid() != request) throw WireError("文件请求不匹配");
         if (tag == 2 && !state.outgoing) {
             const auto index = reader.u64();
-            if (index != nextChunk || reader.remaining() != file->length(index)) throw WireError("文件分块不匹配");
+            const auto expectedLength = file->length(index);
+            if (index < nextExpectedChunk || index >= nextPullChunk || reader.remaining() != expectedLength)
+                throw WireError("文件分块不匹配");
             const auto bytes = reader.take(reader.remaining());
-            if (!bytes.empty()) {
-                output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                if (!output || EVP_DigestUpdate(digest.get(), bytes.data(), bytes.size()) != 1)
-                    throw WireError("无法写入文件，请检查磁盘空间");
+            auto writeChunk = [&](std::span<const std::uint8_t> chunkBytes) {
+                if (!chunkBytes.empty()) {
+                    output.write(reinterpret_cast<const char*>(chunkBytes.data()),
+                                 static_cast<std::streamsize>(chunkBytes.size()));
+                    if (!output || EVP_DigestUpdate(digest.get(), chunkBytes.data(), chunkBytes.size()) != 1)
+                        throw WireError("无法写入文件，请检查磁盘空间");
+                    state.transferredBytes += chunkBytes.size();
+                }
+                ++nextExpectedChunk;
+            };
+            if (index == nextExpectedChunk) {
+                writeChunk(bytes);
+                while (!outOfOrderChunks.empty()) {
+                    auto oit = outOfOrderChunks.begin();
+                    if (oit->first != nextExpectedChunk) break;
+                    writeChunk(oit->second);
+                    outOfOrderChunks.erase(oit);
+                }
+            } else {
+                if (!outOfOrderChunks.emplace(index, Bytes(bytes.begin(), bytes.end())).second)
+                    throw WireError("文件分块不匹配");
             }
-            state.transferredBytes += bytes.size(); activity = nowMs();
-            if (state.transferredBytes < file->size) { ++nextChunk; pull(); return; }
+            activity = nowMs();
+            if (nextExpectedChunk < totalChunks()) { pullWindow(); return; }
             output.close();
             if (!output || finishHash(digest.get()) != file->contentHash) throw WireError("文件校验失败，请重新发送");
             if (!publish(temporary, destination)) throw WireError("无法保存文件，目标位置可能已有同名文件");
@@ -293,6 +378,8 @@ bool FileTransfer::send(std::filesystem::path path) {
             throw WireError("请选择文件名有效的普通文件");
         const auto size = std::filesystem::file_size(path);
         if (size > maxSize) throw WireError("单个文件不能超过 8 GiB");
+        job.source.rdbuf()->pubsetbuf(job.sourceBuf.data(),
+                                      static_cast<std::streamsize>(job.sourceBuf.size()));
         job.source.open(path, std::ios::binary);
         if (!job.source) throw WireError("无法打开所选文件");
         job.file = File{randomUuid(), {}, std::move(name), size, {}};
@@ -313,11 +400,13 @@ bool FileTransfer::accept(std::filesystem::path path) {
         auto temporary = path.parent_path() / (".deskfuse-" + uuidString(randomUuid()) + ".part");
         if (!reserve(temporary)) throw WireError("无法创建接收文件，请检查保存位置");
         job.temporary = std::move(temporary); job.destination = std::move(path);
+        job.output.rdbuf()->pubsetbuf(job.outputBuf.data(),
+                                      static_cast<std::streamsize>(job.outputBuf.size()));
         job.output.open(job.temporary, std::ios::binary | std::ios::trunc);
         if (!job.output) throw WireError("无法写入接收文件");
         job.digest = startHash(); job.request = randomUuid(); job.openStream(2);
         if (!job.callbacks.sendControl(job.file->control(2, 1))) throw WireError("已断开连接");
-        job.state.error.clear(); job.state.phase = FileTransferPhase::receiving; job.activity = nowMs(); job.pull();
+        job.state.error.clear(); job.state.phase = FileTransferPhase::receiving; job.activity = nowMs(); job.pullWindow();
         return true;
     } catch (const std::exception& error) { job.fail(error); return false; }
 }
@@ -374,14 +463,35 @@ void FileTransfer::onData(std::uint32_t stream, Bytes data) {
     if (!job.file || stream != job.stream) return;
     try {
         append(job.input, data);
-        while (job.input.size() >= 4) {
-            const auto length = loadLE32(job.input.data());
+        while (job.input.size() - job.inputOffset >= 4) {
+            const auto length = loadLE32(job.input.data() + job.inputOffset);
             if (length < 25 || length > 33 + chunkSize) throw WireError("无效的文件消息长度");
-            if (job.input.size() < 4 + length) break;
-            Bytes body(job.input.begin() + 4, job.input.begin() + 4 + length);
-            job.input.erase(job.input.begin(), job.input.begin() + 4 + length);
+            if (job.input.size() - job.inputOffset < 4 + length) break;
+            Bytes body(job.input.begin() + static_cast<std::ptrdiff_t>(job.inputOffset + 4),
+                       job.input.begin() + static_cast<std::ptrdiff_t>(job.inputOffset + 4 + length));
+            job.inputOffset += 4 + length;
             job.handleBody(body);
             if (job.stream != stream) break;
+        }
+        if (job.inputOffset >= job.input.size()) {
+            job.input.clear();
+            job.inputOffset = 0;
+        } else if (job.inputOffset >= 64 * 1024) {
+            job.input.erase(job.input.begin(),
+                            job.input.begin() + static_cast<std::ptrdiff_t>(job.inputOffset));
+            job.inputOffset = 0;
+        }
+    } catch (const std::exception& error) { job.fail(error); }
+}
+
+void FileTransfer::onWritable(std::uint32_t stream) {
+    auto& job = *impl_;
+    if (!job.file || stream != job.stream) return;
+    try {
+        if (job.state.outgoing) {
+            job.pumpPulls(nowMs());
+        } else if (job.state.phase == FileTransferPhase::receiving) {
+            job.pullWindow();
         }
     } catch (const std::exception& error) { job.fail(error); }
 }
@@ -399,38 +509,41 @@ void FileTransfer::tick(std::uint64_t now) {
     if (!job.file) return;
     try {
         if (job.state.phase == FileTransferPhase::preparing) {
-            std::array<char, 64 * 1024> buffer;
-            for (int pass = 0; pass < 16 && job.hashed < job.file->size; ++pass) {
-                const auto count = static_cast<std::streamsize>(std::min<std::uint64_t>(buffer.size(), job.file->size - job.hashed));
+            std::vector<char> buffer(kIoBufferBytes);
+            const auto startMs = nowMs();
+            for (int pass = 0; pass < 64 && job.hashed < job.file->size; ++pass) {
+                const auto count = static_cast<std::streamsize>(
+                    std::min<std::uint64_t>(buffer.size(), job.file->size - job.hashed));
                 job.source.read(buffer.data(), count);
-                if (!job.source || EVP_DigestUpdate(job.digest.get(), buffer.data(), count) != 1) throw WireError("无法读取文件或文件已更改");
+                if (!job.source || EVP_DigestUpdate(job.digest.get(), buffer.data(), count) != 1)
+                    throw WireError("无法读取文件或文件已更改");
                 job.hashed += count;
+                if (pass >= 3 && nowMs() - startMs >= 10) break;
             }
             if (job.hashed == job.file->size) {
                 if (job.source.peek() != std::char_traits<char>::eof()) throw WireError("文件已更改，请重新选择");
-                job.source.clear(); job.file->contentHash = finishHash(job.digest.get()); job.digest.reset();
+                job.source.clear(); job.sourceOffsetValid = false;
+                job.file->contentHash = finishHash(job.digest.get()); job.digest.reset();
                 job.file->hash = job.file->canonical();
                 if (!job.callbacks.sendControl(job.file->offer())) throw WireError("无法发送文件请求");
                 job.state.phase = FileTransferPhase::waitingForPeer;
             }
             job.activity = now; return;
         }
-        for (int pass = 0; pass < 8 && !job.pulls.empty() && job.stream; ++pass) {
-            const auto index = job.pulls.front(); const auto length = job.file->length(index);
-            if (!job.callbacks.canWrite(job.stream, 37 + length)) break;
-            auto body = packet(bulkMagic, 2);
-            append(body, job.request); storeLE64(body, index);
-            const auto offset = body.size(); body.resize(offset + length);
-            job.source.seekg(static_cast<std::streamoff>(index * chunkSize));
-            if (length) job.source.read(reinterpret_cast<char*>(body.data() + offset), static_cast<std::streamsize>(length));
-            if (!job.source) throw WireError("无法读取文件或文件已更改");
-            if (!job.write(body)) break;
-            job.pulls.pop_front(); job.activity = now;
-            job.state.transferredBytes = std::max(job.state.transferredBytes, index * chunkSize + length);
+        if (job.state.outgoing) {
+            job.pumpPulls(now);
+        } else if (job.state.phase == FileTransferPhase::receiving) {
+            job.pullWindow();
         }
         const auto timeout = job.state.phase == FileTransferPhase::offered || job.state.phase == FileTransferPhase::waitingForPeer ? 300000u : 30000u;
         if (now > job.activity && now - job.activity > timeout) throw WireError("等待文件传输超时，请重新发送");
     } catch (const std::exception& error) { job.fail(error); }
+}
+
+bool FileTransfer::isActiveTransfer() const {
+    const auto p = impl_->state.phase;
+    return p == FileTransferPhase::preparing || p == FileTransferPhase::sending ||
+           p == FileTransferPhase::receiving;
 }
 
 FileTransferSnapshot FileTransfer::snapshot() const { return impl_->state; }
