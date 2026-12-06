@@ -14,9 +14,22 @@ namespace dfw {
 constexpr std::uint32_t capHeartbeat = 1u << 0;
 constexpr std::uint32_t capClipboard = 1u << 2;
 constexpr std::uint32_t capInput = 1u << 3;
+constexpr std::uint32_t capBulk = 1u << 4;
+constexpr std::uint32_t capTransfer = 1u << 5;
 constexpr std::uint32_t capInputReceipts = 1u << 6;
+constexpr std::uint32_t capDataStreams = 1u << 11;
+constexpr std::uint32_t capScreenLayoutSync = 1u << 15;
+constexpr std::uint32_t capWallpaperPull = 1u << 17;
 constexpr std::uint32_t capInputAppleFn = 1u << 18;
+constexpr std::uint32_t capInputEnvironment = 1u << 19;
 constexpr std::uint32_t capInputMacAux = 1u << 20;
+constexpr std::uint32_t capRemoteView = 1u << 22;
+constexpr std::uint32_t capNetworkMembership = 1u << 23;
+
+constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
+constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;
+constexpr std::uint32_t inputWallpaperMaximum = 96 * 1024;
+constexpr std::size_t inputSsidMaximum = 32;
 
 constexpr std::uint32_t controlMaximumBody = 4u * 1024u * 1024u;
 constexpr std::uint32_t controlMinimumReceive = 256;
@@ -25,6 +38,7 @@ constexpr std::uint32_t inputLeaseMaximumBody = 128 * 1024;
 constexpr std::uint32_t clipboardMaximumBody = 64 * 1024;
 constexpr std::uint32_t clipboardChunkMaximum = 16 * 1024;
 constexpr std::uint32_t clipboardMainBlobMaximum = 1024 * 1024;
+constexpr std::uint32_t transferMaximumBody = 1024 * 1024 + 64;
 constexpr std::uint64_t inputMaximumTTL = 2000;
 
 struct Binding {
@@ -58,6 +72,8 @@ Bytes encodeControlPing(const Binding& binding, std::uint64_t nonce);
 Bytes encodeControlPong(const Binding& binding, std::uint64_t nonce);
 Bytes encodeControlClipboard(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlInputLease(const Binding& binding, std::span<const std::uint8_t> message);
+Bytes encodeControlTransfer(const Binding& binding, std::span<const std::uint8_t> message);
+Bytes encodeControlNetworkMembership(const Binding& binding, std::span<const std::uint8_t> message);
 ControlEnvelope decodeControl(std::span<const std::uint8_t> body);
 
 // Pairing messages, restricted to the single Control stream of a pairing link.
@@ -97,6 +113,12 @@ enum class LeaseKind : std::uint8_t {
     denied = 7,
     targets = 8,
     applied = 9,
+    layoutSync = 10,
+    displayWallpaper = 11,
+    requestWallpapers = 12,
+    controllerPresence = 13,
+    controllerSelection = 14,
+    forgetControllerEnvironment = 15,
 };
 
 struct DisplayDescriptor {
@@ -106,6 +128,8 @@ struct DisplayDescriptor {
     double y = 0;
     double width = 0;
     double height = 0;
+    // In-memory per-monitor DPI scale factor (0 = unspecified; not serialized on wire).
+    double scale = 0;
 };
 
 struct InputLeaseMessage {
@@ -118,6 +142,16 @@ struct InputLeaseMessage {
     std::uint8_t reason = 0;
     std::uint64_t generation = 0;
     std::vector<DisplayDescriptor> displays;
+    // Tag 10/11 payload (layoutSync JSON or displayWallpaper JPEG)
+    Bytes payload;
+    // Tag 13/14/15 input sharing environment fields
+    bool isController = false;
+    bool receiverPaused = false;
+    bool remember = false;
+    std::optional<std::string> ssid;
+    std::optional<DeviceId> preferredController;
+    std::optional<std::uint64_t> claimedAtMs;
+    DeviceId selectedController{};
 };
 
 Bytes encodeInputLease(const InputLeaseMessage& message);

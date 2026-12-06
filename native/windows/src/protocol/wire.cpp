@@ -134,6 +134,23 @@ Bytes encodeControlInputLease(const Binding& binding, std::span<const std::uint8
     return out;
 }
 
+Bytes encodeControlTransfer(const Binding& binding, std::span<const std::uint8_t> message) {
+    if (message.empty() || message.size() > transferMaximumBody) throw WireError("transfer size");
+    Bytes out{9};
+    appendBinding(out, binding);
+    append(out, message);
+    return out;
+}
+
+Bytes encodeControlNetworkMembership(const Binding& binding, std::span<const std::uint8_t> message) {
+    if (message.empty() || message.size() > networkMembershipMaximumBody)
+        throw WireError("network membership size");
+    Bytes out{16};
+    appendBinding(out, binding);
+    append(out, message);
+    return out;
+}
+
 ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
     Reader reader(body);
     ControlEnvelope envelope;
@@ -181,7 +198,10 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
             return envelope;
         }
         case 6:
-        case 7: {
+        case 7:
+        case 8:
+        case 9:
+        case 16: {
             if (reader.remaining() == 0) throw WireError("empty payload");
             auto payload = reader.take(reader.remaining());
             envelope.payload.assign(payload.begin(), payload.end());
@@ -189,6 +209,12 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
                 throw WireError("clipboard too large");
             if (envelope.tag == 7 && envelope.payload.size() > inputLeaseMaximumBody)
                 throw WireError("lease too large");
+            if (envelope.tag == 8 && envelope.payload.size() != 17 && envelope.payload.size() != 19)
+                throw WireError("bulk control size");
+            if (envelope.tag == 9 && envelope.payload.size() > transferMaximumBody)
+                throw WireError("transfer size");
+            if (envelope.tag == 16 && envelope.payload.size() > networkMembershipMaximumBody)
+                throw WireError("network membership too large");
             return envelope;
         }
         default:
@@ -500,6 +526,67 @@ Bytes encodeInputLease(const InputLeaseMessage& message) {
             requireSequence(message.generation);
             storeLE64(out, message.generation);
             break;
+        case LeaseKind::layoutSync:
+            requireSequence(message.generation);
+            if (message.payload.empty() || message.payload.size() > inputLayoutPayloadMaximum)
+                throw WireError("invalid layout payload");
+            storeLE64(out, message.generation);
+            storeLE32(out, static_cast<std::uint32_t>(message.payload.size()));
+            append(out, message.payload);
+            break;
+        case LeaseKind::displayWallpaper:
+            if (!validText(message.displayId) || message.payload.size() > inputWallpaperMaximum)
+                throw WireError("invalid wallpaper payload");
+            appendText(out, message.displayId);
+            storeLE32(out, static_cast<std::uint32_t>(message.payload.size()));
+            append(out, message.payload);
+            break;
+        case LeaseKind::requestWallpapers:
+            break;
+        case LeaseKind::controllerPresence: {
+            auto appendSsid = [&](const std::string& value) {
+                if (value.empty() || value.size() > inputSsidMaximum || !validText(value))
+                    throw WireError("invalid ssid");
+                out.push_back(static_cast<std::uint8_t>(value.size()));
+                append(out, value);
+            };
+            std::uint8_t flags = 0;
+            if (message.isController) flags |= 0x01;
+            if (message.ssid.has_value()) flags |= 0x02;
+            if (message.preferredController.has_value()) flags |= 0x04;
+            if (message.claimedAtMs.has_value()) flags |= 0x08;
+            if (message.receiverPaused) flags |= 0x10;
+            out.push_back(flags);
+            if (message.ssid.has_value()) appendSsid(*message.ssid);
+            if (message.preferredController.has_value())
+                append(out, std::span<const std::uint8_t>(message.preferredController->data(), 32));
+            if (message.claimedAtMs.has_value()) storeLE64(out, *message.claimedAtMs);
+            break;
+        }
+        case LeaseKind::controllerSelection: {
+            std::uint8_t flags = 0;
+            if (message.remember) flags |= 0x01;
+            if (message.ssid.has_value()) flags |= 0x02;
+            out.push_back(flags);
+            append(out, std::span<const std::uint8_t>(message.selectedController.data(), 32));
+            if (message.ssid.has_value()) {
+                const auto& value = *message.ssid;
+                if (value.empty() || value.size() > inputSsidMaximum || !validText(value))
+                    throw WireError("invalid ssid");
+                out.push_back(static_cast<std::uint8_t>(value.size()));
+                append(out, value);
+            }
+            break;
+        }
+        case LeaseKind::forgetControllerEnvironment: {
+            if (!message.ssid.has_value()) throw WireError("missing ssid");
+            const auto& value = *message.ssid;
+            if (value.empty() || value.size() > inputSsidMaximum || !validText(value))
+                throw WireError("invalid ssid");
+            out.push_back(static_cast<std::uint8_t>(value.size()));
+            append(out, value);
+            break;
+        }
     }
     if (out.size() > inputLeaseMaximumBody) throw WireError("lease too large");
     return out;
@@ -576,6 +663,66 @@ InputLeaseMessage decodeInputLease(std::span<const std::uint8_t> body) {
             if (message.generation == 0 || message.generation == UINT64_MAX)
                 throw WireError("invalid applied sequence");
             break;
+        case LeaseKind::layoutSync: {
+            message.generation = reader.u64();
+            if (message.generation == 0 || message.generation == UINT64_MAX)
+                throw WireError("invalid layout revision");
+            const auto count = reader.u32();
+            if (count == 0 || count > inputLayoutPayloadMaximum)
+                throw WireError("invalid layout payload size");
+            auto span = reader.take(count);
+            message.payload.assign(span.begin(), span.end());
+            break;
+        }
+        case LeaseKind::displayWallpaper: {
+            message.displayId = readText(reader);
+            const auto count = reader.u32();
+            if (count > inputWallpaperMaximum) throw WireError("invalid wallpaper size");
+            auto span = reader.take(count);
+            message.payload.assign(span.begin(), span.end());
+            break;
+        }
+        case LeaseKind::requestWallpapers:
+            break;
+        case LeaseKind::controllerPresence: {
+            auto readSsid = [&]() -> std::string {
+                const auto len = reader.byte();
+                if (len == 0 || len > inputSsidMaximum) throw WireError("invalid ssid length");
+                auto text = reader.text(len);
+                if (!validText(text)) throw WireError("invalid ssid text");
+                return text;
+            };
+            const auto flags = reader.byte();
+            if ((flags & 0xE0u) != 0) throw WireError("invalid controllerPresence flags");
+            message.isController = (flags & 0x01u) != 0;
+            if ((flags & 0x02u) != 0) message.ssid = readSsid();
+            if ((flags & 0x04u) != 0) message.preferredController = reader.device();
+            if ((flags & 0x08u) != 0) message.claimedAtMs = reader.u64();
+            message.receiverPaused = (flags & 0x10u) != 0;
+            break;
+        }
+        case LeaseKind::controllerSelection: {
+            const auto flags = reader.byte();
+            if ((flags & 0xFCu) != 0) throw WireError("invalid controllerSelection flags");
+            message.remember = (flags & 0x01u) != 0;
+            message.selectedController = reader.device();
+            if ((flags & 0x02u) != 0) {
+                const auto len = reader.byte();
+                if (len == 0 || len > inputSsidMaximum) throw WireError("invalid ssid length");
+                auto text = reader.text(len);
+                if (!validText(text)) throw WireError("invalid ssid text");
+                message.ssid = std::move(text);
+            }
+            break;
+        }
+        case LeaseKind::forgetControllerEnvironment: {
+            const auto len = reader.byte();
+            if (len == 0 || len > inputSsidMaximum) throw WireError("invalid ssid length");
+            auto text = reader.text(len);
+            if (!validText(text)) throw WireError("invalid ssid text");
+            message.ssid = std::move(text);
+            break;
+        }
         default:
             throw WireError("unknown lease tag");
     }

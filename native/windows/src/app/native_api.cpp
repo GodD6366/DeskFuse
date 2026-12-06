@@ -1,0 +1,726 @@
+#ifndef DFW_NATIVE_EXPORTS
+#define DFW_NATIVE_EXPORTS
+#endif
+#include "app/native_api.h"
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define _WIN32_WINNT 0x0A00
+
+#include <winsock2.h>
+#include <windows.h>
+#include <shlobj.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+
+#include "app/engine.hpp"
+#include "app/remote_view.hpp"
+#include "common/json.hpp"
+#include "platform/platform.hpp"
+
+using namespace dfw;
+
+namespace {
+
+std::string wideToUtf8(const std::wstring& value) {
+    if (value.empty()) return {};
+    const int length = WideCharToMultiByte(CP_UTF8, 0, value.data(),
+                                           static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (length <= 0) return {};
+    std::string out(static_cast<std::size_t>(length), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
+                        out.data(), length, nullptr, nullptr);
+    return out;
+}
+
+std::string defaultAppDataDir() {
+    wchar_t overrideDir[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"DESKFUSE_DATA_DIR", overrideDir, MAX_PATH) > 0) {
+        return wideToUtf8(overrideDir);
+    }
+    PWSTR path = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &path))) {
+        result = path;
+        CoTaskMemFree(path);
+    }
+    if (result.empty()) {
+        wchar_t fallback[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"APPDATA", fallback, MAX_PATH) > 0) result = fallback;
+    }
+    if (result.empty()) result = L".";
+    result += L"\\DeskFuse";
+    return wideToUtf8(result);
+}
+
+std::filesystem::path utf8ToPath(const char* utf8) {
+    if (!utf8 || !*utf8) return {};
+    const auto len = std::strlen(utf8);
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(utf8), len));
+}
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+    auto u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+char* dupString(const std::string& text) {
+    auto* ptr = static_cast<char*>(std::malloc(text.size() + 1));
+    if (!ptr) return nullptr;
+    std::memcpy(ptr, text.data(), text.size());
+    ptr[text.size()] = '\0';
+    return ptr;
+}
+
+const char* phaseName(EnginePhase phase) {
+    switch (phase) {
+        case EnginePhase::stopped: return "stopped";
+        case EnginePhase::idle: return "idle";
+        case EnginePhase::pairing: return "pairing";
+        case EnginePhase::connecting: return "connecting";
+        case EnginePhase::active: return "active";
+        case EnginePhase::error: return "error";
+    }
+    return "idle";
+}
+
+const char* transferPhaseName(FileTransferPhase phase) {
+    switch (phase) {
+        case FileTransferPhase::disconnected: return "disconnected";
+        case FileTransferPhase::idle: return "idle";
+        case FileTransferPhase::preparing: return "preparing";
+        case FileTransferPhase::waitingForPeer: return "waitingForPeer";
+        case FileTransferPhase::offered: return "offered";
+        case FileTransferPhase::sending: return "sending";
+        case FileTransferPhase::receiving: return "receiving";
+        case FileTransferPhase::completed: return "completed";
+        case FileTransferPhase::declined: return "declined";
+        case FileTransferPhase::failed: return "failed";
+    }
+    return "idle";
+}
+
+Json displaysToJson(const std::vector<DisplayDescriptor>& displays) {
+    Json::Array arr;
+    for (const auto& d : displays) {
+        Json::Object obj;
+        obj["id"] = Json(d.id);
+        obj["name"] = Json(d.name);
+        obj["x"] = Json(d.x);
+        obj["y"] = Json(d.y);
+        obj["width"] = Json(d.width);
+        obj["height"] = Json(d.height);
+        arr.emplace_back(std::move(obj));
+    }
+    return Json(std::move(arr));
+}
+
+}  // namespace
+
+struct DfwHandle {
+    std::unique_ptr<Platform> platform;
+    std::unique_ptr<Engine> engine;
+    std::unique_ptr<RemoteViewWindow> remoteView;
+    bool remoteOpen = false;
+    std::uint64_t remoteDisconnects = 0;
+};
+
+extern "C" {
+
+DFW_API DfwHandle* dfw_create(const char* data_dir_utf8) {
+    try {
+        std::string dir = (data_dir_utf8 && *data_dir_utf8) ? std::string(data_dir_utf8) : defaultAppDataDir();
+        auto handle = std::make_unique<DfwHandle>();
+        handle->platform = makeWin32Platform(dir);
+        handle->engine = std::make_unique<Engine>(*handle->platform, handle->platform->dataDirectory());
+        handle->engine->start();
+        return handle.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+DFW_API void dfw_destroy(DfwHandle* handle) {
+    if (!handle) return;
+    try {
+        handle->remoteView.reset();
+        handle->remoteOpen = false;
+        if (handle->engine) {
+            handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::quit});
+            handle->engine->stop();
+            handle->engine.reset();
+        }
+        handle->platform.reset();
+    } catch (...) {
+    }
+    delete handle;
+}
+
+DFW_API char* dfw_get_state_json(DfwHandle* handle) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        const auto s = handle->engine->snapshot();
+        Json::Object root;
+        root["phase"] = Json(phaseName(s.phase));
+        root["status"] = Json(s.status);
+        root["localDeviceName"] = Json(s.localDeviceName);
+        root["dataDirectory"] = Json(s.dataDirectory);
+        root["peerName"] = Json(s.peerName);
+        root["peerFingerprint"] = Json(s.peerFingerprint);
+        root["localFingerprint"] = Json(s.localFingerprint);
+        root["trusted"] = Json(s.trusted);
+        root["connected"] = Json(s.connected);
+        root["discoveryReady"] = Json(s.discoveryReady);
+        root["pairingWindowOpen"] = Json(s.pairingWindowOpen);
+        root["pairingListenPort"] = Json(static_cast<std::int64_t>(s.pairingListenPort));
+        root["mainListenPort"] = Json(static_cast<std::int64_t>(s.mainListenPort));
+        root["waitingForPeerConnection"] = Json(s.waitingForPeerConnection);
+        if (s.pendingPairRequest) {
+            Json::Object req;
+            req["contextHex"] = Json(s.pendingPairRequest->contextHex);
+            req["peerName"] = Json(s.pendingPairRequest->peerName);
+            root["pendingPairRequest"] = Json(std::move(req));
+        } else {
+            root["pendingPairRequest"] = Json(nullptr);
+        }
+        {
+            Json::Array nearby;
+            for (const auto& d : s.nearbyDevices) {
+                Json::Object item;
+                item["id"] = Json(d.id);
+                item["deviceKey"] = Json(d.fingerprint);
+                item["name"] = Json(d.name);
+                item["purpose"] = Json(discoveryPurposeName(d.purpose));
+                item["host"] = Json(d.host);
+                item["tcpPort"] = Json(static_cast<std::int64_t>(d.tcpPort));
+                item["beaconPort"] = Json(static_cast<std::int64_t>(d.beaconPort));
+                nearby.emplace_back(std::move(item));
+            }
+            root["nearbyDevices"] = Json(std::move(nearby));
+        }
+        {
+            Json::Array addrs;
+            for (const auto& iface : s.localAddresses) {
+                Json::Object item;
+                item["label"] = Json(iface.label);
+                item["address"] = Json(iface.address);
+                addrs.emplace_back(std::move(item));
+            }
+            root["localAddresses"] = Json(std::move(addrs));
+        }
+        root["clipboardEnabled"] = Json(s.clipboardEnabled);
+        root["inputAllowed"] = Json(s.inputAllowed);
+        root["canControl"] = Json(s.canControl);
+        root["controlling"] = Json(s.controlling);
+        root["controlledByMac"] = Json(s.controlledByMac);
+        root["inputRoleState"] = Json(roleStateName(s.inputRoleState));
+        root["localControllerEnabled"] = Json(s.localControllerEnabled);
+        root["screenCrossingEnabled"] = Json(s.screenCrossingEnabled);
+        root["peerIncludedInLayout"] = Json(s.peerIncludedInLayout);
+        root["peerReceiverPaused"] = Json(s.peerReceiverPaused);
+        root["activeRemoteDisplayId"] = Json(s.activeRemoteDisplayId);
+        root["localWallpaperPath"] = Json(s.localWallpaperPath);
+        Json::Object remoteWalls;
+        for (const auto& [dispId, wallPath] : s.remoteWallpapers) {
+            remoteWalls[dispId] = Json(wallPath);
+        }
+        root["remoteWallpapers"] = Json(std::move(remoteWalls));
+        root["wallpaperRevision"] = Json(static_cast<std::int64_t>(s.wallpaperRevision));
+        root["layoutRevision"] = Json(static_cast<std::int64_t>(s.layoutRevision));
+        root["screenLayout"] = s.screenLayout;
+        root["remoteViewAvailable"] = Json(s.remoteViewAvailable);
+        root["remoteViewOpen"] = Json(handle->remoteOpen);
+        root["transferAvailable"] = Json(s.transferAvailable);
+        root["pingRttMs"] = Json(s.pingRttMs);
+        root["mainCapabilities"] = Json(static_cast<std::int64_t>(s.mainCapabilities));
+        root["historyRevision"] = Json(static_cast<std::int64_t>(s.historyRevision));
+        root["host"] = Json(s.host);
+        root["mainPort"] = Json(static_cast<std::int64_t>(s.mainPort));
+        root["sentControl"] = Json(static_cast<std::int64_t>(s.sentControl));
+        root["receivedControl"] = Json(static_cast<std::int64_t>(s.receivedControl));
+        root["localDisplays"] = displaysToJson(s.localDisplays);
+        root["peerDisplays"] = displaysToJson(s.peerDisplays);
+
+        Json::Object transfer;
+        transfer["phase"] = Json(transferPhaseName(s.transfer.phase));
+        transfer["outgoing"] = Json(s.transfer.outgoing);
+        transfer["filename"] = Json(s.transfer.filename);
+        transfer["totalBytes"] = Json(static_cast<std::int64_t>(s.transfer.totalBytes));
+        transfer["transferredBytes"] = Json(static_cast<std::int64_t>(s.transfer.transferredBytes));
+        transfer["savedPath"] = Json(pathToUtf8(s.transfer.savedPath));
+        transfer["error"] = Json(s.transfer.error);
+        root["transfer"] = Json(std::move(transfer));
+
+        Json::Array tHistory;
+        for (const auto& rec : s.transferHistory) {
+            Json::Object item;
+            item["id"] = Json(rec.id);
+            item["filename"] = Json(rec.filename);
+            item["outgoing"] = Json(rec.outgoing);
+            item["phase"] = Json(transferPhaseName(rec.phase));
+            item["totalBytes"] = Json(static_cast<std::int64_t>(rec.totalBytes));
+            item["savedPath"] = Json(rec.savedPath);
+            item["error"] = Json(rec.error);
+            item["completedAtMs"] = Json(static_cast<std::int64_t>(rec.completedAtMs));
+            tHistory.emplace_back(std::move(item));
+        }
+        root["transferHistory"] = Json(std::move(tHistory));
+
+        {
+            Json::Array peersArr;
+            for (const auto& p : s.peers) {
+                Json::Object item;
+                item["deviceKey"] = Json(p.deviceKey);
+                item["name"] = Json(p.name);
+                item["connected"] = Json(p.connected);
+                item["connecting"] = Json(p.connecting);
+                item["waitingForConnection"] = Json(p.waitingForConnection);
+                item["isPrimary"] = Json(p.isPrimary);
+                item["isNetworkIntroduced"] = Json(p.isNetworkIntroduced);
+                item["introducedByKey"] = Json(p.introducedByKey);
+                item["introducedByName"] = Json(p.introducedByName);
+                item["trustedAtEpochSeconds"] = Json(p.trustedAtEpochSeconds);
+                item["pingRttMs"] = Json(p.pingRttMs);
+                item["mainCapabilities"] = Json(static_cast<std::int64_t>(p.mainCapabilities));
+                item["host"] = Json(p.host);
+                item["mainPort"] = Json(static_cast<std::int64_t>(p.mainPort));
+                item["listenPort"] = Json(static_cast<std::int64_t>(p.listenPort));
+                item["clipboardEnabled"] = Json(p.clipboardEnabled);
+                item["inputAllowed"] = Json(p.inputAllowed);
+                item["status"] = Json(p.status);
+                peersArr.emplace_back(std::move(item));
+            }
+            root["peers"] = Json(std::move(peersArr));
+            root["activePeerKey"] = Json(s.activePeerKey);
+            root["onlinePeerCount"] = Json(static_cast<std::int64_t>(s.onlinePeerCount));
+            root["totalPeerCount"] = Json(static_cast<std::int64_t>(s.totalPeerCount));
+        }
+
+        Json::Array logs;
+        for (const auto& line : s.log) logs.emplace_back(line);
+        root["log"] = Json(std::move(logs));
+
+        return dupString(Json(std::move(root)).dump());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API char* dfw_get_history_json(DfwHandle* handle) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        return dupString(handle->engine->historyJson());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API char* dfw_get_history_text(DfwHandle* handle, const char* item_id) {
+    if (!handle || !handle->engine || !item_id) return dupString("");
+    try {
+        return dupString(handle->engine->historyItemText(item_id));
+    } catch (...) {
+        return dupString("");
+    }
+}
+
+DFW_API void dfw_free_string(char* str) {
+    std::free(str);
+}
+
+DFW_API void dfw_pair(DfwHandle* handle, const char* host_utf8, std::uint16_t port) {
+    if (!handle || !handle->engine || !host_utf8 || port == 0) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::pair,
+        .host = host_utf8,
+        .port = port,
+    });
+}
+
+DFW_API void dfw_connect(DfwHandle* handle, const char* host_utf8, std::uint16_t main_port) {
+    if (!handle || !handle->engine) return;
+    if ((host_utf8 && *host_utf8) || main_port > 0) {
+        handle->engine->post(EngineCommand{
+            .kind = EngineCommand::Kind::setAddress,
+            .host = host_utf8 ? std::string(host_utf8) : std::string(),
+            .port = main_port,
+        });
+    }
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::connect});
+}
+
+DFW_API void dfw_disconnect(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::disconnect});
+}
+
+DFW_API void dfw_forget_pairing(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::forgetPairing});
+}
+
+DFW_API void dfw_refresh_discovery(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::refreshDiscovery});
+}
+
+DFW_API void dfw_pair_discovered(DfwHandle* handle, const char* device_key_utf8) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::pairDiscovered,
+        .auxText = device_key_utf8,
+    });
+}
+
+DFW_API void dfw_start_pairing_window(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::startPairingWindow});
+}
+
+DFW_API void dfw_stop_pairing_window(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::stopPairingWindow});
+}
+
+DFW_API void dfw_approve_pairing(DfwHandle* handle, const char* context_hex) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::approvePairing,
+        .auxText = context_hex ? std::string(context_hex) : std::string(),
+    });
+}
+
+DFW_API void dfw_reject_pairing(DfwHandle* handle, const char* context_hex) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::rejectPairing,
+        .auxText = context_hex ? std::string(context_hex) : std::string(),
+    });
+}
+
+DFW_API void dfw_wait_for_connection(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::waitForConnection});
+}
+
+DFW_API void dfw_select_peer(DfwHandle* handle, const char* device_key_utf8) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::selectPeer,
+        .itemId = device_key_utf8,
+    });
+}
+
+DFW_API void dfw_connect_peer(DfwHandle* handle, const char* device_key_utf8,
+                              const char* host_utf8, std::uint16_t main_port) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::connectPeer,
+        .host = host_utf8 ? std::string(host_utf8) : std::string(),
+        .port = main_port,
+        .itemId = device_key_utf8 ? std::string(device_key_utf8) : std::string(),
+    });
+}
+
+DFW_API void dfw_disconnect_peer(DfwHandle* handle, const char* device_key_utf8) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::disconnectPeer,
+        .itemId = device_key_utf8 ? std::string(device_key_utf8) : std::string(),
+    });
+}
+
+DFW_API void dfw_forget_peer(DfwHandle* handle, const char* device_key_utf8) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::forgetPeer,
+        .itemId = device_key_utf8 ? std::string(device_key_utf8) : std::string(),
+    });
+}
+
+DFW_API void dfw_forget_all_peers(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::forgetAllPeers});
+}
+
+DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_key_utf8) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::waitForPeerConnection,
+        .itemId = device_key_utf8 ? std::string(device_key_utf8) : std::string(),
+    });
+}
+
+DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::setClipboard,
+        .enabled = enabled != 0,
+    });
+}
+
+DFW_API void dfw_set_input_allowed(DfwHandle* handle, int enabled) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::setInput,
+        .enabled = enabled != 0,
+    });
+}
+
+DFW_API void dfw_toggle_control_mac(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::controlMac});
+}
+
+DFW_API void dfw_enable_local_controller(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::enableLocalController});
+}
+
+DFW_API void dfw_stop_local_controller(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::stopLocalController});
+}
+
+DFW_API void dfw_close_incoming_control(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::closeIncomingControl});
+}
+
+DFW_API void dfw_resume_incoming_control(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::resumeIncomingControl});
+}
+
+DFW_API void dfw_set_screen_crossing(DfwHandle* handle, int enabled) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::setScreenCrossing,
+        .enabled = enabled != 0,
+    });
+}
+
+DFW_API void dfw_return_to_local(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::returnToLocal});
+}
+
+DFW_API void dfw_set_peer_in_layout(DfwHandle* handle, int included) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::setPeerInLayout,
+        .enabled = included != 0,
+    });
+}
+
+DFW_API char* dfw_preview_move_peer_json(DfwHandle* handle, double dx, double dy,
+                                         double snap_distance) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        std::optional<double> snap;
+        if (snap_distance >= 0.0) snap = snap_distance;
+        const auto res = handle->engine->previewMovePeer(dx, dy, snap);
+        Json::Object obj;
+        obj["dx"] = Json(res.dx);
+        obj["dy"] = Json(res.dy);
+        obj["snapped"] = Json(res.snapped);
+        if (res.guideX) obj["guideX"] = Json(*res.guideX);
+        else obj["guideX"] = Json(nullptr);
+        if (res.guideY) obj["guideY"] = Json(*res.guideY);
+        else obj["guideY"] = Json(nullptr);
+        if (res.attachedEdge) obj["edge"] = Json(edgeName(*res.attachedEdge));
+        else obj["edge"] = Json(nullptr);
+        return dupString(Json(std::move(obj)).dump());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API void dfw_move_peer_layout(DfwHandle* handle, double dx, double dy) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::movePeerLayout,
+        .dx = dx,
+        .dy = dy,
+    });
+}
+
+DFW_API void dfw_request_wallpapers(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::requestWallpapers});
+}
+
+DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd) {
+    if (!handle || !handle->engine) return 0;
+    try {
+        if (handle->remoteOpen && handle->remoteView) {
+            handle->remoteView->show();
+            return 1;
+        }
+        const auto s = handle->engine->snapshot();
+        if (!s.remoteViewAvailable) return 0;
+        std::uint64_t disconnects = 0;
+        (void)handle->engine->takeRemoteData(disconnects);
+        handle->remoteDisconnects = disconnects;
+        handle->remoteView = std::make_unique<RemoteViewWindow>(
+            reinterpret_cast<HWND>(owner_hwnd),
+            [handle](Bytes bytes) {
+                if (handle->engine) {
+                    handle->engine->post(EngineCommand{
+                        .kind = EngineCommand::Kind::sendRemote,
+                        .data = std::move(bytes),
+                    });
+                }
+            },
+            [handle]() {
+                if (handle->remoteOpen) {
+                    handle->remoteOpen = false;
+                    if (handle->engine) {
+                        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
+                    }
+                }
+            });
+        handle->remoteOpen = true;
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::openRemote});
+        handle->remoteView->show();
+        return 1;
+    } catch (...) {
+        handle->remoteView.reset();
+        handle->remoteOpen = false;
+        return 0;
+    }
+}
+
+DFW_API void dfw_close_remote_desktop(DfwHandle* handle) {
+    if (!handle) return;
+    try {
+        const bool wasOpen = handle->remoteOpen;
+        handle->remoteOpen = false;
+        handle->remoteView.reset();
+        if (wasOpen && handle->engine) {
+            handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
+        }
+    } catch (...) {
+    }
+}
+
+DFW_API int dfw_pump_remote_desktop(DfwHandle* handle) {
+    if (!handle || !handle->engine) return 0;
+    try {
+        if (!handle->remoteOpen) {
+            handle->remoteView.reset();
+            return 0;
+        }
+        std::uint64_t disconnects = 0;
+        auto chunks = handle->engine->takeRemoteData(disconnects);
+        if (handle->remoteView) {
+            for (auto& chunk : chunks) {
+                if (!handle->remoteOpen) break;
+                handle->remoteView->receive(std::move(chunk));
+            }
+            if (handle->remoteOpen && disconnects != handle->remoteDisconnects) {
+                handle->remoteDisconnects = disconnects;
+                handle->remoteView->disconnected();
+            }
+        }
+        return handle->remoteOpen ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8) {
+    if (!handle || !handle->engine || !source_path_utf8 || !*source_path_utf8) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::sendFile,
+        .path = utf8ToPath(source_path_utf8),
+    });
+}
+
+DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8) {
+    if (!handle || !handle->engine || !dest_path_utf8 || !*dest_path_utf8) return;
+    const auto offerId = handle->engine->snapshot().transfer.offerId;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::acceptFile,
+        .path = utf8ToPath(dest_path_utf8),
+        .offerId = offerId,
+    });
+}
+
+DFW_API void dfw_decline_file(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::declineFile});
+}
+
+DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id) {
+    if (!handle || !handle->engine || !item_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::copyHistoryItem,
+        .itemId = item_id,
+    });
+}
+
+DFW_API void dfw_toggle_favorite(DfwHandle* handle, const char* item_id) {
+    if (!handle || !handle->engine || !item_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::toggleFavorite,
+        .itemId = item_id,
+    });
+}
+
+DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id) {
+    if (!handle || !handle->engine || !item_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::deleteHistoryItem,
+        .itemId = item_id,
+    });
+}
+
+DFW_API void dfw_clear_history(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::clearHistory});
+}
+
+DFW_API void dfw_create_list(DfwHandle* handle, const char* name_utf8) {
+    if (!handle || !handle->engine || !name_utf8) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::createList,
+        .auxText = name_utf8,
+    });
+}
+
+DFW_API void dfw_create_list_with_item(DfwHandle* handle, const char* name_utf8, const char* item_id) {
+    if (!handle || !handle->engine || !name_utf8) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::createListWithItem,
+        .itemId = item_id ? std::string(item_id) : std::string(),
+        .auxText = name_utf8,
+    });
+}
+
+DFW_API void dfw_delete_list(DfwHandle* handle, const char* list_id) {
+    if (!handle || !handle->engine || !list_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::deleteList,
+        .itemId = list_id,
+    });
+}
+
+DFW_API void dfw_toggle_item_list(DfwHandle* handle, const char* item_id, const char* list_id) {
+    if (!handle || !handle->engine || !item_id || !list_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::toggleItemInList,
+        .itemId = item_id,
+        .auxText = list_id,
+    });
+}
+
+}  // extern "C"

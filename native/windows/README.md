@@ -5,14 +5,15 @@ Rust、Go 或 WebView。当前实现覆盖：
 
 - P-256 自签身份、TLS 1.3 双向认证、完整 SPKI pin 校验、首次配对与持久信任。
 - 基于 `deskfuse/2-tcp` 的 Control/InputControl/Motion 逻辑复用与心跳。
-- 双向剪贴板：文本、PNG（读 DIB 转 PNG，写 PNG 转 DIB/PNG）、HTML、RTF，单个
-  Offer 总大小不超过 1 MiB。
+- 双向剪贴板与本地历史：文本、PNG（读 DIB 转 PNG，写 PNG 转 DIB/PNG）、HTML、RTF，支持分类筛选、搜索、收藏、自定义列表与空格大尺寸预览；单个跨设备同步 Offer 总大小不超过 1 MiB。
 - 键鼠共享两个方向：
   - macOS 控制 Windows：声明显示器、租约、准可靠 Motion + 可靠 Transition，
     `SendInput` 键盘/鼠标注入，撤权时释放全部按键。
   - Windows 控制 macOS：低级键盘/鼠标 Hook 捕获并抑制本地输入，累计位移，
     请求 Mac 租约并发送输入；`Ctrl+Alt+Esc` 立即停止控制。
-- 单用户会话内的 Win32 原生窗口；不使用服务、驱动或 WebView。
+- 远程控制：在 Windows 窗口显示已配对 Mac 的物理桌面，使用鼠标和键盘操作。
+- 局域网传输：与已配对 Mac 双向收发单个普通文件，支持直接拖拽文件发送；Windows 接收时选择保存位置，不覆盖已有文件。
+- C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面主界面（`native/windows/ui/`），对齐 macOS DeskFuse 视觉体系，不使用 WebView。
 
 ## 构建
 
@@ -44,12 +45,14 @@ native/windows/scripts/test-windows-protocol.sh
 2. 在 Mac 的 DeskFuse v2「设备」窗口点「添加电脑」，记下本机等待地址和配对端口。
 3. 在 Windows 填入 IP 与配对端口，点「配对」；在 Mac 弹窗允许。
 4. 配对完成后点「连接上次会话」。Windows 会记住 Mac 的主连接端口。
-5. 勾选「同步剪贴板」后，复制文本/图片会在两端自动同步（Windows 端接收后直接写入本机剪贴板）。
-6. 要让 Mac 控制 Windows，勾选「允许远程键鼠控制」，然后在 Mac 设备页开始控制。
-7. 要控制 Mac，先保证 Mac 对这台 Windows 设备开放输入，再点「控制 Mac」或按
+5. 剪贴板中勾选「同步文本与图片」后，复制文本/图片会在两端自动同步，Windows 端接收后直接写入本机剪贴板。
+6. 要让 Mac 控制 Windows，勾选「允许 Mac 使用本机键鼠」，然后在 Mac 设备页开始共享。
+7. 要把本机键鼠共享给 Mac，先在 Mac 对这台 Windows 设备开放输入，再点击「共享到 Mac」或按
    `Ctrl+Alt+F11`；控制期间按 `Ctrl+Alt+Esc` 立即退出。Windows 控制期间会抑制本机
    键鼠，这是有意行为。
-8. 应用启动时会用上次保存的主端口自动尝试一次连接；失败后点「连接上次会话」，或
+8. 在「远程控制」点击「打开 Mac 桌面」。若 Mac 拒绝或无画面，检查 Mac 是否允许该设备访问，以及 DeskFuse 的屏幕录制与辅助功能权限。
+9. 在「局域网传输」点击「发送文件…」选择文件。从 Mac 收到文件时点击「接收并保存…」，或选择拒绝。
+10. 应用启动时会用上次保存的主端口自动尝试一次连接；失败后点「连接上次会话」，或
    在「主端口」填入 Mac 当前端口。
 
 ## 实机验收清单
@@ -62,17 +65,21 @@ native/windows/scripts/test-windows-protocol.sh
 4. 两端各复制一张图片，确认对方可粘贴为图片而不是路径或空白。
 5. Mac 设备页开始控制 Windows：移动、单击、双击、右键、滚轮、组合键、中文输入；
    停止控制后 Windows 本机键鼠应立即恢复。
-6. Windows 点「控制 Mac」：同样的鼠标/键盘动作在 Mac 生效；`Ctrl+Alt+Esc` 后
+6. Windows 点「共享到 Mac」：同样的鼠标/键盘动作在 Mac 生效；`Ctrl+Alt+Esc` 后
    Windows 本机键鼠立即恢复，Mac 侧不残留按键。
 7. 拔网线/关闭 Wi-Fi 后恢复：Windows 不卡住，Mac 不残留按键；重新连接后剪贴板仍工作。
+8. 在 Windows 打开 Mac 桌面，确认画面、点击、滚轮和键盘有效；关闭后剪贴板与键鼠共享仍可用。
+9. 两端分别发送一个大于 16 KiB 的文件，验证字节一致、重名不覆盖、拒收或断线不会留下半成品。
 
 ## 已知边界
 
-- 只实现 TCP 传输；QUIC 主线、mDNS 发现、多个 peer、文件传输、音频、工作流和
+- 只实现 TCP 传输；QUIC 主线、mDNS 发现、多个 peer、音频、工作流和
   自动更新尚未接入。首次配对后如果 Mac 主连接端口变化，可在窗口的「主端口」填入 Mac 当前等待端口。
 - Windows 端是普通用户会话进程，不是 Session 0 服务 + Agent；锁屏、UAC 安全桌面、
   管理员窗口（UIPI）和跨用户/RDP 隔离未实现。远程控制只适用于同一用户会话的普通桌面。
 - 剪贴板为主动快照，不使用 `WM_RENDERFORMAT` 延迟渲染；超过 1 MiB 的内容不会发送。
+- 远程桌面仅支持 Windows 查看和控制 Mac，不支持把 Windows 桌面画面传给 Mac、虚拟显示器或远程应用。
+- 文件传输不包含文件夹、剪贴板文件或断点续传。
 - 控制器只把本地捕获发送到 Mac；不支持边角切换、拖放、HID++ 或鼠标配置同步。
 - 未签名、未公证。Windows SmartScreen 可能提示；当前不提供安装器或自动启动。
 - 实机 Windows 的 WIC、剪贴板、SendInput、低级 Hook、UIPI 和防火墙矩阵仍需验证；

@@ -135,6 +135,103 @@ Bytes encodePngFromBgra(IWICImagingFactory* factory, const Bytes& bgra, UINT wid
     return out;
 }
 
+std::wstring resolveWallpaperPath() {
+    wchar_t path[MAX_PATH * 2]{};
+    if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, static_cast<UINT>(std::size(path)), path, 0) &&
+        path[0] != L'\0') {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::path(path), ec)) {
+            return std::wstring(path);
+        }
+    }
+    wchar_t appData[MAX_PATH * 2]{};
+    if (GetEnvironmentVariableW(L"APPDATA", appData, static_cast<DWORD>(std::size(appData))) > 0) {
+        std::filesystem::path transcoded =
+            std::filesystem::path(appData) / L"Microsoft" / L"Windows" / L"Themes" / L"TranscodedWallpaper";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(transcoded, ec)) {
+            return transcoded.wstring();
+        }
+    }
+    return {};
+}
+
+Bytes encodeWallpaperJpeg(const std::wstring& path) {
+    if (path.empty()) return {};
+    auto factory = wicFactory();
+    if (!factory) return {};
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand, decoder.put()))) {
+        return {};
+    }
+    ComPtr<IWICBitmapFrameDecode> sourceFrame;
+    if (FAILED(decoder->GetFrame(0, sourceFrame.put()))) return {};
+    UINT srcW = 0, srcH = 0;
+    if (FAILED(sourceFrame->GetSize(&srcW, &srcH)) || srcW == 0 || srcH == 0) return {};
+
+    constexpr double maxW = 480.0;
+    constexpr double maxH = 300.0;
+    const double ratio = std::min(1.0, std::min(maxW / static_cast<double>(srcW),
+                                                maxH / static_cast<double>(srcH)));
+    const UINT dstW = std::max<UINT>(1, static_cast<UINT>(std::lround(srcW * ratio)));
+    const UINT dstH = std::max<UINT>(1, static_cast<UINT>(std::lround(srcH * ratio)));
+
+    ComPtr<IWICBitmapScaler> scaler;
+    if (FAILED(factory->CreateBitmapScaler(scaler.put()))) return {};
+    if (FAILED(scaler->Initialize(sourceFrame.get(), dstW, dstH, WICBitmapInterpolationModeFant)))
+        return {};
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(converter.put()))) return {};
+    if (FAILED(converter->Initialize(scaler.get(), GUID_WICPixelFormat24bppBGR,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return {};
+    }
+
+    auto encodeWithQuality = [&](float quality) -> Bytes {
+        ComPtr<IStream> stream;
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put()))) return {};
+        ComPtr<IWICBitmapEncoder> encoder;
+        if (FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, encoder.put()))) return {};
+        if (FAILED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache))) return {};
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> props;
+        if (FAILED(encoder->CreateNewFrame(frame.put(), props.put()))) return {};
+        if (props) {
+            PROPBAG2 option{};
+            wchar_t optName[] = L"ImageQuality";
+            option.pstrName = optName;
+            VARIANT value{};
+            value.vt = VT_R4;
+            value.fltVal = quality;
+            props->Write(1, &option, &value);
+        }
+        if (FAILED(frame->Initialize(props.get()))) return {};
+        if (FAILED(frame->SetSize(dstW, dstH))) return {};
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+        if (FAILED(frame->SetPixelFormat(&fmt))) return {};
+        if (FAILED(frame->WriteSource(converter.get(), nullptr))) return {};
+        if (FAILED(frame->Commit())) return {};
+        if (FAILED(encoder->Commit())) return {};
+        HGLOBAL memory = nullptr;
+        if (FAILED(GetHGlobalFromStream(stream.get(), &memory)) || !memory) return {};
+        const SIZE_T size = GlobalSize(memory);
+        auto* data = static_cast<const std::uint8_t*>(GlobalLock(memory));
+        if (!data) return {};
+        Bytes out(data, data + size);
+        GlobalUnlock(memory);
+        return out;
+    };
+
+    for (float q : {0.78f, 0.62f, 0.45f}) {
+        auto bytes = encodeWithQuality(q);
+        if (!bytes.empty() && bytes.size() <= inputWallpaperMaximum) return bytes;
+    }
+    return {};
+}
+
 Bytes dibToPng(const std::uint8_t* data, std::size_t size) {
     if (!data || size < sizeof(BITMAPINFOHEADER)) return {};
     const auto* info = reinterpret_cast<const BITMAPINFOHEADER*>(data);
@@ -349,6 +446,36 @@ std::string displayIdFor(const std::wstring& device) {
     return wideToUtf8(shortened.empty() ? device : shortened);
 }
 
+double monitorDpiScale(HMONITOR monitor) {
+    if (monitor) {
+        using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        if (HMODULE shcore = LoadLibraryW(L"shcore.dll")) {
+            auto fn = reinterpret_cast<GetDpiForMonitorFn>(
+                GetProcAddress(shcore, "GetDpiForMonitor"));
+            UINT dpiX = 0;
+            UINT dpiY = 0;
+            if (fn && SUCCEEDED(fn(monitor, /*MDT_EFFECTIVE_DPI=*/0, &dpiX, &dpiY)) &&
+                dpiX >= 48 && dpiX <= 576) {
+                return static_cast<double>(dpiX) / 96.0;
+            }
+        }
+    }
+    using GetDpiForSystemFn = UINT(WINAPI*)();
+    if (auto* user32 = GetModuleHandleW(L"user32.dll")) {
+        if (auto fn = reinterpret_cast<GetDpiForSystemFn>(
+                GetProcAddress(user32, "GetDpiForSystem"))) {
+            const UINT dpi = fn();
+            if (dpi >= 48 && dpi <= 576) return static_cast<double>(dpi) / 96.0;
+        }
+    }
+    if (HDC dc = GetDC(nullptr)) {
+        const int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(nullptr, dc);
+        if (dpi >= 48 && dpi <= 576) return static_cast<double>(dpi) / 96.0;
+    }
+    return 1.0;
+}
+
 struct MonitorSearch {
     std::vector<DisplayDescriptor> displays;
 };
@@ -366,6 +493,7 @@ BOOL CALLBACK monitorCallback(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
     display.y = info.rcMonitor.top;
     display.width = info.rcMonitor.right - info.rcMonitor.left;
     display.height = info.rcMonitor.bottom - info.rcMonitor.top;
+    display.scale = monitorDpiScale(monitor);
     search->displays.push_back(std::move(display));
     return TRUE;
 }
@@ -382,6 +510,69 @@ class Win32Platform final : public Platform {
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(utf8ToWide(dataDirectory_)), ec);
         logPath_ = dataDirectory_ + "/deskfuse.log";
+    }
+
+    ~Win32Platform() override {
+        stopCapture();
+        stopEdgeMonitor();
+    }
+
+    double displayScale() override {
+        HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        return monitorDpiScale(primary);
+    }
+
+    Bytes localWallpaperJpeg() override {
+        return encodeWallpaperJpeg(resolveWallpaperPath());
+    }
+
+    void setCursorPosition(double x, double y) override {
+        const int ix = static_cast<int>(std::lround(x));
+        const int iy = static_cast<int>(std::lround(y));
+        SetCursorPos(ix, iy);
+        std::lock_guard lock(edgeMutex_);
+        lastEdgePoint_.x = ix;
+        lastEdgePoint_.y = iy;
+        edgePointInitialized_ = true;
+    }
+
+    bool startEdgeMonitor(std::function<void(const EdgeSample&)> callback) override {
+        if (edgeActive_.exchange(true)) return true;
+        if (edgeThread_.joinable()) edgeThread_.join();
+        edgeCallback_ = std::move(callback);
+        {
+            std::lock_guard lock(edgeMutex_);
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                lastEdgePoint_ = pt;
+                edgePointInitialized_ = true;
+            } else {
+                edgePointInitialized_ = false;
+            }
+        }
+        auto started = std::make_shared<std::promise<bool>>();
+        auto future = started->get_future();
+        edgeThread_ = std::thread([this, started] { edgeLoop(started); });
+        const bool ok = future.get();
+        if (!ok) {
+            edgeActive_ = false;
+            if (edgeThread_.joinable()) edgeThread_.join();
+            edgeCallback_ = {};
+            return false;
+        }
+        return true;
+    }
+
+    void stopEdgeMonitor() override {
+        if (!edgeActive_.exchange(false)) {
+            if (edgeThread_.joinable()) edgeThread_.join();
+            edgeCallback_ = {};
+            return;
+        }
+        if (edgeThreadId_ != 0) PostThreadMessageW(edgeThreadId_, WM_QUIT, 0, 0);
+        if (edgeThread_.joinable()) edgeThread_.join();
+        edgeCallback_ = {};
+        edgeThreadId_ = 0;
     }
 
     std::vector<DisplayDescriptor> displays() override {
@@ -538,6 +729,9 @@ class Win32Platform final : public Platform {
 
     void applyInput(const InjectionBatch& batch) override {
         RECT bounds{};
+        double scale = displayScale();
+        double logicalOriginX = 0.0;
+        double logicalOriginY = 0.0;
         bool haveBounds = false;
         for (const auto& display : currentDisplays()) {
             if (display.id == batch.displayId) {
@@ -545,6 +739,11 @@ class Win32Platform final : public Platform {
                 bounds.top = static_cast<LONG>(display.y);
                 bounds.right = static_cast<LONG>(display.x + display.width);
                 bounds.bottom = static_cast<LONG>(display.y + display.height);
+                if (std::isfinite(display.scale) && display.scale >= 0.5 && display.scale <= 6.0) {
+                    scale = display.scale;
+                }
+                logicalOriginX = std::round(display.x / scale);
+                logicalOriginY = std::round(display.y / scale);
                 haveBounds = true;
                 break;
             }
@@ -554,6 +753,8 @@ class Win32Platform final : public Platform {
             bounds.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
             bounds.right = bounds.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
             bounds.bottom = bounds.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            logicalOriginX = std::round(bounds.left / scale);
+            logicalOriginY = std::round(bounds.top / scale);
         }
         std::vector<INPUT> inputs;
         inputs.reserve(batch.events.size() * 2);
@@ -566,16 +767,22 @@ class Win32Platform final : public Platform {
             switch (event.kind) {
                 case InjectionEvent::Kind::anchor: {
                     flush();
-                    moveAbsolute(bounds, event.x, event.y);
+                    // Incoming anchor coordinates are in the advertised logical pt space.
+                    const double physOffsetX = (event.x - logicalOriginX) * scale;
+                    const double physOffsetY = (event.y - logicalOriginY) * scale;
+                    moveAbsolute(bounds, physOffsetX, physOffsetY);
                     break;
                 }
                 case InjectionEvent::Kind::move: {
+                    // Incoming motion deltas are in logical pt; scale to physical pixels.
+                    const double scaledDx = event.x * scale;
+                    const double scaledDy = event.y * scale;
                     INPUT input{};
                     input.type = INPUT_MOUSE;
-                    input.mi.dx = static_cast<LONG>(std::lround(event.x + moveRemainderX_));
-                    input.mi.dy = static_cast<LONG>(std::lround(event.y + moveRemainderY_));
-                    moveRemainderX_ += event.x - input.mi.dx;
-                    moveRemainderY_ += event.y - input.mi.dy;
+                    input.mi.dx = static_cast<LONG>(std::lround(scaledDx + moveRemainderX_));
+                    input.mi.dy = static_cast<LONG>(std::lround(scaledDy + moveRemainderY_));
+                    moveRemainderX_ += scaledDx - input.mi.dx;
+                    moveRemainderY_ += scaledDy - input.mi.dy;
                     input.mi.dwFlags = MOUSEEVENTF_MOVE;
                     inputs.push_back(input);
                     break;
@@ -704,7 +911,8 @@ class Win32Platform final : public Platform {
         if (captureThread_.joinable()) captureThread_.join();
         captureCallback_ = std::move(callback);
         emergencyEscape_ = false;
-        GetCursorPos(&lastMousePoint_);
+        controlDown_ = false;
+        altDown_ = false;
         auto started = std::make_shared<std::promise<bool>>();
         auto future = started->get_future();
         captureThread_ = std::thread([this, started] { captureLoop(started); });
@@ -728,6 +936,19 @@ class Win32Platform final : public Platform {
         if (captureThread_.joinable()) captureThread_.join();
         captureCallback_ = {};
         captureThreadId_ = 0;
+    }
+
+    std::string deviceName() override {
+        wchar_t name[256]{};
+        DWORD size = static_cast<DWORD>(std::size(name));
+        if (GetComputerNameExW(ComputerNameDnsHostname, name, &size) && size > 0) {
+            return wideToUtf8(std::wstring(name, size));
+        }
+        size = static_cast<DWORD>(std::size(name));
+        if (GetComputerNameW(name, &size) && size > 0) {
+            return wideToUtf8(std::wstring(name, size));
+        }
+        return "Windows PC";
     }
 
     std::string dataDirectory() override { return dataDirectory_; }
@@ -787,11 +1008,15 @@ class Win32Platform final : public Platform {
     }
 
     static Win32Platform* captureOwner_;
+    static Win32Platform* edgeOwner_;
     static LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK edgeMouseHook(int code, WPARAM wParam, LPARAM lParam);
     LRESULT handleKeyboard(WPARAM wParam, LPARAM lParam);
     LRESULT handleMouse(WPARAM wParam, LPARAM lParam);
+    LRESULT handleEdgeMouse(WPARAM wParam, LPARAM lParam);
     void captureLoop(const std::shared_ptr<std::promise<bool>>& started);
+    void edgeLoop(const std::shared_ptr<std::promise<bool>>& started);
     void emitCapture(CaptureEvent event) {
         if (!captureActive_) return;
         if (captureCallback_) captureCallback_(event);
@@ -803,10 +1028,19 @@ class Win32Platform final : public Platform {
     DWORD captureThreadId_ = 0;
     HHOOK keyboardHandle_ = nullptr;
     HHOOK mouseHandle_ = nullptr;
-    POINT lastMousePoint_{};
+    POINT freezePoint_{};
     std::atomic<bool> controlDown_{false};
     std::atomic<bool> altDown_{false};
     bool emergencyEscape_ = false;
+
+    std::thread edgeThread_;
+    std::atomic<bool> edgeActive_{false};
+    std::function<void(const EdgeSample&)> edgeCallback_;
+    DWORD edgeThreadId_ = 0;
+    HHOOK edgeMouseHandle_ = nullptr;
+    std::mutex edgeMutex_;
+    POINT lastEdgePoint_{};
+    bool edgePointInitialized_ = false;
 
     std::string dataDirectory_;
     std::string logPath_;
@@ -823,10 +1057,22 @@ class Win32Platform final : public Platform {
 };
 
 Win32Platform* Win32Platform::captureOwner_ = nullptr;
+Win32Platform* Win32Platform::edgeOwner_ = nullptr;
 
 void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& started) {
     captureThreadId_ = GetCurrentThreadId();
     captureOwner_ = this;
+    // Warp the OS cursor to the primary monitor center BEFORE installing WH_MOUSE_LL
+    // so suppressed WM_MOUSEMOVE events report clean deltas relative to freezePoint_
+    // without being clipped by any screen edge.
+    const int cx = std::max(1, GetSystemMetrics(SM_CXSCREEN)) / 2;
+    const int cy = std::max(1, GetSystemMetrics(SM_CYSCREEN)) / 2;
+    SetCursorPos(cx, cy);
+    freezePoint_.x = cx;
+    freezePoint_.y = cy;
+    POINT actual{};
+    if (GetCursorPos(&actual)) freezePoint_ = actual;
+
     HINSTANCE instance = GetModuleHandleW(nullptr);
     keyboardHandle_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, instance, 0);
     mouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, instance, 0);
@@ -853,6 +1099,73 @@ void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& start
     if (mouseHandle_) UnhookWindowsHookEx(mouseHandle_);
     keyboardHandle_ = mouseHandle_ = nullptr;
     if (captureOwner_ == this) captureOwner_ = nullptr;
+}
+
+void Win32Platform::edgeLoop(const std::shared_ptr<std::promise<bool>>& started) {
+    edgeThreadId_ = GetCurrentThreadId();
+    edgeOwner_ = this;
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    edgeMouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, edgeMouseHook, instance, 0);
+    if (!edgeMouseHandle_) {
+        edgeOwner_ = nullptr;
+        started->set_value(false);
+        return;
+    }
+    started->set_value(true);
+    MSG message{};
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    if (edgeMouseHandle_) UnhookWindowsHookEx(edgeMouseHandle_);
+    edgeMouseHandle_ = nullptr;
+    if (edgeOwner_ == this) edgeOwner_ = nullptr;
+}
+
+LRESULT CALLBACK Win32Platform::edgeMouseHook(int code, WPARAM wParam, LPARAM lParam) {
+    auto* owner = edgeOwner_;
+    if (code >= 0 && owner && owner->edgeActive_ && !owner->captureActive_) {
+        owner->handleEdgeMouse(wParam, lParam);
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+LRESULT Win32Platform::handleEdgeMouse(WPARAM wParam, LPARAM lParam) {
+    if (wParam != WM_MOUSEMOVE) return 0;
+    const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+    if (info->flags & LLMHF_INJECTED) return 0;
+
+    EdgeSample sample{};
+    bool emit = false;
+    {
+        std::lock_guard lock(edgeMutex_);
+        if (!edgePointInitialized_) {
+            lastEdgePoint_ = info->pt;
+            edgePointInitialized_ = true;
+        } else {
+            sample.prevX = static_cast<double>(lastEdgePoint_.x);
+            sample.prevY = static_cast<double>(lastEdgePoint_.y);
+            sample.curX = static_cast<double>(info->pt.x);
+            sample.curY = static_cast<double>(info->pt.y);
+            emit = (sample.curX != sample.prevX || sample.curY != sample.prevY);
+        }
+        // Clamp lastEdgePoint_ to the monitor bounds so pushing against an outer border
+        // continues to produce positive outward motion on subsequent moves.
+        POINT clamped = info->pt;
+        if (HMONITOR monitor = MonitorFromPoint(info->pt, MONITOR_DEFAULTTONEAREST)) {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(monitor, &mi)) {
+                clamped.x = std::clamp(clamped.x, mi.rcMonitor.left, mi.rcMonitor.right - 1);
+                clamped.y = std::clamp(clamped.y, mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
+            }
+        }
+        lastEdgePoint_ = clamped;
+    }
+    if (emit && edgeActive_ && edgeCallback_) {
+        edgeCallback_(sample);
+    }
+    return 0;
 }
 
 LRESULT CALLBACK Win32Platform::keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
@@ -898,9 +1211,11 @@ LRESULT Win32Platform::handleMouse(WPARAM wParam, LPARAM lParam) {
     CaptureEvent event;
     switch (wParam) {
         case WM_MOUSEMOVE: {
-            const int dx = info->pt.x - lastMousePoint_.x;
-            const int dy = info->pt.y - lastMousePoint_.y;
-            lastMousePoint_ = info->pt;
+            // Because we suppress WM_MOUSEMOVE (return 1), Windows keeps the OS cursor frozen
+            // at freezePoint_ and passes (freezePoint_ + rawDelta) in info->pt on every event.
+            // Never overwrite freezePoint_ here or deltas collapse to zero!
+            const int dx = info->pt.x - freezePoint_.x;
+            const int dy = info->pt.y - freezePoint_.y;
             if (dx == 0 && dy == 0) return 1;
             event.kind = CaptureEvent::Kind::move;
             event.dx = dx;

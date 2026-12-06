@@ -1,10 +1,20 @@
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <thread>
 
+#include "app/clipboard_history.hpp"
+#include "app/file_transfer.hpp"
+#include "app/screen_layout.hpp"
 #include "common/crypto.hpp"
 #include "common/json.hpp"
+#include "common/tls.hpp"
+#include "protocol/lan_discovery.hpp"
 #include "protocol/mux.hpp"
+#include "protocol/network_membership.hpp"
 #include "protocol/wire.hpp"
 
 using namespace dfw;
@@ -62,6 +72,9 @@ static void testControl() {
     const auto wrapped = encodeControlClipboard(hello.binding, payload);
     const auto unwrapped = decodeControl(wrapped);
     CHECK(unwrapped.tag == 6 && unwrapped.payload == payload);
+
+    const auto transfer = decodeControl(encodeControlTransfer(hello.binding, payload));
+    CHECK(transfer.tag == 9 && transfer.binding == hello.binding && transfer.payload == payload);
 
     std::size_t length = 0;
     Bytes framed;
@@ -216,6 +229,1008 @@ static void testMux() {
     CHECK(update.has_value() && update->operation == Operation::windowUpdate);
 }
 
+static void testDataStreamsDoNotCloseControl() {
+    Mux mux(true);
+    const auto control = mux.open(Channel::control);
+    CHECK(mux.nextFrame(0)->streamId == control);
+    const auto accept = [&](Channel channel, std::uint32_t id) {
+        Frame reply{channel, Operation::open, id, {1}};
+        storeLE32(reply.payload, Mux::defaultWindow);
+        auto events = mux.receive(reply, 1);
+        CHECK(events.size() == 1 && events[0].kind == MuxEvent::Kind::accepted);
+    };
+    accept(Channel::control, control);
+    const Bytes remoteHeader{0x44, 0x46, 0x32, 0x56, 0x49, 0x45, 0x57, 0x31};
+    const auto view = mux.open(Channel::data, remoteHeader);
+    const auto file = mux.open(Channel::data, Bytes{0x46});
+    const auto viewOpen = mux.nextFrame(1);
+    CHECK(viewOpen && viewOpen->channel == Channel::data && viewOpen->streamId == view);
+    CHECK(viewOpen && Bytes(viewOpen->payload.begin() + 5, viewOpen->payload.end()) == remoteHeader);
+    CHECK(mux.nextFrame(1)->streamId == file);
+    accept(Channel::data, view);
+    accept(Channel::data, file);
+    mux.enqueue(view, Bytes{1, 2});
+    mux.enqueue(file, Bytes{3});
+    mux.enqueue(view, Bytes{4});
+    CHECK(mux.nextFrame(1)->streamId == view);
+    CHECK(mux.nextFrame(1)->streamId == file);
+    CHECK(mux.nextFrame(1)->streamId == view);
+
+    mux.cancelData(view);
+    const auto cancel = mux.nextFrame(2);
+    CHECK(cancel && cancel->streamId == view && cancel->operation == Operation::reset);
+    const Frame lateViewData{Channel::data, Operation::data, view, {7, 8}};
+    CHECK(mux.receive(lateViewData, 2).empty());
+    Bytes acknowledgement{1};
+    storeLE32(acknowledgement, 0);
+    mux.receive({Channel::data, Operation::reset, view, acknowledgement}, 2);
+    CHECK(!mux.contains(view) && mux.contains(file) && mux.contains(control));
+
+    Bytes rejection{2};
+    storeLE32(rejection, static_cast<std::uint32_t>(ResetReason::cancelled));
+    const auto retryView = mux.open(Channel::data, remoteHeader);
+    CHECK(mux.nextFrame(2)->streamId == retryView);
+    const auto events = mux.receive({Channel::data, Operation::open, retryView, rejection}, 2);
+    CHECK(events.size() == 1 && events[0].kind == MuxEvent::Kind::rejected);
+    mux.enqueue(control, Bytes{9});
+    CHECK(mux.nextFrame(2)->streamId == control);
+    CHECK(!mux.closed());
+}
+
+static Bytes testFileRecord(std::uint8_t tag, const Uuid& request, std::uint64_t index,
+                            std::span<const std::uint8_t> bytes) {
+    Bytes body;
+    append(body, std::string_view{"DF2FILE1"});
+    body.push_back(tag);
+    append(body, request);
+    storeLE64(body, index);
+    append(body, bytes);
+    Bytes framed;
+    storeLE32(framed, static_cast<std::uint32_t>(body.size()));
+    append(framed, body);
+    return framed;
+}
+
+static void testFileTransfer() {
+    const auto directory = std::filesystem::temp_directory_path() / ("dfw-tests-" + uuidString(randomUuid()));
+    std::filesystem::create_directory(directory);
+    struct RemoveDirectory {
+        std::filesystem::path path;
+        ~RemoveDirectory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const auto source = directory / "source.bin";
+    const auto destination = directory / "saved.bin";
+    const auto corrupted = directory / "corrupted.bin";
+    const Bytes contents(16385, 0x3f);
+    {
+        std::ofstream output(source, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(contents.data()), static_cast<std::streamsize>(contents.size()));
+    }
+    Bytes control, header, output;
+    bool finished = false;
+    FileTransfer transfer({
+        .sendControl = [&](const Bytes& bytes) { control = bytes; return true; },
+        .openData = [&](const Bytes& bytes) -> std::optional<std::uint32_t> { header = bytes; return 7; },
+        .sendData = [&](std::uint32_t stream, const Bytes& bytes) { CHECK(stream == 7); output = bytes; return true; },
+        .finishData = [&](std::uint32_t stream) { CHECK(stream == 7); finished = true; },
+        .resetData = [&](std::uint32_t stream) { CHECK(stream == 7); },
+        .canWrite = [](std::uint32_t, std::size_t) { return true; },
+        .sendBulkSignal = [](const Bytes&) { return true; },
+    });
+    const Binding binding{randomUuid(), 1};
+    transfer.connect(binding);
+    CHECK(transfer.send(source));
+    transfer.tick(nowMs());
+    CHECK(transfer.snapshot().phase == FileTransferPhase::waitingForPeer);
+    const auto offer = control;
+    CHECK(offer.size() > 9);
+    if (offer.size() <= 9) return;
+    const auto manifest = Json::parse(std::string(offer.begin() + 9, offer.end()));
+    CHECK(manifest.has_value());
+    if (!manifest) return;
+    const auto transferID = parseUuid(manifest->find("transferID")->asString()).value();
+    const auto manifestHash = base64Decode(manifest->find("sha256")->asString()).value();
+    const auto remoteRequest = randomUuid();
+    Bytes priming;
+    append(priming, std::string_view{"DF2FILE1"});
+    priming.push_back(1);
+    append(priming, transferID);
+    append(priming, manifestHash);
+    append(priming, remoteRequest);
+    storeLE32(priming, 0);
+    storeLE64(priming, 0);
+    transfer.onBulk(priming);
+    CHECK(header.size() == 102 && header[9] == 1);
+    transfer.tick(nowMs());
+    CHECK(output == testFileRecord(2, remoteRequest, 0, std::span(contents).first(16384)));
+
+    transfer.connect(binding);
+    transfer.onControl(offer);
+    CHECK(transfer.snapshot().offerId == transferID);
+    CHECK(!transfer.accept(source) && transfer.snapshot().phase == FileTransferPhase::offered);
+    CHECK(transfer.accept(destination));
+    CHECK(header.size() == 102 && header[9] == 2);
+    if (header.size() != 102) return;
+    Reader receivingHeader(std::span<const std::uint8_t>(header).subspan(82));
+    const auto receivingRequest = receivingHeader.uuid();
+    auto first = testFileRecord(2, receivingRequest, 0, std::span(contents).first(16384));
+    transfer.onData(7, Bytes(first.begin(), first.begin() + 5));
+    transfer.onData(7, Bytes(first.begin() + 5, first.end()));
+    transfer.onData(7, testFileRecord(2, receivingRequest, 1, std::span(contents).last(1)));
+    CHECK(finished && transfer.snapshot().phase == FileTransferPhase::completed);
+    CHECK(control.size() == 58 && control.back() == 4);
+    {
+        std::ifstream saved(destination, std::ios::binary);
+        const Bytes readBack(std::istreambuf_iterator<char>(saved), {});
+        CHECK(readBack == contents);
+    }
+
+    transfer.onControl(offer);
+    CHECK(transfer.accept(corrupted));
+    Reader corruptedHeader(std::span<const std::uint8_t>(header).subspan(82));
+    const auto corruptedRequest = corruptedHeader.uuid();
+    transfer.onData(7, testFileRecord(2, corruptedRequest, 0, std::span(contents).first(16384)));
+    transfer.onData(7, testFileRecord(2, corruptedRequest, 1, Bytes{0xff}));
+    CHECK(transfer.snapshot().phase == FileTransferPhase::failed && !std::filesystem::exists(corrupted));
+    for (const auto& child : std::filesystem::directory_iterator(directory)) CHECK(child.path().extension() != ".part");
+    transfer.onControl(offer);
+    CHECK(transfer.decline() && control.size() == 58 && control.back() == 2);
+}
+
+static void testClipboardHistory() {
+    auto dir = std::filesystem::temp_directory_path() / "dfw-history-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(p, e);
+        }
+    } cleanup{dir};
+
+    auto toBytes = [](std::string_view s) {
+        return Bytes(reinterpret_cast<const std::uint8_t*>(s.data()),
+                     reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
+    };
+
+    ClipboardHistoryStore store(dir.string());
+    store.load();
+    CHECK(store.items().empty());
+
+    // Text item
+    auto id1 = store.record({{"public.utf8-plain-text", toBytes("Hello DeskFuse 中文测试")}}, "本机", false, 1000);
+    CHECK(id1.has_value());
+    CHECK(store.items().size() == 1);
+    CHECK(store.items()[0].kind == "text");
+    CHECK(store.loadText(*id1) == "Hello DeskFuse 中文测试");
+
+    // Link item
+    auto id2 = store.record({{"public.utf8-plain-text", toBytes("https://deskfuse.godd.cc/docs")}}, "MacBook Pro", true, 2000);
+    CHECK(id2.has_value());
+    CHECK(store.items().size() == 2);
+    CHECK(store.items()[0].kind == "link");
+    CHECK(store.items()[0].isRemote);
+
+    // Minimal PNG header (320x240)
+    Bytes fakePng = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x01, 0x40,  // 320
+        0x00, 0x00, 0x00, 0xF0,  // 240
+        0x08, 0x06, 0x00, 0x00, 0x00
+    };
+    auto id3 = store.record({{"public.png", fakePng}}, "本机", false, 3000);
+    CHECK(id3.has_value());
+    CHECK(store.items()[0].kind == "image");
+    CHECK(store.items()[0].imageWidth == 320 && store.items()[0].imageHeight == 240);
+
+    // Dedup bumps existing item to top
+    auto id1Again = store.record({{"public.utf8-plain-text", toBytes("Hello DeskFuse 中文测试")}}, "本机", false, 4000);
+    CHECK(id1Again == id1);
+    CHECK(store.items().size() == 3);
+    CHECK(store.items()[0].id == *id1);
+
+    // Favorites & custom lists survive reload and clearNonProtected
+    CHECK(store.toggleFavorite(*id1));
+    auto listId = store.createList("常用", 5000);
+    CHECK(!listId.empty());
+    CHECK(store.toggleItemInList(*id2, listId));
+
+    ClipboardHistoryStore reloaded(dir.string());
+    reloaded.load();
+    CHECK(reloaded.items().size() == 3);
+    CHECK(reloaded.lists().size() == 1);
+    CHECK(reloaded.items()[0].favorite);
+    auto formats = reloaded.loadFormats(*id3);
+    CHECK(formats.has_value() && formats->at("public.png") == fakePng);
+
+    // Clear removes unprotected id3, keeps favorite id1 and listed id2
+    CHECK(reloaded.clearNonProtected() == 1);
+    CHECK(reloaded.items().size() == 2);
+    CHECK(reloaded.deleteList(listId));
+    CHECK(reloaded.lists().empty());
+    CHECK(reloaded.deleteItem(*id1));
+    CHECK(reloaded.items().size() == 1);
+}
+
+static void testInputEnvironmentLeaseWire() {
+    DeviceId devA{};
+    DeviceId devB{};
+    for (std::size_t i = 0; i < devA.size(); ++i) {
+        devA[i] = static_cast<std::uint8_t>(i + 1);
+        devB[i] = static_cast<std::uint8_t>(0xA0 + i);
+    }
+
+    // Tag 10: layoutSync
+    {
+        InputLeaseMessage msg;
+        msg.kind = LeaseKind::layoutSync;
+        msg.generation = 42;
+        const std::string payload = R"({"devices":[]})";
+        msg.payload.assign(payload.begin(), payload.end());
+        auto bytes = encodeInputLease(msg);
+        auto dec = decodeInputLease(bytes);
+        CHECK(dec.kind == LeaseKind::layoutSync);
+        CHECK(dec.generation == 42);
+        CHECK(dec.payload == msg.payload);
+    }
+
+    // Tag 11: displayWallpaper (non-empty and empty clear)
+    {
+        InputLeaseMessage msg;
+        msg.kind = LeaseKind::displayWallpaper;
+        msg.displayId = "DISPLAY1";
+        msg.payload = {0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10};
+        auto dec = decodeInputLease(encodeInputLease(msg));
+        CHECK(dec.kind == LeaseKind::displayWallpaper);
+        CHECK(dec.displayId == "DISPLAY1");
+        CHECK(dec.payload == msg.payload);
+
+        InputLeaseMessage clr;
+        clr.kind = LeaseKind::displayWallpaper;
+        clr.displayId = "DISPLAY1";
+        auto decClr = decodeInputLease(encodeInputLease(clr));
+        CHECK(decClr.kind == LeaseKind::displayWallpaper);
+        CHECK(decClr.payload.empty());
+    }
+
+    // Tag 12: requestWallpapers
+    {
+        InputLeaseMessage req;
+        req.kind = LeaseKind::requestWallpapers;
+        auto bytes = encodeInputLease(req);
+        CHECK(bytes.size() == 9);
+        auto dec = decodeInputLease(bytes);
+        CHECK(dec.kind == LeaseKind::requestWallpapers);
+    }
+
+    // Tag 13: controllerPresence (all flags & minimal flags)
+    {
+        InputLeaseMessage pres;
+        pres.kind = LeaseKind::controllerPresence;
+        pres.isController = true;
+        pres.receiverPaused = true;
+        pres.ssid = "Studio-5G";
+        pres.preferredController = devA;
+        pres.claimedAtMs = 1735000000123ULL;
+        auto bytes = encodeInputLease(pres);
+        CHECK(bytes[8] == 13);
+        CHECK(bytes[9] == 0x1F);  // all 5 flag bits set
+        auto dec = decodeInputLease(bytes);
+        CHECK(dec.kind == LeaseKind::controllerPresence);
+        CHECK(dec.isController);
+        CHECK(dec.receiverPaused);
+        CHECK(dec.ssid.has_value() && *dec.ssid == "Studio-5G");
+        CHECK(dec.preferredController.has_value() && *dec.preferredController == devA);
+        CHECK(dec.claimedAtMs.has_value() && *dec.claimedAtMs == 1735000000123ULL);
+    }
+
+    // Tag 14: controllerSelection
+    {
+        InputLeaseMessage sel;
+        sel.kind = LeaseKind::controllerSelection;
+        sel.selectedController = devB;
+        sel.remember = true;
+        sel.ssid = "OfficeWiFi";
+        auto dec = decodeInputLease(encodeInputLease(sel));
+        CHECK(dec.kind == LeaseKind::controllerSelection);
+        CHECK(dec.selectedController == devB);
+        CHECK(dec.remember);
+        CHECK(dec.ssid.has_value() && *dec.ssid == "OfficeWiFi");
+    }
+
+    // Tag 15: forgetControllerEnvironment
+    {
+        InputLeaseMessage forget;
+        forget.kind = LeaseKind::forgetControllerEnvironment;
+        forget.ssid = "CafeWiFi";
+        auto dec = decodeInputLease(encodeInputLease(forget));
+        CHECK(dec.kind == LeaseKind::forgetControllerEnvironment);
+        CHECK(dec.ssid.has_value() && *dec.ssid == "CafeWiFi");
+    }
+}
+
+static void testScreenLayoutAndCrossing() {
+    ScreenLayoutEngine layout;
+    // Windows 5K @ 200% scale -> 2560x1440 logical pt; MacBook Pro 1512x982 logical pt
+    std::vector<DisplayDescriptor> local = {{"DISPLAY1", "DISPLAY1", 0, 0, 5120, 2880}};
+    std::vector<DisplayDescriptor> peer = {{"mac-main", "Built-in Retina Display", 0, 0, 1512, 982}};
+
+    layout.rebuild("win-fp", local, 2.0, "mac-fp", peer, true, std::nullopt);
+    CHECK(layout.displays().size() == 2);
+    const auto* winDisp = layout.findDisplay("win-fp", "DISPLAY1");
+    const auto* macDisp = layout.findDisplay("mac-fp", "mac-main");
+    CHECK(winDisp && macDisp);
+    // Default flush-right, bottom-aligned
+    CHECK(std::abs(winDisp->frame.width - 2560.0) < 0.01);
+    CHECK(std::abs(winDisp->frame.height - 1440.0) < 0.01);
+    CHECK(std::abs(macDisp->frame.x - 2560.0) < 0.01);
+    CHECK(std::abs(macDisp->frame.y - (1440.0 - 982.0)) < 0.01);
+    CHECK(!layout.seams().empty());
+
+    // Local Windows -> Mac crossing at bottom half of right edge (y=2880/2 + ... = 1898px -> 949pt, midpoint of Mac)
+    const double midMacLogicalY = (1440.0 - 982.0) + 982.0 * 0.5;
+    const double winPhysicalY = (midMacLogicalY / 1440.0) * 2879.0;
+    auto enterMac = layout.decideCrossing("win-fp", "DISPLAY1", 5110, winPhysicalY, 5125, winPhysicalY, true);
+    CHECK(enterMac.crossed);
+    CHECK(!enterMac.targetIsLocal);
+    CHECK(enterMac.targetDisplayId == "mac-main");
+    CHECK(std::abs(enterMac.entryX - 2.0) < 0.1);
+    CHECK(std::abs(enterMac.entryY - 981.0 * 0.5) < 3.0);
+
+    // Pushing right above Mac's top (top half of Windows where Mac isn't touching) must NOT cross
+    auto missTop = layout.decideCrossing("win-fp", "DISPLAY1", 5110, 100.0, 5125, 100.0, true);
+    CHECK(!missTop.crossed);
+
+    // Remote Mac -> Local Windows return crossing when overshooting Mac's left edge
+    auto backWin = layout.decideCrossing("mac-fp", "mac-main", 4.0, 490.5, -5.0, 490.5, false);
+    CHECK(backWin.crossed);
+    CHECK(backWin.targetIsLocal);
+    CHECK(backWin.targetDisplayId == "DISPLAY1");
+    CHECK(std::abs(backWin.entryX - (5119.0 - 7.0)) < 0.1);
+    CHECK(std::abs(backWin.entryY - winPhysicalY) < 4.0);
+
+    // Drag peer to the LEFT side of Windows and commit -> magnetic snap flush left, zero overlap
+    auto moved = layout.commitMovePeer(-(2560.0 + 1512.0), 0.0);
+    CHECK(moved.has_value());
+    macDisp = layout.findDisplay("mac-fp", "mac-main");
+    CHECK(macDisp && std::abs(macDisp->frame.maxX() - 0.0) < 0.5);
+
+    // Now pushing Windows LEFT edge crosses into Mac RIGHT edge!
+    auto enterLeft = layout.decideCrossing("win-fp", "DISPLAY1", 8.0, winPhysicalY, -4.0, winPhysicalY, true);
+    CHECK(enterLeft.crossed);
+    CHECK(!enterLeft.targetIsLocal);
+    CHECK(std::abs(enterLeft.entryX - (1511.0 - 2.0)) < 0.1);
+
+    // Per-monitor DPI logical-pt target conversion: 5120x2880 @ 250% (2.5x) -> 2048x1152 pt
+    DisplayDescriptor win5k{"DISPLAY26", "DISPLAY26", 0, 0, 5120, 2880, 2.5};
+    auto logical5k = toLogicalDisplay(win5k, 1.0);
+    CHECK(std::abs(logical5k.width - 2048.0) < 0.01);
+    CHECK(std::abs(logical5k.height - 1152.0) < 0.01);
+    CHECK(std::abs(logical5k.x - 0.0) < 0.01);
+    CHECK(std::abs(logical5k.y - 0.0) < 0.01);
+
+    // Mixed-DPI layout: primary 5120x2880 @ 2.5x + secondary 1920x1080 @ 1.0x
+    ScreenLayoutEngine mixedLayout;
+    DisplayDescriptor sec1080{"DISPLAY2", "DISPLAY2", 5120, 0, 1920, 1080, 1.0};
+    mixedLayout.rebuild("win-fp", {win5k, sec1080}, 2.5, "mac-fp", peer, true, std::nullopt);
+    const auto* primaryFrame = mixedLayout.findDisplay("win-fp", "DISPLAY26");
+    const auto* secFrame = mixedLayout.findDisplay("win-fp", "DISPLAY2");
+    CHECK(primaryFrame && std::abs(primaryFrame->frame.width - 2048.0) < 0.01 &&
+          std::abs(primaryFrame->frame.height - 1152.0) < 0.01);
+    CHECK(secFrame && std::abs(secFrame->frame.width - 1920.0) < 0.01 &&
+          std::abs(secFrame->frame.height - 1080.0) < 0.01);
+}
+
+static void testInputRoleMachine() {
+    DeviceId winId{};
+    winId[0] = 0x11;
+    const std::string winFp = deviceIdFingerprint(winId);
+    const std::string macFp = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    InputRoleMachine rm;
+    rm.configure(winFp, macFp, false, std::nullopt);
+    CHECK(rm.roleState(true, false) == InputRoleState::waitingForController);
+    CHECK(rm.shouldAllowIncomingControl(true, true));
+
+    // Mac announces as controller -> Windows becomes controlled
+    rm.onPeerPresence(true, 1000, false, 100);
+    rm.tick(100, true, false);
+    CHECK(rm.roleState(true, false) == InputRoleState::controlled);
+    CHECK(rm.shouldAllowIncomingControl(true, true));
+
+    // User clicks "关闭控制" -> controlledPaused, incoming leases rejected
+    auto pauseMsg = rm.closeIncomingControl();
+    CHECK(pauseMsg.receiverPaused);
+    CHECK(rm.roleState(true, false) == InputRoleState::controlledPaused);
+    CHECK(!rm.shouldAllowIncomingControl(true, true));
+
+    // User clicks "恢复被控" -> controlled again
+    auto resumeMsg = rm.resumeIncomingControl();
+    CHECK(!resumeMsg.receiverPaused);
+    CHECK(rm.roleState(true, false) == InputRoleState::controlled);
+    CHECK(rm.shouldAllowIncomingControl(true, true));
+
+    // Windows claims local controller with newer timestamp (2000 > 1000) -> activeController
+    auto claimMsgs = rm.enableLocalController(winId, 2000, 200);
+    CHECK(claimMsgs.size() == 2);
+    CHECK(claimMsgs[0].kind == LeaseKind::controllerSelection);
+    CHECK(claimMsgs[1].kind == LeaseKind::controllerPresence && claimMsgs[1].isController);
+    rm.tick(200, true, false);
+    CHECK(rm.roleState(true, false) == InputRoleState::activeController);
+    CHECK(!rm.shouldAllowIncomingControl(true, true));
+
+    // Mac claims later with 3000 > 2000 -> Windows yields automatically to controlled
+    rm.onPeerPresence(true, 3000, false, 300);
+    rm.tick(300, true, false);
+    CHECK(rm.roleState(true, false) == InputRoleState::controlled);
+    CHECK(rm.shouldAllowIncomingControl(true, true));
+
+    // Stop local controller -> waiting/controlled
+    rm.stopLocalController(400);
+    rm.onPeerPresence(false, std::nullopt, false, 400);
+    rm.tick(400, true, false);
+    CHECK(rm.roleState(true, false) == InputRoleState::waitingForController);
+}
+
+static void testLanDiscoveryWire() {
+    DeviceId sender{};
+    DeviceId peer{};
+    for (std::size_t i = 0; i < 32; ++i) {
+        sender[i] = static_cast<std::uint8_t>(0x10 + i);
+        peer[i] = static_cast<std::uint8_t>(0x80 + i);
+    }
+
+    // Query (49B exact DF2DISC1 layout)
+    {
+        LanDiscoveryPacket q;
+        q.kind = LanDiscoveryKind::query;
+        q.sender = sender;
+        q.nonce = 0x1122334455667788ULL;
+        const auto raw = encodeLanDiscovery(q);
+        CHECK(raw.size() == 49);
+        CHECK(std::memcmp(raw.data(), "DF2DISC1", 8) == 0);
+        CHECK(raw[8] == 1);
+        const auto dec = decodeLanDiscovery(raw);
+        CHECK(dec.kind == LanDiscoveryKind::query);
+        CHECK(dec.sender == sender);
+        CHECK(dec.nonce == 0x1122334455667788ULL);
+    }
+
+    // PairRequest (49B exact DF2DISC1 layout)
+    {
+        LanDiscoveryPacket pr;
+        pr.kind = LanDiscoveryKind::pairRequest;
+        pr.sender = sender;
+        pr.nonce = 0xCAFEBABE01020304ULL;
+        const auto raw = encodeLanDiscovery(pr);
+        CHECK(raw.size() == 49);
+        CHECK(raw[8] == 3);
+        const auto dec = decodeLanDiscovery(raw);
+        CHECK(dec.kind == LanDiscoveryKind::pairRequest);
+        CHECK(dec.sender == sender);
+        CHECK(dec.nonce == 0xCAFEBABE01020304ULL);
+    }
+
+    // Announce: presence (port=0, no intendedPeer)
+    {
+        LanDiscoveryPacket a;
+        a.kind = LanDiscoveryKind::announce;
+        a.sender = sender;
+        a.purpose = DiscoveryPurpose::presence;
+        a.tcpPort = 0;
+        a.name = "MacBook Pro";
+        const auto raw = encodeLanDiscovery(a);
+        const auto dec = decodeLanDiscovery(raw);
+        CHECK(dec.kind == LanDiscoveryKind::announce);
+        CHECK(dec.sender == sender);
+        CHECK(dec.purpose == DiscoveryPurpose::presence);
+        CHECK(dec.tcpPort == 0);
+        CHECK(!dec.intendedPeer.has_value());
+        CHECK(dec.name == "MacBook Pro");
+    }
+
+    // Announce: pairing (port>0, no intendedPeer)
+    {
+        LanDiscoveryPacket a;
+        a.kind = LanDiscoveryKind::announce;
+        a.sender = sender;
+        a.purpose = DiscoveryPurpose::pairing;
+        a.tcpPort = 51234;
+        a.name = "工作室 PC";
+        const auto raw = encodeLanDiscovery(a);
+        const auto dec = decodeLanDiscovery(raw);
+        CHECK(dec.kind == LanDiscoveryKind::announce);
+        CHECK(dec.purpose == DiscoveryPurpose::pairing);
+        CHECK(dec.tcpPort == 51234);
+        CHECK(!dec.intendedPeer.has_value());
+        CHECK(dec.name == "工作室 PC");
+    }
+
+    // Announce: main (port>0, intendedPeer required)
+    {
+        LanDiscoveryPacket a;
+        a.kind = LanDiscoveryKind::announce;
+        a.sender = sender;
+        a.purpose = DiscoveryPurpose::main;
+        a.tcpPort = 60123;
+        a.intendedPeer = peer;
+        a.name = "Mac Studio";
+        const auto raw = encodeLanDiscovery(a);
+        const auto dec = decodeLanDiscovery(raw);
+        CHECK(dec.kind == LanDiscoveryKind::announce);
+        CHECK(dec.purpose == DiscoveryPurpose::main);
+        CHECK(dec.tcpPort == 60123);
+        CHECK(dec.intendedPeer.has_value() && *dec.intendedPeer == peer);
+        CHECK(dec.name == "Mac Studio");
+    }
+
+    // Invalid frames MUST throw
+    auto expectThrow = [](const Bytes& bad) {
+        bool threw = false;
+        try {
+            (void)decodeLanDiscovery(bad);
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    {
+        LanDiscoveryPacket a;
+        a.kind = LanDiscoveryKind::announce;
+        a.sender = sender;
+        a.purpose = DiscoveryPurpose::presence;
+        a.tcpPort = 0;
+        a.name = "Mac";
+        auto badMagic = encodeLanDiscovery(a);
+        badMagic[0] = 'X';
+        expectThrow(badMagic);
+
+        // presence with non-zero port -> invalid
+        auto badPresencePort = encodeLanDiscovery(a);
+        badPresencePort[42] = 0x34;
+        badPresencePort[43] = 0x12;
+        expectThrow(badPresencePort);
+
+        // main without intendedPeer -> invalid
+        auto badMain = encodeLanDiscovery(a);
+        badMain[41] = static_cast<std::uint8_t>(DiscoveryPurpose::main);
+        badMain[42] = 0x34;
+        badMain[43] = 0x12;
+        expectThrow(badMain);
+    }
+}
+
+static void testServerMuxRoundTrip() {
+    Mux client(true);
+    Mux server(false);
+
+    auto pump = [](Mux& from, Mux& to, std::vector<MuxEvent>& outEvents) {
+        while (auto f = from.nextFrame(100)) {
+            auto wire = encodeFrame(*f);
+            FrameDecoder dec;
+            auto decoded = dec.append(wire);
+            CHECK(decoded.size() == 1);
+            auto evs = to.receive(decoded[0], 100);
+            outEvents.insert(outEvents.end(), evs.begin(), evs.end());
+        }
+    };
+
+    const auto cCtrl = client.open(Channel::control);
+    const auto cIn = client.open(Channel::inputControl);
+    const auto cMot = client.open(Channel::motion);
+    CHECK(cCtrl == 1 && cIn == 3 && cMot == 5);
+
+    // Server receives OPEN for all three singletons -> emits opened + queues OPEN accept
+    std::vector<MuxEvent> srvEvents;
+    pump(client, server, srvEvents);
+    CHECK(srvEvents.size() == 3);
+    CHECK(srvEvents[0].kind == MuxEvent::Kind::opened && srvEvents[0].channel == Channel::control);
+    CHECK(srvEvents[1].kind == MuxEvent::Kind::opened && srvEvents[1].channel == Channel::inputControl);
+    CHECK(srvEvents[2].kind == MuxEvent::Kind::opened && srvEvents[2].channel == Channel::motion);
+
+    // Server immediately enqueues control message BEFORE OPEN accept is flushed
+    const Bytes srvHello{'H', 'I', '!', '2'};
+    server.enqueue(cCtrl, srvHello);
+
+    // Client receives OPEN(accept) FIRST and DATA right behind it
+    std::vector<MuxEvent> cliEvents;
+    pump(server, client, cliEvents);
+    bool sawAccepted = false;
+    bool sawReadable = false;
+    for (const auto& ev : cliEvents) {
+        if (ev.streamId == cCtrl && ev.kind == MuxEvent::Kind::accepted) sawAccepted = true;
+        if (ev.streamId == cCtrl && ev.kind == MuxEvent::Kind::readable) sawReadable = true;
+    }
+    CHECK(sawAccepted && sawReadable);
+    CHECK(client.consume(cCtrl, 64) == srvHello);
+
+    // Client sends data back on control
+    const Bytes cliReply{'O', 'K', '!'};
+    client.enqueue(cCtrl, cliReply);
+    srvEvents.clear();
+    pump(client, server, srvEvents);
+    CHECK(server.consume(cCtrl, 64) == cliReply);
+
+    // Server cannot open singleton channels, only data (even stream ID)
+    bool threwSingleton = false;
+    try {
+        (void)server.open(Channel::control);
+    } catch (...) {
+        threwSingleton = true;
+    }
+    CHECK(threwSingleton);
+    const auto sData = server.open(Channel::data, Bytes{0xAA, 0xBB});
+    CHECK(sData == 2);
+}
+
+static void testTlsListenerLoopback() {
+    platformNetworkInit();
+    auto dir = std::filesystem::temp_directory_path() / "dfw-tls-loopback-test";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(p, e);
+            platformNetworkShutdown();
+        }
+    } cleanup{dir};
+
+    std::string errA, errB;
+    auto idA = Identity::loadOrCreate((dir / "a").string(), &errA);
+    auto idB = Identity::loadOrCreate((dir / "b").string(), &errB);
+    CHECK(idA.has_value() && idB.has_value());
+    if (!idA || !idB) return;
+
+    auto readExact = [](TlsLink& link, std::uint8_t* dst, std::size_t n) {
+        std::size_t done = 0;
+        const auto dl = nowMs() + 3000;
+        while (done < n && nowMs() < dl) {
+            if (!link.hasBufferedInput() && !link.wait(false, 200)) continue;
+            std::size_t got = 0;
+            const auto st = link.readSome(dst + done, n - done, &got);
+            if (st == IoStatus::ok) {
+                done += got;
+            } else if (st == IoStatus::wantRead || st == IoStatus::wantWrite) {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        return done == n;
+    };
+    auto writeExact = [](TlsLink& link, const std::uint8_t* src, std::size_t n) {
+        std::size_t done = 0;
+        const auto dl = nowMs() + 3000;
+        while (done < n && nowMs() < dl) {
+            std::size_t put = 0;
+            const auto st = link.writeSome(src + done, n - done, &put);
+            if (st == IoStatus::ok) {
+                done += put;
+            } else if (st == IoStatus::wantRead || st == IoStatus::wantWrite) {
+                link.wait(st == IoStatus::wantWrite, 200);
+            } else {
+                return false;
+            }
+        }
+        return done == n;
+    };
+
+    // 1. Unpinned pairing accept + bidirectional read/write
+    {
+        TlsListener listener;
+        std::string lerr;
+        CHECK(listener.listen(0, &lerr));
+        const auto port = listener.port();
+        CHECK(port > 0);
+
+        bool clientOk = false;
+        DeviceId clientSawPeer{};
+        std::thread clientThread([&] {
+            TlsLink cli;
+            std::string cerr;
+            if (cli.connect("127.0.0.1", port, *idA, "deskfuse/2-pair-tcp", std::nullopt, &cerr, 4000)) {
+                clientSawPeer = cli.peerPin();
+                const std::uint8_t msg[4] = {'P', 'I', 'N', 'G'};
+                std::uint8_t buf[4]{};
+                if (writeExact(cli, msg, 4) && readExact(cli, buf, 4) &&
+                    std::memcmp(buf, "PONG", 4) == 0) {
+                    clientOk = true;
+                }
+            }
+        });
+
+        std::unique_ptr<TlsLink> accepted;
+        const auto deadline = nowMs() + 4000;
+        while (!accepted && nowMs() < deadline) {
+            accepted = listener.pollAccept(*idB, "deskfuse/2-pair-tcp", std::nullopt, nullptr, 3000);
+            if (!accepted) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(accepted != nullptr);
+        if (accepted) {
+            CHECK(accepted->peerPin() == idA->deviceId);
+            CHECK(accepted->remoteHost() == "127.0.0.1");
+            std::uint8_t buf[4]{};
+            const std::uint8_t reply[4] = {'P', 'O', 'N', 'G'};
+            CHECK(readExact(*accepted, buf, 4) && std::memcmp(buf, "PING", 4) == 0);
+            CHECK(writeExact(*accepted, reply, 4));
+        }
+        clientThread.join();
+        CHECK(clientOk);
+        CHECK(clientSawPeer == idB->deviceId);
+    }
+
+    // 2. Pinned accept rejects mismatched peer pin
+    {
+        TlsListener listener;
+        CHECK(listener.listen(0, nullptr));
+        const auto port = listener.port();
+        DeviceId wrongPin{};
+        wrongPin[0] = 0xFF;
+
+        std::thread clientThread([&] {
+            TlsLink cli;
+            (void)cli.connect("127.0.0.1", port, *idA, "deskfuse/2-tcp", idB->deviceId, nullptr, 2000);
+        });
+
+        std::unique_ptr<TlsLink> accepted;
+        std::string aerr;
+        const auto deadline = nowMs() + 3000;
+        while (!accepted && aerr.empty() && nowMs() < deadline) {
+            accepted = listener.pollAccept(*idB, "deskfuse/2-tcp", wrongPin, &aerr, 2000);
+            if (!accepted && aerr.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        clientThread.join();
+        CHECK(accepted == nullptr);
+        CHECK(!aerr.empty());
+    }
+}
+
+static void testNetworkMembershipWireAndControlTag16() {
+    CHECK(capNetworkMembership == 8388608u);
+
+    DeviceId devA{};
+    devA.fill(0x11);
+    DeviceId devB{};
+    devB.fill(0x22);
+    DeviceId devC{};
+    devC.fill(0x33);
+
+    // Hint address sanitization matches Swift NetworkMeshPlanner exactly.
+    auto hints = sanitizeHintAddresses(
+        {"10.0.0.144", "10.0.0.144", "169.254.1.2", "::1", "0.0.0.0", "127.0.0.2", "127.0.0.1"});
+    CHECK(hints.size() == 2);
+    CHECK(hints[0] == "10.0.0.144");
+    CHECK(hints[1] == "169.254.1.2");
+
+    auto loopbackOnly = sanitizeHintAddresses({"127.0.0.1", "0.0.0.0", "::1"});
+    CHECK(loopbackOnly.size() == 1 && loopbackOnly[0] == "127.0.0.1");
+
+    CHECK(!isValidHintIPv4("01.2.3.4"));
+    CHECK(!isValidHintIPv4("256.0.0.1"));
+    CHECK(!isValidHintIPv4("127.0.0.2"));
+    CHECK(isValidHintIPv4("127.0.0.1"));
+
+    // Valid device name rejects BiDi controls and untrimmed strings.
+    CHECK(isValidDeviceName("godd的Mac Mini (M4)"));
+    CHECK(!isValidDeviceName(" leading"));
+    CHECK(!isValidDeviceName("trailing "));
+    CHECK(!isValidDeviceName("bad\xE2\x80\xAEname"));  // U+202E RLO
+
+    NetworkMemberDescriptor memberB;
+    memberB.deviceId = devB;
+    memberB.displayName = "Work MBP";
+    memberB.trustedAtEpochSeconds = 1760000000;
+    memberB.hintAddresses = hints;
+
+    NetworkMembershipMessage msg;
+    msg.schema = 1;
+    msg.members = {memberB};
+
+    auto encoded = encodeNetworkMembershipMessage(msg);
+    const std::string jsonStr(reinterpret_cast<const char*>(encoded.data()), encoded.size());
+    // Must match Swift JSONEncoder(.sortedKeys) with 32-element unsigned integer deviceID array.
+    CHECK(jsonStr.find("\"deviceID\":[34,34,34,") != std::string::npos);
+    CHECK(jsonStr.find("\"displayName\":\"Work MBP\"") != std::string::npos);
+    CHECK(jsonStr.find("\"schema\":1") != std::string::npos);
+
+    auto decoded = decodeNetworkMembershipMessage(encoded);
+    CHECK(decoded == msg);
+
+    // Control tag 16 round-trip.
+    Binding binding;
+    binding.session = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                       0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00};
+    binding.generation = 1;
+    auto controlBody = encodeControlNetworkMembership(binding, encoded);
+    CHECK(controlBody[0] == 16);
+    auto envelope = decodeControl(controlBody);
+    CHECK(envelope.tag == 16);
+    CHECK(envelope.binding == binding);
+    CHECK(decodeNetworkMembershipMessage(envelope.payload) == msg);
+
+    // Reject duplicate members.
+    NetworkMembershipMessage dup;
+    dup.schema = 1;
+    dup.members = {memberB, memberB};
+    bool threw = false;
+    try {
+        (void)encodeNetworkMembershipMessage(dup);
+    } catch (const WireError&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Reject bad schema.
+    threw = false;
+    try {
+        std::string bad = R"({"members":[],"schema":2})";
+        (void)decodeNetworkMembershipMessage(
+            Bytes(bad.begin(), bad.end()));
+    } catch (const WireError&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Reject > 64 members.
+    NetworkMembershipMessage tooMany;
+    tooMany.schema = 1;
+    for (int i = 0; i <= static_cast<int>(kNetworkMembershipMaxMembers); ++i) {
+        NetworkMemberDescriptor m;
+        m.deviceId[0] = static_cast<std::uint8_t>(i & 0xFF);
+        m.deviceId[1] = static_cast<std::uint8_t>((i >> 8) & 0xFF);
+        m.displayName = "Mac-" + std::to_string(i);
+        m.trustedAtEpochSeconds = 100;
+        tooMany.members.push_back(std::move(m));
+    }
+    threw = false;
+    try {
+        (void)encodeNetworkMembershipMessage(tooMany);
+    } catch (const WireError&) {
+        threw = true;
+    }
+    CHECK(threw);
+
+    // Deterministic anti-symmetric role election and symmetric mesh context digest.
+    CHECK(!shouldDialMeshPeer(devA, devA));
+    CHECK(shouldDialMeshPeer(devA, devB));
+    CHECK(!shouldDialMeshPeer(devB, devA));
+    CHECK(shouldDialMeshPeer(devB, devC) != shouldDialMeshPeer(devC, devB));
+
+    auto ctxBC = networkPairingContextId(devB, devC, devA);
+    auto ctxCB = networkPairingContextId(devC, devB, devA);
+    auto ctxOther = networkPairingContextId(devB, devC, devB);
+    CHECK(ctxBC.size() == 32);
+    CHECK(ctxBC == ctxCB);
+    CHECK(ctxBC != ctxOther);
+}
+
+static void testPeerTrustStoreMeshAndTombstones() {
+    DeviceId devA{};
+    devA.fill(0x11);
+    DeviceId devB{};
+    devB.fill(0x22);
+    DeviceId devC{};
+    devC.fill(0x33);
+
+    PeerTrustStore store;
+
+    // Direct pairing with A.
+    TrustedPeerRecord directA;
+    directA.deviceId = devA;
+    directA.pairingContext = Bytes(32, 0xAA);
+    directA.displayName = "Mac mini";
+    directA.trustedAtEpochSeconds = 1760000000;
+    CHECK(store.trustDirect(directA));
+    CHECK(store.findTrusted(devA) != nullptr);
+
+    // A introduces C to B (roster also includes A and B which must be filtered out).
+    NetworkMembershipMessage roster;
+    roster.schema = 1;
+    roster.members = {
+        NetworkMemberDescriptor{devA, "SelfSender", 1760000000, {}},
+        NetworkMemberDescriptor{devB, "SelfLocal", 1760000000, {}},
+        NetworkMemberDescriptor{devC, "MacBook Pro", 1760000100, {"10.0.0.55"}},
+    };
+    auto candidates = planMeshTrustRecords(roster, devB, devA, 1760000200);
+    CHECK(candidates.size() == 1);
+    CHECK(candidates[0].deviceId == devC);
+    CHECK(candidates[0].introducedBy.has_value() && *candidates[0].introducedBy == devA);
+    CHECK(candidates[0].trustedAtEpochSeconds == 1760000100);
+
+    auto added = store.trustNetworkMembers(candidates);
+    CHECK(added.size() == 1);
+    CHECK(store.findTrusted(devC) != nullptr);
+    CHECK(store.findTrusted(devC)->name() == "MacBook Pro");
+    CHECK(store.findTrusted(devC)->isNetworkIntroduced());
+
+    // Re-admitting C or trying to overwrite direct A is a no-op.
+    TrustedPeerRecord fakeOverwriteA;
+    fakeOverwriteA.deviceId = devA;
+    fakeOverwriteA.pairingContext = Bytes(32, 0xFF);
+    fakeOverwriteA.displayName = "Spoofed";
+    fakeOverwriteA.trustedAtEpochSeconds = 1760000300;
+    fakeOverwriteA.introducedBy = devC;
+    auto secondPass = store.trustNetworkMembers({candidates[0], fakeOverwriteA});
+    CHECK(secondPass.empty());
+    CHECK(store.findTrusted(devA)->name() == "Mac mini");
+    CHECK(!store.findTrusted(devA)->isNetworkIntroduced());
+
+    // Outbound membership for C excludes C itself and includes A with sanitized hints.
+    auto outboundForC = buildOutboundNetworkMembership(
+        store.trustedPeersSorted(), devC, {{devA, {"10.0.0.44", "::1"}}});
+    CHECK(outboundForC.members.size() == 1);
+    CHECK(outboundForC.members[0].deviceId == devA);
+    CHECK(outboundForC.members[0].hintAddresses.size() == 1 &&
+          outboundForC.members[0].hintAddresses[0] == "10.0.0.44");
+
+    // Unpairing C while A remains records tombstone and blocks zombie resurrection.
+    CHECK(store.forgetPeer(devC, 1760000400));
+    CHECK(store.findTrusted(devC) == nullptr);
+    CHECK(store.excludedPeers().contains(devC));
+    CHECK(store.trustNetworkMembers(candidates).empty());
+    CHECK(store.findTrusted(devC) == nullptr);
+
+    // Explicit manual re-pair clears tombstone for C.
+    TrustedPeerRecord manualC;
+    manualC.deviceId = devC;
+    manualC.pairingContext = Bytes(32, 0xCC);
+    manualC.displayName = "MacBook Pro";
+    manualC.trustedAtEpochSeconds = 1760000500;
+    CHECK(store.trustDirect(manualC));
+    CHECK(store.findTrusted(devC) != nullptr);
+    CHECK(!store.excludedPeers().contains(devC));
+    CHECK(!store.findTrusted(devC)->isNetworkIntroduced());
+
+    // Forgetting C again adds tombstone; then forgetting last peer A (leaving network) clears all tombstones.
+    CHECK(store.forgetPeer(devC, 1760000600));
+    CHECK(store.excludedPeers().contains(devC));
+    CHECK(store.forgetPeer(devA, 1760000700));
+    CHECK(store.peers().empty());
+    CHECK(store.excludedPeers().empty());
+
+    // Re-joining via A can now admit C again cleanly.
+    CHECK(store.trustDirect(directA));
+    CHECK(store.trustNetworkMembers(candidates).size() == 1);
+    store.forgetAll();
+    CHECK(store.peers().empty());
+    CHECK(store.excludedPeers().empty());
+}
+
+static void testClipboardHistoryCreateListWithItem() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() /
+                     ("dfw-test-list-item-" + std::to_string(nowMs()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    {
+        ClipboardHistoryStore store(dir.string());
+        std::map<std::string, Bytes> formats;
+        const std::string text = "echo hello mesh";
+        formats["public.utf8-plain-text"] = Bytes(text.begin(), text.end());
+        auto itemId = store.record(formats, "本机", false, 1760000000000ULL);
+        CHECK(itemId.has_value());
+        auto listId = store.createListWithItem("常用命令", *itemId, 1760000001000ULL);
+        CHECK(!listId.empty());
+        CHECK(store.lists().size() == 1);
+        CHECK(store.lists()[0].name == "常用命令");
+        CHECK(store.items().size() == 1);
+        CHECK(store.items()[0].listIds.size() == 1 && store.items()[0].listIds[0] == listId);
+    }
+    {
+        ClipboardHistoryStore reloaded(dir.string());
+        reloaded.load();
+        CHECK(reloaded.lists().size() == 1);
+        CHECK(reloaded.items().size() == 1);
+        CHECK(reloaded.items()[0].listIds.size() == 1 &&
+              reloaded.items()[0].listIds[0] == reloaded.lists()[0].id);
+    }
+    fs::remove_all(dir);
+}
+
 int main() {
     testSha();
     testBase64();
@@ -224,6 +1239,18 @@ int main() {
     testLease();
     testClipboard();
     testMux();
+    testDataStreamsDoNotCloseControl();
+    testFileTransfer();
+    testClipboardHistory();
+    testInputEnvironmentLeaseWire();
+    testScreenLayoutAndCrossing();
+    testInputRoleMachine();
+    testLanDiscoveryWire();
+    testServerMuxRoundTrip();
+    testTlsListenerLoopback();
+    testNetworkMembershipWireAndControlTag16();
+    testPeerTrustStoreMeshAndTombstones();
+    testClipboardHistoryCreateListWithItem();
     if (failures == 0) {
         std::printf("dfw tests: all passed\n");
         return 0;
