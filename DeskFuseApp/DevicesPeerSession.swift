@@ -1086,6 +1086,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     if case let .send(.receipt(offerID, .accepted)) = effect,
                        effects.contains(where: { if case let .received(_, receivedID, _) = $0 { return receivedID == offerID }; return false }),
                        let item = items.first(where: { $0.offerID == offerID }) {
+                        // A committed HUD transfer owns the pipeline until it ends; a newer offer only stays in history.
+                        guard !runtime.remoteClipboardPaste.active else { continue }
                         let expectedGeneration: Int
                         if !item.locallyAvailable {
                             let incomingBase = runtime.remoteClipboardPaste.incomingGeneration
@@ -1290,6 +1292,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     // The coordinator captures each local generation once for all peers.
     func handleLocalClipboardChange(_ generation: Int) -> UInt64? {
         guard clipboardSyncActive, generation != clipboardSyncBaseline else { return nil }
+        // A committed HUD transfer must survive newer local copies, so the epoch that would cancel it stays.
+        guard runtime?.remoteClipboardPaste.active != true else { return syncEpoch }
         syncEpoch += 1; automaticIncoming = nil
         return syncEpoch
     }
@@ -1357,6 +1361,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 paste.didPublish(offerID: item.id, copiedGeneration: runtime.board.changeCount)
             } catch {
                 guard paste.activeOfferID == item.id else { return }
+                // The download finished, but a newer local copy owns the clipboard: keep it and report completion.
+                if case AppActionError.clipboardChanged = error {
+                    paste.didFinishWithoutPaste(offerID: item.id)
+                    return
+                }
                 let message = FinderPasteFailure.message(error)
                 if !Task.isCancelled && runtime.board.changeCount == generation { clipboardError = message }
                 paste.didFail(offerID: item.id, message: message)
@@ -1504,7 +1513,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.clipboardError = nil
                 } catch {
                     if case AppActionError.clipboardChanged = error {
+                        // Drops an uncommitted placeholder; a committed one already finished without pasting.
                         runtime.remoteClipboardPaste.refresh()
+                        runtime.remoteClipboardPaste.didFinishWithoutPaste(offerID: candidate.offer)
                         continue
                     }
                     guard self.automaticClipboardSync, !Task.isCancelled else {
