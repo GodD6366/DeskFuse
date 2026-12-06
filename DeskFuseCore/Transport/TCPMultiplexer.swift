@@ -49,6 +49,8 @@ public struct TCPMultiplexer: Sendable {
         var sentOutstanding = 0
         var receiveCredit: Int
         var received = Data()
+        var receivedOffset = 0
+        var availableReceivedBytes: Int { received.count - receivedOffset }
         var consumedCredit = 0
         var queue: [QueuedWrite] = []
         var queuedBytes = 0
@@ -86,7 +88,7 @@ public struct TCPMultiplexer: Sendable {
     public func contains(_ id: UInt32) -> Bool { streams[id] != nil }
     public var reservedReceiveBytes: Int { streams.values.reduce(0) { $0 + $1.receiveWindow } }
     public var queuedSendBytes: Int { streams.values.reduce(0) { $0 + $1.queuedBytes } }
-    public var receivedBytes: Int { streams.values.reduce(0) { $0 + $1.received.count } }
+    public var receivedBytes: Int { streams.values.reduce(0) { $0 + $1.availableReceivedBytes } }
 
     public init(role: TCPMuxRole, localSessionInitiator: Bool) {
         self.role = role
@@ -163,9 +165,18 @@ public struct TCPMultiplexer: Sendable {
     public mutating func consume(_ id: UInt32, maximum: Int) throws -> Data {
         try requireOpen()
         guard maximum > 0, var stream = streams[id], !stream.cancelling else { throw TCPMuxError.invalidState }
-        let count = min(maximum, stream.received.count)
-        let bytes = Data(stream.received.prefix(count))
-        stream.received = Data(stream.received.dropFirst(count))
+        let available = stream.availableReceivedBytes
+        let count = min(maximum, available)
+        let start = stream.received.startIndex + stream.receivedOffset
+        let bytes = Data(stream.received[start..<(start + count)])
+        stream.receivedOffset += count
+        if stream.receivedOffset == stream.received.count {
+            stream.received.removeAll(keepingCapacity: true)
+            stream.receivedOffset = 0
+        } else if stream.receivedOffset >= 64 * 1024 && stream.receivedOffset * 2 >= stream.received.count {
+            stream.received = Data(stream.received[(stream.received.startIndex + stream.receivedOffset)...])
+            stream.receivedOffset = 0
+        }
         stream.consumedCredit += count
         streams[id] = stream
         return bytes
@@ -268,7 +279,10 @@ public struct TCPMultiplexer: Sendable {
             } else if let reason = stream.remoteReset, !stream.acknowledgementSent {
                 stream.acknowledgementSent = true
                 frame = try make(stream, id, .reset, Data([1]) + reason.rawValue.littleEndianData)
-            } else if !stream.cancelling && stream.consumedCredit > 0 {
+            } else if !stream.cancelling && stream.consumedCredit > 0
+                && (stream.consumedCredit >= max(1, stream.receiveWindow / 4)
+                    || stream.receiveCredit < TCPFrame.maximumPayload
+                    || stream.remoteFIN) {
                 let credit = stream.consumedCredit
                 stream.receiveCredit += credit
                 stream.consumedCredit = 0
@@ -399,7 +413,7 @@ public struct TCPMultiplexer: Sendable {
             complete = (stream.localReset == nil || stream.resetAcknowledged) &&
                 (stream.remoteReset == nil || stream.acknowledgementSent)
         } else {
-            complete = stream.localFINSent && stream.remoteFIN && stream.received.isEmpty &&
+            complete = stream.localFINSent && stream.remoteFIN && stream.availableReceivedBytes == 0 &&
                 stream.consumedCredit == 0 && stream.sentOutstanding == 0
         }
         if complete {
@@ -437,6 +451,7 @@ public struct TCPMultiplexer: Sendable {
         stream.queue.removeAll()
         stream.queuedBytes = 0
         stream.received = Data()
+        stream.receivedOffset = 0
         // Credits already sent remain accounted until cancellation's fence ACK.
         stream.consumedCredit = 0
     }

@@ -156,15 +156,16 @@ public final class TransferConnection {
     private var epoch: UInt64 = 0
     private var restored = false
     private var closeToken: UUID?
-    public static let chunkWindow = 4
+    public static let chunkWindow = 32
     public static let maximumConcurrentFiles = 2
     public static let maximumInFlightChunks = chunkWindow * maximumConcurrentFiles
     public static let maximumTrackedRequests = 1_024
     private static let reliableQueueLimit = 16
     private static let reliableByteLimit = 2 * 1024 * 1024
-    private static let bulkQueueLimit = 16
-    private static let bulkByteLimit = 256 * 1024
+    private static let bulkQueueLimit = 128
+    private static let bulkByteLimit = 4 * 1024 * 1024
     private static let maximumDataStreams = 8
+    private var lastProgressPublishMs: UInt64 = 0
     private let now: @MainActor () -> UInt64
     public convenience init(main: NativeMainNode, bulk: ClipboardBulkTransport, library: TransferLibrary, downloadsDirectory: URL = .downloadsDirectory) {
         self.init(main: main, bulk: bulk, library: library, downloadsDirectory: downloadsDirectory, now: { NativePairingClock.milliseconds })
@@ -327,11 +328,14 @@ public final class TransferConnection {
     private func readDataStream(_ id: UInt32) throws {
         guard var channel = dataStreams[id] else { return }
         do {
-            let bytes = try main.consumeDataStream(id, maximum: TCPFrame.maximumPayload)
-            let bodies = try channel.decoder.append(bytes, now: NativePairingClock.milliseconds)
-            dataStreams[id] = channel
-            for body in bodies {
-                try enqueue(.dataStream(try TransferBulkMessage.decode(body), id), cost: body.count)
+            while true {
+                let bytes = try main.consumeDataStream(id, maximum: TCPFrame.maximumPayload)
+                if bytes.isEmpty { break }
+                let bodies = try channel.decoder.append(bytes, now: NativePairingClock.milliseconds)
+                dataStreams[id] = channel
+                for body in bodies {
+                    try enqueue(.dataStream(try TransferBulkMessage.decode(body), id), cost: body.count)
+                }
             }
         } catch {
             try? enqueue(.streamClosed(id, "stream-read"), cost: 1)
@@ -370,7 +374,25 @@ public final class TransferConnection {
                 items[index].awaitingAutomaticDownload = false
                 pending = Pending(work: .start(items[index].id), cost: 0, completion: nil)
             } else { break }
-            do { try await perform(pending.work); try live(); publish(); pending.completion?.resume() }
+            do {
+                try await perform(pending.work); try live()
+                let isChunkProgress: Bool
+                switch pending.work {
+                case .bulk(.chunk), .dataStream(.chunk, _): isChunkProgress = true
+                default: isChunkProgress = false
+                }
+                if isChunkProgress {
+                    let currentMs = now()
+                    if currentMs >= lastProgressPublishMs + 80 || receiving == nil {
+                        lastProgressPublishMs = currentMs
+                        publish()
+                    }
+                } else {
+                    lastProgressPublishMs = now()
+                    publish()
+                }
+                pending.completion?.resume()
+            }
             catch {
                 pending.completion?.resume(throwing: error)
                 guard !isStopped else { break }

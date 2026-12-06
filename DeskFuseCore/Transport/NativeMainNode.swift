@@ -133,8 +133,8 @@ public final class NativeMainNode {
         return NativePairingClock.milliseconds - lastInputActivity < 500
     }
     public var bulkBytesPerSecond: UInt64 {
-        if let rtt = controlRoundTripMilliseconds, rtt >= 150 { return 2 * 1024 * 1024 }
-        return inputRecentlyActive ? 8 * 1024 * 1024 : 32 * 1024 * 1024
+        if let rtt = controlRoundTripMilliseconds, rtt >= 150 { return 16 * 1024 * 1024 }
+        return inputRecentlyActive ? 64 * 1024 * 1024 : 512 * 1024 * 1024
     }
     /// Bulk connects only to the already authenticated main endpoint's host.
     /// The peer supplies a port, never a redirect hostname or URL.

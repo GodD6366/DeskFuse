@@ -75,7 +75,7 @@ enum TransferDelivery {
         let before = try TransferFileSignature(input.fileDescriptor)
         guard before.kind == S_IFREG, before.size == entry.byteCount else { throw TransferError.integrityFailure }
         var hash = SHA256(), copied: UInt64 = 0
-        while let bytes = try input.read(upToCount: 64 * 1024), !bytes.isEmpty {
+        while let bytes = try input.read(upToCount: 256 * 1024), !bytes.isEmpty {
             try Task.checkCancellation()
             guard UInt64(bytes.count) <= entry.byteCount - copied else { throw TransferError.integrityFailure }
             try output.write(contentsOf: bytes)

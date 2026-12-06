@@ -126,33 +126,60 @@ public actor TransferReceiveStore {
         do {
             try Task.checkCancellation()
             if progress.contains(index) {
+                try job.flushDurability()
                 guard progress.hash(index) == hash,
                       try Self.chunkHash(job.directory, manifest: job.manifest, fileIndex: fileIndex, chunkIndex: chunkIndex) == hash else { throw TransferError.integrityFailure }
                 return job.status // An exact durable retransmission is idempotent.
             }
-            try root.requireAvailable(UInt64(bytes.count) + 8192)
-            let handle = try job.directory.openMutableFile("\(fileIndex).part")
-            do {
-                let before = try TransferFileSignature(handle.fileDescriptor)
-                guard before.size <= job.manifest.entries[fileIndex].byteCount else { throw TransferError.integrityFailure }
-                try handle.seek(toOffset: chunkIndex * UInt64(TransferManifest.chunkBytes))
-                if !bytes.isEmpty { try handle.write(contentsOf: bytes) }
-                try handle.synchronize(); try handle.close()
-            } catch { try? handle.close(); throw error }
-            guard let log = job.log else { throw TransferError.paused }
-            _ = try log.seekToEnd()
-            try log.write(contentsOf: ReceiveLedger.record(fileIndex: fileIndex, chunkIndex: chunkIndex, hash: hash))
-            try log.synchronize()
-            progress.record(index, hash: hash, bytes: UInt64(bytes.count))
-            if progress.received == progress.count {
-                try Self.verifyFile(job.directory, entry: job.manifest.entries[fileIndex], index: fileIndex)
+            if job.bytesSinceSpaceCheck == 0 || job.bytesSinceSpaceCheck >= 1_048_576 {
+                try root.requireAvailable(UInt64(bytes.count) + 8192)
+                job.bytesSinceSpaceCheck = 0
+            }
+            let handle = try job.writerHandle(for: fileIndex)
+            let targetOffset = chunkIndex * UInt64(TransferManifest.chunkBytes)
+            guard targetOffset + UInt64(bytes.count) <= job.manifest.entries[fileIndex].byteCount else {
+                throw TransferError.integrityFailure
+            }
+            if job.writerOffsets[fileIndex] != targetOffset {
+                try handle.seek(toOffset: targetOffset)
+            }
+            if !bytes.isEmpty { try handle.write(contentsOf: bytes) }
+            job.writerOffsets[fileIndex] = targetOffset + UInt64(bytes.count)
+            job.dirtyWriters.insert(fileIndex)
+            job.bytesSinceSpaceCheck += bytes.count
+            guard job.log != nil else { throw TransferError.paused }
+            job.pendingLedger.append(ReceiveLedger.record(fileIndex: fileIndex, chunkIndex: chunkIndex, hash: hash))
+            job.chunksSinceSync += 1
+            progress.record(index, hash: hash, bytes: bytes)
+
+            let fileComplete = progress.received == progress.count
+            let nowMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
+            let shouldSync = fileComplete
+                || job.chunksSinceSync >= 256
+                || (job.lastSyncMs > 0 && nowMs >= job.lastSyncMs && nowMs - job.lastSyncMs >= 250)
+            if shouldSync {
+                try job.flushDurability(nowMs: nowMs)
+            }
+            if fileComplete {
+                job.closeWriter(for: fileIndex)
+                if let streamingHash = progress.finalizeStreamingHash() {
+                    guard streamingHash == job.manifest.entries[fileIndex].sha256 else {
+                        throw TransferError.integrityFailure
+                    }
+                } else {
+                    try Self.verifyFile(job.directory, entry: job.manifest.entries[fileIndex], index: fileIndex)
+                }
                 progress.verified = true
             }
             if job.progress.values.allSatisfy(\.verified) {
+                try job.flushDurability(nowMs: nowMs)
+                job.closeWriters()
                 job.lastFailure = nil; try? job.directory.removeFile("failure.json")
             }
             return job.status
         } catch {
+            try? job.flushDurability()
+            job.closeWriters()
             job.blocked = true; job.remember(error)
             throw error
         }
@@ -161,6 +188,8 @@ public actor TransferReceiveStore {
     /// drops damaged receipts and restarts a fully present but hash-invalid file.
     public func retry(transferID: UUID, source: DeviceID, manifestHash: Data) throws -> TransferReceiveStatus {
         let old = try authorized(transferID, source: source, hash: manifestHash)
+        try? old.flushDurability()
+        old.closeWriters()
         old.closeLog()
         do {
             let restored = try Self.load(manifest: old.manifest, directory: old.directory)
@@ -329,6 +358,7 @@ public actor TransferReceiveStore {
         if let binding { try job.authorize(source: binding.source, hash: binding.manifestHash) }
         guard job.historyID == nil, job.protections.isEmpty, !job.materialized || allowMaterialized else { throw TransferError.inUse }
         let tombstone = ".\(transferID).deleting"
+        job.closeWriters()
         job.closeLog()
         var renamed = false
         do {
@@ -346,7 +376,12 @@ public actor TransferReceiveStore {
     }
     public func close() {
         guard !closed else { return }; closed = true
-        for job in jobs.values { job.closeLog() }; jobs.removeAll(); root.close()
+        for job in jobs.values {
+            try? job.flushDurability()
+            job.closeWriters()
+            job.closeLog()
+        }
+        jobs.removeAll(); root.close()
     }
     private func live() throws { guard !closed else { throw TransferError.closed } }
     private func authorized(_ id: UUID, source: DeviceID, hash: Data) throws -> ReceiveJob {
@@ -519,6 +554,13 @@ private final class ReceiveJob {
     let directory: TransferDirectory
     let progress: [Int: ReceiveFileProgress]
     var log: FileHandle?
+    var openWriters: [Int: FileHandle] = [:]
+    var writerOffsets: [Int: UInt64] = [:]
+    var dirtyWriters: Set<Int> = []
+    var pendingLedger = Data()
+    var chunksSinceSync = 0
+    var bytesSinceSpaceCheck = 0
+    var lastSyncMs: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000_000
     var blocked = false
     var materialized = false
     var savedToDownloads = false
@@ -535,7 +577,50 @@ private final class ReceiveJob {
         }
         progress = files
     }
-    deinit { closeLog() }
+    deinit { closeWriters(); closeLog() }
+    func writerHandle(for fileIndex: Int) throws -> FileHandle {
+        if let existing = openWriters[fileIndex] { return existing }
+        let handle = try directory.openMutableFile("\(fileIndex).part")
+        let before = try TransferFileSignature(handle.fileDescriptor)
+        guard before.size <= manifest.entries[fileIndex].byteCount else {
+            try? handle.close()
+            throw TransferError.integrityFailure
+        }
+        openWriters[fileIndex] = handle
+        writerOffsets[fileIndex] = nil
+        return handle
+    }
+    func closeWriter(for fileIndex: Int) {
+        if let handle = openWriters.removeValue(forKey: fileIndex) {
+            try? handle.close()
+        }
+        writerOffsets.removeValue(forKey: fileIndex)
+        dirtyWriters.remove(fileIndex)
+    }
+    func closeWriters() {
+        for handle in openWriters.values { try? handle.close() }
+        openWriters.removeAll()
+        writerOffsets.removeAll()
+        dirtyWriters.removeAll()
+    }
+    func flushDurability(nowMs: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000_000) throws {
+        guard !dirtyWriters.isEmpty || !pendingLedger.isEmpty else { return }
+        for idx in dirtyWriters {
+            if let handle = openWriters[idx] {
+                try handle.synchronize()
+            }
+        }
+        dirtyWriters.removeAll()
+        if !pendingLedger.isEmpty {
+            guard let log else { throw TransferError.paused }
+            _ = try log.seekToEnd()
+            try log.write(contentsOf: pendingLedger)
+            try log.synchronize()
+            pendingLedger.removeAll(keepingCapacity: true)
+        }
+        chunksSinceSync = 0
+        lastSyncMs = nowMs
+    }
     func authorize(source: DeviceID, hash: Data) throws {
         guard source == self.source, hash == manifest.sha256 else { throw TransferError.bindingMismatch }
     }
@@ -566,6 +651,9 @@ private final class ReceiveFileProgress {
     private var hashes: Data
     private(set) var received = 0
     private(set) var bytes: UInt64 = 0
+    private var streamingHash = SHA256()
+    private var nextStreamingChunk = 0
+    private var streamingValid = true
     var verified = false
     init(count: Int) { self.count = count; bits = Data(repeating: 0, count: (count + 7) / 8); hashes = Data(repeating: 0, count: count * 32) }
     func contains(_ index: Int) -> Bool { bits[index / 8] & UInt8(1 << (index % 8)) != 0 }
@@ -574,9 +662,26 @@ private final class ReceiveFileProgress {
         guard !contains(index) else { return }
         bits[index / 8] |= UInt8(1 << (index % 8)); hashes.replaceSubrange((index * 32)..<(index * 32 + 32), with: hash)
         received += 1; self.bytes += bytes
+        streamingValid = false
     }
-    func markPublished(bytes: UInt64) { self.bytes = bytes; received = count; verified = true }
-    func reset() { bits.resetBytes(in: bits.indices); hashes.resetBytes(in: hashes.indices); received = 0; bytes = 0; verified = false }
+    func record(_ index: Int, hash: Data, bytes data: Data) {
+        guard !contains(index) else { return }
+        bits[index / 8] |= UInt8(1 << (index % 8)); hashes.replaceSubrange((index * 32)..<(index * 32 + 32), with: hash)
+        received += 1; self.bytes += UInt64(data.count)
+        if streamingValid && index == nextStreamingChunk {
+            if !data.isEmpty { streamingHash.update(data: data) }
+            nextStreamingChunk += 1
+        } else {
+            streamingValid = false
+        }
+    }
+    func finalizeStreamingHash() -> Data? {
+        guard streamingValid && nextStreamingChunk == count else { return nil }
+        streamingValid = false
+        return Data(streamingHash.finalize())
+    }
+    func markPublished(bytes: UInt64) { self.bytes = bytes; received = count; verified = true; streamingValid = false }
+    func reset() { bits.resetBytes(in: bits.indices); hashes.resetBytes(in: hashes.indices); received = 0; bytes = 0; verified = false; streamingHash = SHA256(); nextStreamingChunk = 0; streamingValid = true }
 }
 private enum ReceiveLedger {
     static let magic = Data("DF2RECV1".utf8)

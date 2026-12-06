@@ -3,7 +3,7 @@ import Foundation
 /// Bounds application enqueue rate independently of TCP/QUIC congestion control.
 /// A delayed producer cannot accumulate more than 64KiB of burst credit.
 struct BulkSendBudget {
-    static let burstBytes = 64 * 1024
+    static let burstBytes = 1024 * 1024
     private var credit = Double(burstBytes)
     private var updated: UInt64?
     private var previousRate: UInt64 = 0
