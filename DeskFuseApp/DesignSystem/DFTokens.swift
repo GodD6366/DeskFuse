@@ -165,8 +165,6 @@ enum DFPalette {
     /// Yellow middle step of a green/yellow/red quality scale; `warning` is orange like Thunderbolt.
     static let caution = dynamic(light: (0xC9, 0x9A, 0x00), dark: (0xFF, 0xD6, 0x0A))
     static let beta = warning
-    /// Wired links stay teal so they never read as the green "online" status.
-    static let linkWired = dynamic(light: (0x0E, 0x9F, 0x8E), dark: (0x3F, 0xD0, 0xBD))
 
     static let selection = accent.opacity(DFOpacity.medium)
     static let hover = Color.primary.opacity(DFOpacity.faint)

@@ -58,7 +58,7 @@ DeskFuse
 | 字号（`DFType`） | `title` 15 semibold、`section` 12.5 semibold、`body` 13、`detail` 12、`caption` 11、`tiny` 10、`metric` 24 / `heroMetric` 40（均带 `.monospacedDigit()`）、`mono` 11.5、`keycap` 12 rounded。 |
 | 圆角（`DFRadius`） | 细条 4、徽标 6、控件 8、行 9、卡片 12、浮层/瓷块 16、舞台内圆角 18、浮窗外壳 24。 |
 | 间距（`DFSpace`） | 2 / 4 / 8 / 12 / 16 / 24 / 32 / 48；页内边距 `DFMetrics.pageInset`（20），表单最大宽 `DFMetrics.formMaxWidth`（720）。 |
-| 颜色（`DFPalette` / `DFTone`） | 强调色 `DFPalette.accent`（浅色 `#3276F3` / 深色 `#5C96FF`）；语义色 `success` / `warning` / `danger` / `beta`；质量分级（链路延迟）用 `success` 绿 / `caution` 黄 / `danger` 红；有线链路 `linkWired`（青绿色，避免与在线绿混淆）。 |
+| 颜色（`DFPalette` / `DFTone`） | 强调色 `DFPalette.accent`（浅色 `#3276F3` / 深色 `#5C96FF`）；语义色 `success` / `warning` / `danger` / `beta`；链路连线、延迟标签与信号格一律按延迟分级着色：`success` 绿 / `caution` 黄 / `danger` 红，介质（雷电/有线/Wi-Fi）只用图标和线型区分，不用颜色。 |
 | 控件与行高（`DFMetrics`） | 常规控件 32 pt、紧凑 26 pt、图标按钮 28 pt、普通行 34 pt、卡片行 48 pt。 |
 | 动效（`DFMotion`） | `snappy`（0.24s 弹簧）用于交互反馈、`settle`（0.38s）用于状态落定、`page`（0.18s easeOut）用于切页；所有动效通过 `withMotion` 包装，开启「减弱动态效果」自动跳过。 |
 

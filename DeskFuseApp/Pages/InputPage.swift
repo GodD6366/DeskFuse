@@ -129,7 +129,8 @@ struct InputPageView: View {
                     to: CGPoint(x: rightPos.x - 54, y: midY - 10),
                     medium: medium,
                     badgeText: paused ? "已关闭控制" : medium.label,
-                    directional: true
+                    directional: true,
+                    rttMilliseconds: active ? session?.controlRoundTripMilliseconds : nil
                 )
 
                 ZStack(alignment: .topLeading) {

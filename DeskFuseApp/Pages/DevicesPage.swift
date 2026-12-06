@@ -175,7 +175,7 @@ struct DevicesPageView: View {
                         DeviceLinkBadge(
                             text: text,
                             icon: node.segment.medium == .offline ? nil : node.segment.medium.icon,
-                            tint: node.segment.medium.tint,
+                            tint: node.segment.tint,
                             active: node.segment.medium.isActive,
                             emphasized: node.segment.highlighted,
                             highlighted: node.segment.highlighted,
@@ -375,22 +375,30 @@ struct DevicesPageView: View {
     }
 
     private func mapLegend(peers: [TrustedPeer]) -> some View {
-        let present = Set(peers.map { linkInfo(for: $0).medium })
-        let media: [DeviceLinkMedium] = [.thunderbolt, .wifi, .wired, .offline].filter { present.contains($0) }
+        let infos = peers.map { linkInfo(for: $0) }
+        // One swatch per latency tier on screen (4 and 3 bars share green), then offline.
+        let tiers: [(level: Int, label: String)] = [(3, "≤ 6 ms"), (2, "≤ 20 ms"), (1, "> 20 ms")].filter { tier in
+            infos.contains { $0.medium.isActive && min(3, LinkLatency.level(rtt: $0.rtt)) == tier.level }
+        }
+        let showsOffline = infos.contains { !$0.medium.isActive }
 
         return HStack(spacing: DFSpace.m) {
-            ForEach(media, id: \.self) { medium in
+            ForEach(tiers, id: \.level) { tier in
                 HStack(spacing: 5) {
-                    if medium.isActive {
-                        Capsule()
-                            .fill(medium.tint)
-                            .frame(width: 14, height: 3)
-                    } else {
-                        Capsule()
-                            .strokeBorder(DFPalette.tertiaryText(scheme), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
-                            .frame(width: 14, height: 3)
-                    }
-                    Text(medium.label)
+                    Capsule()
+                        .fill(LinkLatency.tint(level: tier.level))
+                        .frame(width: 14, height: 3)
+                    Text(tier.label)
+                        .font(DFType.tiny)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                }
+            }
+            if showsOffline {
+                HStack(spacing: 5) {
+                    Capsule()
+                        .strokeBorder(DFPalette.tertiaryText(scheme), style: StrokeStyle(lineWidth: 1.5, dash: [3, 3]))
+                        .frame(width: 14, height: 3)
+                    Text("离线")
                         .font(DFType.tiny)
                         .foregroundStyle(DFPalette.secondaryText(scheme))
                 }
@@ -679,7 +687,7 @@ struct DevicesPageView: View {
         }
     }
 
-    private func linkInfo(for peer: TrustedPeer) -> (medium: DeviceLinkMedium, badge: String?, reconnecting: Bool) {
+    private func linkInfo(for peer: TrustedPeer) -> (medium: DeviceLinkMedium, badge: String?, reconnecting: Bool, rtt: UInt64?) {
         let session = model.session(for: peer)
         let active = session?.mainActive == true
         let iface = session?.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
@@ -696,7 +704,7 @@ struct DevicesPageView: View {
         } else {
             badge = "离线"
         }
-        return (medium, badge, session?.reconnecting == true)
+        return (medium, badge, session?.reconnecting == true, active ? session?.controlRoundTripMilliseconds : nil)
     }
 
     private func computeTopologyLayout(size: CGSize, peers: [TrustedPeer], focused: String?) -> DevicesTopologyLayout {
@@ -706,7 +714,8 @@ struct DevicesPageView: View {
                 id: peer.deviceID.fingerprint,
                 medium: info.medium,
                 badgeText: info.badge,
-                reconnecting: info.reconnecting
+                reconnecting: info.reconnecting,
+                rttMilliseconds: info.rtt
             )
         }
         var layout = DevicesTopologyPlanner.layout(
@@ -1318,7 +1327,7 @@ private struct PeerDetailView: View {
     private func routeRow(_ item: RouteRowItem) -> some View {
         let medium = routeMedium(for: item)
         let unreachable = item.status == "不可达"
-        let tint: Color = unreachable ? DFPalette.tertiaryText(scheme) : (medium?.tint ?? DFPalette.secondaryText(scheme))
+        let tint: Color = unreachable ? DFPalette.tertiaryText(scheme) : DFPalette.secondaryText(scheme)
         let title: String = {
             if let name = item.interfaceName { return model.interfaceKind(name) ?? item.source }
             return item.source
@@ -1466,19 +1475,10 @@ private struct RouteLatencyBars: View {
     @Environment(\.colorScheme) private var scheme
 
     static func level(rtt: UInt64?, unreachable: Bool) -> Int {
-        guard !unreachable, let rtt else { return 0 }
-        switch rtt {
-        case ...2: return 4
-        case ...6: return 3
-        case ...20: return 2
-        default: return 1
-        }
+        unreachable ? 0 : LinkLatency.level(rtt: rtt)
     }
 
-    /// Colour follows latency, not the medium: green fast, yellow middling, red slow.
-    static func tint(level: Int) -> Color {
-        level >= 3 ? DFPalette.success : level == 2 ? DFPalette.caution : DFPalette.danger
-    }
+    static func tint(level: Int) -> Color { LinkLatency.tint(level: level) }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 2) {
@@ -2011,6 +2011,7 @@ struct DevicesTopologyPeerDescriptor: Equatable, Sendable {
     let medium: DeviceLinkMedium
     let badgeText: String?
     let reconnecting: Bool
+    var rttMilliseconds: UInt64? = nil
 }
 
 struct DevicesTopologyNode: Identifiable, Equatable, Sendable {
@@ -2140,7 +2141,8 @@ enum DevicesTopologyPlanner {
                     badgeText: peer.badgeText,
                     reconnecting: peer.reconnecting,
                     control1: control,
-                    control2: control
+                    control2: control,
+                    rttMilliseconds: peer.rttMilliseconds
                 )
             ))
         }
