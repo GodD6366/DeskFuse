@@ -213,7 +213,7 @@ struct MousePageView: View {
             deviceIdentityCluster
             Spacer(minLength: DFSpace.s)
             HStack(spacing: DFSpace.s) {
-                wheelReverseToggle
+                wheelMenu
                 remapMasterToggle
                 appScopeCluster
                 overflowMenuButton
@@ -326,13 +326,6 @@ struct MousePageView: View {
         }
     }
 
-    private var wheelReverseToggle: some View {
-        capsuleToggle("反转滚轮", isOn: profiles.reverseWheel, accessibilityLabel: "反转鼠标滚轮方向，不影响触控板") { value in
-            profiles.setReverseWheel(value)
-            if value { PermissionCoordinator.shared.ensurePermissions(.mouseRemapping) }
-        }
-    }
-
     private func capsuleToggle(
         _ title: String,
         isOn: Bool,
@@ -358,6 +351,42 @@ struct MousePageView: View {
                 .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
         }
         .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
+    }
+
+    private var wheelMenu: some View {
+        let active = profiles.reverseWheel || profiles.smoothWheel
+        return Menu {
+            Toggle("反转方向", isOn: Binding(get: { profiles.reverseWheel }, set: { setWheel { profiles.setReverseWheel($0) }($0) }))
+            Toggle("平滑滚动", isOn: Binding(get: { profiles.smoothWheel }, set: { setWheel { profiles.setSmoothWheel($0) }($0) }))
+        } label: {
+            HStack(spacing: DFSpace.xs + 2) {
+                Text("滚轮")
+                    .font(DFType.detail)
+                    .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+                DFIcon(.chevronDown, size: 11)
+                    .dfSecondaryText()
+            }
+            .padding(.horizontal, DFSpace.s + 3)
+            .frame(height: 30)
+            .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+            }
+            .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
+            .contentShape(Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("鼠标滚轮：反转方向与平滑滚动，不影响触控板")
+    }
+
+    private func setWheel(_ apply: @escaping (Bool) -> Void) -> (Bool) -> Void {
+        { value in
+            apply(value)
+            if value { PermissionCoordinator.shared.ensurePermissions(.mouseRemapping) }
+        }
     }
 
     private var appScopeCluster: some View {
