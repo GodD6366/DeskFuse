@@ -28,7 +28,6 @@ namespace DeskFuse.Windows;
 
 public sealed partial class MainWindow : Window, IAppShell
 {
-    private const int WmGetMinMaxInfo = 0x0024;
     private const uint WmQueryEndSession = 0x0011;
     private const uint WmEndSession = 0x0016;
     private const uint WmSetIcon = 0x0080;
@@ -37,6 +36,11 @@ public sealed partial class MainWindow : Window, IAppShell
     private const int SmCxIcon = 11;
     private const int SmCxSmIcon = 49;
     private const int GwlWndProc = -4;
+
+    // Logical (DIP) minimum window bounds: accommodates 212 DIP sidebar + titlebar controls
+    // + >=48 DIP drag region + truncated title while fitting within 1080p@200% (960x492 DIP work area).
+    private const int MinWindowLogicalWidth = 780;
+    private const int MinWindowLogicalHeight = 480;
 
     private readonly NativeBridge _engine;
     private readonly IntPtr _hwnd;
@@ -68,6 +72,9 @@ public sealed partial class MainWindow : Window, IAppShell
     private ContentDialog? _activePairDialog;
     private bool _incomingPairDialogOpen;
     private string _promptedPairContextHex = "";
+    private XamlRoot? _trackedXamlRoot;
+    private double _lastRasterizationScale;
+    private bool _titleBarRegionRefreshQueued;
 
     public NativeBridge Engine => _engine;
     public EngineState CurrentState { get; private set; } = new();
@@ -147,9 +154,33 @@ public sealed partial class MainWindow : Window, IAppShell
     private void OnRootLoaded(object sender, RoutedEventArgs e)
     {
         RootGrid.Loaded -= OnRootLoaded;
+
+        if (RootGrid.XamlRoot is { } xamlRoot)
+        {
+            _trackedXamlRoot = xamlRoot;
+            _lastRasterizationScale = xamlRoot.RasterizationScale;
+            xamlRoot.Changed += OnXamlRootChanged;
+        }
+
+        UpdateMinimumWindowSize();
+        SyncTitleBarPaddingAndRegions();
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, SyncTitleBarPaddingAndRegions);
+
         if (!string.IsNullOrWhiteSpace(_captureDir))
         {
             _ = RunCaptureSuiteAsync(_captureDir);
+        }
+    }
+
+    private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
+    {
+        var scale = sender.RasterizationScale;
+        if (Math.Abs(scale - _lastRasterizationScale) > 0.001)
+        {
+            _lastRasterizationScale = scale;
+            UpdateMinimumWindowSize();
+            SyncTitleBarPaddingAndRegions();
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, SyncTitleBarPaddingAndRegions);
         }
     }
 
@@ -183,10 +214,16 @@ public sealed partial class MainWindow : Window, IAppShell
         catch { }
     }
 
+    private double GetWindowDpiScale()
+    {
+        var dpi = GetDpiForWindow(_hwnd);
+        return dpi > 0 ? dpi / 96.0 : 1.0;
+    }
+
     private void ConfigureTitleBar()
     {
         ExtendsContentIntoTitleBar = true;
-        SetTitleBar(TitleBarDragRegion);
+        SetTitleBar(AppTitleBar);
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
             var tb = _appWindow.TitleBar;
@@ -197,17 +234,95 @@ public sealed partial class MainWindow : Window, IAppShell
         }
     }
 
+    private void UpdateMinimumWindowSize()
+    {
+        if (_appWindow.Presenter is OverlappedPresenter presenter)
+        {
+            var scale = GetWindowDpiScale();
+            presenter.PreferredMinimumWidth = (int)Math.Round(MinWindowLogicalWidth * scale);
+            presenter.PreferredMinimumHeight = (int)Math.Round(MinWindowLogicalHeight * scale);
+        }
+    }
+
+    private void SyncTitleBarPaddingAndRegions()
+    {
+        if (AppTitleBar.XamlRoot is null) return;
+        if (_appWindow.Presenter is OverlappedPresenter presenter &&
+            presenter.State == OverlappedPresenterState.Minimized)
+        {
+            return;
+        }
+
+        if (AppWindowTitleBar.IsCustomizationSupported() &&
+            VisualTreeHelper.GetChildrenCount(AppTitleBar) > 0 &&
+            VisualTreeHelper.GetChild(AppTitleBar, 0) is Grid layoutRoot)
+        {
+            var scale = AppTitleBar.XamlRoot.RasterizationScale;
+            if (scale <= 0) scale = GetWindowDpiScale();
+            if (scale <= 0) scale = 1.0;
+
+            var tb = _appWindow.TitleBar;
+            bool rtl = AppTitleBar.FlowDirection == FlowDirection.RightToLeft;
+            int leftInsetPx = rtl ? tb.RightInset : tb.LeftInset;
+            int rightInsetPx = rtl ? tb.LeftInset : tb.RightInset;
+
+            // Workaround for WinUI TitleBar Issue #10344: UpdatePadding() writes physical RightInset/LeftInset
+            // directly into XAML DIP columns and does not update on cross-monitor DPI changes.
+            var leftCol = layoutRoot.FindName("LeftPaddingColumn") as ColumnDefinition
+                ?? (layoutRoot.ColumnDefinitions.Count >= 12 ? layoutRoot.ColumnDefinitions[0] : null);
+            var rightCol = layoutRoot.FindName("RightPaddingColumn") as ColumnDefinition
+                ?? (layoutRoot.ColumnDefinitions.Count >= 12 ? layoutRoot.ColumnDefinitions[11] : null);
+
+            if (leftCol is not null && leftInsetPx >= 0)
+            {
+                leftCol.Width = new GridLength(leftInsetPx / scale);
+            }
+            if (rightCol is not null && rightInsetPx > 0)
+            {
+                rightCol.Width = new GridLength(rightInsetPx / scale);
+            }
+        }
+
+        RefreshTitleBarInteractableRegions();
+    }
+
+    private void RefreshTitleBarInteractableRegions()
+    {
+        if (AppTitleBar.XamlRoot is null) return;
+        AppTitleBar.UpdateLayout();
+        // IsBackButtonVisible is false, so toggling IsBackButtonEnabled has no visual effect while
+        // prompting the native TitleBar control to recompute its internal passthrough/drag rects.
+        AppTitleBar.IsBackButtonEnabled = !AppTitleBar.IsBackButtonEnabled;
+    }
+
+    private void ScheduleRefreshTitleBarRegions()
+    {
+        if (AppTitleBar.XamlRoot is null || _titleBarRegionRefreshQueued) return;
+        _titleBarRegionRefreshQueued = true;
+        DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        {
+            _titleBarRegionRefreshQueued = false;
+            RefreshTitleBarInteractableRegions();
+        });
+    }
+
     private void ConfigureInitialBounds()
     {
-        var dpi = GetDpiForWindow(_hwnd);
-        var scale = dpi > 0 ? dpi / 96.0 : 1.0;
+        var scale = GetWindowDpiScale();
+        UpdateMinimumWindowSize();
+
+        var minW = (int)Math.Round(MinWindowLogicalWidth * scale);
+        var minH = (int)Math.Round(MinWindowLogicalHeight * scale);
         var targetW = (int)Math.Round(1220 * scale);
         var targetH = (int)Math.Round(820 * scale);
+        var marginPx = (int)Math.Round(48 * scale);
         var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
-        var w = Math.Min(targetW, Math.Max(980, area.Width - 48));
-        var h = Math.Min(targetH, Math.Max(640, area.Height - 48));
-        var x = area.X + (area.Width - w) / 2;
-        var y = area.Y + (area.Height - h) / 2;
+        var fitW = Math.Min(area.Width, Math.Max(minW, area.Width - marginPx));
+        var fitH = Math.Min(area.Height, Math.Max(minH, area.Height - marginPx));
+        var w = Math.Min(targetW, fitW);
+        var h = Math.Min(targetH, fitH);
+        var x = area.X + Math.Max(0, (area.Width - w) / 2);
+        var y = area.Y + Math.Max(0, (area.Height - h) / 2);
         _appWindow.MoveAndResize(new RectInt32(x, y, w, h));
     }
 
@@ -226,16 +341,6 @@ public sealed partial class MainWindow : Window, IAppShell
         }
         if (_trayIcon is not null && _trayIcon.HandleWindowMessage(msg, wParam, lParam))
         {
-            return IntPtr.Zero;
-        }
-        if (msg == WmGetMinMaxInfo)
-        {
-            var dpi = GetDpiForWindow(hwnd);
-            var scale = dpi > 0 ? dpi / 96.0 : 1.0;
-            var info = Marshal.PtrToStructure<MINMAXINFO>(lParam);
-            info.ptMinTrackSize.x = (int)Math.Round(980 * scale);
-            info.ptMinTrackSize.y = (int)Math.Round(640 * scale);
-            Marshal.StructureToPtr(info, lParam, true);
             return IntPtr.Zero;
         }
         return CallWindowProc(_prevWndProc, hwnd, msg, wParam, lParam);
@@ -258,6 +363,11 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        if (_trackedXamlRoot is not null)
+        {
+            _trackedXamlRoot.Changed -= OnXamlRootChanged;
+            _trackedXamlRoot = null;
+        }
         _pollTimer.Stop();
         _remoteTimer.Stop();
         _toastTimer.Stop();
@@ -385,12 +495,12 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void UpdateStatusIndicators()
     {
-        // Match macOS ultra-clean DFTopBar: only show transient alert pill in top bar for incoming
-        // pairing requests or active pairing/connecting handshakes. Normal connection status lives
-        // inside DevicesPage's floating canvas header pill ("● 1 / 1 在线").
+        // Always show connection status entry on the right side of the unified TitleBar.
+        TopBarStatusButton.Visibility = Visibility.Visible;
+        var prevText = TopBarStatusText.Text;
+
         if (CurrentState.PendingPairRequest is { } pr)
         {
-            TopBarStatusButton.Visibility = Visibility.Visible;
             TopBarStatusDot.Fill = DFTheme.Brush("DFAccentBrush");
             TopBarStatusText.Text = $"「{pr.PeerName}」请求加入网络";
             TopBarStatusText.Foreground = DFTheme.Brush("DFAccentBrush");
@@ -399,28 +509,49 @@ public sealed partial class MainWindow : Window, IAppShell
         }
         else if (CurrentState.Phase is "pairing" or "connecting")
         {
-            TopBarStatusButton.Visibility = Visibility.Visible;
             TopBarStatusDot.Fill = DFTheme.Brush("DFWarningBrush");
             TopBarStatusText.Text = CurrentState.Phase == "pairing" ? "正在配对…" : "正在连接…";
             TopBarStatusText.Foreground = DFTheme.Brush("DFWarningBrush");
             TopBarStatusPill.Background = DFTheme.Brush("DFWarningSoftBrush");
             TopBarStatusPill.BorderBrush = new SolidColorBrush(Colors.Transparent);
         }
+        else if (CurrentState.Connected || CurrentState.OnlinePeerCount > 0)
+        {
+            TopBarStatusDot.Fill = DFTheme.Brush("DFSuccessBrush");
+            TopBarStatusText.Text = CurrentState.OnlinePeerCount > 1
+                ? $"已连接 {CurrentState.OnlinePeerCount} 台"
+                : "已连接";
+            TopBarStatusText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
+            TopBarStatusPill.Background = DFTheme.Brush("DFControlPillBgBrush");
+            TopBarStatusPill.BorderBrush = DFTheme.Brush("DFBorderBrush");
+        }
+        else if (CurrentState.Trusted)
+        {
+            TopBarStatusDot.Fill = DFTheme.Brush("DFWarningBrush");
+            TopBarStatusText.Text = "等待连接";
+            TopBarStatusText.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
+            TopBarStatusPill.Background = DFTheme.Brush("DFControlPillBgBrush");
+            TopBarStatusPill.BorderBrush = DFTheme.Brush("DFBorderBrush");
+        }
         else
         {
-            TopBarStatusButton.Visibility = Visibility.Collapsed;
+            TopBarStatusDot.Fill = DFTheme.Brush("DFTertiaryTextBrush");
+            TopBarStatusText.Text = "未连接";
+            TopBarStatusText.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
+            TopBarStatusPill.Background = DFTheme.Brush("DFControlPillBgBrush");
+            TopBarStatusPill.BorderBrush = DFTheme.Brush("DFBorderBrush");
+        }
+
+        if (TopBarStatusText.Text != prevText)
+        {
+            ScheduleRefreshTitleBarRegions();
         }
     }
 
     private void RebuildShellIcons()
     {
         var secondary = DFTheme.Brush("DFSecondaryTextBrush");
-        SidebarStatusBellButton.Content = DFIcons.Make(
-            CurrentState.Connected ? DFIconKind.Wifi : DFIconKind.AlertCircle,
-            14,
-            CurrentState.Connected ? DFTheme.Brush("DFSuccessBrush") : secondary);
-        CollapseSidebarButton.Content = DFIcons.Make(DFIconKind.PanelLeft, 15, secondary);
-        ExpandSidebarButton.Content = DFIcons.Make(DFIconKind.PanelLeft, 14, secondary);
+        SidebarToggleButton.Content = DFIcons.Make(DFIconKind.PanelLeft, 15, secondary);
         BackButton.Content = DFIcons.Make(DFIconKind.ChevronLeft, 13.5, secondary);
         ForwardButton.Content = DFIcons.Make(DFIconKind.ChevronRight, 13.5, secondary);
         OverflowMenuButton.Content = DFIcons.Make(DFIconKind.MoreHorizontal, 14, secondary);
@@ -461,11 +592,6 @@ public sealed partial class MainWindow : Window, IAppShell
 
         BackButton.IsEnabled = _backStack.Count > 0;
         ForwardButton.IsEnabled = _forwardStack.Count > 0;
-        bool anyOnline = CurrentState.Connected || CurrentState.OnlinePeerCount > 0;
-        SidebarStatusBellButton.Content = DFIcons.Make(
-            anyOnline ? DFIconKind.Wifi : DFIconKind.AlertCircle,
-            14,
-            anyOnline ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFSecondaryTextBrush"));
     }
 
     private void ConfigureNavButton(Button btn, NavPage page, DFIconKind icon, string label, string? trailing)
@@ -532,6 +658,8 @@ public sealed partial class MainWindow : Window, IAppShell
 
         if (_currentPage == NavPage.Settings)
         {
+            TopBarTitleColumn.Width = GridLength.Auto;
+            TopBarSubColumn.Width = new GridLength(1, GridUnitType.Star);
             TopBarSubPanel.Visibility = Visibility.Visible;
             TopBarSubtitle.Text = _settingsTab switch
             {
@@ -544,8 +672,12 @@ public sealed partial class MainWindow : Window, IAppShell
         }
         else
         {
+            TopBarTitleColumn.Width = new GridLength(1, GridUnitType.Star);
+            TopBarSubColumn.Width = new GridLength(0);
             TopBarSubPanel.Visibility = Visibility.Collapsed;
         }
+
+        ScheduleRefreshTitleBarRegions();
     }
 
     // MARK: - Theme Management
@@ -608,9 +740,14 @@ public sealed partial class MainWindow : Window, IAppShell
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
             var tb = _appWindow.TitleBar;
+            tb.PreferredTheme = useDark ? TitleBarTheme.Dark : TitleBarTheme.Light;
+            tb.ButtonBackgroundColor = Colors.Transparent;
+            tb.ButtonInactiveBackgroundColor = Colors.Transparent;
             tb.ButtonForegroundColor = useDark ? Color.FromArgb(255, 240, 242, 248) : Color.FromArgb(255, 24, 26, 31);
             tb.ButtonHoverForegroundColor = useDark ? Colors.White : Colors.Black;
             tb.ButtonHoverBackgroundColor = useDark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0);
+            tb.ButtonPressedForegroundColor = useDark ? Color.FromArgb(220, 255, 255, 255) : Color.FromArgb(220, 0, 0, 0);
+            tb.ButtonPressedBackgroundColor = useDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0);
             tb.ButtonInactiveForegroundColor = useDark ? Color.FromArgb(140, 240, 242, 248) : Color.FromArgb(120, 24, 26, 31);
         }
 
@@ -1352,9 +1489,12 @@ public sealed partial class MainWindow : Window, IAppShell
         _sidebarVisible = !_sidebarVisible;
         SidebarColumn.Width = _sidebarVisible ? new GridLength(212) : new GridLength(0);
         SidebarContainer.Visibility = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
-        ExpandSidebarButton.Visibility = _sidebarVisible ? Visibility.Collapsed : Visibility.Visible;
-        MainStageCard.Margin = _sidebarVisible ? new Thickness(0, 8, 8, 8) : new Thickness(8);
+        TitleBarLeftBrandHost.Width = _sidebarVisible ? 198 : double.NaN;
+        MainStageCard.CornerRadius = _sidebarVisible ? new CornerRadius(8, 0, 0, 0) : new CornerRadius(0);
+        MainStageCard.BorderThickness = _sidebarVisible ? new Thickness(1, 1, 0, 0) : new Thickness(0, 1, 0, 0);
+        ToolTipService.SetToolTip(SidebarToggleButton, _sidebarVisible ? "收起侧栏" : "显示侧栏");
         MenuToggleSidebar.Text = _sidebarVisible ? "隐藏侧栏" : "显示侧栏";
+        ScheduleRefreshTitleBarRegions();
     }
 
     private void ThemeToggle_Click(object sender, RoutedEventArgs e)
@@ -1605,19 +1745,6 @@ public sealed partial class MainWindow : Window, IAppShell
     // MARK: - Win32 Interop
 
     private delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int x; public int y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MINMAXINFO
-    {
-        public POINT ptReserved;
-        public POINT ptMaxSize;
-        public POINT ptMaxPosition;
-        public POINT ptMinTrackSize;
-        public POINT ptMaxTrackSize;
-    }
 
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
