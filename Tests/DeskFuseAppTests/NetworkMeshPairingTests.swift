@@ -1,0 +1,285 @@
+import DeskFuseCore
+import Foundation
+import Network
+import Testing
+@testable import DeskFuseApp
+
+@Suite("DevicesModel mesh network auto-pairing and auto-connect")
+@MainActor
+struct NetworkMeshPairingTests {
+    private func makeTempRoot() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskfuse-mesh-app-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return url
+    }
+
+    private func waitUntil(timeout: Duration = .seconds(12), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try #require(condition())
+    }
+
+    /// Runs the full real product pairing flow (`NativePairingNode` + approval +
+    /// pinned reconnect + automatic main connection) between `initiator` and `acceptor`.
+    private func pairAndConnect(initiator: DevicesModel, acceptor: DevicesModel) async throws {
+        await acceptor.beginAccepting(bindHost: .ipv4(.loopback))
+        let pairingPort = try #require(acceptor.port)
+        initiator.host = "127.0.0.1"
+        initiator.remotePort = String(pairingPort)
+        await initiator.beginConnecting()
+
+        try await waitUntil { acceptor.pairingRequest != nil }
+        let request = try #require(acceptor.pairingRequest)
+        acceptor.approvePairing(request)
+
+        let initiatorID = try #require(initiator.identity?.deviceID)
+        let acceptorID = try #require(acceptor.identity?.deviceID)
+        try await waitUntil {
+            initiator.peers.contains(where: { $0.deviceID == acceptorID })
+                && acceptor.peers.contains(where: { $0.deviceID == initiatorID })
+                && initiator.pool.session(for: acceptorID)?.mainActive == true
+                && acceptor.pool.session(for: initiatorID)?.mainActive == true
+        }
+        await initiator.stopPairing()
+        await acceptor.stopPairing()
+    }
+
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func pairingABAndACAutomaticallyPairsAndConnectsBAndC(mode: MainTransportMode) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelA = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
+        let modelB = DevicesModel(directory: root.appendingPathComponent("B"), ephemeral: true)
+        let modelC = DevicesModel(directory: root.appendingPathComponent("C"), ephemeral: true)
+        modelA.mainTransport = mode
+        modelB.mainTransport = mode
+        modelC.mainTransport = mode
+
+        await modelA.start()
+        await modelB.start()
+        await modelC.start()
+
+        do {
+            let idA = try #require(modelA.identity?.deviceID)
+            let idB = try #require(modelB.identity?.deviceID)
+            let idC = try #require(modelC.identity?.deviceID)
+
+            // 1. Pair A <-> B
+            try await pairAndConnect(initiator: modelA, acceptor: modelB)
+            #expect(modelA.peers.map(\.deviceID) == [idB])
+            #expect(modelB.peers.map(\.deviceID) == [idA])
+
+            // 2. Pair A <-> C (B and C are NEVER manually paired)
+            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+
+            // 3. B and C must automatically trust each other AND establish a direct mTLS session.
+            try await waitUntil(timeout: .seconds(15)) {
+                modelB.peers.contains(where: { $0.deviceID == idC && $0.introducedBy == idA })
+                    && modelC.peers.contains(where: { $0.deviceID == idB && $0.introducedBy == idA })
+                    && modelB.pool.session(for: idC)?.mainActive == true
+                    && modelC.pool.session(for: idB)?.mainActive == true
+            }
+
+            // Verify persistence on disk for all 3 devices.
+            let diskA = try await PeerTrustAdministration.list(directory: modelA.directory).map(\.deviceID)
+            let diskB = try await PeerTrustAdministration.list(directory: modelB.directory).map(\.deviceID)
+            let diskC = try await PeerTrustAdministration.list(directory: modelC.directory).map(\.deviceID)
+            #expect(Set(diskA) == Set([idB, idC]))
+            #expect(Set(diskB) == Set([idA, idC]))
+            #expect(Set(diskC) == Set([idA, idB]))
+
+            // Verify local unpair on B does not let A resurrect C.
+            let peerCOnB = try #require(modelB.peers.first(where: { $0.deviceID == idC }))
+            await modelB.forget(peerCOnB)
+            #expect(!modelB.peers.contains(where: { $0.deviceID == idC }))
+            #expect(modelB.pool.session(for: idC) == nil)
+            modelA.broadcastNetworkMembership()
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(!modelB.peers.contains(where: { $0.deviceID == idC }))
+            #expect(modelB.pool.session(for: idA)?.mainActive == true)
+        } catch {
+            await modelA.close()
+            await modelB.close()
+            await modelC.close()
+            throw error
+        }
+
+        await modelA.close()
+        await modelB.close()
+        await modelC.close()
+    }
+
+    @Test func offlineBAutoPairsAndConnectsWithCWhenBReconnectsToA() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelA = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
+        let modelB = DevicesModel(directory: root.appendingPathComponent("B"), ephemeral: true)
+        let modelC = DevicesModel(directory: root.appendingPathComponent("C"), ephemeral: true)
+        modelA.mainTransport = .automatic
+        modelB.mainTransport = .automatic
+        modelC.mainTransport = .automatic
+
+        await modelA.start()
+        await modelB.start()
+        await modelC.start()
+
+        do {
+            let idA = try #require(modelA.identity?.deviceID)
+            let idB = try #require(modelB.identity?.deviceID)
+            let idC = try #require(modelC.identity?.deviceID)
+
+            // Pair A <-> B, then disconnect A <-> B to simulate B going offline.
+            try await pairAndConnect(initiator: modelA, acceptor: modelB)
+            modelA.pool.session(for: idB)?.disconnect()
+            modelB.pool.session(for: idA)?.disconnect()
+            try await waitUntil {
+                modelA.pool.session(for: idB)?.mainActive == false
+                    && modelB.pool.session(for: idA)?.mainActive == false
+            }
+
+            // While B is offline, A pairs with C -> C immediately learns B.
+            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+            try await waitUntil {
+                modelC.peers.contains(where: { $0.deviceID == idB && $0.introducedBy == idA })
+            }
+            #expect(!modelB.peers.contains(where: { $0.deviceID == idC }))
+
+            // B comes back online and reconnects to A -> B learns C and directly connects to C.
+            let peerAOnB = try #require(modelB.peers.first(where: { $0.deviceID == idA }))
+            let peerBOnA = try #require(modelA.peers.first(where: { $0.deviceID == idB }))
+            await modelB.openSession(peerAOnB, accepting: true, bindHost: .ipv4(.loopback), endpoint: nil, mode: .automatic)
+            let listenPort = try #require(modelB.pool.session(for: idA)?.port)
+            let endpointPort = try #require(NWEndpoint.Port(rawValue: listenPort))
+            await modelA.openSession(
+                peerBOnA,
+                accepting: false,
+                bindHost: nil,
+                endpoint: .hostPort(host: .ipv4(.loopback), port: endpointPort),
+                mode: .automatic
+            )
+
+            try await waitUntil(timeout: .seconds(15)) {
+                modelB.peers.contains(where: { $0.deviceID == idC && $0.introducedBy == idA })
+                    && modelB.pool.session(for: idC)?.mainActive == true
+                    && modelC.pool.session(for: idB)?.mainActive == true
+            }
+        } catch {
+            await modelA.close()
+            await modelB.close()
+            await modelC.close()
+            throw error
+        }
+
+        await modelA.close()
+        await modelB.close()
+        await modelC.close()
+    }
+
+    @Test func leavingNetworkCompletelyAndRejoiningReAdmitsOtherMeshPeers() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelA = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
+        let modelB = DevicesModel(directory: root.appendingPathComponent("B"), ephemeral: true)
+        let modelC = DevicesModel(directory: root.appendingPathComponent("C"), ephemeral: true)
+        modelA.mainTransport = .automatic
+        modelB.mainTransport = .automatic
+        modelC.mainTransport = .automatic
+
+        await modelA.start()
+        await modelB.start()
+        await modelC.start()
+
+        do {
+            let idA = try #require(modelA.identity?.deviceID)
+            let idB = try #require(modelB.identity?.deviceID)
+            let idC = try #require(modelC.identity?.deviceID)
+
+            try await pairAndConnect(initiator: modelA, acceptor: modelB)
+            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+            try await waitUntil(timeout: .seconds(15)) {
+                modelB.pool.session(for: idC)?.mainActive == true
+                    && modelC.pool.session(for: idB)?.mainActive == true
+            }
+
+            // C leaves the entire network; A clears its stale C entry so C can rejoin A.
+            await modelC.forgetAll()
+            #expect(modelC.peers.isEmpty)
+            let staleC = try #require(modelA.peers.first(where: { $0.deviceID == idC }))
+            await modelA.forget(staleC)
+
+            // Re-pair A <-> C; C's tombstones were cleared on leave, so C automatically re-pairs with B.
+            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+            try await waitUntil(timeout: .seconds(15)) {
+                modelC.peers.contains(where: { $0.deviceID == idB && $0.introducedBy == idA })
+                    && modelB.pool.session(for: idC)?.mainActive == true
+                    && modelC.pool.session(for: idB)?.mainActive == true
+            }
+        } catch {
+            await modelA.close()
+            await modelB.close()
+            await modelC.close()
+            throw error
+        }
+
+        await modelA.close()
+        await modelB.close()
+        await modelC.close()
+    }
+
+    @Test func mergingTwoTwoNodeNetworksConvergesIntoFullFourNodeMesh() async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let modelA = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
+        let modelB = DevicesModel(directory: root.appendingPathComponent("B"), ephemeral: true)
+        let modelC = DevicesModel(directory: root.appendingPathComponent("C"), ephemeral: true)
+        let modelD = DevicesModel(directory: root.appendingPathComponent("D"), ephemeral: true)
+        for model in [modelA, modelB, modelC, modelD] {
+            model.mainTransport = .automatic
+            await model.start()
+        }
+
+        do {
+            let idA = try #require(modelA.identity?.deviceID)
+            let idB = try #require(modelB.identity?.deviceID)
+            let idC = try #require(modelC.identity?.deviceID)
+            let idD = try #require(modelD.identity?.deviceID)
+
+            // Network 1: A <-> B; Network 2: C <-> D
+            try await pairAndConnect(initiator: modelA, acceptor: modelB)
+            try await pairAndConnect(initiator: modelC, acceptor: modelD)
+
+            // Bridge the two networks by pairing A <-> C only.
+            try await pairAndConnect(initiator: modelA, acceptor: modelC)
+
+            // All 4 nodes must automatically learn and connect to every other node (6 links total).
+            try await waitUntil(timeout: .seconds(20)) {
+                Set(modelA.peers.map(\.deviceID)) == Set([idB, idC, idD])
+                    && Set(modelB.peers.map(\.deviceID)) == Set([idA, idC, idD])
+                    && Set(modelC.peers.map(\.deviceID)) == Set([idA, idB, idD])
+                    && Set(modelD.peers.map(\.deviceID)) == Set([idA, idB, idC])
+                    && modelA.pool.session(for: idD)?.mainActive == true
+                    && modelB.pool.session(for: idC)?.mainActive == true
+                    && modelB.pool.session(for: idD)?.mainActive == true
+                    && modelD.pool.session(for: idA)?.mainActive == true
+                    && modelD.pool.session(for: idB)?.mainActive == true
+                    && modelC.pool.session(for: idB)?.mainActive == true
+            }
+        } catch {
+            for model in [modelA, modelB, modelC, modelD] { await model.close() }
+            throw error
+        }
+
+        for model in [modelA, modelB, modelC, modelD] { await model.close() }
+    }
+}

@@ -181,6 +181,9 @@ public final class NativePairingNode {
     public func approveLocally(contextID: Data) { submit(.approve(contextID)) }
     public func cancelLocally() { submit(.cancel) }
     public func trustedPeers() async -> [TrustedPeer] { await session.trustedPeers() }
+    public func admitNetworkMembers(_ records: [TrustedPeer]) async throws -> (all: [TrustedPeer], added: [TrustedPeer]) {
+        try await session.admitNetworkMembers(records)
+    }
 
     /// Resource stop is not unpair. The actor's final authoritative snapshot is
     /// published after any in-progress durable commit, avoiding a false UI claim

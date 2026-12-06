@@ -1,0 +1,162 @@
+<script setup lang="ts">
+import { asset } from '../../modules/asset'
+import { REPOSITORY_URL } from '../../config/distribution'
+
+const groups = [
+  {
+    title: '产品',
+    links: [
+      { label: '上手试', href: '#lab' },
+      { label: '隐私', href: '#privacy' },
+      { label: '对比', href: '#compare' },
+      { label: '下载', href: '#download' },
+    ],
+  },
+  {
+    title: '资源',
+    links: [
+      { label: '全部版本', href: `${REPOSITORY_URL}/releases` },
+      { label: '更新记录', href: `${REPOSITORY_URL}/blob/main/CHANGELOG.md` },
+      { label: '第三方声明', href: `${REPOSITORY_URL}/blob/main/THIRD_PARTY_NOTICES.md` },
+      { label: '许可说明', href: `${REPOSITORY_URL}/blob/main/LICENSE` },
+    ],
+  },
+  {
+    title: '社区',
+    links: [
+      { label: 'GitHub', href: REPOSITORY_URL },
+      { label: '反馈问题', href: `${REPOSITORY_URL}/issues/new` },
+      { label: '已报告的问题', href: `${REPOSITORY_URL}/issues` },
+      { label: '安全说明', href: `${REPOSITORY_URL}/blob/main/SECURITY.md` },
+    ],
+  },
+]
+</script>
+
+<template>
+  <footer class="footer">
+    <div class="page">
+      <div class="footer__grid">
+        <div class="footer__brand">
+          <a href="#top" aria-label="回到顶部">
+            <img :src="asset('assets/icon.png')" alt="" width="28" height="28" />
+            <span>DeskFuse</span>
+          </a>
+          <p>一套键鼠，连接每台电脑。</p>
+        </div>
+        <nav v-for="group in groups" :key="group.title" class="footer__group" :aria-label="group.title">
+          <h2>{{ group.title }}</h2>
+          <a
+            v-for="link in group.links"
+            :key="link.label"
+            :href="link.href"
+            :target="link.href.startsWith('#') ? undefined : '_blank'"
+            :rel="link.href.startsWith('#') ? undefined : 'noopener'"
+          >{{ link.label }}</a>
+        </nav>
+      </div>
+      <p class="footer__word" aria-hidden="true">DeskFuse</p>
+      <div class="footer__bottom">
+        <span>© 2026 DeskFuse</span>
+        <span>本地直连 · 不经过云端</span>
+        <span>源代码与许可见 <a class="link" :href="`${REPOSITORY_URL}/blob/main/LICENSE`" target="_blank" rel="noopener">LICENSE</a></span>
+      </div>
+    </div>
+  </footer>
+</template>
+
+<style scoped>
+.footer {
+  position: relative;
+  z-index: 1;
+  padding: 72px 0 28px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.footer__grid {
+  display: grid;
+  grid-template-columns: 1.4fr repeat(3, 1fr);
+  gap: 32px;
+}
+
+.footer__brand a {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.footer__brand img {
+  border-radius: 7px;
+}
+
+.footer__brand p {
+  margin-top: 12px;
+  color: var(--text-3);
+  font-size: 0.875rem;
+}
+
+.footer__group {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+
+.footer__group h2 {
+  margin-bottom: 6px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-weight: 400;
+  letter-spacing: 0.08em;
+}
+
+.footer__group a {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 32px;
+  color: var(--text-2);
+  font-size: 0.875rem;
+  text-decoration: none;
+  transition: color 0.18s var(--ease);
+}
+
+.footer__group a:hover {
+  color: var(--signal);
+}
+
+.footer__word {
+  margin: 48px 0 12px;
+  color: transparent;
+  font-size: clamp(4rem, 17vw, 15rem);
+  font-weight: 700;
+  letter-spacing: -0.05em;
+  line-height: 0.85;
+  -webkit-text-stroke: 1px rgb(255 255 255 / 10%);
+  user-select: none;
+}
+
+.footer__bottom {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+  color: var(--text-3);
+  font-size: 0.75rem;
+}
+
+@media (max-width: 760px) {
+  .footer__grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .footer__brand {
+    grid-column: 1 / -1;
+  }
+}
+</style>

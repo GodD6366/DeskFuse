@@ -1,6 +1,0 @@
-interop/run-native-input-poc.sh: OK
-native/macos/DeskFuseCore/Input/InputReceiver.swift: OK
-native/macos/DeskFuseCore/Input/InputTypes.swift: OK
-native/macos/Package.swift: OK
-native/macos/Tests/DeskFuseCoreTests/InputReceiverTests.swift: OK
-native/macos/Tests/InputPoC/main.swift: OK

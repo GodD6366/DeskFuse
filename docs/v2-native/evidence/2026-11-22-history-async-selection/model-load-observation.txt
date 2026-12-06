@@ -1,6 +1,0 @@
-Selected system log observations during investigation; correlation only, not a proved root cause.
-2026-11-22 05:38:10.654 Df DeskFuseOCRWorker[35334:49d9ffb] [com.apple.TextRecognition:General] results(for:roi:options:withProgressHandler:): image={w:1000,h:200} roi={x:0.000000,y:0.000000,w:1.000000,h:1.000000} options=<private>
-2026-11-22 05:38:12.001 Df DeskFuseOCRWorker[35334:49da002] (ANEServices) ANEServicesProgramMemoryMapRequest: pANEServicesDevice->ANE_ProgramMemoryMapRequest success
-2026-11-22 05:38:26.086 Df DeskFuseOCRWorker[35334:49d9fff] (ANEServices) ANEServicesProgramMemoryMapRequest: pANEServicesDevice->ANE_ProgramMemoryMapRequest success
-2026-11-22 05:38:40.097 Df DeskFuseOCRWorker[35334:49da032] (ANEServices) ANEServicesProgramMemoryMapRequest: pANEServicesDevice->ANE_ProgramMemoryMapRequest success
-2026-11-22 05:38:40.242 Df DeskFuseOCRWorker[35334:49dae1a] [com.apple.LanguageModeling:CompositeLanguageModel] Creating CompositeLanguageModel (<private>) for locale(s) (<private>):

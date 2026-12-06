@@ -2,9 +2,9 @@
 
 DeskFuse has its own application identity, protocol and data directory. First launch offers an optional clipboard history import, followed by a separate option to trash the previous app while preserving its data. Previous protocols are not supported. The target release repository is `GodD6366/deskfuse-release`. Until the first public release, the download and Homebrew instructions below are release preparation, not available installers.
 
-[中文](README.md) · [Contributing](CONTRIBUTING.md) · [Releasing](docs/RELEASING.md) · [Native Architecture](docs/v2-native/README.md)
+[中文](README.md) · [Contributing](CONTRIBUTING.md) · [Design](DESIGN.md) · [Releasing](docs/RELEASING.md) · [Native Architecture](docs/v2-native/README.md)
 
-A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse between trusted devices. The native interface contracts are the [history window](DeskFuseApp/DESIGN.md) and [devices window](DeskFuseApp/DEVICES_DESIGN.md).
+A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboards, transfer files, stage and drag out files, and optionally share one keyboard and mouse or view remote screens between trusted devices. The native interface and interaction contract lives in [DESIGN.md](DESIGN.md).
 
 > **Repository state**: `main` is the rewritten macOS native implementation (v2, macOS 14+), shipping signed and notarized dual-architecture builds from `0.9.0`. The v1 Rust/Go/Windows sources and legacy release entry points are archived on the `v1-mygo` branch. Start from the [native development guide](docs/v2-native/MACOS_DEV_GUIDE.md).
 
@@ -22,7 +22,7 @@ A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboa
 - A health indicator in the sidebar footer summarizes anything that needs attention, and errors stay until handled or dismissed.
 - Workflows are an advanced feature, off by default and enabled from Settings → Advanced.
 
-Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [development plan](docs/v2-native/DEVELOPMENT_PLAN.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
+Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [domain glossary](docs/v2-native/GLOSSARY.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
 
 ## Compared with macOS Continuity and Deskflow
 
@@ -100,20 +100,21 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 ## Layout
 
 ```text
-Package.swift      SwiftPM manifest: app, workers, helpers and PoC executables
-DeskFuseCore/      Protocol, identity, pairing, transports (TCP/QUIC), input, storage, migration
-DeskFuseAppSupport/ History, clipboard, audio, updates, Finder paste and app services
-DeskFuseApp/       SwiftUI/AppKit menu bar item and windows
-DeskFuseOCR*/      On-demand local text recognition worker
-DeskFuse*Helper/   HID recovery and update helpers
+Package.swift       SwiftPM manifest: app, CLI, workers and helpers
+DeskFuseCore/       Protocol, identity, pairing, transports (TCP/QUIC), input, storage, migration
+DeskFuseAppSupport/ History, clipboard, audio, updates, remote control, Finder paste and app services
+DeskFuseApp/        SwiftUI/AppKit menu bar item, windows and DesignSystem
+DeskFuseCLI/        Local `deskfuse` CLI entry point
+DeskFuseOCR*/       On-demand local text recognition worker
+DeskFuse*Helper/    HID recovery and update helpers
 COpus/ CSQLite/ CAudioRing/  Pinned C dependencies (libopus sources live in third-party/opus)
-Tests/             Swift Testing regressions and PoC executables
-resources/         Source SVG, bundle metadata, icons, mouse and microphone assets
-scripts/           Development, checks, asset generation and release tools
-docs/v2-native/    Native architecture, protocol draft, batch notes and acceptance records
-design/            Interface explorations and behavior conventions
-web/ Casks/        Product site (with the update mirror) and the public Homebrew cask
-.github/           CI, Pages, release workflows and dependency updates
+Tests/              Swift Testing regressions and audio/web tests
+DESIGN.md           Native UI design system and interaction contract
+resources/          Source SVG, bundle metadata, icons, mouse and microphone assets
+scripts/            Development, checks, asset generation and release tools
+docs/v2-native/     Native architecture ADRs, protocol draft, glossary and macOS dev guide
+web/ Casks/         Product site (with the update mirror) and the public Homebrew cask
+.github/            CI, Pages, release workflows and dependency updates
 ```
 
 `target/`, `dist/`, `artifacts/`, `.build/` and historical designs are not part of the public source.

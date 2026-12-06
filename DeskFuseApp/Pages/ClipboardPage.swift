@@ -649,7 +649,7 @@ struct ClipboardPageView: View {
                     Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
                 }
             }
-            Button("新建列表…") { listEditor = .create }
+            Button("新建列表…") { listEditor = .createAdding(entry) }
         }
         Button("编辑标题…") { titleEditor = TitleEditor(entry: entry) }
         if canSystemQuickLook(entry) {
@@ -1054,7 +1054,7 @@ struct ClipboardPageView: View {
                         Button(list.name) { Task { await model.addHistory(entry.id, to: list.id) } }
                     }
                 }
-                Button("新建列表…") { listEditor = .create }
+                Button("新建列表…") { listEditor = .createAdding(entry) }
             }
             if let list = model.currentList {
                 Button("从“\(list.name)”移除") { Task { await model.removeHistory(entry.id, from: list.id) } }
@@ -1208,11 +1208,13 @@ struct ClipboardPageView: View {
 
     enum ListEditor: Identifiable {
         case create
+        case createAdding(HistoryEntry)
         case rename(HistoryList)
 
         var id: String {
             switch self {
             case .create: "create"
+            case let .createAdding(entry): "create-adding-\(entry.id)"
             case let .rename(list): "rename-\(list.id)"
             }
         }
@@ -1277,6 +1279,10 @@ private struct ListEditorSheet: View {
             switch editor {
             case .create:
                 if let created = await model.createList(named: value) { await model.selectList(created.id) }
+            case let .createAdding(entry):
+                if let created = await model.createList(named: value) {
+                    _ = await model.addHistory(entry.id, to: created.id)
+                }
             case let .rename(list):
                 _ = await model.renameList(list.id, to: value)
             }
