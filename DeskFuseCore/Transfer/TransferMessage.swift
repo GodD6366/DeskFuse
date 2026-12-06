@@ -92,7 +92,7 @@ public enum TransferBulkMessage: Equatable, Sendable {
             message = data[8] == 3 ? .done(requestID: data.transferUUID(9)) : data[8] == 4 ? .cancel(requestID: data.transferUUID(9)) : .unavailable(requestID: data.transferUUID(9))
         default: throw TransferError.invalidChunk
         }
-        _ = try message.encoded(); return message
+        return message
     }
 }
 private extension UUID { var transferBytes: Data { var raw = uuid; return withUnsafeBytes(of: &raw) { Data($0) } } }

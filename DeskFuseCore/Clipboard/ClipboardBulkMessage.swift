@@ -51,7 +51,6 @@ public enum ClipboardBulkMessage: Equatable, Sendable {
             message = .unavailable(requestID: bytes.blobUUID(9), status: status)
         default: throw ClipboardWireError.malformed
         }
-        _ = try message.encoded() // Apply the same bounds to locally built and decoded values.
         return message
     }
 }

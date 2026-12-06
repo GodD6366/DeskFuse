@@ -67,11 +67,61 @@ public struct PeerTrustStore {
         var excludedPeers: [ExcludedPeer]?
     }
 
+    private struct FileStamp: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private final class FileCache: @unchecked Sendable {
+        static let shared = FileCache()
+        private let lock = NSLock()
+        private var entries: [String: (stamp: FileStamp, peers: [DeviceID: TrustedPeer], excluded: [DeviceID: ExcludedPeer])] = [:]
+
+        static func stamp(forPath path: String) -> FileStamp? {
+            var st = stat()
+            guard stat(path, &st) == 0 else { return nil }
+            return FileStamp(
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+        }
+
+        func lookup(path: String, stamp: FileStamp) -> (peers: [DeviceID: TrustedPeer], excluded: [DeviceID: ExcludedPeer])? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[path], entry.stamp == stamp else { return nil }
+            return (entry.peers, entry.excluded)
+        }
+
+        func store(path: String, stamp: FileStamp, peers: [DeviceID: TrustedPeer], excluded: [DeviceID: ExcludedPeer]) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count > 64 { entries.removeAll() }
+            entries[path] = (stamp, peers, excluded)
+        }
+
+        func invalidate(path: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeValue(forKey: path)
+        }
+    }
+
     public init(directory: URL) throws {
         fileURL = directory.appendingPathComponent("trusted-peers.json")
-        if FileManager.default.fileExists(atPath: fileURL.path) {
-            let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-            guard ((attributes[.size] as? NSNumber)?.intValue ?? Int.max) <= 256 * 1024 else {
+        if let stamp = FileCache.stamp(forPath: fileURL.path) {
+            if let cached = FileCache.shared.lookup(path: fileURL.path, stamp: stamp) {
+                peers = cached.peers
+                excludedPeers = cached.excluded
+                return
+            }
+            guard stamp.size <= 256 * 1024 else {
                 throw PairingError.invalidTrustStore
             }
             let snapshot = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: fileURL))
@@ -92,7 +142,9 @@ public struct PeerTrustStore {
             }
             peers = loaded
             excludedPeers = loadedExcluded
+            FileCache.shared.store(path: fileURL.path, stamp: stamp, peers: loaded, excluded: loadedExcluded)
         } else {
+            FileCache.shared.invalidate(path: fileURL.path)
             peers = [:]
             excludedPeers = [:]
         }
@@ -222,5 +274,10 @@ public struct PeerTrustStore {
         guard directoryFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { Darwin.close(directoryFD) }
         guard fsync(directoryFD) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if let stamp = FileCache.stamp(forPath: fileURL.path) {
+            FileCache.shared.store(path: fileURL.path, stamp: stamp, peers: next, excluded: excluded)
+        } else {
+            FileCache.shared.invalidate(path: fileURL.path)
+        }
     }
 }
