@@ -218,7 +218,7 @@ jobs:
           name: release-windows-core
           path: native/windows/build/windows-x64
       - name: Build the unsigned installer
-        shell: pwsh
+        shell: powershell
         run: |
           ./native/windows/scripts/package-windows.ps1 `
             -ProjectRoot $env:GITHUB_WORKSPACE `
