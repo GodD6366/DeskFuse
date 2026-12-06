@@ -220,6 +220,7 @@ jobs:
       - name: Build the unsigned installer
         shell: powershell
         run: |
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
           ./native/windows/scripts/package-windows.ps1 `
             -ProjectRoot $env:GITHUB_WORKSPACE `
             -ReleaseMetadata (Join-Path $env:GITHUB_WORKSPACE 'release.json') `
