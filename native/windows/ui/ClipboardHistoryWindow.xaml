@@ -1,72 +1,273 @@
 <Window
     x:Class="DeskFuse.Windows.ClipboardHistoryWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:DeskFuse.Windows">
-    <Grid x:Name="Root" Padding="16,12,16,12" RowSpacing="8"
-          Background="{ThemeResource DFStageBackgroundBrush}">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
-        </Grid.RowDefinitions>
-        <Grid ColumnSpacing="8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="120" />
-            </Grid.ColumnDefinitions>
-            <TextBox x:Name="Search" PlaceholderText="搜索剪贴板" AutomationProperties.Name="搜索剪贴板"
-                     Style="{StaticResource DFSearchTextBox}" />
-            <ComboBox x:Name="Filters" Grid.Column="1" HorizontalAlignment="Stretch"
-                      AutomationProperties.Name="筛选剪贴板" />
-        </Grid>
-        <Grid Grid.Row="1">
-            <ListView x:Name="HistoryList" SelectionMode="Single" IsItemClickEnabled="True" IsTabStop="True"
-                      AutomationProperties.Name="剪贴板历史">
-                <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="local:ClipboardItem">
-                        <StackPanel Padding="4,5" Spacing="3">
-                            <TextBlock Text="{x:Bind Title}" FontSize="14" MaxLines="2"
-                                       TextTrimming="CharacterEllipsis" TextWrapping="Wrap"
-                                       Foreground="{ThemeResource DFPrimaryTextBrush}" />
-                            <TextBlock Text="{x:Bind FormatLabel}" FontSize="11"
-                                       Foreground="{ThemeResource DFSecondaryTextBrush}" />
-                        </StackPanel>
-                    </DataTemplate>
-                </ListView.ItemTemplate>
-            </ListView>
-            <TextBlock x:Name="EmptyText" HorizontalAlignment="Center" VerticalAlignment="Center"
-                       Foreground="{ThemeResource DFSecondaryTextBrush}" />
-            <Border x:Name="Preview" Visibility="Collapsed" Background="{ThemeResource DFCardBackgroundBrush}"
-                    BorderBrush="{ThemeResource DFBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="12">
-                <Grid RowSpacing="8">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto" />
-                        <RowDefinition Height="*" />
-                    </Grid.RowDefinitions>
-                    <Grid ColumnSpacing="8">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid x:Name="Root" Background="{ThemeResource DFGlassSurfaceScrimBrush}">
+        <!-- Non-visual focus sink so opening the panel lets Space/Arrows/Enter work immediately without focusing Search -->
+        <Button x:Name="FocusSink"
+                Width="1"
+                Height="1"
+                Opacity="0"
+                Padding="0"
+                BorderThickness="0"
+                Background="Transparent"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                IsTabStop="True"
+                AutomationProperties.Name="剪贴板悬浮窗键盘焦点" />
+
+        <!-- Mode A: Vertical 440pt Panel (matches macOS columnLayout) -->
+        <Grid x:Name="ColumnHost">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+
+            <!-- Column Header: Filter Tabs + Tool Cluster on Row 0, Pill Search Bar on Row 1 -->
+            <StackPanel Grid.Row="0" Padding="14,14,14,10" Spacing="9">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="ColumnFilterTrack"
+                            Grid.Column="0"
+                            CornerRadius="16"
+                            Padding="3"
+                            BorderThickness="1"
+                            HorizontalAlignment="Left"
+                            VerticalAlignment="Center">
+                        <ScrollViewer x:Name="ColumnFilterScroll"
+                                      HorizontalScrollMode="Auto"
+                                      HorizontalScrollBarVisibility="Hidden"
+                                      VerticalScrollMode="Disabled"
+                                      VerticalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="ColumnFilterTabs" Orientation="Horizontal" Spacing="2" />
+                        </ScrollViewer>
+                    </Border>
+
+                    <Border x:Name="ColumnToolTrack"
+                            Grid.Column="1"
+                            CornerRadius="16"
+                            Padding="3"
+                            BorderThickness="1"
+                            VerticalAlignment="Center">
+                        <StackPanel x:Name="ColumnToolCluster" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" />
+                    </Border>
+                </Grid>
+
+                <!-- Vertical Pill Search Field -->
+                <Border x:Name="ColumnSearchBorder"
+                        Height="34"
+                        CornerRadius="17"
+                        BorderThickness="1"
+                        Padding="12,0,8,0">
+                    <Grid ColumnSpacing="7">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock x:Name="PreviewMetadata" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                                   Foreground="{ThemeResource DFSecondaryTextBrush}" />
-                        <Button x:Name="ClosePreviewButton" Grid.Column="1" AutomationProperties.Name="关闭预览"
-                                Style="{StaticResource DFSecondaryButton}" Content="✕" />
+                        <Border x:Name="ColumnSearchIconHost" Grid.Column="0" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        <TextBox x:Name="ColumnSearchBox"
+                                 Grid.Column="1"
+                                 Style="{StaticResource DFBorderlessSearchBox}"
+                                 PlaceholderText="搜索最近剪贴板…"
+                                 AutomationProperties.Name="搜索最近剪贴板"
+                                 VerticalAlignment="Center" />
+                        <Grid Grid.Column="2" VerticalAlignment="Center">
+                            <Border x:Name="ColumnSearchKeycap"
+                                    CornerRadius="6"
+                                    Padding="6,2,6,2"
+                                    Opacity="0.72"
+                                    IsHitTestVisible="False">
+                                <TextBlock x:Name="ColumnSearchKeycapText"
+                                           Text="Ctrl F"
+                                           FontSize="10"
+                                           FontWeight="SemiBold" />
+                            </Border>
+                            <Button x:Name="ColumnSearchClearBtn"
+                                    Style="{StaticResource DFGlassCapsuleButton}"
+                                    Width="24"
+                                    Height="24"
+                                    CornerRadius="12"
+                                    Visibility="Collapsed"
+                                    AutomationProperties.Name="清除搜索" />
+                        </Grid>
                     </Grid>
-                    <Image x:Name="PreviewImage" Grid.Row="1" Stretch="Uniform" Visibility="Collapsed"
-                           AutomationProperties.Name="剪贴板图片预览" />
-                    <ScrollViewer x:Name="PreviewScroll" Grid.Row="1" Visibility="Collapsed">
-                        <TextBlock x:Name="PreviewText" TextWrapping="Wrap" IsTextSelectionEnabled="True"
-                                   Foreground="{ThemeResource DFPrimaryTextBrush}" />
-                    </ScrollViewer>
-                </Grid>
-            </Border>
+                </Border>
+            </StackPanel>
+
+            <!-- Column Body: List / 2-Column Masonry / Empty State -->
+            <Grid Grid.Row="1">
+                <ScrollViewer x:Name="ColumnScroll"
+                              VerticalScrollBarVisibility="Auto"
+                              HorizontalScrollBarVisibility="Disabled"
+                              HorizontalScrollMode="Disabled"
+                              Padding="14,2,14,8">
+                    <Grid x:Name="ColumnCardsHost" />
+                </ScrollViewer>
+                <Grid x:Name="ColumnEmptyHost" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="24" />
+            </Grid>
+
+            <!-- Column Footer: Stat Pills on Left + Solid Primary Paste Capsule on Right -->
+            <Grid Grid.Row="2" Padding="14,8,14,14" ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="ColumnFooterLeft"
+                            Grid.Column="0"
+                            Orientation="Horizontal"
+                            Spacing="8"
+                            VerticalAlignment="Center" />
+                <Button x:Name="ColumnPasteButton"
+                        Grid.Column="1"
+                        Style="{StaticResource DFPrimaryCtaButton}"
+                        Height="30"
+                        MinHeight="30"
+                        CornerRadius="15"
+                        Padding="14,0,14,0"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="粘贴选中内容" />
+            </Grid>
         </Grid>
-        <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
-            <Button x:Name="PreviewButton" Content="预览（空格）" Style="{StaticResource DFSecondaryButton}" />
-            <Button x:Name="CopyButton" Content="复制（Alt+Enter）" Style="{StaticResource DFSecondaryButton}" />
-            <Button x:Name="PasteButton" Content="粘贴（Enter）" Style="{StaticResource DFPrimaryCtaButton}" />
-        </StackPanel>
+
+        <!-- Mode B: Bottom Horizontal Dock (320pt tall, matches macOS dockLayout) -->
+        <Grid x:Name="DockHost" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Dock Top Navigation Bar -->
+            <Grid Grid.Row="0" Padding="14,12,14,8" ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Dock Search Field (232x32) -->
+                <Border x:Name="DockSearchBorder"
+                        Grid.Column="0"
+                        Width="232"
+                        Height="32"
+                        CornerRadius="16"
+                        BorderThickness="1"
+                        Padding="11,0,8,0"
+                        VerticalAlignment="Center">
+                    <Grid ColumnSpacing="7">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="DockSearchIconHost" Grid.Column="0" VerticalAlignment="Center" IsHitTestVisible="False" />
+                        <TextBox x:Name="DockSearchBox"
+                                 Grid.Column="1"
+                                 Style="{StaticResource DFBorderlessSearchBox}"
+                                 PlaceholderText="搜索最近剪贴板…"
+                                 AutomationProperties.Name="搜索最近剪贴板"
+                                 VerticalAlignment="Center" />
+                        <Grid Grid.Column="2" VerticalAlignment="Center">
+                            <Border x:Name="DockSearchKeycap"
+                                    CornerRadius="6"
+                                    Padding="6,2,6,2"
+                                    Opacity="0.72"
+                                    IsHitTestVisible="False">
+                                <TextBlock x:Name="DockSearchKeycapText"
+                                           Text="Ctrl F"
+                                           FontSize="10"
+                                           FontWeight="SemiBold" />
+                            </Border>
+                            <Button x:Name="DockSearchClearBtn"
+                                    Style="{StaticResource DFGlassCapsuleButton}"
+                                    Width="22"
+                                    Height="22"
+                                    CornerRadius="11"
+                                    Visibility="Collapsed"
+                                    AutomationProperties.Name="清除搜索" />
+                        </Grid>
+                    </Grid>
+                </Border>
+
+                <!-- Full-Labeled Filter Tabs -->
+                <Border x:Name="DockFilterTrack"
+                        Grid.Column="1"
+                        CornerRadius="16"
+                        Padding="3"
+                        BorderThickness="1"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center">
+                    <ScrollViewer x:Name="DockFilterScroll"
+                                  HorizontalScrollMode="Auto"
+                                  HorizontalScrollBarVisibility="Hidden"
+                                  VerticalScrollMode="Disabled"
+                                  VerticalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="DockFilterTabs" Orientation="Horizontal" Spacing="2" />
+                    </ScrollViewer>
+                </Border>
+
+                <!-- Connected Peer Stat Pill -->
+                <StackPanel x:Name="DockPeerHost"
+                            Grid.Column="2"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Center" />
+
+                <!-- Dock Tool Cluster (Layout Toggle + More) -->
+                <Border x:Name="DockToolTrack"
+                        Grid.Column="3"
+                        CornerRadius="16"
+                        Padding="3"
+                        BorderThickness="1"
+                        VerticalAlignment="Center">
+                    <StackPanel x:Name="DockToolCluster" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" />
+                </Border>
+
+                <!-- Dock Primary Paste CTA -->
+                <Button x:Name="DockPasteButton"
+                        Grid.Column="4"
+                        Style="{StaticResource DFPrimaryCtaButton}"
+                        Height="30"
+                        MinHeight="30"
+                        CornerRadius="15"
+                        Padding="14,0,14,0"
+                        VerticalAlignment="Center"
+                        AutomationProperties.Name="粘贴选中内容" />
+            </Grid>
+
+            <!-- Dock Horizontal Card Rail -->
+            <Grid Grid.Row="1">
+                <ScrollViewer x:Name="DockRailScroll"
+                              HorizontalScrollMode="Auto"
+                              HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollMode="Disabled"
+                              VerticalScrollBarVisibility="Disabled"
+                              Padding="14,4,14,14">
+                    <StackPanel x:Name="DockCardsRow" Orientation="Horizontal" Spacing="10" VerticalAlignment="Top" />
+                </ScrollViewer>
+                <Grid x:Name="DockEmptyHost" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="20" />
+            </Grid>
+        </Grid>
+
+        <!-- Dock Floating Status Toast -->
+        <Border x:Name="DockStatusToast"
+                Visibility="Collapsed"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Top"
+                Margin="0,50,0,0"
+                CornerRadius="14"
+                Padding="12,5,12,5"
+                BorderThickness="1"
+                IsHitTestVisible="False">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Border x:Name="DockStatusIconHost" VerticalAlignment="Center" />
+                <TextBlock x:Name="DockStatusText" FontSize="11.5" MaxLines="1" VerticalAlignment="Center" />
+            </StackPanel>
+        </Border>
     </Grid>
 </Window>

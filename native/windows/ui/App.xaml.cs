@@ -33,7 +33,8 @@ public partial class App : Application
         var cmdArgs = Environment.GetCommandLineArgs();
         var allowMultiple = cmdArgs.Any(a =>
             a.Equals("--allow-multiple", StringComparison.OrdinalIgnoreCase) ||
-            a.StartsWith("--capture-dir=", StringComparison.OrdinalIgnoreCase));
+            a.StartsWith("--capture-dir=", StringComparison.OrdinalIgnoreCase) ||
+            a.StartsWith("--capture-panel-dir=", StringComparison.OrdinalIgnoreCase));
 
         if (!allowMultiple)
         {

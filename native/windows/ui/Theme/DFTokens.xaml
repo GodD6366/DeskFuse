@@ -54,6 +54,27 @@
       <!-- Secondary Button -->
       <SolidColorBrush x:Key="DFSecondaryBtnBgBrush" Color="#FFFFFF" />
       <SolidColorBrush x:Key="DFSecondaryBtnHoverBrush" Color="#F2F4F8" />
+
+      <!-- Floating Clipboard Glass Panel & Semantic Clip Tints (matches macOS DFTokens.swift) -->
+      <SolidColorBrush x:Key="DFGlassSurfaceScrimBrush" Color="#D6EFF2F7" />
+      <SolidColorBrush x:Key="DFGlassSurfaceOpaqueBrush" Color="#EFF2F7" />
+      <SolidColorBrush x:Key="DFGlassBlockFillBrush" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassSelectedBlockFillBrush" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassBlockSubtleBrush" Color="#E6E9EF" />
+      <SolidColorBrush x:Key="DFGlassBlockBorderBrush" Color="#1A000000" />
+      <SolidColorBrush x:Key="DFGlassBlockHoverBorderBrush" Color="#2C000000" />
+      <SolidColorBrush x:Key="DFGlassPanelTrackBrush" Color="#FFF2F4F8" />
+      <SolidColorBrush x:Key="DFGlassActivePillBrush" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassMicroBadgeBgBrush" Color="#0F000000" />
+      <SolidColorBrush x:Key="DFGlassStatPillBgBrush" Color="#FFF7F8FB" />
+      <SolidColorBrush x:Key="DFClipTintImageBrush" Color="#3A4EC4" />
+      <SolidColorBrush x:Key="DFClipTintImageSoftBrush" Color="#1A3A4EC4" />
+      <SolidColorBrush x:Key="DFClipTintRichBrush" Color="#C06A17" />
+      <SolidColorBrush x:Key="DFClipTintRichSoftBrush" Color="#1AC06A17" />
+      <SolidColorBrush x:Key="DFClipTintLinkBrush" Color="#00897A" />
+      <SolidColorBrush x:Key="DFClipTintLinkSoftBrush" Color="#1A00897A" />
+      <SolidColorBrush x:Key="DFClipTintTextBrush" Color="#3268E6" />
+      <SolidColorBrush x:Key="DFClipTintTextSoftBrush" Color="#1A3268E6" />
     </ResourceDictionary>
 
     <ResourceDictionary x:Key="Dark">
@@ -101,6 +122,27 @@
 
       <SolidColorBrush x:Key="DFSecondaryBtnBgBrush" Color="#2A2D37" />
       <SolidColorBrush x:Key="DFSecondaryBtnHoverBrush" Color="#333744" />
+
+      <!-- Floating Clipboard Glass Panel & Semantic Clip Tints (matches macOS DFTokens.swift) -->
+      <SolidColorBrush x:Key="DFGlassSurfaceScrimBrush" Color="#D6161820" />
+      <SolidColorBrush x:Key="DFGlassSurfaceOpaqueBrush" Color="#181A22" />
+      <SolidColorBrush x:Key="DFGlassBlockFillBrush" Color="#FF272A34" />
+      <SolidColorBrush x:Key="DFGlassSelectedBlockFillBrush" Color="#FF313542" />
+      <SolidColorBrush x:Key="DFGlassBlockSubtleBrush" Color="#1CFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassBlockBorderBrush" Color="#22FFFFFF" />
+      <SolidColorBrush x:Key="DFGlassBlockHoverBorderBrush" Color="#38FFFFFF" />
+      <SolidColorBrush x:Key="DFGlassPanelTrackBrush" Color="#FF21242D" />
+      <SolidColorBrush x:Key="DFGlassActivePillBrush" Color="#FF454754" />
+      <SolidColorBrush x:Key="DFGlassMicroBadgeBgBrush" Color="#1AFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassStatPillBgBrush" Color="#FF242731" />
+      <SolidColorBrush x:Key="DFClipTintImageBrush" Color="#96A8FF" />
+      <SolidColorBrush x:Key="DFClipTintImageSoftBrush" Color="#2E96A8FF" />
+      <SolidColorBrush x:Key="DFClipTintRichBrush" Color="#F5A64B" />
+      <SolidColorBrush x:Key="DFClipTintRichSoftBrush" Color="#2EF5A64B" />
+      <SolidColorBrush x:Key="DFClipTintLinkBrush" Color="#3ED8C8" />
+      <SolidColorBrush x:Key="DFClipTintLinkSoftBrush" Color="#2E3ED8C8" />
+      <SolidColorBrush x:Key="DFClipTintTextBrush" Color="#6FA8FF" />
+      <SolidColorBrush x:Key="DFClipTintTextSoftBrush" Color="#2E6FA8FF" />
     </ResourceDictionary>
 
     <ResourceDictionary x:Key="Default">
@@ -143,6 +185,25 @@
       <SolidColorBrush x:Key="DFPrimaryCtaFgBrush" Color="#FFFFFF" />
       <SolidColorBrush x:Key="DFSecondaryBtnBgBrush" Color="#FFFFFF" />
       <SolidColorBrush x:Key="DFSecondaryBtnHoverBrush" Color="#F2F4F8" />
+      <SolidColorBrush x:Key="DFGlassSurfaceScrimBrush" Color="#D6EFF2F7" />
+      <SolidColorBrush x:Key="DFGlassSurfaceOpaqueBrush" Color="#EFF2F7" />
+      <SolidColorBrush x:Key="DFGlassBlockFillBrush" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassSelectedBlockFillBrush" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassBlockSubtleBrush" Color="#E6E9EF" />
+      <SolidColorBrush x:Key="DFGlassBlockBorderBrush" Color="#1A000000" />
+      <SolidColorBrush x:Key="DFGlassBlockHoverBorderBrush" Color="#2C000000" />
+      <SolidColorBrush x:Key="DFGlassPanelTrackBrush" Color="#FFF2F4F8" />
+      <SolidColorBrush x:Key="DFGlassActivePillBrush" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="DFGlassMicroBadgeBgBrush" Color="#0F000000" />
+      <SolidColorBrush x:Key="DFGlassStatPillBgBrush" Color="#FFF7F8FB" />
+      <SolidColorBrush x:Key="DFClipTintImageBrush" Color="#3A4EC4" />
+      <SolidColorBrush x:Key="DFClipTintImageSoftBrush" Color="#1A3A4EC4" />
+      <SolidColorBrush x:Key="DFClipTintRichBrush" Color="#C06A17" />
+      <SolidColorBrush x:Key="DFClipTintRichSoftBrush" Color="#1AC06A17" />
+      <SolidColorBrush x:Key="DFClipTintLinkBrush" Color="#00897A" />
+      <SolidColorBrush x:Key="DFClipTintLinkSoftBrush" Color="#1A00897A" />
+      <SolidColorBrush x:Key="DFClipTintTextBrush" Color="#3268E6" />
+      <SolidColorBrush x:Key="DFClipTintTextSoftBrush" Color="#1A3268E6" />
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 
@@ -596,6 +657,96 @@
     <Setter Property="MinHeight" Value="34" />
     <Setter Property="FontSize" Value="13" />
     <Setter Property="VerticalContentAlignment" Value="Center" />
+  </Style>
+
+  <!-- Seamless Borderless TextBox for macOS-style Pill Search Bar -->
+  <Style x:Key="DFBorderlessSearchBox" TargetType="TextBox">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{ThemeResource DFPrimaryTextBrush}" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="MinWidth" Value="0" />
+    <Setter Property="MinHeight" Value="20" />
+    <Setter Property="FontSize" Value="13" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="PlaceholderForeground" Value="{ThemeResource DFTertiaryTextBrush}" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Grid Background="Transparent">
+            <ScrollViewer x:Name="ContentElement"
+                          HorizontalScrollMode="{TemplateBinding ScrollViewer.HorizontalScrollMode}"
+                          HorizontalScrollBarVisibility="Hidden"
+                          VerticalScrollMode="Disabled"
+                          VerticalScrollBarVisibility="Hidden"
+                          IsHorizontalRailEnabled="False"
+                          IsVerticalRailEnabled="False"
+                          Margin="{TemplateBinding Padding}"
+                          Padding="0"
+                          VerticalAlignment="Center"
+                          AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock x:Name="PlaceholderTextContentPresenter"
+                       Text="{TemplateBinding PlaceholderText}"
+                       Foreground="{TemplateBinding PlaceholderForeground}"
+                       FontSize="{TemplateBinding FontSize}"
+                       FontFamily="{TemplateBinding FontFamily}"
+                       Margin="{TemplateBinding Padding}"
+                       VerticalAlignment="Center"
+                       IsHitTestVisible="False"
+                       TextTrimming="CharacterEllipsis" />
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <!-- Transparent Capsule Pill Button for Floating Panel Tabs & Tool Cluster -->
+  <Style x:Key="DFGlassCapsuleButton" TargetType="Button">
+    <Setter Property="Background" Value="Transparent" />
+    <Setter Property="Foreground" Value="{ThemeResource DFGlassLegibleTextBrush}" />
+    <Setter Property="BorderBrush" Value="Transparent" />
+    <Setter Property="BorderThickness" Value="0" />
+    <Setter Property="CornerRadius" Value="13" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="MinWidth" Value="0" />
+    <Setter Property="MinHeight" Value="0" />
+    <Setter Property="HorizontalContentAlignment" Value="Center" />
+    <Setter Property="VerticalContentAlignment" Value="Center" />
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="RootBorder"
+                  Background="{TemplateBinding Background}"
+                  BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}"
+                  CornerRadius="{TemplateBinding CornerRadius}"
+                  Padding="{TemplateBinding Padding}">
+            <VisualStateManager.VisualStateGroups>
+              <VisualStateGroup x:Name="CommonStates">
+                <VisualState x:Name="Normal" />
+                <VisualState x:Name="PointerOver">
+                  <VisualState.Setters>
+                    <Setter Target="RootBorder.Opacity" Value="0.88" />
+                  </VisualState.Setters>
+                </VisualState>
+                <VisualState x:Name="Pressed">
+                  <VisualState.Setters>
+                    <Setter Target="RootBorder.Opacity" Value="0.72" />
+                  </VisualState.Setters>
+                </VisualState>
+                <VisualState x:Name="Disabled">
+                  <VisualState.Setters>
+                    <Setter Target="RootBorder.Opacity" Value="0.38" />
+                  </VisualState.Setters>
+                </VisualState>
+              </VisualStateGroup>
+            </VisualStateManager.VisualStateGroups>
+            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+          </Border>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
   </Style>
 
 </ResourceDictionary>
