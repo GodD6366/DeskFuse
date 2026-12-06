@@ -70,6 +70,20 @@ struct RemoteVideoCodecTests {
         let sampleBuffer = try #require(try builder.makeSampleBuffer(from: decoded))
         #expect(CMSampleBufferIsValid(sampleBuffer))
         #expect(CMSampleBufferGetTotalSampleSize(sampleBuffer) == first.avccBytes.count)
+
+        // A delta frame after a sequence gap references a frame the viewer never saw: hold until a key frame.
+        func delta(_ sequence: UInt64) -> RemoteStreamFrame {
+            RemoteStreamFrame(
+                sessionID: sid, codec: .h264, sequence: sequence, presentationNanos: Int64(sequence),
+                isKeyFrame: false, pixelWidth: 640, pixelHeight: 480, logicalWidth: 320, logicalHeight: 240,
+                avccBytes: first.avccBytes
+            )
+        }
+        #expect(try builder.makeSampleBuffer(from: delta(first.sequence + 1)) != nil)
+        #expect(try builder.makeSampleBuffer(from: delta(first.sequence + 3)) == nil)
+        #expect(try builder.makeSampleBuffer(from: delta(first.sequence + 4)) == nil)
+        #expect(try builder.makeSampleBuffer(from: first) != nil)
+        #expect(try builder.makeSampleBuffer(from: delta(first.sequence + 1)) != nil)
     }
 
     @Test func titlebarSamplerDetectsDarkAndLightChrome() throws {
