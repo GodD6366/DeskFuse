@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 
+#include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
 #include "app/file_transfer.hpp"
 #include "app/screen_layout.hpp"
@@ -1231,6 +1232,215 @@ static void testClipboardHistoryCreateListWithItem() {
     fs::remove_all(dir);
 }
 
+static void testCfHtmlStripAndWrapRoundTrip() {
+    const std::string fragment =
+        R"(<code class="font-mono">bash -n scripts/build.sh</code>)";
+
+    // 1. Standard Chrome/Electron CF_HTML 0.9 with CRLF and trailing NUL padding.
+    std::string standard =
+        "Version:0.9\r\n"
+        "StartHTML:0000000105\r\n"
+        "EndHTML:0000000235\r\n"
+        "StartFragment:0000000141\r\n"
+        "EndFragment:0000000199\r\n"
+        "<html>\r\n<body>\r\n<!--StartFragment-->" +
+        fragment + "<!--EndFragment-->\r\n</body>\r\n</html>";
+    std::string withNuls = standard;
+    withNuls.push_back('\0');
+    withNuls.push_back('\0');
+    CHECK(stripCfHtmlHeader(withNuls) == fragment);
+
+    // 2. wrapCfHtml <-> stripCfHtmlHeader exact lossless round-trip & strict idempotency.
+    std::string current = fragment;
+    const std::string wrappedOnce = wrapCfHtml(fragment);
+    CHECK(wrapCfHtml(wrappedOnce) == wrappedOnce);
+    for (int i = 0; i < 10; ++i) {
+        const std::string wrapped = wrapCfHtml(current);
+        CHECK(wrapped == wrappedOnce);
+        current = stripCfHtmlHeader(wrapped);
+        CHECK(current == fragment);
+    }
+
+    // 3. Third-party off-by-one CF_HTML (GameViewer / UU remote format: 100-byte LF header
+    //    claiming StartHTML:0000000099, StartFragment:0000000131, EndFragment shifted left by 1).
+    auto wrapWithOffByOneBug = [](const std::string& inner) {
+        const std::size_t startHtml = 99;
+        const std::size_t startFrag = 131;
+        const std::size_t endFrag = startFrag + inner.size();
+        const std::size_t endHtml = endFrag + 32;
+        char hdr[256];
+        std::snprintf(hdr, sizeof(hdr),
+                      "Version:1.0\nStartHTML:%010llu\nEndHTML:%010llu\n"
+                      "StartFragment:%010llu\nEndFragment:%010llu\n",
+                      static_cast<unsigned long long>(startHtml),
+                      static_cast<unsigned long long>(endHtml),
+                      static_cast<unsigned long long>(startFrag),
+                      static_cast<unsigned long long>(endFrag));
+        return std::string(hdr) + "<html><body><!--StartFragment-->" + inner +
+               "<!--EndFragment--></body></html>";
+    };
+    current = fragment;
+    for (int i = 0; i < 10; ++i) {
+        const std::string buggy = wrapWithOffByOneBug(current);
+        current = stripCfHtmlHeader(buggy);
+        CHECK(current == fragment);
+    }
+
+    // 4. Nested corrupted CF_HTML (truncated without <!--EndFragment-->) peels completely.
+    const std::string nestedTruncated =
+        "Version:1.0\nStartHTML:0000000099\nEndHTML:0000000462\n"
+        "StartFragment:0000000131\nEndFragment:0000000430\n"
+        "<html><body><!--StartFragment-->Version:0.9\r\n"
+        "StartHTML:0000000105\r\nEndHTML:0000000335\r\n"
+        "StartFragment:0000000141\r\nEndFragment:0000000299\r\n"
+        "<html>\r\n<body>\r\n<!--StartFragment-->" +
+        fragment;
+    CHECK(stripCfHtmlHeader(nestedTruncated) == fragment);
+
+    // 5. Numeric-only CF_HTML with SourceURL and NO <!--StartFragment--> markers.
+    const std::string innerNoMarker = "<p>hello 世界</p>";
+    const std::string bodyPrefix = "<html><body>";
+    const std::string bodySuffix = "</body></html>";
+    const std::size_t hdrLen = 105 + std::string("SourceURL:https://example.com/\r\n").size();
+    char hdrBuf[256];
+    std::snprintf(hdrBuf, sizeof(hdrBuf),
+                  "Version:0.9\r\n"
+                  "StartHTML:%010llu\r\n"
+                  "EndHTML:%010llu\r\n"
+                  "StartFragment:%010llu\r\n"
+                  "EndFragment:%010llu\r\n"
+                  "SourceURL:https://example.com/\r\n",
+                  static_cast<unsigned long long>(hdrLen),
+                  static_cast<unsigned long long>(hdrLen + bodyPrefix.size() + innerNoMarker.size() +
+                                                  bodySuffix.size()),
+                  static_cast<unsigned long long>(hdrLen + bodyPrefix.size()),
+                  static_cast<unsigned long long>(hdrLen + bodyPrefix.size() + innerNoMarker.size()));
+    const std::string hdrPrefix(hdrBuf);
+    CHECK(hdrPrefix.size() == hdrLen);
+    const std::string noMarker = hdrPrefix + bodyPrefix + innerNoMarker + bodySuffix;
+    CHECK(stripCfHtmlHeader(noMarker) == innerNoMarker);
+
+    // 6. Plain HTML and plain text mentioning Version: are left untouched.
+    CHECK(stripCfHtmlHeader("<meta charset='utf-8'><p>ok</p>") ==
+          "<meta charset='utf-8'><p>ok</p>");
+    CHECK(stripCfHtmlHeader("Version:1.0\nnot cf html") == "Version:1.0\nnot cf html");
+
+    // 7. trimTrailingNuls cleans GlobalSize NUL padding on RTF buffers.
+    Bytes rtf{'{', '\\', 'r', 't', 'f', '1', '}', 0, 0, 0};
+    Bytes rtfClean = trimTrailingNuls(rtf);
+    CHECK(rtfClean.size() == 7);
+}
+
+static void testClipboardEchoGuardAndLoopBreaker() {
+    auto makeTextHtml = [](const std::string& text, const std::string& html) {
+        std::map<std::string, Bytes> m;
+        m["public.utf8-plain-text"] = Bytes(text.begin(), text.end());
+        if (!html.empty()) m["public.html"] = Bytes(html.begin(), html.end());
+        return m;
+    };
+
+    ClipboardEchoGuard guard;
+
+    // 1. Own publication marker is always ignored.
+    const auto fp1 = computeClipboardFingerprint(makeTextHtml("hello", "<b>hello</b>"));
+    auto d = guard.evaluateLocalCapture(fp1, /*isOwnPublication=*/true, 1000);
+    CHECK(d.ignore && !d.loopTripped);
+
+    // 2. Genuine local copy is accepted; re-reading exact or CRLF-normalized copy is ignored.
+    d = guard.evaluateLocalCapture(fp1, false, 1000);
+    CHECK(!d.ignore && !d.loopTripped);
+    guard.recordLocalCommitted(fp1, 1000);
+
+    const auto fp1Crlf = computeClipboardFingerprint(makeTextHtml("hello\r\n", "<b>hello\r\n</b>"));
+    const auto fp1Lf = computeClipboardFingerprint(makeTextHtml("hello\n", "<b>hello\n</b>"));
+    CHECK(fp1Crlf.semanticHash == fp1Lf.semanticHash);
+    CHECK(fp1Crlf.rawHash != fp1Lf.rawHash);
+
+    d = guard.evaluateLocalCapture(fp1, false, 1250);
+    CHECK(d.ignore && !d.loopTripped);
+
+    // 3. Re-encoded PNG bounce (different PNG bytes, identical decoded pixel hash) is ignored
+    //    on BOTH incoming remote apply AND local echo.
+    std::map<std::string, Bytes> pngWin;
+    pngWin["public.png"] = Bytes{0x89, 'P', 'N', 'G', 1, 2, 3, 4};
+    std::map<std::string, Bytes> pngMacReencoded;
+    pngMacReencoded["public.png"] = Bytes{0x89, 'P', 'N', 'G', 9, 8, 7, 6, 5};
+    const Bytes sharedPixels(32, 0x42);
+
+    const auto fpPngWin = computeClipboardFingerprint(pngWin, sharedPixels);
+    const auto fpPngMac = computeClipboardFingerprint(pngMacReencoded, sharedPixels);
+    CHECK(fpPngWin.rawHash != fpPngMac.rawHash);
+    CHECK(fpPngWin.semanticHash == fpPngMac.semanticHash);
+
+    d = guard.evaluateLocalCapture(fpPngWin, false, 2000);
+    CHECK(!d.ignore);
+    guard.recordLocalCommitted(fpPngWin, 2000);
+    CHECK(guard.shouldIgnoreRemoteApply(fpPngMac));
+
+    // Remote TIFF applied -> Windows read-back PNG with same pixel hash is ignored locally.
+    std::map<std::string, Bytes> tiffMac;
+    tiffMac["public.tiff"] = Bytes{'I', 'I', 42, 0, 1, 2};
+    const Bytes otherPixels(32, 0x77);
+    const auto fpTiffMac = computeClipboardFingerprint(tiffMac, otherPixels);
+    const auto fpPngReadBack = computeClipboardFingerprint(pngWin, otherPixels);
+    CHECK(!guard.shouldIgnoreRemoteApply(fpTiffMac));
+    guard.recordRemoteApplied(fpTiffMac, fpPngReadBack, 3000);
+    d = guard.evaluateLocalCapture(fpPngReadBack, false, 3200);
+    CHECK(d.ignore && !d.loopTripped);
+
+    // 4. Intentional A -> B -> A copy works normally (not blocked by A's earlier history).
+    const auto fpA = computeClipboardFingerprint(makeTextHtml("alpha", ""));
+    const auto fpB = computeClipboardFingerprint(makeTextHtml("beta", ""));
+    d = guard.evaluateLocalCapture(fpA, false, 4000);
+    CHECK(!d.ignore);
+    guard.recordLocalCommitted(fpA, 4000);
+    d = guard.evaluateLocalCapture(fpB, false, 4500);
+    CHECK(!d.ignore);
+    guard.recordLocalCommitted(fpB, 4500);
+    d = guard.evaluateLocalCapture(fpA, false, 5000);
+    CHECK(!d.ignore);
+    guard.recordLocalCommitted(fpA, 5000);
+
+    // 5. Plain-text -> Rich-text upgrade with same plain text is allowed (not falsely blocked).
+    const auto fpARich = computeClipboardFingerprint(makeTextHtml("alpha", "<em>alpha</em>"));
+    d = guard.evaluateLocalCapture(fpARich, false, 5500);
+    CHECK(!d.ignore);
+    guard.recordLocalCommitted(fpARich, 5500);
+
+    // 6. Unknown external tool mutating HTML on every hop while plain text stays identical
+    //    trips the loop circuit breaker on the 4th rapid capture and stays blocked until new copy.
+    ClipboardEchoGuard loopGuard;
+    for (int i = 0; i < 3; ++i) {
+        const auto fpMut = computeClipboardFingerprint(
+            makeTextHtml("bash -n scripts/build.sh",
+                         "<div data-hop=\"" + std::to_string(i) + "\">bash -n scripts/build.sh</div>"));
+        auto dec = loopGuard.evaluateLocalCapture(fpMut, false, 10000 + static_cast<std::uint64_t>(i) * 250);
+        CHECK(!dec.ignore && !dec.loopTripped);
+        loopGuard.recordLocalCommitted(fpMut, 10000 + static_cast<std::uint64_t>(i) * 250);
+    }
+    {
+        const auto fpMut4 = computeClipboardFingerprint(
+            makeTextHtml("bash -n scripts/build.sh",
+                         "<div data-hop=\"3\">bash -n scripts/build.sh</div>"));
+        auto dec4 = loopGuard.evaluateLocalCapture(fpMut4, false, 10750);
+        CHECK(dec4.ignore && dec4.loopTripped);
+    }
+    {
+        const auto fpMut5 = computeClipboardFingerprint(
+            makeTextHtml("bash -n scripts/build.sh",
+                         "<div data-hop=\"4\">bash -n scripts/build.sh</div>"));
+        auto dec5 = loopGuard.evaluateLocalCapture(fpMut5, false, 11000);
+        CHECK(dec5.ignore && !dec5.loopTripped);
+    }
+    // Copying genuinely different plain text immediately clears the circuit breaker.
+    {
+        const auto fpFresh = computeClipboardFingerprint(
+            makeTextHtml("git status", "<code>git status</code>"));
+        auto decFresh = loopGuard.evaluateLocalCapture(fpFresh, false, 11500);
+        CHECK(!decFresh.ignore && !decFresh.loopTripped);
+    }
+}
+
 int main() {
     testSha();
     testBase64();
@@ -1251,6 +1461,8 @@ int main() {
     testNetworkMembershipWireAndControlTag16();
     testPeerTrustStoreMeshAndTombstones();
     testClipboardHistoryCreateListWithItem();
+    testCfHtmlStripAndWrapRoundTrip();
+    testClipboardEchoGuardAndLoopBreaker();
     if (failures == 0) {
         std::printf("dfw tests: all passed\n");
         return 0;

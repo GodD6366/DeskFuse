@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
 #include "app/file_transfer.hpp"
 #include "app/screen_layout.hpp"
@@ -351,12 +352,15 @@ class Engine {
     void sendControllerMotion();
     void sendControllerEnter();
     void clipboardTick(std::uint64_t now);
+    ClipboardFingerprint fingerprintClipboard(const std::map<std::string, Bytes>& formats);
+    bool anyClipboardPeerReady() const;
     void sendLocalClipboard(bool force = false);
+    void sendLocalClipboard(const std::map<std::string, Bytes>& formats, bool force = false);
     void receiveClipboard(const ClipboardMessage& message);
     void startClipboardDownload(IncomingClip& job);
     void applyIncomingClipboard(IncomingClip& job);
     void sendControlOnLink(Link& link, const Bytes& body);
-    void sendMeshClipboardOffer(MeshPeerSession& session,
+    bool sendMeshClipboardOffer(MeshPeerSession& session,
                                 const std::map<std::string, Bytes>& usable,
                                 const ClipboardOffer& baseOffer,
                                 const std::map<Uuid, Bytes>& blobs, bool force);
@@ -495,6 +499,7 @@ class Engine {
     std::uint64_t clipboardSuppressedUntil_ = 0;
     Bytes lastOfferedHash_;
     Bytes lastAppliedHash_;
+    ClipboardEchoGuard echoGuard_;
     std::optional<OutgoingClip> outgoingClip_;
     std::optional<IncomingClip> incomingClip_;
     std::uint64_t clipboardPollAt_ = 0;

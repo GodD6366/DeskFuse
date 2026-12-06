@@ -75,14 +75,29 @@ int main() {
                     readBack->formats.at("public.utf8-plain-text").end()) == marker;
     check(textOk, "clipboard text readback");
 
+    std::map<std::string, Bytes> htmlFormats;
+    const std::string htmlFragment = "<code>bash -n scripts/build.sh</code>";
+    htmlFormats["public.utf8-plain-text"] = Bytes(marker.begin(), marker.end());
+    htmlFormats["public.html"] = Bytes(htmlFragment.begin(), htmlFragment.end());
+    check(platform->writeClipboard(htmlFormats), "clipboard HTML write");
+    Sleep(80);
+    auto htmlBack = platform->readClipboard();
+    const bool htmlOk =
+        htmlBack && htmlBack->isOwnPublication && htmlBack->formats.contains("public.html") &&
+        std::string(htmlBack->formats.at("public.html").begin(),
+                    htmlBack->formats.at("public.html").end()) == htmlFragment;
+    check(htmlOk, "clipboard HTML roundtrip + origin marker");
+
     std::map<std::string, Bytes> image;
     image["public.png"] = Bytes(kPng1x1, kPng1x1 + sizeof(kPng1x1));
     check(platform->writeClipboard(image), "clipboard PNG write");
     Sleep(80);
     auto imageBack = platform->readClipboard();
     check(imageBack && imageBack->formats.contains("public.png") &&
-              !imageBack->formats.at("public.png").empty(),
-          "clipboard PNG/DIB roundtrip");
+              !imageBack->formats.at("public.png").empty() &&
+              platform->imagePixelHash(image["public.png"]) ==
+                  platform->imagePixelHash(imageBack->formats.at("public.png")),
+          "clipboard PNG/DIB roundtrip + pixel hash");
 
     if (previous) {
         platform->writeClipboard(previous->formats);

@@ -57,18 +57,6 @@ bool supportedClipboardType(const std::string& type) {
     return supported.contains(type);
 }
 
-Bytes hashClipboardFormats(const std::map<std::string, Bytes>& formats) {
-    Bytes canonical;
-    for (const auto& [type, bytes] : formats) {
-        storeLE32(canonical, static_cast<std::uint32_t>(type.size()));
-        append(canonical, type);
-        storeLE32(canonical, static_cast<std::uint32_t>(bytes.size()));
-        auto digest = sha256(bytes);
-        append(canonical, digest);
-    }
-    return sha256(canonical);
-}
-
 std::string joinTypes(const std::map<std::string, Bytes>& formats) {
     std::string out;
     for (const auto& [type, bytes] : formats) {
@@ -300,6 +288,8 @@ void Engine::run() {
     clipboardSerialSeen_ = platform_.clipboardSerial();
     try {
         if (auto initialClip = platform_.readClipboard(); initialClip && !initialClip->formats.empty()) {
+            const auto fp = fingerprintClipboard(initialClip->formats);
+            echoGuard_.recordLocalCommitted(fp, nowMs());
             std::lock_guard lock(historyMutex_);
             history_.record(initialClip->formats, "本机", false, epochMs());
         }
@@ -696,14 +686,19 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             if (formats && !formats->empty()) {
                 if (platform_.writeClipboard(*formats)) {
-                    lastAppliedHash_ = hashClipboardFormats(*formats);
+                    const auto formatsFp = fingerprintClipboard(*formats);
+                    ClipboardFingerprint readBackFp;
+                    if (auto rb = platform_.readClipboard(); rb && !rb->formats.empty()) {
+                        readBackFp = fingerprintClipboard(rb->formats);
+                    }
+                    echoGuard_.recordHistoryCopy(formatsFp, readBackFp, nowMs());
+                    lastAppliedHash_ = formatsFp.rawHash;
                     clipboardAppliedSerial_ = platform_.clipboardSerial();
                     clipboardSerialSeen_ = clipboardAppliedSerial_;
                     clipboardSuppressedUntil_ = nowMs() + 800;
                     appendLog("已从历史记录复制到剪贴板");
-                    if (config_.clipboardEnabled && mainActive_ && mainLink_ &&
-                        (mainCapabilities_ & capClipboard) != 0) {
-                        sendLocalClipboard(true);
+                    if (config_.clipboardEnabled && anyClipboardPeerReady()) {
+                        sendLocalClipboard(*formats, true);
                     }
                 } else {
                     appendLog("写入剪贴板失败");
@@ -2558,7 +2553,6 @@ void Engine::activateMain() {
     clipboardSerialSeen_ = platform_.clipboardSerial();
     clipboardSuppressedUntil_ = 0;
     lastOfferedHash_.clear();
-    lastAppliedHash_.clear();
     peerTargets_.clear();
     // Pairing sockets and listeners have no further purpose once the main is mutually ready.
     pairingAsAcceptor_ = false;
@@ -3006,6 +3000,25 @@ void Engine::revokeLease(std::uint8_t reason) {
     appendLog("远程键鼠已释放");
 }
 
+ClipboardFingerprint Engine::fingerprintClipboard(const std::map<std::string, Bytes>& formats) {
+    Bytes pixelHash;
+    if (auto png = formats.find("public.png"); png != formats.end() && !png->second.empty()) {
+        pixelHash = platform_.imagePixelHash(png->second);
+    } else if (auto tiff = formats.find("public.tiff");
+               tiff != formats.end() && !tiff->second.empty()) {
+        pixelHash = platform_.imagePixelHash(tiff->second);
+    }
+    return computeClipboardFingerprint(formats, pixelHash);
+}
+
+bool Engine::anyClipboardPeerReady() const {
+    if (mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0) return true;
+    for (const auto& [_, s] : meshSessions_) {
+        if (s.active && s.link && (s.capabilities & capClipboard) != 0) return true;
+    }
+    return false;
+}
+
 void Engine::clipboardTick(std::uint64_t now) {
     if (now - clipboardPollAt_ < 200) return;
     clipboardPollAt_ = now;
@@ -3019,24 +3032,19 @@ void Engine::clipboardTick(std::uint64_t now) {
         if (serial != clipboardAppliedSerial_) {
             auto snapshot = platform_.readClipboard();
             if (snapshot && !snapshot->formats.empty()) {
-                auto hash = hashClipboardFormats(snapshot->formats);
-                if (lastAppliedHash_.empty() || hash != lastAppliedHash_) {
+                const auto fp = fingerprintClipboard(snapshot->formats);
+                const auto decision =
+                    echoGuard_.evaluateLocalCapture(fp, snapshot->isOwnPublication, now);
+                if (decision.loopTripped) {
+                    appendLog("检测到外部剪贴板工具循环回写，已自动阻断重复同步");
+                } else if (!decision.ignore) {
+                    echoGuard_.recordLocalCommitted(fp, now);
                     {
                         std::lock_guard lock(historyMutex_);
                         history_.record(snapshot->formats, "本机", false, epochMs());
                     }
-                    bool anyClipboardPeer =
-                        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0;
-                    if (!anyClipboardPeer) {
-                        for (const auto& [_, s] : meshSessions_) {
-                            if (s.active && s.link && (s.capabilities & capClipboard) != 0) {
-                                anyClipboardPeer = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (config_.clipboardEnabled && anyClipboardPeer) {
-                        sendLocalClipboard(false);
+                    if (config_.clipboardEnabled && anyClipboardPeerReady()) {
+                        sendLocalClipboard(snapshot->formats, false);
                     }
                 }
             }
@@ -3072,6 +3080,12 @@ void Engine::clipboardTick(std::uint64_t now) {
 }
 
 void Engine::sendLocalClipboard(bool force) {
+    auto snapshot = platform_.readClipboard();
+    if (!snapshot || snapshot->formats.empty()) return;
+    sendLocalClipboard(snapshot->formats, force);
+}
+
+void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats, bool force) {
     if (!config_.clipboardEnabled || !identity_) return;
     const bool primaryReady =
         mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0;
@@ -3083,15 +3097,23 @@ void Engine::sendLocalClipboard(bool force) {
         }
     }
     if (!primaryReady && !meshReady) return;
-    auto snapshot = platform_.readClipboard();
-    if (!snapshot || snapshot->formats.empty()) return;
     std::map<std::string, Bytes> usable;
     std::size_t total = 0;
-    for (const auto& [type, bytes] : snapshot->formats) {
+    for (const auto& [type, bytes] : formats) {
         if (!supportedClipboardType(type)) continue;
         if (type == "public.tiff" && usable.contains("public.png")) continue;
-        usable[type] = bytes;
-        total += bytes.size();
+        Bytes cleanBytes = bytes;
+        if (type == "public.html") {
+            const std::string stripped = stripCfHtmlHeader(
+                std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+            cleanBytes.assign(stripped.begin(), stripped.end());
+            if (cleanBytes.empty()) continue;
+        } else if (type == "public.rtf") {
+            cleanBytes = trimTrailingNuls(bytes);
+            if (cleanBytes.empty()) continue;
+        }
+        usable[type] = std::move(cleanBytes);
+        total += usable[type].size();
     }
     if (usable.empty()) return;
     if (total > clipboardMainBlobMaximum) {
@@ -3140,8 +3162,9 @@ void Engine::sendLocalClipboard(bool force) {
         }
         for (auto& [_, s] : meshSessions_) {
             if (!s.active || !s.link || (s.capabilities & capClipboard) == 0) continue;
-            sendMeshClipboardOffer(s, usable, offer, blobs, force);
-            sentAny = true;
+            if (sendMeshClipboardOffer(s, usable, offer, blobs, force)) {
+                sentAny = true;
+            }
         }
         if (sentAny) appendLog("已发送剪贴板: " + joinTypes(usable));
     } catch (const std::exception& e) {
@@ -3333,6 +3356,16 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
     const auto sourceName =
         !job.sourceName.empty() ? job.sourceName : (config_.peerName.empty() ? std::string("Mac") : config_.peerName);
     try {
+        const auto incomingFp = fingerprintClipboard(job.downloaded);
+        if (echoGuard_.shouldIgnoreRemoteApply(incomingFp)) {
+            if (!job.offer.contentHash.empty()) {
+                lastOfferedHash_ = job.offer.contentHash;
+                for (auto& [_, s] : meshSessions_) {
+                    s.lastOfferedHash = job.offer.contentHash;
+                }
+            }
+            return;
+        }
         // Always persist a completed remote transfer into history even if the
         // local clipboard changed meanwhile (aligned with macOS commit 6cbd3bf).
         {
@@ -3347,14 +3380,17 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             return;
         }
         if (platform_.writeClipboard(job.downloaded)) {
-            {
-                std::map<std::string, Bytes> writable;
-                for (const auto& type : {"public.utf8-plain-text", "public.png",
-                                         "public.html", "public.rtf"}) {
-                    if (auto it = job.downloaded.find(type); it != job.downloaded.end())
-                        writable[type] = it->second;
+            ClipboardFingerprint readBackFp;
+            if (auto rb = platform_.readClipboard(); rb && !rb->formats.empty()) {
+                readBackFp = fingerprintClipboard(rb->formats);
+            }
+            echoGuard_.recordRemoteApplied(incomingFp, readBackFp, nowMs());
+            lastAppliedHash_ = incomingFp.rawHash;
+            if (!job.offer.contentHash.empty()) {
+                lastOfferedHash_ = job.offer.contentHash;
+                for (auto& [_, s] : meshSessions_) {
+                    s.lastOfferedHash = job.offer.contentHash;
                 }
-                lastAppliedHash_ = hashClipboardFormats(writable);
             }
             clipboardAppliedSerial_ = platform_.clipboardSerial();
             clipboardSerialSeen_ = clipboardAppliedSerial_;
@@ -4129,14 +4165,14 @@ void Engine::sendControlOnLink(Link& link, const Bytes& body) {
     pumpWrites(link);
 }
 
-void Engine::sendMeshClipboardOffer(MeshPeerSession& session,
+bool Engine::sendMeshClipboardOffer(MeshPeerSession& session,
                                     const std::map<std::string, Bytes>& /*usable*/,
                                     const ClipboardOffer& baseOffer,
                                     const std::map<Uuid, Bytes>& blobs, bool force) {
-    if (!session.active || !session.link || (session.capabilities & capClipboard) == 0) return;
+    if (!session.active || !session.link || (session.capabilities & capClipboard) == 0) return false;
     if (!force && !session.lastOfferedHash.empty() &&
         baseOffer.contentHash == session.lastOfferedHash) {
-        return;
+        return false;
     }
     try {
         if (session.outgoingClip) {
@@ -4158,8 +4194,10 @@ void Engine::sendMeshClipboardOffer(MeshPeerSession& session,
         msg.offer = baseOffer;
         sendControlOnLink(*session.link,
                           encodeControlClipboard(session.binding, encodeClipboardMessage(msg)));
+        return true;
     } catch (const std::exception& e) {
         appendLog(std::string("发送网内设备剪贴板失败: ") + e.what());
+        return false;
     }
 }
 
