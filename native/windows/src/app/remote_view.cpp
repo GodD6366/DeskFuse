@@ -1,0 +1,485 @@
+#include "app/remote_view.hpp"
+
+#include <algorithm>
+#include <map>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <windowsx.h>
+
+#include "common/json.hpp"
+
+namespace dfw {
+namespace {
+constexpr std::size_t maxRecord = 4 * 1024 * 1024;
+constexpr std::uint32_t maxEdge = 2560;
+constexpr wchar_t className[] = L"DeskFuseMacDesktop";
+constexpr CLSID h264Decoder{0x62CE7E72, 0x4C71, 0x4D20, {0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D}};
+
+template <class Interface> struct Com {
+    Interface* ptr = nullptr;
+    ~Com() { reset(); }
+    Com() = default;
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    void reset() { if (ptr) ptr->Release(); ptr = nullptr; }
+    Interface** put() { reset(); return &ptr; }
+    Interface* operator->() const { return ptr; }
+};
+
+void checked(HRESULT result) {
+    if (FAILED(result)) throw WireError("无法解码 Mac 桌面视频");
+}
+
+void createSample(Com<IMFSample>& sample, DWORD capacity, std::span<const std::uint8_t> input = {}) {
+    checked(MFCreateSample(sample.put()));
+    Com<IMFMediaBuffer> buffer;
+    checked(MFCreateMemoryBuffer(capacity, buffer.put()));
+    if (!input.empty()) {
+        BYTE* bytes = nullptr;
+        checked(buffer->Lock(&bytes, nullptr, nullptr));
+        std::memcpy(bytes, input.data(), input.size());
+        buffer->Unlock();
+        checked(buffer->SetCurrentLength(static_cast<DWORD>(input.size())));
+    }
+    checked(sample->AddBuffer(buffer.ptr));
+}
+
+class Decoder {
+  public:
+    ~Decoder() { reset(); if (started) MFShutdown(); }
+    void reset() { transform.reset(); pixels.clear(); width = height = stride = 0; }
+
+    void feed(std::span<const std::uint8_t> encoded, UINT32 frameWidth, UINT32 frameHeight, bool keyFrame,
+              LONGLONG sampleTime) {
+        if (!transform.ptr || frameWidth != inputWidth || frameHeight != inputHeight) {
+            if (!keyFrame) return;
+            reset();
+            if (!started) { checked(MFStartup(MF_VERSION, MFSTARTUP_LITE)); started = true; }
+            checked(CoCreateInstance(h264Decoder, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(transform.put())));
+            Com<IMFAttributes> attributes;
+            if (SUCCEEDED(transform->GetAttributes(attributes.put()))) attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+            Com<IMFMediaType> type;
+            checked(MFCreateMediaType(type.put()));
+            checked(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video));
+            checked(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264));
+            checked(type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive));
+            checked(MFSetAttributeSize(type.ptr, MF_MT_FRAME_SIZE, frameWidth, frameHeight));
+            checked(transform->SetInputType(0, type.ptr, 0));
+            inputWidth = frameWidth; inputHeight = frameHeight; selectOutput();
+            checked(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
+            checked(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+        }
+        Com<IMFSample> sample;
+        createSample(sample, static_cast<DWORD>(encoded.size()), encoded);
+        checked(sample->SetSampleTime(sampleTime));
+        checked(sample->SetSampleDuration(10000000 / 30));
+        if (keyFrame) sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
+        auto result = transform->ProcessInput(0, sample.ptr, 0);
+        if (result == MF_E_NOTACCEPTING) { drain(); result = transform->ProcessInput(0, sample.ptr, 0); }
+        checked(result);
+        drain();
+    }
+
+    UINT32 width = 0, height = 0;
+    Bytes pixels;
+
+  private:
+    bool started = false;
+    Com<IMFTransform> transform;
+    UINT32 inputWidth = 0, inputHeight = 0, stride = 0;
+
+    void selectOutput() {
+        for (DWORD index = 0;; ++index) {
+            Com<IMFMediaType> type;
+            checked(transform->GetOutputAvailableType(0, index, type.put()));
+            GUID subtype{};
+            if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_NV12) continue;
+            if (FAILED(transform->SetOutputType(0, type.ptr, 0))) continue;
+            checked(MFGetAttributeSize(type.ptr, MF_MT_FRAME_SIZE, &width, &height));
+            if (FAILED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) stride = width;
+            if (!width || !height || width > maxEdge || height > maxEdge || width % 2 || height % 2 ||
+                stride < width || stride > maxEdge + 128) throw WireError("桌面画面尺寸无效");
+            return;
+        }
+    }
+
+    void drain() {
+        for (int pass = 0; pass < 8; ++pass) {
+            MFT_OUTPUT_STREAM_INFO info{};
+            checked(transform->GetOutputStreamInfo(0, &info));
+            Com<IMFSample> allocated, returned;
+            MFT_OUTPUT_DATA_BUFFER result{};
+            if (!(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES)) {
+                if (info.cbSize > 16 * 1024 * 1024) throw WireError("桌面画面缓冲区过大");
+                createSample(allocated, std::max<DWORD>(info.cbSize, stride * height * 3 / 2));
+                result.pSample = allocated.ptr;
+            }
+            DWORD status = 0;
+            const auto code = transform->ProcessOutput(0, 1, &result, &status);
+            if (result.pSample != allocated.ptr) returned.ptr = result.pSample;
+            if (result.pEvents) result.pEvents->Release();
+            if (code == MF_E_TRANSFORM_NEED_MORE_INPUT) return;
+            if (code == MF_E_TRANSFORM_STREAM_CHANGE) { selectOutput(); continue; }
+            checked(code);
+            if (!result.pSample) continue;
+            Com<IMFMediaBuffer> buffer;
+            checked(result.pSample->ConvertToContiguousBuffer(buffer.put()));
+            const auto luminanceBytes = stride * height;
+            const auto length = luminanceBytes * 3 / 2;
+            pixels.resize(static_cast<std::size_t>(width) * height * 4);
+            BYTE* data = nullptr;
+            DWORD available = 0;
+            checked(buffer->Lock(&data, nullptr, &available));
+            if (available < length) { buffer->Unlock(); throw WireError("桌面画面不完整"); }
+            const auto clamp = [](int value) { return static_cast<std::uint8_t>(std::clamp(value, 0, 255)); };
+            for (UINT32 row = 0; row < height; ++row) {
+                for (UINT32 column = 0; column < width; ++column) {
+                    const int luma = 298 * std::max(0, data[row * stride + column] - 16);
+                    const auto chroma = luminanceBytes + (row / 2) * stride + (column & ~1u);
+                    const int blue = data[chroma] - 128, red = data[chroma + 1] - 128;
+                    const auto offset = (row * width + column) * 4;
+                    pixels[offset] = clamp((luma + 541 * blue + 128) >> 8);
+                    pixels[offset + 1] = clamp((luma - 55 * blue - 136 * red + 128) >> 8);
+                    pixels[offset + 2] = clamp((luma + 459 * red + 128) >> 8);
+                    pixels[offset + 3] = 255;
+                }
+            }
+            buffer->Unlock();
+        }
+    }
+};
+
+std::wstring wide(std::string_view text) {
+    const auto count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(count, L'\0');
+    if (count) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), result.data(), count);
+    return result;
+}
+
+std::string field(const Json& json, const char* key) {
+    const auto* value = json.find(key);
+    return value && value->isString() ? value->asString() : std::string{};
+}
+
+bool flag(const Json& json, const char* key) {
+    const auto* value = json.find(key);
+    return value && value->isBool() && value->asBool();
+}
+
+std::optional<int> macKey(WPARAM key, LPARAM flags) {
+    constexpr int letters[] = {0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6};
+    constexpr int digits[] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
+    if (key >= 'A' && key <= 'Z') return letters[key - 'A'];
+    if (key >= '0' && key <= '9') return digits[key - '0'];
+    const bool extended = (flags & (1 << 24)) != 0;
+    if (key == VK_CONTROL) return extended ? 62 : 59;
+    if (key == VK_MENU) return extended ? 61 : 58;
+    if (key == VK_SHIFT) return ((flags >> 16) & 0xff) == 0x36 ? 60 : 56;
+    static const std::map<WPARAM, int> codes = {{VK_RETURN, 36}, {VK_TAB, 48}, {VK_SPACE, 49},
+        {VK_BACK, 51}, {VK_ESCAPE, 53}, {VK_LWIN, 55}, {VK_RWIN, 54}, {VK_CAPITAL, 57},
+        {VK_LEFT, 123}, {VK_RIGHT, 124}, {VK_DOWN, 125}, {VK_UP, 126}, {VK_DELETE, 117},
+        {VK_HOME, 115}, {VK_END, 119}, {VK_PRIOR, 116}, {VK_NEXT, 121}, {VK_OEM_MINUS, 27},
+        {VK_OEM_PLUS, 24}, {VK_OEM_1, 41}, {VK_OEM_2, 44}, {VK_OEM_3, 50}, {VK_OEM_4, 33},
+        {VK_OEM_5, 42}, {VK_OEM_6, 30}, {VK_OEM_7, 39}, {VK_OEM_COMMA, 43}, {VK_OEM_PERIOD, 47},
+        {VK_F1, 122}, {VK_F2, 120}, {VK_F3, 99}, {VK_F4, 118}, {VK_F5, 96}, {VK_F6, 97},
+        {VK_F7, 98}, {VK_F8, 100}, {VK_F9, 101}, {VK_F10, 109}, {VK_F11, 103}, {VK_F12, 111}};
+    if (auto iter = codes.find(key); iter != codes.end()) return iter->second;
+    return {};
+}
+
+int modifiers() {
+    return ((GetKeyState(VK_SHIFT) < 0) ? 1 << 17 : 0) |
+           ((GetKeyState(VK_CONTROL) < 0) ? 1 << 18 : 0) |
+           ((GetKeyState(VK_MENU) < 0) ? 1 << 19 : 0) |
+           ((GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0) ? 1 << 20 : 0) |
+           ((GetKeyState(VK_CAPITAL) & 1) ? 1 << 16 : 0);
+}
+}  // namespace
+
+struct RemoteViewWindow::Impl {
+    Impl(HWND windowOwner, std::function<void(Bytes)> send, std::function<void()> stop)
+        : owner(windowOwner), sendFramed(std::move(send)), stopStream(std::move(stop)) {}
+
+    HWND owner, window = nullptr;
+    std::function<void(Bytes)> sendFramed;
+    std::function<void()> stopStream;
+    std::wstring status;
+    Bytes inbound;
+    Decoder decoder;
+    Uuid request{}, session{};
+    bool tracking = false, allowed = false, receivedSurface = false;
+    bool needKeyFrame = true;
+    std::uint64_t lastSequence = 0;
+    int button = -1;
+
+    void send(const char* type, Json::Object values) {
+        const auto json = Json(Json::Object{{type, Json(std::move(values))}}).dump();
+        Bytes data;
+        storeLE32(data, static_cast<std::uint32_t>(json.size() + 1));
+        data.push_back(1);
+        append(data, json);
+        sendFramed(std::move(data));
+    }
+
+    void sessionCommand(const char* type) {
+        if (session != Uuid{}) send(type, {{"sessionID", uuidString(session)}});
+    }
+
+    void begin() {
+        inbound.clear(); decoder.reset(); session = {}; request = randomUuid();
+        allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
+        status = L"正在连接 Mac 桌面…";
+        SetTimer(window, 1, 15000, nullptr);
+        InvalidateRect(window, nullptr, FALSE);
+        send("listDisplays", {{"requestID", uuidString(request)}});
+    }
+
+    void end(std::wstring message, bool notify) {
+        if (tracking && notify) {
+            sessionCommand("releaseInput"); sessionCommand("stop"); stopStream();
+        }
+        tracking = allowed = receivedSurface = false; button = -1;
+        if (GetCapture() == window) ReleaseCapture();
+        inbound.clear(); decoder.reset(); session = {};
+        status = std::move(message);
+        if (window) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
+    }
+
+    void control(std::span<const std::uint8_t> body) {
+        const auto json = Json::parse(std::string(body.begin(), body.end()));
+        if (!json) throw WireError("无法读取桌面会话消息");
+        if (const auto* list = json->find("displays"); list && session == Uuid{}) {
+            if (parseUuid(field(*list, "requestID")) != request) return;
+            const auto* items = list->find("items");
+            const Json* selected = nullptr;
+            if (items && items->isArray()) {
+                for (const auto& display : items->asArray()) {
+                    const auto* id = display.find("displayID");
+                    if (!id || !id->isInteger() || flag(display, "isVirtual")) continue;
+                    if (!selected || flag(display, "isMain")) selected = &display;
+                    if (flag(display, "isMain")) break;
+                }
+            }
+            if (!selected) { end(L"Mac 没有可用显示器。", true); return; }
+            session = randomUuid();
+            send("startDesktop", {{"sessionID", uuidString(session)}, {"displayID", selected->find("displayID")->asU32()},
+                                  {"quality", "smooth"}});
+        } else if (const auto* surface = json->find("surface")) {
+            const auto* metadata = surface->find("_0");
+            if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == "desktop") {
+                const bool firstSurface = !receivedSurface;
+                allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
+                if (firstSurface) sessionCommand("requestKeyFrame");
+                SetWindowTextW(window, allowed ? L"DeskFuse · Mac 桌面" : L"DeskFuse · Mac 桌面（仅查看）");
+            }
+        } else if (const auto* failure = json->find("failure")) {
+            const auto failed = parseUuid(field(*failure, "sessionID"));
+            if (failed == request || failed == session) {
+                auto message = wide(field(*failure, "message"));
+                end(message.empty() ? L"Mac 无法开启远程桌面。" : std::move(message), true);
+            }
+        } else if (const auto* stopping = json->find("stop"); stopping && parseUuid(field(*stopping, "sessionID")) == session) {
+            end(L"Mac 已结束远程桌面。", true);
+        }
+    }
+
+    void video(std::span<const std::uint8_t> body) {
+        if (!receivedSurface || body.size() < 56 || !std::equal(session.begin(), session.end(), body.begin())) return;
+        const auto* data = body.data();
+        const bool key = (data[17] & 1) != 0;
+        const auto sequence = loadLE64(data + 22);
+        const auto width = loadLE16(data + 18), height = loadLE16(data + 20);
+        const auto vps = loadLE16(data + 46), sps = loadLE16(data + 48), pps = loadLE16(data + 50);
+        const auto length = loadLE32(data + 52);
+        if (data[16] != 1 || width == 0 || height == 0 || width > maxEdge || height > maxEdge || vps ||
+            (key && (!sps || !pps)) || length > 3 * 1024 * 1024 || body.size() != 56u + sps + pps + length)
+            throw WireError("Mac 桌面视频格式无效");
+        if (!key && (needKeyFrame || sequence != lastSequence + 1)) {
+            if (!needKeyFrame) sessionCommand("requestKeyFrame");
+            needKeyFrame = true;
+            return;
+        }
+        if (needKeyFrame) decoder.reset();
+        needKeyFrame = false;
+        lastSequence = sequence;
+        Bytes encoded;
+        encoded.reserve(length + sps + pps + 8);
+        constexpr std::array<std::uint8_t, 4> start{0, 0, 0, 1};
+        const auto nal = [&](std::span<const std::uint8_t> bytes) { append(encoded, start); append(encoded, bytes); };
+        if (sps) nal(body.subspan(56, sps));
+        if (pps) nal(body.subspan(56 + sps, pps));
+        auto avcc = body.subspan(56 + sps + pps);
+        while (!avcc.empty()) {
+            if (avcc.size() < 4) throw WireError("视频数据不完整");
+            const auto size = (std::uint32_t(avcc[0]) << 24) | (std::uint32_t(avcc[1]) << 16) |
+                              (std::uint32_t(avcc[2]) << 8) | std::uint32_t(avcc[3]);
+            if (size == 0 || size > avcc.size() - 4) throw WireError("视频数据长度无效");
+            nal(avcc.subspan(4, size)); avcc = avcc.subspan(4 + size);
+        }
+        if (encoded.empty()) return;
+        const auto nanos = static_cast<std::int64_t>(loadLE64(data + 30));
+        decoder.feed(encoded, width, height, key, std::max<std::int64_t>(nanos, 0) / 100);
+        if (!decoder.pixels.empty()) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
+    }
+
+    RECT picture() const {
+        RECT client{};
+        GetClientRect(window, &client);
+        if (!decoder.width || !decoder.height || client.right <= 0 || client.bottom <= 0) return {};
+        const auto ratio = std::min(double(client.right) / decoder.width, double(client.bottom) / decoder.height);
+        const auto width = static_cast<LONG>(decoder.width * ratio), height = static_cast<LONG>(decoder.height * ratio);
+        const auto left = (client.right - width) / 2, top = (client.bottom - height) / 2;
+        return {left, top, left + width, top + height};
+    }
+
+    void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
+        if (!tracking || !allowed || decoder.pixels.empty()) return;
+        POINT point{GET_X_LPARAM(param), GET_Y_LPARAM(param)};
+        const bool scroll = message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL;
+        if (scroll) ScreenToClient(window, &point);
+        const auto rect = picture();
+        if (rect.right == rect.left || rect.bottom == rect.top || (button < 0 && !PtInRect(&rect, point))) return;
+        const auto x = std::clamp(double(point.x - rect.left) / (rect.right - rect.left), 0.0, 1.0);
+        const auto y = std::clamp(double(point.y - rect.top) / (rect.bottom - rect.top), 0.0, 1.0);
+        Json::Object event{{"x", x}, {"y", y}, {"modifiers", modifiers()}};
+        if (scroll) {
+            const auto delta = double(GET_WHEEL_DELTA_WPARAM(wheel)) / WHEEL_DELTA;
+            event.emplace("deltaX", message == WM_MOUSEHWHEEL ? -delta : 0.0);
+            event.emplace("deltaY", message == WM_MOUSEWHEEL ? delta : 0.0);
+            event.emplace("continuous", false); event.emplace("scrollPhase", 0); event.emplace("momentumPhase", 0);
+        } else {
+            const bool move = message == WM_MOUSEMOVE;
+            const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
+            const bool twice = message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDBLCLK || message == WM_MBUTTONDBLCLK;
+            const int which = move ? std::max(button, 0) : (message >= WM_MBUTTONDOWN ? 2 : message >= WM_RBUTTONDOWN ? 1 : 0);
+            event.emplace("action", move ? (button < 0 ? 0 : 3) : (up ? 2 : 1));
+            event.emplace("button", which); event.emplace("clickCount", twice ? 2 : 1);
+            if (!move && !up) { SetFocus(window); button = which; SetCapture(window); }
+            if (up) { button = -1; if (GetCapture() == window) ReleaseCapture(); }
+        }
+        send(scroll ? "scroll" : "mouse", {{"sessionID", uuidString(session)}, {"event", std::move(event)}});
+    }
+
+    LRESULT dispatch(UINT message, WPARAM key, LPARAM param) {
+        switch (message) {
+            case WM_ERASEBKGND: return 1;
+            case WM_SIZE: InvalidateRect(window, nullptr, FALSE); return 0;
+            case WM_TIMER: end(L"Mac 未返回画面。请检查连接及 Mac 的屏幕录制权限。", true); return 0;
+            case WM_CLOSE: end(L"", true); DestroyWindow(window); return 0;
+            case WM_KILLFOCUS:
+                if (tracking) sessionCommand("releaseInput");
+                button = -1;
+                if (GetCapture() == window) ReleaseCapture();
+                return 0;
+            case WM_CAPTURECHANGED:
+                if (button >= 0 && tracking) sessionCommand("releaseInput");
+                button = -1;
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT paint{};
+                auto dc = BeginPaint(window, &paint);
+                RECT client{}; GetClientRect(window, &client);
+                FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+                if (decoder.pixels.empty()) {
+                    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
+                    DrawTextW(dc, status.c_str(), -1, &client, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                } else {
+                    const auto rect = picture();
+                    BITMAPINFO info{};
+                    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    info.bmiHeader.biWidth = decoder.width;
+                    info.bmiHeader.biHeight = -static_cast<LONG>(decoder.height);
+                    info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32;
+                    info.bmiHeader.biCompression = BI_RGB;
+                    StretchDIBits(dc, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                                  0, 0, decoder.width, decoder.height, decoder.pixels.data(), &info, DIB_RGB_COLORS, SRCCOPY);
+                }
+                EndPaint(window, &paint); return 0;
+            }
+            case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+            case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
+            case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
+            case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: mouse(message, param, key); return 0;
+            case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+                if (key == VK_F4 && (param & (1 << 29))) break;
+                if (tracking && allowed && !decoder.pixels.empty()) {
+                    if (const auto code = macKey(key, param)) {
+                        const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
+                        const bool modifier = key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU ||
+                                              key == VK_LWIN || key == VK_RWIN || key == VK_CAPITAL;
+                        send("key", {{"sessionID", uuidString(session)}, {"event", Json::Object{
+                            {"keyCode", *code}, {"action", modifier ? 2 : (up ? 1 : 0)},
+                            {"isRepeat", !modifier && !up && (param & (1 << 30)) != 0}, {"modifiers", modifiers()}}}});
+                    }
+                    return 0;
+                }
+                break;
+        }
+        return DefWindowProcW(window, message, key, param);
+    }
+
+    static LRESULT CALLBACK proc(HWND handle, UINT message, WPARAM key, LPARAM param) {
+        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(handle, GWLP_USERDATA));
+        if (message == WM_NCCREATE) {
+            self = static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(param)->lpCreateParams);
+            self->window = handle; SetWindowLongPtrW(handle, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        if (!self) return DefWindowProcW(handle, message, key, param);
+        if (message == WM_NCDESTROY) {
+            self->window = nullptr; SetWindowLongPtrW(handle, GWLP_USERDATA, 0);
+            return DefWindowProcW(handle, message, key, param);
+        }
+        return self->dispatch(message, key, param);
+    }
+};
+
+RemoteViewWindow::RemoteViewWindow(HWND owner, std::function<void(Bytes)> send, std::function<void()> stop)
+    : impl_(std::make_unique<Impl>(owner, std::move(send), std::move(stop))) {}
+
+RemoteViewWindow::~RemoteViewWindow() {
+    if (impl_->window) { impl_->end(L"", true); DestroyWindow(impl_->window); }
+}
+
+void RemoteViewWindow::show() {
+    auto& view = *impl_;
+    if (!view.window) {
+        const auto instance = GetModuleHandleW(nullptr);
+        WNDCLASSW cls{};
+        cls.style = CS_DBLCLKS; cls.lpfnWndProc = Impl::proc; cls.hInstance = instance;
+        cls.hCursor = LoadCursorW(nullptr, IDC_ARROW); cls.lpszClassName = className;
+        RegisterClassW(&cls);
+        if (!CreateWindowExW(0, className, L"DeskFuse · Mac 桌面", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                             CW_USEDEFAULT, 1024, 640, view.owner, nullptr, instance, &view)) {
+            view.stopStream(); return;
+        }
+    }
+    ShowWindow(view.window, SW_RESTORE); SetForegroundWindow(view.window);
+    if (!view.tracking) view.begin();
+}
+
+void RemoteViewWindow::receive(Bytes bytes) {
+    auto& view = *impl_;
+    if (!view.tracking) return;
+    try {
+        append(view.inbound, bytes);
+        while (view.inbound.size() >= 4) {
+            const auto length = loadLE32(view.inbound.data());
+            if (length < 2 || length > maxRecord) throw WireError("远程桌面消息过大或损坏");
+            if (view.inbound.size() < 4 + length) return;
+            const auto tag = view.inbound[4];
+            const Bytes body(view.inbound.begin() + 5, view.inbound.begin() + 4 + length);
+            view.inbound.erase(view.inbound.begin(), view.inbound.begin() + 4 + length);
+            if (tag == 1) view.control(body);
+            else if (tag == 2) view.video(body);
+            else throw WireError("未知桌面消息");
+            if (!view.tracking) return;
+        }
+    } catch (const std::exception& error) { view.end(wide(error.what()), true); }
+}
+
+void RemoteViewWindow::disconnected() {
+    if (impl_->tracking) impl_->end(L"远程桌面连接已关闭。请从主窗口重新打开。", false);
+}
+}  // namespace dfw

@@ -1,0 +1,5193 @@
+#include "app/engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+
+#include "common/json.hpp"
+
+namespace dfw {
+namespace {
+
+constexpr std::string_view pairingAlpn = "deskfuse/2-pair-tcp";
+constexpr std::string_view mainAlpn = "deskfuse/2-tcp";
+constexpr std::size_t maximumControlBuffer = 4 * 1024 * 1024 + 4;
+constexpr std::size_t maximumInputBuffer = 4096 + 4;
+constexpr std::size_t maximumPairingBuffer = 512 + 4;
+constexpr std::size_t remoteQueueLimit = 8 * 1024 * 1024;
+constexpr std::size_t bulkBodyLimit = 32 * 1024 + 49;
+constexpr std::uint32_t transferCapabilities = capTransfer | capBulk | capDataStreams;
+constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInput |
+                                            transferCapabilities | capRemoteView |
+                                            capScreenLayoutSync | capWallpaperPull |
+                                            capInputEnvironment | capNetworkMembership;
+
+std::string sanitizeWallpaperId(const std::string& id) {
+    std::string out;
+    out.reserve(std::min<std::size_t>(id.size(), 64));
+    for (unsigned char c : id) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+        if (out.size() >= 64) break;
+    }
+    if (out.empty()) return "main";
+    return out;
+}
+
+Bytes bulkHandshake(std::uint8_t tag, const Binding& binding, const Uuid& ticket) {
+    Bytes body{tag};
+    append(body, std::string_view{"DF2BULK1"});
+    append(body, binding.session);
+    storeLE64(body, binding.generation);
+    append(body, ticket);
+    return body;
+}
+
+bool supportedClipboardType(const std::string& type) {
+    static const std::set<std::string> supported = {
+        "public.utf8-plain-text", "public.rtf", "public.html", "public.png", "public.tiff"};
+    return supported.contains(type);
+}
+
+Bytes hashClipboardFormats(const std::map<std::string, Bytes>& formats) {
+    Bytes canonical;
+    for (const auto& [type, bytes] : formats) {
+        storeLE32(canonical, static_cast<std::uint32_t>(type.size()));
+        append(canonical, type);
+        storeLE32(canonical, static_cast<std::uint32_t>(bytes.size()));
+        auto digest = sha256(bytes);
+        append(canonical, digest);
+    }
+    return sha256(canonical);
+}
+
+std::string joinTypes(const std::map<std::string, Bytes>& formats) {
+    std::string out;
+    for (const auto& [type, bytes] : formats) {
+        if (!out.empty()) out += ", ";
+        out += type;
+        out += "(" + std::to_string(bytes.size()) + ")";
+    }
+    return out;
+}
+
+std::string timestamp() {
+    using namespace std::chrono;
+    const auto now = system_clock::now().time_since_epoch();
+    const auto totalSeconds = duration_cast<seconds>(now).count() % 86400;
+    char buffer[16];
+    std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld:%02lld",
+                  static_cast<long long>(totalSeconds / 3600),
+                  static_cast<long long>((totalSeconds / 60) % 60),
+                  static_cast<long long>(totalSeconds % 60));
+    return buffer;
+}
+
+std::uint64_t epochMs() {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+std::string pathUtf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+    auto u8 = path.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+#else
+    return path.string();
+#endif
+}
+
+std::filesystem::path toPath(const std::string& value) {
+#ifdef _WIN32
+    return std::filesystem::path(std::u8string(value.begin(), value.end()));
+#else
+    return std::filesystem::path(value);
+#endif
+}
+
+std::string sanitizeLocalDeviceName(const std::string& raw) {
+    std::string cleaned;
+    cleaned.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c < 0x20 || c == 0x7F) continue;
+        cleaned.push_back(static_cast<char>(c));
+    }
+    const auto first = cleaned.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return "Windows PC";
+    const auto last = cleaned.find_last_not_of(" \t\r\n");
+    cleaned = cleaned.substr(first, last - first + 1);
+    while (cleaned.size() > 64) {
+        cleaned.pop_back();
+        while (!cleaned.empty() && (static_cast<unsigned char>(cleaned.back()) & 0xC0) == 0x80) {
+            cleaned.pop_back();
+        }
+    }
+    if (!isValidDiscoveryDeviceName(cleaned)) return "Windows PC";
+    return cleaned;
+}
+
+}  // namespace
+
+struct Engine::Link {
+    std::string label;
+    std::string host;
+    DeviceId peerId{};
+    bool isMesh = false;
+    TlsLink tls;
+    Mux mux;
+    FrameDecoder decoder;
+    Bytes out;
+    std::size_t outOffset = 0;
+    std::uint32_t controlId = 0;
+    std::uint32_t inputId = 0;
+    std::uint32_t motionId = 0;
+    std::map<std::uint32_t, Bytes> inbound;
+    std::map<std::uint32_t, std::uint64_t> inboundSince;
+    std::set<std::uint32_t> accepted;
+    bool failed = false;
+
+    explicit Link(bool initiator = true) : mux(initiator) {}
+};
+
+struct Engine::BulkLink {
+    Uuid ticket{};
+    std::uint64_t lastActivity = 0;
+    bool confirmed = false;
+    bool readySent = false;
+    bool active = false;
+    std::unique_ptr<TlsLink> tls;
+    Bytes incoming;
+    std::deque<Bytes> outgoing;
+    std::size_t queuedBytes = 0;
+    std::size_t written = 0;
+};
+
+Engine::Engine(Platform& platform, std::string dataDirectory)
+    : platform_(platform), directory_(std::move(dataDirectory)), history_(directory_), transfer_({
+          .sendControl = [this](const Bytes& payload) {
+              if (!supportsTransfer() || payload.size() + 25 > mainPeerReceiveMaximum_) return false;
+              auto body = encodeControlTransfer(mainBinding_, payload);
+              Bytes framed;
+              storeLE32(framed, static_cast<std::uint32_t>(body.size()));
+              append(framed, body);
+              mainLink_->mux.enqueue(mainLink_->controlId, framed);
+              ++sentControl_;
+              return true;
+          },
+          .openData = [this](const Bytes& header) -> std::optional<std::uint32_t> {
+              if (!supportsTransfer()) return std::nullopt;
+              return mainLink_->mux.open(Channel::data, header);
+          },
+          .sendData = [this](std::uint32_t stream, const Bytes& payload) {
+              if (!supportsTransfer() || !mainLink_->mux.canEnqueue(stream, payload.size())) return false;
+              mainLink_->mux.enqueue(stream, payload);
+              return true;
+          },
+          .finishData = [this](std::uint32_t stream) {
+              if (mainLink_) mainLink_->mux.finishData(stream);
+          },
+          .resetData = [this](std::uint32_t stream) {
+              if (mainLink_) mainLink_->mux.cancelData(stream);
+          },
+          .canWrite = [this](std::uint32_t stream, std::size_t size) {
+              return supportsTransfer() && mainLink_->mux.canEnqueue(stream, size);
+          },
+          .sendBulkSignal = [this](const Bytes& payload) { return sendBulkSignal(payload); },
+      }) {
+    snapshot_.status = "未连接";
+    snapshot_.phase = EnginePhase::idle;
+    inputAllowed_ = false;
+}
+
+Engine::~Engine() { stop(); }
+
+void Engine::start() {
+    if (thread_.joinable()) return;
+    stop_ = false;
+    thread_ = std::thread([this] { run(); });
+}
+
+void Engine::stop() {
+    if (!thread_.joinable()) return;
+    stop_ = true;
+    thread_.join();
+    if (mainLink_) mainLink_->tls.close();
+    if (pinnedLink_) pinnedLink_->tls.close();
+    if (initialLink_) initialLink_->tls.close();
+    for (auto& [_, s] : meshSessions_) {
+        s.listener.close();
+        if (s.link) s.link->tls.close();
+    }
+}
+
+void Engine::post(EngineCommand command) {
+    {
+        std::lock_guard lock(commandMutex_);
+        if (command.kind == EngineCommand::Kind::sendRemote) {
+            if (command.data.size() > remoteQueueLimit - pendingRemoteBytes_) {
+                if (commands_.empty() || commands_.back().kind != EngineCommand::Kind::closeRemote)
+                    commands_.push_back(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
+                return;
+            }
+            pendingRemoteBytes_ += command.data.size();
+        }
+        commands_.push_back(std::move(command));
+    }
+}
+
+EngineSnapshot Engine::snapshot() {
+    std::lock_guard lock(snapshotMutex_);
+    return snapshot_;
+}
+
+SnapResult Engine::previewMovePeer(double dx, double dy,
+                                   std::optional<double> snapDistance) const {
+    std::lock_guard lock(layoutMutex_);
+    return screenLayout_.previewMovePeer(dx, dy, snapDistance);
+}
+
+std::string Engine::historyJson() const {
+    std::lock_guard lock(historyMutex_);
+    return history_.toJson().dump();
+}
+
+std::string Engine::historyItemText(const std::string& itemId) const {
+    std::lock_guard lock(historyMutex_);
+    return history_.loadText(itemId);
+}
+
+std::deque<Bytes> Engine::takeRemoteData(std::uint64_t& disconnects) {
+    std::lock_guard lock(remoteMutex_);
+    disconnects = remoteDisconnects_;
+    std::deque<Bytes> result;
+    result.swap(remoteData_);
+    remoteDataBytes_ = 0;
+    return result;
+}
+
+void Engine::run() {
+    platformNetworkInit();
+    std::string error;
+    identity_ = Identity::loadOrCreate(directory_ + "/identity", &error);
+    if (!identity_) {
+        setPhase(EnginePhase::error, "本机身份不可用: " + error);
+        updateSnapshot();
+        return;
+    }
+    loadConfig();
+    localDeviceName_ = sanitizeLocalDeviceName(platform_.deviceName());
+    {
+        std::lock_guard lock(historyMutex_);
+        history_.load();
+    }
+    screenCrossingEnabled_ = config_.screenCrossingEnabled;
+    roleMachine_.configure(
+        deviceIdFingerprint(identity_->deviceId),
+        config_.trusted ? deviceIdFingerprint(config_.peer) : "",
+        config_.localControllerEnabled,
+        config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
+    refreshLocalDisplays();
+    refreshLocalWallpaper();
+    clipboardSerialSeen_ = platform_.clipboardSerial();
+    try {
+        if (auto initialClip = platform_.readClipboard(); initialClip && !initialClip->formats.empty()) {
+            std::lock_guard lock(historyMutex_);
+            history_.record(initialClip->formats, "本机", false, epochMs());
+        }
+    } catch (...) {
+    }
+    inputAllowed_ = config_.inputAllowed;
+    snapshot_.localDeviceName = localDeviceName_;
+    snapshot_.dataDirectory = directory_;
+    snapshot_.localFingerprint = deviceIdFingerprint(identity_->deviceId);
+    snapshot_.clipboardEnabled = config_.clipboardEnabled;
+    snapshot_.inputAllowed = inputAllowed_;
+    snapshot_.canControl = mainActive_ && (mainCapabilities_ & capInput) != 0 &&
+                           !peerTargets_.empty() && !lease_.has_value();
+    snapshot_.controlling = controllerCapturing_ || controllerRequesting_;
+    snapshot_.host = config_.host;
+    snapshot_.mainPort = config_.mainPort;
+
+    discovery_.start(
+        identity_->deviceId,
+        [this](const DeviceId& sender, const std::string& remoteHost, std::uint16_t remotePort,
+               std::uint64_t /*nonce*/) {
+            const auto now = nowMs();
+            if (pairingAsAcceptor_ && pairingListener_.isOpen() && !initialLink_) {
+                discovery_.sendDirectAnnounce(
+                    LanAdvertisement{DiscoveryPurpose::pairing, pairingListener_.port(),
+                                     std::nullopt, localDeviceName_},
+                    remoteHost, remotePort);
+                return;
+            }
+            if (trustStore_.findTrusted(sender) != nullptr) return;
+            if (phase_ == EnginePhase::pairing || initialLink_ || pinnedLink_ ||
+                pendingPairRequest_.has_value()) {
+                return;
+            }
+            if (auto it = rejectedPairWakeCooldown_.find(sender);
+                it != rejectedPairWakeCooldown_.end() && now < it->second) {
+                return;
+            }
+            if (auto it = lastPairWakeBySender_.find(sender);
+                it != lastPairWakeBySender_.end() && now - it->second < 8000) {
+                return;
+            }
+            if (lastPairWakeGlobalAt_ != 0 && now - lastPairWakeGlobalAt_ < 4000) return;
+            lastPairWakeGlobalAt_ = now;
+            lastPairWakeBySender_[sender] = now;
+            appendLog("收到来自 " + remoteHost + " 的局域网配对唤醒请求，已临时开启配对窗口");
+            beginAcceptingPairing(60000);
+            if (pairingListener_.isOpen()) {
+                discovery_.sendDirectAnnounce(
+                    LanAdvertisement{DiscoveryPurpose::pairing, pairingListener_.port(),
+                                     std::nullopt, localDeviceName_},
+                    remoteHost, remotePort);
+            }
+        },
+        [this](const std::vector<DiscoveredDevice>& devices) {
+            discoveredDevices_ = devices;
+            const auto now = nowMs();
+            if (identity_) {
+                if (config_.trusted && !mainActive_ && !mainLink_ &&
+                    phase_ != EnginePhase::pairing && !initialLink_ && !pinnedLink_) {
+                    for (const auto& d : devices) {
+                        if (d.purpose == DiscoveryPurpose::main && d.deviceId == config_.peer &&
+                            d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
+                            !d.host.empty() && d.tcpPort > 0) {
+                            const bool shouldDial =
+                                !mainListener_.isOpen() ||
+                                shouldDialMeshPeer(identity_->deviceId, config_.peer);
+                            if (shouldDial && now - lastAutoConnectDiscoveredAt_ >= 3000) {
+                                lastAutoConnectDiscoveredAt_ = now;
+                                stopMainListener();
+                                appendLog("局域网发现已配对设备主连接端口 " + d.host + ":" +
+                                          std::to_string(d.tcpPort));
+                                beginMain(d.host, d.tcpPort);
+                            }
+                            break;
+                        }
+                    }
+                }
+                for (const auto& d : devices) {
+                    if (d.purpose != DiscoveryPurpose::main || !d.intendedPeer.has_value() ||
+                        *d.intendedPeer != identity_->deviceId || d.host.empty() || d.tcpPort == 0) {
+                        continue;
+                    }
+                    if (config_.trusted && d.deviceId == config_.peer) continue;
+                    if (!trustStore_.findTrusted(d.deviceId)) continue;
+                    auto& session = meshSessions_[d.deviceId];
+                    session.peerId = d.deviceId;
+                    if (session.active || session.link) continue;
+                    const bool shouldDial =
+                        !session.listener.isOpen() ||
+                        shouldDialMeshPeer(identity_->deviceId, d.deviceId);
+                    if (shouldDial && now - session.lastDialAttemptAt >= 3000) {
+                        session.lastDialAttemptAt = now;
+                        session.listener.close();
+                        syncDiscoveryAdvertisements();
+                        beginMeshDial(session, d.host, d.tcpPort);
+                    }
+                }
+            }
+            updateSnapshot();
+        },
+        kLanDiscoveryDefaultPort,
+        [this](const DeviceId& sender, const std::string& host) {
+            handleKnownPeerSeenOnLan(sender, host);
+        });
+    localAddresses_ = discovery_.localInterfaces();
+    lastInterfacePoll_ = nowMs();
+    syncDiscoveryAdvertisements();
+    discovery_.triggerScan(nowMs());
+
+    appendLog("局域网发现服务" +
+              std::string(discovery_.beaconBound() ? "已就绪 (UDP 47652)" : "仅扫描模式"));
+    if (!config_.trusted) {
+        setPhase(EnginePhase::idle, "未配对，点击「添加电脑」自动发现局域网内的 Mac");
+    } else {
+        setPhase(EnginePhase::idle,
+                 "已配对 " + (config_.peerName.empty() ? "Mac" : config_.peerName) +
+                     "，正在局域网寻找对端…");
+        autoConnectAt_ = nowMs() + 800;
+    }
+    updateSnapshot();
+
+    std::uint64_t lastTick = 0;
+    while (!stop_) {
+        {
+            std::deque<EngineCommand> pending;
+            {
+                std::lock_guard lock(commandMutex_);
+                pending.swap(commands_);
+                pendingRemoteBytes_ = 0;
+            }
+            for (const auto& command : pending) {
+                handleCommand(command);
+                if (stop_) break;
+            }
+        }
+        if (stop_) break;
+        const auto loopNow = nowMs();
+        if (auto wake = discovery_.poll(loopNow); wake.has_value()) {
+            if (wake->status == LanDiscoveryService::WakeupResult::Status::ready) {
+                appendLog("对方已开启配对窗口 " + wake->host + ":" +
+                          std::to_string(wake->pairingPort));
+                beginPairing(wake->host, wake->pairingPort);
+            } else if (wake->status == LanDiscoveryService::WakeupResult::Status::timedOut) {
+                if (phase_ == EnginePhase::pairing && !initialLink_ && !pairingAsAcceptor_) {
+                    setPhase(EnginePhase::error, "对方未响应配对请求，请确认对方已打开 DeskFuse");
+                }
+            }
+        }
+        pollListeners(loopNow);
+        if (initialLink_) pollLink(*initialLink_);
+        if (pinnedLink_) pollLink(*pinnedLink_);
+        if (mainLink_) pollLink(*mainLink_);
+        pollMeshSessions(loopNow);
+        pollBulk(loopNow);
+        if (initialLink_ && initialLink_->failed) closeLink(initialLink_, "连接中断");
+        if (pinnedLink_ && pinnedLink_->failed) closeLink(pinnedLink_, "连接中断");
+        if (mainLink_ && mainLink_->failed) closeLink(mainLink_, "连接中断");
+        const auto now = nowMs();
+        if (now - lastTick >= 20) {
+            lastTick = now;
+            tick(now);
+        }
+        if (now - lastSnapshot_ >= 150) {
+            lastSnapshot_ = now;
+            updateSnapshot();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    discovery_.stop();
+    pairingListener_.close();
+    pinnedListener_.close();
+    mainListener_.close();
+    for (auto& [_, s] : meshSessions_) {
+        s.listener.close();
+        closeMeshLink(s, "shutdown");
+    }
+    meshSessions_.clear();
+    disconnect(false);
+    if (bulkDial_.valid()) {
+        try { bulkDial_.get().reset(); }
+        catch (const std::exception& error) { appendLog(error.what()); }
+    }
+    platformNetworkShutdown();
+}
+
+void Engine::handleCommand(const EngineCommand& command) {
+    switch (command.kind) {
+        case EngineCommand::Kind::pair:
+            beginPairing(command.host, command.port);
+            break;
+        case EngineCommand::Kind::connect: {
+            if (!config_.trusted) {
+                setPhase(EnginePhase::error, "尚未配对，请先完成配对");
+                break;
+            }
+            const DiscoveredDevice* discoveredMain = nullptr;
+            if (identity_) {
+                for (const auto& d : discoveredDevices_) {
+                    if (d.purpose == DiscoveryPurpose::main && d.deviceId == config_.peer &&
+                        d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
+                        !d.host.empty() && d.tcpPort > 0) {
+                        discoveredMain = &d;
+                        break;
+                    }
+                }
+            }
+            if (discoveredMain) {
+                beginMain(discoveredMain->host, discoveredMain->tcpPort);
+            } else if (!config_.host.empty() && config_.mainPort > 0) {
+                discovery_.triggerScan(nowMs());
+                beginMain(config_.host, config_.mainPort);
+            } else {
+                discovery_.triggerScan(nowMs());
+                beginWaitForMain();
+            }
+            break;
+        }
+        case EngineCommand::Kind::disconnect:
+            disconnect(true);
+            setPhase(EnginePhase::idle, "已断开");
+            break;
+        case EngineCommand::Kind::forgetPairing:
+            if (config_.trusted) forgetSinglePeer(config_.peer);
+            break;
+        case EngineCommand::Kind::setClipboard:
+            config_.clipboardEnabled = command.enabled;
+            saveConfig();
+            appendLog(command.enabled ? "剪贴板同步已开启" : "剪贴板同步已关闭");
+            break;
+        case EngineCommand::Kind::setInput:
+            config_.inputAllowed = command.enabled;
+            inputAllowed_ = command.enabled;
+            saveConfig();
+            if (!command.enabled) {
+                if (lease_) revokeLease(3);
+                auto msg = roleMachine_.closeIncomingControl();
+                if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+            } else {
+                auto msg = roleMachine_.resumeIncomingControl();
+                if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+                if (mainActive_) announceTargets(true);
+            }
+            appendLog(command.enabled ? "已允许远程键鼠控制" : "已停止远程键鼠控制");
+            break;
+        case EngineCommand::Kind::enableLocalController: {
+            if (!identity_) break;
+            if (lease_) revokeLease(3);
+            const auto msgs = roleMachine_.enableLocalController(identity_->deviceId, epochMs(), nowMs());
+            config_.localControllerEnabled = true;
+            config_.localClaimedAtMs = roleMachine_.localClaimedAtMs().value_or(epochMs());
+            saveConfig();
+            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
+                for (const auto& m : msgs) sendLease(m);
+            }
+            rebuildScreenLayout();
+            syncEdgeMonitor();
+            appendLog("已在此 Windows 启用键鼠主控");
+            break;
+        }
+        case EngineCommand::Kind::stopLocalController: {
+            stopControlMac(true);
+            const auto msgs = roleMachine_.stopLocalController(nowMs());
+            config_.localControllerEnabled = false;
+            config_.localClaimedAtMs = 0;
+            saveConfig();
+            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
+                for (const auto& m : msgs) sendLease(m);
+            }
+            syncEdgeMonitor();
+            appendLog("已结束本机主控");
+            break;
+        }
+        case EngineCommand::Kind::closeIncomingControl: {
+            if (lease_) revokeLease(3);
+            const auto msg = roleMachine_.closeIncomingControl();
+            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+            appendLog("已关闭远程控制");
+            break;
+        }
+        case EngineCommand::Kind::resumeIncomingControl: {
+            const auto msg = roleMachine_.resumeIncomingControl();
+            if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(msg);
+            appendLog("已恢复接受远程控制");
+            break;
+        }
+        case EngineCommand::Kind::setScreenCrossing:
+            screenCrossingEnabled_ = command.enabled;
+            config_.screenCrossingEnabled = command.enabled;
+            saveConfig();
+            if (!screenCrossingEnabled_ && (controllerCapturing_ || controllerRequesting_)) {
+                stopControlMac(true);
+            }
+            syncEdgeMonitor();
+            appendLog(screenCrossingEnabled_ ? "已开启边缘跨屏" : "已暂停边缘跨屏");
+            break;
+        case EngineCommand::Kind::returnToLocal:
+            if (controllerCapturing_ || controllerRequesting_) {
+                boundaryCooldownUntil_ = nowMs() + 250;
+                stopControlMac(true);
+            }
+            syncEdgeMonitor();
+            break;
+        case EngineCommand::Kind::setPeerInLayout:
+            config_.peerIncludedInLayout = command.enabled;
+            if (!command.enabled && (controllerCapturing_ || controllerRequesting_)) {
+                stopControlMac(true);
+            }
+            saveConfig();
+            rebuildScreenLayout();
+            syncEdgeMonitor();
+            appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布");
+            break;
+        case EngineCommand::Kind::movePeerLayout: {
+            std::optional<std::pair<double, double>> updated;
+            {
+                std::lock_guard lock(layoutMutex_);
+                updated = screenLayout_.commitMovePeer(command.dx, command.dy);
+            }
+            if (updated) {
+                config_.hasPeerLayoutOffset = true;
+                config_.peerLayoutOffsetX = updated->first;
+                config_.peerLayoutOffsetY = updated->second;
+                ++layoutRevision_;
+                saveConfig();
+                syncEdgeMonitor();
+            }
+            break;
+        }
+        case EngineCommand::Kind::requestWallpapers:
+            refreshLocalWallpaper();
+            requestPeerWallpapers();
+            break;
+        case EngineCommand::Kind::edgeSample:
+            handleEdgeSample(command.edgeSample);
+            break;
+        case EngineCommand::Kind::setAddress:
+            config_.host = command.host;
+            if (command.port > 0) config_.mainPort = command.port;
+            saveConfig();
+            break;
+        case EngineCommand::Kind::controlMac:
+            toggleControlMac();
+            break;
+        case EngineCommand::Kind::capture:
+            handleCapture(command.capture);
+            break;
+        case EngineCommand::Kind::openRemote:
+            try {
+                if (!supportsRemoteView() || remoteStream_) throw WireError("remote view unavailable");
+                if (closingRemoteStream_) {
+                    mainLink_->mux.cancelData(closingRemoteStream_);
+                    closingRemoteStream_ = 0;
+                }
+                Bytes header;
+                append(header, std::string_view{"DF2VIEW1"});
+                append(header, mainBinding_.session);
+                storeLE64(header, mainBinding_.generation);
+                header.resize(102);
+                remoteStream_ = mainLink_->mux.open(Channel::data, header);
+            } catch (const std::exception& error) {
+                appendLog(error.what());
+                if (remoteStream_) stopRemoteView();
+                else {
+                    std::lock_guard lock(remoteMutex_);
+                    ++remoteDisconnects_;
+                }
+            }
+            break;
+        case EngineCommand::Kind::sendRemote:
+            if (remoteStream_ && mainLink_) {
+                if (mainLink_->mux.canEnqueue(remoteStream_, command.data.size()))
+                    mainLink_->mux.enqueue(remoteStream_, command.data);
+                else stopRemoteView();
+            }
+            return;
+        case EngineCommand::Kind::closeRemote:
+            stopRemoteView(true);
+            break;
+        case EngineCommand::Kind::sendFile:
+            if (supportsTransfer()) transfer_.send(command.path);
+            break;
+        case EngineCommand::Kind::acceptFile:
+            if (supportsTransfer() && transfer_.snapshot().offerId == command.offerId) transfer_.accept(command.path);
+            break;
+        case EngineCommand::Kind::declineFile:
+            if (supportsTransfer()) transfer_.decline();
+            break;
+        case EngineCommand::Kind::copyHistoryItem: {
+            std::optional<std::map<std::string, Bytes>> formats;
+            {
+                std::lock_guard lock(historyMutex_);
+                formats = history_.loadFormats(command.itemId);
+            }
+            if (formats && !formats->empty()) {
+                if (platform_.writeClipboard(*formats)) {
+                    lastAppliedHash_ = hashClipboardFormats(*formats);
+                    clipboardAppliedSerial_ = platform_.clipboardSerial();
+                    clipboardSerialSeen_ = clipboardAppliedSerial_;
+                    clipboardSuppressedUntil_ = nowMs() + 800;
+                    appendLog("已从历史记录复制到剪贴板");
+                    if (config_.clipboardEnabled && mainActive_ && mainLink_ &&
+                        (mainCapabilities_ & capClipboard) != 0) {
+                        sendLocalClipboard(true);
+                    }
+                } else {
+                    appendLog("写入剪贴板失败");
+                }
+            }
+            break;
+        }
+        case EngineCommand::Kind::toggleFavorite: {
+            std::lock_guard lock(historyMutex_);
+            history_.toggleFavorite(command.itemId);
+            break;
+        }
+        case EngineCommand::Kind::deleteHistoryItem: {
+            std::lock_guard lock(historyMutex_);
+            history_.deleteItem(command.itemId);
+            break;
+        }
+        case EngineCommand::Kind::clearHistory: {
+            std::size_t removed = 0;
+            {
+                std::lock_guard lock(historyMutex_);
+                removed = history_.clearNonProtected();
+            }
+            appendLog("已清理 " + std::to_string(removed) + " 条历史记录");
+            break;
+        }
+        case EngineCommand::Kind::createList: {
+            std::lock_guard lock(historyMutex_);
+            history_.createList(command.auxText, epochMs());
+            break;
+        }
+        case EngineCommand::Kind::createListWithItem: {
+            std::lock_guard lock(historyMutex_);
+            history_.createListWithItem(command.auxText, command.itemId, epochMs());
+            break;
+        }
+        case EngineCommand::Kind::deleteList: {
+            std::lock_guard lock(historyMutex_);
+            history_.deleteList(command.itemId);
+            break;
+        }
+        case EngineCommand::Kind::toggleItemInList: {
+            std::lock_guard lock(historyMutex_);
+            history_.toggleItemInList(command.itemId, command.auxText);
+            break;
+        }
+        case EngineCommand::Kind::refreshDiscovery:
+            discovery_.triggerScan(nowMs());
+            localAddresses_ = discovery_.localInterfaces();
+            lastInterfacePoll_ = nowMs();
+            break;
+        case EngineCommand::Kind::pairDiscovered:
+            pairDiscovered(command.auxText);
+            break;
+        case EngineCommand::Kind::startPairingWindow:
+            beginAcceptingPairing(120000);
+            break;
+        case EngineCommand::Kind::stopPairingWindow:
+            stopPairingWindow("local-window-closed");
+            break;
+        case EngineCommand::Kind::approvePairing:
+            approvePairing(command.auxText);
+            break;
+        case EngineCommand::Kind::rejectPairing:
+            rejectPairing(command.auxText);
+            break;
+        case EngineCommand::Kind::waitForConnection:
+            beginWaitForMain();
+            break;
+        case EngineCommand::Kind::selectPeer: {
+            if (auto target = parsePeerKey(command.itemId)) {
+                switchPrimaryPeer(*target);
+            }
+            break;
+        }
+        case EngineCommand::Kind::connectPeer: {
+            auto target = parsePeerKey(command.itemId);
+            if (!target && config_.trusted) target = config_.peer;
+            if (!target || !trustStore_.findTrusted(*target)) break;
+            if (!config_.trusted || *target != config_.peer) {
+                switchPrimaryPeer(*target);
+            }
+            if (!command.host.empty()) config_.host = command.host;
+            if (command.port > 0) config_.mainPort = command.port;
+            saveConfig();
+            const DiscoveredDevice* discoveredMain = nullptr;
+            if (identity_) {
+                for (const auto& d : discoveredDevices_) {
+                    if (d.purpose == DiscoveryPurpose::main && d.deviceId == config_.peer &&
+                        d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
+                        !d.host.empty() && d.tcpPort > 0) {
+                        discoveredMain = &d;
+                        break;
+                    }
+                }
+            }
+            if (!command.host.empty() && command.port > 0) {
+                beginMain(command.host, command.port);
+            } else if (discoveredMain) {
+                beginMain(discoveredMain->host, discoveredMain->tcpPort);
+            } else if (!config_.host.empty() && config_.mainPort > 0) {
+                discovery_.triggerScan(nowMs());
+                beginMain(config_.host, config_.mainPort);
+            } else {
+                discovery_.triggerScan(nowMs());
+                beginWaitForMain();
+            }
+            break;
+        }
+        case EngineCommand::Kind::disconnectPeer: {
+            auto target = parsePeerKey(command.itemId);
+            if (!target || (config_.trusted && *target == config_.peer)) {
+                disconnect(true);
+                setPhase(EnginePhase::idle, "已断开");
+            } else if (auto it = meshSessions_.find(*target); it != meshSessions_.end()) {
+                it->second.listener.close();
+                closeMeshLink(it->second, "user-disconnect");
+                syncDiscoveryAdvertisements();
+            }
+            break;
+        }
+        case EngineCommand::Kind::forgetPeer: {
+            auto target = parsePeerKey(command.itemId);
+            if (!target && config_.trusted) target = config_.peer;
+            if (target) forgetSinglePeer(*target);
+            break;
+        }
+        case EngineCommand::Kind::forgetAllPeers:
+            forgetAllTrustedPeers();
+            break;
+        case EngineCommand::Kind::waitForPeerConnection: {
+            auto target = parsePeerKey(command.itemId);
+            if (!target || (config_.trusted && *target == config_.peer)) {
+                beginWaitForMain();
+            } else if (trustStore_.findTrusted(*target)) {
+                auto& s = meshSessions_[*target];
+                s.peerId = *target;
+                beginMeshListen(s);
+            }
+            break;
+        }
+        case EngineCommand::Kind::quit:
+            stop_ = true;
+            break;
+    }
+    updateSnapshot();
+}
+
+void Engine::beginPairing(const std::string& host, std::uint16_t port) {
+    if (!identity_ || host.empty() || port == 0) {
+        setPhase(EnginePhase::error, "配对地址或端口无效");
+        return;
+    }
+    discovery_.cancelWakeup();
+    pairingListener_.close();
+    pinnedListener_.close();
+    closeLink(pinnedLink_, "start-pairing");
+    closeLink(initialLink_, "start-pairing");
+    pairingAsAcceptor_ = false;
+    pendingPairRequest_.reset();
+    pairLocalApproved_ = false;
+    pairInitialHelloSent_ = false;
+    pairPinnedCompleteSent_ = false;
+    pairPendingMainPort_ = 0;
+    pairPendingPeerHost_.clear();
+    pairTargetHost_ = host;
+    if (!mainActive_) {
+        setPhase(EnginePhase::pairing, "正在连接对端配对端口 " + host + ":" + std::to_string(port) + "…");
+    }
+    pairingPeer_ = DeviceId{};
+    pairingInitiatorNonce_ = randomBytes(32);
+    pairingAcceptorNonce_.clear();
+    pairingContext_.clear();
+    pairingPeerName_.clear();
+    pairHelloReceived_ = false;
+    pairConfirmReceived_ = false;
+    pairPinnedEndpointReceived_ = false;
+    pairCompleteSent_ = false;
+    pairCompleteReceived_ = false;
+    pairCommitted_ = false;
+    pairPinnedPort_ = 0;
+    pairDeadline_ = nowMs() + 120000;
+    initialLink_ = makeLink(host, port, std::string(pairingAlpn), std::nullopt, "pair");
+    if (!initialLink_) {
+        if (!mainActive_) {
+            setPhase(EnginePhase::error, "无法连接到对端配对端口；请确认对方已打开 DeskFuse");
+        } else {
+            appendLog("无法连接到对端配对端口；请确认对方已打开 DeskFuse");
+        }
+        return;
+    }
+    phaseStarted_ = nowMs();
+    PairingMessage hello;
+    hello.kind = PairingKind::hello;
+    hello.device = identity_->deviceId;
+    hello.initiator = true;
+    hello.nonce = pairingInitiatorNonce_;
+    sendPairing(*initialLink_, hello);
+    PairingMessage name;
+    name.kind = PairingKind::deviceName;
+    name.name = localDeviceName_;
+    sendPairing(*initialLink_, name);
+    appendLog("已连接对端配对端口，等待对方在屏幕上允许");
+}
+
+void Engine::beginAcceptingPairing(std::uint64_t durationMs) {
+    if (!identity_) return;
+    discovery_.cancelWakeup();
+    closeLink(pinnedLink_, "restart pairing window");
+    closeLink(initialLink_, "restart pairing window");
+    pairingListener_.close();
+    pinnedListener_.close();
+    pairingAsAcceptor_ = true;
+    pendingPairRequest_.reset();
+    pairLocalApproved_ = false;
+    pairInitialHelloSent_ = false;
+    pairPinnedCompleteSent_ = false;
+    pairPendingMainPort_ = 0;
+    pairPendingPeerHost_.clear();
+    pairingPeer_ = DeviceId{};
+    pairingInitiatorNonce_.clear();
+    pairingAcceptorNonce_ = randomBytes(32);
+    pairingContext_.clear();
+    pairingPeerName_.clear();
+    pairHelloReceived_ = false;
+    pairConfirmReceived_ = false;
+    pairPinnedEndpointReceived_ = false;
+    pairCompleteSent_ = false;
+    pairCompleteReceived_ = false;
+    pairCommitted_ = false;
+    pairPinnedPort_ = 0;
+
+    std::string err;
+    if (!pairingListener_.listen(0, &err)) {
+        pairingAsAcceptor_ = false;
+        syncDiscoveryAdvertisements();
+        appendLog("无法开启配对监听端口: " + err);
+        setPhase(EnginePhase::error, "无法开启本机配对端口: " + err);
+        return;
+    }
+    const auto now = nowMs();
+    phaseStarted_ = now;
+    pairDeadline_ = now + (durationMs == 0 ? 120000 : durationMs);
+    localAddresses_ = discovery_.localInterfaces();
+    lastInterfacePoll_ = now;
+    syncDiscoveryAdvertisements();
+    if (!mainActive_) {
+        setPhase(EnginePhase::pairing, "正在等待附近设备发起配对…");
+    }
+    appendLog("配对窗口已开启 (TCP " + std::to_string(pairingListener_.port()) + ")");
+}
+
+void Engine::stopPairingWindow(const std::string& reason) {
+    discovery_.cancelWakeup();
+    if (pairingAsAcceptor_ && !pairCommitted_ && !pairingContext_.empty()) {
+        PairingMessage cancel;
+        cancel.kind = PairingKind::cancel;
+        cancel.context = pairingContext_;
+        if (initialLink_ && initialLink_->controlId != 0 && !initialLink_->failed) {
+            try { sendPairing(*initialLink_, cancel); } catch (...) {}
+        }
+        if (pinnedLink_ && pinnedLink_->controlId != 0 && !pinnedLink_->failed) {
+            try { sendPairing(*pinnedLink_, cancel); } catch (...) {}
+        }
+    }
+    pairingListener_.close();
+    pinnedListener_.close();
+    closeLink(pinnedLink_, reason);
+    closeLink(initialLink_, reason);
+    pairingAsAcceptor_ = false;
+    pendingPairRequest_.reset();
+    pairLocalApproved_ = false;
+    pairInitialHelloSent_ = false;
+    pairPinnedCompleteSent_ = false;
+    pairPendingMainPort_ = 0;
+    pairDeadline_ = 0;
+    syncDiscoveryAdvertisements();
+    if (!mainActive_ && !mainLink_ && phase_ == EnginePhase::pairing) {
+        if (config_.trusted) {
+            setPhase(EnginePhase::idle,
+                     "已配对 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
+        } else {
+            setPhase(EnginePhase::idle, "未配对，点击「添加电脑」自动发现局域网内的 Mac");
+        }
+    }
+    updateSnapshot();
+}
+
+void Engine::approvePairing(const std::string& contextHex) {
+    if (!pairingAsAcceptor_ || !pendingPairRequest_ || !initialLink_ ||
+        !pairHelloReceived_ || !pairConfirmReceived_ || pairLocalApproved_) {
+        return;
+    }
+    if (!contextHex.empty() && pendingPairRequest_->contextHex != contextHex) return;
+    pairLocalApproved_ = true;
+    pendingPairRequest_.reset();
+
+    try {
+        PairingMessage confirm;
+        confirm.kind = PairingKind::confirm;
+        confirm.context = pairingContext_;
+        sendPairing(*initialLink_, confirm);
+
+        std::string err;
+        if (!pinnedListener_.listen(0, &err)) {
+            failPairing("无法开启配对确认端口: " + err);
+            return;
+        }
+        PairingMessage pinnedEp;
+        pinnedEp.kind = PairingKind::pinnedEndpoint;
+        pinnedEp.context = pairingContext_;
+        pinnedEp.port = pinnedListener_.port();
+        sendPairing(*initialLink_, pinnedEp);
+        pairPinnedDeadline_ = nowMs() + 15000;
+        setPhase(EnginePhase::pairing, "已允许配对，正在确认双向信任…");
+        appendLog("已允许来自「" + pairingPeerName_ + "」的配对请求 (确认端口 " +
+                  std::to_string(pinnedListener_.port()) + ")");
+    } catch (const std::exception& e) {
+        failPairing(std::string("发送配对允许失败: ") + e.what());
+    }
+}
+
+void Engine::rejectPairing(const std::string& contextHex) {
+    if (!pendingPairRequest_) return;
+    if (!contextHex.empty() && pendingPairRequest_->contextHex != contextHex) return;
+    if (pairingPeer_ != DeviceId{}) {
+        rejectedPairWakeCooldown_[pairingPeer_] = nowMs() + 60000;
+    }
+    appendLog("已拒绝来自「" + pendingPairRequest_->peerName + "」的配对请求");
+    stopPairingWindow("local-rejected");
+    if (!mainActive_ && !mainLink_) {
+        setPhase(EnginePhase::idle, "已拒绝配对请求");
+    }
+}
+
+void Engine::pairDiscovered(const std::string& fingerprint) {
+    if (!identity_ || fingerprint.empty()) return;
+    const DiscoveredDevice* target = nullptr;
+    for (const auto& d : discoveredDevices_) {
+        if (d.fingerprint == fingerprint &&
+            (d.purpose == DiscoveryPurpose::pairing || d.purpose == DiscoveryPurpose::presence)) {
+            target = &d;
+            break;
+        }
+    }
+    if (!target) {
+        setPhase(EnginePhase::error, "附近未找到该设备，请刷新后再试");
+        return;
+    }
+    const auto chosen = *target;
+    stopPairingWindow("switch-to-initiator");
+    if (chosen.purpose == DiscoveryPurpose::pairing && chosen.tcpPort > 0) {
+        beginPairing(chosen.host, chosen.tcpPort);
+        return;
+    }
+    pairingAsAcceptor_ = false;
+    pendingPairRequest_.reset();
+    pairLocalApproved_ = false;
+    pairCommitted_ = false;
+    pairTargetHost_ = chosen.host;
+    phaseStarted_ = nowMs();
+    pairDeadline_ = phaseStarted_ + 120000;
+    if (!mainActive_) {
+        setPhase(EnginePhase::pairing, "正在请求 " + chosen.name + " 开启配对…");
+    }
+    appendLog("向 " + chosen.name + " (" + chosen.host + ") 发送局域网配对唤醒");
+    discovery_.startWakeup(chosen.deviceId, chosen.host, chosen.beaconPort, phaseStarted_);
+}
+
+void Engine::beginWaitForMain() {
+    if (!identity_ || !config_.trusted) {
+        setPhase(EnginePhase::error, "尚未配对，无法等待连接");
+        return;
+    }
+    if (mainActive_) return;
+    if (mainLink_) closeLink(mainLink_, "switch-to-wait");
+    if (!mainListener_.isOpen()) {
+        std::string err;
+        if (!mainListener_.listen(0, &err)) {
+            appendLog("无法开启主会话等待端口: " + err);
+            setPhase(EnginePhase::error, "无法开启等待端口: " + err);
+            return;
+        }
+    }
+    localAddresses_ = discovery_.localInterfaces();
+    lastInterfacePoll_ = nowMs();
+    syncDiscoveryAdvertisements();
+    setPhase(EnginePhase::idle,
+             "正在等待 " + (config_.peerName.empty() ? "Mac" : config_.peerName) + " 连接…");
+    appendLog("主会话等待端口已开启 (TCP " + std::to_string(mainListener_.port()) + ")");
+}
+
+void Engine::stopMainListener() {
+    if (!mainListener_.isOpen()) return;
+    mainListener_.close();
+    syncDiscoveryAdvertisements();
+}
+
+void Engine::startAcceptorMainAfterPairing() {
+    if (!identity_ || !config_.trusted || !pinnedLink_) return;
+    if (!pairPendingPeerHost_.empty()) {
+        config_.host = pairPendingPeerHost_;
+        saveConfig();
+    }
+    if (!mainListener_.isOpen()) {
+        std::string err;
+        if (!mainListener_.listen(0, &err)) {
+            appendLog("配对完成后无法开启主会话端口: " + err);
+            setPhase(EnginePhase::error, "配对已保存，但无法开启主连接端口: " + err);
+            return;
+        }
+    }
+    syncDiscoveryAdvertisements();
+    try {
+        PairingMessage mainEp;
+        mainEp.kind = PairingKind::mainEndpoint;
+        mainEp.context = pairingContext_;
+        mainEp.port = mainListener_.port();
+        sendPairing(*pinnedLink_, mainEp);
+        appendLog("已通知对端主会话端口 (TCP " + std::to_string(mainListener_.port()) + ")");
+        setPhase(EnginePhase::connecting, "配对已保存，正在等待对端建立主会话…");
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送主会话端口失败: ") + e.what());
+    }
+}
+
+void Engine::syncDiscoveryAdvertisements() {
+    if (!discovery_.isRunning()) return;
+    std::vector<LanAdvertisement> ads;
+    if (pairingAsAcceptor_ && pairingListener_.isOpen() && !initialLink_) {
+        ads.push_back(LanAdvertisement{DiscoveryPurpose::pairing, pairingListener_.port(),
+                                       std::nullopt, localDeviceName_});
+    } else {
+        ads.push_back(LanAdvertisement{DiscoveryPurpose::presence, 0,
+                                       std::nullopt, localDeviceName_});
+    }
+    if (mainListener_.isOpen() && config_.trusted && config_.peer != DeviceId{}) {
+        ads.push_back(LanAdvertisement{DiscoveryPurpose::main, mainListener_.port(),
+                                       config_.peer, localDeviceName_});
+    }
+    for (const auto& [peerId, session] : meshSessions_) {
+        if (session.listener.isOpen() && !session.active &&
+            trustStore_.findTrusted(peerId) != nullptr) {
+            ads.push_back(LanAdvertisement{DiscoveryPurpose::main, session.listener.port(),
+                                           peerId, localDeviceName_});
+        }
+    }
+    discovery_.updateAdvertisements(std::move(ads));
+}
+
+void Engine::pollListeners(std::uint64_t now) {
+    if (!identity_) return;
+    if (pairingListener_.isOpen() && !initialLink_) {
+        std::string err;
+        auto tls = pairingListener_.pollAccept(*identity_, std::string(pairingAlpn),
+                                               std::nullopt, &err, 3000);
+        if (tls) {
+            if (tls->peerPin() == identity_->deviceId) {
+                appendLog("忽略本机回环配对连接");
+                tls->close();
+            } else {
+                pairingListener_.close();
+                syncDiscoveryAdvertisements();
+                pairPendingPeerHost_ = tls->remoteHost();
+                initialLink_ = acceptLink(std::move(tls), "pair");
+                phaseStarted_ = now;
+                appendLog("已接受来自 " + initialLink_->host + " 的配对连接");
+            }
+        } else if (!err.empty()) {
+            appendLog("配对入站 TLS 握手失败: " + err);
+        }
+    }
+    if (pinnedListener_.isOpen() && !pinnedLink_ && pairingAsAcceptor_ && pairLocalApproved_) {
+        std::string err;
+        auto tls = pinnedListener_.pollAccept(*identity_, std::string(pairingAlpn),
+                                              pairingPeer_, &err, 3000);
+        if (tls) {
+            pinnedListener_.close();
+            pinnedLink_ = acceptLink(std::move(tls), "pinned");
+            phaseStarted_ = now;
+            appendLog("已接受配对双向证书确认连接");
+        } else if (!err.empty()) {
+            appendLog("配对确认入站 TLS 失败: " + err);
+        }
+    }
+    if (mainListener_.isOpen() && !mainLink_ && config_.trusted) {
+        std::string err;
+        auto tls = mainListener_.pollAccept(*identity_, std::string(mainAlpn),
+                                            config_.peer, &err, 3000);
+        if (tls) {
+            mainListener_.close();
+            syncDiscoveryAdvertisements();
+            mainIsInitiator_ = false;
+            mainLink_ = acceptLink(std::move(tls), "main");
+            if (!mainLink_->host.empty()) {
+                config_.host = mainLink_->host;
+                saveConfig();
+            }
+            mainHelloReceived_ = false;
+            mainReadyReceived_ = false;
+            mainReadySent_ = false;
+            mainActive_ = false;
+            mainCapabilities_ = 0;
+            pendingHeartbeat_ = 0;
+            phaseStarted_ = now;
+            setPhase(EnginePhase::connecting, "已收到主会话连接，正在协商会话…");
+            appendLog("已接受来自 " + mainLink_->host + " 的主连接");
+        } else if (!err.empty()) {
+            appendLog("主会话入站 TLS 失败: " + err);
+        }
+    }
+}
+
+void Engine::failPairing(const std::string& statusMessage) {
+    discovery_.cancelWakeup();
+    pairingListener_.close();
+    pinnedListener_.close();
+    closeLink(pinnedLink_, "pairing failed");
+    closeLink(initialLink_, "pairing failed");
+    pairingAsAcceptor_ = false;
+    pendingPairRequest_.reset();
+    pairLocalApproved_ = false;
+    pairInitialHelloSent_ = false;
+    pairPinnedCompleteSent_ = false;
+    pairPendingMainPort_ = 0;
+    pairDeadline_ = 0;
+    syncDiscoveryAdvertisements();
+    setPhase(EnginePhase::error, statusMessage);
+}
+
+void Engine::beginMain(const std::string& host, std::uint16_t port) {
+    if (!identity_ || !config_.trusted || host.empty() || port == 0) {
+        setPhase(EnginePhase::error, "主连接参数无效");
+        return;
+    }
+    stopMainListener();
+    if (mainLink_) closeLink(mainLink_, "replace");
+    mainIsInitiator_ = true;
+    setPhase(EnginePhase::connecting, "正在连接主会话 " + host + ":" + std::to_string(port) + "…");
+    mainLink_ = makeLink(host, port, std::string(mainAlpn), config_.peer, "main");
+    if (!mainLink_) {
+        setPhase(EnginePhase::error, "无法建立主连接，请确认对方已打开 DeskFuse");
+        return;
+    }
+    mainHelloReceived_ = false;
+    mainReadyReceived_ = false;
+    mainReadySent_ = false;
+    mainActive_ = false;
+    mainCapabilities_ = 0;
+    pendingHeartbeat_ = 0;
+    phaseStarted_ = nowMs();
+    mainBinding_.session = randomUuid();
+    mainBinding_.generation = 1;
+    ControlHello hello;
+    hello.device = identity_->deviceId;
+    hello.initiator = true;
+    hello.binding = mainBinding_;
+    hello.version = 2;
+    hello.capabilities = localCapabilities;
+    hello.required = capHeartbeat;
+    hello.receiveMaximum = 2 * 1024 * 1024;
+    sendControl(encodeControlHello(hello));
+    config_.host = host;
+    config_.mainPort = port;
+    saveConfig();
+    appendLog("主连接 TLS 已建立，正在协商会话");
+}
+
+void Engine::disconnect(bool keepTrust) {
+    (void)keepTrust;
+    discovery_.cancelWakeup();
+    pairingListener_.close();
+    pinnedListener_.close();
+    mainListener_.close();
+    pairingAsAcceptor_ = false;
+    pendingPairRequest_.reset();
+    pairLocalApproved_ = false;
+    pairInitialHelloSent_ = false;
+    pairPinnedCompleteSent_ = false;
+    pairPendingMainPort_ = 0;
+    pairDeadline_ = 0;
+    stopControlMac(false);
+    if (edgeMonitorRunning_) {
+        platform_.stopEdgeMonitor();
+        edgeMonitorRunning_ = false;
+    }
+    if (lease_) {
+        platform_.releaseInput();
+        lease_.reset();
+        held_.clear();
+        motionGate_ = false;
+    }
+    roleMachine_.setPeerDisconnected();
+    closeLink(mainLink_, "disconnect");
+    closeLink(pinnedLink_, "disconnect");
+    closeLink(initialLink_, "disconnect");
+    mainActive_ = false;
+    pingRttMs_ = -1;
+    primaryLastSentMembership_.clear();
+    peerTargets_.clear();
+    mainHelloReceived_ = false;
+    mainReadyReceived_ = false;
+    mainReadySent_ = false;
+    outgoingClip_.reset();
+    incomingClip_.reset();
+    pairConfirmReceived_ = false;
+    pairPinnedEndpointReceived_ = false;
+    pairCompleteSent_ = false;
+    pairCompleteReceived_ = false;
+    pairCommitted_ = false;
+    futureMotion_.clear();
+    syncDiscoveryAdvertisements();
+    rebuildScreenLayout();
+}
+
+void Engine::loadConfig() {
+    trustStore_.clear();
+    auto path = toPath(directory_ + "/peer.json");
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto root = Json::parse(text);
+    if (!root || !root->isObject()) {
+        appendLog("配对配置无法解析，已忽略");
+        return;
+    }
+
+    auto parseDeviceId = [](const Json* node, DeviceId& out) -> bool {
+        if (!node || !node->isArray() || node->asArray().size() != 32) return false;
+        for (std::size_t i = 0; i < 32; ++i) {
+            const auto& b = node->asArray()[i];
+            if (!b.isNumber() || b.asInt() < 0 || b.asInt() > 255) return false;
+            out[i] = static_cast<std::uint8_t>(b.asInt());
+        }
+        return true;
+    };
+    auto parseDisplays = [](const Json* node) -> std::vector<DisplayDescriptor> {
+        std::vector<DisplayDescriptor> result;
+        if (!node || !node->isArray()) return result;
+        for (const auto& item : node->asArray()) {
+            if (!item.isObject()) continue;
+            auto id = item.find("id");
+            auto name = item.find("name");
+            auto x = item.find("x");
+            auto y = item.find("y");
+            auto w = item.find("width");
+            auto h = item.find("height");
+            if (!id || !id->isString() || !w || !w->isNumber() || !h || !h->isNumber()) continue;
+            DisplayDescriptor d;
+            d.id = id->asString();
+            d.name = (name && name->isString() && !name->asString().empty()) ? name->asString() : d.id;
+            d.x = (x && x->isNumber()) ? x->asDouble() : 0.0;
+            d.y = (y && y->isNumber()) ? y->asDouble() : 0.0;
+            d.width = w->asDouble();
+            d.height = h->asDouble();
+            if (d.width >= 1 && d.height >= 1) result.push_back(std::move(d));
+        }
+        return result;
+    };
+
+    if (auto lc = root->find("localControllerEnabled"); lc && lc->isBool())
+        config_.localControllerEnabled = lc->asBool();
+    if (auto lcm = root->find("localClaimedAtMs"); lcm && lcm->isNumber() && lcm->asInt() >= 0)
+        config_.localClaimedAtMs = static_cast<std::uint64_t>(lcm->asInt());
+    if (auto sc = root->find("screenCrossingEnabled"); sc && sc->isBool())
+        config_.screenCrossingEnabled = sc->asBool();
+
+    const auto nowSec = static_cast<std::int64_t>(epochMs() / 1000);
+    if (auto peersArr = root->find("peers"); peersArr && peersArr->isArray()) {
+        for (const auto& item : peersArr->asArray()) {
+            if (!item.isObject()) continue;
+            TrustedPeerRecord rec;
+            if (!parseDeviceId(item.find("device"), rec.deviceId)) continue;
+            auto ctx = item.find("context");
+            if (!ctx || !ctx->isString()) continue;
+            auto decoded = base64Decode(ctx->asString());
+            if (!decoded || decoded->size() != 32) continue;
+            rec.pairingContext = std::move(*decoded);
+            if (auto n = item.find("name"); n && n->isString()) rec.displayName = n->asString();
+            if (auto ts = item.find("trustedAtEpochSeconds"); ts && ts->isNumber())
+                rec.trustedAtEpochSeconds = ts->asInt();
+            else
+                rec.trustedAtEpochSeconds = nowSec;
+            DeviceId intro{};
+            if (parseDeviceId(item.find("introducedBy"), intro)) rec.introducedBy = intro;
+            if (auto rev = item.find("revoked"); rev && rev->isBool()) rec.revoked = rev->asBool();
+            if (auto h = item.find("host"); h && h->isString()) rec.host = h->asString();
+            if (auto p = item.find("mainPort"); p && p->isNumber() && p->asInt() > 0 && p->asInt() <= 65535)
+                rec.mainPort = static_cast<std::uint16_t>(p->asInt());
+            if (auto cb = item.find("clipboardEnabled"); cb && cb->isBool())
+                rec.clipboardEnabled = cb->asBool();
+            if (auto in = item.find("inputAllowed"); in && in->isBool())
+                rec.inputAllowed = in->asBool();
+            if (auto pi = item.find("peerIncludedInLayout"); pi && pi->isBool())
+                rec.peerIncludedInLayout = pi->asBool();
+            if (auto ho = item.find("hasPeerLayoutOffset"); ho && ho->isBool())
+                rec.hasPeerLayoutOffset = ho->asBool();
+            if (auto ox = item.find("peerLayoutOffsetX"); ox && ox->isNumber())
+                rec.peerLayoutOffsetX = ox->asDouble();
+            if (auto oy = item.find("peerLayoutOffsetY"); oy && oy->isNumber())
+                rec.peerLayoutOffsetY = oy->asDouble();
+            rec.cachedPeerDisplays = parseDisplays(item.find("cachedPeerDisplays"));
+            trustStore_.loadEntry(std::move(rec));
+        }
+        if (auto exclArr = root->find("excludedPeers"); exclArr && exclArr->isArray()) {
+            for (const auto& item : exclArr->asArray()) {
+                if (!item.isObject()) continue;
+                ExcludedPeerRecord excl;
+                if (!parseDeviceId(item.find("device"), excl.deviceId)) continue;
+                if (auto ts = item.find("excludedAtEpochSeconds"); ts && ts->isNumber())
+                    excl.excludedAtEpochSeconds = ts->asInt();
+                trustStore_.loadExcluded(std::move(excl));
+            }
+        }
+    } else {
+        auto trusted = root->find("trusted");
+        if (trusted && trusted->isBool() && trusted->asBool()) {
+            TrustedPeerRecord rec;
+            auto ctx = root->find("context");
+            if (parseDeviceId(root->find("device"), rec.deviceId) && ctx && ctx->isString()) {
+                auto decoded = base64Decode(ctx->asString());
+                if (decoded && decoded->size() == 32) {
+                    rec.pairingContext = std::move(*decoded);
+                    rec.trustedAtEpochSeconds = nowSec;
+                    if (auto n = root->find("name"); n && n->isString()) rec.displayName = n->asString();
+                    if (auto h = root->find("host"); h && h->isString()) rec.host = h->asString();
+                    if (auto p = root->find("mainPort"); p && p->isNumber() && p->asInt() > 0 && p->asInt() <= 65535)
+                        rec.mainPort = static_cast<std::uint16_t>(p->asInt());
+                    if (auto cb = root->find("clipboardEnabled"); cb && cb->isBool())
+                        rec.clipboardEnabled = cb->asBool();
+                    if (auto in = root->find("inputAllowed"); in && in->isBool())
+                        rec.inputAllowed = in->asBool();
+                    if (auto pi = root->find("peerIncludedInLayout"); pi && pi->isBool())
+                        rec.peerIncludedInLayout = pi->asBool();
+                    if (auto ho = root->find("hasPeerLayoutOffset"); ho && ho->isBool())
+                        rec.hasPeerLayoutOffset = ho->asBool();
+                    if (auto ox = root->find("peerLayoutOffsetX"); ox && ox->isNumber())
+                        rec.peerLayoutOffsetX = ox->asDouble();
+                    if (auto oy = root->find("peerLayoutOffsetY"); oy && oy->isNumber())
+                        rec.peerLayoutOffsetY = oy->asDouble();
+                    rec.cachedPeerDisplays = parseDisplays(root->find("cachedPeerDisplays"));
+                    trustStore_.loadEntry(std::move(rec));
+                }
+            }
+        }
+    }
+
+    std::optional<DeviceId> preferredPrimary;
+    if (auto ap = root->find("activePeer"); ap && ap->isString()) {
+        preferredPrimary = parsePeerKey(ap->asString());
+    }
+    if (preferredPrimary && trustStore_.findTrusted(*preferredPrimary)) {
+        loadPrimaryFromTrustStore(*preferredPrimary);
+    } else {
+        auto all = trustStore_.trustedPeersSorted();
+        if (!all.empty()) {
+            loadPrimaryFromTrustStore(all.front().deviceId);
+        } else {
+            config_.trusted = false;
+            config_.peer = DeviceId{};
+            config_.pairingContext.clear();
+        }
+    }
+}
+
+void Engine::saveConfig() {
+    try {
+        syncPrimaryToTrustStore();
+        std::error_code ec;
+        std::filesystem::create_directories(toPath(directory_), ec);
+
+        auto encodeDeviceId = [](const DeviceId& id) -> Json {
+            Json::Array arr;
+            arr.reserve(32);
+            for (auto b : id) arr.emplace_back(static_cast<int>(b));
+            return Json(std::move(arr));
+        };
+        auto encodeDisplays = [](const std::vector<DisplayDescriptor>& list) -> Json {
+            Json::Array arr;
+            for (const auto& d : list) {
+                Json::Object obj;
+                obj["id"] = Json(d.id);
+                obj["name"] = Json(d.name);
+                obj["x"] = Json(d.x);
+                obj["y"] = Json(d.y);
+                obj["width"] = Json(d.width);
+                obj["height"] = Json(d.height);
+                arr.emplace_back(std::move(obj));
+            }
+            return Json(std::move(arr));
+        };
+
+        Json::Object root;
+        root["schema"] = Json(1);
+        root["trusted"] = Json(config_.trusted);
+        root["device"] = encodeDeviceId(config_.peer);
+        root["context"] = Json(base64Encode(config_.pairingContext));
+        root["name"] = Json(config_.peerName);
+        root["host"] = Json(config_.host);
+        root["mainPort"] = Json(static_cast<std::int64_t>(config_.mainPort));
+        root["clipboardEnabled"] = Json(config_.clipboardEnabled);
+        root["inputAllowed"] = Json(config_.inputAllowed);
+        root["localControllerEnabled"] = Json(config_.localControllerEnabled);
+        root["localClaimedAtMs"] = Json(static_cast<std::int64_t>(config_.localClaimedAtMs));
+        root["screenCrossingEnabled"] = Json(config_.screenCrossingEnabled);
+        root["peerIncludedInLayout"] = Json(config_.peerIncludedInLayout);
+        root["hasPeerLayoutOffset"] = Json(config_.hasPeerLayoutOffset);
+        root["peerLayoutOffsetX"] = Json(config_.peerLayoutOffsetX);
+        root["peerLayoutOffsetY"] = Json(config_.peerLayoutOffsetY);
+        root["cachedPeerDisplays"] = encodeDisplays(config_.cachedPeerDisplays);
+        if (config_.trusted && config_.peer != DeviceId{}) {
+            root["activePeer"] = Json(deviceIdFingerprint(config_.peer));
+        }
+
+        Json::Array peersArr;
+        for (const auto& [_, rec] : trustStore_.peers()) {
+            Json::Object obj;
+            obj["device"] = encodeDeviceId(rec.deviceId);
+            obj["context"] = Json(base64Encode(rec.pairingContext));
+            obj["name"] = Json(rec.displayName);
+            obj["trustedAtEpochSeconds"] = Json(rec.trustedAtEpochSeconds);
+            if (rec.introducedBy.has_value()) {
+                obj["introducedBy"] = encodeDeviceId(*rec.introducedBy);
+            }
+            if (rec.revoked) obj["revoked"] = Json(true);
+            obj["host"] = Json(rec.host);
+            obj["mainPort"] = Json(static_cast<std::int64_t>(rec.mainPort));
+            obj["clipboardEnabled"] = Json(rec.clipboardEnabled);
+            obj["inputAllowed"] = Json(rec.inputAllowed);
+            obj["peerIncludedInLayout"] = Json(rec.peerIncludedInLayout);
+            obj["hasPeerLayoutOffset"] = Json(rec.hasPeerLayoutOffset);
+            obj["peerLayoutOffsetX"] = Json(rec.peerLayoutOffsetX);
+            obj["peerLayoutOffsetY"] = Json(rec.peerLayoutOffsetY);
+            obj["cachedPeerDisplays"] = encodeDisplays(rec.cachedPeerDisplays);
+            peersArr.emplace_back(std::move(obj));
+        }
+        root["peers"] = Json(std::move(peersArr));
+
+        Json::Array excludedArr;
+        for (const auto& [_, excl] : trustStore_.excludedPeers()) {
+            Json::Object obj;
+            obj["device"] = encodeDeviceId(excl.deviceId);
+            obj["excludedAtEpochSeconds"] = Json(excl.excludedAtEpochSeconds);
+            excludedArr.emplace_back(std::move(obj));
+        }
+        root["excludedPeers"] = Json(std::move(excludedArr));
+
+        auto text = Json(std::move(root)).dump();
+        const auto path = toPath(directory_ + "/peer.json");
+        const auto temporary = toPath(directory_ + "/peer.json.tmp");
+        {
+            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            out.write(text.data(), static_cast<std::streamsize>(text.size()));
+            out.flush();
+        }
+        std::filesystem::rename(temporary, path, ec);
+        if (ec) {
+            std::filesystem::remove(path, ec);
+            std::filesystem::rename(temporary, path, ec);
+        }
+    } catch (...) {
+    }
+}
+
+bool Engine::loadTrustedConfig() {
+    return config_.trusted && config_.peer != DeviceId{} && config_.pairingContext.size() == 32;
+}
+
+std::unique_ptr<Engine::Link> Engine::makeLink(const std::string& host, std::uint16_t port,
+                                               const std::string& alpn,
+                                               std::optional<DeviceId> expectedPin,
+                                               const std::string& label) {
+    auto link = std::make_unique<Link>(true);
+    link->label = label;
+    link->host = host;
+    std::string error;
+    if (!link->tls.connect(host, port, *identity_, alpn, expectedPin, &error, 6000)) {
+        appendLog(label + " TLS 失败: " + error);
+        return nullptr;
+    }
+    link->controlId = link->mux.open(Channel::control);
+    appendLog(label + " TLS 已连接: " + link->tls.peerName());
+    return link;
+}
+
+std::unique_ptr<Engine::Link> Engine::acceptLink(std::unique_ptr<TlsLink> tls,
+                                                 const std::string& label) {
+    auto link = std::make_unique<Link>(false);
+    link->label = label;
+    link->host = tls->remoteHost();
+    link->tls = std::move(*tls);
+    appendLog(label + " TLS 已接受: " + link->tls.peerName());
+    return link;
+}
+
+void Engine::closeLink(std::unique_ptr<Link>& link, const std::string& reason) {
+    if (!link) return;
+    if (link.get() == mainLink_.get()) closeMainFeatures();
+    appendLog(link->label + " 关闭: " + reason);
+    link->mux.close();
+    link->tls.close();
+    link.reset();
+}
+
+void Engine::pollLink(Link& link) {
+    if (link.failed) return;
+    bool progress = true;
+    for (int batches = 0; progress && !link.failed && batches < 4; ++batches) {
+        progress = false;
+        pumpWrites(link);
+        if (link.failed) return;
+        if (!link.tls.hasBufferedInput() && !link.tls.wait(false, 0)) break;
+        std::uint8_t buffer[64 * 1024];
+        for (int reads = 0; reads < 8; ++reads) {
+            std::size_t produced = 0;
+            const auto status = link.tls.readSome(buffer, sizeof(buffer), &produced);
+            if (status == IoStatus::ok && produced > 0) {
+                progress = true;
+                try {
+                    auto frames = link.decoder.append(std::span<const std::uint8_t>(buffer, produced));
+                    for (const auto& frame : frames) {
+                        auto events = link.mux.receive(frame, nowMs());
+                        for (const auto& event : events) handleFrame(link, event);
+                        if (link.failed) return;
+                    }
+                } catch (const std::exception& e) {
+                    appendLog(link.label + " 协议错误: " + e.what());
+                    link.failed = true;
+                    onLinkFailure(link);
+                    return;
+                }
+                continue;
+            }
+            if (status == IoStatus::wantWrite) break;
+            if (status == IoStatus::wantRead) break;
+            link.failed = true;
+            onLinkFailure(link);
+            return;
+        }
+    }
+    if (!link.failed) pumpWrites(link);
+}
+
+void Engine::pumpWrites(Link& link) {
+    if (link.failed) return;
+    while (true) {
+        if (link.outOffset >= link.out.size()) {
+            link.out.clear();
+            link.outOffset = 0;
+            auto frame = link.mux.nextFrame(nowMs());
+            if (!frame) break;
+            try {
+                link.out = encodeFrame(*frame);
+            } catch (const std::exception& e) {
+                appendLog(link.label + " 编码失败: " + e.what());
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+        }
+        if (link.out.empty()) break;
+        std::size_t consumed = 0;
+        const auto status = link.tls.writeSome(link.out.data() + link.outOffset,
+                                               link.out.size() - link.outOffset, &consumed);
+        link.outOffset += consumed;
+        if (status == IoStatus::ok) continue;
+        if (status == IoStatus::wantWrite || status == IoStatus::wantRead) break;
+        link.failed = true;
+        onLinkFailure(link);
+        return;
+    }
+}
+
+void Engine::onLinkFailure(Link& link) {
+    if (!link.tls.lastError().empty()) appendLog(link.label + " 传输错误: " + link.tls.lastError());
+    link.failed = true;
+    if (link.isMesh) {
+        if (auto it = meshSessions_.find(link.peerId); it != meshSessions_.end()) {
+            it->second.active = false;
+            it->second.pingRttMs = -1;
+            it->second.lastSentNetworkMembershipPayload.clear();
+            it->second.lastError = "连接已断开";
+        }
+        updateSnapshot();
+        return;
+    }
+    const bool wasMain = mainLink_.get() == &link;
+    const bool wasInitial = initialLink_.get() == &link;
+    const bool wasPinned = pinnedLink_.get() == &link;
+    if (wasMain) {
+        closeMainFeatures();
+        stopControlMac(false);
+        if (lease_) {
+            platform_.releaseInput();
+            lease_.reset();
+            held_.clear();
+            motionGate_ = false;
+        }
+        mainActive_ = false;
+        pingRttMs_ = -1;
+        primaryLastSentMembership_.clear();
+        peerTargets_.clear();
+        if (phase_ != EnginePhase::error) setPhase(EnginePhase::error, "主连接中断，可点击连接重试");
+    } else if (wasInitial) {
+        // Once pinned handoff started or trust committed, closing the initial stream is expected.
+        if (!pairCommitted_ && !pinnedLink_ && !pinnedListener_.isOpen() &&
+            phase_ == EnginePhase::pairing) {
+            pendingPairRequest_.reset();
+            pairingAsAcceptor_ = false;
+            pairingListener_.close();
+            syncDiscoveryAdvertisements();
+            setPhase(EnginePhase::error, "配对连接中断，请重试");
+        }
+    } else if (wasPinned) {
+        if (!pairCommitted_ && phase_ == EnginePhase::pairing) {
+            pendingPairRequest_.reset();
+            pairingAsAcceptor_ = false;
+            pinnedListener_.close();
+            syncDiscoveryAdvertisements();
+            setPhase(EnginePhase::error, "配对确认连接中断，请重试");
+        }
+    }
+    updateSnapshot();
+}
+
+void Engine::handleFrame(Link& link, const MuxEvent& event) {
+    if (event.channel == Channel::data) {
+        handleDataFrame(link, event);
+        return;
+    }
+    switch (event.kind) {
+        case MuxEvent::Kind::accepted: {
+            link.accepted.insert(event.streamId);
+            if (event.streamId == link.controlId) {
+                // A queued Hello/Complete can now flow.
+            }
+            break;
+        }
+        case MuxEvent::Kind::readable: {
+            const auto channel = event.channel;
+            try {
+                while (true) {
+                    auto bytes = link.mux.consume(event.streamId, 32 * 1024);
+                    if (bytes.empty()) break;
+                    const std::size_t limit = channel == Channel::control
+                                                  ? maximumControlBuffer
+                                                  : (channel == Channel::inputControl ||
+                                                             channel == Channel::motion
+                                                         ? maximumInputBuffer
+                                                         : maximumPairingBuffer);
+                    auto& inbound = link.inbound[event.streamId];
+                    inbound.insert(inbound.end(), bytes.begin(), bytes.end());
+                    if (inbound.size() > limit) throw WireError("reassembly limit");
+                    std::size_t offset = 0;
+                    while (inbound.size() - offset >= 4) {
+                        const auto length = loadLE32(inbound.data() + offset);
+                        if (length == 0 || length > limit - 4) throw WireError("message length");
+                        if (inbound.size() - offset < 4 + length) break;
+                        Bytes body(inbound.begin() + static_cast<std::ptrdiff_t>(offset + 4),
+                                   inbound.begin() + static_cast<std::ptrdiff_t>(offset + 4 + length));
+                        offset += 4 + length;
+                        handleBody(link, channel, body);
+                        if (link.failed) return;
+                    }
+                    if (offset > 0)
+                        inbound.erase(inbound.begin(),
+                                      inbound.begin() + static_cast<std::ptrdiff_t>(offset));
+                }
+            } catch (const std::exception& e) {
+                appendLog(link.label + " 消息错误: " + e.what());
+                link.failed = true;
+                onLinkFailure(link);
+            }
+            break;
+        }
+        case MuxEvent::Kind::writable:
+            break;
+        case MuxEvent::Kind::remoteFinished:
+        case MuxEvent::Kind::reset:
+        case MuxEvent::Kind::rejected:
+        case MuxEvent::Kind::closed:
+            appendLog(link.label + " 流关闭");
+            link.failed = true;
+            onLinkFailure(link);
+            break;
+        case MuxEvent::Kind::opened: {
+            if (event.channel == Channel::control) {
+                if (link.controlId != 0) {
+                    link.failed = true;
+                    onLinkFailure(link);
+                    return;
+                }
+                link.controlId = event.streamId;
+                if (link.label == "pair" && pairingAsAcceptor_ && !pairInitialHelloSent_) {
+                    pairInitialHelloSent_ = true;
+                    try {
+                        PairingMessage hello;
+                        hello.kind = PairingKind::hello;
+                        hello.device = identity_->deviceId;
+                        hello.initiator = false;
+                        hello.nonce = pairingAcceptorNonce_;
+                        sendPairing(link, hello);
+                        PairingMessage name;
+                        name.kind = PairingKind::deviceName;
+                        name.name = localDeviceName_;
+                        sendPairing(link, name);
+                        appendLog("配对控制流已建立，等待对方设备信息");
+                    } catch (const std::exception& e) {
+                        appendLog(std::string("发送配对握手失败: ") + e.what());
+                        link.failed = true;
+                        onLinkFailure(link);
+                    }
+                } else if (link.label == "pinned" && pairingAsAcceptor_ && !pairPinnedCompleteSent_) {
+                    pairPinnedCompleteSent_ = true;
+                    pairCompleteSent_ = true;
+                    try {
+                        PairingMessage complete;
+                        complete.kind = PairingKind::complete;
+                        complete.context = pairingContext_;
+                        sendPairing(link, complete);
+                        if (pairCompleteReceived_ && !pairCommitted_) {
+                            commitPairing();
+                            startAcceptorMainAfterPairing();
+                        }
+                    } catch (const std::exception& e) {
+                        appendLog(std::string("发送配对完成失败: ") + e.what());
+                        link.failed = true;
+                        onLinkFailure(link);
+                    }
+                }
+            } else if (event.channel == Channel::inputControl && link.label == "main") {
+                link.inputId = event.streamId;
+            } else if (event.channel == Channel::motion && link.label == "main") {
+                link.motionId = event.streamId;
+            }
+            break;
+        }
+    }
+}
+
+void Engine::handleBody(Link& link, Channel channel, const Bytes& body) {
+    if (channel == Channel::control) {
+        if (link.label == "pair" || link.label == "pinned") {
+            handlePairingBody(link, body);
+        } else if (link.isMesh) {
+            if (auto it = meshSessions_.find(link.peerId); it != meshSessions_.end()) {
+                handleMeshControlBody(it->second, link, body);
+            }
+        } else {
+            handleControlBody(link, body);
+        }
+    } else if (channel == Channel::inputControl || channel == Channel::motion) {
+        if (!link.isMesh) handleInputBody(link, channel, body);
+    }
+}
+
+void Engine::handleDataFrame(Link& link, const MuxEvent& event) {
+    if (link.label != "main") return;
+    if (event.kind == MuxEvent::Kind::readable) {
+        auto bytes = link.mux.consume(event.streamId, Mux::maximumPayload);
+        if (bytes.empty()) return;
+        if (event.streamId == remoteStream_) {
+            {
+                std::lock_guard lock(remoteMutex_);
+                if (bytes.size() <= remoteQueueLimit - remoteDataBytes_) {
+                    remoteDataBytes_ += bytes.size();
+                    remoteData_.push_back(std::move(bytes));
+                    return;
+                }
+            }
+            stopRemoteView();
+        } else if (event.streamId != closingRemoteStream_ && supportsTransfer()) {
+            transfer_.onData(event.streamId, std::move(bytes));
+        }
+        return;
+    }
+    if (event.kind == MuxEvent::Kind::remoteFinished || event.kind == MuxEvent::Kind::reset ||
+        event.kind == MuxEvent::Kind::rejected || event.kind == MuxEvent::Kind::closed) {
+        if (event.streamId == remoteStream_) stopRemoteView();
+        else if (event.streamId == closingRemoteStream_) closingRemoteStream_ = 0;
+        else if (supportsTransfer()) transfer_.onClosed(event.streamId);
+        if (event.kind == MuxEvent::Kind::remoteFinished) link.mux.cancelData(event.streamId);
+    }
+}
+
+bool Engine::supportsTransfer() const {
+    return mainActive_ && mainLink_ && !mainLink_->failed &&
+           (mainCapabilities_ & transferCapabilities) == transferCapabilities;
+}
+
+bool Engine::supportsRemoteView() const {
+    return mainActive_ && mainLink_ && !mainLink_->failed && (mainCapabilities_ & capRemoteView);
+}
+
+void Engine::stopRemoteView(bool flush) {
+    if (!remoteStream_) return;
+    if (mainLink_ && !mainLink_->failed) {
+        if (flush) {
+            mainLink_->mux.finishData(remoteStream_);
+            closingRemoteStream_ = remoteStream_;
+            remoteCloseAt_ = nowMs() + 1000;
+        } else {
+            mainLink_->mux.cancelData(remoteStream_);
+        }
+    }
+    remoteStream_ = 0;
+    std::lock_guard lock(remoteMutex_);
+    remoteData_.clear();
+    remoteDataBytes_ = 0;
+    if (!flush) ++remoteDisconnects_;
+}
+
+void Engine::closeMainFeatures() {
+    stopRemoteView();
+    closingRemoteStream_ = 0;
+    bulk_.reset();
+    transfer_.disconnect();
+    stopControlMac(false);
+    roleMachine_.setPeerDisconnected();
+    syncEdgeMonitor();
+    rebuildScreenLayout();
+}
+
+void Engine::handleBulkControl(Link& link, const Bytes& bytes) {
+    const auto kind = bytes.front();
+    Uuid ticket{};
+    std::copy_n(bytes.begin() + 1, ticket.size(), ticket.begin());
+    if (kind == 2 && bytes.size() == 17 && bulk_ && bulk_->ticket == ticket) {
+        bulk_->confirmed = true;
+        return;
+    }
+    if (kind != 1 || bytes.size() != 19 || bulkDial_.valid()) return;
+    const auto port = static_cast<std::uint16_t>(bytes[17] | (bytes[18] << 8));
+    if (!port) return;
+    bulk_ = std::make_unique<BulkLink>();
+    bulk_->ticket = ticket;
+    bulk_->lastActivity = nowMs();
+    try {
+        bulkDial_ = std::async(std::launch::async, [host = link.host, port, pin = config_.peer,
+                                                  identity = &*identity_]() -> std::unique_ptr<TlsLink> {
+            auto tls = std::make_unique<TlsLink>();
+            if (!tls->connect(host, port, *identity, std::string(mainAlpn), pin, nullptr, 3000)) return {};
+            return tls;
+        });
+    } catch (const std::exception& error) {
+        bulk_.reset();
+        appendLog(error.what());
+    }
+}
+
+void Engine::queueBulk(Bytes body) {
+    constexpr auto queueLimit = 128 * 1024;
+    if (!bulk_ || body.size() + 4 > queueLimit - bulk_->queuedBytes) throw WireError("bulk queue full");
+    Bytes framed;
+    storeLE32(framed, static_cast<std::uint32_t>(body.size()));
+    append(framed, body);
+    bulk_->queuedBytes += framed.size();
+    bulk_->outgoing.push_back(std::move(framed));
+}
+
+bool Engine::sendBulkSignal(const Bytes& payload) {
+    if (!bulk_ || !bulk_->active || payload.empty() || payload.size() > 32 * 1024) return false;
+    Bytes body{3};
+    append(body, payload);
+    queueBulk(std::move(body));
+    return true;
+}
+
+void Engine::pollBulk(std::uint64_t now) {
+    try {
+        if (bulkDial_.valid() && bulkDial_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+            auto tls = bulkDial_.get();
+            if (bulk_) {
+                if (!tls) throw WireError("bulk TLS failed");
+                bulk_->tls = std::move(tls);
+                queueBulk(bulkHandshake(1, mainBinding_, bulk_->ticket));
+            }
+        }
+        if (!bulk_) return;
+        if (now - bulk_->lastActivity > (bulk_->active ? 30000u : 8000u)) {
+            bulk_.reset();
+            return;
+        }
+        if (!bulk_->tls) return;
+        auto& bulk = *bulk_;
+        if (bulk.confirmed && !bulk.readySent) {
+            queueBulk(bulkHandshake(2, mainBinding_, bulk.ticket));
+            bulk.readySent = true;
+        }
+        if (!bulk.outgoing.empty()) {
+            const auto& frame = bulk.outgoing.front();
+            std::size_t sent = 0;
+            const auto status = bulk.tls->writeSome(frame.data() + bulk.written,
+                                                  frame.size() - bulk.written, &sent);
+            if (status == IoStatus::closed || status == IoStatus::failed) throw WireError("bulk write failed");
+            if (status == IoStatus::ok) bulk.written += sent;
+            if (bulk.written == frame.size()) {
+                bulk.queuedBytes -= frame.size();
+                bulk.written = 0;
+                bulk.outgoing.pop_front();
+            }
+        }
+        if (!bulk.tls->hasBufferedInput() && !bulk.tls->wait(false, 0)) return;
+        std::uint8_t buffer[16 * 1024];
+        std::size_t read = 0;
+        const auto status = bulk.tls->readSome(buffer, sizeof(buffer), &read);
+        if (status == IoStatus::closed) { bulk_.reset(); return; }
+        if (status == IoStatus::failed) throw WireError("bulk read failed");
+        if (status != IoStatus::ok) return;
+        bulk.incoming.insert(bulk.incoming.end(), buffer, buffer + read);
+        std::size_t offset = 0;
+        while (bulk.incoming.size() - offset >= 4) {
+            const auto length = loadLE32(bulk.incoming.data() + offset);
+            if (length == 0 || length > bulkBodyLimit) throw WireError("invalid bulk frame length");
+            if (bulk.incoming.size() - offset < 4 + length) break;
+            const auto start = bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset + 4);
+            if (!bulk.active && bulk.readySent && *start == 2) {
+                const auto ready = bulkHandshake(2, mainBinding_, bulk.ticket);
+                if (length != ready.size() || !std::equal(ready.begin(), ready.end(), start))
+                    throw WireError("bulk binding mismatch");
+                bulk.active = true;
+            } else if (bulk.active && *start == 3 && length >= 2 && length <= 1 + 32 * 1024) {
+                if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0)
+                    transfer_.onBulk(Bytes(start + 1, start + length));
+            } else {
+                throw WireError("unexpected bulk message");
+            }
+            bulk.lastActivity = now;
+            offset += 4 + length;
+        }
+        bulk.incoming.erase(bulk.incoming.begin(), bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset));
+    } catch (const std::exception& error) {
+        bulk_.reset();
+        appendLog(error.what());
+    }
+}
+
+void Engine::sendPairing(Link& link, const PairingMessage& message) {
+    auto encoded = encodePairing(message);
+    Bytes framed;
+    storeLE32(framed, static_cast<std::uint32_t>(encoded.size()));
+    append(framed, encoded);
+    link.mux.enqueue(link.controlId, framed);
+    pumpWrites(link);
+}
+
+void Engine::sendControl(const Bytes& body) {
+    if (!mainLink_) return;
+    Bytes framed;
+    storeLE32(framed, static_cast<std::uint32_t>(body.size()));
+    append(framed, body);
+    mainLink_->mux.enqueue(mainLink_->controlId, framed);
+    ++sentControl_;
+    pumpWrites(*mainLink_);
+}
+
+void Engine::sendLease(const InputLeaseMessage& message) {
+    if (!mainActive_ || !mainLink_) return;
+    try {
+        auto encoded = encodeInputLease(message);
+        sendControl(encodeControlInputLease(mainBinding_, encoded));
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送租约失败: ") + e.what());
+    }
+}
+
+void Engine::sendInputPacket(const InputPacket& packet) {
+    if (!mainActive_ || !mainLink_) return;
+    try {
+        const auto framed = encodeInputPacket(packet);
+        const auto stream = packet.isMotion ? mainLink_->motionId : mainLink_->inputId;
+        if (stream == 0) return;
+        mainLink_->mux.enqueue(stream, framed);
+        pumpWrites(*mainLink_);
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送输入失败: ") + e.what());
+    }
+}
+
+void Engine::handlePairingBody(Link& link, const Bytes& body) {
+    PairingMessage message;
+    try {
+        message = decodePairing(body);
+    } catch (const std::exception& e) {
+        appendLog(std::string("配对消息无效: ") + e.what());
+        link.failed = true;
+        onLinkFailure(link);
+        return;
+    }
+    const bool pinned = link.label == "pinned";
+    if (!pairingAsAcceptor_) {
+        // ---- Initiator role (Windows dialed Mac) ----
+        if (!pinned) {
+            switch (message.kind) {
+                case PairingKind::hello: {
+                    if (pairHelloReceived_) throw WireError("duplicate pairing hello");
+                    if (message.initiator || message.device == identity_->deviceId ||
+                        message.device != link.tls.peerPin() || message.nonce.size() != 32)
+                        throw WireError("invalid pairing hello");
+                    pairingPeer_ = message.device;
+                    pairingAcceptorNonce_ = message.nonce;
+                    pairingContext_ = pairingContextId(identity_->deviceId, pairingPeer_,
+                                                       pairingInitiatorNonce_, pairingAcceptorNonce_);
+                    pairHelloReceived_ = true;
+                    appendLog("已收到对端配对握手，等待对方在屏幕上允许");
+                    // Initiator's explicit click is its local consent (PairingApproval.receiverConfirmation).
+                    {
+                        PairingMessage confirm;
+                        confirm.kind = PairingKind::confirm;
+                        confirm.context = pairingContext_;
+                        sendPairing(link, confirm);
+                    }
+                    break;
+                }
+                case PairingKind::deviceName:
+                    if (!pairHelloReceived_ || !isValidDiscoveryDeviceName(message.name))
+                        throw WireError("invalid pairing device name");
+                    pairingPeerName_ = message.name;
+                    setPhase(EnginePhase::pairing, "正在等待「" + pairingPeerName_ + "」允许配对…");
+                    break;
+                case PairingKind::confirm:
+                    if (!pairHelloReceived_ || message.context != pairingContext_)
+                        throw WireError("pairing context mismatch");
+                    pairConfirmReceived_ = true;
+                    appendLog("对端已允许配对");
+                    break;
+                case PairingKind::pinnedEndpoint: {
+                    if (!pairHelloReceived_ || message.context != pairingContext_ || message.port == 0)
+                        throw WireError("pairing context mismatch");
+                    pairPinnedPort_ = message.port;
+                    pairPinnedEndpointReceived_ = true;
+                    break;
+                }
+                case PairingKind::cancel:
+                    failPairing("对端拒绝了配对请求");
+                    return;
+                default:
+                    throw WireError("unexpected pairing message");
+            }
+            if (pairConfirmReceived_ && pairPinnedEndpointReceived_ && !pinnedLink_) {
+                if (!mainActive_) setPhase(EnginePhase::pairing, "正在确认双向信任…");
+                const std::string targetHost = !pairTargetHost_.empty() ? pairTargetHost_ : config_.host;
+                pinnedLink_ = makeLink(targetHost, pairPinnedPort_, std::string(pairingAlpn),
+                                       pairingPeer_, "pinned");
+                if (!pinnedLink_) {
+                    failPairing("无法连接对端的配对确认端口");
+                    return;
+                }
+                phaseStarted_ = nowMs();
+                PairingMessage complete;
+                complete.kind = PairingKind::complete;
+                complete.context = pairingContext_;
+                sendPairing(*pinnedLink_, complete);
+                pairCompleteSent_ = true;
+            }
+            return;
+        }
+
+        switch (message.kind) {
+            case PairingKind::complete:
+                if (message.context != pairingContext_)
+                    throw WireError("complete context mismatch");
+                pairCompleteReceived_ = true;
+                if (pairCompleteSent_ && !pairCommitted_) {
+                    commitPairing();
+                    if (pairPendingMainPort_ > 0) {
+                        config_.mainPort = pairPendingMainPort_;
+                        pairPendingMainPort_ = 0;
+                        saveConfig();
+                        setPhase(EnginePhase::connecting, "正在建立主会话…");
+                        beginMain(config_.host, config_.mainPort);
+                    }
+                }
+                break;
+            case PairingKind::mainEndpoint: {
+                if (message.context != pairingContext_ || message.port == 0)
+                    throw WireError("main endpoint context mismatch");
+                pairPendingMainPort_ = message.port;
+                appendLog("已获得对端主连接端口 " + std::to_string(message.port));
+                if (pairCommitted_) {
+                    config_.mainPort = pairPendingMainPort_;
+                    pairPendingMainPort_ = 0;
+                    saveConfig();
+                    setPhase(EnginePhase::connecting, "正在建立主会话…");
+                    beginMain(config_.host, config_.mainPort);
+                }
+                break;
+            }
+            case PairingKind::cancel:
+                if (!pairCommitted_) failPairing("对端取消了配对");
+                break;
+            default:
+                throw WireError("unexpected pinned pairing message");
+        }
+        return;
+    }
+
+    // ---- Acceptor role (Mac dialed Windows) ----
+    if (!pinned) {
+        switch (message.kind) {
+            case PairingKind::hello: {
+                if (pairHelloReceived_) throw WireError("duplicate pairing hello");
+                if (!message.initiator || message.device == identity_->deviceId ||
+                    message.device != link.tls.peerPin() || message.nonce.size() != 32)
+                    throw WireError("invalid initiator pairing hello");
+                pairingPeer_ = message.device;
+                pairingInitiatorNonce_ = message.nonce;
+                pairingContext_ = pairingContextId(pairingPeer_, identity_->deviceId,
+                                                   pairingInitiatorNonce_, pairingAcceptorNonce_);
+                pairHelloReceived_ = true;
+                break;
+            }
+            case PairingKind::deviceName: {
+                if (!pairHelloReceived_ || !pairingPeerName_.empty() ||
+                    !isValidDiscoveryDeviceName(message.name))
+                    throw WireError("invalid pairing device name");
+                pairingPeerName_ = message.name;
+                if (pairConfirmReceived_ && !pendingPairRequest_ && !pairLocalApproved_) {
+                    pendingPairRequest_ = PendingPairRequest{
+                        .contextHex = hex(pairingContext_),
+                        .peerName = pairingPeerName_,
+                        .peerFingerprint = deviceIdFingerprint(pairingPeer_),
+                    };
+                    setPhase(EnginePhase::pairing, "「" + pairingPeerName_ + "」请求配对");
+                    appendLog("收到来自「" + pairingPeerName_ + "」的配对请求，等待本机允许");
+                }
+                break;
+            }
+            case PairingKind::confirm: {
+                if (!pairHelloReceived_ || message.context != pairingContext_)
+                    throw WireError("pairing context mismatch");
+                pairConfirmReceived_ = true;
+                if (!pairingPeerName_.empty() && !pendingPairRequest_ && !pairLocalApproved_) {
+                    pendingPairRequest_ = PendingPairRequest{
+                        .contextHex = hex(pairingContext_),
+                        .peerName = pairingPeerName_,
+                        .peerFingerprint = deviceIdFingerprint(pairingPeer_),
+                    };
+                    setPhase(EnginePhase::pairing, "「" + pairingPeerName_ + "」请求配对");
+                    appendLog("收到来自「" + pairingPeerName_ + "」的配对请求，等待本机允许");
+                }
+                break;
+            }
+            case PairingKind::cancel:
+                if (!pairCommitted_) {
+                    stopPairingWindow("peer-cancelled");
+                    if (!mainActive_ && !mainLink_) setPhase(EnginePhase::idle, "对方取消了配对");
+                }
+                break;
+            default:
+                throw WireError("unexpected acceptor pairing message");
+        }
+        return;
+    }
+
+    switch (message.kind) {
+        case PairingKind::complete:
+            if (message.context != pairingContext_)
+                throw WireError("complete context mismatch");
+            pairCompleteReceived_ = true;
+            if (pairCompleteSent_ && !pairCommitted_) {
+                commitPairing();
+                startAcceptorMainAfterPairing();
+            }
+            break;
+        case PairingKind::cancel:
+            if (!pairCommitted_) {
+                stopPairingWindow("peer-cancelled");
+                if (!mainActive_ && !mainLink_) setPhase(EnginePhase::idle, "对方取消了配对");
+            }
+            break;
+        default:
+            throw WireError("unexpected acceptor pinned message");
+    }
+}
+
+void Engine::commitPairing() {
+    if (pairCommitted_) return;
+    pairCommitted_ = true;
+    pendingPairRequest_.reset();
+
+    // If another peer is already primary, demote it cleanly into meshSessions_ without dropping its link.
+    if (config_.trusted && config_.peer != DeviceId{} && config_.peer != pairingPeer_) {
+        syncPrimaryToTrustStore();
+        const DeviceId oldPrimary = config_.peer;
+        closeMainFeatures();
+        stopControlMac(false);
+        if (lease_) {
+            platform_.releaseInput();
+            lease_.reset();
+            held_.clear();
+            motionGate_ = false;
+        }
+        auto& demoted = meshSessions_[oldPrimary];
+        demoted.peerId = oldPrimary;
+        if (mainLink_) {
+            demoted.link = std::move(mainLink_);
+            demoted.link->label = "mesh";
+            demoted.link->peerId = oldPrimary;
+            demoted.link->isMesh = true;
+        }
+        demoted.isInitiator = mainIsInitiator_;
+        demoted.helloReceived = mainHelloReceived_;
+        demoted.readyReceived = mainReadyReceived_;
+        demoted.readySent = mainReadySent_;
+        demoted.active = mainActive_;
+        demoted.binding = mainBinding_;
+        demoted.capabilities = mainCapabilities_;
+        demoted.peerReceiveMaximum = mainPeerReceiveMaximum_;
+        demoted.lastHeartbeat = lastHeartbeat_;
+        demoted.pendingHeartbeat = pendingHeartbeat_;
+        demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
+        demoted.pingRttMs = pingRttMs_;
+        demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
+        demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
+        if (mainListener_.isOpen()) {
+            mainListener_.close();
+            if (!demoted.active && !demoted.link && identity_ &&
+                !shouldDialMeshPeer(identity_->deviceId, oldPrimary)) {
+                beginMeshListen(demoted);
+            }
+        }
+        mainActive_ = false;
+        mainHelloReceived_ = false;
+        mainReadyReceived_ = false;
+        mainReadySent_ = false;
+        mainCapabilities_ = 0;
+        pingRttMs_ = -1;
+        peerTargets_.clear();
+        outgoingClip_.reset();
+        incomingClip_.reset();
+        primaryLastSentMembership_.clear();
+    }
+
+    // Remove any stale mesh entry for the newly paired peer before making it primary.
+    if (auto it = meshSessions_.find(pairingPeer_); it != meshSessions_.end()) {
+        it->second.listener.close();
+        closeMeshLink(it->second, "re-paired-direct");
+        meshSessions_.erase(it);
+    }
+
+    const std::string resolvedHost =
+        !pairPendingPeerHost_.empty() ? pairPendingPeerHost_ : pairTargetHost_;
+    TrustedPeerRecord rec;
+    rec.deviceId = pairingPeer_;
+    rec.pairingContext = pairingContext_;
+    rec.displayName = !pairingPeerName_.empty() ? pairingPeerName_ : "Mac";
+    rec.trustedAtEpochSeconds = static_cast<std::int64_t>(epochMs() / 1000);
+    rec.host = resolvedHost;
+    rec.clipboardEnabled = config_.clipboardEnabled;
+    rec.inputAllowed = config_.inputAllowed;
+    std::string trustErr;
+    if (!trustStore_.trustDirect(rec, &trustErr)) {
+        appendLog("保存配对信任冲突: " + trustErr);
+    }
+    loadPrimaryFromTrustStore(pairingPeer_);
+    if (!resolvedHost.empty()) {
+        config_.host = resolvedHost;
+        primaryHintAddresses_ = sanitizeHintAddresses({resolvedHost});
+    }
+    saveConfig();
+    syncDiscoveryAdvertisements();
+    appendLog("配对已保存: " + (config_.peerName.empty() ? "Mac" : config_.peerName));
+    broadcastNetworkMembership();
+    updateSnapshot();
+}
+
+void Engine::handleControlBody(Link& link, const Bytes& body) {
+    if (link.label != "main") return;
+    ControlEnvelope envelope;
+    try {
+        envelope = decodeControl(body);
+    } catch (const std::exception& e) {
+        appendLog(std::string("控制消息无效: ") + e.what());
+        link.failed = true;
+        onLinkFailure(link);
+        return;
+    }
+    if (envelope.tag == 1) {
+        if (!envelope.hello || mainHelloReceived_) {
+            link.failed = true;
+            onLinkFailure(link);
+            return;
+        }
+        const auto& hello = *envelope.hello;
+        if (mainIsInitiator_) {
+            if (hello.initiator || hello.device != config_.peer || hello.version != 2 ||
+                hello.binding != mainBinding_ || (hello.required & ~hello.capabilities) != 0 ||
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                appendLog("主会话握手不匹配");
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            mainHelloReceived_ = true;
+            mainCapabilities_ = localCapabilities & hello.capabilities;
+            mainPeerReceiveMaximum_ = hello.receiveMaximum;
+            if (!mainReadySent_) {
+                sendControl(encodeControlReady(mainBinding_, true));
+                mainReadySent_ = true;
+            }
+        } else {
+            if (!hello.initiator || hello.device != config_.peer || hello.version != 2 ||
+                (hello.required & ~hello.capabilities) != 0 ||
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                appendLog("入站主会话握手不匹配");
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            mainBinding_ = hello.binding;
+            mainHelloReceived_ = true;
+            mainCapabilities_ = localCapabilities & hello.capabilities;
+            mainPeerReceiveMaximum_ = hello.receiveMaximum;
+            ControlHello reply;
+            reply.device = identity_->deviceId;
+            reply.initiator = false;
+            reply.binding = mainBinding_;
+            reply.version = 2;
+            reply.capabilities = localCapabilities;
+            reply.required = capHeartbeat;
+            reply.receiveMaximum = 2 * 1024 * 1024;
+            sendControl(encodeControlHello(reply));
+            if (!mainReadySent_) {
+                sendControl(encodeControlReady(mainBinding_, true));
+                mainReadySent_ = true;
+            }
+        }
+        appendLog("主会话能力: " + std::to_string(mainCapabilities_));
+        if (mainReadyReceived_) activateMain();
+        return;
+    }
+    if (envelope.binding != mainBinding_) {
+        appendLog("控制消息绑定不匹配");
+        link.failed = true;
+        onLinkFailure(link);
+        return;
+    }
+    switch (envelope.tag) {
+        case 2:
+            if (!envelope.readyTrusted || !*envelope.readyTrusted) {
+                appendLog("对端未确认可信");
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            mainReadyReceived_ = true;
+            if (mainHelloReceived_) activateMain();
+            break;
+        case 3:
+            try {
+                sendControl(encodeControlPong(mainBinding_, envelope.nonce));
+            } catch (...) {
+            }
+            break;
+        case 4:
+            if (pendingHeartbeat_ != 0 && envelope.nonce == pendingHeartbeat_) {
+                pingRttMs_ = static_cast<std::int64_t>(nowMs() - pendingHeartbeatAt_);
+                pendingHeartbeat_ = 0;
+            }
+            break;
+        case 6: {
+            if (!mainActive_ || (mainCapabilities_ & capClipboard) == 0) {
+                appendLog("对端在未协商剪贴板时发送了剪贴板消息");
+                return;
+            }
+            try {
+                auto message = decodeClipboardMessage(envelope.payload);
+                receiveClipboard(message);
+            } catch (const std::exception& e) {
+                appendLog(std::string("剪贴板消息无效: ") + e.what());
+                link.failed = true;
+                onLinkFailure(link);
+            }
+            break;
+        }
+        case 7: {
+            if (!mainActive_ || (mainCapabilities_ & capInput) == 0) {
+                appendLog("对端在未协商输入时发送了租约消息");
+                return;
+            }
+            try {
+                auto message = decodeInputLease(envelope.payload);
+                handleLease(message);
+            } catch (const std::exception& e) {
+                appendLog(std::string("租约消息无效: ") + e.what());
+                link.failed = true;
+                onLinkFailure(link);
+            }
+            break;
+        }
+        case 8:
+            if (supportsTransfer()) handleBulkControl(link, envelope.payload);
+            break;
+        case 9:
+            if (supportsTransfer()) transfer_.onControl(std::move(envelope.payload));
+            break;
+        case 16: {
+            if (!mainActive_ || (mainCapabilities_ & capNetworkMembership) == 0) {
+                appendLog("对端在未协商网络成员同步时发送了成员消息");
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            handleNetworkMembershipMessage(
+                config_.peer, config_.peerName.empty() ? "Mac" : config_.peerName, envelope.payload);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Engine::activateMain() {
+    if (mainActive_ || !mainHelloReceived_ || !mainReadyReceived_ || !mainReadySent_) return;
+    mainActive_ = true;
+    primaryLastSentMembership_.clear();
+    if (mainLink_ && !mainLink_->host.empty()) {
+        config_.host = mainLink_->host;
+        std::vector<std::string> hints = {mainLink_->host};
+        hints.insert(hints.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());
+        primaryHintAddresses_ = sanitizeHintAddresses(hints);
+        saveConfig();
+    }
+    if (supportsTransfer()) transfer_.connect(mainBinding_);
+    setPhase(EnginePhase::active,
+             "已连接 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
+    appendLog("主会话激活");
+    phaseStarted_ = nowMs();
+    lastHeartbeat_ = nowMs();
+    roleMachine_.configure(
+        deviceIdFingerprint(identity_->deviceId),
+        deviceIdFingerprint(config_.peer),
+        config_.localControllerEnabled,
+        config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
+    if (mainCapabilities_ & capInput) {
+        if (mainIsInitiator_) {
+            try {
+                mainLink_->inputId = mainLink_->mux.open(Channel::inputControl);
+                mainLink_->motionId = mainLink_->mux.open(Channel::motion);
+            } catch (const std::exception& e) {
+                appendLog(std::string("打开输入通道失败: ") + e.what());
+            }
+        }
+        announceTargets(true);
+        broadcastControllerPresence(true);
+        requestPeerWallpapers();
+    }
+    clipboardSerialSeen_ = platform_.clipboardSerial();
+    clipboardSuppressedUntil_ = 0;
+    lastOfferedHash_.clear();
+    lastAppliedHash_.clear();
+    peerTargets_.clear();
+    // Pairing sockets and listeners have no further purpose once the main is mutually ready.
+    pairingAsAcceptor_ = false;
+    pendingPairRequest_.reset();
+    pairingListener_.close();
+    pinnedListener_.close();
+    mainListener_.close();
+    syncDiscoveryAdvertisements();
+    closeLink(pinnedLink_, "main active");
+    closeLink(initialLink_, "main active");
+    peerTopology_ = 0;
+    controllerLeaseId_ = Uuid{};
+    controllerRequesting_ = false;
+    controllerCapturing_ = false;
+    pendingCrossEntry_.reset();
+    broadcastNetworkMembership();
+    rebuildScreenLayout();
+    syncEdgeMonitor();
+}
+
+void Engine::announceTargets(bool force) {
+    if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capInput) == 0) return;
+    std::vector<DisplayDescriptor> displays;
+    try {
+        displays = platform_.displays();
+    } catch (...) {
+    }
+    if (displays.empty()) {
+        appendLog("没有可用显示器，无法声明输入目标");
+        return;
+    }
+    const double fallbackScale = platform_.displayScale();
+    if (std::isfinite(fallbackScale) && fallbackScale >= 0.5 && fallbackScale <= 6.0) {
+        localDisplayScale_ = fallbackScale;
+    }
+    std::vector<DisplayDescriptor> logicalDisplays;
+    logicalDisplays.reserve(displays.size());
+    std::string summary;
+    for (const auto& d : displays) {
+        auto ld = toLogicalDisplay(d, localDisplayScale_);
+        if (!summary.empty()) summary += ", ";
+        summary += std::to_string(static_cast<int>(std::lround(ld.width))) + "×" +
+                   std::to_string(static_cast<int>(std::lround(ld.height))) + " pt";
+        logicalDisplays.push_back(std::move(ld));
+    }
+    topologyGeneration_ += 1;
+    InputLeaseMessage message;
+    message.kind = LeaseKind::targets;
+    message.generation = topologyGeneration_;
+    message.displays = std::move(logicalDisplays);
+    (void)force;
+    try {
+        sendLease(message);
+        appendLog("已声明本机显示器（" + std::to_string(message.displays.size()) + " 台 · " +
+                  summary + "）");
+    } catch (const std::exception& e) {
+        appendLog(std::string("声明显示器失败: ") + e.what());
+    }
+}
+
+void Engine::handleLease(const InputLeaseMessage& message) {
+    switch (message.kind) {
+        case LeaseKind::request: {
+            if (lease_ && nowMs() >= lease_->expiresAt) revokeLease(1);
+            if (lease_ && nowMs() < lease_->expiresAt) {
+                InputLeaseMessage denied = message;
+                denied.kind = LeaseKind::denied;
+                denied.reason = 2;  // busy
+                sendLease(denied);
+                return;
+            }
+            if (controllerCapturing_ || controllerRequesting_) {
+                InputLeaseMessage denied = message;
+                denied.kind = LeaseKind::denied;
+                denied.reason = 2;  // busy (this side is currently controlling the peer)
+                sendLease(denied);
+                return;
+            }
+            const bool peerSupportsEnv = (mainCapabilities_ & capInputEnvironment) != 0;
+            if (!roleMachine_.shouldAllowIncomingControl(mainActive_, peerSupportsEnv)) {
+                InputLeaseMessage denied = message;
+                denied.kind = LeaseKind::denied;
+                denied.reason = 1;  // permissionDenied
+                sendLease(denied);
+                appendLog("拒绝远程控制请求：当前角色不允许被控");
+                return;
+            }
+            const auto displays = platform_.displays();
+            const auto found = std::find_if(displays.begin(), displays.end(),
+                                            [&](const DisplayDescriptor& d) {
+                                                return d.id == message.displayId;
+                                            });
+            if (found == displays.end() || message.topologyGeneration != topologyGeneration_) {
+                InputLeaseMessage denied = message;
+                denied.kind = LeaseKind::denied;
+                denied.reason = 3;  // wrongTarget
+                sendLease(denied);
+                return;
+            }
+            LeaseState lease;
+            lease.leaseId = randomUuid();
+            lease.displayId = message.displayId;
+            lease.topology = message.topologyGeneration;
+            lease.ttl = message.ttl;
+            lease.expiresAt = nowMs() + message.ttl;
+            lease_ = lease;
+            controlSequence_ = 0;
+            motionSequence_ = 0;
+            epoch_ = 0;
+            motionGate_ = false;
+            appliedDx_ = appliedDy_ = appliedScrollX_ = appliedScrollY_ = 0;
+            held_.clear();
+            futureMotion_.clear();
+            InputLeaseMessage granted = message;
+            granted.kind = LeaseKind::grant;
+            granted.leaseId = lease.leaseId;
+            sendLease(granted);
+            appendLog("已允许远程键鼠控制");
+            break;
+        }
+        case LeaseKind::renew: {
+            if (!lease_ || message.leaseId != lease_->leaseId) return;
+            if (nowMs() >= lease_->expiresAt) {
+                revokeLease(1);
+                return;
+            }
+            lease_->ttl = message.ttl;
+            lease_->expiresAt = nowMs() + message.ttl;
+            InputLeaseMessage renewed;
+            renewed.kind = LeaseKind::renewed;
+            renewed.leaseId = lease_->leaseId;
+            renewed.ttl = message.ttl;
+            sendLease(renewed);
+            break;
+        }
+        case LeaseKind::release:
+            if (lease_ && message.leaseId == lease_->leaseId) revokeLease(11);  // leave
+            break;
+        case LeaseKind::targets:
+            if (message.generation > peerTopology_) {
+                peerTopology_ = message.generation;
+                peerTargets_ = message.displays;
+                config_.cachedPeerDisplays = peerTargets_;
+                saveConfig();
+                appendLog("Mac 可控制显示器: " +
+                          std::to_string(peerTargets_.size()) + " 台");
+                if (controllerCapturing_) stopControlMac(true);
+                rebuildScreenLayout();
+                requestPeerWallpapers();
+                syncEdgeMonitor();
+            }
+            break;
+        case LeaseKind::grant:
+            if (controllerRequesting_ && message.requestId == controllerRequestId_)
+                beginControllerGrant(message);
+            break;
+        case LeaseKind::denied:
+            if (controllerRequesting_ && message.requestId == controllerRequestId_) {
+                controllerRequesting_ = false;
+                pendingCrossEntry_.reset();
+                appendLog("Mac 拒绝了键鼠控制请求（原因 " +
+                          std::to_string(message.reason) + "）");
+                syncEdgeMonitor();
+            }
+            break;
+        case LeaseKind::renewed:
+            if (controllerCapturing_ && message.leaseId == controllerLeaseId_) {
+                controllerTtl_ = message.ttl;
+                controllerExpiry_ = nowMs() + message.ttl;
+                controllerRenewAt_ = nowMs() + std::max<std::uint64_t>(1, message.ttl / 3);
+            }
+            break;
+        case LeaseKind::revoked:
+            if (controllerCapturing_ && message.leaseId == controllerLeaseId_) {
+                appendLog("Mac 撤回了键鼠控制（原因 " + std::to_string(message.reason) + "）");
+                stopControlMac(false);
+            }
+            break;
+        case LeaseKind::layoutSync:
+            // Peer controller synced its 2D layout; keep local view alive without disconnecting.
+            break;
+        case LeaseKind::displayWallpaper: {
+            if (message.displayId.empty()) break;
+            std::error_code ec;
+            const auto dirPath = toPath(directory_ + "/wallpapers");
+            std::filesystem::create_directories(dirPath, ec);
+            const std::string safeName = "peer-" + sanitizeWallpaperId(message.displayId) + ".jpg";
+            const auto filePath = dirPath / safeName;
+            if (message.payload.empty()) {
+                std::filesystem::remove(filePath, ec);
+                remoteWallpapers_.erase(message.displayId);
+            } else {
+                const auto tmpPath = dirPath / (safeName + ".tmp");
+                std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    out.write(reinterpret_cast<const char*>(message.payload.data()),
+                              static_cast<std::streamsize>(message.payload.size()));
+                    out.flush();
+                    out.close();
+                    std::filesystem::rename(tmpPath, filePath, ec);
+                    if (ec) {
+                        std::filesystem::remove(filePath, ec);
+                        std::filesystem::rename(tmpPath, filePath, ec);
+                    }
+                    remoteWallpapers_[message.displayId] = pathUtf8(filePath);
+                }
+            }
+            ++wallpaperRevision_;
+            break;
+        }
+        case LeaseKind::requestWallpapers:
+            sendLocalWallpapers();
+            break;
+        case LeaseKind::controllerPresence:
+            roleMachine_.onPeerPresence(message.isController, message.claimedAtMs,
+                                        message.receiverPaused, nowMs());
+            roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
+            if ((controllerCapturing_ || controllerRequesting_) &&
+                roleMachine_.roleState(mainActive_, lease_.has_value()) !=
+                    InputRoleState::activeController) {
+                stopControlMac(true);
+            }
+            syncEdgeMonitor();
+            break;
+        case LeaseKind::controllerSelection:
+            roleMachine_.onPeerSelection(deviceIdFingerprint(message.selectedController), epochMs());
+            roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
+            if ((controllerCapturing_ || controllerRequesting_) &&
+                roleMachine_.roleState(mainActive_, lease_.has_value()) !=
+                    InputRoleState::activeController) {
+                stopControlMac(true);
+            }
+            broadcastControllerPresence(true);
+            syncEdgeMonitor();
+            break;
+        case LeaseKind::forgetControllerEnvironment:
+            break;
+        default:
+            break;
+    }
+}
+
+void Engine::handleInputBody(Link& link, Channel channel, const Bytes& body) {
+    if (!mainActive_ || !lease_) return;
+    auto packet = decodeInputPacket(body, channel == Channel::motion, mainBinding_, lease_->leaseId);
+    if (!packet) return;  // late packet for a retired lease
+    if (nowMs() >= lease_->expiresAt) {
+        revokeLease(1);
+        return;
+    }
+    handleIncomingPacket(*packet);
+}
+
+void Engine::handleIncomingPacket(const InputPacket& packet) {
+    auto settle = [&](const MotionSample& sample, InjectionBatch& batch) {
+        if (sample.sequence == 0 || sample.sequence <= motionSequence_) return;
+        const double dx = sample.dx - appliedDx_;
+        const double dy = sample.dy - appliedDy_;
+        const double sx = sample.scrollX - appliedScrollX_;
+        const double sy = sample.scrollY - appliedScrollY_;
+        if (dx != 0 || dy != 0) {
+            InjectionEvent event;
+            event.kind = InjectionEvent::Kind::move;
+            event.x = dx;
+            event.y = dy;
+            batch.events.push_back(event);
+        }
+        if (sx != 0 || sy != 0) {
+            InjectionEvent event;
+            event.kind = InjectionEvent::Kind::scrollContinuous;
+            event.x = sx;
+            event.y = sy;
+            batch.events.push_back(event);
+        }
+        appliedDx_ = sample.dx;
+        appliedDy_ = sample.dy;
+        appliedScrollX_ = sample.scrollX;
+        appliedScrollY_ = sample.scrollY;
+        motionSequence_ = sample.sequence;
+    };
+    auto flushFuture = [&](InjectionBatch& batch) {
+        auto future = futureMotion_.find(epoch_);
+        if (future == futureMotion_.end()) return;
+        auto sample = future->second.first;
+        futureMotion_.erase(future);
+        settle(sample, batch);
+    };
+    auto commit = [&](InjectionBatch& batch) {
+        if (batch.events.empty()) return;
+        try {
+            platform_.applyInput(batch);
+        } catch (const std::exception& e) {
+            appendLog(std::string("本地输入注入失败: ") + e.what());
+            revokeLease(4);  // agentDied
+        }
+    };
+
+    if (packet.isMotion) {
+        if (packet.motion.epoch < epoch_ || packet.motion.sequence <= motionSequence_) return;
+        if (packet.motion.epoch == epoch_ && motionGate_) {
+            InjectionBatch batch;
+            batch.displayId = lease_ ? lease_->displayId : "";
+            settle(packet.motion, batch);
+            commit(batch);
+            return;
+        }
+        if (packet.motion.epoch > epoch_) {
+            auto existing = futureMotion_.find(packet.motion.epoch);
+            if (existing == futureMotion_.end() ||
+                packet.motion.sequence > existing->second.first.sequence) {
+                futureMotion_[packet.motion.epoch] = {packet.motion, nowMs()};
+            }
+            if (futureMotion_.size() > 64) revokeLease(9);
+        }
+        return;
+    }
+
+    if (packet.controlSequence <= controlSequence_) {
+        revokeLease(9);
+        return;
+    }
+    switch (packet.reliableKind) {
+        case ReliableKind::enter: {
+            controlSequence_ = packet.controlSequence;
+            epoch_ = packet.epoch;
+            motionGate_ = true;
+            appliedDx_ = appliedDy_ = appliedScrollX_ = appliedScrollY_ = 0;
+            InjectionBatch batch;
+            batch.displayId = lease_ ? lease_->displayId : "";
+            InjectionEvent anchor;
+            anchor.kind = InjectionEvent::Kind::anchor;
+            anchor.x = packet.anchorX;
+            anchor.y = packet.anchorY;
+            batch.events.push_back(anchor);
+            std::vector<InputControl> held = packet.held;
+            std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) {
+                if (a.modifier() != b.modifier()) return a.modifier();
+                return a.sortKey() < b.sortKey();
+            });
+            held_.clear();
+            for (const auto& control : held) {
+                InjectionEvent event;
+                event.kind = control.type == InputControl::Type::key
+                                 ? InjectionEvent::Kind::keyDown
+                                 : InjectionEvent::Kind::buttonDown;
+                event.control = control;
+                batch.events.push_back(event);
+                held_.insert(control);
+            }
+            flushFuture(batch);
+            commit(batch);
+            break;
+        }
+        case ReliableKind::transition: {
+            controlSequence_ = packet.controlSequence;
+            InjectionBatch batch;
+            batch.displayId = lease_ ? lease_->displayId : "";
+            settle(packet.finalSample, batch);
+            InjectionEvent anchor;
+            anchor.kind = InjectionEvent::Kind::anchor;
+            anchor.x = packet.anchorX;
+            anchor.y = packet.anchorY;
+            batch.events.push_back(anchor);
+            InjectionEvent semantic;
+            semantic.control = packet.semantic.control;
+            switch (packet.semantic.kind) {
+                case SemanticKind::press:
+                    semantic.kind = packet.semantic.control.type == InputControl::Type::key
+                                        ? InjectionEvent::Kind::keyDown
+                                        : InjectionEvent::Kind::buttonDown;
+                    break;
+                case SemanticKind::release:
+                    semantic.kind = packet.semantic.control.type == InputControl::Type::key
+                                        ? InjectionEvent::Kind::keyUp
+                                        : InjectionEvent::Kind::buttonUp;
+                    break;
+                case SemanticKind::repeat:
+                    semantic.kind = InjectionEvent::Kind::keyRepeat;
+                    break;
+                case SemanticKind::discreteScroll:
+                    semantic.kind = InjectionEvent::Kind::scrollDiscrete;
+                    semantic.x = packet.semantic.x;
+                    semantic.y = packet.semantic.y;
+                    break;
+                default:
+                    break;
+            }
+            batch.events.push_back(semantic);
+            if (packet.semantic.kind == SemanticKind::press)
+                held_.insert(packet.semantic.control);
+            else if (packet.semantic.kind == SemanticKind::release)
+                held_.erase(packet.semantic.control);
+            epoch_ = packet.nextEpoch;
+            appliedDx_ = appliedDy_ = appliedScrollX_ = appliedScrollY_ = 0;
+            flushFuture(batch);
+            commit(batch);
+            break;
+        }
+        case ReliableKind::snapshot:
+            controlSequence_ = packet.controlSequence;
+            if (packet.finalSample.sequence > motionSequence_) {
+                InjectionBatch batch;
+                batch.displayId = lease_ ? lease_->displayId : "";
+                settle(packet.finalSample, batch);
+                commit(batch);
+            }
+            break;
+        case ReliableKind::leave: {
+            controlSequence_ = packet.controlSequence;
+            InjectionBatch batch;
+            batch.displayId = lease_ ? lease_->displayId : "";
+            settle(packet.finalSample, batch);
+            InjectionEvent anchor;
+            anchor.kind = InjectionEvent::Kind::anchor;
+            anchor.x = packet.anchorX;
+            anchor.y = packet.anchorY;
+            batch.events.push_back(anchor);
+            commit(batch);
+            revokeLease(11);
+            break;
+        }
+        case ReliableKind::reset:
+            controlSequence_ = packet.controlSequence;
+            revokeLease(10);
+            break;
+    }
+}
+
+void Engine::revokeLease(std::uint8_t reason) {
+    if (!lease_) return;
+    const auto leaseId = lease_->leaseId;
+    lease_.reset();
+    held_.clear();
+    motionGate_ = false;
+    futureMotion_.clear();
+    platform_.releaseInput();
+    InputLeaseMessage revoked;
+    revoked.kind = LeaseKind::revoked;
+    revoked.leaseId = leaseId;
+    revoked.reason = reason;
+    try {
+        sendLease(revoked);
+    } catch (...) {
+    }
+    appendLog("远程键鼠已释放");
+}
+
+void Engine::clipboardTick(std::uint64_t now) {
+    if (now - clipboardPollAt_ < 200) return;
+    clipboardPollAt_ = now;
+    if (now < clipboardSuppressedUntil_) {
+        clipboardSerialSeen_ = platform_.clipboardSerial();
+        return;
+    }
+    const auto serial = platform_.clipboardSerial();
+    if (serial != clipboardSerialSeen_) {
+        clipboardSerialSeen_ = serial;
+        if (serial != clipboardAppliedSerial_) {
+            auto snapshot = platform_.readClipboard();
+            if (snapshot && !snapshot->formats.empty()) {
+                auto hash = hashClipboardFormats(snapshot->formats);
+                if (lastAppliedHash_.empty() || hash != lastAppliedHash_) {
+                    {
+                        std::lock_guard lock(historyMutex_);
+                        history_.record(snapshot->formats, "本机", false, epochMs());
+                    }
+                    bool anyClipboardPeer =
+                        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0;
+                    if (!anyClipboardPeer) {
+                        for (const auto& [_, s] : meshSessions_) {
+                            if (s.active && s.link && (s.capabilities & capClipboard) != 0) {
+                                anyClipboardPeer = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (config_.clipboardEnabled && anyClipboardPeer) {
+                        sendLocalClipboard(false);
+                    }
+                }
+            }
+        }
+    }
+    if (mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0) {
+        if (outgoingClip_ && now >= outgoingClip_->deadline) {
+            ClipboardMessage withdraw;
+            withdraw.kind = ClipboardKind::withdraw;
+            withdraw.offerId = outgoingClip_->offer.entryId;
+            sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(withdraw)));
+            outgoingClip_.reset();
+            lastOfferedHash_.clear();
+        }
+        if (incomingClip_ && now >= incomingClip_->deadline) incomingClip_.reset();
+    }
+    for (auto& [_, s] : meshSessions_) {
+        if (!s.active || !s.link || (s.capabilities & capClipboard) == 0) continue;
+        if (s.outgoingClip && now >= s.outgoingClip->deadline) {
+            try {
+                ClipboardMessage withdraw;
+                withdraw.kind = ClipboardKind::withdraw;
+                withdraw.offerId = s.outgoingClip->offer.entryId;
+                sendControlOnLink(*s.link,
+                                  encodeControlClipboard(s.binding, encodeClipboardMessage(withdraw)));
+            } catch (...) {
+            }
+            s.outgoingClip.reset();
+            s.lastOfferedHash.clear();
+        }
+        if (s.incomingClip && now >= s.incomingClip->deadline) s.incomingClip.reset();
+    }
+}
+
+void Engine::sendLocalClipboard(bool force) {
+    if (!config_.clipboardEnabled || !identity_) return;
+    const bool primaryReady =
+        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0;
+    bool meshReady = false;
+    for (const auto& [_, s] : meshSessions_) {
+        if (s.active && s.link && (s.capabilities & capClipboard) != 0) {
+            meshReady = true;
+            break;
+        }
+    }
+    if (!primaryReady && !meshReady) return;
+    auto snapshot = platform_.readClipboard();
+    if (!snapshot || snapshot->formats.empty()) return;
+    std::map<std::string, Bytes> usable;
+    std::size_t total = 0;
+    for (const auto& [type, bytes] : snapshot->formats) {
+        if (!supportedClipboardType(type)) continue;
+        if (type == "public.tiff" && usable.contains("public.png")) continue;
+        usable[type] = bytes;
+        total += bytes.size();
+    }
+    if (usable.empty()) return;
+    if (total > clipboardMainBlobMaximum) {
+        appendLog("剪贴板内容超过 1 MiB，本版本未发送");
+        return;
+    }
+    try {
+        ClipboardOffer offer;
+        offer.entryId = randomUuid();
+        offer.source = identity_->deviceId;
+        offer.retentionMilliseconds = 600000;
+        std::map<Uuid, Bytes> blobs;
+        for (const auto& [type, bytes] : usable) {
+            ClipboardRepresentation representation;
+            representation.type = type;
+            representation.blobId = randomUuid();
+            representation.byteCount = static_cast<std::uint32_t>(bytes.size());
+            representation.sha256 = sha256(bytes);
+            if (type == "public.utf8-plain-text" && bytes.size() <= 16 * 1024) {
+                representation.inlineBytes = bytes;
+                representation.hasInline = true;
+            }
+            blobs[representation.blobId] = bytes;
+            offer.representations.push_back(std::move(representation));
+        }
+        offer.contentHash = computeClipboardContentHash(offer);
+        bool sentAny = false;
+        if (primaryReady && (force || lastOfferedHash_.empty() || offer.contentHash != lastOfferedHash_)) {
+            if (outgoingClip_) {
+                ClipboardMessage withdraw;
+                withdraw.kind = ClipboardKind::withdraw;
+                withdraw.offerId = outgoingClip_->offer.entryId;
+                sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(withdraw)));
+            }
+            OutgoingClip outgoing;
+            outgoing.offer = offer;
+            outgoing.blobs = blobs;
+            outgoing.deadline = nowMs() + offer.retentionMilliseconds;
+            outgoingClip_ = std::move(outgoing);
+            lastOfferedHash_ = offer.contentHash;
+            ClipboardMessage message;
+            message.kind = ClipboardKind::offer;
+            message.offer = offer;
+            sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(message)));
+            sentAny = true;
+        }
+        for (auto& [_, s] : meshSessions_) {
+            if (!s.active || !s.link || (s.capabilities & capClipboard) == 0) continue;
+            sendMeshClipboardOffer(s, usable, offer, blobs, force);
+            sentAny = true;
+        }
+        if (sentAny) appendLog("已发送剪贴板: " + joinTypes(usable));
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送剪贴板失败: ") + e.what());
+    }
+}
+
+void Engine::receiveClipboard(const ClipboardMessage& message) {
+    switch (message.kind) {
+        case ClipboardKind::offer: {
+            const auto& offer = message.offer;
+            if (offer.source != config_.peer) {
+                appendLog("剪贴板来源身份不匹配");
+                return;
+            }
+            if (!config_.clipboardEnabled) {
+                ClipboardMessage receipt;
+                receipt.kind = ClipboardKind::receipt;
+                receipt.offerId = offer.entryId;
+                receipt.status = ClipboardStatus::permissionDenied;
+                sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(receipt)));
+                return;
+            }
+            std::size_t total = 0;
+            bool supported = true;
+            for (const auto& representation : offer.representations) {
+                if (!supportedClipboardType(representation.type)) supported = false;
+                total += representation.byteCount;
+            }
+            if (!supported || total > clipboardMainBlobMaximum) {
+                ClipboardMessage receipt;
+                receipt.kind = ClipboardKind::receipt;
+                receipt.offerId = offer.entryId;
+                receipt.status = ClipboardStatus::unavailable;
+                sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(receipt)));
+                appendLog("对端剪贴板格式或大小不受支持");
+                return;
+            }
+            ClipboardMessage receipt;
+            receipt.kind = ClipboardKind::receipt;
+            receipt.offerId = offer.entryId;
+            receipt.status = ClipboardStatus::accepted;
+            sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(receipt)));
+            IncomingClip job;
+            job.offer = offer;
+            job.deadline = nowMs() + offer.retentionMilliseconds;
+            job.baseLocalSerial = platform_.clipboardSerial();
+            job.sourceName = config_.peerName.empty() ? std::string("Mac") : config_.peerName;
+            for (const auto& representation : offer.representations) {
+                if (representation.hasInline) job.downloaded[representation.type] = representation.inlineBytes;
+            }
+            incomingClip_ = std::move(job);
+            appendLog("收到对端剪贴板，开始下载");
+            startClipboardDownload(*incomingClip_);
+            break;
+        }
+        case ClipboardKind::pull: {
+            if (!outgoingClip_ || message.offerId != outgoingClip_->offer.entryId) {
+                ClipboardMessage unavailable;
+                unavailable.kind = ClipboardKind::unavailable;
+                unavailable.requestId = message.requestId;
+                unavailable.status = ClipboardStatus::unavailable;
+                sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(unavailable)));
+                return;
+            }
+            const auto it = outgoingClip_->blobs.find(message.blobId);
+            const auto representation = std::find_if(
+                outgoingClip_->offer.representations.begin(),
+                outgoingClip_->offer.representations.end(),
+                [&](const ClipboardRepresentation& r) { return r.blobId == message.blobId; });
+            if (it == outgoingClip_->blobs.end() || representation == outgoingClip_->offer.representations.end()) {
+                ClipboardMessage unavailable;
+                unavailable.kind = ClipboardKind::unavailable;
+                unavailable.requestId = message.requestId;
+                unavailable.status = ClipboardStatus::unavailable;
+                sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(unavailable)));
+                return;
+            }
+            if (message.offset > it->second.size()) return;
+            const auto end = std::min<std::size_t>(message.offset + clipboardChunkMaximum, it->second.size());
+            ClipboardMessage chunk;
+            chunk.kind = ClipboardKind::chunk;
+            chunk.requestId = message.requestId;
+            chunk.offset = message.offset;
+            chunk.chunk.assign(it->second.begin() + static_cast<std::ptrdiff_t>(message.offset),
+                               it->second.begin() + static_cast<std::ptrdiff_t>(end));
+            chunk.final = end == it->second.size();
+            sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(chunk)));
+            break;
+        }
+        case ClipboardKind::chunk: {
+            if (!incomingClip_ || message.requestId != incomingClip_->requestId) return;
+            if (message.offset != incomingClip_->currentBytes.size()) {
+                appendLog("剪贴板分块偏移不连续");
+                incomingClip_.reset();
+                return;
+            }
+            incomingClip_->currentBytes.insert(incomingClip_->currentBytes.end(),
+                                                message.chunk.begin(), message.chunk.end());
+            if (!message.final) {
+                ClipboardMessage pull;
+                pull.kind = ClipboardKind::pull;
+                pull.offerId = incomingClip_->offer.entryId;
+                pull.blobId = incomingClip_->offer.representations.empty()
+                                  ? Uuid{}
+                                  : [&] {
+                                        const auto it = std::find_if(
+                                            incomingClip_->offer.representations.begin(),
+                                            incomingClip_->offer.representations.end(),
+                                            [&](const ClipboardRepresentation& r) {
+                                                return r.type == incomingClip_->currentType;
+                                            });
+                                        return it == incomingClip_->offer.representations.end()
+                                                   ? Uuid{}
+                                                   : it->blobId;
+                                    }();
+                pull.requestId = incomingClip_->requestId;
+                pull.offset = static_cast<std::uint32_t>(incomingClip_->currentBytes.size());
+                sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(pull)));
+                return;
+            }
+            const auto representation = std::find_if(
+                incomingClip_->offer.representations.begin(),
+                incomingClip_->offer.representations.end(),
+                [&](const ClipboardRepresentation& r) {
+                    return r.type == incomingClip_->currentType;
+                });
+            if (representation == incomingClip_->offer.representations.end() ||
+                incomingClip_->currentBytes.size() != representation->byteCount ||
+                sha256(incomingClip_->currentBytes) != representation->sha256) {
+                appendLog("剪贴板分块校验失败");
+                incomingClip_.reset();
+                return;
+            }
+            incomingClip_->downloaded[incomingClip_->currentType] =
+                incomingClip_->currentBytes;
+            incomingClip_->currentBytes.clear();
+            incomingClip_->currentType.clear();
+            startClipboardDownload(*incomingClip_);
+            break;
+        }
+        case ClipboardKind::receipt:
+            if (message.status != ClipboardStatus::accepted)
+                appendLog("对端未接受剪贴板: " + std::to_string(static_cast<int>(message.status)));
+            break;
+        case ClipboardKind::unavailable:
+            appendLog("对端剪贴板不可用");
+            if (incomingClip_ && message.requestId == incomingClip_->requestId) incomingClip_.reset();
+            break;
+        case ClipboardKind::withdraw:
+            if (incomingClip_ && incomingClip_->offer.entryId == message.offerId) incomingClip_.reset();
+            if (outgoingClip_ && outgoingClip_->offer.entryId == message.offerId) {
+                outgoingClip_.reset();
+                lastOfferedHash_.clear();
+            }
+            break;
+    }
+}
+
+void Engine::startClipboardDownload(IncomingClip& job) {
+    for (const auto& representation : job.offer.representations) {
+        if (job.downloaded.contains(representation.type)) continue;
+        job.currentType = representation.type;
+        job.requestId = randomUuid();
+        job.currentBytes.clear();
+        ClipboardMessage pull;
+        pull.kind = ClipboardKind::pull;
+        pull.offerId = job.offer.entryId;
+        pull.blobId = representation.blobId;
+        pull.requestId = job.requestId;
+        pull.offset = 0;
+        try {
+            sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(pull)));
+        } catch (const std::exception& e) {
+            appendLog(std::string("请求剪贴板内容失败: ") + e.what());
+            incomingClip_.reset();
+        }
+        return;
+    }
+    applyIncomingClipboard(job);
+    if (incomingClip_ && incomingClip_->offer.entryId == job.offer.entryId) {
+        incomingClip_.reset();
+    }
+}
+
+void Engine::applyIncomingClipboard(IncomingClip& job) {
+    if (job.applied) return;
+    job.applied = true;
+    const auto sourceName =
+        !job.sourceName.empty() ? job.sourceName : (config_.peerName.empty() ? std::string("Mac") : config_.peerName);
+    try {
+        // Always persist a completed remote transfer into history even if the
+        // local clipboard changed meanwhile (aligned with macOS commit 6cbd3bf).
+        {
+            std::lock_guard lock(historyMutex_);
+            history_.record(job.downloaded, sourceName, true, epochMs());
+        }
+        const auto currentSerial = platform_.clipboardSerial();
+        if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&
+            currentSerial != clipboardAppliedSerial_) {
+            appendLog("远端剪贴板传输完成（来自 " + sourceName +
+                      "）。你刚复制的内容已保留；这份内容可在剪贴板历史中取用。");
+            return;
+        }
+        if (platform_.writeClipboard(job.downloaded)) {
+            {
+                std::map<std::string, Bytes> writable;
+                for (const auto& type : {"public.utf8-plain-text", "public.png",
+                                         "public.html", "public.rtf"}) {
+                    if (auto it = job.downloaded.find(type); it != job.downloaded.end())
+                        writable[type] = it->second;
+                }
+                lastAppliedHash_ = hashClipboardFormats(writable);
+            }
+            clipboardAppliedSerial_ = platform_.clipboardSerial();
+            clipboardSerialSeen_ = clipboardAppliedSerial_;
+            clipboardSuppressedUntil_ = nowMs() + 1000;
+            appendLog("已应用来自 " + sourceName + " 的剪贴板: " + joinTypes(job.downloaded));
+        } else {
+            appendLog("写入本机剪贴板失败（内容已存入历史）");
+        }
+    } catch (const std::exception& e) {
+        appendLog(std::string("应用剪贴板失败: ") + e.what());
+    }
+}
+
+void Engine::tick(std::uint64_t now) {
+    if (closingRemoteStream_ && now >= remoteCloseAt_) {
+        if (mainLink_) mainLink_->mux.cancelData(closingRemoteStream_);
+        closingRemoteStream_ = 0;
+    }
+    if (supportsTransfer()) transfer_.tick(now);
+    observeTransferHistory();
+    clipboardTick(now);
+    if (now - lastDisplayPoll_ >= 10000) {
+        lastDisplayPoll_ = now;
+        refreshLocalDisplays();
+    }
+    if (now - lastInterfacePoll_ >= 15000) {
+        lastInterfacePoll_ = now;
+        localAddresses_ = discovery_.localInterfaces();
+    }
+    if (!autoConnectAttempted_ && config_.trusted && now >= autoConnectAt_) {
+        autoConnectAttempted_ = true;
+        if (phase_ == EnginePhase::idle && !mainLink_ && !mainActive_) {
+            if (identity_ && !shouldDialMeshPeer(identity_->deviceId, config_.peer) &&
+                (config_.host.empty() || config_.mainPort == 0)) {
+                beginWaitForMain();
+            } else if (!config_.host.empty() && config_.mainPort != 0) {
+                discovery_.probeHost(config_.host, now, true);
+                beginMain(config_.host, config_.mainPort);
+            } else {
+                if (!config_.host.empty()) discovery_.probeHost(config_.host, now, true);
+                if (identity_ && !shouldDialMeshPeer(identity_->deviceId, config_.peer)) {
+                    beginWaitForMain();
+                } else {
+                    discovery_.triggerScan(now);
+                }
+            }
+        }
+        ensureAllMeshSessions();
+    }
+    tickMeshSessions(now);
+    if ((pairingListener_.isOpen() || pinnedListener_.isOpen() || initialLink_ || pinnedLink_) &&
+        !pairCommitted_ && pairDeadline_ > 0 && now >= pairDeadline_) {
+        stopPairingWindow("expired");
+        if (!mainActive_ && !mainLink_) setPhase(EnginePhase::idle, "配对窗口已到期");
+    }
+    if (initialLink_ && phase_ == EnginePhase::pairing && !pairHelloReceived_ &&
+        now - phaseStarted_ > 6000) {
+        failPairing("对端未响应配对握手");
+    }
+    if (pinnedListener_.isOpen() && !pinnedLink_ && pairingAsAcceptor_ && pairLocalApproved_ &&
+        pairPinnedDeadline_ > 0 && now >= pairPinnedDeadline_) {
+        failPairing("等待对端双向信任确认超时");
+    }
+    if (mainLink_) {
+        if (!mainActive_ && now - phaseStarted_ > 6000) {
+            closeLink(mainLink_, "主会话握手超时");
+            setPhase(EnginePhase::error, "主会话握手超时");
+        }
+        if (mainActive_) {
+            if (pendingHeartbeat_ != 0 && now - pendingHeartbeatAt_ > 3000) {
+                closeLink(mainLink_, "心跳超时");
+                setPhase(EnginePhase::error, "与 Mac 的心跳中断");
+            } else if (pendingHeartbeat_ == 0 && now - lastHeartbeat_ >= 1000) {
+                lastHeartbeat_ = now;
+                pendingHeartbeat_ = ++heartbeatNonce_;
+                pendingHeartbeatAt_ = now;
+                try {
+                    sendControl(encodeControlPing(mainBinding_, pendingHeartbeat_));
+                } catch (...) {
+                }
+            }
+        }
+    }
+    if (controllerCapturing_) {
+        if (now >= controllerExpiry_) {
+            appendLog("Mac 键鼠租约已到期");
+            stopControlMac(false);
+        } else {
+            if (now - controllerLastMotionAt_ >= 16) {
+                controllerLastMotionAt_ = now;
+                sendControllerMotion();
+            }
+            if (now >= controllerRenewAt_) {
+                controllerRenewAt_ = now + std::max<std::uint64_t>(1, controllerTtl_ / 3);
+                InputLeaseMessage renew;
+                renew.kind = LeaseKind::renew;
+                renew.leaseId = controllerLeaseId_;
+                renew.ttl = controllerTtl_;
+                sendLease(renew);
+            }
+        }
+    }
+    if (lease_ && now >= lease_->expiresAt) revokeLease(1);
+    if (lease_) {
+        // Retire future motion that never received its reliable barrier.
+        for (auto it = futureMotion_.begin(); it != futureMotion_.end();) {
+            if (now - it->second.second >= 100) {
+                it = futureMotion_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    roleMachine_.tick(now, mainActive_, lease_.has_value());
+    if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0 &&
+        now - lastPresenceSent_ >= 2000) {
+        broadcastControllerPresence(false);
+    }
+    if ((controllerCapturing_ || controllerRequesting_) &&
+        roleMachine_.roleState(mainActive_, lease_.has_value()) !=
+            InputRoleState::activeController) {
+        stopControlMac(true);
+    }
+    syncEdgeMonitor();
+}
+
+void Engine::toggleControlMac() {
+    if (controllerCapturing_ || controllerRequesting_) {
+        stopControlMac(true);
+    } else {
+        startControlMac();
+    }
+}
+
+void Engine::startControlMac(const std::string& displayId,
+                             std::optional<std::pair<double, double>> entryPoint) {
+    if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capInput) == 0) {
+        appendLog("主会话尚未支持键鼠输入");
+        return;
+    }
+    if (lease_) {
+        appendLog("本机正在被 Mac 控制，暂不能反向控制");
+        return;
+    }
+    if (peerTargets_.empty()) {
+        appendLog("尚未收到 Mac 的显示器信息");
+        return;
+    }
+    if (controllerRequesting_ || controllerCapturing_) return;
+    const DisplayDescriptor* target = &peerTargets_.front();
+    if (!displayId.empty()) {
+        for (const auto& item : peerTargets_) {
+            if (item.id == displayId) {
+                target = &item;
+                break;
+            }
+        }
+    }
+    controllerRequestId_ = randomUuid();
+    controllerDisplayId_ = target->id;
+    controllerTtl_ = 1200;
+    controllerExpiry_ = nowMs() + controllerTtl_;
+    controllerRequesting_ = true;
+    pendingCrossEntry_ = entryPoint;
+    syncEdgeMonitor();
+    InputLeaseMessage request;
+    request.kind = LeaseKind::request;
+    request.requestId = controllerRequestId_;
+    request.displayId = target->id;
+    request.topologyGeneration = peerTopology_;
+    request.ttl = controllerTtl_;
+    sendLease(request);
+    appendLog("请求控制 Mac 显示器 " + target->id);
+}
+
+void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
+    controllerRequesting_ = false;
+    if (grant.topologyGeneration != peerTopology_) {
+        pendingCrossEntry_.reset();
+        appendLog("Mac 的显示器布局已变化，请重新跨屏");
+        InputLeaseMessage release;
+        release.kind = LeaseKind::release;
+        release.leaseId = grant.leaseId;
+        sendLease(release);
+        syncEdgeMonitor();
+        return;
+    }
+    const auto display = std::find_if(peerTargets_.begin(), peerTargets_.end(),
+                                      [&](const DisplayDescriptor& item) {
+                                          return item.id == grant.displayId;
+                                      });
+    if (display == peerTargets_.end()) {
+        pendingCrossEntry_.reset();
+        appendLog("Mac 授予了未知显示器的控制权");
+        syncEdgeMonitor();
+        return;
+    }
+    controllerLeaseId_ = grant.leaseId;
+    controllerDisplayId_ = grant.displayId;
+    controllerTtl_ = grant.ttl;
+    controllerExpiry_ = nowMs() + grant.ttl;
+    controllerRenewAt_ = nowMs() + std::max<std::uint64_t>(1, grant.ttl / 3);
+    controllerBoundsX_ = display->x;
+    controllerBoundsY_ = display->y;
+    controllerBoundsW_ = display->width;
+    controllerBoundsH_ = display->height;
+    if (pendingCrossEntry_.has_value()) {
+        controllerAnchorX_ = std::clamp(pendingCrossEntry_->first,
+                                        controllerBoundsX_,
+                                        controllerBoundsX_ + std::max(0.0, controllerBoundsW_ - 1.0));
+        controllerAnchorY_ = std::clamp(pendingCrossEntry_->second,
+                                        controllerBoundsY_,
+                                        controllerBoundsY_ + std::max(0.0, controllerBoundsH_ - 1.0));
+        pendingCrossEntry_.reset();
+    } else {
+        controllerAnchorX_ = display->x + display->width / 2;
+        controllerAnchorY_ = display->y + display->height / 2;
+    }
+    controllerEpoch_ = 0;
+    controllerControlSeq_ = 0;
+    controllerMotionSeq_ = 0;
+    controllerDx_ = controllerDy_ = controllerScrollX_ = controllerScrollY_ = 0;
+    controllerLastSentDx_ = controllerLastSentDy_ = 0;
+    controllerLastSentScrollX_ = controllerLastSentScrollY_ = 0;
+    controllerHeld_.clear();
+    controllerLastMotionAt_ = nowMs();
+    if (!platform_.startCapture([this](const CaptureEvent& event) {
+            EngineCommand command;
+            command.kind = EngineCommand::Kind::capture;
+            command.capture = event;
+            post(std::move(command));
+        })) {
+        appendLog("本机键鼠捕获不可用");
+        InputLeaseMessage release;
+        release.kind = LeaseKind::release;
+        release.leaseId = grant.leaseId;
+        sendLease(release);
+        controllerLeaseId_ = Uuid{};
+        syncEdgeMonitor();
+        return;
+    }
+    controllerCapturing_ = true;
+    syncEdgeMonitor();
+    sendControllerEnter();
+    appendLog("已进入 Mac 屏幕（边缘移回或 Ctrl+Alt+Esc 返回本机）");
+}
+
+void Engine::sendControllerEnter() {
+    if (!controllerCapturing_ || !mainLink_) return;
+    controllerEpoch_ = 1;
+    controllerControlSeq_ = 0;
+    controllerMotionSeq_ = 0;
+    controllerDx_ = controllerDy_ = controllerScrollX_ = controllerScrollY_ = 0;
+    controllerLastSentDx_ = controllerLastSentDy_ = 0;
+    controllerLastSentScrollX_ = controllerLastSentScrollY_ = 0;
+    controllerHeld_.clear();
+    InputPacket packet;
+    packet.binding = mainBinding_;
+    packet.leaseId = controllerLeaseId_;
+    packet.isMotion = false;
+    packet.reliableKind = ReliableKind::enter;
+    packet.controlSequence = ++controllerControlSeq_;
+    packet.epoch = controllerEpoch_;
+    packet.anchorX = controllerAnchorX_;
+    packet.anchorY = controllerAnchorY_;
+    sendInputPacket(packet);
+}
+
+void Engine::sendControllerMotion() {
+    if (!controllerCapturing_) return;
+    const bool changed = controllerDx_ != controllerLastSentDx_ ||
+                         controllerDy_ != controllerLastSentDy_ ||
+                         controllerScrollX_ != controllerLastSentScrollX_ ||
+                         controllerScrollY_ != controllerLastSentScrollY_;
+    if (!changed) return;
+    controllerMotionSeq_ += 1;
+    InputPacket packet;
+    packet.binding = mainBinding_;
+    packet.leaseId = controllerLeaseId_;
+    packet.isMotion = true;
+    packet.motion.epoch = controllerEpoch_;
+    packet.motion.sequence = controllerMotionSeq_;
+    packet.motion.dx = controllerDx_;
+    packet.motion.dy = controllerDy_;
+    packet.motion.scrollX = controllerScrollX_;
+    packet.motion.scrollY = controllerScrollY_;
+    sendInputPacket(packet);
+    controllerLastSentDx_ = controllerDx_;
+    controllerLastSentDy_ = controllerDy_;
+    controllerLastSentScrollX_ = controllerScrollX_;
+    controllerLastSentScrollY_ = controllerScrollY_;
+    controllerMotionDirty_ = false;
+}
+
+void Engine::sendControllerTransition(std::optional<SemanticInput> semantic, bool leave) {
+    if (!controllerCapturing_ || !mainLink_) return;
+    const bool changed = controllerDx_ != controllerLastSentDx_ ||
+                         controllerDy_ != controllerLastSentDy_ ||
+                         controllerScrollX_ != controllerLastSentScrollX_ ||
+                         controllerScrollY_ != controllerLastSentScrollY_;
+    if (changed) controllerMotionSeq_ += 1;
+    MotionSample finalSample;
+    finalSample.epoch = controllerEpoch_;
+    finalSample.sequence = controllerMotionSeq_;
+    finalSample.dx = controllerDx_;
+    finalSample.dy = controllerDy_;
+    finalSample.scrollX = controllerScrollX_;
+    finalSample.scrollY = controllerScrollY_;
+    InputPacket packet;
+    packet.binding = mainBinding_;
+    packet.leaseId = controllerLeaseId_;
+    packet.controlSequence = ++controllerControlSeq_;
+    packet.anchorX = controllerAnchorX_;
+    packet.anchorY = controllerAnchorY_;
+    if (leave) {
+        packet.reliableKind = ReliableKind::leave;
+        packet.finalSample = finalSample;
+    } else if (semantic) {
+        packet.reliableKind = ReliableKind::transition;
+        packet.finalSample = finalSample;
+        packet.nextEpoch = controllerEpoch_ + 1;
+        packet.semantic = *semantic;
+        controllerEpoch_ += 1;
+        controllerDx_ = controllerDy_ = controllerScrollX_ = controllerScrollY_ = 0;
+        controllerLastSentDx_ = controllerLastSentDy_ = 0;
+        controllerLastSentScrollX_ = controllerLastSentScrollY_ = 0;
+        controllerMotionDirty_ = false;
+    } else {
+        return;
+    }
+    sendInputPacket(packet);
+}
+
+void Engine::stopControlMac(bool notifyPeer) {
+    if (!controllerCapturing_ && !controllerRequesting_) return;
+    const bool wasCapturing = controllerCapturing_;
+    if (wasCapturing && notifyPeer) sendControllerTransition(std::nullopt, true);
+    controllerCapturing_ = false;
+    controllerRequesting_ = false;
+    pendingCrossEntry_.reset();
+    platform_.stopCapture();
+    controllerLeaseId_ = Uuid{};
+    controllerDisplayId_.clear();
+    controllerHeld_.clear();
+    controllerDx_ = controllerDy_ = controllerScrollX_ = controllerScrollY_ = 0;
+    controllerLastSentDx_ = controllerLastSentDy_ = 0;
+    controllerLastSentScrollX_ = controllerLastSentScrollY_ = 0;
+    controllerMotionDirty_ = false;
+    syncEdgeMonitor();
+    appendLog("已返回本机");
+}
+
+void Engine::handleCapture(const CaptureEvent& event) {
+    if (!controllerCapturing_ || !mainLink_) return;
+    if (event.kind == CaptureEvent::Kind::emergency) {
+        boundaryCooldownUntil_ = nowMs() + 250;
+        stopControlMac(true);
+        return;
+    }
+    switch (event.kind) {
+        case CaptureEvent::Kind::keyDown:
+        case CaptureEvent::Kind::buttonDown: {
+            if (!event.control.valid()) return;
+            const bool alreadyHeld = controllerHeld_.contains(event.control);
+            if (!alreadyHeld) controllerHeld_.insert(event.control);
+            sendControllerTransition(SemanticInput{alreadyHeld ? SemanticKind::repeat
+                                                                : SemanticKind::press,
+                                                   event.control, 0, 0},
+                                     false);
+            break;
+        }
+        case CaptureEvent::Kind::keyUp:
+        case CaptureEvent::Kind::buttonUp: {
+            if (!event.control.valid()) return;
+            if (!controllerHeld_.contains(event.control)) return;
+            controllerHeld_.erase(event.control);
+            sendControllerTransition(SemanticInput{SemanticKind::release, event.control, 0, 0}, false);
+            break;
+        }
+        case CaptureEvent::Kind::move: {
+            const double scale = std::max(1.0, localDisplayScale_);
+            const double dx = static_cast<double>(event.dx) / scale;
+            const double dy = static_cast<double>(event.dy) / scale;
+            const double prevX = controllerAnchorX_;
+            const double prevY = controllerAnchorY_;
+            const double rawNextX = prevX + dx;
+            const double rawNextY = prevY + dy;
+
+            CrossingDecision cross;
+            if (nowMs() >= boundaryCooldownUntil_ && config_.peerIncludedInLayout &&
+                config_.trusted) {
+                std::lock_guard lock(layoutMutex_);
+                cross = screenLayout_.decideCrossing(deviceIdFingerprint(config_.peer),
+                                                     controllerDisplayId_, prevX, prevY, rawNextX,
+                                                     rawNextY, false);
+            }
+            if (cross.crossed) {
+                if (cross.targetIsLocal) {
+                    boundaryCooldownUntil_ = nowMs() + 100;
+                    stopControlMac(true);
+                    platform_.setCursorPosition(cross.entryX, cross.entryY);
+                    syncEdgeMonitor();
+                    return;
+                }
+                if (cross.targetDisplayId != controllerDisplayId_) {
+                    boundaryCooldownUntil_ = nowMs() + 100;
+                    stopControlMac(true);
+                    startControlMac(cross.targetDisplayId,
+                                    std::make_pair(cross.entryX, cross.entryY));
+                    return;
+                }
+            }
+
+            controllerDx_ += dx;
+            controllerDy_ += dy;
+            controllerAnchorX_ = std::clamp(rawNextX,
+                                            controllerBoundsX_,
+                                            controllerBoundsX_ + std::max(0.0, controllerBoundsW_ - 1.0));
+            controllerAnchorY_ = std::clamp(rawNextY,
+                                            controllerBoundsY_,
+                                            controllerBoundsY_ + std::max(0.0, controllerBoundsH_ - 1.0));
+            controllerMotionDirty_ = true;
+            if (nowMs() - controllerLastMotionAt_ >= 16) {
+                controllerLastMotionAt_ = nowMs();
+                sendControllerMotion();
+            }
+            break;
+        }
+        case CaptureEvent::Kind::scroll: {
+            SemanticInput semantic;
+            semantic.kind = SemanticKind::discreteScroll;
+            semantic.x = event.scrollX;
+            semantic.y = event.scrollY;
+            sendControllerTransition(semantic, false);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Engine::handleEdgeSample(const EdgeSample& sample) {
+    if (!mainActive_ || !mainLink_ || !identity_ || !screenCrossingEnabled_ ||
+        !config_.peerIncludedInLayout || peerTargets_.empty() || controllerCapturing_ ||
+        controllerRequesting_ || lease_.has_value()) {
+        return;
+    }
+    if (roleMachine_.roleState(mainActive_, false) != InputRoleState::activeController) return;
+    if (nowMs() < boundaryCooldownUntil_) return;
+
+    CrossingDecision decision;
+    {
+        std::lock_guard lock(layoutMutex_);
+        const auto* localDisp = screenLayout_.localDisplayAt(sample.prevX, sample.prevY);
+        if (!localDisp) localDisp = screenLayout_.localDisplayAt(sample.curX, sample.curY);
+        if (!localDisp) return;
+        decision = screenLayout_.decideCrossing(deviceIdFingerprint(identity_->deviceId),
+                                                localDisp->displayId, sample.prevX, sample.prevY,
+                                                sample.curX, sample.curY, true);
+    }
+    if (decision.crossed && !decision.targetIsLocal) {
+        boundaryCooldownUntil_ = nowMs() + 100;
+        startControlMac(decision.targetDisplayId, std::make_pair(decision.entryX, decision.entryY));
+    }
+}
+
+void Engine::syncEdgeMonitor() {
+    const bool shouldRun =
+        mainActive_ && (mainCapabilities_ & capInput) != 0 &&
+        roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController &&
+        screenCrossingEnabled_ && config_.peerIncludedInLayout && !peerTargets_.empty() &&
+        !controllerCapturing_ && !controllerRequesting_ && !lease_.has_value();
+    if (shouldRun && !edgeMonitorRunning_) {
+        edgeMonitorRunning_ = platform_.startEdgeMonitor([this](const EdgeSample& s) {
+            EngineCommand cmd;
+            cmd.kind = EngineCommand::Kind::edgeSample;
+            cmd.edgeSample = s;
+            post(std::move(cmd));
+        });
+    } else if (!shouldRun && edgeMonitorRunning_) {
+        platform_.stopEdgeMonitor();
+        edgeMonitorRunning_ = false;
+    }
+}
+
+void Engine::rebuildScreenLayout() {
+    const std::string localFp = identity_ ? deviceIdFingerprint(identity_->deviceId) : "local";
+    const std::string peerFp = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
+    const auto& peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
+    std::optional<std::pair<double, double>> savedOffset;
+    if (config_.hasPeerLayoutOffset) {
+        savedOffset = std::make_pair(config_.peerLayoutOffsetX, config_.peerLayoutOffsetY);
+    }
+    std::lock_guard lock(layoutMutex_);
+    screenLayout_.rebuild(localFp, localDisplays_, localDisplayScale_, peerFp, peerDisplays,
+                          config_.peerIncludedInLayout && !peerDisplays.empty(), savedOffset);
+    ++layoutRevision_;
+}
+
+void Engine::broadcastControllerPresence(bool force) {
+    if (!mainActive_ || !mainLink_ || !identity_ ||
+        (mainCapabilities_ & capInputEnvironment) == 0) {
+        return;
+    }
+    (void)force;
+    lastPresenceSent_ = nowMs();
+    try {
+        sendLease(roleMachine_.presenceMessage(identity_->deviceId));
+    } catch (...) {
+    }
+}
+
+void Engine::sendLocalWallpapers() {
+    if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capWallpaperPull) == 0) return;
+    if (localWallpaperBytes_.empty()) refreshLocalWallpaper();
+    if (localWallpaperBytes_.empty() || localWallpaperBytes_.size() > inputWallpaperMaximum) return;
+    for (const auto& d : localDisplays_) {
+        InputLeaseMessage msg;
+        msg.kind = LeaseKind::displayWallpaper;
+        msg.displayId = d.id;
+        msg.payload = localWallpaperBytes_;
+        try {
+            sendLease(msg);
+        } catch (...) {
+        }
+    }
+}
+
+void Engine::requestPeerWallpapers() {
+    if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capWallpaperPull) == 0) return;
+    InputLeaseMessage req;
+    req.kind = LeaseKind::requestWallpapers;
+    try {
+        sendLease(req);
+    } catch (...) {
+    }
+}
+
+void Engine::refreshLocalWallpaper() {
+    try {
+        auto jpeg = platform_.localWallpaperJpeg();
+        if (jpeg.empty() || jpeg.size() > inputWallpaperMaximum) return;
+        if (jpeg == localWallpaperBytes_ && !localWallpaperPath_.empty()) return;
+        localWallpaperBytes_ = std::move(jpeg);
+        std::error_code ec;
+        const auto dirPath = toPath(directory_ + "/wallpapers");
+        std::filesystem::create_directories(dirPath, ec);
+        const auto filePath = dirPath / "local.jpg";
+        const auto tmpPath = dirPath / "local.jpg.tmp";
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(localWallpaperBytes_.data()),
+                      static_cast<std::streamsize>(localWallpaperBytes_.size()));
+            out.flush();
+            out.close();
+            std::filesystem::rename(tmpPath, filePath, ec);
+            if (ec) {
+                std::filesystem::remove(filePath, ec);
+                std::filesystem::rename(tmpPath, filePath, ec);
+            }
+            localWallpaperPath_ = pathUtf8(filePath);
+            ++wallpaperRevision_;
+        }
+    } catch (...) {
+    }
+}
+
+void Engine::appendLog(const std::string& line) {
+    auto entry = timestamp() + "  " + line;
+    log_.push_back(entry);
+    while (log_.size() > 200) log_.pop_front();
+    platform_.log(entry);
+    updateSnapshot();
+}
+
+void Engine::setPhase(EnginePhase phase, const std::string& status) {
+    phase_ = phase;
+    status_ = status;
+    updateSnapshot();
+}
+
+void Engine::refreshLocalDisplays() {
+    try {
+        localDisplays_ = platform_.displays();
+        const double scale = platform_.displayScale();
+        if (std::isfinite(scale) && scale >= 0.5 && scale <= 6.0) localDisplayScale_ = scale;
+        rebuildScreenLayout();
+    } catch (...) {
+    }
+}
+
+void Engine::observeTransferHistory() {
+    const auto snap = transfer_.snapshot();
+    const bool terminal = snap.phase == FileTransferPhase::completed ||
+                          snap.phase == FileTransferPhase::declined ||
+                          snap.phase == FileTransferPhase::failed;
+    if (terminal && (snap.phase != lastTransferPhase_ || snap.offerId != lastTransferOfferId_)) {
+        if (!snap.filename.empty() || !snap.error.empty()) {
+            TransferRecord rec;
+            rec.id = std::to_string(epochMs()) + "-" + std::to_string(transferHistory_.size());
+            rec.filename = snap.filename.empty() ? "文件传输" : snap.filename;
+            rec.outgoing = snap.outgoing;
+            rec.phase = snap.phase;
+            rec.totalBytes = snap.totalBytes;
+            rec.savedPath = pathUtf8(snap.savedPath);
+            rec.error = snap.error;
+            rec.completedAtMs = epochMs();
+            transferHistory_.push_front(std::move(rec));
+            while (transferHistory_.size() > 30) transferHistory_.pop_back();
+        }
+    }
+    lastTransferPhase_ = snap.phase;
+    lastTransferOfferId_ = snap.offerId;
+}
+
+void Engine::updateSnapshot() {
+    std::uint64_t histRev = 0;
+    {
+        std::lock_guard lock(historyMutex_);
+        histRev = history_.revision();
+    }
+    const auto roleState = roleMachine_.roleState(mainActive_, lease_.has_value());
+    const std::string peerLabel = config_.peerName.empty() ? "Mac" : config_.peerName;
+    const std::string activeRemote = controllerCapturing_ ? controllerDisplayId_ : std::string();
+    Json layoutJson;
+    {
+        std::lock_guard lock(layoutMutex_);
+        layoutJson = screenLayout_.toJson(localDeviceName_, peerLabel,
+                                          mainActive_ && !peerTargets_.empty(), activeRemote);
+    }
+    std::vector<DiscoveredDevice> nearby;
+    for (const auto& d : discoveredDevices_) {
+        if (d.purpose != DiscoveryPurpose::pairing && d.purpose != DiscoveryPurpose::presence) continue;
+        if (trustStore_.findTrusted(d.deviceId) != nullptr) continue;
+        nearby.push_back(d);
+    }
+
+    // Build full multi-peer snapshot list aligned with PeerTrustStore
+    const auto sortedTrusted = trustStore_.trustedPeersSorted();
+    std::map<DeviceId, std::string> nameByDevice;
+    for (const auto& rec : sortedTrusted) nameByDevice[rec.deviceId] = rec.name();
+    std::vector<PeerStateSnapshot> peerSnapshots;
+    peerSnapshots.reserve(sortedTrusted.size());
+    std::size_t onlineCount = 0;
+    for (const auto& rec : sortedTrusted) {
+        PeerStateSnapshot ps;
+        ps.deviceKey = deviceIdFingerprint(rec.deviceId);
+        ps.name = rec.name();
+        ps.trustedAtEpochSeconds = rec.trustedAtEpochSeconds;
+        ps.isNetworkIntroduced = rec.isNetworkIntroduced();
+        if (rec.introducedBy.has_value()) {
+            ps.introducedByKey = deviceIdFingerprint(*rec.introducedBy);
+            if (auto nit = nameByDevice.find(*rec.introducedBy); nit != nameByDevice.end()) {
+                ps.introducedByName = nit->second;
+            }
+        }
+        ps.isPrimary = config_.trusted && rec.deviceId == config_.peer;
+        if (ps.isPrimary) {
+            ps.connected = mainActive_;
+            ps.connecting = !mainActive_ && mainLink_ != nullptr;
+            ps.waitingForConnection = mainListener_.isOpen() && !mainActive_;
+            ps.pingRttMs = mainActive_ ? pingRttMs_ : -1;
+            ps.mainCapabilities = mainActive_ ? mainCapabilities_ : 0;
+            ps.host = config_.host;
+            ps.mainPort = config_.mainPort;
+            ps.listenPort = mainListener_.isOpen() ? mainListener_.port() : 0;
+            ps.clipboardEnabled = config_.clipboardEnabled;
+            ps.inputAllowed = roleMachine_.shouldAllowIncomingControl(
+                mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
+            ps.status = status_;
+        } else if (auto it = meshSessions_.find(rec.deviceId); it != meshSessions_.end()) {
+            const auto& s = it->second;
+            ps.connected = s.active;
+            ps.connecting = !s.active && s.link != nullptr;
+            ps.waitingForConnection = s.listener.isOpen() && !s.active;
+            ps.pingRttMs = s.active ? s.pingRttMs : -1;
+            ps.mainCapabilities = s.active ? s.capabilities : 0;
+            ps.host = (s.link && !s.link->host.empty()) ? s.link->host : rec.host;
+            ps.mainPort = rec.mainPort;
+            ps.listenPort = s.listener.isOpen() ? s.listener.port() : 0;
+            ps.clipboardEnabled = config_.clipboardEnabled;
+            ps.inputAllowed = rec.inputAllowed;
+            if (s.active) {
+                ps.status = "已连接 " + ps.name;
+            } else if (s.link) {
+                ps.status = "正在连接 " + ps.name + "…";
+            } else if (s.listener.isOpen()) {
+                ps.status = "正在等待 " + ps.name + " 连接…";
+            } else if (!s.lastError.empty()) {
+                ps.status = s.lastError;
+            } else {
+                ps.status = "离线";
+            }
+        } else {
+            ps.host = rec.host;
+            ps.mainPort = rec.mainPort;
+            ps.clipboardEnabled = config_.clipboardEnabled;
+            ps.inputAllowed = rec.inputAllowed;
+            ps.status = "离线";
+        }
+        if (ps.connected) ++onlineCount;
+        peerSnapshots.push_back(std::move(ps));
+    }
+
+    std::lock_guard lock(snapshotMutex_);
+    snapshot_.phase = phase_;
+    snapshot_.status = status_;
+    snapshot_.localDeviceName = localDeviceName_;
+    snapshot_.dataDirectory = directory_;
+    snapshot_.trusted = !sortedTrusted.empty();
+    snapshot_.connected = mainActive_;
+    snapshot_.discoveryReady = discovery_.isRunning();
+    snapshot_.pairingWindowOpen =
+        pairingListener_.isOpen() ||
+        (pairingAsAcceptor_ && (initialLink_ != nullptr || pinnedListener_.isOpen() ||
+                                pinnedLink_ != nullptr) &&
+         !pairCommitted_);
+    snapshot_.pairingListenPort = pairingListener_.isOpen() ? pairingListener_.port() : 0;
+    snapshot_.mainListenPort = mainListener_.isOpen() ? mainListener_.port() : 0;
+    snapshot_.waitingForPeerConnection = mainListener_.isOpen() && !mainActive_;
+    snapshot_.pendingPairRequest = pendingPairRequest_;
+    snapshot_.nearbyDevices = std::move(nearby);
+    snapshot_.localAddresses = localAddresses_;
+    snapshot_.remoteViewAvailable = supportsRemoteView();
+    snapshot_.transferAvailable = supportsTransfer();
+    snapshot_.pingRttMs = mainActive_ ? pingRttMs_ : -1;
+    snapshot_.mainCapabilities = mainActive_ ? mainCapabilities_ : 0;
+    snapshot_.historyRevision = histRev;
+    snapshot_.localDisplays = localDisplays_;
+    snapshot_.peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
+    snapshot_.transfer = transfer_.snapshot();
+    snapshot_.transferHistory.assign(transferHistory_.begin(), transferHistory_.end());
+    snapshot_.peerName = config_.peerName;
+    snapshot_.peerFingerprint = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
+    snapshot_.clipboardEnabled = config_.clipboardEnabled;
+    snapshot_.inputAllowed = roleMachine_.shouldAllowIncomingControl(
+        mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
+    snapshot_.canControl = mainActive_ && (mainCapabilities_ & capInput) != 0 &&
+                           !peerTargets_.empty() && !lease_.has_value() &&
+                           roleState == InputRoleState::activeController;
+    snapshot_.controlling = controllerCapturing_ || controllerRequesting_;
+    snapshot_.controlledByMac = lease_.has_value();
+    snapshot_.inputRoleState = roleState;
+    snapshot_.localControllerEnabled = roleMachine_.localControllerEnabled();
+    snapshot_.screenCrossingEnabled = screenCrossingEnabled_;
+    snapshot_.peerIncludedInLayout = config_.peerIncludedInLayout;
+    snapshot_.peerReceiverPaused = roleMachine_.peerReceiverPaused();
+    snapshot_.activeRemoteDisplayId = activeRemote;
+    snapshot_.localWallpaperPath = localWallpaperPath_;
+    snapshot_.remoteWallpapers = remoteWallpapers_;
+    snapshot_.wallpaperRevision = wallpaperRevision_;
+    snapshot_.layoutRevision = layoutRevision_;
+    snapshot_.screenLayout = std::move(layoutJson);
+    snapshot_.host = config_.host;
+    snapshot_.mainPort = config_.mainPort;
+    snapshot_.sentControl = sentControl_;
+    snapshot_.receivedControl = receivedControl_;
+    snapshot_.peers = std::move(peerSnapshots);
+    snapshot_.activePeerKey = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
+    snapshot_.onlinePeerCount = onlineCount;
+    snapshot_.totalPeerCount = sortedTrusted.size();
+    snapshot_.log.assign(log_.begin(), log_.end());
+}
+
+void Engine::sendControlOnLink(Link& link, const Bytes& body) {
+    if (link.controlId == 0 || link.failed) return;
+    Bytes framed;
+    storeLE32(framed, static_cast<std::uint32_t>(body.size()));
+    append(framed, body);
+    link.mux.enqueue(link.controlId, framed);
+    ++sentControl_;
+    pumpWrites(link);
+}
+
+void Engine::sendMeshClipboardOffer(MeshPeerSession& session,
+                                    const std::map<std::string, Bytes>& /*usable*/,
+                                    const ClipboardOffer& baseOffer,
+                                    const std::map<Uuid, Bytes>& blobs, bool force) {
+    if (!session.active || !session.link || (session.capabilities & capClipboard) == 0) return;
+    if (!force && !session.lastOfferedHash.empty() &&
+        baseOffer.contentHash == session.lastOfferedHash) {
+        return;
+    }
+    try {
+        if (session.outgoingClip) {
+            ClipboardMessage withdraw;
+            withdraw.kind = ClipboardKind::withdraw;
+            withdraw.offerId = session.outgoingClip->offer.entryId;
+            sendControlOnLink(
+                *session.link,
+                encodeControlClipboard(session.binding, encodeClipboardMessage(withdraw)));
+        }
+        OutgoingClip out;
+        out.offer = baseOffer;
+        out.blobs = blobs;
+        out.deadline = nowMs() + baseOffer.retentionMilliseconds;
+        session.outgoingClip = std::move(out);
+        session.lastOfferedHash = baseOffer.contentHash;
+        ClipboardMessage msg;
+        msg.kind = ClipboardKind::offer;
+        msg.offer = baseOffer;
+        sendControlOnLink(*session.link,
+                          encodeControlClipboard(session.binding, encodeClipboardMessage(msg)));
+    } catch (const std::exception& e) {
+        appendLog(std::string("发送网内设备剪贴板失败: ") + e.what());
+    }
+}
+
+void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessage& message) {
+    if (!session.link) return;
+    const auto* trustedRec = trustStore_.findTrusted(session.peerId);
+    const std::string peerLabel = trustedRec ? trustedRec->name() : std::string("Mac");
+    switch (message.kind) {
+        case ClipboardKind::offer: {
+            const auto& offer = message.offer;
+            if (offer.source != session.peerId) return;
+            if (!config_.clipboardEnabled) {
+                ClipboardMessage receipt;
+                receipt.kind = ClipboardKind::receipt;
+                receipt.offerId = offer.entryId;
+                receipt.status = ClipboardStatus::permissionDenied;
+                sendControlOnLink(
+                    *session.link,
+                    encodeControlClipboard(session.binding, encodeClipboardMessage(receipt)));
+                return;
+            }
+            std::size_t total = 0;
+            bool supported = true;
+            for (const auto& r : offer.representations) {
+                if (!supportedClipboardType(r.type)) supported = false;
+                total += r.byteCount;
+            }
+            if (!supported || total > clipboardMainBlobMaximum) {
+                ClipboardMessage receipt;
+                receipt.kind = ClipboardKind::receipt;
+                receipt.offerId = offer.entryId;
+                receipt.status = ClipboardStatus::unavailable;
+                sendControlOnLink(
+                    *session.link,
+                    encodeControlClipboard(session.binding, encodeClipboardMessage(receipt)));
+                return;
+            }
+            ClipboardMessage receipt;
+            receipt.kind = ClipboardKind::receipt;
+            receipt.offerId = offer.entryId;
+            receipt.status = ClipboardStatus::accepted;
+            sendControlOnLink(*session.link,
+                              encodeControlClipboard(session.binding, encodeClipboardMessage(receipt)));
+            IncomingClip job;
+            job.offer = offer;
+            job.deadline = nowMs() + offer.retentionMilliseconds;
+            job.baseLocalSerial = platform_.clipboardSerial();
+            job.sourceName = peerLabel;
+            for (const auto& r : offer.representations) {
+                if (r.hasInline) job.downloaded[r.type] = r.inlineBytes;
+            }
+            session.incomingClip = std::move(job);
+            startMeshClipboardDownload(session, *session.incomingClip);
+            break;
+        }
+        case ClipboardKind::pull: {
+            if (!session.outgoingClip || message.offerId != session.outgoingClip->offer.entryId) {
+                ClipboardMessage unavail;
+                unavail.kind = ClipboardKind::unavailable;
+                unavail.requestId = message.requestId;
+                unavail.status = ClipboardStatus::unavailable;
+                sendControlOnLink(
+                    *session.link,
+                    encodeControlClipboard(session.binding, encodeClipboardMessage(unavail)));
+                return;
+            }
+            const auto it = session.outgoingClip->blobs.find(message.blobId);
+            if (it == session.outgoingClip->blobs.end() || message.offset > it->second.size()) {
+                ClipboardMessage unavail;
+                unavail.kind = ClipboardKind::unavailable;
+                unavail.requestId = message.requestId;
+                unavail.status = ClipboardStatus::unavailable;
+                sendControlOnLink(
+                    *session.link,
+                    encodeControlClipboard(session.binding, encodeClipboardMessage(unavail)));
+                return;
+            }
+            const auto end =
+                std::min<std::size_t>(message.offset + clipboardChunkMaximum, it->second.size());
+            ClipboardMessage chunk;
+            chunk.kind = ClipboardKind::chunk;
+            chunk.requestId = message.requestId;
+            chunk.offset = message.offset;
+            chunk.chunk.assign(it->second.begin() + static_cast<std::ptrdiff_t>(message.offset),
+                               it->second.begin() + static_cast<std::ptrdiff_t>(end));
+            chunk.final = end == it->second.size();
+            sendControlOnLink(*session.link,
+                              encodeControlClipboard(session.binding, encodeClipboardMessage(chunk)));
+            break;
+        }
+        case ClipboardKind::chunk: {
+            if (!session.incomingClip || message.requestId != session.incomingClip->requestId) return;
+            if (message.offset != session.incomingClip->currentBytes.size()) {
+                session.incomingClip.reset();
+                return;
+            }
+            session.incomingClip->currentBytes.insert(session.incomingClip->currentBytes.end(),
+                                                      message.chunk.begin(), message.chunk.end());
+            if (!message.final) {
+                ClipboardMessage pull;
+                pull.kind = ClipboardKind::pull;
+                pull.offerId = session.incomingClip->offer.entryId;
+                const auto rep = std::find_if(
+                    session.incomingClip->offer.representations.begin(),
+                    session.incomingClip->offer.representations.end(),
+                    [&](const ClipboardRepresentation& r) {
+                        return r.type == session.incomingClip->currentType;
+                    });
+                if (rep == session.incomingClip->offer.representations.end()) {
+                    session.incomingClip.reset();
+                    return;
+                }
+                pull.blobId = rep->blobId;
+                pull.requestId = session.incomingClip->requestId;
+                pull.offset = static_cast<std::uint32_t>(session.incomingClip->currentBytes.size());
+                sendControlOnLink(
+                    *session.link,
+                    encodeControlClipboard(session.binding, encodeClipboardMessage(pull)));
+                return;
+            }
+            const auto rep = std::find_if(
+                session.incomingClip->offer.representations.begin(),
+                session.incomingClip->offer.representations.end(),
+                [&](const ClipboardRepresentation& r) {
+                    return r.type == session.incomingClip->currentType;
+                });
+            if (rep == session.incomingClip->offer.representations.end() ||
+                session.incomingClip->currentBytes.size() != rep->byteCount ||
+                sha256(session.incomingClip->currentBytes) != rep->sha256) {
+                session.incomingClip.reset();
+                return;
+            }
+            session.incomingClip->downloaded[session.incomingClip->currentType] =
+                session.incomingClip->currentBytes;
+            session.incomingClip->currentBytes.clear();
+            session.incomingClip->currentType.clear();
+            startMeshClipboardDownload(session, *session.incomingClip);
+            break;
+        }
+        case ClipboardKind::unavailable:
+            if (session.incomingClip && message.requestId == session.incomingClip->requestId)
+                session.incomingClip.reset();
+            break;
+        case ClipboardKind::withdraw:
+            if (session.incomingClip && session.incomingClip->offer.entryId == message.offerId)
+                session.incomingClip.reset();
+            if (session.outgoingClip && session.outgoingClip->offer.entryId == message.offerId) {
+                session.outgoingClip.reset();
+                session.lastOfferedHash.clear();
+            }
+            break;
+        case ClipboardKind::receipt:
+            break;
+    }
+}
+
+void Engine::startMeshClipboardDownload(MeshPeerSession& session, IncomingClip& job) {
+    if (!session.link) return;
+    for (const auto& r : job.offer.representations) {
+        if (job.downloaded.contains(r.type)) continue;
+        job.currentType = r.type;
+        job.requestId = randomUuid();
+        job.currentBytes.clear();
+        ClipboardMessage pull;
+        pull.kind = ClipboardKind::pull;
+        pull.offerId = job.offer.entryId;
+        pull.blobId = r.blobId;
+        pull.requestId = job.requestId;
+        pull.offset = 0;
+        try {
+            sendControlOnLink(*session.link,
+                              encodeControlClipboard(session.binding, encodeClipboardMessage(pull)));
+        } catch (...) {
+            session.incomingClip.reset();
+        }
+        return;
+    }
+    applyIncomingClipboard(job);
+    session.incomingClip.reset();
+}
+
+std::vector<std::string> Engine::knownHintsForPeer(const DeviceId& peerId) const {
+    std::vector<std::string> raw;
+    if (config_.trusted && peerId == config_.peer) {
+        if (mainLink_ && !mainLink_->host.empty()) raw.push_back(mainLink_->host);
+        if (!config_.host.empty()) raw.push_back(config_.host);
+        raw.insert(raw.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());
+    } else if (auto it = meshSessions_.find(peerId); it != meshSessions_.end()) {
+        if (it->second.link && !it->second.link->host.empty())
+            raw.push_back(it->second.link->host);
+        raw.insert(raw.end(), it->second.hintAddresses.begin(), it->second.hintAddresses.end());
+    }
+    if (const auto* rec = trustStore_.findTrusted(peerId); rec && !rec->host.empty()) {
+        raw.push_back(rec->host);
+    }
+    for (const auto& d : discoveredDevices_) {
+        if (d.deviceId == peerId && !d.host.empty()) raw.push_back(d.host);
+    }
+    return sanitizeHintAddresses(raw);
+}
+
+void Engine::broadcastNetworkMembership() {
+    if (!identity_) return;
+    const auto peers = trustStore_.trustedPeersSorted();
+    if (peers.size() < 2) return;
+
+    std::map<DeviceId, std::vector<std::string>> hintsByDevice;
+    for (const auto& peer : peers) {
+        auto hints = knownHintsForPeer(peer.deviceId);
+        if (!hints.empty()) hintsByDevice[peer.deviceId] = std::move(hints);
+    }
+
+    // 1. Primary peer
+    if (config_.trusted && mainActive_ && mainLink_ &&
+        (mainCapabilities_ & capNetworkMembership) != 0) {
+        auto msg = buildOutboundNetworkMembership(peers, config_.peer, hintsByDevice);
+        if (!msg.members.empty()) {
+            try {
+                auto payload = encodeNetworkMembershipMessage(msg);
+                if (payload.size() + 25 <= mainPeerReceiveMaximum_ &&
+                    payload != primaryLastSentMembership_) {
+                    sendControl(encodeControlNetworkMembership(mainBinding_, payload));
+                    primaryLastSentMembership_ = std::move(payload);
+                }
+            } catch (const std::exception& e) {
+                appendLog(std::string("发送网络成员列表失败: ") + e.what());
+            }
+        }
+    }
+
+    // 2. Mesh peers
+    for (auto& [peerId, session] : meshSessions_) {
+        if (!session.active || !session.link ||
+            (session.capabilities & capNetworkMembership) == 0) {
+            continue;
+        }
+        auto msg = buildOutboundNetworkMembership(peers, peerId, hintsByDevice);
+        if (msg.members.empty()) continue;
+        try {
+            auto payload = encodeNetworkMembershipMessage(msg);
+            if (payload.size() + 25 <= session.peerReceiveMaximum &&
+                payload != session.lastSentNetworkMembershipPayload) {
+                sendControlOnLink(*session.link,
+                                  encodeControlNetworkMembership(session.binding, payload));
+                session.lastSentNetworkMembershipPayload = std::move(payload);
+            }
+        } catch (const std::exception& e) {
+            appendLog(std::string("发送网内设备成员列表失败: ") + e.what());
+        }
+    }
+}
+
+void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
+                                            const std::string& senderName,
+                                            const Bytes& payload) {
+    if (!identity_ || !trustStore_.findTrusted(sender)) return;
+    NetworkMembershipMessage msg;
+    try {
+        msg = decodeNetworkMembershipMessage(payload);
+    } catch (const std::exception& e) {
+        appendLog(std::string("收到无效网络成员消息: ") + e.what());
+        return;
+    }
+
+    const auto nowSec = static_cast<std::int64_t>(epochMs() / 1000);
+    const auto candidates = planMeshTrustRecords(msg, identity_->deviceId, sender, nowSec);
+    const auto added = trustStore_.trustNetworkMembers(candidates);
+
+    // Record hint addresses for any currently trusted peer mentioned in roster.
+    std::map<DeviceId, std::vector<std::string>> hintsByPeer;
+    const auto now = nowMs();
+    for (const auto& member : msg.members) {
+        if (!trustStore_.findTrusted(member.deviceId)) continue;
+        auto sanitized = sanitizeHintAddresses(member.hintAddresses);
+        if (!sanitized.empty()) {
+            hintsByPeer[member.deviceId] = sanitized;
+            for (const auto& host : sanitized) {
+                discovery_.probeHost(host, now, true);
+            }
+            if (auto* rec = trustStore_.findTrustedMutable(member.deviceId);
+                rec && rec->host.empty()) {
+                rec->host = sanitized.front();
+            }
+        }
+    }
+
+    if (!added.empty()) {
+        std::string names;
+        for (const auto& rec : added) {
+            if (!names.empty()) names += "、";
+            names += rec.name();
+        }
+        appendLog("经由「" + senderName + "」自动加入网络设备：" + names);
+        saveConfig();
+        broadcastNetworkMembership();
+    }
+
+    std::set<DeviceId> addedIds;
+    for (const auto& rec : added) {
+        addedIds.insert(rec.deviceId);
+        ensureMeshSession(rec.deviceId, hintsByPeer[rec.deviceId]);
+    }
+    for (const auto& member : msg.members) {
+        if (member.deviceId == identity_->deviceId || member.deviceId == sender) continue;
+        if (addedIds.contains(member.deviceId)) continue;
+        if (!trustStore_.findTrusted(member.deviceId)) continue;
+        ensureMeshSession(member.deviceId, hintsByPeer[member.deviceId]);
+    }
+    updateSnapshot();
+}
+
+void Engine::ensureMeshSession(const DeviceId& peerId,
+                               const std::vector<std::string>& hintAddresses) {
+    if (!identity_ || !trustStore_.findTrusted(peerId)) return;
+    const auto now = nowMs();
+    const auto sanitizedHints = sanitizeHintAddresses(hintAddresses);
+    for (const auto& h : sanitizedHints) discovery_.probeHost(h, now, true);
+
+    if (config_.trusted && peerId == config_.peer) {
+        if (!sanitizedHints.empty()) {
+            std::vector<std::string> merged = sanitizedHints;
+            merged.insert(merged.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());
+            primaryHintAddresses_ = sanitizeHintAddresses(merged);
+        }
+        if (mainActive_ || mainLink_) return;
+        if (!shouldDialMeshPeer(identity_->deviceId, peerId)) {
+            if (!mainListener_.isOpen()) beginWaitForMain();
+            if (mainListener_.isOpen()) {
+                LanAdvertisement ad{DiscoveryPurpose::main, mainListener_.port(), peerId,
+                                    localDeviceName_};
+                for (const auto& h : primaryHintAddresses_) {
+                    discovery_.sendDirectAnnounce(ad, h, kLanDiscoveryDefaultPort);
+                }
+            }
+        } else {
+            for (const auto& d : discoveredDevices_) {
+                if (d.purpose == DiscoveryPurpose::main && d.deviceId == peerId &&
+                    d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
+                    !d.host.empty() && d.tcpPort > 0) {
+                    if (now - lastAutoConnectDiscoveredAt_ >= 3000) {
+                        lastAutoConnectDiscoveredAt_ = now;
+                        beginMain(d.host, d.tcpPort);
+                    }
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    auto& session = meshSessions_[peerId];
+    session.peerId = peerId;
+    if (!sanitizedHints.empty()) {
+        std::vector<std::string> merged = sanitizedHints;
+        merged.insert(merged.end(), session.hintAddresses.begin(), session.hintAddresses.end());
+        session.hintAddresses = sanitizeHintAddresses(merged);
+    }
+    if (session.active || session.link) return;
+
+    const auto* rec = trustStore_.findTrusted(peerId);
+    const std::string peerName = rec ? rec->name() : std::string("Mac");
+    if (!shouldDialMeshPeer(identity_->deviceId, peerId)) {
+        if (!session.listener.isOpen()) {
+            appendLog("网络设备「" + peerName + "」自动建连（本机监听等待）");
+            beginMeshListen(session);
+        }
+        if (session.listener.isOpen()) {
+            LanAdvertisement ad{DiscoveryPurpose::main, session.listener.port(), peerId,
+                                localDeviceName_};
+            for (const auto& h : knownHintsForPeer(peerId)) {
+                discovery_.sendDirectAnnounce(ad, h, kLanDiscoveryDefaultPort);
+            }
+        }
+        return;
+    }
+
+    // Dialer role: connect immediately if discovered, otherwise probe known hints.
+    for (const auto& d : discoveredDevices_) {
+        if (d.purpose == DiscoveryPurpose::main && d.deviceId == peerId &&
+            d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
+            !d.host.empty() && d.tcpPort > 0) {
+            if (now - session.lastDialAttemptAt >= 3000) {
+                session.lastDialAttemptAt = now;
+                beginMeshDial(session, d.host, d.tcpPort);
+            }
+            return;
+        }
+    }
+    for (const auto& h : knownHintsForPeer(peerId)) {
+        discovery_.probeHost(h, now, true);
+    }
+    session.lastHintProbeAt = now;
+}
+
+void Engine::ensureAllMeshSessions() {
+    if (!identity_) return;
+    for (const auto& rec : trustStore_.trustedPeersSorted()) {
+        if (config_.trusted && rec.deviceId == config_.peer) continue;
+        std::vector<std::string> hints;
+        if (!rec.host.empty()) hints.push_back(rec.host);
+        ensureMeshSession(rec.deviceId, hints);
+    }
+}
+
+void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
+                           std::uint16_t port) {
+    if (!identity_ || host.empty() || port == 0) return;
+    session.listener.close();
+    closeMeshLink(session, "replace");
+    session.isInitiator = true;
+    session.helloReceived = false;
+    session.readyReceived = false;
+    session.readySent = false;
+    session.active = false;
+    session.capabilities = 0;
+    session.pendingHeartbeat = 0;
+    session.lastError.clear();
+    session.startedAt = nowMs();
+
+    auto link = makeLink(host, port, std::string(mainAlpn), session.peerId, "mesh");
+    if (!link) {
+        session.lastError = "无法连接到对端主会话";
+        return;
+    }
+    link->peerId = session.peerId;
+    link->isMesh = true;
+    session.link = std::move(link);
+
+    session.binding.session = randomUuid();
+    session.binding.generation = 1;
+    ControlHello hello;
+    hello.device = identity_->deviceId;
+    hello.initiator = true;
+    hello.binding = session.binding;
+    hello.version = 2;
+    hello.capabilities = localCapabilities;
+    hello.required = capHeartbeat;
+    hello.receiveMaximum = 2 * 1024 * 1024;
+    sendControlOnLink(*session.link, encodeControlHello(hello));
+    if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
+        rec->host = host;
+        rec->mainPort = port;
+        saveConfig();
+    }
+    const auto* rec = trustStore_.findTrusted(session.peerId);
+    appendLog("已向网络设备「" + (rec ? rec->name() : std::string("Mac")) + "」发起直连 " + host +
+              ":" + std::to_string(port));
+}
+
+void Engine::beginMeshListen(MeshPeerSession& session) {
+    if (!identity_ || session.active) return;
+    if (session.link) closeMeshLink(session, "switch-to-listen");
+    if (!session.listener.isOpen()) {
+        std::string err;
+        if (!session.listener.listen(0, &err)) {
+            session.lastError = "无法开启监听端口: " + err;
+            appendLog("网内设备监听失败: " + err);
+            return;
+        }
+    }
+    session.lastError.clear();
+    syncDiscoveryAdvertisements();
+}
+
+void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) {
+    if (session.link) {
+        session.link->mux.close();
+        session.link->tls.close();
+        session.link.reset();
+    }
+    session.active = false;
+    session.helloReceived = false;
+    session.readyReceived = false;
+    session.readySent = false;
+    session.capabilities = 0;
+    session.pendingHeartbeat = 0;
+    session.pingRttMs = -1;
+    session.lastSentNetworkMembershipPayload.clear();
+    session.outgoingClip.reset();
+    session.incomingClip.reset();
+    (void)reason;
+}
+
+void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const Bytes& body) {
+    ControlEnvelope envelope;
+    try {
+        envelope = decodeControl(body);
+    } catch (const std::exception& e) {
+        appendLog(std::string("网内设备控制消息无效: ") + e.what());
+        link.failed = true;
+        onLinkFailure(link);
+        return;
+    }
+    if (envelope.tag == 1) {
+        if (!envelope.hello || session.helloReceived) {
+            link.failed = true;
+            onLinkFailure(link);
+            return;
+        }
+        const auto& hello = *envelope.hello;
+        if (session.isInitiator) {
+            if (hello.initiator || hello.device != session.peerId || hello.version != 2 ||
+                hello.binding != session.binding || (hello.required & ~hello.capabilities) != 0 ||
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            session.helloReceived = true;
+            session.capabilities = localCapabilities & hello.capabilities;
+            session.peerReceiveMaximum = hello.receiveMaximum;
+            if (!session.readySent) {
+                sendControlOnLink(link, encodeControlReady(session.binding, true));
+                session.readySent = true;
+            }
+        } else {
+            if (!hello.initiator || hello.device != session.peerId || hello.version != 2 ||
+                (hello.required & ~hello.capabilities) != 0 ||
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            session.binding = hello.binding;
+            session.helloReceived = true;
+            session.capabilities = localCapabilities & hello.capabilities;
+            session.peerReceiveMaximum = hello.receiveMaximum;
+            ControlHello reply;
+            reply.device = identity_->deviceId;
+            reply.initiator = false;
+            reply.binding = session.binding;
+            reply.version = 2;
+            reply.capabilities = localCapabilities;
+            reply.required = capHeartbeat;
+            reply.receiveMaximum = 2 * 1024 * 1024;
+            sendControlOnLink(link, encodeControlHello(reply));
+            if (!session.readySent) {
+                sendControlOnLink(link, encodeControlReady(session.binding, true));
+                session.readySent = true;
+            }
+        }
+        if (session.readyReceived) activateMeshSession(session);
+        return;
+    }
+    if (envelope.binding != session.binding) {
+        link.failed = true;
+        onLinkFailure(link);
+        return;
+    }
+    switch (envelope.tag) {
+        case 2:
+            if (!envelope.readyTrusted || !*envelope.readyTrusted) {
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            session.readyReceived = true;
+            if (session.helloReceived) activateMeshSession(session);
+            break;
+        case 3:
+            try {
+                sendControlOnLink(link, encodeControlPong(session.binding, envelope.nonce));
+            } catch (...) {
+            }
+            break;
+        case 4:
+            if (session.pendingHeartbeat != 0 && envelope.nonce == session.pendingHeartbeat) {
+                session.pingRttMs = static_cast<std::int64_t>(nowMs() - session.pendingHeartbeatAt);
+                session.pendingHeartbeat = 0;
+            }
+            break;
+        case 6: {
+            if (!session.active || (session.capabilities & capClipboard) == 0) return;
+            try {
+                auto message = decodeClipboardMessage(envelope.payload);
+                receiveMeshClipboard(session, message);
+            } catch (const std::exception& e) {
+                appendLog(std::string("网内设备剪贴板消息无效: ") + e.what());
+                link.failed = true;
+                onLinkFailure(link);
+            }
+            break;
+        }
+        case 7: {
+            if (!session.active || (session.capabilities & capInput) == 0) return;
+            try {
+                auto msg = decodeInputLease(envelope.payload);
+                if (msg.kind == LeaseKind::targets && !msg.displays.empty()) {
+                    if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
+                        rec->cachedPeerDisplays = msg.displays;
+                        saveConfig();
+                    }
+                } else if (msg.kind == LeaseKind::request) {
+                    InputLeaseMessage denied;
+                    denied.kind = LeaseKind::denied;
+                    denied.requestId = msg.requestId;
+                    denied.reason = 3;
+                    sendControlOnLink(
+                        link, encodeControlInputLease(session.binding, encodeInputLease(denied)));
+                }
+            } catch (...) {
+            }
+            break;
+        }
+        case 16: {
+            if (!session.active || (session.capabilities & capNetworkMembership) == 0) {
+                appendLog("网内设备在未协商网络成员同步时发送了成员消息");
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
+            const auto* rec = trustStore_.findTrusted(session.peerId);
+            handleNetworkMembershipMessage(
+                session.peerId, rec ? rec->name() : std::string("Mac"), envelope.payload);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Engine::activateMeshSession(MeshPeerSession& session) {
+    if (session.active || !session.helloReceived || !session.readyReceived || !session.readySent) {
+        return;
+    }
+    session.active = true;
+    session.lastError.clear();
+    session.lastSentNetworkMembershipPayload.clear();
+    session.startedAt = nowMs();
+    session.lastHeartbeat = session.startedAt;
+    session.listener.close();
+    if (session.link && !session.link->host.empty()) {
+        std::vector<std::string> merged = {session.link->host};
+        merged.insert(merged.end(), session.hintAddresses.begin(), session.hintAddresses.end());
+        session.hintAddresses = sanitizeHintAddresses(merged);
+        if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
+            rec->host = session.link->host;
+            saveConfig();
+        }
+    }
+    syncDiscoveryAdvertisements();
+    const auto* rec = trustStore_.findTrusted(session.peerId);
+    appendLog("网内设备「" + (rec ? rec->name() : std::string("Mac")) + "」直连主会话已激活");
+    broadcastNetworkMembership();
+    updateSnapshot();
+}
+
+void Engine::pollMeshSessions(std::uint64_t now) {
+    if (!identity_) return;
+    for (auto& [peerId, session] : meshSessions_) {
+        if (session.listener.isOpen() && !session.link && trustStore_.findTrusted(peerId)) {
+            std::string err;
+            auto tls = session.listener.pollAccept(*identity_, std::string(mainAlpn), peerId, &err,
+                                                   3000);
+            if (tls) {
+                session.listener.close();
+                syncDiscoveryAdvertisements();
+                session.isInitiator = false;
+                session.helloReceived = false;
+                session.readyReceived = false;
+                session.readySent = false;
+                session.active = false;
+                session.capabilities = 0;
+                session.pendingHeartbeat = 0;
+                session.lastError.clear();
+                session.startedAt = now;
+                auto link = acceptLink(std::move(tls), "mesh");
+                link->peerId = peerId;
+                link->isMesh = true;
+                session.link = std::move(link);
+                const auto* rec = trustStore_.findTrusted(peerId);
+                appendLog("已接受网内设备「" + (rec ? rec->name() : std::string("Mac")) +
+                          "」的入站主连接 (" + session.link->host + ")");
+            }
+        }
+        if (session.link) {
+            pollLink(*session.link);
+            if (session.link && session.link->failed) {
+                closeMeshLink(session, "link-failed");
+            }
+        }
+    }
+}
+
+void Engine::tickMeshSessions(std::uint64_t now) {
+    if (!identity_) return;
+    for (auto& [peerId, session] : meshSessions_) {
+        if (!trustStore_.findTrusted(peerId)) continue;
+        if (session.link) {
+            if (!session.active && now - session.startedAt > 6000) {
+                session.lastError = "主会话握手超时";
+                closeMeshLink(session, "handshake-timeout");
+            } else if (session.active) {
+                if (session.pendingHeartbeat != 0 && now - session.pendingHeartbeatAt > 3000) {
+                    session.lastError = "心跳中断";
+                    closeMeshLink(session, "heartbeat-timeout");
+                } else if (session.pendingHeartbeat == 0 && now - session.lastHeartbeat >= 1000) {
+                    session.lastHeartbeat = now;
+                    session.pendingHeartbeat = ++heartbeatNonce_;
+                    session.pendingHeartbeatAt = now;
+                    try {
+                        sendControlOnLink(*session.link,
+                                          encodeControlPing(session.binding,
+                                                            session.pendingHeartbeat));
+                    } catch (...) {
+                    }
+                }
+            }
+        } else {
+            // Re-arm mesh connection according to deterministic role election.
+            if (!shouldDialMeshPeer(identity_->deviceId, peerId)) {
+                if (!session.listener.isOpen()) beginMeshListen(session);
+            } else {
+                if (now - session.lastHintProbeAt >= 5000) {
+                    session.lastHintProbeAt = now;
+                    for (const auto& h : knownHintsForPeer(peerId)) {
+                        discovery_.probeHost(h, now, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Engine::handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host) {
+    if (!identity_ || !trustStore_.findTrusted(sender) || !isValidHintIPv4(host)) return;
+    const auto now = nowMs();
+    if (config_.trusted && sender == config_.peer) {
+        std::vector<std::string> merged = {host};
+        merged.insert(merged.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());
+        primaryHintAddresses_ = sanitizeHintAddresses(merged);
+        if (!mainActive_ && !mainLink_ && now - primaryLastDialWakeAt_ >= 5000) {
+            primaryLastDialWakeAt_ = now;
+            discovery_.probeHost(host, now, true);
+        }
+        return;
+    }
+    auto& session = meshSessions_[sender];
+    session.peerId = sender;
+    std::vector<std::string> merged = {host};
+    merged.insert(merged.end(), session.hintAddresses.begin(), session.hintAddresses.end());
+    session.hintAddresses = sanitizeHintAddresses(merged);
+    if (!session.active && !session.link && now - session.lastDialWakeAt >= 5000) {
+        session.lastDialWakeAt = now;
+        discovery_.probeHost(host, now, true);
+        if (!shouldDialMeshPeer(identity_->deviceId, sender) && session.listener.isOpen()) {
+            LanAdvertisement ad{DiscoveryPurpose::main, session.listener.port(), sender,
+                                localDeviceName_};
+            discovery_.sendDirectAnnounce(ad, host, kLanDiscoveryDefaultPort);
+        }
+    }
+}
+
+void Engine::syncPrimaryToTrustStore() {
+    if (!config_.trusted || config_.peer == DeviceId{}) return;
+    if (auto* rec = trustStore_.findTrustedMutable(config_.peer)) {
+        if (isValidDeviceName(config_.peerName)) rec->displayName = config_.peerName;
+        rec->host = config_.host;
+        rec->mainPort = config_.mainPort;
+        rec->clipboardEnabled = config_.clipboardEnabled;
+        rec->inputAllowed = config_.inputAllowed;
+        rec->peerIncludedInLayout = config_.peerIncludedInLayout;
+        rec->hasPeerLayoutOffset = config_.hasPeerLayoutOffset;
+        rec->peerLayoutOffsetX = config_.peerLayoutOffsetX;
+        rec->peerLayoutOffsetY = config_.peerLayoutOffsetY;
+        rec->cachedPeerDisplays = config_.cachedPeerDisplays;
+    }
+}
+
+void Engine::loadPrimaryFromTrustStore(const DeviceId& peerId) {
+    const auto* rec = trustStore_.findTrusted(peerId);
+    if (!rec) {
+        config_.trusted = false;
+        config_.peer = DeviceId{};
+        config_.pairingContext.clear();
+        config_.peerName.clear();
+        config_.host.clear();
+        config_.mainPort = 0;
+        config_.cachedPeerDisplays.clear();
+        return;
+    }
+    config_.trusted = true;
+    config_.peer = rec->deviceId;
+    config_.pairingContext = rec->pairingContext;
+    config_.peerName = rec->name();
+    config_.host = rec->host;
+    config_.mainPort = rec->mainPort;
+    config_.clipboardEnabled = rec->clipboardEnabled;
+    config_.inputAllowed = rec->inputAllowed;
+    config_.peerIncludedInLayout = rec->peerIncludedInLayout;
+    config_.hasPeerLayoutOffset = rec->hasPeerLayoutOffset;
+    config_.peerLayoutOffsetX = rec->peerLayoutOffsetX;
+    config_.peerLayoutOffsetY = rec->peerLayoutOffsetY;
+    config_.cachedPeerDisplays = rec->cachedPeerDisplays;
+}
+
+bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
+    if (!identity_ || !trustStore_.findTrusted(targetPeer)) return false;
+    if (config_.trusted && config_.peer == targetPeer) return true;
+
+    syncPrimaryToTrustStore();
+    if (config_.trusted && config_.peer != DeviceId{}) {
+        const DeviceId oldPrimary = config_.peer;
+        closeMainFeatures();
+        stopControlMac(false);
+        if (lease_) {
+            platform_.releaseInput();
+            lease_.reset();
+            held_.clear();
+            motionGate_ = false;
+        }
+        auto& demoted = meshSessions_[oldPrimary];
+        demoted.peerId = oldPrimary;
+        if (mainLink_) {
+            demoted.link = std::move(mainLink_);
+            demoted.link->label = "mesh";
+            demoted.link->peerId = oldPrimary;
+            demoted.link->isMesh = true;
+        }
+        demoted.isInitiator = mainIsInitiator_;
+        demoted.helloReceived = mainHelloReceived_;
+        demoted.readyReceived = mainReadyReceived_;
+        demoted.readySent = mainReadySent_;
+        demoted.active = mainActive_;
+        demoted.binding = mainBinding_;
+        demoted.capabilities = mainCapabilities_;
+        demoted.peerReceiveMaximum = mainPeerReceiveMaximum_;
+        demoted.lastHeartbeat = lastHeartbeat_;
+        demoted.pendingHeartbeat = pendingHeartbeat_;
+        demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
+        demoted.pingRttMs = pingRttMs_;
+        demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
+        demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
+        if (mainListener_.isOpen()) {
+            mainListener_.close();
+            if (!demoted.active && !demoted.link &&
+                !shouldDialMeshPeer(identity_->deviceId, oldPrimary)) {
+                beginMeshListen(demoted);
+            }
+        }
+    }
+
+    mainActive_ = false;
+    mainHelloReceived_ = false;
+    mainReadyReceived_ = false;
+    mainReadySent_ = false;
+    mainCapabilities_ = 0;
+    pingRttMs_ = -1;
+    peerTargets_.clear();
+    outgoingClip_.reset();
+    incomingClip_.reset();
+    primaryLastSentMembership_.clear();
+    remoteWallpapers_.clear();
+    ++wallpaperRevision_;
+
+    loadPrimaryFromTrustStore(targetPeer);
+    if (auto it = meshSessions_.find(targetPeer); it != meshSessions_.end()) {
+        auto& promoted = it->second;
+        promoted.listener.close();
+        if (promoted.link) {
+            mainLink_ = std::move(promoted.link);
+            mainLink_->label = "main";
+            mainLink_->peerId = targetPeer;
+            mainLink_->isMesh = false;
+        }
+        mainIsInitiator_ = promoted.isInitiator;
+        mainHelloReceived_ = promoted.helloReceived;
+        mainReadyReceived_ = promoted.readyReceived;
+        mainReadySent_ = promoted.readySent;
+        mainActive_ = promoted.active;
+        mainBinding_ = promoted.binding;
+        mainCapabilities_ = promoted.capabilities;
+        mainPeerReceiveMaximum_ = promoted.peerReceiveMaximum;
+        lastHeartbeat_ = promoted.lastHeartbeat;
+        pendingHeartbeat_ = promoted.pendingHeartbeat;
+        pendingHeartbeatAt_ = promoted.pendingHeartbeatAt;
+        pingRttMs_ = promoted.pingRttMs;
+        primaryLastSentMembership_ = std::move(promoted.lastSentNetworkMembershipPayload);
+        primaryHintAddresses_ = std::move(promoted.hintAddresses);
+        meshSessions_.erase(it);
+        if (mainActive_) {
+            if (supportsTransfer()) transfer_.connect(mainBinding_);
+            setPhase(EnginePhase::active,
+                     "已连接 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
+            if (mainCapabilities_ & capInput) {
+                if (mainIsInitiator_ && mainLink_ && mainLink_->inputId == 0) {
+                    try {
+                        mainLink_->inputId = mainLink_->mux.open(Channel::inputControl);
+                        mainLink_->motionId = mainLink_->mux.open(Channel::motion);
+                    } catch (...) {
+                    }
+                }
+                announceTargets(true);
+                broadcastControllerPresence(true);
+                requestPeerWallpapers();
+            }
+        } else if (mainLink_) {
+            setPhase(EnginePhase::connecting, "正在连接 " + config_.peerName + "…");
+        } else {
+            setPhase(EnginePhase::idle, "已选择 " + config_.peerName);
+        }
+    } else {
+        setPhase(EnginePhase::idle, "已选择 " + config_.peerName);
+    }
+
+    roleMachine_.configure(
+        deviceIdFingerprint(identity_->deviceId), deviceIdFingerprint(config_.peer),
+        config_.localControllerEnabled,
+        config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs)
+                                     : std::nullopt);
+    saveConfig();
+    syncDiscoveryAdvertisements();
+    rebuildScreenLayout();
+    syncEdgeMonitor();
+    updateSnapshot();
+    return true;
+}
+
+void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
+    if (!identity_) return;
+    const auto* existing = trustStore_.findTrusted(targetPeer);
+    const std::string peerName = existing ? existing->name() : std::string("Mac");
+    const bool wasPrimary = config_.trusted && config_.peer == targetPeer;
+
+    if (wasPrimary) {
+        disconnect(false);
+    } else if (auto it = meshSessions_.find(targetPeer); it != meshSessions_.end()) {
+        it->second.listener.close();
+        closeMeshLink(it->second, "local-unpaired");
+        meshSessions_.erase(it);
+    }
+
+    trustStore_.forgetPeer(targetPeer, static_cast<std::int64_t>(epochMs() / 1000));
+    appendLog("已解除设备「" + peerName + "」的配对");
+
+    if (wasPrimary) {
+        config_.trusted = false;
+        config_.peer = DeviceId{};
+        config_.pairingContext.clear();
+        config_.peerName.clear();
+        config_.host.clear();
+        config_.mainPort = 0;
+        config_.cachedPeerDisplays.clear();
+        remoteWallpapers_.clear();
+        ++wallpaperRevision_;
+
+        // Promote next remaining trusted peer (prefer online) if any remain.
+        const auto remaining = trustStore_.trustedPeersSorted();
+        if (!remaining.empty()) {
+            DeviceId nextPrimary = remaining.front().deviceId;
+            for (const auto& r : remaining) {
+                if (auto it = meshSessions_.find(r.deviceId);
+                    it != meshSessions_.end() && it->second.active) {
+                    nextPrimary = r.deviceId;
+                    break;
+                }
+            }
+            switchPrimaryPeer(nextPrimary);
+        } else {
+            config_.localControllerEnabled = false;
+            config_.localClaimedAtMs = 0;
+            roleMachine_.configure(deviceIdFingerprint(identity_->deviceId), "", false,
+                                   std::nullopt);
+            rebuildScreenLayout();
+            syncEdgeMonitor();
+            saveConfig();
+            syncDiscoveryAdvertisements();
+            setPhase(EnginePhase::idle, "未配对，点击「添加电脑」自动发现局域网内的 Mac");
+        }
+    } else {
+        saveConfig();
+        syncDiscoveryAdvertisements();
+    }
+    updateSnapshot();
+}
+
+void Engine::forgetAllTrustedPeers() {
+    if (!identity_) return;
+    disconnect(false);
+    for (auto& [_, s] : meshSessions_) {
+        s.listener.close();
+        closeMeshLink(s, "leave-network");
+    }
+    meshSessions_.clear();
+    trustStore_.forgetAll();
+    config_.trusted = false;
+    config_.peer = DeviceId{};
+    config_.pairingContext.clear();
+    config_.peerName.clear();
+    config_.host.clear();
+    config_.mainPort = 0;
+    config_.localControllerEnabled = false;
+    config_.localClaimedAtMs = 0;
+    config_.peerIncludedInLayout = true;
+    config_.hasPeerLayoutOffset = false;
+    config_.peerLayoutOffsetX = 0;
+    config_.peerLayoutOffsetY = 0;
+    config_.cachedPeerDisplays.clear();
+    primaryHintAddresses_.clear();
+    primaryLastSentMembership_.clear();
+    remoteWallpapers_.clear();
+    ++wallpaperRevision_;
+    roleMachine_.configure(deviceIdFingerprint(identity_->deviceId), "", false, std::nullopt);
+    rebuildScreenLayout();
+    syncEdgeMonitor();
+    saveConfig();
+    syncDiscoveryAdvertisements();
+    appendLog("已退出设备网络并清除全部信任记录");
+    setPhase(EnginePhase::idle, "未配对，点击「添加电脑」自动发现局域网内的 Mac");
+    updateSnapshot();
+}
+
+std::optional<DeviceId> Engine::parsePeerKey(const std::string& key) const {
+    if (key.size() != 64) return std::nullopt;
+    DeviceId id{};
+    auto hexNibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < 32; ++i) {
+        const int hi = hexNibble(key[i * 2]);
+        const int lo = hexNibble(key[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return std::nullopt;
+        id[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    return id;
+}
+
+}  // namespace dfw
