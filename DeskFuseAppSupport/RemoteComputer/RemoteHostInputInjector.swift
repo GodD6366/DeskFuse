@@ -199,10 +199,9 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
     }
 
     @MainActor
-    public static func currentCursorKind() -> RemoteCursorKind {
-        let current = NSCursor.currentSystem ?? NSCursor.arrow
-        let targetHash = cursorSignature(current)
-        let table: [(NSCursor, RemoteCursorKind)] = [
+    private static let cachedCursorTable: [String: RemoteCursorKind] = {
+        let candidates: [(NSCursor, RemoteCursorKind)] = [
+            (.arrow, .arrow),
             (.iBeam, .iBeam),
             (.pointingHand, .pointingHand),
             (.openHand, .openHand),
@@ -211,12 +210,37 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
             (.resizeUpDown, .resizeUpDown),
             (.crosshair, .crosshair),
         ]
-        for (candidate, kind) in table {
-            if cursorSignature(candidate) == targetHash {
-                return kind
-            }
+        var table: [String: RemoteCursorKind] = [:]
+        for (cursor, kind) in candidates {
+            table[cursorSignature(cursor)] = kind
         }
-        return .arrow
+        return table
+    }()
+
+    private typealias CGSCurrentCursorSeedFn = @convention(c) () -> Int32
+    private nonisolated(unsafe) static let currentCursorSeedFn: CGSCurrentCursorSeedFn? = {
+        guard let symbol = dlsym(dlopen(nil, RTLD_LAZY), "CGSCurrentCursorSeed") else { return nil }
+        return unsafeBitCast(symbol, to: CGSCurrentCursorSeedFn.self)
+    }()
+
+    @MainActor private static var lastCursorSeed: Int32?
+    @MainActor private static var lastCursorKind: RemoteCursorKind = .arrow
+
+    @MainActor
+    public static func currentCursorKind() -> RemoteCursorKind {
+        if let seedFn = currentCursorSeedFn {
+            let seed = seedFn()
+            if let last = lastCursorSeed, last == seed {
+                return lastCursorKind
+            }
+            let current = NSCursor.currentSystem ?? NSCursor.arrow
+            let kind = cachedCursorTable[cursorSignature(current)] ?? .arrow
+            lastCursorSeed = seed
+            lastCursorKind = kind
+            return kind
+        }
+        let current = NSCursor.currentSystem ?? NSCursor.arrow
+        return cachedCursorTable[cursorSignature(current)] ?? .arrow
     }
 
     @MainActor

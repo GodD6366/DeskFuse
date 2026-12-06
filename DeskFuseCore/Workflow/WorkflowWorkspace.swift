@@ -212,7 +212,6 @@ public final class WorkflowWorkspace: @unchecked Sendable {
                 }
                 Darwin.close(descriptor)
             }
-            try directory.synchronize()
         } catch {
             directory.close()
             throw error
@@ -230,18 +229,35 @@ public final class WorkflowWorkspace: @unchecked Sendable {
         guard node.byteCount == node.signature.size else { throw WorkflowError.sourceChanged }
         let handle = try target.createFile(name)
         var written: UInt64 = 0
+        let bufferSize = max(WorkflowFileRules.copyBufferBytes, 256 * 1024)
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
         do {
             while true {
                 try cancellation.check()
-                let chunk = try readChunk(source, maximum: WorkflowFileRules.copyBufferBytes)
-                if chunk.isEmpty { break }
-                guard UInt64(chunk.count) <= node.byteCount - written else {
+                let readCount = buffer.withUnsafeMutableBytes { bytes in
+                    Darwin.read(source, bytes.baseAddress, bufferSize)
+                }
+                guard readCount >= 0 else { throw WorkflowError.invalidSource }
+                if readCount == 0 { break }
+                guard UInt64(readCount) <= node.byteCount - written else {
                     throw WorkflowError.sourceChanged
                 }
-                try handle.write(contentsOf: chunk)
-                written += UInt64(chunk.count)
+                let outFD = handle.fileDescriptor
+                try buffer.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var pos = 0
+                    while pos < readCount {
+                        let n = Darwin.write(outFD, base.advanced(by: pos), readCount - pos)
+                        if n < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                        }
+                        guard n > 0 else { throw POSIXError(.EIO) }
+                        pos += n
+                    }
+                }
+                written += UInt64(readCount)
             }
-            try handle.synchronize()
             try handle.close()
         } catch {
             try? handle.close()

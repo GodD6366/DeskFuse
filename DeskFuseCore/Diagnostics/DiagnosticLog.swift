@@ -422,11 +422,61 @@ public enum DiagnosticLogReader {
         -> (date: Date, level: DiagnosticLevel, process: String, category: String)? {
         // "<timestamp> <LEVEL> <process> [<category>] <message>"
         let parts = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false)
-        guard parts.count >= 4, parts[0].count >= 24, let first = parts[0].first, first.isNumber,
-              let date = formatter.date(from: String(parts[0])),
+        guard parts.count >= 4, parts[0].utf8.count >= 24, let first = parts[0].utf8.first, first >= 48 && first <= 57,
               let level = DiagnosticLevel(label: parts[1]),
-              parts[3].hasPrefix("["), parts[3].hasSuffix("]") else { return nil }
+              parts[3].hasPrefix("["), parts[3].hasSuffix("]"),
+              let date = parseISO8601Fast(parts[0]) ?? formatter.date(from: String(parts[0])) else { return nil }
         return (date, level, String(parts[2]), String(parts[3].dropFirst().dropLast()))
+    }
+
+    /// Allocation-free fixed-width ISO-8601 parser for `YYYY-MM-DDTHH:MM:SS.mmm(Z|±HH:MM)`.
+    private static func parseISO8601Fast(_ s: Substring) -> Date? {
+        let utf8 = s.utf8
+        let count = utf8.count
+        guard count == 24 || count == 29 else { return nil }
+        var idx = utf8.startIndex
+        @inline(__always) func byte(_ offset: Int) -> UInt8 {
+            utf8[utf8.index(idx, offsetBy: offset)]
+        }
+        @inline(__always) func digits(_ start: Int, _ length: Int) -> Int? {
+            var v = 0
+            for i in 0..<length {
+                let b = byte(start + i)
+                guard b >= 48 && b <= 57 else { return nil }
+                v = v * 10 + Int(b - 48)
+            }
+            return v
+        }
+        guard byte(4) == 45, byte(7) == 45, byte(10) == 84, byte(13) == 58, byte(16) == 58, byte(19) == 46 else {
+            return nil
+        }
+        guard let year = digits(0, 4), let month = digits(5, 2), let day = digits(8, 2),
+              let hour = digits(11, 2), let minute = digits(14, 2), let second = digits(17, 2),
+              let millis = digits(20, 3),
+              (1...12).contains(month), (1...31).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute), (0...59).contains(second) else {
+            return nil
+        }
+        var tzOffsetSeconds = 0
+        if count == 24 {
+            guard byte(23) == 90 else { return nil } // 'Z'
+        } else {
+            let signByte = byte(23)
+            guard (signByte == 43 || signByte == 45), byte(26) == 58,
+                  let tzH = digits(24, 2), let tzM = digits(27, 2),
+                  tzH <= 23, tzM <= 59 else { return nil }
+            let sign = signByte == 43 ? 1 : -1
+            tzOffsetSeconds = sign * (tzH * 3600 + tzM * 60)
+        }
+        // Howard Hinnant's civil-to-days algorithm (exact Gregorian calendar -> Unix epoch days).
+        let y = year - (month <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        let epochSeconds = Double(days * 86_400 + hour * 3600 + minute * 60 + second - tzOffsetSeconds) + Double(millis) / 1000.0
+        return Date(timeIntervalSince1970: epochSeconds)
     }
 }
 

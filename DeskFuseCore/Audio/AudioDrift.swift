@@ -33,13 +33,26 @@ public struct AudioDriftEstimator {
 
     private let windowSize: Int
     private var observations: [Observation] = []
+    private var head = 0
+    private var itemCount = 0
     private var clock = AudioClockGuard()
 
     public init(windowSize: Int = 512) {
         self.windowSize = min(max(windowSize, 32), 1_024)
+        self.observations.reserveCapacity(self.windowSize)
     }
 
-    public var count: Int { observations.count }
+    public var count: Int { itemCount }
+
+    private var firstObservation: Observation? {
+        guard itemCount > 0 else { return nil }
+        return observations[head]
+    }
+
+    private var lastObservation: Observation? {
+        guard itemCount > 0 else { return nil }
+        return observations[(head + itemCount - 1) % observations.count]
+    }
 
     public mutating func observe(
         sourceSample: UInt64,
@@ -51,38 +64,45 @@ public struct AudioDriftEstimator {
             reset()
             return .insufficient
         }
-        if observations.last?.sourceSample == sourceSample { return currentEstimate() }
-        if let last = observations.last,
+        if lastObservation?.sourceSample == sourceSample { return currentEstimate() }
+        if let last = lastObservation,
            sourceSample < last.sourceSample,
            last.sourceSample - sourceSample <= UInt64(AudioSessionParameters.sampleRate) * 5 {
             // Small source timestamp regression is a malformed stream, not a
             // new clock epoch. Do not fold it into the estimate.
             return currentEstimate()
         }
-        if let last = observations.last, sourceSample < last.sourceSample { reset() }
-        if let last = observations.last,
+        if let last = lastObservation, sourceSample < last.sourceSample { reset() }
+        if let last = lastObservation,
            sourceSample > last.sourceSample,
            sourceSample - last.sourceSample > UInt64(AudioSessionParameters.sampleRate) * 2 {
             // A long source gap (pause, reconnect or sender clock jump) is not
             // drift evidence. Start a fresh window.
             reset()
         }
-        observations.append(Observation(sourceSample: sourceSample, localNanos: localNanos))
-        if observations.count > windowSize {
-            observations.removeFirst(observations.count - windowSize)
+        let next = Observation(sourceSample: sourceSample, localNanos: localNanos)
+        if observations.count < windowSize {
+            observations.append(next)
+            itemCount += 1
+        } else {
+            observations[head] = next
+            head = (head + 1) % windowSize
+            itemCount = windowSize
         }
         return currentEstimate()
     }
 
     public mutating func reset() {
         observations.removeAll(keepingCapacity: true)
+        head = 0
+        itemCount = 0
         clock.reset()
     }
 
     public func currentEstimate() -> AudioDriftEstimate {
-        guard observations.count >= Self.minimumObservations,
-              let first = observations.first,
-              let last = observations.last,
+        guard itemCount >= Self.minimumObservations,
+              let first = firstObservation,
+              let last = lastObservation,
               last.sourceSample > first.sourceSample,
               last.localNanos > first.localNanos
         else {
@@ -165,20 +185,30 @@ public struct AudioBoundedResampler {
         output.reserveCapacity(maxFrames * channelCount)
         var produced = 0
 
-        while produced < maxFrames {
-            let base = Int(positionFrames.rounded(.down))
-            let fraction = positionFrames - Double(base)
+        if step == 1.0 && positionFrames == 0.0 {
             let available = pending.count / channelCount
-            guard base >= 0, base + 1 < available else { break }
-            let lower = base * channelCount
-            let upper = (base + 1) * channelCount
-            for channel in 0 ..< channelCount {
-                let a = pending[lower + channel]
-                let b = pending[upper + channel]
-                output.append(a + (b - a) * Float(fraction))
+            let directFrames = min(maxFrames, max(0, available - 1))
+            if directFrames > 0 {
+                output.append(contentsOf: pending[0..<(directFrames * channelCount)])
+                positionFrames = Double(directFrames)
+                produced = directFrames
             }
-            positionFrames += step
-            produced += 1
+        } else {
+            while produced < maxFrames {
+                let base = Int(positionFrames.rounded(.down))
+                let fraction = positionFrames - Double(base)
+                let available = pending.count / channelCount
+                guard base >= 0, base + 1 < available else { break }
+                let lower = base * channelCount
+                let upper = (base + 1) * channelCount
+                for channel in 0 ..< channelCount {
+                    let a = pending[lower + channel]
+                    let b = pending[upper + channel]
+                    output.append(a + (b - a) * Float(fraction))
+                }
+                positionFrames += step
+                produced += 1
+            }
         }
 
         trimConsumed()

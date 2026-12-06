@@ -191,6 +191,7 @@ public struct InputReceiver: Sendable {
         guard now >= lastNow else { return revoke(.clockRegression) }
         lastNow = now
         if lease != nil && now >= expiresAt { return revoke(.expired) }
+        guard !future.isEmpty else { return InputResult(.ignored) }
         let stale = future.filter { now - $0.value.firstReceivedAt >= Self.futureMotionTTL }.map(\.key)
         for key in stale { future.removeValue(forKey: key) }
         if !stale.isEmpty { return futureFault(.futureMotionExpired, after: InputResult(.ignored)) }

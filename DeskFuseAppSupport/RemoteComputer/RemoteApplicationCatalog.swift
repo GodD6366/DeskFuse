@@ -22,9 +22,121 @@ public final class RemoteApplicationCatalog {
     private var idByURL: [URL: UUID] = [:]
     private var urlByID: [UUID: URL] = [:]
     private let iconCache = NSCache<NSURL, NSData>()
+    private var cachedInstalledApps: (urls: [URL], refreshedAt: CFAbsoluteTime)?
 
     public init() {
         iconCache.totalCostLimit = 8 * 1024 * 1024
+    }
+
+    public func listApplicationsAsync() async -> [RemoteAppInfo] {
+        let runningApps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        }
+        struct RunningSnapshot: Sendable {
+            let pid: pid_t
+            let bundleURL: URL?
+            let bundleIdentifier: String?
+            let localizedName: String?
+        }
+        let runningSnapshots = runningApps.map {
+            RunningSnapshot(
+                pid: $0.processIdentifier,
+                bundleURL: $0.bundleURL?.standardizedFileURL,
+                bundleIdentifier: $0.bundleIdentifier,
+                localizedName: $0.localizedName
+            )
+        }
+        let selfBundleURL = Bundle.main.bundleURL.standardizedFileURL
+        let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder")?.standardizedFileURL
+        let now = CFAbsoluteTimeGetCurrent()
+        let cachedURLs: [URL]? = (cachedInstalledApps.map { now - $0.refreshedAt < 15.0 ? $0.urls : nil }) ?? nil
+
+        let scanned = await Task.detached(priority: .userInitiated) { () -> ([URL], [pid_t: WindowStats]) in
+            let discovered: [URL]
+            if let cachedURLs {
+                discovered = cachedURLs
+            } else {
+                let fm = FileManager.default
+                let roots: [URL] = [
+                    URL(fileURLWithPath: "/Applications", isDirectory: true),
+                    fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
+                    URL(fileURLWithPath: "/System/Applications", isDirectory: true),
+                    URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
+                ]
+                var set: Set<URL> = []
+                for root in roots {
+                    guard let items = try? fm.contentsOfDirectory(
+                        at: root,
+                        includingPropertiesForKeys: nil,
+                        options: [.skipsHiddenFiles]
+                    ) else { continue }
+                    for url in items where url.pathExtension.lowercased() == "app" {
+                        set.insert(url.standardizedFileURL)
+                    }
+                }
+                if let finderURL { set.insert(finderURL) }
+                discovered = Array(set)
+            }
+            let stats = Self.visibleWindowStatsByPID()
+            return (discovered, stats)
+        }.value
+
+        if cachedURLs == nil {
+            cachedInstalledApps = (scanned.0, CFAbsoluteTimeGetCurrent())
+        }
+        var discoveredURLs = Set(scanned.0)
+        for app in runningSnapshots {
+            if let url = app.bundleURL, url.pathExtension.lowercased() == "app" {
+                discoveredURLs.insert(url)
+            }
+        }
+        discoveredURLs.remove(selfBundleURL)
+
+        let windowStats = scanned.1
+        var nextURLByID: [UUID: URL] = [:]
+        var iconBudget = 2_400_000
+
+        let items = discoveredURLs.compactMap { url -> RemoteAppInfo? in
+            guard let bundle = Bundle(url: url) else { return nil }
+            if (bundle.object(forInfoDictionaryKey: "LSUIElement") as? NSNumber)?.boolValue == true { return nil }
+            if (bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? NSNumber)?.boolValue == true { return nil }
+
+            let id = idByURL[url] ?? UUID()
+            idByURL[url] = id
+            nextURLByID[id] = url
+
+            let running = runningSnapshots.first {
+                $0.bundleURL == url || ($0.bundleIdentifier != nil && $0.bundleIdentifier == bundle.bundleIdentifier)
+            }
+            let pid = running?.pid
+            let stats = pid.flatMap { windowStats[$0] }
+            let count = stats?.count ?? 0
+            let name = Self.displayName(for: url, bundle: bundle, runningName: running?.localizedName)
+            let icon: Data?
+            if iconBudget > 0, let png = iconPNG(for: url) {
+                icon = png
+                iconBudget -= png.count
+            } else {
+                icon = nil
+            }
+            return RemoteAppInfo(
+                id: id,
+                name: name,
+                bundleIdentifier: bundle.bundleIdentifier,
+                processID: pid,
+                category: bundle.object(forInfoDictionaryKey: "LSApplicationCategoryType") as? String,
+                windowCount: count,
+                primaryWindowWidth: stats.map { Double($0.primarySize.width) },
+                primaryWindowHeight: stats.map { Double($0.primarySize.height) },
+                iconPNG: icon
+            )
+        }.sorted { lhs, rhs in
+            if lhs.isRunning != rhs.isRunning { return lhs.isRunning }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+
+        urlByID = nextURLByID
+        return items
     }
 
     public func listApplications() -> [RemoteAppInfo] {
@@ -32,15 +144,12 @@ public final class RemoteApplicationCatalog {
         let selfBundleURL = Bundle.main.bundleURL.standardizedFileURL
         let selfPID = ProcessInfo.processInfo.processIdentifier
 
-        var roots: [URL] = [
+        let roots: [URL] = [
             URL(fileURLWithPath: "/Applications", isDirectory: true),
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications", isDirectory: true),
             URL(fileURLWithPath: "/System/Applications/Utilities", isDirectory: true),
         ]
-        if let finderURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.finder") {
-            roots.append(finderURL.deletingLastPathComponent())
-        }
 
         var discoveredURLs: Set<URL> = []
         for root in roots {
@@ -190,12 +299,12 @@ public final class RemoteApplicationCatalog {
         return process
     }
 
-    private struct WindowStats {
+    private struct WindowStats: Sendable {
         var count: Int
         var primarySize: CGSize
     }
 
-    private static func visibleWindowStatsByPID() -> [pid_t: WindowStats] {
+    private nonisolated static func visibleWindowStatsByPID() -> [pid_t: WindowStats] {
         guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else {
             return [:]
@@ -222,12 +331,21 @@ public final class RemoteApplicationCatalog {
     }
 
     private static func displayName(for url: URL, bundle: Bundle, running: NSRunningApplication?) -> String {
-        if let name = running?.localizedName, !name.isEmpty { return name }
-        if let item = NSMetadataItem(url: url),
-           let localized = item.value(forAttribute: "kMDItemDisplayName") as? String,
-           !localized.isEmpty {
-            return stripAppExtension(localized)
+        displayName(for: url, bundle: bundle, runningName: running?.localizedName)
+    }
+
+    private static func displayName(for url: URL, bundle: Bundle, runningName: String?) -> String {
+        if let name = runningName, !name.isEmpty { return name }
+        if let localizedInfo = bundle.localizedInfoDictionary {
+            if let display = localizedInfo["CFBundleDisplayName"] as? String, !display.isEmpty {
+                return display
+            }
+            if let name = localizedInfo["CFBundleName"] as? String, !name.isEmpty {
+                return name
+            }
         }
+        let fsName = stripAppExtension(FileManager.default.displayName(atPath: url.path))
+        if !fsName.isEmpty { return fsName }
         if let display = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !display.isEmpty {
             return display
         }

@@ -174,6 +174,58 @@ public final class RemoteAppVirtualSpaceCoordinator {
         }
     }
 
+    public enum QuickWindowCheckResult: Sendable, Equatable {
+        case steady
+        case needsReconcile
+    }
+
+    /// Background-safe WindowServer precheck using `CGWindowListCopyWindowInfo` (no AX Mach IPC
+    /// to target app's main thread). Returns `.steady` only when the process is alive, every
+    /// visible window stays inside `displayBounds`, and window IDs/titles match the last snapshot.
+    public nonisolated static func quickWindowCheck(
+        pid: pid_t,
+        displayBounds: CGRect,
+        expectedPrimaryID: UInt32?,
+        expectedPrimaryTitle: String,
+        expectedWindows: [RemoteAppWindowInfo]
+    ) -> QuickWindowCheckResult {
+        if kill(pid, 0) != 0 && errno == ESRCH { return .needsReconcile }
+        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else {
+            return .needsReconcile
+        }
+        var foundIDs: Set<UInt32> = []
+        var primaryFound = false
+        for info in infoList {
+            guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  ownerPID == pid,
+                  let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
+                  layer == 0,
+                  let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict),
+                  bounds.width >= 40, bounds.height >= 40 else { continue }
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            if !displayBounds.contains(center) {
+                return .needsReconcile
+            }
+            foundIDs.insert(wid)
+            if let expectedPrimaryID, wid == expectedPrimaryID {
+                primaryFound = true
+                if let name = info[kCGWindowName as String] as? String, !name.isEmpty, name != expectedPrimaryTitle {
+                    return .needsReconcile
+                }
+            }
+        }
+        guard primaryFound, foundIDs.count == expectedWindows.count else {
+            return .needsReconcile
+        }
+        for win in expectedWindows where !foundIDs.contains(win.windowID) {
+            return .needsReconcile
+        }
+        return .steady
+    }
+
     /// Periodic AX escape-window watchdog: pulls any same-PID window/dialog/preview that
     /// escaped onto a physical or other virtual display back into this virtual display without
     /// enlarging popups/secondary windows.

@@ -533,19 +533,29 @@ final class AppRuntime: ObservableObject {
                     return
                 }
                 guard !pending.isEmpty else { continue }
+                var completedSinceRefresh = 0
+                var lastRefreshAt = ContinuousClock.now
                 for id in pending {
-                    guard self.allowsAutomaticOCR, !Task.isCancelled else { return }
+                    guard self.allowsAutomaticOCR, !Task.isCancelled else { break }
                     do {
                         _ = try await session.recognizeText(id)
                         guard !Task.isCancelled, !self.stopping else { return }
-                        self.historyRevision += 1
+                        completedSinceRefresh += 1
+                        let now = ContinuousClock.now
+                        if completedSinceRefresh >= 8 || now - lastRefreshAt >= .seconds(1) {
+                            self.historyRevision += 1
+                            completedSinceRefresh = 0
+                            lastRefreshAt = now
+                        }
                     } catch is CancellationError {
+                        if completedSinceRefresh > 0, !self.stopping { self.historyRevision += 1 }
                         return
                     } catch LocalOCRError.busy {
                         try? await Task.sleep(for: .milliseconds(350))
                         self.automaticOCRRescanRequested = true
                         break
                     } catch LocalOCRError.unavailable {
+                        if completedSinceRefresh > 0, !self.stopping { self.historyRevision += 1 }
                         return
                     } catch {
                         if self.automaticOCRSkippedIDs.count >= 512 {
@@ -553,6 +563,9 @@ final class AppRuntime: ObservableObject {
                         }
                         self.automaticOCRSkippedIDs.insert(id)
                     }
+                }
+                if completedSinceRefresh > 0, !Task.isCancelled, !self.stopping {
+                    self.historyRevision += 1
                 }
                 if pending.count == 48 {
                     self.automaticOCRRescanRequested = true

@@ -185,7 +185,9 @@ private final class ExecutionQueue: @unchecked Sendable {
     let leaseSnapshot = Mutex<InputExecutionLeaseSnapshot?>(nil)
     private let lock = NSLock()
     private var commands: [QueuedInputCommand] = []
-    private var observations: [InputExecutionObservation] = []
+    private var observations: [InputExecutionObservation?] = Array(repeating: nil, count: 128)
+    private var obsHead = 0
+    private var obsCount = 0
     private var stopping: InputRevocation?
     private var done = false
     private var failure: String?
@@ -247,12 +249,34 @@ private final class ExecutionQueue: @unchecked Sendable {
                                                     uptimeMilliseconds: instant ?? NativePairingClock.milliseconds,
                                                     reliableSequence: reliable?.0, leaseID: reliable?.1)
         lock.withLock {
-            if observations.count == 128 { observations.removeFirst(); lost += 1 }
-            observations.append(observation)
+            if obsCount == 128 {
+                observations[obsHead] = observation
+                obsHead = (obsHead + 1) & 127
+                lost += 1
+            } else {
+                observations[(obsHead + obsCount) & 127] = observation
+                obsCount += 1
+            }
             if let failure { self.failure = failure }
         }
         return observation
     }
-    func drain() -> [InputExecutionObservation] { lock.withLock { let result = observations; observations.removeAll(); return result } }
+    func drain() -> [InputExecutionObservation] {
+        lock.withLock {
+            guard obsCount > 0 else { return [] }
+            var result: [InputExecutionObservation] = []
+            result.reserveCapacity(obsCount)
+            for i in 0..<obsCount {
+                let idx = (obsHead + i) & 127
+                if let item = observations[idx] {
+                    result.append(item)
+                    observations[idx] = nil
+                }
+            }
+            obsHead = 0
+            obsCount = 0
+            return result
+        }
+    }
     private func signal() { if !signalled { signalled = true; wake.signal() } }
 }

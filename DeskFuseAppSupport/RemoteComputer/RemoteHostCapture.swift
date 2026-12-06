@@ -865,13 +865,29 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     }
 
     private func pollApplicationVirtualSpace() async {
-        let (displayID, showBar, prevTitle, prevWindows, prevState, prevWindowID) = stateLock.withLock {
-            (currentDisplayID, showsMenuBar, currentTitle, lastAvailableWindows, currentApplicationState, currentWindowID)
+        let (displayID, pid, showBar, prevTitle, prevWindows, prevState, prevWindowID) = stateLock.withLock {
+            (currentDisplayID, currentAppPID, showsMenuBar, currentTitle, lastAvailableWindows, currentApplicationState, currentWindowID)
         }
         guard let displayID else { return }
 
         let displayBounds = CGDisplayBounds(displayID)
         guard !displayBounds.isEmpty else { return }
+
+        // Fast background WindowServer precheck: avoid synchronous cross-process AX Mach IPC
+        // on @MainActor whenever the target app is alive, all its windows stay inside this
+        // virtual display, and the window list & titles are unchanged.
+        if let pid, prevWindowID != nil, !prevWindows.isEmpty, prevState == .active {
+            let quick = RemoteAppVirtualSpaceCoordinator.quickWindowCheck(
+                pid: pid,
+                displayBounds: displayBounds,
+                expectedPrimaryID: prevWindowID,
+                expectedPrimaryTitle: prevTitle,
+                expectedWindows: prevWindows
+            )
+            if quick == .steady {
+                return
+            }
+        }
 
         let snap = await MainActor.run { () -> RemoteAppVirtualSpaceCoordinator.ReconcileSnapshot? in
             guard let coordinator = self.appCoordinator else { return nil }

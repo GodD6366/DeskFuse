@@ -804,7 +804,7 @@ struct RemoteDisplayScreen: View {
         self.select = select
         self.open = open
         self.openFullScreen = openFullScreen
-        _previewImage = State(initialValue: display.previewJPEG.flatMap { NSImage(data: $0) })
+        _previewImage = State(initialValue: RemotePreviewImageCache.shared.image(for: display.previewJPEG, key: "disp-\(display.displayID)"))
     }
 
     var body: some View {
@@ -900,7 +900,7 @@ struct RemoteDisplayScreen: View {
         .accessibilityLabel("\(peerName) \(display.name)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onChange(of: display.previewJPEG) { _, newData in
-            previewImage = newData.flatMap { NSImage(data: $0) }
+            previewImage = RemotePreviewImageCache.shared.image(for: newData, key: "disp-\(display.displayID)")
         }
     }
 
@@ -1388,7 +1388,7 @@ struct RemoteRunningAppCard: View {
         self.app = app
         self.isOpen = isOpen
         self.action = action
-        _iconImage = State(initialValue: app.iconPNG.flatMap { NSImage(data: $0) })
+        _iconImage = State(initialValue: RemotePreviewImageCache.shared.image(for: app.iconPNG, key: "app-\(app.id.uuidString)"))
     }
 
     var body: some View {
@@ -1454,7 +1454,7 @@ struct RemoteRunningAppCard: View {
         }
         .buttonStyle(.dfPressScale)
         .onChange(of: app.iconPNG) { _, newData in
-            iconImage = newData.flatMap { NSImage(data: $0) }
+            iconImage = RemotePreviewImageCache.shared.image(for: newData, key: "app-\(app.id.uuidString)")
         }
     }
 }
@@ -1471,7 +1471,7 @@ struct RemoteAppTile: View {
         self.app = app
         self.isOpen = isOpen
         self.action = action
-        _iconImage = State(initialValue: app.iconPNG.flatMap { NSImage(data: $0) })
+        _iconImage = State(initialValue: RemotePreviewImageCache.shared.image(for: app.iconPNG, key: "app-\(app.id.uuidString)"))
     }
 
     var body: some View {
@@ -1516,8 +1516,31 @@ struct RemoteAppTile: View {
         .buttonStyle(.dfPressScale)
         .onHover { hovering = $0 }
         .onChange(of: app.iconPNG) { _, newData in
-            iconImage = newData.flatMap { NSImage(data: $0) }
+            iconImage = RemotePreviewImageCache.shared.image(for: newData, key: "app-\(app.id.uuidString)")
         }
+    }
+}
+
+@MainActor
+private final class RemotePreviewImageCache {
+    static let shared = RemotePreviewImageCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let store = NSCache<NSString, NSImage>()
+        store.countLimit = 256
+        store.totalCostLimit = 24 * 1024 * 1024
+        return store
+    }()
+
+    func image(for data: Data?, key: String) -> NSImage? {
+        guard let data, !data.isEmpty else { return nil }
+        let sample = data.prefix(24).hashValue ^ data.suffix(24).hashValue
+        let cacheKey = "\(key)-\(data.count)-\(sample)" as NSString
+        if let hit = cache.object(forKey: cacheKey) {
+            return hit
+        }
+        guard let decoded = NSImage(data: data) else { return nil }
+        cache.setObject(decoded, forKey: cacheKey, cost: data.count)
+        return decoded
     }
 }
 
