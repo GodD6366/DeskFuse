@@ -9,6 +9,7 @@ struct RemoteViewerCallbacks {
     var onVideoFrame: (RemoteStreamFrame) -> Void
     var onCursor: (RemoteCursorKind) -> Void
     var onCrossAppActivated: (RemoteCrossAppHint) -> Void
+    var onAppWindowDragged: () -> Void = {}
     var onFailure: (String, RemoteFailureCode) -> Void
     var onStopped: () -> Void
 }
@@ -667,6 +668,13 @@ final class RemoteComputerSession: ObservableObject {
         case let .mouse(sessionID, event):
             guard !sharingPaused, hostStreams[sessionID] != nil else { return }
             injector.injectMouse(sessionID: sessionID, event: event)
+            if event.action == .drag, event.button == 0, let stream = hostStreams[sessionID] {
+                Task { @MainActor [weak self] in
+                    if await stream.restoreDraggedPrimaryWindow() {
+                        self?.enqueueControl(.appWindowDragged(sessionID: sessionID))
+                    }
+                }
+            }
 
         case let .scroll(sessionID, event):
             guard !sharingPaused, hostStreams[sessionID] != nil else { return }
@@ -722,6 +730,9 @@ final class RemoteComputerSession: ObservableObject {
 
         case let .cursor(sessionID, kind):
             viewerCallbacks[sessionID]?.onCursor(kind)
+
+        case let .appWindowDragged(sessionID):
+            viewerCallbacks[sessionID]?.onAppWindowDragged()
 
         case let .failure(sessionID, message, code):
             let trimmed = String(message.prefix(260))

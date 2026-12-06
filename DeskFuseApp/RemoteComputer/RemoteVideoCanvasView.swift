@@ -67,6 +67,10 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     private var trackingArea: NSTrackingArea?
     private var remoteCursor: NSCursor = .arrow
     private var pointerInsideCanvas = false
+    /// Left press in progress: where it went down in the window and on screen, and the window origin.
+    private var leftPress: (windowPoint: NSPoint, screenPoint: NSPoint, windowOrigin: NSPoint)?
+    /// The press turned into moving this window: the remote app's own window drag was taken over.
+    private var isMovingWindow = false
 
     private var rawPressedKeys: Set<UInt16> = []
     private var markedTextStorage = ""
@@ -298,14 +302,45 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     override func mouseDown(with event: NSEvent) {
         focusSelf()
         lastMouseWindowPoint = event.locationInWindow
+        if let window {
+            leftPress = (event.locationInWindow, NSEvent.mouseLocation, window.frame.origin)
+        }
+        isMovingWindow = false
         sendPointer(event, action: .down, button: 0, clamp: false)
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer { leftPress = nil; isMovingWindow = false }
+        if isMovingWindow, let press = leftPress {
+            // Release where the press began so the host app's drag ends with its window in place.
+            sendPointer(event, at: press.windowPoint, action: .up, button: 0, clamp: true)
+            return
+        }
         sendPointer(event, action: .up, button: 0, clamp: true)
     }
 
+    /// The host reported that this drag moved the remote app's window. Move this window instead,
+    /// the way dragging a local app's window would.
+    func takeOverWindowDrag() {
+        guard leftPress != nil, NSEvent.pressedMouseButtons & 1 != 0 else { return }
+        isMovingWindow = true
+        followPointerWithWindow()
+    }
+
+    private func followPointerWithWindow() {
+        guard let press = leftPress, let window else { return }
+        let mouse = NSEvent.mouseLocation
+        window.setFrameOrigin(NSPoint(
+            x: press.windowOrigin.x + mouse.x - press.screenPoint.x,
+            y: press.windowOrigin.y + mouse.y - press.screenPoint.y
+        ))
+    }
+
     override func mouseDragged(with event: NSEvent) {
+        if isMovingWindow {
+            followPointerWithWindow()
+            return
+        }
         let local = convert(event.locationInWindow, from: nil)
         lastMouseWindowPoint = event.locationInWindow
         onPointerHover?(local, bounds.size)
@@ -371,8 +406,12 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     }
 
     private func sendPointer(_ event: NSEvent, action: RemoteMouseEvent.Action, button: UInt8, clamp: Bool) {
+        sendPointer(event, at: event.locationInWindow, action: action, button: button, clamp: clamp)
+    }
+
+    private func sendPointer(_ event: NSEvent, at windowPoint: NSPoint, action: RemoteMouseEvent.Action, button: UInt8, clamp: Bool) {
         guard isInputEnabled else { return }
-        let local = convert(event.locationInWindow, from: nil)
+        let local = convert(windowPoint, from: nil)
         guard let normalized = RemoteVideoViewport.normalizedPoint(viewPoint: local, in: contentRect, clamp: clamp) else {
             return
         }

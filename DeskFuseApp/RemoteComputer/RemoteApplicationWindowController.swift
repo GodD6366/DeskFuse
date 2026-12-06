@@ -390,6 +390,9 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             onCrossAppActivated: { [weak self] hint in
                 self?.presentCrossAppHint(hint)
             },
+            onAppWindowDragged: { [weak self] in
+                self?.canvasView.takeOverWindowDrag()
+            },
             onFailure: { [weak self] message, code in
                 guard let self else { return }
                 if code == .appExited {

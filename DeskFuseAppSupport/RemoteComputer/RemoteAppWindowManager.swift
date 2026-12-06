@@ -25,6 +25,9 @@ public final class RemoteAppVirtualSpaceCoordinator {
     private let displayID: CGDirectDisplayID
     private var savedPhysicalFrames: [CGWindowID: CGRect] = [:]
     private var primaryWindowID: CGWindowID?
+    /// Where the primary window was fitted. It must stay there: the capture region is fixed, so a
+    /// window dragged off this frame shows up cut off with the host's wallpaper beside it.
+    private var pinnedFrame: CGRect?
     /// Frames applied by the last restore, re-asserted after the virtual display is torn down.
     private var restorePlacements: [(element: AXUIElement, frame: CGRect)] = []
 
@@ -104,6 +107,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
         if let primary = standardCandidates.first {
             primaryWindowID = primary.wid
             Self.fitWindow(primary.element, to: visibleQuartzFrame)
+            pin(primary.element)
             for secondary in standardCandidates.dropFirst() {
                 let target = RemoteVirtualDisplayLayout.clampedChildWindowFrame(secondary.frame, into: visibleQuartzFrame)
                 Self.placeWindow(secondary.element, to: target)
@@ -112,6 +116,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
             primaryWindowID = firstAux.wid
             let target = RemoteVirtualDisplayLayout.clampedChildWindowFrame(firstAux.frame, into: visibleQuartzFrame)
             Self.placeWindow(firstAux.element, to: target)
+            pin(firstAux.element)
         }
 
         for aux in auxCandidates {
@@ -137,6 +142,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
             let wid = RemoteAXWindowLookup.windowID(of: win)
             if let primaryWindowID, let wid, wid == primaryWindowID {
                 Self.fitWindow(win, to: visibleQuartzFrame)
+                pin(win)
                 matchedPrimary = true
             }
         }
@@ -152,6 +158,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
             if let first = standard.first {
                 primaryWindowID = first.1
                 Self.fitWindow(first.0, to: visibleQuartzFrame)
+                pin(first.0)
             }
         }
 
@@ -202,6 +209,17 @@ public final class RemoteAppVirtualSpaceCoordinator {
                     if !onThisDisplay {
                         Self.fitWindow(win, to: visibleQuartzFrame)
                     }
+                    pin(win)
+                    continue
+                }
+
+                if wid != nil, wid == primaryWindowID {
+                    if !onThisDisplay {
+                        Self.fitWindow(win, to: visibleQuartzFrame)
+                        pin(win)
+                    } else {
+                        restoreIfMoved(win, frame: frame)
+                    }
                     continue
                 }
 
@@ -213,6 +231,35 @@ public final class RemoteAppVirtualSpaceCoordinator {
         }
 
         return snapshot(visibleQuartzFrame: visibleQuartzFrame)
+    }
+
+    /// Puts the primary window back on its pinned frame if a drag moved it, reading the live
+    /// position from WindowServer because the app only learns its new frame when the drag ends.
+    /// Returns whether it had moved, i.e. the viewer is dragging the window itself.
+    public func restoreDraggedPrimaryWindow() -> Bool {
+        guard let primaryWindowID, let pinnedFrame,
+              let live = Self.visibleCGWindows(for: pid).first(where: { $0.windowID == primaryWindowID })?.bounds,
+              Self.isMove(from: pinnedFrame, to: live),
+              let element = Self.axWindows(for: pid).first(where: { RemoteAXWindowLookup.windowID(of: $0) == primaryWindowID })
+        else { return false }
+        RemoteAXWindowLookup.setPosition(pinnedFrame.origin, on: element)
+        return true
+    }
+
+    private func pin(_ element: AXUIElement) {
+        pinnedFrame = RemoteAXWindowLookup.frame(of: element)
+    }
+
+    private func restoreIfMoved(_ element: AXUIElement, frame: CGRect) {
+        guard let pinnedFrame, Self.isMove(from: pinnedFrame, to: frame) else { return }
+        RemoteAXWindowLookup.setPosition(pinnedFrame.origin, on: element)
+    }
+
+    /// Same size, different origin. A resize from the left or top edge also moves the origin and is
+    /// not a drag of the window.
+    nonisolated static func isMove(from pinned: CGRect, to live: CGRect) -> Bool {
+        abs(live.width - pinned.width) < 1 && abs(live.height - pinned.height) < 1
+            && (abs(live.minX - pinned.minX) >= 1 || abs(live.minY - pinned.minY) >= 1)
     }
 
     /// Brings a specific window of this app to front inside its virtual display.
@@ -227,6 +274,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
             AXUIElementSetAttributeValue(axWin, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
             primaryWindowID = windowID
+            pin(axWin)
         }
     }
 

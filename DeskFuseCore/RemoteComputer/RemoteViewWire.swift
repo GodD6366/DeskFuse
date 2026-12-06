@@ -601,6 +601,9 @@ public enum RemoteControlPacket: Codable, Equatable, Sendable {
 
     case surface(RemoteSurfaceMetadata)
     case crossAppActivated(sessionID: UUID, hint: RemoteCrossAppHint)
+    /// The viewer's left drag moved the host app's window; the host put it back, and the viewer
+    /// should move its own window for the rest of the drag instead.
+    case appWindowDragged(sessionID: UUID)
     case cursor(sessionID: UUID, kind: RemoteCursorKind)
     case stop(sessionID: UUID)
     case failure(sessionID: UUID, message: String, code: RemoteFailureCode = .generic)
