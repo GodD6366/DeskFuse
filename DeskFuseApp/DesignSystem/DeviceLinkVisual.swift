@@ -40,16 +40,30 @@ enum DeviceLinkMedium: Hashable, Sendable {
         }
     }
 
-    var tint: Color {
-        switch self {
-        case .thunderbolt: DFPalette.warning
-        case .wired: DFPalette.linkWired
-        case .wifi: DFPalette.accent
-        case .offline: Color.secondary
+    var isActive: Bool { self != .offline }
+}
+
+/// Link colour means speed, never medium (the medium is told by its icon and stroke style):
+/// green fast, yellow middling, red slow.
+enum LinkLatency {
+    static func level(rtt: UInt64?) -> Int {
+        guard let rtt else { return 0 }
+        switch rtt {
+        case ...2: return 4
+        case ...6: return 3
+        case ...20: return 2
+        default: return 1
         }
     }
 
-    var isActive: Bool { self != .offline }
+    static func tint(level: Int) -> Color {
+        switch level {
+        case 3...: DFPalette.success
+        case 2: DFPalette.caution
+        case 1: DFPalette.danger
+        default: Color.secondary
+        }
+    }
 }
 
 struct DeviceLinkSegment: Identifiable, Equatable, Sendable {
@@ -70,6 +84,9 @@ struct DeviceLinkSegment: Identifiable, Equatable, Sendable {
     var badgeOffset: CGSize = .zero
     /// Selected device: thicker link with a soft glow.
     var highlighted: Bool = false
+    var rttMilliseconds: UInt64? = nil
+
+    var tint: Color { medium.isActive ? LinkLatency.tint(level: LinkLatency.level(rtt: rttMilliseconds)) : Color.secondary }
 }
 
 struct DeviceLinkCanvasView: View {
@@ -104,7 +121,7 @@ struct DeviceLinkCanvasView: View {
                             DeviceLinkBadge(
                                 text: badge,
                                 icon: segment.medium.icon,
-                                tint: segment.medium.tint,
+                                tint: segment.tint,
                                 active: segment.medium.isActive
                             )
                             .position(position)
@@ -183,43 +200,44 @@ struct DeviceLinkCanvasView: View {
         let emphasized = segment.highlighted && segment.medium.isActive
         let weight: CGFloat = emphasized ? 1.6 : 1
         if emphasized {
-            context.stroke(linkPath, with: .color(segment.medium.tint.opacity(0.24)), style: StrokeStyle(lineWidth: 11, lineCap: .round))
+            context.stroke(linkPath, with: .color(segment.tint.opacity(0.24)), style: StrokeStyle(lineWidth: 11, lineCap: .round))
         }
+        let tint = segment.tint
         switch segment.medium {
         case .thunderbolt:
-            let sheath = DFPalette.warning.opacity(scheme == .dark ? 0.24 : 0.16)
+            let sheath = tint.opacity(scheme == .dark ? 0.24 : 0.16)
             context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 6.0 * weight, lineCap: .round))
-            context.stroke(linkPath, with: .color(DFPalette.warning.opacity(scheme == .dark ? 0.88 : 0.82)), style: StrokeStyle(lineWidth: 2.0 * weight, lineCap: .round))
-            drawTerminalNode(at: segment.from, tint: DFPalette.warning, in: &context)
-            drawTerminalNode(at: segment.to, tint: DFPalette.warning, in: &context)
+            context.stroke(linkPath, with: .color(tint.opacity(scheme == .dark ? 0.88 : 0.82)), style: StrokeStyle(lineWidth: 2.0 * weight, lineCap: .round))
+            drawTerminalNode(at: segment.from, tint: tint, in: &context)
+            drawTerminalNode(at: segment.to, tint: tint, in: &context)
             if !reduceMotion {
                 let progress = CGFloat((phase * 0.56).truncatingRemainder(dividingBy: 1.0))
-                drawPulse(along: segment, t: progress, tint: DFPalette.warning, in: &context)
+                drawPulse(along: segment, t: progress, tint: tint, in: &context)
             }
         case .wired:
-            let sheath = DFPalette.linkWired.opacity(scheme == .dark ? 0.22 : 0.14)
+            let sheath = tint.opacity(scheme == .dark ? 0.22 : 0.14)
             context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 5.2 * weight, lineCap: .round))
-            context.stroke(linkPath, with: .color(DFPalette.linkWired.opacity(scheme == .dark ? 0.84 : 0.78)), style: StrokeStyle(lineWidth: 1.85 * weight, lineCap: .round))
-            drawTerminalNode(at: segment.from, tint: DFPalette.linkWired, in: &context)
-            drawTerminalNode(at: segment.to, tint: DFPalette.linkWired, in: &context)
+            context.stroke(linkPath, with: .color(tint.opacity(scheme == .dark ? 0.84 : 0.78)), style: StrokeStyle(lineWidth: 1.85 * weight, lineCap: .round))
+            drawTerminalNode(at: segment.from, tint: tint, in: &context)
+            drawTerminalNode(at: segment.to, tint: tint, in: &context)
             if !reduceMotion {
                 let progress = CGFloat((phase * 0.44).truncatingRemainder(dividingBy: 1.0))
-                drawPulse(along: segment, t: progress, tint: DFPalette.linkWired, in: &context)
+                drawPulse(along: segment, t: progress, tint: tint, in: &context)
             }
         case .wifi:
             let dashPhase = reduceMotion ? 0 : CGFloat(-phase * 20)
-            let sheath = DFPalette.accent.opacity(scheme == .dark ? 0.16 : 0.10)
+            let sheath = tint.opacity(scheme == .dark ? 0.16 : 0.10)
             context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 4.4 * weight, lineCap: .round))
             context.stroke(
                 linkPath,
-                with: .color(DFPalette.accent.opacity(0.68)),
+                with: .color(tint.opacity(0.68)),
                 style: StrokeStyle(lineWidth: 1.9 * weight, lineCap: .round, dash: [5, 6], dashPhase: dashPhase)
             )
-            drawTerminalNode(at: segment.from, tint: DFPalette.accent, in: &context)
-            drawTerminalNode(at: segment.to, tint: DFPalette.accent, in: &context)
+            drawTerminalNode(at: segment.from, tint: tint, in: &context)
+            drawTerminalNode(at: segment.to, tint: tint, in: &context)
             if !reduceMotion {
                 let progress = CGFloat((phase * 0.38).truncatingRemainder(dividingBy: 1.0))
-                drawPulse(along: segment, t: progress, tint: DFPalette.accent, in: &context)
+                drawPulse(along: segment, t: progress, tint: tint, in: &context)
             }
         case .offline:
             let dashPhase = (segment.reconnecting && !reduceMotion) ? CGFloat(-phase * 14) : 0
@@ -233,7 +251,7 @@ struct DeviceLinkCanvasView: View {
         }
 
         if segment.directional && segment.medium.isActive {
-            drawDirectionArrow(along: segment, tint: segment.medium.tint, in: &context)
+            drawDirectionArrow(along: segment, tint: segment.tint, in: &context)
         }
     }
 
