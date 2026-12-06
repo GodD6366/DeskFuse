@@ -52,9 +52,7 @@ struct HistorySessionTests {
         try await store.close()
         let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: executable)
         let recognition = Task { try await session.recognizeText(id) }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        while !FileManager.default.fileExists(atPath: fixture.pidFile.path), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        let pid = try fixture.pid()
+        let pid = try await fixture.waitForPID()
         try await session.close()
         #expect(kill(pid, 0) == -1 && errno == ESRCH)
         await #expect(throws: CancellationError.self) { try await recognition.value }
