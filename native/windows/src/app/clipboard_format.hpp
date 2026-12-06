@@ -2,7 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -10,6 +13,84 @@
 #include "common/bytes.hpp"
 
 namespace dfw {
+
+// Unified single-object image/blob ceiling aligned across Windows and macOS
+// (MaterializedClipboard.maximumBytes = 160 MiB). Covers 8K (7680x4320) 32-bit
+// DIB (~126.6 MiB), worst-case 8K PNG, and high-detail 5K PNG (~48.1 MiB).
+inline constexpr std::size_t kClipboardMaxImageBytes = 160 * 1024 * 1024;      // 160 MiB
+inline constexpr std::size_t kClipboardMaxRawDibBytes = kClipboardMaxImageBytes;
+inline constexpr std::size_t kClipboardMaxRawPngBytes = kClipboardMaxImageBytes;
+inline constexpr std::size_t kClipboardMaxMarkupFormatBytes = 8 * 1024 * 1024; // 8 MiB (RTF/HTML)
+inline constexpr std::uint32_t kClipboardMaxImageDimension = 32768;
+inline constexpr std::uint64_t kClipboardMaxImagePixels = 64ULL * 1024ULL * 1024ULL;  // 64 Mi pixels (8K = 33.18M px, covers ultrawide/multi-monitor)
+
+// Formats a byte count in MiB with one decimal place (e.g. "31.6 MiB") for diagnostics.
+std::string formatByteSizeMiB(std::size_t bytes);
+
+struct DecodedImage {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    Bytes bgra;  // top-down 32bpp BGRA (width * height * 4 bytes)
+};
+
+// Validates PNG signature, IHDR geometry/CRC32, and total size against
+// kClipboardMaxRawPngBytes / kClipboardMaxImagePixels in O(1) time. `headerData`
+// only needs to cover the first 33 bytes of the PNG stream.
+bool isValidPngHeader(std::span<const std::uint8_t> headerData, std::size_t totalBytes,
+                      std::uint32_t* outWidth = nullptr, std::uint32_t* outHeight = nullptr,
+                      std::string* error = nullptr);
+
+// Lightweight O(1) header + total-size check to decide whether a DIB payload can
+// be decoded before copying large clipboard buffers. `headerData` only needs to
+// cover the leading header/mask bytes (at least 56 bytes when available).
+bool isSupportedDibHeader(std::span<const std::uint8_t> headerData, std::size_t totalBytes,
+                          std::string* error = nullptr);
+
+// Parses a Windows CF_DIB / CF_DIBV5 payload (BITMAPINFOHEADER / V2 / V3 / V4 / V5,
+// 24bpp or 32bpp, BI_RGB / BI_BITFIELDS / BI_ALPHABITFIELDS, bottom-up or top-down)
+// into top-down 32bpp BGRA pixels. Enforces kClipboardMaxRawDibBytes and
+// kClipboardMaxImagePixels.
+std::optional<DecodedImage> decodeDibToBgra(std::span<const std::uint8_t> dib,
+                                            std::string* error = nullptr);
+
+// Encodes top-down 32bpp BGRA pixels into a standard RFC-2083 PNG byte stream
+// (portable zero-dependency RFC-1950/1951 DEFLATE encoder).
+Bytes encodeBgraToPng(std::span<const std::uint8_t> bgra, std::uint32_t width,
+                      std::uint32_t height, std::string* error = nullptr);
+
+using BgraPngEncoder =
+    std::function<Bytes(std::span<const std::uint8_t>, std::uint32_t, std::uint32_t)>;
+
+// Validates and decodes a DIB buffer, then encodes it as PNG. An optional encoder
+// override lets Win32 plug in WIC while sharing exact DIB parsing, size limits,
+// and fallback encoding with cross-platform unit tests.
+Bytes convertDibToPng(std::span<const std::uint8_t> dib, std::string* error = nullptr,
+                      const BgraPngEncoder& encoder = {});
+
+struct ClipboardImageFormatSource {
+    bool available = false;
+    std::size_t rawSize = 0;
+    bool readFailed = false;
+    std::string readError;
+    std::function<Bytes()> readBytes;
+};
+
+struct ResolvedClipboardImage {
+    Bytes png;
+    std::string sourceFormat;  // "PNG", "CF_DIBV5", or "CF_DIB"
+    std::size_t rawBytes = 0;
+    bool reencodedFromDib = false;
+    std::vector<std::string> diagnostics;
+};
+
+// Shared PNG -> CF_DIBV5 -> CF_DIB selection and fallback pipeline.
+// Prefers a valid PNG directly (skipping DIB reads/re-encoding); if PNG is absent,
+// oversized, unreadable, or invalid, falls back to CF_DIBV5 and then CF_DIB.
+ResolvedClipboardImage resolveClipboardImage(
+    const ClipboardImageFormatSource& pngSource,
+    const ClipboardImageFormatSource& dibV5Source,
+    const ClipboardImageFormatSource& dibSource,
+    const BgraPngEncoder& encoder = {});
 
 // Truncates Win32 text/markup clipboard buffers at the first NUL byte to remove
 // GlobalSize() heap rounding and C-string terminators.

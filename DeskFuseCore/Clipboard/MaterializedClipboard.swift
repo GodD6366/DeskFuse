@@ -3,10 +3,11 @@ import Foundation
 
 /// Fully verified, transient bytes for capture or an eager system publication.
 /// This is deliberately separate from the 8MiB long-lived provider cache. The
-/// capture/store worker may hold up to 128MiB; no network or disk read belongs
-/// in a synchronous pasteboard render callback.
+/// capture/store worker may hold up to 160MiB (aligned with Windows 8K worst-case
+/// screenshot ceiling); no network or disk read belongs in a synchronous
+/// pasteboard render callback.
 public struct MaterializedClipboard: Sendable {
-    public static let maximumBytes = 128 * 1024 * 1024
+    public static let maximumBytes = 160 * 1024 * 1024
     public let offer: ClipboardOffer
     public let bytes: [String: Data]
     public var byteCount: Int { bytes.values.reduce(0) { $0 + $1.count } }

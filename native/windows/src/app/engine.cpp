@@ -263,6 +263,27 @@ std::deque<Bytes> Engine::takeRemoteData(std::uint64_t& disconnects) {
     return result;
 }
 
+void Engine::stepClipboardPollForTest(std::uint64_t now) { clipboardTick(now); }
+
+void Engine::resetClipboardRetry() {
+    clipboardRetrySerial_.reset();
+    clipboardRetryAttempts_ = 0;
+}
+
+std::optional<std::string> Engine::recordLocalHistoryWithDiagnostics(
+    const std::map<std::string, Bytes>& formats) {
+    for (const auto& [type, bytes] : formats) {
+        if (bytes.size() > kClipboardHistoryMaxBlobBytes) {
+            appendLog("剪贴板格式 " + type + " 超过历史记录 " +
+                      formatByteSizeMiB(kClipboardHistoryMaxBlobBytes) + " 上限（" +
+                      std::to_string(bytes.size()) + " bytes / " +
+                      formatByteSizeMiB(bytes.size()) + "），已跳过入库");
+        }
+    }
+    std::lock_guard lock(historyMutex_);
+    return history_.record(formats, "本机", false, epochMs());
+}
+
 void Engine::run() {
     platformNetworkInit();
     std::string error;
@@ -288,12 +309,23 @@ void Engine::run() {
     refreshLocalDisplays();
     refreshLocalWallpaper();
     clipboardSerialSeen_ = platform_.clipboardSerial();
+    resetClipboardRetry();
     try {
-        if (auto initialClip = platform_.readClipboard(); initialClip && !initialClip->formats.empty()) {
-            const auto fp = fingerprintClipboard(initialClip->formats);
+        auto initialClip = platform_.readClipboard();
+        if (initialClip.hasSnapshot()) {
+            const auto fp = fingerprintClipboard(initialClip.snapshot.formats);
             echoGuard_.recordLocalCommitted(fp, nowMs());
-            std::lock_guard lock(historyMutex_);
-            history_.record(initialClip->formats, "本机", false, epochMs());
+            recordLocalHistoryWithDiagnostics(initialClip.snapshot.formats);
+        } else if (initialClip.status == ClipboardReadStatus::openFailed) {
+            clipboardRetrySerial_ = clipboardSerialSeen_;
+            clipboardRetryAttempts_ = 1;
+            appendLog("启动时剪贴板暂时被其他程序占用（serial=" +
+                      std::to_string(clipboardSerialSeen_) + "，第 1/" +
+                      std::to_string(clipboardOpenMaxAttempts) + " 次尝试），将在轮询中补读" +
+                      (initialClip.diagnostic.empty() ? "" : "：" + initialClip.diagnostic));
+        } else if (!initialClip.diagnostic.empty()) {
+            appendLog("启动时剪贴板未入库（serial=" + std::to_string(clipboardSerialSeen_) +
+                      "）：" + initialClip.diagnostic);
         }
     } catch (...) {
     }
@@ -698,13 +730,14 @@ void Engine::handleCommand(const EngineCommand& command) {
                 if (platform_.writeClipboard(*formats)) {
                     const auto formatsFp = fingerprintClipboard(*formats);
                     ClipboardFingerprint readBackFp;
-                    if (auto rb = platform_.readClipboard(); rb && !rb->formats.empty()) {
-                        readBackFp = fingerprintClipboard(rb->formats);
+                    if (auto rb = platform_.readClipboard(); rb.hasSnapshot()) {
+                        readBackFp = fingerprintClipboard(rb.snapshot.formats);
                     }
                     echoGuard_.recordHistoryCopy(formatsFp, readBackFp, nowMs());
                     lastAppliedHash_ = formatsFp.rawHash;
                     clipboardAppliedSerial_ = platform_.clipboardSerial();
                     clipboardSerialSeen_ = clipboardAppliedSerial_;
+                    resetClipboardRetry();
                     clipboardSuppressedUntil_ = nowMs() + 800;
                     appendLog("已从历史记录复制到剪贴板");
                     if (config_.clipboardEnabled && anyClipboardPeerReady()) {
@@ -2617,6 +2650,7 @@ void Engine::activateMain() {
         requestPeerWallpapers();
     }
     clipboardSerialSeen_ = platform_.clipboardSerial();
+    resetClipboardRetry();
     clipboardSuppressedUntil_ = 0;
     lastOfferedHash_.clear();
     peerTargets_.clear();
@@ -3091,32 +3125,91 @@ bool Engine::anyClipboardPeerReady() const {
 }
 
 void Engine::clipboardTick(std::uint64_t now) {
-    if (now - clipboardPollAt_ < 200) return;
+    if (clipboardPollAt_ != 0 && now >= clipboardPollAt_ && now - clipboardPollAt_ < 200) return;
     clipboardPollAt_ = now;
     if (now < clipboardSuppressedUntil_) {
         clipboardSerialSeen_ = platform_.clipboardSerial();
+        resetClipboardRetry();
         return;
     }
     const auto serial = platform_.clipboardSerial();
-    if (serial != clipboardSerialSeen_) {
-        clipboardSerialSeen_ = serial;
-        if (serial != clipboardAppliedSerial_) {
-            auto snapshot = platform_.readClipboard();
-            if (snapshot && !snapshot->formats.empty()) {
-                const auto fp = fingerprintClipboard(snapshot->formats);
-                const auto decision =
-                    echoGuard_.evaluateLocalCapture(fp, snapshot->isOwnPublication, now);
-                if (decision.loopTripped) {
-                    appendLog("检测到外部剪贴板工具循环回写，已自动阻断重复同步");
-                } else if (!decision.ignore) {
-                    echoGuard_.recordLocalCommitted(fp, now);
-                    {
-                        std::lock_guard lock(historyMutex_);
-                        history_.record(snapshot->formats, "本机", false, epochMs());
+    const bool retryingSameSerial =
+        clipboardRetrySerial_.has_value() && *clipboardRetrySerial_ == serial;
+    if (serial != clipboardSerialSeen_ || retryingSameSerial) {
+        if (clipboardRetrySerial_.has_value() && *clipboardRetrySerial_ != serial) {
+            resetClipboardRetry();
+        }
+        if (serial == clipboardAppliedSerial_) {
+            clipboardSerialSeen_ = serial;
+            resetClipboardRetry();
+        } else {
+            auto readResult = platform_.readClipboard();
+            if (readResult.status == ClipboardReadStatus::openFailed) {
+                clipboardRetrySerial_ = serial;
+                ++clipboardRetryAttempts_;
+                const std::string detail =
+                    readResult.diagnostic.empty() ? "" : ("：" + readResult.diagnostic);
+                if (clipboardRetryAttempts_ == 1) {
+                    appendLog("剪贴板暂时被其他程序占用（serial=" + std::to_string(serial) +
+                              "，第 1/" + std::to_string(clipboardOpenMaxAttempts) +
+                              " 次尝试），将在下轮轮询补读" + detail);
+                }
+                if (clipboardRetryAttempts_ >= clipboardOpenMaxAttempts) {
+                    appendLog("剪贴板持续被占用，已连续 " +
+                              std::to_string(clipboardRetryAttempts_) +
+                              " 次无法打开（serial=" + std::to_string(serial) +
+                              "），放弃本次变更" + detail);
+                    clipboardSerialSeen_ = serial;
+                    resetClipboardRetry();
+                }
+            } else {
+                const auto previousAttempts = retryingSameSerial ? clipboardRetryAttempts_ : 0;
+                const auto effectiveSerial =
+                    (readResult.hasSnapshot() && readResult.snapshot.serial != 0)
+                        ? readResult.snapshot.serial
+                        : serial;
+                clipboardSerialSeen_ = effectiveSerial;
+                resetClipboardRetry();
+                if (readResult.hasSnapshot()) {
+                    if (previousAttempts > 0) {
+                        appendLog("剪贴板占用已解除，第 " + std::to_string(previousAttempts) +
+                                  " 次补读成功（serial=" + std::to_string(effectiveSerial) + "）");
                     }
-                    if (config_.clipboardEnabled && anyClipboardPeerReady()) {
-                        sendLocalClipboard(snapshot->formats, false);
+                    if (!readResult.diagnostic.empty()) {
+                        appendLog("剪贴板读取提示（serial=" + std::to_string(effectiveSerial) +
+                                  "）：" + readResult.diagnostic);
                     }
+                    if (effectiveSerial != clipboardAppliedSerial_) {
+                        const auto fp = fingerprintClipboard(readResult.snapshot.formats);
+                        const auto decision = echoGuard_.evaluateLocalCapture(
+                            fp, readResult.snapshot.isOwnPublication, now);
+                        if (decision.loopTripped) {
+                            appendLog("检测到外部剪贴板工具循环回写，已自动阻断重复同步");
+                        } else if (!decision.ignore) {
+                            echoGuard_.recordLocalCommitted(fp, now);
+                            const auto recordedId =
+                                recordLocalHistoryWithDiagnostics(readResult.snapshot.formats);
+                            if (recordedId) {
+                                std::string summary = readResult.captureSummary;
+                                if (summary.empty()) {
+                                    std::size_t totalBytes = 0;
+                                    for (const auto& [_, bytes] : readResult.snapshot.formats) {
+                                        totalBytes += bytes.size();
+                                    }
+                                    summary = "格式=" + joinTypes(readResult.snapshot.formats) +
+                                              " (" + std::to_string(totalBytes) + " bytes)";
+                                }
+                                appendLog("剪贴板已入库（serial=" +
+                                          std::to_string(effectiveSerial) + "，" + summary + "）");
+                            }
+                            if (config_.clipboardEnabled && anyClipboardPeerReady()) {
+                                sendLocalClipboard(readResult.snapshot.formats, false);
+                            }
+                        }
+                    }
+                } else if (!readResult.diagnostic.empty()) {
+                    appendLog("剪贴板读取未产生可入库内容（serial=" + std::to_string(serial) +
+                              "）：" + readResult.diagnostic);
                 }
             }
         }
@@ -3151,9 +3244,9 @@ void Engine::clipboardTick(std::uint64_t now) {
 }
 
 void Engine::sendLocalClipboard(bool force) {
-    auto snapshot = platform_.readClipboard();
-    if (!snapshot || snapshot->formats.empty()) return;
-    sendLocalClipboard(snapshot->formats, force);
+    auto readResult = platform_.readClipboard();
+    if (!readResult.hasSnapshot()) return;
+    sendLocalClipboard(readResult.snapshot.formats, force);
 }
 
 void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats, bool force) {
@@ -3188,7 +3281,8 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats, boo
     }
     if (usable.empty()) return;
     if (total > clipboardMainBlobMaximum) {
-        appendLog("剪贴板内容超过 1 MiB，本版本未发送");
+        appendLog("剪贴板内容超过 1 MiB 主通道同步上限（" + std::to_string(total) + " bytes / " +
+                  formatByteSizeMiB(total) + "），已保留在本地历史，本版本未通过主通道发送");
         return;
     }
     try {
@@ -3452,8 +3546,8 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         }
         if (platform_.writeClipboard(job.downloaded)) {
             ClipboardFingerprint readBackFp;
-            if (auto rb = platform_.readClipboard(); rb && !rb->formats.empty()) {
-                readBackFp = fingerprintClipboard(rb->formats);
+            if (auto rb = platform_.readClipboard(); rb.hasSnapshot()) {
+                readBackFp = fingerprintClipboard(rb.snapshot.formats);
             }
             echoGuard_.recordRemoteApplied(incomingFp, readBackFp, nowMs());
             lastAppliedHash_ = incomingFp.rawHash;
@@ -3465,6 +3559,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             }
             clipboardAppliedSerial_ = platform_.clipboardSerial();
             clipboardSerialSeen_ = clipboardAppliedSerial_;
+            resetClipboardRetry();
             clipboardSuppressedUntil_ = nowMs() + 1000;
             appendLog("已应用来自 " + sourceName + " 的剪贴板: " + joinTypes(job.downloaded));
         } else {

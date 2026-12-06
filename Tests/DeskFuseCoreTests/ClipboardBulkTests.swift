@@ -249,4 +249,47 @@ struct ClipboardBulkTests {
         #expect(try await target.statistics().stagingBytes == 0)
         await sender.close(); await receiver.close(); try await source.close(); try await target.close()
     }
+    @Test func unified160MiBCeilingAdmits5KAnd8KOffersViaBulkAndRejectsOversized() async throws {
+        #expect(MaterializedClipboard.maximumBytes == 160 * 1024 * 1024)
+        let f = BlobExchangeFixture(); defer { f.remove() }
+        let target = try f.store("target")
+        let receiver = ClipboardExchange(local: f.second, peer: f.first, history: target, receiveAllowed: true)
+        let digest = Data(repeating: 0x33, count: 32)
+
+        // 5K high-detail PNG (50,425,259 B) and 8K worst-case (160 MiB) offers must be accepted and routed via Bulk.
+        for byteCount in [50_425_259, MaterializedClipboard.maximumBytes] {
+            let rep = try ClipboardRepresentation(type: "public.png", blobID: UUID(), byteCount: byteCount, sha256: digest)
+            let offer = try ClipboardOffer(entryID: UUID(), source: f.first, representations: [rep], retentionMilliseconds: 600_000)
+            let effects = try await receiver.receive(.offer(offer))
+            let accepted = effects.contains {
+                if case let .send(.receipt(id, .accepted)) = $0 { id == offer.entryID } else { false }
+            }
+            #expect(accepted)
+            let item = try #require(await receiver.items().first { $0.offerID == offer.entryID })
+            #expect(item.requiresBulk)
+            #expect(item.byteCount == byteCount)
+        }
+
+        // Above 160 MiB must be cleanly rejected with .unavailable without invalidating the session.
+        let oversizedRep = try ClipboardRepresentation(
+            type: "public.png", blobID: UUID(), byteCount: MaterializedClipboard.maximumBytes + 1, sha256: digest
+        )
+        let oversizedOffer = try ClipboardOffer(
+            entryID: UUID(), source: f.first, representations: [oversizedRep], retentionMilliseconds: 600_000
+        )
+        let rejectEffects = try await receiver.receive(.offer(oversizedOffer))
+        let unavailable = rejectEffects.contains {
+            if case let .send(.receipt(id, .unavailable)) = $0 { id == oversizedOffer.entryID } else { false }
+        }
+        #expect(unavailable)
+
+        // Verify a real 50,425,259 B (48.1 MiB) MaterializedClipboard persists and materializes locally.
+        let highDetail5K = Data(repeating: 0x5A, count: 50_425_259)
+        let snapshot = try MaterializedClipboard(source: f.first, bytes: ["public.png": highDetail5K])
+        let storedID = try await target.storeMaterialized(snapshot)
+        let reloaded = try await target.materialize(storedID)
+        #expect(reloaded.bytes["public.png"]?.count == 50_425_259)
+
+        await receiver.close(); try await target.close()
+    }
 }

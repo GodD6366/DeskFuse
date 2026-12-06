@@ -217,6 +217,8 @@ struct StoredConfig {
 
 class Engine {
   public:
+    static constexpr std::uint32_t clipboardOpenMaxAttempts = 15;  // 15 * 200ms poll ~= 3.0s
+
     Engine(Platform& platform, std::string dataDirectory);
     ~Engine();
     void start();
@@ -227,6 +229,8 @@ class Engine {
     std::string historyJson() const;
     std::string historyItemText(const std::string& itemId) const;
     std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
+    // Deterministic single-step clipboard poll entry point for unit tests.
+    void stepClipboardPollForTest(std::uint64_t now);
 
   private:
     struct Link;
@@ -397,6 +401,9 @@ class Engine {
     void sendControllerMotion();
     void sendControllerEnter();
     void clipboardTick(std::uint64_t now);
+    void resetClipboardRetry();
+    std::optional<std::string> recordLocalHistoryWithDiagnostics(
+        const std::map<std::string, Bytes>& formats);
     ClipboardFingerprint fingerprintClipboard(const std::map<std::string, Bytes>& formats);
     bool anyClipboardPeerReady() const;
     void sendLocalClipboard(bool force = false);
@@ -564,6 +571,8 @@ class Engine {
     std::uint64_t clipboardSerialSeen_ = 0;
     std::uint64_t clipboardAppliedSerial_ = 0;
     std::uint64_t clipboardSuppressedUntil_ = 0;
+    std::optional<std::uint64_t> clipboardRetrySerial_;
+    std::uint32_t clipboardRetryAttempts_ = 0;
     Bytes lastOfferedHash_;
     Bytes lastAppliedHash_;
     ClipboardEchoGuard echoGuard_;

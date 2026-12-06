@@ -17,6 +17,23 @@ struct ClipboardSnapshot {
     bool isOwnPublication = false;
 };
 
+enum class ClipboardReadStatus {
+    ok,          // Opened clipboard and read at least one supported format
+    openFailed,  // Clipboard is currently locked/busy; caller may retry later
+    empty,       // Opened clipboard cleanly, but no supported non-empty format was present
+};
+
+struct ClipboardReadResult {
+    ClipboardReadStatus status = ClipboardReadStatus::empty;
+    ClipboardSnapshot snapshot;
+    std::string captureSummary;  // Format(s) and byte count(s) actually captured, for diagnostics
+    std::string diagnostic;      // Failure, limit, or fallback details for diagnostics
+
+    bool hasSnapshot() const {
+        return status == ClipboardReadStatus::ok && !snapshot.formats.empty();
+    }
+};
+
 struct InjectionEvent {
     enum class Kind {
         anchor,
@@ -66,7 +83,7 @@ class Platform {
     virtual double displayScale() { return 1.0; }
     virtual Bytes localWallpaperJpeg() { return {}; }
     virtual std::uint64_t clipboardSerial() = 0;
-    virtual std::optional<ClipboardSnapshot> readClipboard() = 0;
+    virtual ClipboardReadResult readClipboard() = 0;
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;
     virtual Bytes imagePixelHash(const Bytes& imageBytes) {
         (void)imageBytes;

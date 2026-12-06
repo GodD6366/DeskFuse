@@ -47,17 +47,30 @@ class DevPlatform final : public Platform {
         return serial_;
     }
 
-    std::optional<ClipboardSnapshot> readClipboard() override {
+    ClipboardReadResult readClipboard() override {
+        ClipboardReadResult result;
         std::error_code ec;
-        if (!std::filesystem::exists(clipboardPath_, ec)) return std::nullopt;
+        if (!std::filesystem::exists(clipboardPath_, ec)) {
+            result.status = ClipboardReadStatus::empty;
+            return result;
+        }
         std::ifstream in(clipboardPath_, std::ios::binary);
-        if (!in) return std::nullopt;
+        if (!in) {
+            result.status = ClipboardReadStatus::openFailed;
+            result.diagnostic = "dev clipboard file unavailable";
+            return result;
+        }
         std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        ClipboardSnapshot snapshot;
-        snapshot.serial = serial_;
-        snapshot.formats["public.utf8-plain-text"] =
-            Bytes(text.begin(), text.end());
-        return snapshot;
+        if (text.empty()) {
+            result.status = ClipboardReadStatus::empty;
+            return result;
+        }
+        result.status = ClipboardReadStatus::ok;
+        result.snapshot.serial = serial_;
+        result.snapshot.formats["public.utf8-plain-text"] = Bytes(text.begin(), text.end());
+        result.captureSummary =
+            "格式=public.utf8-plain-text (" + std::to_string(text.size()) + " bytes)";
+        return result;
     }
 
     bool writeClipboard(const std::map<std::string, Bytes>& formats) override {

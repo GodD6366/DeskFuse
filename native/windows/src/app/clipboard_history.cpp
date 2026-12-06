@@ -14,7 +14,7 @@ namespace dfw {
 namespace {
 
 constexpr std::size_t kMaxUnprotectedItems = 500;
-constexpr std::size_t kMaxBlobBytes = 16 * 1024 * 1024;  // 16 MiB cap per local history blob
+constexpr std::size_t kMaxBlobBytes = kClipboardHistoryMaxBlobBytes;
 
 std::uint64_t fallbackEpochMs() {
     return static_cast<std::uint64_t>(

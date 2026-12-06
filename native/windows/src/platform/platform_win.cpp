@@ -19,10 +19,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "app/clipboard_format.hpp"
@@ -104,12 +107,18 @@ ComPtr<IWICImagingFactory> wicFactory() {
     return factory;
 }
 
-Bytes encodePngFromBgra(IWICImagingFactory* factory, const Bytes& bgra, UINT width, UINT height) {
-    if (!factory || width == 0 || height == 0 || width > 32768 || height > 32768) return {};
+Bytes encodePngFromBgra(IWICImagingFactory* factory, std::span<const std::uint8_t> bgra,
+                        UINT width, UINT height) {
+    if (!factory || width == 0 || height == 0 || width > kClipboardMaxImageDimension ||
+        height > kClipboardMaxImageDimension ||
+        static_cast<std::uint64_t>(width) * height > kClipboardMaxImagePixels)
+        return {};
+    const std::uint64_t expectedBytes = static_cast<std::uint64_t>(width) * height * 4ULL;
+    if (bgra.size() < expectedBytes || expectedBytes > std::numeric_limits<UINT>::max()) return {};
     ComPtr<IWICBitmap> bitmap;
     const UINT stride = width * 4;
     if (FAILED(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGRA,
-                                               stride, static_cast<UINT>(bgra.size()),
+                                               stride, static_cast<UINT>(expectedBytes),
                                                const_cast<BYTE*>(bgra.data()), bitmap.put())))
         return {};
     ComPtr<IStream> stream;
@@ -234,40 +243,15 @@ Bytes encodeWallpaperJpeg(const std::wstring& path) {
     return {};
 }
 
-Bytes dibToPng(const std::uint8_t* data, std::size_t size) {
-    if (!data || size < sizeof(BITMAPINFOHEADER)) return {};
-    const auto* info = reinterpret_cast<const BITMAPINFOHEADER*>(data);
-    if (info->biSize < sizeof(BITMAPINFOHEADER) || info->biWidth <= 0 ||
-        info->biHeight == 0 || info->biWidth > 32768 ||
-        std::abs(info->biHeight) > 32768)
-        return {};
-    const UINT width = static_cast<UINT>(info->biWidth);
-    const UINT height = static_cast<UINT>(std::abs(info->biHeight));
-    const bool topDown = info->biHeight < 0;
-    const UINT bpp = info->biPlanes == 1 ? info->biBitCount : 0;
-    if ((bpp != 24 && bpp != 32) || info->biCompression != BI_RGB) return {};
-    const std::size_t stride = ((static_cast<std::size_t>(width) * bpp + 31) / 32) * 4;
-    const std::size_t header = std::max<std::size_t>(info->biSize, sizeof(BITMAPINFOHEADER));
-    if (size < header + stride * height) return {};
-    Bytes bgra(static_cast<std::size_t>(width) * height * 4);
-    for (UINT y = 0; y < height; ++y) {
-        const UINT sourceRow = topDown ? y : height - 1 - y;
-        const auto* source = data + header + sourceRow * stride;
-        auto* target = bgra.data() + static_cast<std::size_t>(y) * width * 4;
-        for (UINT x = 0; x < width; ++x) {
-            const std::uint8_t b = source[x * (bpp / 8) + 0];
-            const std::uint8_t g = source[x * (bpp / 8) + 1];
-            const std::uint8_t r = source[x * (bpp / 8) + 2];
-            const std::uint8_t a = bpp == 32 ? source[x * 4 + 3] : 255;
-            target[x * 4 + 0] = b;
-            target[x * 4 + 1] = g;
-            target[x * 4 + 2] = r;
-            target[x * 4 + 3] = a == 0 ? 255 : a;
-        }
-    }
-    auto factory = wicFactory();
-    if (!factory) return {};
-    return encodePngFromBgra(factory.get(), bgra, width, height);
+Bytes dibToPng(std::span<const std::uint8_t> dib, std::string* error = nullptr) {
+    return convertDibToPng(
+        dib, error,
+        [](std::span<const std::uint8_t> bgra, std::uint32_t width, std::uint32_t height) {
+            auto factory = wicFactory();
+            if (!factory) return Bytes{};
+            return encodePngFromBgra(factory.get(), bgra, static_cast<UINT>(width),
+                                     static_cast<UINT>(height));
+        });
 }
 
 Bytes decodeImageToBgra(const Bytes& imageBytes, UINT& width, UINT& height) {
@@ -290,9 +274,9 @@ Bytes decodeImageToBgra(const Bytes& imageBytes, UINT& width, UINT& height) {
     ComPtr<IWICBitmapFrameDecode> frame;
     if (FAILED(decoder->GetFrame(0, frame.put()))) return {};
     if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0 ||
-        width > 32768 || height > 32768)
+        width > kClipboardMaxImageDimension || height > kClipboardMaxImageDimension)
         return {};
-    if (static_cast<std::uint64_t>(width) * height > 32ull * 1024ull * 1024ull) return {};
+    if (static_cast<std::uint64_t>(width) * height > kClipboardMaxImagePixels) return {};
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(converter.put()))) return {};
     if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA,
@@ -564,31 +548,82 @@ class Win32Platform final : public Platform {
 
     std::uint64_t clipboardSerial() override { return GetClipboardSequenceNumber(); }
 
-    std::optional<ClipboardSnapshot> readClipboard() override {
-        if (!openClipboard()) return std::nullopt;
-        ClipboardSnapshot snapshot;
+    ClipboardReadResult readClipboard() override {
+        ClipboardReadResult result;
+        DWORD openError = 0;
+        if (!openClipboard(&openError)) {
+            result.status = ClipboardReadStatus::openFailed;
+            result.diagnostic = "OpenClipboard 失败 (err=" + std::to_string(openError) + ")";
+            return result;
+        }
+        struct ClipboardLockGuard {
+            bool locked = true;
+            void release() {
+                if (locked) {
+                    CloseClipboard();
+                    locked = false;
+                }
+            }
+            ~ClipboardLockGuard() { release(); }
+        } clipGuard;
+
+        ClipboardSnapshot& snapshot = result.snapshot;
         snapshot.serial = clipboardSerial();
         snapshot.isOwnPublication =
             deskfuseOriginFormat_ != 0 && IsClipboardFormatAvailable(deskfuseOriginFormat_) != FALSE;
-        auto readHandle = [&](UINT format, SIZE_T limit = 8 * 1024 * 1024) -> Bytes {
+
+        std::vector<std::string> diagnostics;
+        struct HandleRead {
+            Bytes bytes;
+            SIZE_T rawSize = 0;
+            bool oversized = false;
+            bool getDataFailed = false;
+            bool lockFailed = false;
+        };
+        auto readHandle = [&](UINT format, SIZE_T limit) -> HandleRead {
+            HandleRead out;
             HANDLE handle = GetClipboardData(format);
-            if (!handle) return {};
-            const SIZE_T size = GlobalSize(handle);
-            if (size == 0 || size > limit) return {};
+            if (!handle) {
+                out.getDataFailed = true;
+                return out;
+            }
+            out.rawSize = GlobalSize(handle);
+            if (out.rawSize == 0) return out;
+            if (out.rawSize > limit) {
+                out.oversized = true;
+                return out;
+            }
             auto* data = static_cast<const std::uint8_t*>(GlobalLock(handle));
-            if (!data) return {};
-            Bytes out(data, data + size);
+            if (!data) {
+                out.lockFailed = true;
+                return out;
+            }
+            out.bytes.assign(data, data + out.rawSize);
             GlobalUnlock(handle);
             return out;
         };
         auto readText = [&](UINT format) -> std::string {
             if (!IsClipboardFormatAvailable(format)) return {};
             HANDLE handle = GetClipboardData(format);
-            if (!handle) return {};
+            if (!handle) {
+                diagnostics.push_back("CF_UNICODETEXT 读取失败 (GetClipboardData 返回空)");
+                return {};
+            }
             const SIZE_T byteSize = GlobalSize(handle);
-            if (byteSize == 0 || byteSize > 2 * 1024 * 1024) return {};
+            if (byteSize == 0) return {};
+            constexpr SIZE_T kMaxUnicodeTextBytes = 2 * 1024 * 1024;
+            if (byteSize > kMaxUnicodeTextBytes) {
+                diagnostics.push_back("CF_UNICODETEXT 超过读取上限 (" + std::to_string(byteSize) +
+                                      " bytes / " + formatByteSizeMiB(byteSize) + " > " +
+                                      formatByteSizeMiB(kMaxUnicodeTextBytes) + ")");
+                return {};
+            }
             auto* data = static_cast<const wchar_t*>(GlobalLock(handle));
-            if (!data) return {};
+            if (!data) {
+                diagnostics.push_back("CF_UNICODETEXT 读取失败 (GlobalLock 失败, " +
+                                      std::to_string(byteSize) + " bytes)");
+                return {};
+            }
             const SIZE_T size = byteSize / sizeof(wchar_t);
             std::size_t length = 0;
             while (length < size && data[length] != L'\0') ++length;
@@ -596,38 +631,192 @@ class Win32Platform final : public Platform {
             GlobalUnlock(handle);
             return wideToUtf8(text);
         };
+
         const std::string text = readText(CF_UNICODETEXT);
-        if (!text.empty()) snapshot.formats["public.utf8-plain-text"] =
-            Bytes(text.begin(), text.end());
+        if (!text.empty()) {
+            snapshot.formats["public.utf8-plain-text"] = Bytes(text.begin(), text.end());
+        }
+        Bytes rawRtf;
         if (rtfFormat_ && IsClipboardFormatAvailable(rtfFormat_)) {
-            auto raw = trimTrailingNuls(readHandle(rtfFormat_));
-            if (!raw.empty()) snapshot.formats["public.rtf"] = std::move(raw);
+            auto rtf = readHandle(rtfFormat_, kClipboardMaxMarkupFormatBytes);
+            if (rtf.oversized) {
+                diagnostics.push_back("RTF 超过读取上限 (" + std::to_string(rtf.rawSize) +
+                                      " bytes / " + formatByteSizeMiB(rtf.rawSize) + " > " +
+                                      formatByteSizeMiB(kClipboardMaxMarkupFormatBytes) + ")");
+            } else if (rtf.getDataFailed || rtf.lockFailed) {
+                diagnostics.push_back(std::string("RTF 读取失败 (") +
+                                      (rtf.getDataFailed ? "GetClipboardData 返回空)" : "GlobalLock 失败)"));
+            } else {
+                rawRtf = std::move(rtf.bytes);
+            }
         }
+        Bytes rawHtml;
         if (htmlFormat_ && IsClipboardFormatAvailable(htmlFormat_)) {
-            auto raw = readHandle(htmlFormat_);
-            if (!raw.empty()) {
-                std::string html = stripCfHtmlHeader(std::string_view(
-                    reinterpret_cast<const char*>(raw.data()), raw.size()));
-                if (!html.empty())
-                    snapshot.formats["public.html"] = Bytes(html.begin(), html.end());
+            auto html = readHandle(htmlFormat_, kClipboardMaxMarkupFormatBytes);
+            if (html.oversized) {
+                diagnostics.push_back("HTML 超过读取上限 (" + std::to_string(html.rawSize) +
+                                      " bytes / " + formatByteSizeMiB(html.rawSize) + " > " +
+                                      formatByteSizeMiB(kClipboardMaxMarkupFormatBytes) + ")");
+            } else if (html.getDataFailed || html.lockFailed) {
+                diagnostics.push_back(std::string("HTML 读取失败 (") +
+                                      (html.getDataFailed ? "GetClipboardData 返回空)" : "GlobalLock 失败)"));
+            } else {
+                rawHtml = std::move(html.bytes);
             }
         }
+        std::string imageCaptureSummary;
         if (pngFormat_ && IsClipboardFormatAvailable(pngFormat_)) {
-            auto png = readHandle(pngFormat_);
-            if (!png.empty()) snapshot.formats["public.png"] = std::move(png);
-        }
-        if (!snapshot.formats.contains("public.png") &&
-            (IsClipboardFormatAvailable(CF_DIBV5) || IsClipboardFormatAvailable(CF_DIB))) {
-            const UINT format = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
-            auto dib = readHandle(format, 16 * 1024 * 1024);
-            if (!dib.empty()) {
-                auto png = dibToPng(dib.data(), dib.size());
-                if (!png.empty()) snapshot.formats["public.png"] = std::move(png);
+            HANDLE handle = GetClipboardData(pngFormat_);
+            if (!handle) {
+                diagnostics.push_back("PNG 读取失败 (GetClipboardData 返回空)");
+            } else {
+                const SIZE_T rawSize = GlobalSize(handle);
+                if (rawSize == 0) {
+                    diagnostics.push_back("PNG 数据为空 (0 bytes)");
+                } else if (rawSize > kClipboardMaxRawPngBytes) {
+                    diagnostics.push_back("PNG 超过读取上限 (" + std::to_string(rawSize) +
+                                          " bytes / " + formatByteSizeMiB(rawSize) + " > " +
+                                          formatByteSizeMiB(kClipboardMaxRawPngBytes) + ")");
+                } else {
+                    auto* data = static_cast<const std::uint8_t*>(GlobalLock(handle));
+                    if (!data) {
+                        diagnostics.push_back("PNG 读取失败 (GlobalLock 失败, " +
+                                              std::to_string(rawSize) + " bytes)");
+                    } else {
+                        std::string pngErr;
+                        const std::size_t probeLen = std::min<std::size_t>(rawSize, 33u);
+                        if (!isValidPngHeader(std::span<const std::uint8_t>(data, probeLen),
+                                              rawSize, nullptr, nullptr, &pngErr)) {
+                            GlobalUnlock(handle);
+                            diagnostics.push_back("PNG 校验失败 (" + std::to_string(rawSize) +
+                                                  " bytes / " + formatByteSizeMiB(rawSize) +
+                                                  "): " + pngErr);
+                        } else {
+                            snapshot.formats["public.png"].assign(data, data + rawSize);
+                            GlobalUnlock(handle);
+                            imageCaptureSummary = "PNG (" + std::to_string(rawSize) + " bytes / " +
+                                                  formatByteSizeMiB(rawSize) + ")";
+                        }
+                    }
+                }
             }
         }
-        CloseClipboard();
-        if (snapshot.formats.empty()) return std::nullopt;
-        return snapshot;
+
+        Bytes rawDib;
+        std::string rawDibFormatName;
+        if (!snapshot.formats.contains("public.png")) {
+            const std::pair<UINT, const char*> dibCandidates[] = {
+                {CF_DIBV5, "CF_DIBV5"},
+                {CF_DIB, "CF_DIB"},
+            };
+            for (const auto& [fmt, fmtName] : dibCandidates) {
+                if (!IsClipboardFormatAvailable(fmt)) continue;
+                HANDLE handle = GetClipboardData(fmt);
+                if (!handle) {
+                    diagnostics.push_back(std::string(fmtName) +
+                                          " 读取失败 (GetClipboardData 返回空)");
+                    continue;
+                }
+                const SIZE_T rawSize = GlobalSize(handle);
+                if (rawSize == 0) {
+                    diagnostics.push_back(std::string(fmtName) + " 数据为空 (0 bytes)");
+                    continue;
+                }
+                if (rawSize > kClipboardMaxRawDibBytes) {
+                    diagnostics.push_back(std::string(fmtName) + " 超过读取上限 (" +
+                                          std::to_string(rawSize) + " bytes / " +
+                                          formatByteSizeMiB(rawSize) + " > " +
+                                          formatByteSizeMiB(kClipboardMaxRawDibBytes) + ")");
+                    continue;
+                }
+                auto* data = static_cast<const std::uint8_t*>(GlobalLock(handle));
+                if (!data) {
+                    diagnostics.push_back(std::string(fmtName) + " 读取失败 (GlobalLock 失败, " +
+                                          std::to_string(rawSize) + " bytes)");
+                    continue;
+                }
+                std::string headerErr;
+                const std::size_t probeLen = std::min<std::size_t>(rawSize, 128u);
+                if (!isSupportedDibHeader(std::span<const std::uint8_t>(data, probeLen), rawSize,
+                                          &headerErr)) {
+                    GlobalUnlock(handle);
+                    diagnostics.push_back(std::string(fmtName) + " 解码不支持 (" +
+                                          std::to_string(rawSize) + " bytes / " +
+                                          formatByteSizeMiB(rawSize) + "): " + headerErr);
+                    continue;
+                }
+                rawDib.assign(data, data + rawSize);
+                GlobalUnlock(handle);
+                rawDibFormatName = fmtName;
+                break;
+            }
+        }
+
+        // Release the OS clipboard lock before CPU-heavy HTML stripping or DIB->PNG encoding
+        // so large 4K/8K screenshots never stall other apps' clipboard operations.
+        clipGuard.release();
+
+        if (!rawRtf.empty()) {
+            auto cleaned = trimTrailingNuls(rawRtf);
+            if (!cleaned.empty()) snapshot.formats["public.rtf"] = std::move(cleaned);
+        }
+        if (!rawHtml.empty()) {
+            std::string html = stripCfHtmlHeader(std::string_view(
+                reinterpret_cast<const char*>(rawHtml.data()), rawHtml.size()));
+            if (!html.empty()) {
+                snapshot.formats["public.html"] = Bytes(html.begin(), html.end());
+            }
+        }
+        if (!rawDib.empty()) {
+            std::string dibErr;
+            auto png = dibToPng(rawDib, &dibErr);
+            if (!png.empty()) {
+                const std::size_t pngBytes = png.size();
+                snapshot.formats["public.png"] = std::move(png);
+                imageCaptureSummary = rawDibFormatName + "->PNG (原始 " +
+                                      std::to_string(rawDib.size()) + " bytes / " +
+                                      formatByteSizeMiB(rawDib.size()) + " -> PNG " +
+                                      std::to_string(pngBytes) + " bytes / " +
+                                      formatByteSizeMiB(pngBytes) + ")";
+                if (!diagnostics.empty()) {
+                    diagnostics.push_back("已回退使用 " + rawDibFormatName + " 转 PNG 成功");
+                }
+            } else {
+                diagnostics.push_back(rawDibFormatName + " 转 PNG 失败 (" +
+                                      std::to_string(rawDib.size()) + " bytes / " +
+                                      formatByteSizeMiB(rawDib.size()) +
+                                      (dibErr.empty() ? ")" : "): " + dibErr));
+            }
+        }
+
+        if (!snapshot.formats.empty()) {
+            std::vector<std::string> parts;
+            if (!imageCaptureSummary.empty()) {
+                parts.push_back(imageCaptureSummary);
+            }
+            for (const auto& [type, bytes] : snapshot.formats) {
+                if (type == "public.png" && !imageCaptureSummary.empty()) continue;
+                parts.push_back(type + " (" + std::to_string(bytes.size()) + " bytes)");
+            }
+            std::string summary = "格式=";
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                if (i > 0) summary += ", ";
+                summary += parts[i];
+            }
+            result.captureSummary = std::move(summary);
+        }
+
+        if (!diagnostics.empty()) {
+            std::string joined;
+            for (std::size_t i = 0; i < diagnostics.size(); ++i) {
+                if (i > 0) joined += "; ";
+                joined += diagnostics[i];
+            }
+            result.diagnostic = std::move(joined);
+        }
+        result.status =
+            snapshot.formats.empty() ? ClipboardReadStatus::empty : ClipboardReadStatus::ok;
+        return result;
     }
 
     bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
@@ -979,11 +1168,14 @@ class Win32Platform final : public Platform {
     }
 
   private:
-    bool openClipboard() {
+    bool openClipboard(DWORD* outError = nullptr) {
+        DWORD lastError = 0;
         for (int attempt = 0; attempt < 8; ++attempt) {
             if (OpenClipboard(nullptr)) return true;
-            Sleep(8);
+            lastError = GetLastError();
+            if (attempt + 1 < 8) Sleep(8);
         }
+        if (outError) *outError = lastError;
         return false;
     }
 

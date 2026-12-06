@@ -7,11 +7,15 @@
 #include <string>
 #include <vector>
 
+#include "app/clipboard_format.hpp"
 #include "common/bytes.hpp"
 #include "common/json.hpp"
 #include "protocol/clipboard_collections.hpp"
 
 namespace dfw {
+
+inline constexpr std::size_t kClipboardHistoryMaxBlobBytes =
+    kClipboardMaxImageBytes;  // 160 MiB cap per local history blob (aligned with macOS)
 
 struct ClipboardList {
     std::string id;
