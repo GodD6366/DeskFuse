@@ -1397,26 +1397,31 @@ public final class NativeControlPeer {
                 inputPendingBytes -= first.count; motionPending.removeFirst()
             }
         }
-        if let first = pending.first, first.offset > 0 {
-            let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
-            do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
-            catch TCPMuxError.backpressure { return }
-            if end == first.bytes.count { pendingBytes -= first.bytes.count; pending.removeFirst() }
-            else { pending[0].offset = end; return }
+        if !pending.isEmpty, pending[0].offset > 0 {
+            while !pending.isEmpty, pending[0].offset > 0 {
+                let first = pending[0]
+                let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
+                do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
+                catch TCPMuxError.backpressure { return }
+                if end == first.bytes.count { pendingBytes -= first.bytes.count; pending.removeFirst() }
+                else { pending[0].offset = end }
+            }
         }
-        while let first = priorityPending.first {
+        while !priorityPending.isEmpty {
+            let first = priorityPending[0]
             let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
             do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
             catch TCPMuxError.backpressure { return }
             if end == first.bytes.count { priorityPendingBytes -= first.bytes.count; priorityPending.removeFirst() }
-            else { priorityPending[0].offset = end; return }
+            else { priorityPending[0].offset = end }
         }
-        while let first = pending.first {
+        while !pending.isEmpty {
+            let first = pending[0]
             let end = min(first.offset + TCPFrame.maximumPayload, first.bytes.count)
             do { try socket.enqueue(first.bytes.subdata(in: first.offset..<end), on: controlID) }
             catch TCPMuxError.backpressure { return }
             if end == first.bytes.count { pendingBytes -= first.bytes.count; pending.removeFirst() }
-            else { pending[0].offset = end; return }
+            else { pending[0].offset = end }
         }
     }
 }

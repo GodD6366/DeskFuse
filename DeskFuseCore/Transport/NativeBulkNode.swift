@@ -318,9 +318,23 @@ public final class NativeBulkNode {
         }
         nw_connection_start(connection)
     }
+    private func feedDecodedBytes(_ bytes: Data) throws {
+        var offset = bytes.startIndex
+        while offset < bytes.endIndex {
+            let end = min(bytes.endIndex, offset + 64 * 1024)
+            let slice = bytes[offset..<end]
+            let bodies = try decoder.append(slice, now: Self.now)
+            for body in bodies {
+                guard !isStopped else { return }
+                try receive(BulkMessage.decode(body))
+            }
+            offset = end
+        }
+    }
+
     private func readQUIC(_ connection: nw_connection_t) {
         guard !isStopped else { return }
-        nw_connection_receive(connection, 1, 32 * 1024) { @Sendable [weak self] data, context, complete, error in
+        nw_connection_receive(connection, 1, 256 * 1024) { @Sendable [weak self] data, context, complete, error in
             let bytes = data.map { Data($0 as DispatchData) }
             let failure = error.map { String(describing: $0) }
             let final = context.map { nw_content_context_get_is_final($0) } ?? false
@@ -329,8 +343,7 @@ public final class NativeBulkNode {
                 do {
                     if let failure { self.close(reason: "quic-read:\(failure)"); return }
                     if let bytes, !bytes.isEmpty {
-                        let bodies = try self.decoder.append(bytes, now: Self.now)
-                        for body in bodies { guard !self.isStopped else { return }; try self.receive(BulkMessage.decode(body)) }
+                        try self.feedDecodedBytes(bytes)
                     }
                     if complete && final { throw BulkProtocolError.closed }
                     self.readQUIC(connection)
@@ -361,14 +374,13 @@ public final class NativeBulkNode {
     }
     private func read(_ socket: NWConnection) {
         guard !isStopped else { return }
-        socket.receive(minimumIncompleteLength: 1, maximumLength: 32 * 1024) { [weak self, weak socket] data, context, complete, error in
+        socket.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self, weak socket] data, context, complete, error in
             Task { @MainActor in
                 guard let self, !self.isStopped, let socket, self.socket === socket else { return }
                 do {
                     if let error { throw error }
                     if let data {
-                        let bodies = try self.decoder.append(data, now: Self.now)
-                        for body in bodies { guard !self.isStopped else { return }; try self.receive(BulkMessage.decode(body)) }
+                        try self.feedDecodedBytes(data)
                     }
                     if complete, context?.isFinal == true { throw BulkProtocolError.closed }
                     self.read(socket)
@@ -380,7 +392,7 @@ public final class NativeBulkNode {
         guard main.isActive, main.snapshot.binding == binding else { throw BulkProtocolError.bindingMismatch }
         if Self.now - receivePeriod >= 1_000 { receivePeriod = Self.now; receivedCount = 0 }
         receivedCount += 1
-        guard receivedCount <= 4_096 else { throw BulkProtocolError.tooLarge }
+        guard receivedCount <= 65_536 else { throw BulkProtocolError.tooLarge }
         switch message {
         case let .hello(binding, ticket):
             guard accepting, !helloSeen, phase == .binding, binding == self.binding, ticket == self.ticket else { throw BulkProtocolError.bindingMismatch }
@@ -412,7 +424,7 @@ public final class NativeBulkNode {
     private func enqueue(_ message: BulkMessage, completion: CheckedContinuation<Void, any Error>? = nil) throws {
         guard !isStopped, socket != nil || quicSocket != nil else { throw BulkProtocolError.closed }
         let bytes = try message.framed()
-        guard pending.count < 4, pendingBytes + bytes.count <= 128 * 1024 else { throw BulkProtocolError.backpressure }
+        guard pending.count < 64, pendingBytes + bytes.count <= 2 * 1024 * 1024 else { throw BulkProtocolError.backpressure }
         let payload: Bool
         if case .payload = message { payload = true } else { payload = false }
         pending.append((bytes, payload, completion)); pendingBytes += bytes.count; peakQueuedBytes = max(peakQueuedBytes, pendingBytes)

@@ -11,6 +11,7 @@ public actor TransferSourceStore {
     private let root: TransferDirectory
     private let quotaBytes: UInt64
     private var manifests: [UUID: TransferManifest]
+    private var verifiedSignatures: [UUID: [Int: TransferFileSignature]] = [:]
     private var clipboardOrder: [UUID] = []
     private var readers: [UUID: SourceReader] = [:]
     private var closed = false
@@ -76,14 +77,24 @@ public actor TransferSourceStore {
                 try copy(descriptor: fd, relative: name, job: job, entries: &entries, payloads: &payloads, total: &total, remainingQuota: quotaBytes - used)
             }
             let manifest = try TransferManifest(transferID: id, entries: entries)
+            var preparedSignatures: [Int: TransferFileSignature] = [:]
             for (index, entry) in manifest.entries.enumerated() where entry.kind == .file {
                 guard let name = payloads[entry.path] else { throw TransferError.invalidManifest }
                 try job.move(name, to: job, name: "\(index).bin")
+                if let fh = try? job.openFile("\(index).bin") {
+                    if let sig = try? TransferFileSignature(fh.fileDescriptor) {
+                        preparedSignatures[index] = sig
+                    }
+                    try? fh.close()
+                }
             }
             try job.write("manifest.json", data: manifest.encoded()); try job.synchronize()
             try root.move(staging, to: root, name: id.uuidString); renamed = true
             try root.synchronize()
             manifests[id] = manifest
+            if !preparedSignatures.isEmpty {
+                verifiedSignatures[id] = preparedSignatures
+            }
             return manifest
         } catch {
             // If directory sync failed after rename, leave a diagnostic/recoverable
@@ -107,15 +118,18 @@ public actor TransferSourceStore {
         do {
             let signature = try TransferFileSignature(handle.fileDescriptor)
             guard signature.size == metadata.byteCount else { throw TransferError.sourceChanged }
-            var hasher = SHA256(), size: UInt64 = 0
-            while let bytes = try handle.read(upToCount: 64 * 1024), !bytes.isEmpty {
-                try Task.checkCancellation()
-                guard UInt64(bytes.count) <= metadata.byteCount - size else { throw TransferError.sourceChanged }
-                hasher.update(data: bytes); size += UInt64(bytes.count)
+            if verifiedSignatures[transferID]?[fileIndex] != signature {
+                var hasher = SHA256(), size: UInt64 = 0
+                while let bytes = try handle.read(upToCount: 256 * 1024), !bytes.isEmpty {
+                    try Task.checkCancellation()
+                    guard UInt64(bytes.count) <= metadata.byteCount - size else { throw TransferError.sourceChanged }
+                    hasher.update(data: bytes); size += UInt64(bytes.count)
+                }
+                guard size == metadata.byteCount, Data(hasher.finalize()) == metadata.sha256,
+                      try TransferFileSignature(handle.fileDescriptor) == signature else { throw TransferError.sourceChanged }
+                try handle.seek(toOffset: 0)
+                verifiedSignatures[transferID, default: [:]][fileIndex] = signature
             }
-            guard size == metadata.byteCount, Data(hasher.finalize()) == metadata.sha256,
-                  try TransferFileSignature(handle.fileDescriptor) == signature else { throw TransferError.sourceChanged }
-            try handle.seek(toOffset: 0)
             let token = UUID()
             readers[token] = SourceReader(transferID: transferID, manifest: manifest, fileIndex: fileIndex, handle: handle, signature: signature)
             return token
@@ -128,10 +142,13 @@ public actor TransferSourceStore {
         guard let reader = readers[token] else { throw TransferError.missingFile }
         do {
             let count = try reader.manifest.chunkLength(fileIndex: reader.fileIndex, chunkIndex: chunkIndex)
-            guard try TransferFileSignature(reader.handle.fileDescriptor) == reader.signature else { throw TransferError.sourceChanged }
-            try reader.handle.seek(toOffset: chunkIndex * UInt64(TransferManifest.chunkBytes))
+            let targetOffset = chunkIndex * UInt64(TransferManifest.chunkBytes)
+            if reader.nextOffset != targetOffset {
+                try reader.handle.seek(toOffset: targetOffset)
+            }
             let data = try reader.handle.read(upToCount: count) ?? Data()
             guard data.count == count, try TransferFileSignature(reader.handle.fileDescriptor) == reader.signature else { throw TransferError.sourceChanged }
+            reader.nextOffset = targetOffset + UInt64(count)
             return data
         } catch { readers.removeValue(forKey: token)?.close(); throw error }
     }
@@ -141,7 +158,9 @@ public actor TransferSourceStore {
         guard manifests[transferID] != nil else { throw TransferError.missingTransfer }
         guard !readers.values.contains(where: { $0.transferID == transferID }) else { throw TransferError.inUse }
         try root.removeFlatDirectory(transferID.uuidString)
-        manifests.removeValue(forKey: transferID); try root.synchronize()
+        manifests.removeValue(forKey: transferID)
+        verifiedSignatures.removeValue(forKey: transferID)
+        try root.synchronize()
     }
     public func close() {
         guard !closed else { return }; closed = true
@@ -176,7 +195,7 @@ public actor TransferSourceStore {
             let input = FileHandle(fileDescriptor: inputFD, closeOnDealloc: true)
             defer { try? input.close(); try? output.close() }
             var received: UInt64 = 0, hasher = SHA256()
-            while let data = try input.read(upToCount: 64 * 1024), !data.isEmpty {
+            while let data = try input.read(upToCount: 256 * 1024), !data.isEmpty {
                 try Task.checkCancellation()
                 guard UInt64(data.count) <= size - received else { throw TransferError.sourceChanged }
                 try output.write(contentsOf: data); hasher.update(data: data); received += UInt64(data.count)
@@ -197,6 +216,7 @@ private final class SourceReader {
     let fileIndex: Int
     let handle: FileHandle
     let signature: TransferFileSignature
+    var nextOffset: UInt64 = 0
     init(transferID: UUID, manifest: TransferManifest, fileIndex: Int, handle: FileHandle, signature: TransferFileSignature) {
         self.transferID = transferID; self.manifest = manifest; self.fileIndex = fileIndex; self.handle = handle; self.signature = signature
     }

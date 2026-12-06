@@ -183,23 +183,28 @@ public final class NativeTCPPeer {
 
     private func read() {
         guard !isStopped else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 32 * 1024) { [weak self] data, context, complete, error in
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, context, complete, error in
             Task { @MainActor in
                 guard let self, !self.isStopped else { return }
                 do {
                     if let error { throw error }
                     if let data {
-                        let frames = try self.decoder.append(data)
-                        for frame in frames {
-                            guard !self.pairingOnly || frame.channel == .control else { throw TCPMuxError.invalidState }
-                            let events = try self.mux.receive(frame, now: Self.now)
-                            self.framesReceived += 1
-                            self.peakReceivedBytes = max(self.peakReceivedBytes, self.mux.receivedBytes)
-                            for event in events {
-                                if self.isStopped { return }
-                                try self.onEvent(event)
+                        var offset = data.startIndex
+                        while offset < data.endIndex {
+                            let end = min(data.endIndex, offset + 64 * 1024)
+                            let frames = try self.decoder.append(Data(data[offset..<end]))
+                            for frame in frames {
+                                guard !self.pairingOnly || frame.channel == .control else { throw TCPMuxError.invalidState }
+                                let events = try self.mux.receive(frame, now: Self.now)
+                                self.framesReceived += 1
+                                self.peakReceivedBytes = max(self.peakReceivedBytes, self.mux.receivedBytes)
+                                for event in events {
+                                    if self.isStopped { return }
+                                    try self.onEvent(event)
+                                }
+                                try self.drainMuxEvents()
                             }
-                            try self.drainMuxEvents()
+                            offset = end
                         }
                     }
                     if complete && context?.isFinal == true {
@@ -216,10 +221,18 @@ public final class NativeTCPPeer {
     private func pump() {
         guard isReady, !isStopped, !writing else { return }
         do {
-            guard let frame = try mux.nextFrame(now: Self.now) else { return }
+            let now = Self.now
+            guard let first = try mux.nextFrame(now: now) else { return }
+            var batch: [TCPFrame] = [first]
+            var encoded = first.encoded
+            while batch.count < 8, encoded.count < 256 * 1024, let next = try mux.nextFrame(now: now) {
+                batch.append(next)
+                encoded.append(next.encoded)
+            }
+            let writtenFrames = batch
             writing = true
-            framesSent += 1
-            connection.send(content: frame.encoded, contentContext: .defaultStream, isComplete: false,
+            framesSent += writtenFrames.count
+            connection.send(content: encoded, contentContext: .defaultStream, isComplete: false,
                             completion: .contentProcessed { [weak self] error in
                 Task { @MainActor in
                     guard let self, !self.isStopped else { return }
@@ -227,7 +240,9 @@ public final class NativeTCPPeer {
                     if let error { self.fail(error) }
                     else {
                         do {
-                            try self.onFrameWritten(frame)
+                            for frame in writtenFrames {
+                                try self.onFrameWritten(frame)
+                            }
                             try self.drainMuxEvents()
                             try self.onWriteProgress()
                             self.pump()

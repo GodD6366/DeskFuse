@@ -462,6 +462,8 @@ public actor NativeLanWebServer {
     private var pendingSubmissions: [String: PendingSubmission] = [:]
     private var taskResults: [String: UploadReceipt] = [:]
     private var commitTail: Task<HTTPResponse, Never>?
+    private var cachedAssignedIPv4: (addresses: [String], expiresAt: ContinuousClock.Instant)?
+    private var staticAssetCache: [String: (mtime: Date?, data: Data)] = [:]
 
     public init(
         backend: any NativeLanWebBackend,
@@ -479,7 +481,9 @@ public actor NativeLanWebServer {
         }
         guard listener == nil else { throw NativeLanWebServerError.failedToBind("服务正在启动") }
         let newAccess = try LanWebAccess()
-        let parameters = NWParameters.tcp
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         parameters.allowLocalEndpointReuse = true
         (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
         let nwPort: NWEndpoint.Port = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
@@ -743,8 +747,9 @@ public actor NativeLanWebServer {
         }
 
         guard activeConnections[id]?.closed == false, let access else { return nil }
+        let assignedIPv4 = currentAssignedIPv4Addresses()
         let host = try Self.validateSource(headers, method: method, port: port,
-                                           assignedIPv4: LanWebNetworkDiscovery.assignedIPv4Addresses().map(\.ipAddress))
+                                           assignedIPv4: assignedIPv4)
 
         let (path, queryItems) = Self.parseTarget(rawTarget)
         switch try access.authorize(method: method, path: path, token: queryItems["t"], cookie: headers["cookie"], host: host) {
@@ -839,6 +844,16 @@ public actor NativeLanWebServer {
         }
     }
 
+    private func currentAssignedIPv4Addresses() -> [String] {
+        let now = ContinuousClock.now
+        if let cached = cachedAssignedIPv4, now < cached.expiresAt {
+            return cached.addresses
+        }
+        let addresses = LanWebNetworkDiscovery.assignedIPv4Addresses().map(\.ipAddress)
+        cachedAssignedIPv4 = (addresses, now.advanced(by: .seconds(3)))
+        return addresses
+    }
+
     private func send(_ response: HTTPResponse, over connection: NWConnection, id: UUID) async throws {
         guard activeConnections[id]?.closed == false else { return }
         let timeout = deadline(for: id, after: Self.responseTimeout)
@@ -847,7 +862,9 @@ public actor NativeLanWebServer {
         for (key, value) in response.headers {
             headerLines.append("\(key): \(value)")
         }
-        headerLines.append("Cache-Control: no-store")
+        if !response.headers.contains(where: { $0.0.caseInsensitiveCompare("Cache-Control") == .orderedSame }) {
+            headerLines.append("Cache-Control: no-store")
+        }
         if !response.headers.contains(where: { $0.0 == "Referrer-Policy" }) {
             headerLines.append("Referrer-Policy: same-origin")
         }
@@ -855,9 +872,11 @@ public actor NativeLanWebServer {
         headerLines.append("Content-Security-Policy: frame-ancestors 'none'")
         headerLines.append("Content-Length: \(response.body.count)")
         headerLines.append("Connection: close")
-        let headers = Data((headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
-        try await sendBytes(headers, final: response.body.isEmpty, over: connection)
-        if !response.body.isEmpty { try await sendBytes(response.body, final: true, over: connection) }
+        let headerBytes = (headerLines.joined(separator: "\r\n") + "\r\n\r\n").utf8
+        var combined = Data(capacity: headerBytes.count + response.body.count)
+        combined.append(contentsOf: headerBytes)
+        if !response.body.isEmpty { combined.append(response.body) }
+        try await sendBytes(combined, final: true, over: connection)
     }
 
     private func sendBytes(_ data: Data, final: Bool, over connection: NWConnection) async throws {
@@ -962,16 +981,18 @@ public actor NativeLanWebServer {
         if segments.count == 2 && segments[1] == "image" {
             let size = max(160, min(2048, Int(request.queryItems["size"] ?? "") ?? 1600))
             do {
-                guard let png = try await backend.itemImage(id: itemID, size: size) else {
+                guard let imageBytes = try await backend.itemImage(id: itemID, size: size) else {
                     return .jsonError(status: 404, reason: "Not Found", message: "此记录没有可预览的图片")
                 }
+                let isJPEG = imageBytes.count >= 2 && imageBytes[imageBytes.startIndex] == 0xFF && imageBytes[imageBytes.startIndex + 1] == 0xD8
                 return HTTPResponse(
                     status: 200,
                     reason: "OK",
                     headers: [
-                        ("Content-Type", "image/png"),
+                        ("Content-Type", isJPEG ? "image/jpeg" : "image/png"),
+                        ("Cache-Control", "private, max-age=3600"),
                     ],
-                    body: png
+                    body: imageBytes
                 )
             } catch {
                 return .jsonError(status: 404, reason: "Not Found", message: error.localizedDescription)
@@ -1014,13 +1035,25 @@ public actor NativeLanWebServer {
             return .jsonError(status: 503, reason: "Service Unavailable", message: "网页资源不可用")
         }
         let url = dir.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: url) else {
-            return .jsonError(status: 404, reason: "Not Found", message: "缺少网页资源 \(fileName)")
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        let data: Data
+        if let cached = staticAssetCache[fileName], cached.mtime == mtime {
+            data = cached.data
+        } else {
+            guard let loaded = try? Data(contentsOf: url) else {
+                return .jsonError(status: 404, reason: "Not Found", message: "缺少网页资源 \(fileName)")
+            }
+            staticAssetCache[fileName] = (mtime, loaded)
+            data = loaded
+        }
+        var headers: [(String, String)] = [("Content-Type", contentType)]
+        if fileName != "index.html" {
+            headers.append(("Cache-Control", "private, max-age=300"))
         }
         return HTTPResponse(
             status: 200,
             reason: "OK",
-            headers: [("Content-Type", contentType)],
+            headers: headers,
             body: data
         )
     }

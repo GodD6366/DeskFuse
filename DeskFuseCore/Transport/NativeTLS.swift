@@ -119,11 +119,11 @@ public enum NativeTLS {
             purpose.alpn(for: .quic).withCString { nw_quic_add_tls_application_protocol(options, $0) }
             nw_quic_set_stream_is_unidirectional(options, false)
             nw_quic_set_idle_timeout(options, 10_000)
-            nw_quic_set_initial_max_data(options, 8 * 1024 * 1024)
+            nw_quic_set_initial_max_data(options, 16 * 1024 * 1024)
             nw_quic_set_initial_max_streams_bidirectional(options, 64)
-            nw_quic_set_initial_max_stream_data_bidirectional_local(options, 256 * 1024)
-            nw_quic_set_initial_max_stream_data_bidirectional_remote(options, 256 * 1024)
-            nw_quic_set_initial_max_stream_data_unidirectional(options, 256 * 1024)
+            nw_quic_set_initial_max_stream_data_bidirectional_local(options, 2 * 1024 * 1024)
+            nw_quic_set_initial_max_stream_data_bidirectional_remote(options, 2 * 1024 * 1024)
+            nw_quic_set_initial_max_stream_data_unidirectional(options, 2 * 1024 * 1024)
             if purpose == .main {
                 nw_quic_set_max_datagram_frame_size(options, 1100)
             }

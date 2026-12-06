@@ -34,8 +34,17 @@ public struct TCPFrame: Equatable, Sendable {
     }
 
     public var encoded: Data {
-        Data([channel.rawValue, operation.rawValue, 0, 0]) + streamID.littleEndianData +
-            UInt32(payload.count).littleEndianData + payload
+        var data = Data(capacity: Self.headerBytes + payload.count)
+        data.append(channel.rawValue)
+        data.append(operation.rawValue)
+        data.append(0)
+        data.append(0)
+        var sid = streamID.littleEndian
+        withUnsafeBytes(of: &sid) { data.append(contentsOf: $0) }
+        var len = UInt32(payload.count).littleEndian
+        withUnsafeBytes(of: &len) { data.append(contentsOf: $0) }
+        data.append(payload)
+        return data
     }
 }
 

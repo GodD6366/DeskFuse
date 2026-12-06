@@ -32,13 +32,13 @@ final class NativeQUICPeer: MainBusinessTransport {
     private var startedAt: UInt64 = 0
     private var timer: Task<Void, Never>?
     private static let magic = Data("DF2QCH01".utf8)
-    private static let queueLimit = 256 * 1024
+    private static let queueLimit = 1024 * 1024
     private static let datagramLimit = AudioControlMessage.quicMaximumDatagramBytes
     private static let audioQueuePackets = 8
     private static let audioQueueBytes = 16 * 1024
     private static let maximumDataStreams = 8
     private static let maximumFlows = 4 + maximumDataStreams + 4
-    private static let dataReceiveLimit = 256 * 1024
+    private static let dataReceiveLimit = 1024 * 1024
     private let streamContext = nw_content_context_create("deskfuse-main-stream")
     private let datagramContext = nw_content_context_create("deskfuse-main-motion")
 
@@ -59,6 +59,8 @@ final class NativeQUICPeer: MainBusinessTransport {
         var pendingBytes = 0
         var writing = false
         var received = Data()
+        var receivedOffset = 0
+        var availableReceivedBytes: Int { received.count - receivedOffset }
         var preface = Data()
         var header = Data()
         var streamID: UInt32?
@@ -156,10 +158,18 @@ final class NativeQUICPeer: MainBusinessTransport {
     func consumeDataStream(_ id: UInt32, maximum: Int) throws -> Data {
         guard !isStopped, let key = channels[id], let flow = flows[key],
               flow.channel == .data, maximum > 0 else { throw TCPMuxError.invalidStream }
-        let count = min(maximum, flow.received.count)
-        let bytes = Data(flow.received.prefix(count))
-        flow.received.removeFirst(count)
-        if flow.paused, flow.received.count < Self.dataReceiveLimit / 2 {
+        let count = min(maximum, flow.availableReceivedBytes)
+        let start = flow.received.startIndex + flow.receivedOffset
+        let bytes = Data(flow.received[start..<(start + count)])
+        flow.receivedOffset += count
+        if flow.receivedOffset == flow.received.count {
+            flow.received.removeAll(keepingCapacity: true)
+            flow.receivedOffset = 0
+        } else if flow.receivedOffset >= 64 * 1024 && flow.receivedOffset * 2 >= flow.received.count {
+            flow.received = Data(flow.received[(flow.received.startIndex + flow.receivedOffset)...])
+            flow.receivedOffset = 0
+        }
+        if flow.paused, flow.availableReceivedBytes < Self.dataReceiveLimit / 2 {
             flow.paused = false
             readStream(key)
         }
@@ -223,8 +233,17 @@ final class NativeQUICPeer: MainBusinessTransport {
     }
     func consume(_ id: UInt32, maximum: Int) throws -> Data {
         guard !isStopped, let key = channels[id], let flow = flows[key], maximum > 0 else { throw TCPMuxError.invalidStream }
-        let count = min(maximum, flow.received.count)
-        let bytes = Data(flow.received.prefix(count)); flow.received.removeFirst(count)
+        let count = min(maximum, flow.availableReceivedBytes)
+        let start = flow.received.startIndex + flow.receivedOffset
+        let bytes = Data(flow.received[start..<(start + count)])
+        flow.receivedOffset += count
+        if flow.receivedOffset == flow.received.count {
+            flow.received.removeAll(keepingCapacity: true)
+            flow.receivedOffset = 0
+        } else if flow.receivedOffset >= 64 * 1024 && flow.receivedOffset * 2 >= flow.received.count {
+            flow.received = Data(flow.received[(flow.received.startIndex + flow.receivedOffset)...])
+            flow.receivedOffset = 0
+        }
         return bytes
     }
     func stop() {
@@ -390,6 +409,8 @@ final class NativeQUICPeer: MainBusinessTransport {
             maximum = 9 - flow.preface.count
         } else if flow.channel == .data, flow.streamID == nil {
             maximum = MainDataStreamHeader.encodedBytes - flow.header.count
+        } else if flow.channel == .data {
+            maximum = 128 * 1024
         } else {
             maximum = TCPFrame.maximumPayload
         }
@@ -518,19 +539,24 @@ final class NativeQUICPeer: MainBusinessTransport {
     private func deliver(_ bytes: Data, flow: Flow) throws {
         guard let channel = flow.channel else { throw ControlProtocolError.unexpectedStream }
         if channel == .data {
-            guard flow.received.count + bytes.count <= Self.dataReceiveLimit else {
+            guard flow.availableReceivedBytes + bytes.count <= Self.dataReceiveLimit else {
                 throw TCPMuxError.backpressure
             }
             flow.received.append(bytes)
             guard let id = flow.streamID else { throw ControlProtocolError.unexpectedStream }
-            try onEvent(.readable(id))
-            if flow.received.count >= Self.dataReceiveLimit { flow.paused = true }
+            while flow.availableReceivedBytes > 0 {
+                let before = flow.availableReceivedBytes
+                try onEvent(.readable(id))
+                if flow.availableReceivedBytes == before { break }
+            }
+            if flow.availableReceivedBytes >= Self.dataReceiveLimit { flow.paused = true }
             return
         }
-        guard flow.received.isEmpty else { throw ControlProtocolError.backpressure }
+        guard flow.availableReceivedBytes == 0 else { throw TCPMuxError.backpressure }
         flow.received = bytes
+        flow.receivedOffset = 0
         try onEvent(.readable(UInt32(channel.rawValue)))
-        guard flow.received.isEmpty else { throw ControlProtocolError.backpressure }
+        guard flow.availableReceivedBytes == 0 else { throw TCPMuxError.backpressure }
     }
     private func pump(_ key: UUID) {
         guard !isStopped, let flow = flows[key], flow.ready, !flow.writing else { return }
@@ -540,10 +566,17 @@ final class NativeQUICPeer: MainBusinessTransport {
             flow.pendingBytes -= first.bytes.count
         }
         guard !flow.pending.isEmpty else { return }
-        let write = flow.pending.removeFirst(); flow.pendingBytes -= write.bytes.count; flow.writing = true
-        let bytes = write.bytes
-        let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
         let datagram = flow.channel == .motion
+        let write = flow.pending.removeFirst(); flow.pendingBytes -= write.bytes.count; flow.writing = true
+        var bytes = write.bytes
+        if !datagram, flow.channel != .audio {
+            while let next = flow.pending.first, next.expiresAtNanos == nil, bytes.count + next.bytes.count <= 256 * 1024 {
+                flow.pending.removeFirst()
+                flow.pendingBytes -= next.bytes.count
+                bytes.append(next.bytes)
+            }
+        }
+        let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
         nw_connection_send(flow.connection, data as dispatch_data_t, datagram ? datagramContext : streamContext, datagram) { @Sendable [weak self] error in
             let failure = error.map { String(describing: $0) }
             Task { @MainActor in

@@ -113,7 +113,7 @@ private final class AppRuntimeLanWebBackend: NativeLanWebBackend, @unchecked Sen
         guard let uuid = UUID(uuidString: id), let runtime else { return nil }
         let session = await MainActor.run { runtime.session }
         guard let session else { return nil }
-        return try await session.thumbnail(for: uuid, maxPixelSize: size)
+        return try await session.thumbnailJPEG(for: uuid, maxPixelSize: size)?.data
     }
 
     func itemDownload(id: String) async throws -> (data: Data, contentType: String, filename: String)? {
