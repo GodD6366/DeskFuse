@@ -19,7 +19,7 @@ public enum MacScrollReversal {
         )
     }
 
-    static func isMouseWheel(scrollPhase: Int64, momentumPhase: Int64) -> Bool {
+    public static func isMouseWheel(scrollPhase: Int64, momentumPhase: Int64) -> Bool {
         scrollPhase == 0 && momentumPhase == 0
     }
 
