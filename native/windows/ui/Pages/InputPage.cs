@@ -785,7 +785,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         stageHost.Children.Add(seamCanvas);
         stageHost.Children.Add(guideCanvas);
 
-        // Top overlay pills (status pill on left, hint pill on right)
+        // Top overlay pill (status pill on left)
         var overlayGrid = new Grid
         {
             Padding = new Thickness(14),
@@ -939,24 +939,6 @@ public sealed class InputPage : Grid, IRefreshablePage
             Child = pillContent,
         };
         row.Children.Add(leftPill);
-
-        // Right: Hint pill
-        var rightPill = new Border
-        {
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Padding = new Thickness(12, 6, 12, 6),
-            CornerRadius = new CornerRadius(14),
-            Background = DFTheme.Brush("DFControlPillBgBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            Child = new TextBlock
-            {
-                Text = "拖动屏幕以匹配实际摆放位置 · 逻辑尺寸已按 DPI 对齐",
-                FontSize = 11.5,
-                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-            },
-        };
-        row.Children.Add(rightPill);
 
         return row;
     }
