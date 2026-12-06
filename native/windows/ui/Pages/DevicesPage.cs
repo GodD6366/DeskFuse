@@ -142,12 +142,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             _rootStack.Children.Add(BuildIncomingPairBanner(pending));
         }
 
-        // 2. Discovered unpaired nearby devices banner (exact macOS nearbyBanner)
-        if (_state.NearbyDevices.Count > 0)
-        {
-            _rootStack.Children.Add(BuildNearbyBanner());
-        }
-
         // 3. Error / transient status banner
         if (_state.Phase == "error" && !string.IsNullOrWhiteSpace(_state.Status))
         {
@@ -226,69 +220,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             CornerRadius = new CornerRadius(14),
             Padding = new Thickness(16, 12, 16, 12),
             Child = grid,
-        };
-    }
-
-    private UIElement BuildNearbyBanner()
-    {
-        var strip = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-        foreach (var dev in _state.NearbyDevices)
-        {
-            var dCopy = dev;
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
-            row.Children.Add(DFDeviceIcons.Create(dCopy.Name, 28));
-
-            var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-            textCol.Children.Add(new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(dCopy.Name) ? "Mac" : dCopy.Name,
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-                MaxLines = 1,
-            });
-            textCol.Children.Add(new TextBlock
-            {
-                Text = dCopy.Purpose == "pairing" ? "同一网络 · 可配对" : "同一网络 · 在线",
-                FontSize = 11,
-                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-            });
-            row.Children.Add(textCol);
-
-            var addBtn = new Button
-            {
-                Style = DFTheme.Style("DFPrimaryCtaButton"),
-                Content = "添加",
-                MinHeight = 28,
-                CornerRadius = new CornerRadius(14),
-                Padding = new Thickness(14, 3, 14, 3),
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            addBtn.Click += (_, _) =>
-            {
-                _shell.Engine.PairDiscovered(dCopy.DeviceKey);
-                _shell.ShowToast($"正在向 {dCopy.Name} 发起配对，请在对端点击允许");
-                _shell.RefreshNow();
-            };
-            row.Children.Add(addBtn);
-
-            strip.Children.Add(new Border
-            {
-                Background = DFTheme.Brush("DFCardBackgroundBrush"),
-                BorderBrush = DFTheme.Brush("DFAccentSoftBrush"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14),
-                Padding = new Thickness(12, 8, 10, 8),
-                Child = row,
-            });
-        }
-
-        return new ScrollViewer
-        {
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = strip,
         };
     }
 
@@ -405,7 +336,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         {
             pillRow.Children.Add(new TextBlock
             {
-                Text = _state.NearbyDevices.Count > 0 ? $"发现 {_state.NearbyDevices.Count} 台" : "未配对",
+                Text = "未配对",
                 FontSize = 12,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1058,9 +989,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             });
 
             var discHeadline = _state.DiscoveryReady ? "局域网发现已开启" : "正在准备局域网发现";
-            var discDetail = _state.NearbyDevices.Count > 0
-                ? $"发现 {_state.NearbyDevices.Count} 台附近设备"
-                : "同一局域网设备会自动显示";
+            // Nearby devices only appear in 添加电脑, so the page never reflows when one shows up.
+            var discDetail = "在「添加电脑」中查找附近设备";
             topStack.Children.Add(MakeInspectorSection("局域网发现", discHeadline, discDetail));
 
             var addCta = new Button { Style = DFTheme.Style("DFGlassPillButton"), HorizontalAlignment = HorizontalAlignment.Stretch, Height = 34 };

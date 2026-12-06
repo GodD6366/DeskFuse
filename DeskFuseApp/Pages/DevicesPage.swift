@@ -30,10 +30,6 @@ struct DevicesPageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DFSpace.m) {
-                if !model.nearbyAddableDevices.isEmpty {
-                    nearbyBanner
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-                }
                 networkWell
                     .frame(minHeight: networkWellMinHeight)
                 selectionStrip
@@ -50,14 +46,12 @@ struct DevicesPageView: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .background(Color.clear)
-        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: model.nearbyAddableDevices.count)
         .onChange(of: selection) { _, newValue in
             syncTopologyPage(for: newValue)
         }
         .onChange(of: model.peers.count) { _, _ in
             clampTopologyPage()
         }
-        .task { await model.startDiscovery() }
         .onDisappear { model.stopDiscovery() }
         .sheet(isPresented: $showingAdd) {
             AddDeviceSheet(model: model)
@@ -81,47 +75,6 @@ struct DevicesPageView: View {
         } message: {
             Text("本机将移除信任记录并关闭当前会话，且不会再自动重新加入这台设备。若需彻底断开，请在对端单独移除。")
         }
-    }
-
-    private var nearbyBanner: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: DFSpace.s) {
-                ForEach(model.nearbyAddableDevices) { device in
-                    HStack(spacing: DFSpace.s) {
-                        DeviceProductIconView(displayName: device.name, size: 22)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(device.name)
-                                .font(DFType.detail.weight(.medium))
-                                .lineLimit(1)
-                            Text(device.purpose == .pairing ? "同一网络 · 可配对" : "同一网络 · 在线")
-                                .font(DFType.tiny)
-                                .dfSecondaryText()
-                        }
-                        Button("添加") {
-                            Task { await model.connectDiscovered(device) }
-                        }
-                        .buttonStyle(.df(.primary, compact: true))
-                        .disabled(!model.canInitiatePairing)
-                    }
-                    .padding(.horizontal, DFSpace.m)
-                    .padding(.vertical, DFSpace.s)
-                    .background {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                                .fill(DFPalette.glassBlockFill(scheme))
-                            RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                                .fill(DFPalette.glassSelectionWash(scheme))
-                        }
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                            .strokeBorder(DFPalette.systemAccent.opacity(0.28), lineWidth: 0.75)
-                    }
-                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 6, y: 2)
-                }
-            }
-        }
-        .scrollIndicators(.never)
     }
 
     // MARK: - 设备网络图（本机居中，对端环绕）
@@ -610,7 +563,7 @@ struct DevicesPageView: View {
                 Text(discoveryHeadline)
                     .font(DFType.bodyMedium)
                     .lineLimit(1)
-                Text(model.nearbyAddableDevices.isEmpty ? "同一局域网设备会自动显示" : "发现 \(model.nearbyAddableDevices.count) 台附近设备")
+                Text("在「添加电脑」中查找附近设备")
                     .font(DFType.caption)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -862,7 +815,7 @@ struct DevicesPageView: View {
                 Spacer(minLength: 0)
 
                 if topInterfaces.isEmpty {
-                    Text(model.nearbyAddableDevices.isEmpty ? "同一局域网设备会自动显示" : "发现 \(model.nearbyAddableDevices.count) 台附近设备")
+                    Text("在「添加电脑」中查找附近设备")
                         .font(DFType.caption)
                         .dfSecondaryText()
                 } else {
@@ -905,7 +858,7 @@ struct DevicesPageView: View {
             return "正在扫描…"
         }
         if model.discoveryReady {
-            return model.nearbyAddableDevices.isEmpty ? "正在监听局域网" : "发现 \(model.nearbyAddableDevices.count) 台设备"
+            return "正在监听局域网"
         }
         return "未开启"
     }
@@ -1875,7 +1828,7 @@ struct AddDeviceSheet: View {
             confirmedRepair = nil
         }
         .task {
-            await model.startDiscovery()
+            await model.startDiscovery(restart: true)
             if model.snapshot?.phase == .closed {
                 await model.stopPairing()
             }
@@ -1909,9 +1862,17 @@ struct AddDeviceSheet: View {
         return "正在准备局域网发现…"
     }
 
+    /// Connected peers need no action here; paired but offline ones stay for 重新配对.
+    private var addableNearby: [DiscoveredDevice] {
+        model.nearbyPairingDevices.filter { device in
+            guard let peer = model.peers.first(where: { $0.deviceID == device.advertisedIdentity }) else { return true }
+            return model.session(for: peer)?.mainActive != true
+        }
+    }
+
     private var nearbyCard: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            if model.nearbyPairingDevices.isEmpty {
+            if addableNearby.isEmpty {
                 let searching = model.discovering && !model.discoveryReady && model.discoveryError == nil
                 DFEmptyState(icon: .wifi, title: searching ? "正在搜索附近的 Mac…" : "还没有发现电脑",
                              message: "确保两台 Mac 连接到同一局域网，并都打开了 DeskFuse。",
@@ -1921,24 +1882,21 @@ struct AddDeviceSheet: View {
                     .transition(.opacity)
             } else {
                 VStack(spacing: DFSpace.s) {
-                    ForEach(model.nearbyPairingDevices) { device in
+                    ForEach(addableNearby) { device in
                         let peer = model.peers.first { $0.deviceID == device.advertisedIdentity }
-                        let connected = peer.flatMap { model.session(for: $0) }?.mainActive == true
                         let name = peer?.name ?? device.name
                         HStack(spacing: DFSpace.m) {
                             DeviceProductIconView(displayName: name, size: 36)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(name).font(DFType.bodyMedium)
-                                Text(connected ? "已连接" : peer == nil ? (device.purpose == .pairing ? "可配对" : "在线 · 可配对") : "本机已有配对记录")
+                                Text(peer == nil ? (device.purpose == .pairing ? "可配对" : "在线 · 可配对") : "本机已有配对记录")
                                     .font(DFType.tiny).dfSecondaryText()
                             }
                             Spacer()
                             if let peer {
-                                if !connected {
-                                    Button("重新配对…") { repairing = peer }
-                                        .buttonStyle(.dfSecondary)
-                                        .disabled(!model.canInitiatePairing)
-                                }
+                                Button("重新配对…") { repairing = peer }
+                                    .buttonStyle(.dfSecondary)
+                                    .disabled(!model.canInitiatePairing)
                             } else {
                                 Button("添加") {
                                     Task { await model.connectDiscovered(device) }
@@ -1957,7 +1915,7 @@ struct AddDeviceSheet: View {
         .padding(DFSpace.l)
         .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
         .dfCard()
-        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: model.nearbyPairingDevices.count)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: addableNearby.count)
     }
 }
 
