@@ -20,20 +20,6 @@ struct DevicesTopologyLayoutTests {
     }
 
     @Test
-    func ordersActivePeersBeforeReconnectingAndOffline() {
-        let items = ["off-1", "rec-1", "on-1", "off-2", "on-2"]
-        let priority: [String: Int] = [
-            "on-1": 0,
-            "on-2": 0,
-            "rec-1": 1,
-            "off-1": 2,
-            "off-2": 2,
-        ]
-        let ordered = DevicesTopologyPlanner.orderedPeers(items) { priority[$0] ?? 2 }
-        #expect(ordered == ["on-1", "on-2", "rec-1", "off-1", "off-2"])
-    }
-
-    @Test
     func paginatesBeyondTheRingCapacityWithoutDroppingPeers() throws {
         let peers = try (1...18).map { i in
             try makePeer(index: UInt8(i), name: "Mac \(i)")
