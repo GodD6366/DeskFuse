@@ -150,8 +150,7 @@ final class RemoteComputerSession: ObservableObject {
         let coalescingSessionID: UUID?
     }
     private var controlQueue: [OutgoingControl] = []
-    private var videoQueue: [UUID: RemoteStreamFrame] = [:]
-    private var videoOrder: [UUID] = []
+    private var videoOutbox = RemoteVideoOutbox()
     private var writerTask: Task<Void, Never>?
 
     private static let maximumDesktopHostStreams = 2
@@ -395,8 +394,7 @@ final class RemoteComputerSession: ObservableObject {
         writerTask?.cancel()
         writerTask = nil
         controlQueue.removeAll()
-        videoQueue.removeAll()
-        videoOrder.removeAll()
+        videoOutbox.removeAll()
         decoder = RemoteViewDecoder()
         main = nil
         let disconnectMessage = "远程画面通道已断开，请重新连接设备。"
@@ -427,7 +425,7 @@ final class RemoteComputerSession: ObservableObject {
     private func handleViewReady() {
         reopenTask?.cancel()
         reopenTask = nil
-        if (!controlQueue.isEmpty || !videoOrder.isEmpty), writerTask == nil {
+        if (!controlQueue.isEmpty || !videoOutbox.isEmpty), writerTask == nil {
             writerTask = Task { [weak self] in await self?.pumpOutgoing() }
         }
     }
@@ -450,8 +448,7 @@ final class RemoteComputerSession: ObservableObject {
         writerTask?.cancel()
         writerTask = nil
         controlQueue.removeAll()
-        videoQueue.removeAll()
-        videoOrder.removeAll()
+        videoOutbox.removeAll()
         decoder = RemoteViewDecoder()
         if wasLoadingDisplays {
             displaysNotice = "远程画面通道已中断，请点击刷新重试。"
@@ -493,14 +490,8 @@ final class RemoteComputerSession: ObservableObject {
 
     private func enqueueVideoFrame(_ frame: RemoteStreamFrame) {
         guard main != nil else { return }
-        if let existing = videoQueue[frame.sessionID] {
-            if existing.isKeyFrame && !frame.isKeyFrame {
-                return
-            }
-            videoQueue[frame.sessionID] = frame
-        } else {
-            videoQueue[frame.sessionID] = frame
-            videoOrder.append(frame.sessionID)
+        if videoOutbox.enqueue(frame) {
+            hostStreams[frame.sessionID]?.requestKeyFrame()
         }
         startWriterIfNeeded()
     }
@@ -515,13 +506,7 @@ final class RemoteComputerSession: ObservableObject {
             let item = controlQueue.removeFirst()
             return try? RemoteViewPacket.control(item.packet).framed()
         }
-        while !videoOrder.isEmpty {
-            let sid = videoOrder.removeFirst()
-            if let frame = videoQueue.removeValue(forKey: sid) {
-                return try? RemoteViewPacket.video(frame).framed()
-            }
-        }
-        return nil
+        return videoOutbox.next().flatMap { try? RemoteViewPacket.video($0).framed() }
     }
 
     private func pumpOutgoing() async {
@@ -968,8 +953,7 @@ final class RemoteComputerSession: ObservableObject {
         sleepGuard.endSession(sessionID)
         hostStreamKinds.removeValue(forKey: sessionID)
         hostStreamAppKeys.removeValue(forKey: sessionID)
-        videoQueue.removeValue(forKey: sessionID)
-        videoOrder.removeAll { $0 == sessionID }
+        videoOutbox.remove(sessionID: sessionID)
         if let existing = hostStreams.removeValue(forKey: sessionID) {
             Task { await existing.stop(restoreWindows: restoreWindows) }
         }
@@ -985,8 +969,7 @@ final class RemoteComputerSession: ObservableObject {
         hostStreams.removeAll()
         hostStreamKinds.removeAll()
         hostStreamAppKeys.removeAll()
-        videoQueue.removeAll()
-        videoOrder.removeAll()
+        videoOutbox.removeAll()
         for stream in streams {
             Task { await stream.stop(restoreWindows: true) }
         }
@@ -1005,8 +988,7 @@ final class RemoteComputerSession: ObservableObject {
         hostStreams.removeAll()
         hostStreamKinds.removeAll()
         hostStreamAppKeys.removeAll()
-        videoQueue.removeAll()
-        videoOrder.removeAll()
+        videoOutbox.removeAll()
 
         for (id, stream) in snapshot {
             let kind = kinds[id] ?? .desktop

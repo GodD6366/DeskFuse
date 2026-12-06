@@ -141,13 +141,16 @@ public final class RemoteVideoEncoder: @unchecked Sendable {
                           encodeStatus == noErr,
                           !infoFlags.contains(.frameDropped),
                           let sampleBuffer else { return }
-                    self.emitEncodedSample(
+                    // A frame that never reaches the wire breaks every later delta frame's reference.
+                    if !self.emitEncodedSample(
                         sampleBuffer,
                         pixelWidth: pixelW,
                         pixelHeight: pixelH,
                         logicalWidth: logicalW,
                         logicalHeight: logicalH
-                    )
+                    ) {
+                        self.requestKeyFrame()
+                    }
                 }
                 if status != noErr {
                     self.forceNextKeyFrame = true
@@ -239,17 +242,17 @@ public final class RemoteVideoEncoder: @unchecked Sendable {
         pixelHeight: UInt16,
         logicalWidth: Float,
         logicalHeight: Float
-    ) {
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+    ) -> Bool {
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return false }
         let totalLength = CMBlockBufferGetDataLength(blockBuffer)
-        guard totalLength > 0, totalLength <= RemoteStreamFrame.maximumPayloadBytes else { return }
+        guard totalLength > 0, totalLength <= RemoteStreamFrame.maximumPayloadBytes else { return false }
 
         var payload = Data(count: totalLength)
         let copyStatus = payload.withUnsafeMutableBytes { raw -> OSStatus in
             guard let base = raw.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
             return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: base)
         }
-        guard copyStatus == noErr else { return }
+        guard copyStatus == noErr else { return false }
 
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
         let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
@@ -262,11 +265,11 @@ public final class RemoteVideoEncoder: @unchecked Sendable {
             if codec == .hevc {
                 guard let v = parameterSet(from: format, index: 0, hevc: true),
                       let s = parameterSet(from: format, index: 1, hevc: true),
-                      let p = parameterSet(from: format, index: 2, hevc: true) else { return }
+                      let p = parameterSet(from: format, index: 2, hevc: true) else { return false }
                 vps = v; sps = s; pps = p
             } else {
                 guard let s = parameterSet(from: format, index: 0, hevc: false),
-                      let p = parameterSet(from: format, index: 1, hevc: false) else { return }
+                      let p = parameterSet(from: format, index: 1, hevc: false) else { return false }
                 sps = s; pps = p
             }
         }
@@ -297,6 +300,7 @@ public final class RemoteVideoEncoder: @unchecked Sendable {
             avccBytes: payload
         )
         onFrame(frame)
+        return true
     }
 
     private func parameterSet(from format: CMFormatDescription, index: Int, hevc: Bool) -> Data? {
@@ -335,6 +339,7 @@ public final class RemoteSampleBufferBuilder {
     private var formatDescription: CMVideoFormatDescription?
     private var cachedSets: (codec: RemoteVideoCodec, vps: Data, sps: Data, pps: Data)?
     private var waitingForKeyFrame = true
+    private var lastSequence: UInt64 = 0
 
     public init() {}
 
@@ -344,13 +349,17 @@ public final class RemoteSampleBufferBuilder {
         waitingForKeyFrame = true
     }
 
+    /// Returns `nil` until the next key frame once the delta chain breaks, so the caller asks the
+    /// host for a key frame instead of decoding against a reference it never received.
     public func makeSampleBuffer(from frame: RemoteStreamFrame) throws -> CMSampleBuffer? {
         if frame.isKeyFrame {
             try updateFormatDescriptionIfNeeded(frame)
             waitingForKeyFrame = false
-        } else if waitingForKeyFrame {
+        } else if waitingForKeyFrame || frame.sequence != lastSequence &+ 1 {
+            waitingForKeyFrame = true
             return nil
         }
+        lastSequence = frame.sequence
         guard let format = formatDescription else { return nil }
 
         var blockBuffer: CMBlockBuffer?
