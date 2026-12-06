@@ -309,15 +309,21 @@ public struct MacCaptureReducer {
     /// points). Reading `fixedPtDelta` as pixels shrinks continuous scroll 10x
     /// and truncates gentle scrolls to 0; reading only integer `deltaAxis*` for
     /// discrete wheels drops HiRes/slow sub-line ticks to 0.
+    /// Captured at the HID tap, before any local reversal, so the wheel preference is applied here once.
     static func scrollInput(from event: CGEvent) -> CapturedInput? {
-        scrollInput(
+        scrollInput(from: event, reversed: MacScrollReversal.reverses(event))
+    }
+
+    static func scrollInput(from event: CGEvent, reversed: Bool) -> CapturedInput? {
+        let sign: Int64 = reversed ? -1 : 1
+        return scrollInput(
             continuous: event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
-            deltaX: event.getIntegerValueField(.scrollWheelEventDeltaAxis2),
-            deltaY: event.getIntegerValueField(.scrollWheelEventDeltaAxis1),
-            pointDeltaX: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
-            pointDeltaY: event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
-            fixedPtDeltaX: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
-            fixedPtDeltaY: event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+            deltaX: sign * event.getIntegerValueField(.scrollWheelEventDeltaAxis2),
+            deltaY: sign * event.getIntegerValueField(.scrollWheelEventDeltaAxis1),
+            pointDeltaX: sign * event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2),
+            pointDeltaY: sign * event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1),
+            fixedPtDeltaX: Double(sign) * event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2),
+            fixedPtDeltaY: Double(sign) * event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
         )
     }
 

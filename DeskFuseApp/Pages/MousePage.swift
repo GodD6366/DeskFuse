@@ -213,6 +213,7 @@ struct MousePageView: View {
             deviceIdentityCluster
             Spacer(minLength: DFSpace.s)
             HStack(spacing: DFSpace.s) {
+                wheelReverseToggle
                 remapMasterToggle
                 appScopeCluster
                 overflowMenuButton
@@ -310,31 +311,44 @@ struct MousePageView: View {
     }
 
     private var remapMasterToggle: some View {
-        HStack(spacing: DFSpace.s) {
-            Text("按键改键")
-                .font(DFType.detail)
-                .foregroundStyle(profiles.standardEnabled ? Color.primary : DFPalette.secondaryText(scheme))
-            Toggle("", isOn: Binding(
-                get: { profiles.standardEnabled },
-                set: { value in
-                    profiles.setStandardEnabled(value)
-                    hardware.refreshMXRemap()
-                    if value {
-                        PermissionCoordinator.shared.ensurePermissions(
-                            .mouseRemapping,
-                            onGrantedLater: { [weak profiles, weak hardware] in
-                                profiles?.refreshEnvironment()
-                                hardware?.refreshMXRemap()
-                            }
-                        )
+        capsuleToggle("按键改键", isOn: profiles.standardEnabled, accessibilityLabel: "启用鼠标按键改键") { value in
+            profiles.setStandardEnabled(value)
+            hardware.refreshMXRemap()
+            if value {
+                PermissionCoordinator.shared.ensurePermissions(
+                    .mouseRemapping,
+                    onGrantedLater: { [weak profiles, weak hardware] in
+                        profiles?.refreshEnvironment()
+                        hardware?.refreshMXRemap()
                     }
-                }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .disabled(!profiles.loaded)
-            .accessibilityLabel("启用鼠标按键改键")
+                )
+            }
+        }
+    }
+
+    private var wheelReverseToggle: some View {
+        capsuleToggle("反转滚轮", isOn: profiles.reverseWheel, accessibilityLabel: "反转鼠标滚轮方向，不影响触控板") { value in
+            profiles.setReverseWheel(value)
+            if value { PermissionCoordinator.shared.ensurePermissions(.mouseRemapping) }
+        }
+    }
+
+    private func capsuleToggle(
+        _ title: String,
+        isOn: Bool,
+        accessibilityLabel: String,
+        onChange: @escaping (Bool) -> Void
+    ) -> some View {
+        HStack(spacing: DFSpace.s) {
+            Text(title)
+                .font(DFType.detail)
+                .foregroundStyle(isOn ? Color.primary : DFPalette.secondaryText(scheme))
+            Toggle("", isOn: Binding(get: { isOn }, set: onChange))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!profiles.loaded)
+                .accessibilityLabel(accessibilityLabel)
         }
         .padding(.horizontal, DFSpace.m)
         .frame(height: 30)
