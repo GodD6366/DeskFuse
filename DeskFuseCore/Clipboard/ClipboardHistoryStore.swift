@@ -277,6 +277,12 @@ public actor ClipboardHistoryStore {
     var readers: [UUID: UUID] = [:] // token -> immutable offer ID
     private var lastUptime: UInt64
     private var cachedDiskUsage: HistoryDiskUsage?
+    var collectionSyncBackfilled = false
+    var cachedCollectionDigest: String?
+    var cachedMissingBlobs: [CollectionBlobTarget]?
+    private var cachedKindCounts: HistoryKindCounts?
+    private var pendingOCRDirty = true
+    private var cachedPendingOCREmpty = false
     public private(set) var maintenanceFailure: String?
     public static let inlineLimit = 64 * 1024
 
@@ -382,11 +388,16 @@ public actor ClipboardHistoryStore {
                 let hash = offer.contentHash.hex
                 let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text
                 let id = existing ?? UUID().uuidString
+                let plainTextBytes = cachedBytes["public.utf8-plain-text"]
+                let initialText = plainTextBytes.map { String(decoding: $0.prefix(HistoryDiskEstimate.maximumIndexedTextBytes), as: UTF8.self) }
+                let initialPreview = initialText.map { String($0.prefix(16_384)) } ?? ""
                 if existing == nil {
-                    try db.execute("INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,source_app_id) VALUES(?,?,?,'',0,0,?)",
-                                   [.text(id), .text(hash), .integer(now.wallMilliseconds), .text(normalizedSourceAppID)])
-                    try db.execute("INSERT INTO history_fts(id,text) VALUES(?,'')", [.text(id)])
-                    try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,'')", [.text(id)])
+                    try db.execute("INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,source_app_id) VALUES(?,?,?,?,0,0,?)",
+                                   [.text(id), .text(hash), .integer(now.wallMilliseconds), .text(initialPreview), .text(normalizedSourceAppID)])
+                    let rowid = try db.scalar("SELECT last_insert_rowid()")
+                    if let initialText, !initialText.isEmpty {
+                        try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(initialText)])
+                    }
                 } else if !normalizedSourceAppID.isEmpty {
                     try db.execute("UPDATE history SET last_used=?,source_app_id=? WHERE id=?",
                                    [.integer(now.wallMilliseconds), .text(normalizedSourceAppID), .text(id)])
@@ -423,9 +434,15 @@ public actor ClipboardHistoryStore {
                 for representation in offer.representations {
                     if let bytes = cachedBytes[representation.type] { try saveBlob(representation, bytes: bytes) }
                 }
-                if let bytes = cachedBytes["public.utf8-plain-text"] {
+                if existing != nil, let bytes = plainTextBytes {
                     try indexText(bytes, for: id)
                 }
+                if offer.representations.contains(where: { $0.type == "public.png" || $0.type == "public.tiff" }) {
+                    pendingOCRDirty = true
+                    cachedPendingOCREmpty = false
+                }
+                cachedKindCounts = nil
+                cachedMissingBlobs = nil
                 if try enforceSyncBufferLimit(excluding: id, now: now.uptimeMilliseconds) {
                     requiresReconcile = true
                 }
@@ -469,10 +486,10 @@ public actor ClipboardHistoryStore {
         if !query.isEmpty {
             if query.unicodeScalars.count >= 3 && !query.contains("\0") {
                 let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                predicates.append("h.id IN (SELECT id FROM history_fts WHERE history_fts MATCH ? UNION SELECT id FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT id FROM history_ocr_fts WHERE history_ocr_fts MATCH ?)")
+                predicates.append("h.rowid IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ? UNION SELECT rowid FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT rowid FROM history_ocr_fts WHERE history_ocr_fts MATCH ?)")
                 arguments += [.text(phrase), .text(phrase), .text(phrase)]
             } else {
-                predicates.append("h.id IN (SELECT id FROM history_fts WHERE history_contains(text, ?) UNION SELECT id FROM history_title_fts WHERE history_contains(title, ?) UNION SELECT id FROM history_ocr_fts WHERE history_contains(text, ?))")
+                predicates.append("h.rowid IN (SELECT rowid FROM history_fts WHERE history_contains(text, ?) UNION SELECT rowid FROM history_title_fts WHERE history_contains(title, ?) UNION SELECT rowid FROM history_ocr_fts WHERE history_contains(text, ?))")
                 arguments += Array(repeating: .text(query), count: 3)
             }
         }
@@ -637,9 +654,12 @@ public actor ClipboardHistoryStore {
             let key = SQLiteValue.text(id.uuidString)
             try db.execute("INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,source_app_id) VALUES(?,?,?,?,0,0,?)",
                            [key,.text(hash),.integer(now.wallMilliseconds),.text(preview),.text(sourceAppID ?? "")])
+            let rowid = try db.scalar("SELECT last_insert_rowid()")
             try db.execute("INSERT INTO finder_history(history_id,reference,local,source) VALUES(?,?,?,?)", [key,.blob(payload),.integer(local),source.map(SQLiteValue.blob) ?? .null])
-            try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [key,.text(preview)])
-            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,'')", [key])
+            if !preview.isEmpty {
+                try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), key, .text(preview)])
+            }
+            cachedKindCounts = nil
             return try trim(excluding: id.uuidString, now: now.uptimeMilliseconds) || evicted
         }
         if trimmed { try reconcileDeadlines(); try sweepFiles() }
@@ -656,14 +676,31 @@ public actor ClipboardHistoryStore {
     /// depend on the current search or list filter, matching a library index
     /// rather than pretending the filtered page is the whole library.
     public func kindCounts() throws -> HistoryKindCounts {
-        let total = Int(try db.scalar("SELECT COUNT(*) FROM history"))
-        var values: [HistoryKind: Int] = [:]
-        for kind in [HistoryKind.image, .rich, .link, .file] {
-            values[kind] = Int(try db.scalar("SELECT COUNT(*) FROM history h WHERE \(Self.kindPredicate(kind))"))
-        }
-        let classified = values.values.reduce(0, +)
-        values[.text] = max(0, total - classified)
-        return HistoryKindCounts(total: total, values: values)
+        if let cachedKindCounts { return cachedKindCounts }
+        let fileExpr = "EXISTS (SELECT 1 FROM finder_history f WHERE f.history_id=h.id)"
+        let imageExpr = "EXISTS (SELECT 1 FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=h.id AND r.type IN ('public.png','public.tiff'))"
+        let richExpr = "EXISTS (SELECT 1 FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=h.id AND r.type IN ('public.rtf','public.html'))"
+        let linkExpr = "(ltrim(h.preview) LIKE 'http://%' OR ltrim(h.preview) LIKE 'https://%')"
+        let row = try db.rows("""
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN \(fileExpr) THEN 1 ELSE 0 END) AS files,
+                SUM(CASE WHEN \(imageExpr) THEN 1 ELSE 0 END) AS images,
+                SUM(CASE WHEN \(richExpr) THEN 1 ELSE 0 END) AS riches,
+                SUM(CASE WHEN NOT \(fileExpr) AND NOT \(imageExpr) AND NOT \(richExpr) AND \(linkExpr) THEN 1 ELSE 0 END) AS links
+            FROM history h
+            """).first
+        let total = Int(row?["total"]?.int ?? 0)
+        let values: [HistoryKind: Int] = [
+            .file: Int(row?["files"]?.int ?? 0),
+            .image: Int(row?["images"]?.int ?? 0),
+            .rich: Int(row?["riches"]?.int ?? 0),
+            .link: Int(row?["links"]?.int ?? 0),
+            .text: max(0, total - Int((row?["files"]?.int ?? 0) + (row?["images"]?.int ?? 0) + (row?["riches"]?.int ?? 0) + (row?["links"]?.int ?? 0))),
+        ]
+        let counts = HistoryKindCounts(total: total, values: values)
+        cachedKindCounts = counts
+        return counts
     }
 
     private static func kindPredicate(_ kind: HistoryKind) -> String {
@@ -709,8 +746,7 @@ public actor ClipboardHistoryStore {
         }
         try db.transaction {
             try db.execute("UPDATE history SET title=? WHERE id=?", [.text(value), .text(id.uuidString)])
-            try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id.uuidString)])
-            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(id.uuidString), .text(value)])
+            try replaceTitleFTS(for: id.uuidString, title: value)
             try recordSyncTitle(historyID: id.uuidString, title: value, now: now.wallMilliseconds)
         }
         bestEffortPostWriteMaintenance()
@@ -956,6 +992,9 @@ public actor ClipboardHistoryStore {
     /// (empty recognition results still write a `history_ocr` row and are not returned again).
     public func pendingOCRHistoryIDs(limit: Int = 32) throws -> [UUID] {
         guard (1...200).contains(limit) else { throw HistoryError.invalidData }
+        if !pendingOCRDirty && cachedPendingOCREmpty {
+            return []
+        }
         let rows = try db.rows("""
             SELECT h.id FROM history h
             WHERE EXISTS (
@@ -970,7 +1009,10 @@ public actor ClipboardHistoryStore {
             ORDER BY h.last_used DESC, h.id
             LIMIT ?
             """, [.integer(Int64(limit))])
-        return rows.compactMap { $0["id"]?.text.flatMap(UUID.init(uuidString:)) }
+        let ids = rows.compactMap { $0["id"]?.text.flatMap(UUID.init(uuidString:)) }
+        pendingOCRDirty = false
+        cachedPendingOCREmpty = ids.isEmpty
+        return ids
     }
 
     /// Local derived metadata only. Does not mutate an Offer, Blob or original
@@ -994,9 +1036,10 @@ public actor ClipboardHistoryStore {
             if !limits.unlimitedBytes {
                 guard try db.scalar("SELECT COALESCE(SUM(length(CAST(text AS BLOB))),0) FROM history_ocr") <= 32 * 1024 * 1024 else { throw HistoryError.derivedTextCapacity }
             }
-            try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id.uuidString)])
-            try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [.text(id.uuidString), .text(result.text)])
+            try replaceOCRFTS(for: id.uuidString, text: result.text)
         }
+        pendingOCRDirty = true
+        cachedPendingOCREmpty = false
         bestEffortPostWriteMaintenance()
     }
 
@@ -1632,9 +1675,21 @@ public actor ClipboardHistoryStore {
             guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? handle.close(); try? FileManager.default.removeItem(at: temporary) }
-            for offset in stride(from: 0, to: bytes.count, by: Self.maximumStreamChunkBytes) {
-                try Task.checkCancellation()
-                try handle.write(contentsOf: bytes.subdata(in: offset..<min(bytes.count, offset + Self.maximumStreamChunkBytes)))
+            try bytes.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                var written = 0
+                while written < bytes.count {
+                    try Task.checkCancellation()
+                    let remaining = bytes.count - written
+                    let step = min(remaining, Self.maximumStreamChunkBytes)
+                    let n = Darwin.write(fd, base.advanced(by: written), step)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    guard n > 0 else { throw POSIXError(.EIO) }
+                    written += n
+                }
             }
             try handle.synchronize()
             try handle.close()
@@ -1725,10 +1780,39 @@ public actor ClipboardHistoryStore {
         return (payload, external)
     }
 
+    func historyRowID(for id: String) throws -> Int64? {
+        try db.rows("SELECT rowid FROM history WHERE id=?", [.text(id)]).first?["rowid"]?.int
+    }
+
+    func replaceHistoryFTS(for id: String, text: String) throws {
+        guard let rowid = try historyRowID(for: id) else { return }
+        try db.execute("DELETE FROM history_fts WHERE rowid=?", [.integer(rowid)])
+        if !text.isEmpty {
+            try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(text)])
+        }
+    }
+
+    func replaceTitleFTS(for id: String, title: String) throws {
+        guard let rowid = try historyRowID(for: id) else { return }
+        try db.execute("DELETE FROM history_title_fts WHERE rowid=?", [.integer(rowid)])
+        if !title.isEmpty {
+            try db.execute("INSERT INTO history_title_fts(rowid,id,title) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(title)])
+        }
+    }
+
+    func replaceOCRFTS(for id: String, text: String) throws {
+        guard let rowid = try historyRowID(for: id) else { return }
+        try db.execute("DELETE FROM history_ocr_fts WHERE rowid=?", [.integer(rowid)])
+        if !text.isEmpty {
+            try db.execute("INSERT INTO history_ocr_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(text)])
+        }
+    }
+
     func indexText(_ bytes: Data, for id: String) throws {
         let text = String(decoding: bytes.prefix(HistoryDiskEstimate.maximumIndexedTextBytes), as: UTF8.self)
         try db.execute("UPDATE history SET preview=? WHERE id=?", [.text(String(text.prefix(16_384))), .text(id)])
-        try db.execute("UPDATE history_fts SET text=? WHERE id=?", [.text(text), .text(id)])
+        try replaceHistoryFTS(for: id, text: text)
+        cachedKindCounts = nil
     }
 
     private func trimCandidates(excluding incoming: String?, now: UInt64) throws -> [String] {
@@ -1866,11 +1950,15 @@ public actor ClipboardHistoryStore {
         }
     }
     func delete(_ id: String) throws {
-        try db.execute("DELETE FROM history_ocr_fts WHERE id=?", [.text(id)])
-        try db.execute("DELETE FROM history_fts WHERE id=?", [.text(id)])
-        try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(id)])
+        if let rowid = try historyRowID(for: id) {
+            try db.execute("DELETE FROM history_ocr_fts WHERE rowid=?", [.integer(rowid)])
+            try db.execute("DELETE FROM history_fts WHERE rowid=?", [.integer(rowid)])
+            try db.execute("DELETE FROM history_title_fts WHERE rowid=?", [.integer(rowid)])
+        }
         try db.execute("DELETE FROM history_list_members WHERE history_id=?", [.text(id)])
         try db.execute("DELETE FROM history WHERE id=?", [.text(id)])
+        cachedKindCounts = nil
+        cachedMissingBlobs = nil
     }
     func dropOrphanBlobs() throws { try db.execute("DELETE FROM blobs WHERE hash NOT IN (SELECT hash FROM representations)") }
     func reconcileDeadlines() throws {
@@ -1908,7 +1996,16 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    func invalidateDiskUsage() { cachedDiskUsage = nil }
+    func invalidateDiskUsage() {
+        cachedDiskUsage = nil
+        cachedKindCounts = nil
+        cachedMissingBlobs = nil
+    }
+
+    func invalidateCollectionSyncCache() {
+        cachedCollectionDigest = nil
+        cachedMissingBlobs = nil
+    }
 
     private func diskUsage(force: Bool = false) throws -> HistoryDiskUsage {
         if !force, let cachedDiskUsage { return cachedDiskUsage }
@@ -1964,10 +2061,11 @@ public actor ClipboardHistoryStore {
             )
         )
         database = HistoryDiskMath.add(database, HistoryDiskEstimate.admissionSlackBytes)
-        let existingTextBytes = existingHistoryID.map {
-            Int((try? db.scalar(
-                "SELECT COALESCE(LENGTH(CAST(text AS BLOB)),0) FROM history_fts WHERE id=?",
-                [.text($0)]
+        let existingTextBytes = existingHistoryID.map { id -> Int in
+            guard let rowid = try? historyRowID(for: id) else { return 0 }
+            return Int((try? db.scalar(
+                "SELECT COALESCE(LENGTH(CAST(text AS BLOB)),0) FROM history_fts WHERE rowid=?",
+                [.integer(rowid)]
             )) ?? 0)
         } ?? 0
         for representation in offer.representations {
@@ -2075,8 +2173,10 @@ public actor ClipboardHistoryStore {
     }
 
     private func finishWriteMaintenance() throws {
-        _ = try? checkpointDatabase(.passive)
         invalidateDiskUsage()
+        if limits.unlimitedBytes {
+            return
+        }
         var usage = try diskUsage()
         guard !budgetAvailable(usage: usage, needed: 0) else { return }
         try reclaimPages(maximumPages: Int.max)
@@ -2210,9 +2310,26 @@ public actor ClipboardHistoryStore {
             try db.execute("CREATE TABLE IF NOT EXISTS history_entry_sync(content_hash TEXT PRIMARY KEY,favorite INTEGER NOT NULL,favorite_updated_at INTEGER NOT NULL,favorite_updated_by TEXT NOT NULL,title TEXT NOT NULL,title_updated_at INTEGER NOT NULL,title_updated_by TEXT NOT NULL,deleted_at INTEGER NOT NULL,deleted_by TEXT NOT NULL)")
             try db.execute("CREATE TABLE IF NOT EXISTS history_member_sync(list_id TEXT NOT NULL,content_hash TEXT NOT NULL,present INTEGER NOT NULL,position INTEGER NOT NULL,updated_at INTEGER NOT NULL,updated_by TEXT NOT NULL,PRIMARY KEY(list_id,content_hash))")
             try db.execute("CREATE INDEX IF NOT EXISTS history_member_sync_hash ON history_member_sync(content_hash)")
-            if version < 3 {
+            try db.execute("CREATE INDEX IF NOT EXISTS history_last_used ON history(last_used DESC, id)")
+            try db.execute("CREATE INDEX IF NOT EXISTS history_favorite_order ON history(last_used DESC, id) WHERE favorite=1")
+            try db.execute("CREATE INDEX IF NOT EXISTS offers_active ON offers(history_id, id) WHERE withdrawn=0")
+            try db.execute("CREATE INDEX IF NOT EXISTS blobs_external ON blobs(size) WHERE inline_data IS NULL")
+            try db.execute("CREATE INDEX IF NOT EXISTS protections_history ON protections(history_id, kind)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)")
+            let aligned = (try? db.rows("SELECT value FROM history_meta WHERE key='fts_rowid_aligned'").first?["value"]?.int) == 1
+            if !aligned {
+                let textBackup = try db.rows("SELECT h.rowid AS rid, h.id AS id, f.text AS text FROM history h JOIN history_fts f ON f.id = h.id WHERE f.text <> ''")
+                try db.execute("DELETE FROM history_fts")
+                for row in textBackup {
+                    if let rid = row["rid"]?.int, let id = row["id"]?.text, let text = row["text"]?.text {
+                        try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rid), .text(id), .text(text)])
+                    }
+                }
                 try db.execute("DELETE FROM history_title_fts")
-                try db.execute("INSERT INTO history_title_fts(id,title) SELECT id,title FROM history WHERE title<>''")
+                try db.execute("INSERT INTO history_title_fts(rowid,id,title) SELECT rowid,id,title FROM history WHERE title<>''")
+                try db.execute("DELETE FROM history_ocr_fts")
+                try db.execute("INSERT INTO history_ocr_fts(rowid,id,text) SELECT h.rowid,o.history_id,o.text FROM history_ocr o JOIN history h ON h.id=o.history_id WHERE o.text<>''")
+                try db.execute("INSERT INTO history_meta(key,value) VALUES('fts_rowid_aligned',1) ON CONFLICT(key) DO UPDATE SET value=1")
             }
             try db.execute("PRAGMA user_version=4")
         }
@@ -2449,11 +2566,15 @@ extension ClipboardHistoryStore {
                 "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,title,source_app_id) VALUES(?,?,?,?,?,0,?,?)",
                 [.text(historyID), .text(referenceKey), .integer(entry.lastUsedMilliseconds), .text(preview), .integer(entry.favorite ? 1 : 0), .text(title), .text(sourceAppID)]
             )
-            try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [
-                .text(historyID), .text(searchText.isEmpty ? preview : searchText),
-            ])
+            let rowid = try db.scalar("SELECT last_insert_rowid()")
+            let indexedText = searchText.isEmpty ? preview : searchText
+            if !indexedText.isEmpty {
+                try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [
+                    .integer(rowid), .text(historyID), .text(indexedText),
+                ])
+            }
             if !title.isEmpty {
-                try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(historyID), .text(title)])
+                try db.execute("INSERT INTO history_title_fts(rowid,id,title) VALUES(?,?,?)", [.integer(rowid), .text(historyID), .text(title)])
                 counts.titles += 1
             }
             counts.entries += 1
@@ -2490,11 +2611,15 @@ extension ClipboardHistoryStore {
                 .text(sourceAppID),
             ]
         )
-        try db.execute("INSERT INTO history_fts(id,text) VALUES(?,?)", [
-            .text(historyID), .text(searchText.isEmpty ? preview : searchText),
-        ])
+        let rowid = try db.scalar("SELECT last_insert_rowid()")
+        let indexedText = searchText.isEmpty ? preview : searchText
+        if !indexedText.isEmpty {
+            try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [
+                .integer(rowid), .text(historyID), .text(indexedText),
+            ])
+        }
         if !title.isEmpty {
-            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(historyID), .text(title)])
+            try db.execute("INSERT INTO history_title_fts(rowid,id,title) VALUES(?,?,?)", [.integer(rowid), .text(historyID), .text(title)])
             counts.titles += 1
         }
         try db.execute(
@@ -2537,9 +2662,11 @@ extension ClipboardHistoryStore {
                     .integer(ocr.truncated ? 1 : 0),
                 ]
             )
-            try db.execute("INSERT INTO history_ocr_fts(id,text) VALUES(?,?)", [
-                .text(historyID), .text(ocr.text),
-            ])
+            if !ocr.text.isEmpty {
+                try db.execute("INSERT INTO history_ocr_fts(rowid,id,text) VALUES(?,?,?)", [
+                    .integer(rowid), .text(historyID), .text(ocr.text),
+                ])
+            }
         }
         counts.entries += 1
     }

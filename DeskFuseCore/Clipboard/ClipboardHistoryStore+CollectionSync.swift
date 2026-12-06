@@ -43,6 +43,7 @@ extension ClipboardHistoryStore {
                 .text(listID), .text(name), .integer(max(0, position)),
                 .integer(max(0, createdAt)), .integer(ts), .text(syncActorID),
             ])
+        invalidateCollectionSyncCache()
     }
 
     func recordSyncListDelete(listID: String, now: Int64) throws {
@@ -70,6 +71,7 @@ extension ClipboardHistoryStore {
             guard let historyID = row["history_id"]?.text else { continue }
             try recordSyncMembership(historyID: historyID, listID: listID, present: false, position: 0, now: now)
         }
+        invalidateCollectionSyncCache()
     }
 
     func recordSyncFavorite(historyID: String, favorite: Bool, now: Int64) throws {
@@ -94,6 +96,7 @@ extension ClipboardHistoryStore {
                 .text(title), .integer(titleUpdatedAt), .text(titleUpdatedBy),
                 .integer(deletedAt), .text(deletedBy),
             ])
+        invalidateCollectionSyncCache()
     }
 
     func recordSyncTitle(historyID: String, title: String, now: Int64) throws {
@@ -121,6 +124,7 @@ extension ClipboardHistoryStore {
                 .text(title), .integer(ts), .text(syncActorID),
                 .integer(deletedAt), .text(deletedBy),
             ])
+        invalidateCollectionSyncCache()
     }
 
     func recordSyncMembership(historyID: String, listID: String, present: Bool, position: Int64, now: Int64) throws {
@@ -154,6 +158,7 @@ extension ClipboardHistoryStore {
                     .text(info.title), .integer(titleAt), .text(titleBy),
                 ])
         }
+        invalidateCollectionSyncCache()
     }
 
     func recordSyncEntryDeletion(historyID: String, now: Int64) throws {
@@ -185,9 +190,12 @@ extension ClipboardHistoryStore {
         for listID in memberLists {
             try recordSyncMembership(historyID: historyID, listID: listID, present: false, position: 0, now: ts)
         }
+        invalidateCollectionSyncCache()
     }
 
     private func backfillCollectionSyncIfNeeded(now: Int64) throws {
+        guard !collectionSyncBackfilled else { return }
+        collectionSyncBackfilled = true
         let missingLists = try db.rows("""
             SELECT l.id,l.name,l.position,l.created_at,l.updated_at
             FROM history_lists l
@@ -248,8 +256,72 @@ extension ClipboardHistoryStore {
     }
 
     public func collectionSyncDigest() throws -> String {
-        let snapshot = try collectionSyncSnapshot(includePayloads: false)
-        return snapshot.digest
+        if let cachedCollectionDigest { return cachedCollectionDigest }
+        let now = try instant()
+        try backfillCollectionSyncIfNeeded(now: now.wallMilliseconds)
+
+        let listRows = try db.rows("""
+            SELECT list_id,name,position,created_at,updated_at,updated_by,deleted
+            FROM history_list_sync ORDER BY list_id
+            """)
+        var lists: [SyncedClipboardList] = []
+        lists.reserveCapacity(listRows.count)
+        for row in listRows {
+            guard let id = row["list_id"]?.text else { continue }
+            lists.append(SyncedClipboardList(
+                id: id,
+                name: row["name"]?.text ?? "",
+                position: max(0, row["position"]?.int ?? 0),
+                createdAtMs: max(0, row["created_at"]?.int ?? 0),
+                updatedAtMs: max(0, row["updated_at"]?.int ?? 0),
+                updatedBy: row["updated_by"]?.text ?? "",
+                deleted: row["deleted"]?.int == 1
+            ))
+        }
+
+        let memberRows = try db.rows("""
+            SELECT list_id,content_hash,present,position,updated_at,updated_by
+            FROM history_member_sync ORDER BY content_hash,list_id
+            """)
+        var membershipsByHash: [String: [SyncedClipboardMembership]] = [:]
+        for row in memberRows {
+            guard let listID = row["list_id"]?.text, let hash = row["content_hash"]?.text else { continue }
+            membershipsByHash[hash, default: []].append(SyncedClipboardMembership(
+                listID: listID,
+                present: row["present"]?.int == 1,
+                position: max(0, row["position"]?.int ?? 0),
+                updatedAtMs: max(0, row["updated_at"]?.int ?? 0),
+                updatedBy: row["updated_by"]?.text ?? ""
+            ))
+        }
+
+        let entryRows = try db.rows("""
+            SELECT content_hash,favorite,favorite_updated_at,favorite_updated_by,
+                   title,title_updated_at,title_updated_by,deleted_at,deleted_by
+            FROM history_entry_sync
+            ORDER BY content_hash
+            """)
+        var entries: [SyncedClipboardEntry] = []
+        entries.reserveCapacity(entryRows.count)
+        for row in entryRows {
+            guard let hash = row["content_hash"]?.text, Self.isHex64(hash) else { continue }
+            entries.append(SyncedClipboardEntry(
+                contentHash: hash,
+                title: row["title"]?.text ?? "",
+                titleUpdatedAtMs: max(0, row["title_updated_at"]?.int ?? 0),
+                titleUpdatedBy: row["title_updated_by"]?.text ?? "",
+                favorite: row["favorite"]?.int == 1,
+                favoriteUpdatedAtMs: max(0, row["favorite_updated_at"]?.int ?? 0),
+                favoriteUpdatedBy: row["favorite_updated_by"]?.text ?? "",
+                deletedAtMs: max(0, row["deleted_at"]?.int ?? 0),
+                deletedBy: row["deleted_by"]?.text ?? "",
+                memberships: membershipsByHash[hash] ?? []
+            ))
+        }
+
+        let digest = ClipboardCollectionSyncCodec.digest(lists: lists, entries: entries)
+        cachedCollectionDigest = digest
+        return digest
     }
 
     public func collectionSyncSnapshot(includePayloads: Bool = true) throws -> ClipboardCollectionSyncSnapshot {
@@ -302,6 +374,37 @@ extension ClipboardHistoryStore {
             LEFT JOIN history h ON h.content_hash=s.content_hash
             ORDER BY s.content_hash
             """)
+        var activeHistoryIDs: [String] = []
+        for row in entryRows {
+            guard let hash = row["content_hash"]?.text, Self.isHex64(hash),
+                  let historyID = row["history_id"]?.text else { continue }
+            let favorite = row["favorite"]?.int == 1
+            let memberships = membershipsByHash[hash] ?? []
+            if favorite || memberships.contains(where: { $0.present && activeListIDs.contains($0.listID) }) {
+                activeHistoryIDs.append(historyID)
+            }
+        }
+        var repsByHistoryID: [String: [[String: SQLiteValue]]] = [:]
+        if !activeHistoryIDs.isEmpty {
+            for chunkStart in stride(from: 0, to: activeHistoryIDs.count, by: 400) {
+                let slice = Array(activeHistoryIDs[chunkStart..<min(activeHistoryIDs.count, chunkStart + 400)])
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                let batch = try db.rows("""
+                    SELECT o.history_id,r.type,r.hash,r.size,b.hash AS blob_present
+                    FROM representations r
+                    JOIN offers o ON o.id=r.offer_id
+                    LEFT JOIN blobs b ON b.hash=r.hash
+                    WHERE o.history_id IN (\(placeholders))
+                    GROUP BY o.history_id,r.type
+                    ORDER BY o.history_id,r.type
+                    """, slice.map(SQLiteValue.text))
+                for rep in batch {
+                    guard let hid = rep["history_id"]?.text else { continue }
+                    repsByHistoryID[hid, default: []].append(rep)
+                }
+            }
+        }
+
         var entries: [SyncedClipboardEntry] = []
         entries.reserveCapacity(entryRows.count)
         for row in entryRows {
@@ -312,16 +415,7 @@ extension ClipboardHistoryStore {
             var formats: [SyncedClipboardFormat] = []
             var inlinePayloads: [String: String] = [:]
 
-            if isActive, let historyID = row["history_id"]?.text {
-                let repRows = try db.rows("""
-                    SELECT r.type,r.hash,r.size,b.inline_data,b.hash AS blob_present
-                    FROM representations r
-                    JOIN offers o ON o.id=r.offer_id
-                    LEFT JOIN blobs b ON b.hash=r.hash
-                    WHERE o.history_id=?
-                    GROUP BY r.type
-                    ORDER BY r.type
-                    """, [.text(historyID)])
+            if isActive, let historyID = row["history_id"]?.text, let repRows = repsByHistoryID[historyID] {
                 var totalSize = 0
                 var allLocal = true
                 for rep in repRows {
@@ -368,7 +462,9 @@ extension ClipboardHistoryStore {
             ))
         }
 
-        return ClipboardCollectionSyncSnapshot(lists: lists, entries: entries)
+        let snapshot = ClipboardCollectionSyncSnapshot(lists: lists, entries: entries)
+        cachedCollectionDigest = snapshot.digest
+        return snapshot
     }
 
     @discardableResult
@@ -648,6 +744,7 @@ extension ClipboardHistoryStore {
         }
 
         if changed || createdInlineBlobs {
+            invalidateCollectionSyncCache()
             try? sweepFiles()
             bestEffortPostWriteMaintenance()
         }
@@ -675,8 +772,6 @@ extension ClipboardHistoryStore {
                 "INSERT INTO history(id,content_hash,last_used,preview,favorite,offline_favorite,title,source_app_id) VALUES(?,?,?,'',0,0,'',?)",
                 [.text(historyID), .text(remote.contentHash), .integer(lastUsed), .text(sourceApp)]
             )
-            try db.execute("INSERT INTO history_fts(id,text) VALUES(?,'')", [.text(historyID)])
-            try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,'')", [.text(historyID)])
         }
 
         // Ensure an offer + representations exist for this history row so availability & prepare work.
@@ -736,8 +831,7 @@ extension ClipboardHistoryStore {
             "UPDATE history SET favorite=?,offline_favorite=CASE WHEN ?=0 THEN 0 ELSE offline_favorite END,title=? WHERE id=?",
             [.integer(favorite ? 1 : 0), .integer(favorite ? 1 : 0), .text(title), .text(historyID)]
         )
-        try db.execute("DELETE FROM history_title_fts WHERE id=?", [.text(historyID)])
-        try db.execute("INSERT INTO history_title_fts(id,title) VALUES(?,?)", [.text(historyID), .text(title)])
+        try replaceTitleFTS(for: historyID, title: title)
 
         let syncMemberships = try db.rows(
             "SELECT list_id,present,position FROM history_member_sync WHERE content_hash=?",
@@ -763,6 +857,7 @@ extension ClipboardHistoryStore {
     }
 
     public func missingCollectionBlobs() throws -> [CollectionBlobTarget] {
+        if let cachedMissingBlobs { return cachedMissingBlobs }
         let rows = try db.rows("""
             SELECT DISTINCT h.content_hash,r.type,r.size,r.hash
             FROM history h
@@ -791,6 +886,7 @@ extension ClipboardHistoryStore {
                 sha256: sha256
             ))
         }
+        cachedMissingBlobs = targets
         return targets
     }
 
@@ -893,6 +989,7 @@ extension ClipboardHistoryStore {
                 try indexText(bytes, for: historyID)
             }
         }
+        invalidateCollectionSyncCache()
         bestEffortPostWriteMaintenance()
         return true
     }

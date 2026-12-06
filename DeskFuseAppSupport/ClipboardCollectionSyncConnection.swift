@@ -69,9 +69,26 @@ public final class ClipboardCollectionSyncConnection {
             self.enqueue(message)
         }
         timer = Task { [weak self] in
+            var idleCycles = 0
             while !Task.isCancelled {
                 guard let self, !self.stopped else { return }
-                await self.poll()
+                let isIdleSynchronized: Bool
+                if case .synchronized = self.state,
+                   self.outbound == nil,
+                   self.inbound == nil,
+                   self.activeBlobFetch == nil,
+                   self.pendingBlobs.isEmpty,
+                   self.unavailableBlobs.isEmpty {
+                    isIdleSynchronized = true
+                } else {
+                    isIdleSynchronized = false
+                }
+                if !isIdleSynchronized || idleCycles >= 15 {
+                    idleCycles = 0
+                    await self.poll()
+                } else {
+                    idleCycles += 1
+                }
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
@@ -105,8 +122,22 @@ public final class ClipboardCollectionSyncConnection {
         }
     }
 
+    private static func estimatedByteCount(_ message: ClipboardCollectionSyncMessage) -> Int {
+        switch message {
+        case .summary, .ack, .request, .unavailable, .blobRequest, .blobUnavailable:
+            return 256
+        case let .page(_, _, _, _, _, lists, entries):
+            let entryBytes = entries.reduce(0) { sum, entry in
+                sum + 256 + entry.inlinePayloads.values.reduce(0) { $0 + $1.utf8.count }
+            }
+            return 512 + lists.count * 128 + entryBytes
+        case let .blobChunk(chunk):
+            return 256 + ((chunk.data.count * 4) / 3)
+        }
+    }
+
     private func enqueue(_ message: ClipboardCollectionSyncMessage) {
-        let bytes = (try? message.encoded().count) ?? 0
+        let bytes = Self.estimatedByteCount(message)
         guard queue.count < 32, queueBytes + bytes <= 4 * 1024 * 1024 else { return }
         queue.append(message)
         queueBytes += bytes
@@ -116,7 +147,7 @@ public final class ClipboardCollectionSyncConnection {
             defer { self.worker = nil }
             while !self.stopped, !Task.isCancelled, !self.queue.isEmpty {
                 let next = self.queue.removeFirst()
-                let size = (try? next.encoded().count) ?? 0
+                let size = Self.estimatedByteCount(next)
                 self.queueBytes = max(0, self.queueBytes - size)
                 do {
                     try await self.receive(next)

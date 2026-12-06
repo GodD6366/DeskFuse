@@ -19,7 +19,13 @@ enum SQLiteValue {
 /// Owned exclusively by ClipboardHistoryStore's actor; FULLMUTEX also keeps
 /// SQLite's destruction safe if actor deinit runs on a different executor.
 final class HistorySQLite {
+    private struct CachedStatement {
+        let statement: OpaquePointer
+        let columns: [String]
+    }
     private var handle: OpaquePointer?
+    private var statementCache: [String: CachedStatement] = [:]
+    private static let maximumCachedStatements = 128
     var isClosed: Bool { handle == nil }
     init(_ path: String) throws {
         var db: OpaquePointer?
@@ -32,7 +38,7 @@ final class HistorySQLite {
         sqlite3_busy_timeout(db, 2000)
         do {
             try execute("PRAGMA journal_mode=WAL")
-            try execute("PRAGMA synchronous=FULL")
+            try execute("PRAGMA synchronous=NORMAL")
             try execute("PRAGMA foreign_keys=ON")
             // Keep the WAL bounded even if a caller never runs maintenance.
             try execute("PRAGMA journal_size_limit=16777216")
@@ -42,24 +48,129 @@ final class HistorySQLite {
         } catch { close(); throw error }
     }
     private static let contains: @convention(c) (OpaquePointer?, Int32, UnsafeMutablePointer<OpaquePointer?>?) -> Void = { context, count, values in
-        guard count == 2, let values else { sqlite3_result_int(context, 0); return }
-        func string(_ value: OpaquePointer?) -> String? {
-            guard let value, let bytes = sqlite3_value_text(value) else { return nil }
-            return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(value))), as: UTF8.self)
+        guard count == 2, let values,
+              let v0 = values[0], let v1 = values[1],
+              let textPtr = sqlite3_value_text(v0),
+              let queryPtr = sqlite3_value_text(v1) else {
+            sqlite3_result_int(context, 0); return
         }
-        guard let text = string(values[0]), let query = string(values[1]) else { sqlite3_result_int(context, 0); return }
+        let textLen = Int(sqlite3_value_bytes(v0))
+        let queryLen = Int(sqlite3_value_bytes(v1))
+        if queryLen == 0 { sqlite3_result_int(context, 1); return }
+        if textLen < queryLen { sqlite3_result_int(context, 0); return }
+
+        var isPureASCII = true
+        var hasCaseSensitiveNonASCII = false
+        var hasASCIIUpperOrLower = false
+        var i = 0
+        while i < queryLen {
+            let b = queryPtr[i]
+            if b >= 0x80 {
+                isPureASCII = false
+                // 3-byte+ UTF-8 sequences in CJK/emoji ranges have no case folding; 2-byte sequences (Latin-1/Cyrillic/Greek) may.
+                if b < 0xE0 {
+                    hasCaseSensitiveNonASCII = true
+                    break
+                }
+            } else if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+                hasASCIIUpperOrLower = true
+            }
+            i += 1
+        }
+
+        if isPureASCII {
+            let limit = textLen - queryLen
+            let first = queryPtr[0]
+            let firstLower = (first >= 65 && first <= 90) ? (first &+ 32) : first
+            var pos = 0
+            while pos <= limit {
+                let c = textPtr[pos]
+                let cLower = (c >= 65 && c <= 90) ? (c &+ 32) : c
+                if cLower == firstLower {
+                    var matched = true
+                    var j = 1
+                    while j < queryLen {
+                        let tb = textPtr[pos + j]
+                        let qb = queryPtr[j]
+                        let tl = (tb >= 65 && tb <= 90) ? (tb &+ 32) : tb
+                        let ql = (qb >= 65 && qb <= 90) ? (qb &+ 32) : qb
+                        if tl != ql { matched = false; break }
+                        j += 1
+                    }
+                    if matched {
+                        sqlite3_result_int(context, 1)
+                        return
+                    }
+                }
+                pos += 1
+            }
+            sqlite3_result_int(context, 0)
+            return
+        }
+
+        if !hasCaseSensitiveNonASCII && !hasASCIIUpperOrLower {
+            let found = memmem(textPtr, textLen, queryPtr, queryLen) != nil
+            sqlite3_result_int(context, found ? 1 : 0)
+            return
+        }
+
+        let text = String(decoding: UnsafeBufferPointer(start: textPtr, count: textLen), as: UTF8.self)
+        let query = String(decoding: UnsafeBufferPointer(start: queryPtr, count: queryLen), as: UTF8.self)
         sqlite3_result_int(context, text.range(of: query, options: .caseInsensitive) == nil ? 0 : 1)
     }
     deinit { close() }
-    func close() { if let handle { sqlite3_close(handle); self.handle = nil } }
+    func close() {
+        clearStatementCache()
+        if let handle { sqlite3_close(handle); self.handle = nil }
+    }
+
+    func clearStatementCache() {
+        for entry in statementCache.values {
+            sqlite3_finalize(entry.statement)
+        }
+        statementCache.removeAll()
+    }
 
     func execute(_ sql: String, _ values: [SQLiteValue] = []) throws { _ = try rows(sql, values) }
 
-    func rows(_ sql: String, _ values: [SQLiteValue] = []) throws -> [[String: SQLiteValue]] {
+    private func prepareCached(_ sql: String) throws -> (statement: OpaquePointer, columns: [String], cacheable: Bool) {
         guard let handle else { throw HistoryError.cancelled }
+        if let cached = statementCache[sql] {
+            sqlite3_reset(cached.statement)
+            sqlite3_clear_bindings(cached.statement)
+            return (cached.statement, cached.columns, true)
+        }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw failure() }
-        defer { sqlite3_finalize(statement) }
+        let colCount = sqlite3_column_count(statement)
+        var columns: [String] = []
+        columns.reserveCapacity(Int(colCount))
+        for index in 0..<colCount {
+            columns.append(String(cString: sqlite3_column_name(statement, index)))
+        }
+        // Cache parameterized/static queries; skip dynamic IN (...) or PRAGMA statements with variable literals.
+        let isCacheable = sql.utf8.count <= 768 && !sql.contains(" IN (") && !sql.hasPrefix("PRAGMA ")
+        if isCacheable {
+            if statementCache.count >= Self.maximumCachedStatements {
+                clearStatementCache()
+            }
+            statementCache[sql] = CachedStatement(statement: statement, columns: columns)
+        }
+        return (statement, columns, isCacheable)
+    }
+
+    func rows(_ sql: String, _ values: [SQLiteValue] = []) throws -> [[String: SQLiteValue]] {
+        let prepared = try prepareCached(sql)
+        let statement = prepared.statement
+        let columns = prepared.columns
+        defer {
+            if prepared.cacheable {
+                sqlite3_reset(statement)
+                sqlite3_clear_bindings(statement)
+            } else {
+                sqlite3_finalize(statement)
+            }
+        }
         guard sqlite3_bind_parameter_count(statement) == values.count else { throw HistoryError.invalidData }
         // Standard SQLite ABI sentinel: SQLite copies bound Swift storage before
         // returning. No pointer survives its withCString/withUnsafeBytes scope.
@@ -79,13 +190,14 @@ final class HistorySQLite {
             guard status == SQLITE_OK else { throw failure() }
         }
         var result: [[String: SQLiteValue]] = []
+        let colCount = Int32(columns.count)
         while true {
             let status = sqlite3_step(statement)
             if status == SQLITE_DONE { return result }
             guard status == SQLITE_ROW else { throw failure() }
-            var row: [String: SQLiteValue] = [:]
-            for index in 0..<sqlite3_column_count(statement) {
-                let name = String(cString: sqlite3_column_name(statement, index))
+            var row: [String: SQLiteValue] = Dictionary(minimumCapacity: columns.count)
+            for index in 0..<colCount {
+                let name = columns[Int(index)]
                 switch sqlite3_column_type(statement, index) {
                 case SQLITE_INTEGER: row[name] = .integer(sqlite3_column_int64(statement, index))
                 case SQLITE_TEXT:
