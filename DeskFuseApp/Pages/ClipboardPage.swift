@@ -1597,18 +1597,13 @@ private struct ClipboardRecognizedTextCard: View {
                     }
                 } label: {
                     HStack(spacing: DFSpace.s) {
-                        DFIcon(.chevronRight, size: 12)
-                            .foregroundStyle(DFPalette.success)
-                            .rotationEffect(.degrees(expanded ? 90 : 0))
-                        Label("图片文字", systemImage: "text.viewfinder")
+                        Image(systemName: "text.viewfinder")
                             .font(DFType.bodyMedium)
                             .foregroundStyle(DFPalette.success)
-                        if !expanded {
-                            Text(collapsedSummary)
-                                .font(DFType.caption)
-                                .dfSecondaryText()
-                                .lineLimit(1)
-                        }
+                        Text(recognized.text.isEmpty ? "未识别到文字" : "\(recognized.text.count) 字")
+                            .font(DFType.detail.monospacedDigit())
+                            .dfSecondaryText()
+                            .lineLimit(1)
                         Spacer(minLength: 0)
                     }
                     .frame(minHeight: 28)
@@ -1660,10 +1655,6 @@ private struct ClipboardRecognizedTextCard: View {
         }
     }
 
-    private var collapsedSummary: String {
-        if recognized.text.isEmpty { return "未识别到文字" }
-        return "\(recognized.text.count) 字 · 点击展开"
-    }
 }
 
 private struct ClipboardWindowAccessor: NSViewRepresentable {
