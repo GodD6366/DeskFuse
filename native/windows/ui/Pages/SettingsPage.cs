@@ -56,6 +56,11 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         Rebuild();
     }
 
+    public void RefreshUpdates()
+    {
+        if (_tab == SettingsTab.About) Rebuild();
+    }
+
     private void BuildLayout()
     {
         var grid = new Grid();
@@ -462,12 +467,110 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         hero.Child = row;
         _contentStack.Children.Add(hero);
 
+        _contentStack.Children.Add(BuildUpdateSection());
+
         _contentStack.Children.Add(MakeSection("协议与当前范围", new UIElement[]
         {
             MakeValueRow("传输与安全", "TLS 1.3 · 双向证书互信 · deskfuse/2-tcp"),
             MakeValueRow("已接入核心能力", "局域网自动发现与双向配对 · 剪贴板历史与同步 · 双向键鼠共享 · Mac 远程桌面 · 局域网文件传输"),
             MakeValueRow("当前已知边界", "暂未包含 QUIC 传输、Windows 桌面反向串流与文件夹传输"),
         }));
+    }
+
+    private UIElement BuildUpdateSection()
+    {
+        var snap = _shell.Updates.GetSnapshot();
+        var rows = new System.Collections.Generic.List<UIElement>();
+
+        if (snap.Phase == WindowsUpdatePhase.Downloading)
+        {
+            var fraction = snap.TotalBytes > 0 ? Math.Clamp((double)snap.ReceivedBytes / snap.TotalBytes, 0, 1) : 0;
+            var pct = (int)Math.Round(fraction * 100);
+            var dlStack = new StackPanel { Spacing = 8, Padding = new Thickness(0, 12, 0, 12) };
+            var head = new Grid();
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var left = new TextBlock
+            {
+                Text = $"正在下载更新… {pct}%",
+                FontSize = 13.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(left, 0);
+            head.Children.Add(left);
+
+            var rightRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            rightRow.Children.Add(new TextBlock
+            {
+                Text = $"{DFFormat.Bytes((long)snap.ReceivedBytes)} / {DFFormat.Bytes((long)snap.TotalBytes)}",
+                FontSize = 12,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            var cancelBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "取消", MinHeight = 28, Padding = new Thickness(10, 4, 10, 4), FontSize = 12 };
+            cancelBtn.Click += (_, _) => _shell.Updates.CancelActiveUpdate();
+            rightRow.Children.Add(cancelBtn);
+            Grid.SetColumn(rightRow, 1);
+            head.Children.Add(rightRow);
+            dlStack.Children.Add(head);
+            dlStack.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = pct, Height = 5, Foreground = DFTheme.Brush("DFAccentBrush") });
+            rows.Add(dlStack);
+        }
+        else if (snap.Phase is WindowsUpdatePhase.Verifying or WindowsUpdatePhase.LaunchingInstaller)
+        {
+            var statusStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Padding = new Thickness(0, 12, 0, 12), VerticalAlignment = VerticalAlignment.Center };
+            statusStack.Children.Add(new ProgressRing { Width = 16, Height = 16, IsActive = true });
+            statusStack.Children.Add(new TextBlock
+            {
+                Text = snap.Phase == WindowsUpdatePhase.Verifying ? "正在校验安装包 SHA-256…" : "正在启动安装程序…",
+                FontSize = 13,
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            rows.Add(statusStack);
+        }
+        else if (snap.HasAvailableUpdate && snap.Offer is { } offer)
+        {
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var notesBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "查看更新内容", MinHeight = 28, Padding = new Thickness(12, 4, 12, 4), FontSize = 12 };
+            notesBtn.Click += (_, _) => _shell.OpenUpdateSheet();
+            var installBtn = new Button { Style = DFTheme.Style("DFPrimaryCtaButton"), Content = "立即更新", MinHeight = 28, Padding = new Thickness(12, 4, 12, 4), FontSize = 12 };
+            installBtn.Click += (_, _) => _shell.StartAvailableUpdate();
+            actions.Children.Add(notesBtn);
+            actions.Children.Add(installBtn);
+
+            rows.Add(MakeSettingRow(
+                $"发现新版本 {offer.VersionText}",
+                $"大小 {DFFormat.Bytes((long)offer.Size)}，校验 SHA-256 通过后启动安装程序完成更新。",
+                actions));
+        }
+        else
+        {
+            var statusTitle = snap.Phase == WindowsUpdatePhase.Failed && !string.IsNullOrWhiteSpace(snap.ErrorMessage)
+                ? "检查更新失败"
+                : (!string.IsNullOrWhiteSpace(snap.StatusNote) ? snap.StatusNote! : "自动更新已就绪");
+            var statusDetail = snap.Phase == WindowsUpdatePhase.Failed && !string.IsNullOrWhiteSpace(snap.ErrorMessage)
+                ? snap.ErrorMessage!
+                : (snap.LastCheckedAt is { } checkedAt
+                    ? $"每 12 小时自动检查一次更新 · 上次检查：{checkedAt:HH:mm}"
+                    : "每 12 小时自动从 GitHub Releases 检查更新，失败时回退独立站点镜像。");
+
+            var checkBtn = new Button
+            {
+                Style = DFTheme.Style("DFSecondaryButton"),
+                Content = snap.Phase == WindowsUpdatePhase.Checking ? "检查中…" : "检查更新",
+                IsEnabled = !snap.IsBusy,
+                MinHeight = 28,
+                Padding = new Thickness(12, 4, 12, 4),
+                FontSize = 12,
+            };
+            checkBtn.Click += (_, _) => _ = _shell.Updates.CheckForUpdatesAsync(userInitiated: true);
+            rows.Add(MakeSettingRow(statusTitle, statusDetail, checkBtn));
+        }
+
+        return MakeSection("软件更新", rows.ToArray());
     }
 
     private UIElement MakeSection(string title, UIElement[] rows)

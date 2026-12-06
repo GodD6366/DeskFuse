@@ -109,6 +109,7 @@ function normalize(release, sums) {
     published_at: release.published_at ?? null,
     created_at: release.created_at ?? null,
     html_url: release.html_url ?? '',
+    body: typeof release.body === 'string' ? release.body : '',
     assets: (release.assets ?? []).map((asset) => {
       const normalized = {
         name: asset.name,

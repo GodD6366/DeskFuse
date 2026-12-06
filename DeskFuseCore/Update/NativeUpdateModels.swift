@@ -437,14 +437,18 @@ public enum GitHubReleaseParser {
         }
 
         public let tagName: String
+        public let name: String?
+        public let body: String?
+        public let publishedAt: String?
         public let draft: Bool
         public let prerelease: Bool?
         public let htmlURL: String?
         public let assets: [Asset]
 
         enum CodingKeys: String, CodingKey {
-            case draft, prerelease, assets
+            case name, body, draft, prerelease, assets
             case tagName = "tag_name"
+            case publishedAt = "published_at"
             case htmlURL = "html_url"
         }
     }
@@ -470,6 +474,9 @@ public enum GitHubReleaseParser {
         public let size: UInt64
         public let sha256: String
         public let developerID: Bool
+        public let releaseTitle: String
+        public let releaseNotes: String
+        public let publishedAt: String?
 
         public init(
             tagName: String,
@@ -479,7 +486,10 @@ public enum GitHubReleaseParser {
             packageName: String,
             size: UInt64,
             sha256: String,
-            developerID: Bool
+            developerID: Bool,
+            releaseTitle: String = "",
+            releaseNotes: String = "",
+            publishedAt: String? = nil
         ) {
             self.tagName = tagName
             self.release = release
@@ -489,6 +499,13 @@ public enum GitHubReleaseParser {
             self.size = size
             self.sha256 = sha256
             self.developerID = developerID
+            self.releaseTitle = releaseTitle
+            self.releaseNotes = releaseNotes
+            self.publishedAt = publishedAt
+        }
+
+        public var parsedReleaseNotes: ParsedReleaseNotes {
+            UpdateReleaseNotesParser.parse(rawBody: releaseNotes, publishedAt: publishedAt)
         }
     }
 
@@ -562,6 +579,9 @@ public enum GitHubReleaseParser {
         sha256SumsText: String,
         releaseJSONBytes: Data,
         buildInfoBytes: Data,
+        releaseTitle: String = "",
+        releaseNotes: String = "",
+        publishedAt: String? = nil,
         sha256Hex: (Data) -> String
     ) throws -> VerifiedGitHubOffer {
         let sums = try parseSHA256SUMS(
@@ -608,7 +628,213 @@ public enum GitHubReleaseParser {
             packageName: zipAssetName,
             size: zipAssetSize,
             sha256: packageHash,
-            developerID: developerID
+            developerID: developerID,
+            releaseTitle: releaseTitle,
+            releaseNotes: releaseNotes,
+            publishedAt: publishedAt
         )
+    }
+}
+
+/// Structured user-facing changelog parsed from a GitHub Release body.
+public struct ParsedReleaseNotes: Equatable, Sendable {
+    public enum Block: Equatable, Sendable {
+        case heading(String)
+        case bullet(String)
+        case quote(String)
+        case paragraph(String)
+    }
+
+    public let headline: String?
+    public let publishedDate: String?
+    public let blocks: [Block]
+
+    public init(headline: String?, publishedDate: String?, blocks: [Block]) {
+        self.headline = headline
+        self.publishedDate = publishedDate
+        self.blocks = blocks
+    }
+
+    public var isEmpty: Bool {
+        (headline?.isEmpty ?? true) && blocks.isEmpty
+    }
+}
+
+/// Strips automated release packaging boilerplate emitted by `scripts/release.py`
+/// and splits user-facing changelog content into renderable blocks.
+public enum UpdateReleaseNotesParser {
+    private static let releaseScriptPreambleEnd = "The app zip is not a LAN-signed manifest."
+    private static let fallbackPreambleMarker = "Build/package checks do not establish"
+
+    public static func parse(rawBody: String, publishedAt: String? = nil) -> ParsedReleaseNotes {
+        let normalized = rawBody
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let body = stripAutomatedPreamble(normalized)
+        var lines = body.isEmpty ? [] : body.components(separatedBy: "\n")
+        var headline: String?
+        var parsedDate: String?
+
+        while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty {
+            lines.removeFirst()
+        }
+        if let first = lines.first, let header = parseChangelogMetaLine(first) {
+            parsedDate = header.date
+            headline = header.headline
+            lines.removeFirst()
+        }
+
+        let effectiveDate = parsedDate ?? extractISODate(publishedAt)
+        let blocks = parseBlocks(lines)
+        return ParsedReleaseNotes(headline: headline, publishedDate: effectiveDate, blocks: blocks)
+    }
+
+    private static func stripAutomatedPreamble(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        if let range = text.range(of: releaseScriptPreambleEnd),
+           text.distance(from: text.startIndex, to: range.lowerBound) <= 2000 {
+            return String(text[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if text.hasPrefix("macOS "),
+           let marker = text.range(of: fallbackPreambleMarker),
+           text.distance(from: text.startIndex, to: marker.lowerBound) <= 2000 {
+            let tail = text[marker.upperBound...]
+            if let breakRange = tail.range(of: "\n\n") {
+                return String(tail[breakRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return ""
+        }
+        return text
+    }
+
+    /// Parses leading CHANGELOG metadata lines such as:
+    /// `— 2026-12-06 · Windows 原生客户端随版本发布、配对即组网`
+    private static func parseChangelogMetaLine(_ rawLine: String) -> (date: String, headline: String?)? {
+        var trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        for prefix in ["—", "–", "-"] {
+            if trimmed.hasPrefix(prefix) {
+                trimmed = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        guard trimmed.count >= 10 else { return nil }
+        let datePart = String(trimmed.prefix(10))
+        guard isDateString(datePart) else { return nil }
+        let rest = String(trimmed.dropFirst(10)).trimmingCharacters(in: .whitespaces)
+        if rest.isEmpty {
+            return (datePart, nil)
+        }
+        var title = rest
+        for sep in ["·", "—", "–", "-", ":"] {
+            if title.hasPrefix(sep) {
+                title = String(title.dropFirst(sep.count)).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        return (datePart, title.isEmpty ? nil : title)
+    }
+
+    private static func extractISODate(_ iso: String?) -> String? {
+        guard let iso else { return nil }
+        let trimmed = iso.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 10 else { return nil }
+        let prefix = String(trimmed.prefix(10))
+        return isDateString(prefix) ? prefix : nil
+    }
+
+    private static func isDateString(_ value: String) -> Bool {
+        let chars = Array(value)
+        guard chars.count == 10, chars[4] == "-", chars[7] == "-" else { return false }
+        for idx in [0, 1, 2, 3, 5, 6, 8, 9] {
+            guard chars[idx].isASCII, chars[idx].isNumber else { return false }
+        }
+        return true
+    }
+
+    private static func parseBlocks(_ lines: [String]) -> [ParsedReleaseNotes.Block] {
+        var blocks: [ParsedReleaseNotes.Block] = []
+        var paragraphBuffer: [String] = []
+        var quoteBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: "\n")
+            paragraphBuffer.removeAll(keepingCapacity: true)
+            if !joined.isEmpty {
+                blocks.append(.paragraph(joined))
+            }
+        }
+
+        func flushQuote() {
+            guard !quoteBuffer.isEmpty else { return }
+            let joined = quoteBuffer.joined(separator: "\n")
+            quoteBuffer.removeAll(keepingCapacity: true)
+            if !joined.isEmpty {
+                blocks.append(.quote(joined))
+            }
+        }
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                flushQuote()
+                continue
+            }
+            if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                flushParagraph()
+                flushQuote()
+                continue
+            }
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                flushQuote()
+                blocks.append(.heading(heading))
+                continue
+            }
+            if let bullet = parseBullet(trimmed) {
+                flushParagraph()
+                flushQuote()
+                blocks.append(.bullet(bullet))
+                continue
+            }
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                let quoteText = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                if !quoteText.isEmpty {
+                    quoteBuffer.append(quoteText)
+                }
+                continue
+            }
+            flushQuote()
+            paragraphBuffer.append(trimmed)
+        }
+        flushParagraph()
+        flushQuote()
+        return blocks
+    }
+
+    private static func parseHeading(_ line: String) -> String? {
+        var idx = line.startIndex
+        var hashes = 0
+        while idx < line.endIndex, line[idx] == "#", hashes < 6 {
+            hashes += 1
+            idx = line.index(after: idx)
+        }
+        guard hashes > 0, idx < line.endIndex, line[idx] == " " else { return nil }
+        let title = String(line[idx...]).trimmingCharacters(in: .whitespaces)
+        return title.isEmpty ? nil : title
+    }
+
+    private static func parseBullet(_ line: String) -> String? {
+        for prefix in ["- ", "* ", "• "] {
+            if line.hasPrefix(prefix) {
+                let text = String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                return text.isEmpty ? nil : text
+            }
+        }
+        return nil
     }
 }

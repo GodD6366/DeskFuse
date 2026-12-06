@@ -280,4 +280,60 @@ struct NativeUpdateTests {
         #expect(throws: ControlProtocolError.unsupportedCapability) { try sending.update(.version(info)) }
         #expect(throws: ControlProtocolError.unsupportedCapability) { try sending.update(.offerRequest) }
     }
+
+    @Test func releaseNotesParserStripsAutomatedPreambleAndParsesStructuredBlocks() throws {
+        let rawBody = """
+        macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)
+
+        Website download: open the app zip and follow the install window.
+
+        **Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.
+
+        Source: `0123456789abcdef0123456789abcdef01234567` · Build: `561` · Release ID: `d5644d28-312e-47ac-a210-fb71c069c666`
+
+        Build/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.
+
+        — 2026-12-06 · Windows 原生客户端随版本发布、配对即组网
+
+        > 过渡提示：已配对设备会自动更新信任关系。
+
+        ### 新功能
+
+        - 配对即加入网络：A-B 与 A-C 配对后，B 与 C 自动互信并直连。
+        * 收藏与自定义列表跨设备同步。
+
+        ### 修复
+
+        修复跨设备粘贴弹窗被新复制打断的问题。
+        """
+
+        let parsed = UpdateReleaseNotesParser.parse(rawBody: rawBody, publishedAt: "2026-12-06T19:50:18Z")
+        #expect(!parsed.isEmpty)
+        #expect(parsed.publishedDate == "2026-12-06")
+        #expect(parsed.headline == "Windows 原生客户端随版本发布、配对即组网")
+        #expect(parsed.blocks == [
+            .quote("过渡提示：已配对设备会自动更新信任关系。"),
+            .heading("新功能"),
+            .bullet("配对即加入网络：A-B 与 A-C 配对后，B 与 C 自动互信并直连。"),
+            .bullet("收藏与自定义列表跨设备同步。"),
+            .heading("修复"),
+            .paragraph("修复跨设备粘贴弹窗被新复制打断的问题。"),
+        ])
+
+        // Hand-written notes without boilerplate stay intact and fall back to ISO published_at date.
+        let custom = UpdateReleaseNotesParser.parse(
+            rawBody: "- 优化自动更新体验\n- 修复剪贴板预览闪烁",
+            publishedAt: "2026-12-07T08:00:00Z"
+        )
+        #expect(custom.headline == nil)
+        #expect(custom.publishedDate == "2026-12-07")
+        #expect(custom.blocks == [
+            .bullet("优化自动更新体验"),
+            .bullet("修复剪贴板预览闪烁"),
+        ])
+
+        let empty = UpdateReleaseNotesParser.parse(rawBody: "   \n  ", publishedAt: "2026-12-07T08:00:00Z")
+        #expect(empty.isEmpty)
+        #expect(empty.publishedDate == "2026-12-07")
+    }
 }

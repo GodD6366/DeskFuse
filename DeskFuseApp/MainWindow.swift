@@ -173,6 +173,7 @@ final class MainWindowState: ObservableObject {
     @Published private(set) var devices: DevicesModel?
     @Published var selectedDeviceID = "__local__"
     @Published var helpPresented = false
+    @Published var updateSheetPresented = false
 
     let runtime: AppRuntime
     let history: HistoryModel
@@ -413,6 +414,13 @@ struct MainShellView: View {
         .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
         .modifier(PairingRequestAlert(devices: state.devices ?? runtime.devices))
         .sheet(isPresented: $cleanupPresented) { LegacyCleanupView(model: legacyCleanup) }
+        .sheet(isPresented: $state.updateSheetPresented) {
+            UpdateReleaseSheet(
+                runtime: runtime,
+                updates: runtime.updates,
+                close: { state.updateSheetPresented = false }
+            )
+        }
         .sheet(item: Binding(
             get: { autoMigration.blocksMainInterface ? nil : permissionCoordinator.inWindowRequest },
             set: { if $0 == nil { permissionCoordinator.dismissActivePrompt(markOnboardingCompleted: false) } }
@@ -486,6 +494,7 @@ struct MainShellView: View {
 
             Spacer(minLength: DFSpace.s)
 
+            CollapsedTopBarUpdatePill(updates: runtime.updates, openSheet: { state.updateSheetPresented = true })
             SidebarHealthButton(runtime: runtime, state: state, updates: runtime.updates)
             topBarOverflowMenu
         }
@@ -552,7 +561,8 @@ struct MainShellView: View {
                                      state.page = .microphone
                                  },
                                  openMigration: state.openMigration,
-                                 openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil)
+                                 openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil,
+                                 openUpdateSheet: { state.updateSheetPresented = true })
             case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in
                     let openPermissions: () -> Void = {
@@ -675,6 +685,7 @@ private struct MainSidebar: View {
             }
             .scrollIndicators(.never)
 
+            SidebarUpdateCard(updates: runtime.updates, openSheet: { state.updateSheetPresented = true })
             SidebarFooter(runtime: runtime, state: state)
         }
     }
@@ -898,16 +909,13 @@ extension MainWindowState {
                                           self.settingsCategory = .about
                                           self.page = .settings
                                       }))
-        } else if updates.hasAvailableUpdate {
-            let label = updates.newerPeerOffer?.offer.release.displayLabel
-                ?? updates.githubOffer?.release.displayLabel ?? ""
+        } else if let prompt = updates.activeUpdatePrompt {
             issues.append(HealthIssue(id: "update-available", tone: .accent, short: "有新版本",
-                                      title: "发现新版本 \(label)",
-                                      detail: updates.newerPeerOffer != nil ? "已配对设备有更新的局域网版本可直接安装。" : "可在设置 → 关于中一键更新。",
-                                      actionTitle: "前往更新",
+                                      title: "发现新版本 \(prompt.versionText)",
+                                      detail: prompt.cardHeadline,
+                                      actionTitle: "查看更新",
                                       action: {
-                                          self.settingsCategory = .about
-                                          self.page = .settings
+                                          self.updateSheetPresented = true
                                       }))
         }
         if let devices = runtime.devices {

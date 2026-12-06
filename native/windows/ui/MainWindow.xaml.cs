@@ -128,6 +128,7 @@ public sealed partial class MainWindow : Window, IAppShell
         ApplyThemeVisuals();
         RebuildShellIcons();
         BuildPages();
+        InitializeUpdater(isCaptureMode);
         NavigateInternal(NavPage.Clipboard, recordHistory: false);
 
         _pollTimer = DispatcherQueue.CreateTimer();
@@ -351,6 +352,14 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             _allowRealClose = true;
         }
+        if (msg == WmPowerBroadcast)
+        {
+            var eventId = wParam.ToInt32();
+            if (eventId == PbtApmResumeAutomatic || eventId == PbtApmResumeSuspend)
+            {
+                _updates.NotifySystemResume();
+            }
+        }
         if (msg == WmHotkey && wParam.ToInt64() == HistoryHotkeyId && _historyHotkeyRegistered)
         {
             DispatcherQueue.TryEnqueue(() => ToggleClipboardHistory());
@@ -390,6 +399,7 @@ public sealed partial class MainWindow : Window, IAppShell
         _pollTimer.Stop();
         _remoteTimer.Stop();
         _toastTimer.Stop();
+        DisposeUpdater();
         _trayIcon?.Dispose();
         _trayIcon = null;
         if (_hIconBig != IntPtr.Zero) { DestroyIcon(_hIconBig); _hIconBig = IntPtr.Zero; }
@@ -771,6 +781,8 @@ public sealed partial class MainWindow : Window, IAppShell
         UpdateNavigationVisuals();
         UpdateTopBarVisuals();
         UpdateStatusIndicators();
+        RefreshUpdateChrome();
+        if (_updateOverlayOpen) RebuildUpdateOverlay();
 
         foreach (var page in _pages.Values)
         {
@@ -1510,6 +1522,7 @@ public sealed partial class MainWindow : Window, IAppShell
         MainStageCard.BorderThickness = _sidebarVisible ? new Thickness(1, 1, 0, 0) : new Thickness(0, 1, 0, 0);
         ToolTipService.SetToolTip(SidebarToggleButton, _sidebarVisible ? "收起侧栏" : "显示侧栏");
         MenuToggleSidebar.Text = _sidebarVisible ? "隐藏侧栏" : "显示侧栏";
+        RefreshUpdateChrome();
         ScheduleRefreshTitleBarRegions();
     }
 
@@ -1597,6 +1610,15 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (UpdateReleaseOverlay.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.Escape)
+            {
+                CloseUpdateOverlay();
+                e.Handled = true;
+            }
+            return;
+        }
         if (QuickPreviewOverlay.Visibility == Visibility.Visible)
         {
             if (e.Key is VirtualKey.Escape or VirtualKey.Space)

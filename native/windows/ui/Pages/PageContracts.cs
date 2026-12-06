@@ -25,6 +25,7 @@ public enum SettingsTab
 public interface IAppShell
 {
     NativeBridge Engine { get; }
+    WindowsUpdateService Updates { get; }
     EngineState CurrentState { get; }
     ClipboardHistoryData CurrentHistory { get; }
     IntPtr WindowHandle { get; }
@@ -33,6 +34,8 @@ public interface IAppShell
     void SetSettingsBreadcrumb(SettingsTab tab);
     void ShowToast(string message);
     void OpenQuickPreview(ClipboardItem item);
+    void OpenUpdateSheet();
+    void StartAvailableUpdate();
     void OpenPairDialog();
     void ApplyThemePreference(string mode); // "system", "light", "dark"
     string ThemePreference { get; }
