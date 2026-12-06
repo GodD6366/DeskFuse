@@ -310,38 +310,9 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
             cgEvent.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(event.scrollPhase))
             cgEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(event.momentumPhase))
         }
-        postScroll(cgEvent, at: point)
-    }
-
-    /// The viewer already applied its own scroll direction and smoothing (natural scrolling, Mos…).
-    /// Posting through the HID tap would run this Mac's global scroll taps a second time and invert
-    /// the wheel, so deliver straight to the window under the point the way WindowServer would.
-    private func postScroll(_ event: CGEvent, at point: CGPoint) {
-        guard let (windowID, pid) = Self.topWindow(at: point) else {
-            post(event)
-            return
-        }
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
-        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
-        event.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
-        event.postToPid(pid)
-    }
-
-    private static func topWindow(at point: CGPoint) -> (CGWindowID, pid_t)? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-                as? [[String: Any]] else { return nil }
-        let ownPID = getpid()
-        for info in list {
-            guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != ownPID,
-                  let id = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
-                  let bounds = CGRect(dictionaryRepresentation: dict), bounds.contains(point) else { continue }
-            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 { continue }
-            // Menu bar and system chrome belong to WindowServer, which has no event port to post to.
-            if (info[kCGWindowOwnerName as String] as? String) == "Window Server" { return nil }
-            return (id, pid)
-        }
-        return nil
+        // The source carries MacSyntheticInput.marker, so DeskFuse's own wheel engine leaves the
+        // viewer's already-directed deltas alone. postToPid is not an option: apps ignore it for scroll.
+        post(cgEvent)
     }
 
     private func handleKeyLocked(sessionID: UUID, event: RemoteKeyEvent) {
