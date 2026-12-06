@@ -304,6 +304,9 @@ extension DevicesModel {
         inputEnvironmentEngine = engine
 
         if inputEnvironment != next {
+            if inputEnvironment?.roleState != next.roleState {
+                DFLog.info("input", "role \(String(describing: inputEnvironment?.roleState))→\(next.roleState) ssid=\(next.effectiveSSID != nil) conflict=\(next.conflict)")
+            }
             inputEnvironment = next
         }
 

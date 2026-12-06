@@ -543,6 +543,56 @@ struct InputEnvironmentTests {
         #expect(snapB.roleState == .controlled(controller: macA))
     }
 
+    /// Regression: a Mac that was explicitly enabled earlier (scene already settled,
+    /// so its temporary pick survived) must hand over when a peer later takes over;
+    /// otherwise both stay controller and every enter is denied with permissionDenied.
+    @Test func explicitTakeoverHandsOverFromEarlierExplicitController() {
+        let mbp = Self.makeDevice(0xA1).fingerprint
+        let mini = Self.makeDevice(0xA2).fingerprint
+        var engines = [mbp: InputEnvironmentEngine(localDevice: mbp), mini: InputEnvironmentEngine(localDevice: mini)]
+        var now: UInt64 = 1_000
+        func trusted(_ id: String) -> Set<String> { Set([mbp, mini]).subtracting([id]) }
+        func exchange(_ messages: [String: [InputLeaseWireMessage]] = [:]) {
+            for (from, to) in [(mbp, mini), (mini, mbp)] {
+                for message in (messages[from] ?? []) + [engines[from]!.presenceMessage()] {
+                    switch message {
+                    case let .controllerPresence(isController, ssid, preferred, claimed, paused):
+                        engines[to]!.receivePresence(from: from, isController: isController, ssid: ssid, preferred: preferred,
+                                                     claimedAtMs: claimed, receiverPaused: paused, nowMs: now, trustedPeers: trusted(to))
+                    case let .controllerSelection(controller, ssid, remember):
+                        engines[to]!.receiveSelection(from: from, controller: controller, ssid: ssid, remember: remember,
+                                                      trustedPeers: trusted(to), wallClockMs: now)
+                    default: break
+                    }
+                }
+            }
+            for id in [mbp, mini] {
+                engines[id]!.tick(nowMs: now, trustedPeers: trusted(id), connectedPeers: trusted(id), activeIncomingPeer: nil, isActivelyControlling: false)
+            }
+            now += 2_000
+        }
+        func enable(_ id: String) {
+            let out = engines[id]!.enableLocalController(wallClockMs: now, nowMs: now, trustedPeers: trusted(id),
+                                                         connectedPeers: trusted(id), activeIncomingPeer: nil, isActivelyControlling: false)
+            for _ in 0..<3 { exchange([id: out]) }
+        }
+        func role(_ id: String) -> InputLocalRoleState { engines[id]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(id)).roleState }
+
+        for id in [mbp, mini] { engines[id]!.observeLocalSSID("S.H.I.E.L.D.") }
+        exchange()
+        enable(mbp)
+        #expect(role(mbp) == .activeController)
+        #expect(role(mini) == .controlled(controller: mbp))
+
+        enable(mini)
+        #expect(role(mini) == .activeController)
+        #expect(role(mbp) == .controlled(controller: mini))
+
+        enable(mbp)
+        #expect(role(mbp) == .activeController)
+        #expect(role(mini) == .controlled(controller: mbp))
+    }
+
     @Test func screenIncludedPeersAllowsTwoScreensAmongTenClipboardPeers() throws {
         let local = Self.makeDevice(0xA0)
         let peers = (1 ... 10).map { Self.makeDevice(UInt8(0xA0 + $0)) }

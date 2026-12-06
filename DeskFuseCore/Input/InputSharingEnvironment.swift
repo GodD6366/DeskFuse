@@ -159,6 +159,17 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             receiverPaused: receiverPaused,
             seenMs: nowMs
         )
+        // A newer same-scene claim outranks an older explicit pick; otherwise the
+        // pick counts as a unanimous rule and both Macs stay controller forever.
+        if let claim = cleanClaim, let temporary = temporaryController, temporary != peer,
+           cleanSSID == nil || cleanSSID == effectiveSSID {
+            let temporaryClaim: UInt64? = temporary == localDevice
+                ? (localControllerEnabled ? localClaimedAtMs : nil)
+                : (peers[temporary]?.isController == true ? peers[temporary]?.claimedAtMs : nil)
+            if temporaryClaim.map({ claim > $0 }) ?? true {
+                temporaryController = nil
+            }
+        }
         // If a paused remote controller starts a fresh enable cycle (newer claim timestamp),
         // lift the pause for the old cycle just like v1 activation intents.
         if pausedController == peer,
