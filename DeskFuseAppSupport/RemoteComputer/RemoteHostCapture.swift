@@ -95,6 +95,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     private var currentScaleFactor: Double = 2.0
     private var currentApplicationState: RemoteApplicationWindowState = .active
     private var lastAvailableWindows: [RemoteAppWindowInfo] = []
+    private var lastPinnedPrimaryFrame: CGRect?
     private var emptyWindowsSince: ContinuousClock.Instant?
     private var lastTitlebarTint: RemoteTitlebarTint?
     private var lastTitlebarSampleAt: CFAbsoluteTime = 0
@@ -436,6 +437,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 currentScaleFactor = handle.scaleFactor
                 currentApplicationState = resolvedSnap.visibleWindowCount == 0 ? .emptyWindows : .active
                 lastAvailableWindows = resolvedSnap.availableWindows
+                lastPinnedPrimaryFrame = resolvedSnap.pinnedPrimaryFrame
                 emptyWindowsSince = resolvedSnap.visibleWindowCount == 0 ? ContinuousClock.now : nil
             }
 
@@ -494,15 +496,16 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         }
 
         let (latestShowBar, preset) = stateLock.withLock { (showsMenuBar, quality) }
-        let region = await MainActor.run { () -> RemoteVirtualCaptureRegion in
+        let (region, updatedPinned) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, CGRect?) in
             let reg = RemoteVirtualDisplayManager.shared.captureRegion(
                 for: updated.displayID,
                 showsMenuBar: latestShowBar
             )
             if self.kind == .application {
                 self.appCoordinator?.refitAfterDisplayResize(visibleQuartzFrame: reg.visibleQuartzFrame)
+                return (reg, self.appCoordinator?.currentPinnedFrame)
             }
-            return reg
+            return (reg, nil)
         }
 
         let logical = region.sourceRect.size
@@ -518,6 +521,9 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             currentQuartzBounds = region.quartzBounds
             currentLogicalSize = logical
             currentPixelSize = pixels
+            if self.kind == .application {
+                lastPinnedPrimaryFrame = updatedPinned
+            }
             currentScaleFactor = updated.scaleFactor
             if kind == .application, let pid = currentAppPID {
                 return .application(
@@ -614,10 +620,14 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
 
     public func focusAppWindow(_ windowID: UInt32) async {
         guard kind == .application else { return }
-        await MainActor.run {
+        let updatedPinned = await MainActor.run { () -> CGRect? in
             self.appCoordinator?.focusWindow(windowID: windowID)
+            return self.appCoordinator?.currentPinnedFrame
         }
-        stateLock.withLock { currentWindowID = windowID }
+        stateLock.withLock {
+            currentWindowID = windowID
+            lastPinnedPrimaryFrame = updatedPinned
+        }
         emitSurface(availableDisplays: nil, availableWindows: nil)
     }
 
@@ -865,8 +875,8 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     }
 
     private func pollApplicationVirtualSpace() async {
-        let (displayID, pid, showBar, prevTitle, prevWindows, prevState, prevWindowID) = stateLock.withLock {
-            (currentDisplayID, currentAppPID, showsMenuBar, currentTitle, lastAvailableWindows, currentApplicationState, currentWindowID)
+        let (displayID, pid, showBar, prevTitle, prevWindows, prevState, prevWindowID, prevPinnedFrame) = stateLock.withLock {
+            (currentDisplayID, currentAppPID, showsMenuBar, currentTitle, lastAvailableWindows, currentApplicationState, currentWindowID, lastPinnedPrimaryFrame)
         }
         guard let displayID else { return }
 
@@ -875,13 +885,15 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
 
         // Fast background WindowServer precheck: avoid synchronous cross-process AX Mach IPC
         // on @MainActor whenever the target app is alive, all its windows stay inside this
-        // virtual display, and the window list & titles are unchanged.
+        // virtual display, the primary window hasn't moved off its pinned frame, and the window
+        // list & titles are unchanged.
         if let pid, prevWindowID != nil, !prevWindows.isEmpty, prevState == .active {
             let quick = RemoteAppVirtualSpaceCoordinator.quickWindowCheck(
                 pid: pid,
                 displayBounds: displayBounds,
                 expectedPrimaryID: prevWindowID,
                 expectedPrimaryTitle: prevTitle,
+                expectedPrimaryPinnedFrame: prevPinnedFrame,
                 expectedWindows: prevWindows
             )
             if quick == .steady {
@@ -930,8 +942,13 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 currentWindowID = snap.primaryWindowID
                 currentApplicationState = nextState
                 lastAvailableWindows = snap.availableWindows
+                lastPinnedPrimaryFrame = snap.pinnedPrimaryFrame
             }
             emitSurface(availableDisplays: nil, availableWindows: snap.availableWindows)
+        } else if snap.pinnedPrimaryFrame != prevPinnedFrame {
+            stateLock.withLock {
+                lastPinnedPrimaryFrame = snap.pinnedPrimaryFrame
+            }
         }
     }
 
