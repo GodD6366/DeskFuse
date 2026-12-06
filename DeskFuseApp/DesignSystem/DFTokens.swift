@@ -162,6 +162,8 @@ enum DFPalette {
     static let success = dynamic(light: (0x28, 0xA7, 0x45), dark: (0x34, 0xC7, 0x59))
     static let warning = dynamic(light: (0xED, 0x8B, 0x23), dark: (0xF5, 0x9E, 0x38))
     static let danger = dynamic(light: (0xE5, 0x39, 0x35), dark: (0xFF, 0x5E, 0x57))
+    /// Yellow middle step of a green/yellow/red quality scale; `warning` is orange like Thunderbolt.
+    static let caution = dynamic(light: (0xC9, 0x9A, 0x00), dark: (0xFF, 0xD6, 0x0A))
     static let beta = warning
     /// Wired links stay teal so they never read as the green "online" status.
     static let linkWired = dynamic(light: (0x0E, 0x9F, 0x8E), dark: (0x3F, 0xD0, 0xBD))

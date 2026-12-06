@@ -520,7 +520,7 @@ struct DevicesPageView: View {
                     }
                 }
                 Spacer(minLength: DFSpace.s)
-                RouteLatencyBars(level: RouteLatencyBars.level(rtt: rtt, unreachable: !active), tint: medium.tint, scale: 1.6)
+                RouteLatencyBars(level: RouteLatencyBars.level(rtt: rtt, unreachable: !active), scale: 1.6)
             }
             Text(linkText)
                 .font(DFType.detail)
@@ -1376,7 +1376,7 @@ private struct PeerDetailView: View {
             Group {
                 if let rtt = item.rttMs {
                     Text(rtt == 0 ? "<1 ms" : "\(rtt) ms")
-                        .foregroundStyle(item.isLowestLatency || item.active ? DFPalette.success : DFPalette.secondaryText(scheme))
+                        .foregroundStyle(RouteLatencyBars.tint(level: RouteLatencyBars.level(rtt: rtt, unreachable: false)))
                 } else {
                     Text(unreachable ? "不可达" : "—")
                         .foregroundStyle(unreachable ? DFPalette.warning : DFPalette.tertiaryText(scheme))
@@ -1385,10 +1385,7 @@ private struct PeerDetailView: View {
             .font(DFType.detail.monospacedDigit())
             .frame(minWidth: 44, alignment: .trailing)
 
-            RouteLatencyBars(
-                level: RouteLatencyBars.level(rtt: item.rttMs, unreachable: unreachable),
-                tint: unreachable ? DFPalette.warning : tint
-            )
+            RouteLatencyBars(level: RouteLatencyBars.level(rtt: item.rttMs, unreachable: unreachable))
         }
         .padding(.horizontal, DFSpace.s)
         .padding(.vertical, 6)
@@ -1476,7 +1473,6 @@ private struct PeerDetailView: View {
 /// Signal-strength style meter so link quality reads without parsing numbers.
 private struct RouteLatencyBars: View {
     let level: Int
-    let tint: Color
     var scale: CGFloat = 1
     @Environment(\.colorScheme) private var scheme
 
@@ -1490,11 +1486,16 @@ private struct RouteLatencyBars: View {
         }
     }
 
+    /// Colour follows latency, not the medium: green fast, yellow middling, red slow.
+    static func tint(level: Int) -> Color {
+        level >= 3 ? DFPalette.success : level == 2 ? DFPalette.caution : DFPalette.danger
+    }
+
     var body: some View {
         HStack(alignment: .bottom, spacing: 2) {
             ForEach(1...4, id: \.self) { bar in
                 Capsule()
-                    .fill(bar <= level ? tint : DFPalette.tertiaryText(scheme).opacity(0.35))
+                    .fill(bar <= level ? Self.tint(level: level) : DFPalette.tertiaryText(scheme).opacity(0.35))
                     .frame(width: 3 * scale, height: CGFloat(4 + bar * 3) * scale)
             }
         }
