@@ -33,6 +33,7 @@ final class HistoryPanelModel: ObservableObject {
     @Published var dockRevealed = false
     @Published var pasteTargetName: String?
     @Published var editingTitleEntry: HistoryEntry?
+    @Published var creatingListEntry: HistoryEntry?
     @Published private(set) var previewingID: UUID?
     @Published private(set) var appearance: NativeAppearanceMode
 
@@ -128,6 +129,7 @@ final class HistoryPanelModel: ObservableObject {
         status = ""
         copying = false
         editingTitleEntry = nil
+        creatingListEntry = nil
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
@@ -493,6 +495,34 @@ final class HistoryPanelModel: ObservableObject {
         }
     }
 
+    func requestCreateList(for entry: HistoryEntry) {
+        creatingListEntry = entry
+    }
+
+    /// 新建手动列表并把发起右键菜单的条目加入其中。
+    func createList(named name: String, adding entry: HistoryEntry) {
+        guard let session = runtime.session else {
+            showStatus("历史库尚未打开，列表未创建。", error: true)
+            return
+        }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard trimmed.utf8.count <= HistoryCollectionLimits.standard.listNameBytes else {
+            showStatus("列表名称过长，请缩短后重试。", error: true)
+            return
+        }
+        Task { [weak self] in
+            do {
+                let created = try await session.createList(name: trimmed)
+                try await session.addListMember(entry.id, to: created.id)
+                self?.runtime.historyChanged()
+            } catch {
+                self?.runtime.historyChanged()
+                self?.showStatus(HistoryPresentation.recovery(error), error: true)
+            }
+        }
+    }
+
     func delete(_ id: UUID) {
         guard let session = runtime.session else { return }
         let currentIndex = rows.firstIndex { $0.id == id }
@@ -722,6 +752,7 @@ final class HistoryPanelModel: ObservableObject {
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         editingTitleEntry = nil
+        creatingListEntry = nil
         loading = false
         commandHeld = false
         copying = false
@@ -801,6 +832,14 @@ struct HistoryPanelView: View {
         )) { item in
             HistoryPanelTitleEditor(title: item.entry.title) { updated in
                 model.rename(item.entry.id, title: updated)
+            }
+        }
+        .sheet(item: Binding(
+            get: { model.creatingListEntry.map(TitleSheetItem.init(entry:)) },
+            set: { if $0 == nil { model.creatingListEntry = nil } }
+        )) { item in
+            HistoryPanelListCreator { name in
+                model.createList(named: name, adding: item.entry)
             }
         }
         .onChange(of: model.focusToken) { _, _ in
@@ -1219,6 +1258,7 @@ struct HistoryPanelView: View {
             onEditContent: { point in onEditContent(entry, point) },
             onOpenInPreview: { onOpenInPreview(entry) },
             onToggleList: { targetList in model.toggleListMembership(entry, listID: targetList) },
+            onCreateList: { model.requestCreateList(for: entry) },
             onDelete: { model.delete(entry.id) },
             onPreview: { model.previewFromMenu(entry, displayMode: displayMode) },
             onSendToPeer: { peerID in onSendToPeer(entry, peerID) },

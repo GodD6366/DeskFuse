@@ -43,6 +43,7 @@ struct HistoryPanelMenuContext {
     let onEditContent: (NSPoint) -> Void
     let onOpenInPreview: () -> Void
     let onToggleList: (String) -> Void
+    let onCreateList: () -> Void
     let onDelete: () -> Void
     let onPreview: () -> Void
     let onSendToPeer: (DeviceID) -> Void
@@ -194,16 +195,14 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
             }
 
             submenu("添加到列表") { child in
-                if value.lists.isEmpty {
-                    add("请先新建手动列表", to: child, enabled: false, action: {})
-                } else {
-                    for list in value.lists {
-                        let present = entry.listIDs.contains(list.id)
-                        add(list.name, to: child, checked: present) {
-                            value.onToggleList(list.id)
-                        }
+                for list in value.lists {
+                    let present = entry.listIDs.contains(list.id)
+                    add(list.name, to: child, checked: present) {
+                        value.onToggleList(list.id)
                     }
                 }
+                if !value.lists.isEmpty { child.addItem(.separator()) }
+                add("新建列表…", to: child, image: "plus", action: value.onCreateList)
             }
             menu.addItem(.separator())
             add("删除", to: menu, image: "delete.left", action: value.onDelete)
@@ -254,6 +253,49 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 NSMenu.popUpContextMenu(menu, with: event, for: self)
             }
         }
+    }
+}
+
+// MARK: - 新建列表弹窗（右键“添加到列表 → 新建列表…”，创建后自动加入当前条目）
+
+struct HistoryPanelListCreator: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @State private var name = ""
+    let onCreate: (String) -> Void
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.l) {
+            Text("新建列表").font(DFType.pageTitle.weight(.bold))
+            TextField("列表名称", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($focused)
+                .onSubmit(save)
+            Text("创建后会把这条内容加入新列表；列表只改变分组，不会复制或删除历史内容。")
+                .font(DFType.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("创建", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.dfPrimary)
+                    .disabled(trimmed.isEmpty)
+            }
+        }
+        .padding(DFSpace.xl)
+        .frame(width: 360)
+        .onAppear { focused = true }
+    }
+
+    private func save() {
+        guard !trimmed.isEmpty else { return }
+        onCreate(trimmed)
+        dismiss()
     }
 }
 
