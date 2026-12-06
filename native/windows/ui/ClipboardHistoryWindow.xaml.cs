@@ -1,12 +1,18 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics;
 using Windows.System;
@@ -16,83 +22,209 @@ namespace DeskFuse.Windows;
 
 internal sealed partial class ClipboardHistoryWindow : Window
 {
-    private static readonly Filter All = new("全部");
-    private static readonly Filter Images = new("图片", Kind: "image");
-    private static readonly Filter Favorites = new("收藏", FavoritesOnly: true);
-    private const double WindowWidth = 440;
-    private const double WindowHeight = 650;
+    private const double VerticalWidth = 440;
+    private const double VerticalMaxHeight = 780;
+    private const double VerticalMinHeight = 360;
+    private const double DockHeight = 320;
+    private const double DockCardWidth = 252;
+    private const double DockCardHeight = 234;
+    private const int MaxRenderedItems = 120;
+
+    private const int GwlExStyle = -20;
+    private const nint WsExToolWindow = 0x00000080;
+    private const nint WsExAppWindow = 0x00040000;
+    private const uint DwmwaUseImmersiveDarkMode = 20;
+    private const uint DwmwaWindowCornerPreference = 33;
+    private const uint DwmwcpRound = 2;
+
+    private static readonly Filter AllFilter = new("all", "全部", DFIconKind.Grid);
+    private static readonly Filter ImageFilter = new("image", "图片", DFIconKind.Image, Kind: "image");
+    private static readonly Filter FavoritesFilter = new("favorites", "收藏", DFIconKind.Star, FavoritesOnly: true);
 
     private readonly NativeBridge _engine;
-    private readonly Action<ClipboardItem, bool, IntPtr> _onCommit;
+    private readonly ClipboardHistoryHost _host;
     private readonly IntPtr _hwnd;
+    private readonly bool _acrylicSupported;
+
     private ClipboardHistoryData _history = new();
-    private IntPtr _pasteTarget;
-    private ClipboardItem? _previewedItem;
+    private EngineState _state = new();
+    private List<ClipboardItem> _filteredItems = new();
+    private readonly Dictionary<string, CardVisualHandle> _cardHandles = new();
+    private readonly Dictionary<(string Path, int DecodeWidth), BitmapImage> _thumbnailCache = new();
+    private List<ClipboardItem>[] _masonryColumns = Array.Empty<List<ClipboardItem>>();
+
+    private ClipboardQuickPreviewWindow? _previewWindow;
+    private Filter _activeFilter = AllFilter;
+    private string _query = "";
+    private string? _selectedItemId;
+    private bool _isDockMode;
+    private bool _isGridMode;
+    private bool _isDark;
+    private bool _ctrlHeld;
+    private bool _searchFocused;
     private bool _visible;
     private bool _closing;
-    private bool _refreshing;
+    private bool _syncingSearch;
+    private bool _captureMode;
+    private int _suppressAutoDismissCount;
+    private IntPtr _pasteTarget;
+    private string? _pasteTargetName;
+    private string? _errorMessage;
 
-    public ClipboardHistoryWindow(NativeBridge engine, Action<ClipboardItem, bool, IntPtr> onCommit)
+    public UIElement CaptureRoot => Root;
+
+    public ClipboardHistoryWindow(
+        NativeBridge engine,
+        ClipboardHistoryHost host,
+        bool initialDockMode = false,
+        bool initialGridMode = false)
     {
         _engine = engine;
-        _onCommit = onCommit;
+        _host = host;
+        _isDockMode = initialDockMode;
+        _isGridMode = initialGridMode;
+
         InitializeComponent();
         Title = "剪贴板历史";
         _hwnd = WindowNative.GetWindowHandle(this);
+
+        _acrylicSupported = DesktopAcrylicController.IsSupported();
+        if (_acrylicSupported)
+        {
+            try { SystemBackdrop = new DesktopAcrylicBackdrop(); }
+            catch { _acrylicSupported = false; }
+        }
+
+        ConfigureBorderlessChrome();
+        WireEvents();
+        ApplyTheme(_host.GetTheme());
+    }
+
+    private void ConfigureBorderlessChrome()
+    {
         var presenter = OverlappedPresenter.Create();
         presenter.IsResizable = false;
         presenter.IsMaximizable = false;
         presenter.IsMinimizable = false;
         presenter.IsAlwaysOnTop = true;
+        presenter.SetBorderAndTitleBar(hasBorder: true, hasTitleBar: false);
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
+
+        var exStyle = GetWindowLongPtr(_hwnd, GwlExStyle);
+        exStyle = (exStyle | WsExToolWindow) & ~WsExAppWindow;
+        SetWindowLongPtr(_hwnd, GwlExStyle, exStyle);
+
+        uint cornerPref = DwmwcpRound;
+        DwmSetWindowAttribute(_hwnd, DwmwaWindowCornerPreference, ref cornerPref, sizeof(uint));
+    }
+
+    private void WireEvents()
+    {
         AppWindow.Closing += (_, args) =>
         {
             if (_closing) return;
             args.Cancel = true;
             Dismiss();
         };
+
         Activated += (_, args) =>
         {
-            if (args.WindowActivationState == WindowActivationState.Deactivated) Dismiss();
+            if (args.WindowActivationState == WindowActivationState.Deactivated)
+            {
+                ScheduleAutoDismissCheck();
+            }
         };
-        HistoryList.Loaded += (_, _) => FocusHistory();
+
         Root.PreviewKeyDown += OnPreviewKeyDown;
+        Root.PreviewKeyUp += OnPreviewKeyUp;
         Root.CharacterReceived += OnCharacterReceived;
-        Search.TextChanged += (_, _) => RebuildRows();
-        Filters.SelectionChanged += (_, _) => RebuildRows();
-        HistoryList.ItemClick += (_, args) => HistoryList.SelectedItem = args.ClickedItem;
-        HistoryList.DoubleTapped += (_, _) => Commit(paste: true);
-        HistoryList.SelectionChanged += (_, _) =>
-        {
-            if (!_refreshing) UpdateSelection();
-        };
-        PreviewButton.Click += (_, _) => TogglePreview();
-        ClosePreviewButton.Click += (_, _) => ClosePreview();
-        CopyButton.Click += (_, _) => Commit(paste: false);
-        PasteButton.Click += (_, _) => Commit(paste: true);
+
+        ColumnSearchBox.TextChanged += (_, _) => OnSearchTextChanged(ColumnSearchBox);
+        DockSearchBox.TextChanged += (_, _) => OnSearchTextChanged(DockSearchBox);
+        ColumnSearchBox.GotFocus += (_, _) => SetSearchFocused(true);
+        ColumnSearchBox.LostFocus += (_, _) => SetSearchFocused(false);
+        DockSearchBox.GotFocus += (_, _) => SetSearchFocused(true);
+        DockSearchBox.LostFocus += (_, _) => SetSearchFocused(false);
+
+        ColumnSearchClearBtn.Click += (_, _) => ClearSearch();
+        DockSearchClearBtn.Click += (_, _) => ClearSearch();
+
+        ColumnPasteButton.Click += (_, _) => CommitSelected(paste: true, plainText: false);
+        DockPasteButton.Click += (_, _) => CommitSelected(paste: true, plainText: false);
+
+        // Forward vertical mouse wheel to horizontal scrolling in Dock rail and filter tab tracks.
+        DockRailScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
+        ColumnFilterScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
+        DockFilterScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
     }
 
-    public void Toggle(ClipboardHistoryData history, string theme, IntPtr target = default)
+    public void Toggle(ClipboardHistoryData history, EngineState state, string theme, IntPtr target = default)
     {
-        if (_visible)
+        if (_visible && !_captureMode)
         {
             Dismiss();
             return;
         }
+
+        _captureMode = false;
         _pasteTarget = target != IntPtr.Zero ? target : GetForegroundWindow();
+        if (_pasteTarget == _hwnd) _pasteTarget = IntPtr.Zero;
+        _pasteTargetName = ResolveWindowAppName(_pasteTarget);
+
         _history = history;
-        _refreshing = true;
-        Search.Text = "";
-        RebuildFilters(All);
-        _refreshing = false;
-        RebuildRows(preserveSelection: false);
+        _state = state;
+        _errorMessage = null;
+        _ctrlHeld = false;
+        _activeFilter = AllFilter;
+        SetQueryInternal("");
+
         ApplyTheme(theme);
-        MoveToPointer();
+        SyncModeVisibility();
+        RebuildAllViews(preserveSelection: false);
+        PositionWindow(atPointer: true);
+
         _visible = true;
         AppWindow.Show();
         Activate();
-        FocusHistory();
+        ReleaseInitialSearchFocus();
+    }
+
+    public async Task ShowForCaptureAsync(
+        ClipboardHistoryData history,
+        EngineState state,
+        string theme,
+        bool dockMode,
+        bool gridMode)
+    {
+        _captureMode = true;
+        _previewWindow?.HidePreview();
+        _history = history;
+        _state = state;
+        _isDockMode = dockMode;
+        _isGridMode = gridMode;
+        _errorMessage = null;
+        _ctrlHeld = false;
+        _activeFilter = AllFilter;
+        SetQueryInternal("");
+        _pasteTargetName = "Visual Studio Code";
+
+        ApplyTheme(theme);
+        SyncModeVisibility();
+        RebuildAllViews(preserveSelection: false);
+        PositionWindow(atPointer: false, centerForCapture: true);
+
+        _visible = true;
+        AppWindow.Show();
+        await Task.Delay(120);
+    }
+
+    public UIElement? OpenPreviewForCapture()
+    {
+        var item = SelectedItem ?? _filteredItems.FirstOrDefault();
+        if (item is null) return null;
+        EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: false);
+        return _previewWindow!.CaptureRoot;
     }
 
     public void UpdateHistory(ClipboardHistoryData history)
@@ -100,30 +232,51 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (_history.Revision == history.Revision) return;
         _history = history;
         if (!_visible) return;
-        _refreshing = true;
-        RebuildFilters(Filters.SelectedItem as Filter ?? All);
-        _refreshing = false;
-        RebuildRows();
+        ValidateActiveFilter();
+        RebuildFilterTabs();
+        RebuildCards(preserveSelection: true);
+        RebuildFooterAndPeerPills();
+    }
+
+    public void UpdateState(EngineState state)
+    {
+        _state = state;
+        if (!_visible) return;
+        RebuildFooterAndPeerPills();
     }
 
     public void ApplyTheme(string theme)
     {
-        var dark = theme switch
+        _isDark = theme switch
         {
             "dark" => true,
             "light" => false,
             _ => Application.Current.RequestedTheme == ApplicationTheme.Dark,
         };
-        Root.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
-        if (AppWindowTitleBar.IsCustomizationSupported())
-            AppWindow.TitleBar.PreferredTheme = dark ? TitleBarTheme.Dark : TitleBarTheme.Light;
+        DFTheme.IsDark = _isDark;
+        Root.RequestedTheme = _isDark ? ElementTheme.Dark : ElementTheme.Light;
+        Root.Background = _acrylicSupported
+            ? DFTheme.Brush("DFGlassSurfaceScrimBrush")
+            : DFTheme.Brush("DFGlassSurfaceOpaqueBrush");
+
+        uint darkFlag = _isDark ? 1u : 0u;
+        DwmSetWindowAttribute(_hwnd, DwmwaUseImmersiveDarkMode, ref darkFlag, sizeof(uint));
+
+        StyleStaticChrome();
+        _previewWindow?.ApplyTheme(_isDark);
+        if (_visible)
+        {
+            RebuildAllViews(preserveSelection: true);
+        }
     }
 
     public void Dismiss()
     {
         if (!_visible) return;
         _visible = false;
-        ClosePreview(focusHistory: false);
+        _captureMode = false;
+        _ctrlHeld = false;
+        _previewWindow?.HidePreview();
         AppWindow.Hide();
     }
 
@@ -131,185 +284,568 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         _closing = true;
         _visible = false;
+        _previewWindow?.Close();
+        _previewWindow = null;
         base.Close();
     }
 
-    private void RebuildFilters(Filter selected)
+    private ClipboardItem? SelectedItem =>
+        _selectedItemId is null ? null : _filteredItems.FirstOrDefault(i => i.Id == _selectedItemId);
+
+    private void SyncModeVisibility()
     {
-        var filters = new List<Filter> { All, Images, Favorites };
-        filters.AddRange(_history.Lists.Select(list => new Filter(list.Name, ListId: list.Id)));
-        Filters.ItemsSource = filters;
-        Filters.SelectedItem = filters.FirstOrDefault(filter => filter == selected) ?? All;
+        ColumnHost.Visibility = _isDockMode ? Visibility.Collapsed : Visibility.Visible;
+        DockHost.Visibility = _isDockMode ? Visibility.Visible : Visibility.Collapsed;
+        UpdateDockStatusToast();
     }
 
-    private void RebuildRows(bool preserveSelection = true)
+    private void ToggleLayout()
     {
-        if (_refreshing) return;
-        var currentId = preserveSelection ? (HistoryList.SelectedItem as ClipboardItem)?.Id : null;
-        var query = Search.Text.Trim();
-        var filter = Filters.SelectedItem as Filter ?? All;
-        var rows = _history.Items.Where(item => filter.Matches(item) &&
-            (query.Length == 0 || item.Title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.Preview.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.FormatLabel.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                item.Source.Contains(query, StringComparison.OrdinalIgnoreCase))).ToList();
-        _refreshing = true;
-        HistoryList.ItemsSource = rows;
-        HistoryList.SelectedItem = rows.FirstOrDefault(item => item.Id == currentId) ?? rows.FirstOrDefault();
-        _refreshing = false;
-        EmptyText.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        EmptyText.Text = query.Length == 0 && filter == All ? "还没有剪贴板记录" : "没有匹配的历史";
-        UpdateSelection();
-    }
-
-    private void UpdateSelection()
-    {
-        var selected = HistoryList.SelectedItem as ClipboardItem;
-        PreviewButton.IsEnabled = CopyButton.IsEnabled = PasteButton.IsEnabled = selected is not null;
-        if (Preview.Visibility != Visibility.Visible) return;
-        if (selected is null) ClosePreview(focusHistory: false);
-        else ShowPreview(selected);
-    }
-
-    private void TogglePreview()
-    {
-        if (Preview.Visibility == Visibility.Visible) ClosePreview();
-        else if (HistoryList.SelectedItem is ClipboardItem item) ShowPreview(item);
-    }
-
-    private void ShowPreview(ClipboardItem item)
-    {
-        if (_previewedItem is { } shown && shown.Id == item.Id &&
-            shown.ImagePath == item.ImagePath && shown.Preview == item.Preview && shown.ByteCount == item.ByteCount) return;
-        _previewedItem = item;
-        PreviewMetadata.Text = $"{item.FormatLabel} · {DFFormat.Bytes(item.ByteCount)}";
-        var isImage = Uri.TryCreate(item.ImagePath, UriKind.Absolute, out var image) && image.IsFile;
-        PreviewImage.Visibility = isImage ? Visibility.Visible : Visibility.Collapsed;
-        PreviewScroll.Visibility = isImage ? Visibility.Collapsed : Visibility.Visible;
-        PreviewImage.Source = isImage ? new BitmapImage(image) : null;
-        if (!isImage)
+        _suppressAutoDismissCount++;
+        try
         {
-            var value = _engine.GetHistoryText(item.Id);
-            PreviewText.Text = string.IsNullOrEmpty(value) ? item.Preview : value;
+            _previewWindow?.HidePreview();
+            _isDockMode = !_isDockMode;
+            _host.SavePanelLayout(_isDockMode, _isGridMode);
+            SyncModeVisibility();
+            SyncSearchBoxesFromQuery();
+            RebuildAllViews(preserveSelection: true);
+            PositionWindow(atPointer: false);
+            Activate();
+            FocusPanelSink();
         }
-        Preview.Visibility = Visibility.Visible;
+        finally
+        {
+            DispatcherQueue.TryEnqueue(() => _suppressAutoDismissCount = Math.Max(0, _suppressAutoDismissCount - 1));
+        }
     }
 
-    private void ClosePreview(bool focusHistory = true)
+    private void SetGridMode(bool grid)
     {
-        _previewedItem = null;
-        Preview.Visibility = Visibility.Collapsed;
-        PreviewImage.Source = null;
-        PreviewText.Text = "";
-        if (focusHistory) FocusHistory();
+        if (_isGridMode == grid) return;
+        _isGridMode = grid;
+        _host.SavePanelLayout(_isDockMode, _isGridMode);
+        RebuildToolClusters();
+        RebuildCards(preserveSelection: true);
+        FocusPanelSink();
     }
 
-    private void Commit(bool paste)
+    private void SelectFilter(Filter next)
     {
-        if (HistoryList.SelectedItem is not ClipboardItem item) return;
+        if (_activeFilter.Key == next.Key) return;
+        _activeFilter = next;
+        RebuildFilterTabs();
+        RebuildCards(preserveSelection: false);
+        RebuildFooterAndPeerPills();
+        if (_previewWindow?.IsVisible == true)
+        {
+            if (SelectedItem is { } sel)
+                _previewWindow.FollowItem(sel, GetCurrentWindowRect(), _isDockMode);
+            else
+                _previewWindow.HidePreview();
+        }
+    }
+
+    private void ValidateActiveFilter()
+    {
+        if (_activeFilter.ListId is not null && !_history.Lists.Any(l => l.Id == _activeFilter.ListId))
+        {
+            _activeFilter = AllFilter;
+        }
+    }
+
+    private void OnSearchTextChanged(TextBox source)
+    {
+        if (_syncingSearch) return;
+        _query = source.Text ?? "";
+        SyncSearchBoxesFromQuery(except: source);
+        UpdateSearchDecorations();
+        RebuildCards(preserveSelection: true);
+        RebuildFooterAndPeerPills();
+    }
+
+    private void SetQueryInternal(string value)
+    {
+        _query = value;
+        SyncSearchBoxesFromQuery();
+        UpdateSearchDecorations();
+    }
+
+    private void SyncSearchBoxesFromQuery(TextBox? except = null)
+    {
+        _syncingSearch = true;
+        try
+        {
+            if (!ReferenceEquals(except, ColumnSearchBox) && ColumnSearchBox.Text != _query)
+                ColumnSearchBox.Text = _query;
+            if (!ReferenceEquals(except, DockSearchBox) && DockSearchBox.Text != _query)
+                DockSearchBox.Text = _query;
+        }
+        finally
+        {
+            _syncingSearch = false;
+        }
+    }
+
+    private void ClearSearch()
+    {
+        SetQueryInternal("");
+        RebuildCards(preserveSelection: true);
+        RebuildFooterAndPeerPills();
+        FocusPanelSink();
+    }
+
+    private void SetSearchFocused(bool focused)
+    {
+        _searchFocused = focused;
+        UpdateSearchBorders();
+    }
+
+    private TextBox ActiveSearchBox => _isDockMode ? DockSearchBox : ColumnSearchBox;
+
+    private void FocusSearchBox()
+    {
+        _previewWindow?.HidePreview();
+        var box = ActiveSearchBox;
+        box.Focus(FocusState.Keyboard);
+        box.Select(box.Text.Length, 0);
+    }
+
+    private void FocusPanelSink()
+    {
+        FocusSink.Focus(FocusState.Programmatic);
+    }
+
+    private void ReleaseInitialSearchFocus()
+    {
+        FocusPanelSink();
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusPanelSink);
+    }
+
+    private void SelectItem(string itemId, bool scrollIntoView = false, bool followPreview = true)
+    {
+        var previousId = _selectedItemId;
+        _selectedItemId = itemId;
+
+        if (previousId is not null && previousId != itemId && _cardHandles.TryGetValue(previousId, out var prevHandle))
+        {
+            ApplyCardSelectionVisual(prevHandle, selected: false);
+        }
+        if (_cardHandles.TryGetValue(itemId, out var nextHandle))
+        {
+            ApplyCardSelectionVisual(nextHandle, selected: true);
+            if (scrollIntoView)
+            {
+                nextHandle.CardBorder.StartBringIntoView(new BringIntoViewOptions
+                {
+                    AnimationDesired = false,
+                    VerticalAlignmentRatio = 0.5,
+                    HorizontalAlignmentRatio = 0.5,
+                });
+            }
+        }
+
+        UpdatePasteButtonState();
+        if (followPreview && _previewWindow?.IsVisible == true && SelectedItem is { } selected)
+        {
+            _previewWindow.FollowItem(selected, GetCurrentWindowRect(), _isDockMode);
+        }
+    }
+
+    private void CommitSelected(bool paste, bool plainText)
+    {
+        var item = SelectedItem;
+        if (item is null) return;
+        CommitItem(item, paste, plainText);
+    }
+
+    private void CommitItem(ClipboardItem item, bool paste, bool plainText)
+    {
         var target = _pasteTarget;
         Dismiss();
-        _onCommit(item, paste, target);
+        _host.Commit(item, paste, plainText, target);
     }
 
-    private void FocusHistory()
+    private ClipboardQuickPreviewWindow EnsurePreviewWindow()
     {
-        if (!_visible) return;
-        if (HistoryList.SelectedItem is { } selected)
-        {
-            HistoryList.ScrollIntoView(selected);
-            if (HistoryList.ContainerFromItem(selected) is ListViewItem row && row.Focus(FocusState.Programmatic)) return;
-        }
-        HistoryList.Focus(FocusState.Programmatic);
+        _previewWindow ??= new ClipboardQuickPreviewWindow(
+            _engine,
+            onNavigate: key => HandleNavigationKey(key),
+            onCommit: paste => CommitSelected(paste, plainText: false),
+            onClosedByUser: () =>
+            {
+                if (_visible)
+                {
+                    Activate();
+                    FocusPanelSink();
+                }
+            },
+            onDeactivatedOutside: ScheduleAutoDismissCheck);
+        return _previewWindow;
     }
+
+    private void ToggleQuickPreview()
+    {
+        var item = SelectedItem;
+        if (item is null) return;
+        var preview = EnsurePreviewWindow();
+        if (preview.IsVisible && preview.CurrentItemId == item.Id)
+        {
+            preview.HidePreview();
+            Activate();
+            FocusPanelSink();
+        }
+        else
+        {
+            preview.ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: true);
+        }
+    }
+
+    private void OpenQuickPreviewForItem(ClipboardItem item)
+    {
+        SelectItem(item.Id, scrollIntoView: false, followPreview: false);
+        EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: true);
+    }
+
+    private void ScheduleAutoDismissCheck()
+    {
+        if (!_visible || _captureMode || _suppressAutoDismissCount > 0) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(55);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_visible || _captureMode || _suppressAutoDismissCount > 0) return;
+                var fg = GetForegroundWindow();
+                if (fg == _hwnd) return;
+                if (_previewWindow is { IsVisible: true } && fg == _previewWindow.Handle) return;
+                Dismiss();
+            });
+        });
+    }
+
+    // MARK: - Keyboard Contract (macOS HistoryPanelController Parity)
 
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (e.Key == VirtualKey.Control && !_ctrlHeld)
+        {
+            _ctrlHeld = true;
+            RefreshShortcutBadgeOpacities();
+        }
+
+        if (_suppressAutoDismissCount > 0) return;
+
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
-        var inSearch = ReferenceEquals(focused, Search);
-        var control = IsDown(VirtualKey.Control);
-        var alt = IsDown(VirtualKey.Menu);
-        var shift = IsDown(VirtualKey.Shift);
-        if (e.Key == VirtualKey.F && control && !alt)
+        bool inSearch = ReferenceEquals(focused, ColumnSearchBox) || ReferenceEquals(focused, DockSearchBox);
+        bool ctrl = IsKeyDown(VirtualKey.Control);
+        bool alt = IsKeyDown(VirtualKey.Menu);
+        bool shift = IsKeyDown(VirtualKey.Shift);
+
+        // Ctrl + F focuses search box
+        if (e.Key == VirtualKey.F && ctrl && !alt && !shift)
         {
-            ClosePreview(focusHistory: false);
-            Search.Focus(FocusState.Keyboard);
+            FocusSearchBox();
+            e.Handled = true;
+            return;
         }
-        else if (e.Key == VirtualKey.Escape)
+
+        // Ctrl + 1..9 quick paste (matches macOS Cmd+1..9)
+        if (ctrl && !alt && !shift)
         {
-            if (Filters.IsDropDownOpen) return;
-            if (Preview.Visibility == Visibility.Visible) ClosePreview();
-            else if (Search.Text.Length > 0) { Search.Text = ""; FocusHistory(); }
-            else if (Filters.SelectedItem as Filter != All) { Filters.SelectedItem = All; FocusHistory(); }
-            else Dismiss();
+            int digit = e.Key switch
+            {
+                >= VirtualKey.Number1 and <= VirtualKey.Number9 => (int)e.Key - (int)VirtualKey.Number1,
+                >= VirtualKey.NumberPad1 and <= VirtualKey.NumberPad9 => (int)e.Key - (int)VirtualKey.NumberPad1,
+                _ => -1,
+            };
+            if (digit >= 0 && digit < _filteredItems.Count)
+            {
+                var target = _filteredItems[digit];
+                SelectItem(target.Id, scrollIntoView: false, followPreview: false);
+                CommitItem(target, paste: true, plainText: false);
+                e.Handled = true;
+                return;
+            }
         }
-        else if (e.Key == VirtualKey.Enter && !control && !shift && !ReferenceEquals(focused, Filters))
+
+        // Ctrl + C copies selected item (unless user has selected text in Search box)
+        if (e.Key == VirtualKey.C && ctrl && !alt && !shift)
         {
-            Commit(paste: !alt);
+            if (inSearch && !string.IsNullOrEmpty(ActiveSearchBox.SelectedText)) return;
+            if (SelectedItem is not null)
+            {
+                CommitSelected(paste: false, plainText: false);
+                e.Handled = true;
+                return;
+            }
         }
-        else if (e.Key == VirtualKey.C && control && !alt && !inSearch && string.IsNullOrEmpty(PreviewText.SelectedText))
+
+        // Enter pastes; Alt+Enter copies without pasting
+        if (e.Key == VirtualKey.Enter && !ctrl && !shift)
         {
-            Commit(paste: false);
+            if (SelectedItem is not null)
+            {
+                CommitSelected(paste: !alt, plainText: false);
+                e.Handled = true;
+            }
+            return;
         }
-        else if (e.Key == VirtualKey.Space && !control && !alt && !shift && !inSearch && focused is not Button && !ReferenceEquals(focused, Filters))
+
+        if (ctrl || alt || shift) return;
+
+        // Space toggles Quick Preview when search isn't focused
+        if (e.Key == VirtualKey.Space)
         {
-            TogglePreview();
+            if (inSearch) return;
+            ToggleQuickPreview();
+            e.Handled = true;
+            return;
         }
-        else if (e.Key is VirtualKey.Up or VirtualKey.Down && !control && !alt && !shift && !ReferenceEquals(focused, Filters) && HistoryList.Items.Count > 0)
+
+        // Esc layered dismiss: Quick Preview -> Search -> Filter -> Close panel
+        if (e.Key == VirtualKey.Escape)
         {
-            var offset = e.Key == VirtualKey.Up ? -1 : 1;
-            HistoryList.SelectedIndex = Math.Clamp(HistoryList.SelectedIndex + offset, 0, HistoryList.Items.Count - 1);
-            FocusHistory();
+            if (_previewWindow?.IsVisible == true)
+            {
+                _previewWindow.HidePreview();
+                FocusPanelSink();
+            }
+            else if (!string.IsNullOrEmpty(_query))
+            {
+                ClearSearch();
+            }
+            else if (_activeFilter.Key != AllFilter.Key)
+            {
+                SelectFilter(AllFilter);
+                FocusPanelSink();
+            }
+            else
+            {
+                Dismiss();
+            }
+            e.Handled = true;
+            return;
         }
-        else return;
-        e.Handled = true;
+
+        // Backspace / Delete removes selected item (when not typing in search)
+        if (e.Key is VirtualKey.Delete or VirtualKey.Back)
+        {
+            if (inSearch) return;
+            if (SelectedItem is { } target)
+            {
+                _ = RequestDeleteItemAsync(target);
+                e.Handled = true;
+            }
+            return;
+        }
+
+        // Arrow navigation
+        if (e.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.Left or VirtualKey.Right)
+        {
+            if (inSearch && e.Key is VirtualKey.Left or VirtualKey.Right) return;
+            if (HandleNavigationKey(e.Key))
+            {
+                if (inSearch) FocusPanelSink();
+                e.Handled = true;
+            }
+        }
+    }
+
+    private void OnPreviewKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Control && _ctrlHeld)
+        {
+            _ctrlHeld = false;
+            RefreshShortcutBadgeOpacities();
+        }
     }
 
     private void OnCharacterReceived(UIElement sender, CharacterReceivedRoutedEventArgs e)
     {
+        if (_suppressAutoDismissCount > 0) return;
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
-        if (ReferenceEquals(focused, Search) || ReferenceEquals(focused, Filters) || IsDown(VirtualKey.Control) || IsDown(VirtualKey.Menu)) return;
-        var character = (int)e.Character;
-        if (character < 0x21 || character > 0x10ffff || character is >= 0x7f and <= 0x9f or >= 0xd800 and <= 0xdfff) return;
-        ClosePreview(focusHistory: false);
-        Search.Focus(FocusState.Keyboard);
-        Search.Text += char.ConvertFromUtf32(character);
-        Search.Select(Search.Text.Length, 0);
+        if (ReferenceEquals(focused, ColumnSearchBox) || ReferenceEquals(focused, DockSearchBox)) return;
+        if (IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Menu)) return;
+
+        int ch = e.Character;
+        if (ch < 0x21 || ch > 0x10ffff || ch is >= 0x7f and <= 0x9f or >= 0xd800 and <= 0xdfff) return;
+
+        _previewWindow?.HidePreview();
+        var box = ActiveSearchBox;
+        box.Focus(FocusState.Keyboard);
+        box.Text += char.ConvertFromUtf32(ch);
+        box.Select(box.Text.Length, 0);
         e.Handled = true;
     }
 
-    private void MoveToPointer()
+    private bool HandleNavigationKey(VirtualKey key)
     {
-        if (!GetCursorPos(out var pointer)) return;
-        var area = DisplayArea.GetFromPoint(pointer, DisplayAreaFallback.Nearest).WorkArea;
-        AppWindow.Move(new PointInt32(pointer.X, pointer.Y));
-        var dpiScale = Math.Max(1, GetDpiForWindow(_hwnd) / 96.0);
-        var margin = (int)(8 * dpiScale);
-        var width = Math.Max(1, Math.Min((int)(WindowWidth * dpiScale), area.Width - margin * 2));
-        var height = Math.Max(1, Math.Min((int)(WindowHeight * dpiScale), area.Height - margin * 2));
-        var x = pointer.X + margin + width <= area.X + area.Width
-            ? pointer.X + margin : pointer.X - width - margin;
-        AppWindow.MoveAndResize(new RectInt32(
-            Math.Clamp(x, area.X, area.X + area.Width - width),
-            Math.Clamp(pointer.Y, area.Y, area.Y + area.Height - height), width, height));
+        if (_filteredItems.Count == 0) return false;
+
+        if (_isDockMode)
+        {
+            if (key is not (VirtualKey.Left or VirtualKey.Right)) return false;
+            int idx = _filteredItems.FindIndex(i => i.Id == _selectedItemId);
+            int next = idx < 0 ? 0 : Math.Clamp(idx + (key == VirtualKey.Right ? 1 : -1), 0, _filteredItems.Count - 1);
+            SelectItem(_filteredItems[next].Id, scrollIntoView: true, followPreview: true);
+            return true;
+        }
+
+        if (_isGridMode)
+        {
+            var nextId = ClipboardPanelFormatting.NavigateMasonry(_masonryColumns, _selectedItemId, key);
+            if (nextId is not null)
+            {
+                SelectItem(nextId, scrollIntoView: true, followPreview: true);
+                return true;
+            }
+            return false;
+        }
+
+        if (key is not (VirtualKey.Up or VirtualKey.Down)) return false;
+        int cur = _filteredItems.FindIndex(i => i.Id == _selectedItemId);
+        int targetIdx = cur < 0 ? 0 : Math.Clamp(cur + (key == VirtualKey.Down ? 1 : -1), 0, _filteredItems.Count - 1);
+        SelectItem(_filteredItems[targetIdx].Id, scrollIntoView: true, followPreview: true);
+        return true;
     }
 
-    private static bool IsDown(VirtualKey key) =>
+    private void OnHorizontalWheelScroll(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is not ScrollViewer sv || sv.ScrollableWidth <= 0.5) return;
+        var props = e.GetCurrentPoint(sv).Properties;
+        int delta = props.MouseWheelDelta;
+        if (delta == 0) return;
+
+        // Vertical wheel translates cleanly to horizontal scroll (macOS forwardWheelToHorizontal parity).
+        double step = props.IsHorizontalMouseWheel ? delta : -delta;
+        double target = Math.Clamp(sv.HorizontalOffset + step * 0.85, 0, sv.ScrollableWidth);
+        sv.ChangeView(target, null, null, disableAnimation: false);
+        e.Handled = true;
+    }
+
+    // MARK: - Positioning (Vertical at Pointer / In-Place, Dock at Bottom Full-Width)
+
+    private void PositionWindow(bool atPointer, bool centerForCapture = false)
+    {
+        PointInt32 anchorPoint;
+        if (atPointer && GetCursorPos(out var cursor))
+        {
+            anchorPoint = cursor;
+        }
+        else
+        {
+            var rect = GetCurrentWindowRect();
+            anchorPoint = rect.Width > 0
+                ? new PointInt32(rect.X + rect.Width / 2, rect.Y + rect.Height / 2)
+                : new PointInt32(100, 100);
+        }
+
+        var area = DisplayArea.GetFromPoint(anchorPoint, DisplayAreaFallback.Nearest).WorkArea;
+        // Move briefly into target monitor so GetDpiForWindow returns the exact monitor DPI.
+        AppWindow.Move(new PointInt32(area.X + 16, area.Y + 16));
+        var dpiScale = Math.Max(1.0, GetDpiForWindow(_hwnd) / 96.0);
+        var margin = (int)Math.Round(8 * dpiScale);
+
+        if (_isDockMode)
+        {
+            int dockW = Math.Max((int)Math.Round(360 * dpiScale), area.Width - margin * 2);
+            int dockH = Math.Min((int)Math.Round(DockHeight * dpiScale), Math.Max(220, area.Height - margin * 2));
+            int x = area.X + (area.Width - dockW) / 2;
+            int y = area.Y + area.Height - dockH - margin;
+            AppWindow.MoveAndResize(new RectInt32(x, Math.Max(area.Y + margin, y), dockW, dockH));
+            return;
+        }
+
+        int width = Math.Min((int)Math.Round(VerticalWidth * dpiScale), Math.Max(320, area.Width - margin * 2));
+        double logicalWorkH = area.Height / dpiScale;
+        double logicalHeight = Math.Min(VerticalMaxHeight, Math.Max(VerticalMinHeight, logicalWorkH - 40));
+        int height = Math.Min((int)Math.Round(logicalHeight * dpiScale), Math.Max(280, area.Height - margin * 2));
+
+        int vx, vy;
+        if (centerForCapture)
+        {
+            vx = area.X + (area.Width - width) / 2;
+            vy = area.Y + (area.Height - height) / 2;
+        }
+        else if (atPointer)
+        {
+            int offset = (int)Math.Round(12 * dpiScale);
+            vx = anchorPoint.X + offset + width <= area.X + area.Width - margin
+                ? anchorPoint.X + offset
+                : anchorPoint.X - width - offset;
+            vy = anchorPoint.Y - (int)Math.Round(16 * dpiScale);
+        }
+        else
+        {
+            // Vertical in-place (switched from Dock): right edge of current monitor (macOS applyVerticalInPlaceFrame).
+            vx = area.X + area.Width - width - margin;
+            vy = area.Y + margin;
+        }
+
+        vx = Math.Clamp(vx, area.X + margin, Math.Max(area.X + margin, area.X + area.Width - width - margin));
+        vy = Math.Clamp(vy, area.Y + margin, Math.Max(area.Y + margin, area.Y + area.Height - height - margin));
+        AppWindow.MoveAndResize(new RectInt32(vx, vy, width, height));
+    }
+
+    private RectInt32 GetCurrentWindowRect()
+    {
+        var pos = AppWindow.Position;
+        var size = AppWindow.Size;
+        return new RectInt32(pos.X, pos.Y, size.Width, size.Height);
+    }
+
+    private static string? ResolveWindowAppName(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        try
+        {
+            _ = GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0 || pid == (uint)Environment.ProcessId) return null;
+            using var proc = Process.GetProcessById((int)pid);
+            try
+            {
+                var desc = proc.MainModule?.FileVersionInfo?.FileDescription?.Trim();
+                if (!string.IsNullOrWhiteSpace(desc) && desc.Length <= 32) return desc;
+            }
+            catch { }
+            if (!string.IsNullOrWhiteSpace(proc.ProcessName)) return proc.ProcessName;
+        }
+        catch { }
+        return null;
+    }
+
+    private static bool IsKeyDown(VirtualKey key) =>
         (InputKeyboardSource.GetKeyStateForCurrentThread(key) & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
 
-    private sealed record Filter(string Label, string? Kind = null, bool FavoritesOnly = false, string? ListId = null)
+    private sealed record Filter(
+        string Key,
+        string Label,
+        DFIconKind Icon,
+        string? Kind = null,
+        bool FavoritesOnly = false,
+        string? ListId = null)
     {
-        public bool Matches(ClipboardItem item) => (Kind is null || item.Kind == Kind) &&
-            (!FavoritesOnly || item.Favorite) && (ListId is null || item.ListIds.Contains(ListId));
-        public override string ToString() => Label;
+        public bool Matches(ClipboardItem item) =>
+            (Kind is null || item.Kind == Kind) &&
+            (!FavoritesOnly || item.Favorite) &&
+            (ListId is null || item.ListIds.Contains(ListId));
     }
 
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
+    private sealed class CardVisualHandle
+    {
+        public required Border CardBorder { get; init; }
+        public required Border SelectionWash { get; init; }
+        public Border? ShortcutBadge { get; init; }
+        public TextBlock? ShortcutText { get; init; }
+        public bool IsHovering { get; set; }
+    }
 
-    [DllImport("user32.dll")]
-    private static extern bool GetCursorPos(out PointInt32 point);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out PointInt32 point);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetWindowLongPtr(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern nint SetWindowLongPtr(IntPtr hWnd, int nIndex, nint dwNewLong);
+    [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, uint dwAttribute, ref uint pvAttribute, int cbAttribute);
 }

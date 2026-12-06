@@ -7,6 +7,20 @@ using Windows.System;
 
 namespace DeskFuse.Windows;
 
+internal sealed class ClipboardHistoryHost
+{
+    public required Action<ClipboardItem, bool, bool, IntPtr> Commit { get; init; }
+    public required Action OpenMainWindow { get; init; }
+    public required Action OpenSettings { get; init; }
+    public required Action<string> SetTheme { get; init; }
+    public required Func<string> GetTheme { get; init; }
+    public required Action<bool, bool> SavePanelLayout { get; init; }
+    public required Action RefreshNow { get; init; }
+    public required Func<string, Task<string?>> PickSaveFileAsync { get; init; }
+    public required Action<string> ShowNotification { get; init; }
+    public required Action Quit { get; init; }
+}
+
 public sealed partial class MainWindow
 {
     private const uint WmHotkey = 0x0312;
@@ -15,6 +29,8 @@ public sealed partial class MainWindow
     internal const uint ModAlt = 1, ModControl = 2, ModShift = 4, ModWindows = 8;
     private const uint DefaultHistoryModifiers = ModControl | ModAlt;
     private const VirtualKey DefaultHistoryKey = VirtualKey.V;
+    private const uint CfUnicodeText = 13;
+    private const uint GmemMoveable = 0x0002;
 
     private string _uiPreferencesFile = "";
     private ClipboardHistoryWindow? _historyWindow;
@@ -23,6 +39,8 @@ public sealed partial class MainWindow
     private bool _historyHotkeyEnabled = true;
     private bool _historyHotkeyRegistered;
     private bool _recordingHistoryHotkey;
+    private bool _historyPanelHorizontal;
+    private bool _historyPanelGridMode;
     private bool _clipboardActionPending;
 
     public bool HistoryHotkeyEnabled => _historyHotkeyEnabled;
@@ -72,6 +90,10 @@ public sealed partial class MainWindow
                 _historyModifiers = modifiers;
                 _historyKey = (VirtualKey)keyCode;
             }
+            if (root.TryGetProperty("historyPanelHorizontal", out var horiz) && horiz.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                _historyPanelHorizontal = horiz.GetBoolean();
+            if (root.TryGetProperty("historyPanelDisplayMode", out var mode) && mode.ValueKind == JsonValueKind.String)
+                _historyPanelGridMode = string.Equals(mode.GetString(), "grid", StringComparison.OrdinalIgnoreCase);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
     }
@@ -80,6 +102,7 @@ public sealed partial class MainWindow
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(_uiPreferencesFile)) return false;
             Directory.CreateDirectory(Path.GetDirectoryName(_uiPreferencesFile)!);
             var staged = _uiPreferencesFile + ".tmp";
             File.WriteAllText(staged, JsonSerializer.Serialize(new
@@ -88,6 +111,8 @@ public sealed partial class MainWindow
                 historyHotkeyEnabled = _historyHotkeyEnabled,
                 historyModifiers = _historyModifiers,
                 historyKey = (uint)_historyKey,
+                historyPanelHorizontal = _historyPanelHorizontal,
+                historyPanelDisplayMode = _historyPanelGridMode ? "grid" : "list",
             }));
             File.Move(staged, _uiPreferencesFile, overwrite: true);
             return true;
@@ -130,21 +155,67 @@ public sealed partial class MainWindow
         return registered ? "快捷键设置未保存，请重试。" : "此快捷键无法使用，请换一个组合。";
     }
 
+    private ClipboardHistoryWindow EnsureHistoryWindow()
+    {
+        _historyWindow ??= new ClipboardHistoryWindow(
+            _engine,
+            new ClipboardHistoryHost
+            {
+                Commit = CommitClipboardHistory,
+                OpenMainWindow = () =>
+                {
+                    BringToFront();
+                    Navigate(NavPage.Clipboard);
+                },
+                OpenSettings = () =>
+                {
+                    BringToFront();
+                    Navigate(NavPage.Settings);
+                },
+                SetTheme = ApplyThemePreference,
+                GetTheme = () => _themePreference,
+                SavePanelLayout = (isDock, isGrid) =>
+                {
+                    _historyPanelHorizontal = isDock;
+                    _historyPanelGridMode = isGrid;
+                    SaveUiPreferences();
+                },
+                RefreshNow = RefreshNow,
+                PickSaveFileAsync = PickSaveFileAsync,
+                ShowNotification = NotifyClipboardAction,
+                Quit = RequestExit,
+            },
+            initialDockMode: _historyPanelHorizontal,
+            initialGridMode: _historyPanelGridMode);
+        return _historyWindow;
+    }
+
     private void ToggleClipboardHistory(IntPtr previous = default)
     {
         if (_clipboardActionPending) return;
-        _historyWindow ??= new ClipboardHistoryWindow(_engine, CommitClipboardHistory);
-        _historyWindow.Toggle(CurrentHistory, _themePreference, previous);
+        EnsureHistoryWindow().Toggle(CurrentHistory, CurrentState, _themePreference, previous);
     }
 
-    private async void CommitClipboardHistory(ClipboardItem item, bool paste, IntPtr target)
+    private async void CommitClipboardHistory(ClipboardItem item, bool paste, bool plainText, IntPtr target)
     {
         if (_clipboardActionPending) return;
         _clipboardActionPending = true;
         try
         {
             if (paste && target != IntPtr.Zero && IsWindow(target)) SetForegroundWindow(target);
-            var serial = await _engine.CopyHistoryItemWithResult(item.Id);
+
+            uint serial;
+            if (plainText && item.Kind != "image")
+            {
+                var fullText = _engine.GetHistoryText(item.Id);
+                if (string.IsNullOrEmpty(fullText)) fullText = item.Preview;
+                serial = WritePlainTextClipboard(fullText);
+            }
+            else
+            {
+                serial = await _engine.CopyHistoryItemWithResult(item.Id);
+            }
+
             if (serial == 0)
             {
                 NotifyClipboardAction("此条记录无法复制，请从历史记录重试。");
@@ -158,6 +229,52 @@ public sealed partial class MainWindow
                 NotifyClipboardAction("未自动粘贴，请回到原窗口按 Ctrl + V。");
         }
         finally { _clipboardActionPending = false; }
+    }
+
+    private static uint WritePlainTextClipboard(string text)
+    {
+        if (text is null) return 0;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            if (!OpenClipboard(IntPtr.Zero))
+            {
+                System.Threading.Thread.Sleep(10);
+                continue;
+            }
+            try
+            {
+                EmptyClipboard();
+                var byteLen = (UIntPtr)((text.Length + 1) * sizeof(char));
+                var hMem = GlobalAlloc(GmemMoveable, byteLen);
+                if (hMem == IntPtr.Zero) return 0;
+                var ptr = GlobalLock(hMem);
+                if (ptr == IntPtr.Zero)
+                {
+                    GlobalFree(hMem);
+                    return 0;
+                }
+                try
+                {
+                    Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
+                    Marshal.WriteInt16(ptr, text.Length * sizeof(char), 0);
+                }
+                finally
+                {
+                    GlobalUnlock(hMem);
+                }
+                if (SetClipboardData(CfUnicodeText, hMem) == IntPtr.Zero)
+                {
+                    GlobalFree(hMem);
+                    return 0;
+                }
+                return GetClipboardSequenceNumber();
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+        return 0;
     }
 
     private void NotifyClipboardAction(string message)
@@ -211,4 +328,12 @@ public sealed partial class MainWindow
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] input, int size);
+    [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
+    [DllImport("user32.dll")] private static extern bool CloseClipboard();
+    [DllImport("user32.dll")] private static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalLock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern bool GlobalUnlock(IntPtr hMem);
+    [DllImport("kernel32.dll")] private static extern IntPtr GlobalFree(IntPtr hMem);
 }

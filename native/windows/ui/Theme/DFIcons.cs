@@ -55,6 +55,10 @@ public enum DFIconKind
     AlertCircle,
     ExternalLink,
     Unlink,
+    LayoutDock,
+    LayoutVertical,
+    XCircle,
+    File,
 }
 
 public static class DFIcons
@@ -237,6 +241,26 @@ public static class DFIcons
             "M 5.17,11.75 L 3.45,13.47 A 5,5 0 0 0 10.52,20.54 L 12.24,18.82",
             "M 8,2 V 5 M 2,8 H 5 M 16,19 V 22 M 19,16 H 22",
         },
+        [DFIconKind.LayoutDock] = new[]
+        {
+            "M 4,4 H 20 A 2,2 0 0 1 22,6 V 18 A 2,2 0 0 1 20,20 H 4 A 2,2 0 0 1 2,18 V 6 A 2,2 0 0 1 4,4 Z",
+            "M 9,4 V 20 M 15,4 V 20",
+        },
+        [DFIconKind.LayoutVertical] = new[]
+        {
+            "M 4,4 H 20 A 2,2 0 0 1 22,6 V 18 A 2,2 0 0 1 20,20 H 4 A 2,2 0 0 1 2,18 V 6 A 2,2 0 0 1 4,4 Z",
+            "M 2,12 H 22",
+        },
+        [DFIconKind.XCircle] = new[]
+        {
+            "M 12,22 A 10,10 0 1 0 12,2 A 10,10 0 1 0 12,22 Z",
+            "M 15,9 L 9,15 M 9,9 L 15,15",
+        },
+        [DFIconKind.File] = new[]
+        {
+            "M 14,2 H 6 A 2,2 0 0 0 4,4 V 20 A 2,2 0 0 0 6,22 H 18 A 2,2 0 0 0 20,20 V 8 Z",
+            "M 14,2 V 8 H 20",
+        },
     };
 
     public static FrameworkElement Make(DFIconKind kind, double size = 15, Brush? brush = null, double strokeWidth = 1.85)
@@ -390,4 +414,20 @@ public static class DFTheme
             Child = panel,
         };
     }
+
+    public static Brush ClipTintBrush(string kind) => Brush(kind switch
+    {
+        "image" => "DFClipTintImageBrush",
+        "rich" or "file" => "DFClipTintRichBrush",
+        "link" => "DFClipTintLinkBrush",
+        _ => "DFClipTintTextBrush",
+    });
+
+    public static Brush ClipTintSoftBrush(string kind) => Brush(kind switch
+    {
+        "image" => "DFClipTintImageSoftBrush",
+        "rich" or "file" => "DFClipTintRichSoftBrush",
+        "link" => "DFClipTintLinkSoftBrush",
+        _ => "DFClipTintTextSoftBrush",
+    });
 }

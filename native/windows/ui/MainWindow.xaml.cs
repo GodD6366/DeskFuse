@@ -50,6 +50,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _remoteTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _toastTimer;
     private readonly string? _captureDir;
+    private readonly string? _capturePanelDir;
     private readonly Dictionary<NavPage, FrameworkElement> _pages = new();
     private readonly List<NavPage> _backStack = new();
     private readonly List<NavPage> _forwardStack = new();
@@ -94,6 +95,8 @@ public sealed partial class MainWindow : Window, IAppShell
                 dataDirOverride = arg["--data-dir=".Length..].Trim('"');
             else if (arg.StartsWith("--capture-dir=", StringComparison.OrdinalIgnoreCase))
                 _captureDir = arg["--capture-dir=".Length..].Trim('"');
+            else if (arg.StartsWith("--capture-panel-dir=", StringComparison.OrdinalIgnoreCase))
+                _capturePanelDir = arg["--capture-panel-dir=".Length..].Trim('"');
         }
 
         _engine = new NativeBridge(dataDirOverride);
@@ -108,7 +111,8 @@ public sealed partial class MainWindow : Window, IAppShell
         ConfigureInitialBounds();
         InstallWndProcHook();
         _appWindow.Closing += OnAppWindowClosing;
-        if (string.IsNullOrWhiteSpace(_captureDir))
+        bool isCaptureMode = !string.IsNullOrWhiteSpace(_captureDir) || !string.IsNullOrWhiteSpace(_capturePanelDir);
+        if (!isCaptureMode)
         {
             _trayIcon = new TrayIconController(
                 _hwnd,
@@ -120,7 +124,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
         CurrentState = _engine.GetState();
         LoadUiPreferences(dataDirOverride);
-        if (string.IsNullOrWhiteSpace(_captureDir)) ApplyHistoryHotkey();
+        if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
         RebuildShellIcons();
         BuildPages();
@@ -173,6 +177,10 @@ public sealed partial class MainWindow : Window, IAppShell
         if (!string.IsNullOrWhiteSpace(_captureDir))
         {
             _ = RunCaptureSuiteAsync(_captureDir);
+        }
+        else if (!string.IsNullOrWhiteSpace(_capturePanelDir))
+        {
+            _ = RunCapturePanelSuiteAsync(_capturePanelDir);
         }
     }
 
@@ -474,6 +482,7 @@ public sealed partial class MainWindow : Window, IAppShell
         if (!force && !historyChanged && stateSig == _lastStateSignature) return;
         _lastStateSignature = stateSig;
         CurrentState = state;
+        _historyWindow?.UpdateState(CurrentState);
 
         if (state.RemoteViewOpen && !_remoteTimer.IsRunning) _remoteTimer.Start();
 
@@ -726,13 +735,7 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         if (mode is not ("light" or "dark" or "system")) mode = "light";
         _themePreference = mode;
-        try
-        {
-            var path = ThemePrefFilePath();
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(new { theme = mode }));
-        }
-        catch { }
+        SaveUiPreferences();
         ApplyThemeVisuals();
     }
 
@@ -1721,6 +1724,59 @@ public sealed partial class MainWindow : Window, IAppShell
             NavigateInternal(NavPage.Input, recordHistory: false);
             await Task.Delay(450);
             await SaveVisualPngAsync(Path.Combine(outDir, "02c-input-controller-dark.png"));
+        }
+        catch (Exception ex)
+        {
+            try { File.WriteAllText(Path.Combine(outDir, "capture-error.txt"), ex.ToString()); } catch { }
+        }
+        finally
+        {
+            RequestExit();
+        }
+    }
+
+    private async Task RunCapturePanelSuiteAsync(string outDir)
+    {
+        try
+        {
+            Directory.CreateDirectory(outDir);
+            await Task.Delay(500);
+            PollEngine(force: true);
+            var panel = EnsureHistoryWindow();
+
+            await panel.ShowForCaptureAsync(CurrentHistory, CurrentState, "light", dockMode: false, gridMode: false);
+            await Task.Delay(350);
+            await SaveVisualPngAsync(panel.CaptureRoot, Path.Combine(outDir, "panel-vertical-list-light.png"));
+
+            await panel.ShowForCaptureAsync(CurrentHistory, CurrentState, "light", dockMode: false, gridMode: true);
+            await Task.Delay(350);
+            await SaveVisualPngAsync(panel.CaptureRoot, Path.Combine(outDir, "panel-vertical-grid-light.png"));
+
+            await panel.ShowForCaptureAsync(CurrentHistory, CurrentState, "light", dockMode: true, gridMode: false);
+            await Task.Delay(350);
+            await SaveVisualPngAsync(panel.CaptureRoot, Path.Combine(outDir, "panel-dock-light.png"));
+
+            if (panel.OpenPreviewForCapture() is { } previewLightRoot)
+            {
+                await Task.Delay(350);
+                await SaveVisualPngAsync(previewLightRoot, Path.Combine(outDir, "panel-quick-preview-light.png"));
+            }
+
+            await panel.ShowForCaptureAsync(CurrentHistory, CurrentState, "dark", dockMode: false, gridMode: false);
+            await Task.Delay(350);
+            await SaveVisualPngAsync(panel.CaptureRoot, Path.Combine(outDir, "panel-vertical-list-dark.png"));
+
+            await panel.ShowForCaptureAsync(CurrentHistory, CurrentState, "dark", dockMode: true, gridMode: false);
+            await Task.Delay(350);
+            await SaveVisualPngAsync(panel.CaptureRoot, Path.Combine(outDir, "panel-dock-dark.png"));
+
+            if (panel.OpenPreviewForCapture() is { } previewRoot)
+            {
+                await Task.Delay(350);
+                await SaveVisualPngAsync(previewRoot, Path.Combine(outDir, "panel-quick-preview-dark.png"));
+            }
+
+            panel.Dismiss();
         }
         catch (Exception ex)
         {
