@@ -5,7 +5,7 @@
 
 ## 背景
 
-键鼠、音频、控制消息与大文件具有不同延迟和可靠性需求。采用原生网络和密码 API 是实现偏好，不构成安全性、可用性或硬件加速的证明。输入正确性见 [协议草案](PROTOCOL_SPEC.md)，性能口径见 [开发计划](DEVELOPMENT_PLAN.md)。
+键鼠、音频、控制消息与大文件具有不同延迟和可靠性需求。采用原生网络和密码 API 是实现偏好，不构成安全性、可用性或硬件加速的证明。输入正确性见 [协议草案](PROTOCOL_SPEC.md)，性能与架构约束见 [原生架构总览](README.md)。
 
 ## 1. QUIC 主连接与大流量连接
 
@@ -69,6 +69,6 @@
 
 `native/macos` 已实现软件 P-256、标准 SPKI 指纹、自签证书和双向 TLS 1.3 pin 校验。候选证书有效期 30 天、起始回退 5 分钟；显式检查有效期及自签名，不依赖 trust anchor 自动检查自身签名。`PairingContext` 暂以带域分隔的固定字段序列哈希，双端确认/受限新连接/Complete 和持久信任/双 Ready 分离；编码仍需 Phase 0B 与 C++ 一起冻结。
 
-TCP 与 QUIC 单机 loopback 已验证正确双向 pin、双端错误 pin、缺少客户端证书、有效/过期配对窗口及实际 TLS/ALPN。单端 Network `.ready` 可先于对端拒绝证书出现，必须保持业务双 Ready 门禁。多流/Datagram、双机、MsQuic、持久 Keychain 和真实配对尚未验收，详见 [本批证据](evidence/2026-11-22-native-auth/README.md)。
+TCP 与 QUIC 单机 loopback 已验证正确双向 pin、双端错误 pin、缺少客户端证书、有效/过期配对窗口及实际 TLS/ALPN。单端 Network `.ready` 可先于对端拒绝证书出现，必须保持业务双 Ready 门禁。多流/Datagram、双机、MsQuic、持久 Keychain 和真实配对尚未验收（早期 Phase 0A 原始日志归档于 Git 历史）。
 
-后续单机探针已通过三个活跃双向流、1MiB Bulk 与 Datagram 往返，见 [通道证据](evidence/2026-11-22-quic-channels/README.md)。Swift overlay 未暴露实际 QUIC flow type，入站 `parameters` 的默认 `isDatagram` 也不足以判别；使用公开 Network C metadata `nw_quic_get_stream_type` 路由，保持 macOS 15 最低部署声明。配置 1100B 时本机可用 Datagram payload 为 1097B，继续以协商值为准。此处仍未验证业务 schema、TCP 复用、负载性能和跨设备/跨栈互操作。
+后续单机探针已通过三个活跃双向流、1MiB Bulk 与 Datagram 往返。Swift overlay 未暴露实际 QUIC flow type，入站 `parameters` 的默认 `isDatagram` 也不足以判别；使用公开 Network C metadata `nw_quic_get_stream_type` 路由，保持 macOS 15 最低部署声明。配置 1100B 时本机可用 Datagram payload 为 1097B，继续以协商值为准。此处仍未验证业务 schema、TCP 复用、负载性能和跨设备/跨栈互操作。

@@ -2,9 +2,9 @@
 
 DeskFuse 使用独立的应用身份、协议和数据目录。首次启动可确认导入旧安装的剪贴板历史，导入后可选择移除旧应用；不兼容旧协议。源码、安装包、Homebrew tap 和问题反馈都在本仓库 `GodD6366/DeskFuse`。
 
-[English](README.en.md) · [开发指南](CONTRIBUTING.md) · [发行指南](docs/RELEASING.md) · [原生架构](docs/v2-native/README.md)
+[English](README.en.md) · [开发指南](CONTRIBUTING.md) · [设计规范](DESIGN.md) · [发行指南](docs/RELEASING.md) · [原生架构](docs/v2-native/README.md)
 
-DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享。原生界面的实现契约见[历史窗口](DeskFuseApp/DESIGN.md)与[设备窗口](DeskFuseApp/DEVICES_DESIGN.md)。
+DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：在可信设备间同步剪贴板、传输文件、暂存并拖出文件，并提供独立开关的键鼠共享与远程控制。原生界面与交互契约见 [DESIGN.md](DESIGN.md)。
 
 > **仓库状态**：`main` 是重写的 macOS 原生实现（v2，最低系统 macOS 14），已恢复双架构签名与公证发行流水线（自 `0.9.0` 起）。v1 的 Rust/Go/Windows 源码与历史发行入口归档在 `v1-mygo` 分支。v2 的开发入口见[原生开发指南](docs/v2-native/MACOS_DEV_GUIDE.md)。
 
@@ -22,7 +22,7 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 - 侧栏底部健康指示汇总需要处理的问题，错误提示保留到处理或关闭。
 - 工作流为进阶功能，默认关闭，可在设置 → 高级启用。
 
-行为以[原生架构与开发方案](docs/v2-native/README.md)、[协议草案](docs/v2-native/PROTOCOL_SPEC.md)和[开发计划](docs/v2-native/DEVELOPMENT_PLAN.md)为准。v1 历史实现已归档至 `v1-mygo` 分支。
+行为以[原生架构与开发方案](docs/v2-native/README.md)、[协议草案](docs/v2-native/PROTOCOL_SPEC.md)和[统一词汇表](docs/v2-native/GLOSSARY.md)为准。v1 历史实现已归档至 `v1-mygo` 分支。
 
 ## 对比 macOS 连续互通与 Deskflow
 
@@ -100,18 +100,19 @@ open "artifacts/v2-native/DeskFuse Native Dev.app"
 ## 项目结构
 
 ```text
-Package.swift       SwiftPM 清单：应用、worker、helper、PoC 可执行目标
-DeskFuseCore/      协议、身份、配对、传输（TCP/QUIC）、输入、存储与迁移
-DeskFuseAppSupport/ 历史会话、剪贴板、音频、更新与 Finder 粘贴等应用服务
-DeskFuseApp/       SwiftUI/AppKit 菜单栏与窗口
-DeskFuseOCR*/      按需派生的本地文字识别 worker
-DeskFuse*Helper/   HID 恢复与更新 helper
+Package.swift       SwiftPM 清单：应用、CLI、worker 与 helper 目标
+DeskFuseCore/       协议、身份、配对、传输（TCP/QUIC）、输入、存储与迁移
+DeskFuseAppSupport/ 历史会话、剪贴板、音频、更新、远程控制与 Finder 粘贴服务
+DeskFuseApp/        SwiftUI/AppKit 菜单栏、主窗口与设计系统
+DeskFuseCLI/        本地 `deskfuse` CLI 入口
+DeskFuseOCR*/       按需派生的本地文字识别 worker
+DeskFuse*Helper/    HID 恢复与更新 helper
 COpus/ CSQLite/ CAudioRing/  固定版本 C 依赖（libopus 源码在 third-party/opus）
-Tests/              Swift Testing 回归、PoC 可执行目标
+Tests/              Swift Testing 回归与音频/前端测试
+DESIGN.md           原生界面设计系统与交互契约
 resources/          原始 SVG、bundle 元数据、图标、鼠标与麦克风资源
 scripts/            开发、检查、资源生成与发行工具
-docs/v2-native/     原生架构、协议草案、批次实现说明与验收记录
-design/             界面设计稿与行为约定
+docs/v2-native/     原生架构 ADR、协议草案、词汇表与开发指南
 web/ Casks/         产品站点（含更新镜像）与公开 Homebrew cask
 .github/            CI、Pages、发行工作流与依赖更新
 ```

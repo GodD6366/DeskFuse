@@ -21,17 +21,17 @@ __pycache__/
 /resources/generated/
 /resources/macos_center_icon.svg
 
-# Keep legacy design directories out of Git; maintained designs live in design/current.
+# Keep legacy design directories out of Git; the interface source of truth is DESIGN.md.
 /design/atelier/
 /design/proposals/
 /design/iterations/
-/design/current/archive/
 /design/BLUESYNC_DESIGN.md
 
 # Local agent installation and machine-specific configuration.
 .agents/
 /.claude/
 /.codex/
+/.amp/
 /AGENTS.md
 /CLAUDE.md
 .antigravitycli/

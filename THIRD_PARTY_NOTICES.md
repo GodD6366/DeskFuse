@@ -35,6 +35,6 @@ SwiftUI、AppKit、Network（QUIC/TCP）、Security、Core Audio、Vision、Imag
 
 [OpenLogi](https://github.com/AprilNEA/OpenLogi)（MIT/Apache-2.0，© AprilNEA）是 Logitech Options+ 的开源替代项目。DeskFuse 的鼠标 HID++ 支持参考了它的设备兼容列表和 feature 寻址方式（reprogrammable controls 0x1b04、UnifiedBattery 0x1004、SmartShift 0x2110），协议知识来自其公开代码里针对各 feature 的逆向说明；DeskFuse 使用自有 Swift/IOKit 实现，未复制其源码。
 
-## 设计稿
+## 设计稿与历史素材
 
-`design/` 保留历史界面稿与行为约定，不随应用打包，也不是运行证据。早期设计参考中的风景照来自 [Unsplash 图片源](https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1)，适用 [Unsplash License](https://unsplash.com/license)，不属于项目双许可证。`design/current/` 的 v5 与菜单栏原图由 Atelier 产出，来源标识与 SHA-256 见同目录清单。
+当前原生界面规范位于根目录 [DESIGN.md](DESIGN.md)。早期 v1 历史设计稿已从工作树移除并保留在 Git 历史中（其中曾参考的风景照来自 [Unsplash 图片源](https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1)，适用 [Unsplash License](https://unsplash.com/license)，不属于项目双许可证）。
