@@ -1799,7 +1799,7 @@ private struct HistoryPanelMasonryGrid<Card: View>: View {
         .padding(.horizontal, 14)
         .padding(.top, 2)
         .padding(.bottom, 8)
-        .animation(DFMotion.snappy, value: entries.map(\.id))
+        .animation(DFMotion.snappy, value: entries.count)
     }
 }
 

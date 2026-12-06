@@ -108,8 +108,15 @@ struct MicrophonePageView: View {
                     .padding(.horizontal, DFMetrics.pageInset)
                     .padding(.top, DFSpace.m)
 
-                sonicArena(side: side)
+                if let activeSession = session {
+                    ObservedAudioSession(session: activeSession) {
+                        sonicArena(side: side)
+                    }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    sonicArena(side: side)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
 
                 if let audioComponents, side == .receiver || isMaintenanceOpen {
                     bottomDriverDock(audioComponents: audioComponents)
@@ -1404,6 +1411,17 @@ struct MicrophonePageView: View {
         .padding(.trailing, 7)
         .frame(height: 38)
         .dfGlassPill()
+    }
+}
+
+@MainActor
+private struct ObservedAudioSession<Content: View>: View {
+    @ObservedObject var session: DevicesPeerSession
+    let content: () -> Content
+
+    var body: some View {
+        let _ = session.audioSnapshot
+        content()
     }
 }
 

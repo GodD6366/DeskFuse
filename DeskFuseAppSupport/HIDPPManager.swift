@@ -20,6 +20,33 @@ public struct HIDPPDriverConflict: Sendable, Equatable {
     }
 }
 
+@MainActor
+private final class HIDPPOfficialDriverCache {
+    static let shared = HIDPPOfficialDriverCache()
+    private var cached: Set<HIDPPOfficialDriver>?
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let center = NSWorkspace.shared.notificationCenter
+        let invalidate: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.cached = nil
+            }
+        }
+        observers = [
+            center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: nil, using: invalidate),
+            center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil, using: invalidate),
+        ]
+    }
+
+    func current(scan: () -> Set<HIDPPOfficialDriver>) -> Set<HIDPPOfficialDriver> {
+        if let cached { return cached }
+        let value = scan()
+        cached = value
+        return value
+    }
+}
+
 /// Process inspection happens only when a manager method asks for it. Merely
 /// constructing the manager or this detector does not enumerate processes.
 @MainActor
@@ -27,26 +54,28 @@ public struct HIDPPOfficialDriverDetector {
     public init() {}
 
     public func detect() -> Set<HIDPPOfficialDriver> {
-        var result: Set<HIDPPOfficialDriver> = []
-        for application in NSWorkspace.shared.runningApplications {
-            let values = [
-                application.bundleIdentifier,
-                application.localizedName,
-                application.executableURL?.lastPathComponent,
-            ]
-            .compactMap { $0?.lowercased() }
+        HIDPPOfficialDriverCache.shared.current {
+            var result: Set<HIDPPOfficialDriver> = []
+            for application in NSWorkspace.shared.runningApplications {
+                let values = [
+                    application.bundleIdentifier,
+                    application.localizedName,
+                    application.executableURL?.lastPathComponent,
+                ]
+                .compactMap { $0?.lowercased() }
 
-            if values.contains(where: Self.isLogiOptionsPlus) {
-                result.insert(.logiOptionsPlus)
+                if values.contains(where: Self.isLogiOptionsPlus) {
+                    result.insert(.logiOptionsPlus)
+                }
+                if values.contains(where: Self.isGHub) {
+                    result.insert(.gHub)
+                }
+                if values.contains(where: Self.isSolaar) {
+                    result.insert(.solaar)
+                }
             }
-            if values.contains(where: Self.isGHub) {
-                result.insert(.gHub)
-            }
-            if values.contains(where: Self.isSolaar) {
-                result.insert(.solaar)
-            }
+            return result
         }
-        return result
     }
 
     private static func isLogiOptionsPlus(_ value: String) -> Bool {

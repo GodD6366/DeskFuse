@@ -209,7 +209,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var lastSentNetworkMembership: NetworkMembershipMessage?
     private var meshHintAddresses: [String] = []
     private var lastDialWakeAt: UInt64 = 0
+    private var suppressCoordinatorNotification = false
     private func notifyCoordinator() {
+        guard !suppressCoordinatorNotification else { return }
         coordinator?.objectWillChange.send()
     }
 
@@ -1954,11 +1956,19 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 self.audioError = nil
                 connection.onChanged = { [weak self, weak connection] state in
                     guard let self, self.audio === connection else { return }
-                    self.audioSnapshot = state
-                    if state.capture == .active || state.playback == .active {
-                        self.audioError = nil
+                    guard self.audioSnapshot != state else { return }
+                    let levelOnly = self.audioSnapshot.map { state.differsOnlyInAudioLevels(from: $0) } ?? false
+                    if levelOnly {
+                        self.suppressCoordinatorNotification = true
+                        self.audioSnapshot = state
+                        self.suppressCoordinatorNotification = false
+                    } else {
+                        self.audioSnapshot = state
+                        if state.capture == .active || state.playback == .active {
+                            self.audioError = nil
+                        }
+                        self.coordinator?.audioStateChanged(self)
                     }
-                    self.coordinator?.audioStateChanged(self)
                 }
                 self.coordinator?.microphoneDemandChanged()
             } catch {

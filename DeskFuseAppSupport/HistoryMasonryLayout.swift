@@ -43,29 +43,45 @@ public enum HistoryCardKind: String, Equatable, Sendable {
         return (host, path)
     }
 
-    /// Conservative code/JSON heuristic matching v1 `ClipboardCardKind.looksLikeCode`.
+    /// Conservative code/JSON heuristic matching v1 `ClipboardCardKind.looksLikeCode`,
+    /// bounded to a short prefix to avoid splitting 16 KiB previews on every layout pass.
     public static func looksLikeCode(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 24 else { return false }
-        let lines = trimmed.components(separatedBy: "\n")
-        guard lines.count >= 2 else { return false }
-        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")) && trimmed.contains(":") {
+        let sample = text.utf8.count > 1024 ? String(text.prefix(1024)) : text
+        let trimmed = sample.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count >= 24 else { return false }
+        var lineCount = 0
+        var firstLine: Substring?
+        var keyValueLines = 0
+        var indentedLines = 0
+        var hasColon = false
+        var hasEquals = false
+        for line in trimmed.split(separator: "\n", omittingEmptySubsequences: false) {
+            lineCount += 1
+            if firstLine == nil { firstLine = line }
+            if !hasColon && line.contains(":") { hasColon = true }
+            if !hasEquals && line.contains("=") { hasEquals = true }
+            let trimmedLine = line.drop(while: { $0 == " " || $0 == "\t" })
+            if trimmedLine.hasPrefix("\"") && trimmedLine.contains("\":") {
+                keyValueLines += 1
+            }
+            if line.hasPrefix("    ") || line.hasPrefix("\t") {
+                indentedLines += 1
+            }
+            if lineCount >= 32 { break }
+        }
+        guard lineCount >= 2 else { return false }
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")) && hasColon {
             return true
         }
-        let first = lines.first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let first = (firstLine ?? "").drop(while: { $0 == " " || $0 == "\t" })
         let keywords = [
             "func ", "def ", "import ", "class ", "struct ", "enum ", "return ",
             "const ", "let ", "var ", "function ", "#include", "public ", "private ",
             "if let ", "for (", "await ",
         ]
         if keywords.contains(where: { first.hasPrefix($0) }) { return true }
-        let keyValueLines = lines.filter { line in
-            let s = line.trimmingCharacters(in: .whitespaces)
-            return s.hasPrefix("\"") && s.contains("\":")
-        }.count
         if keyValueLines >= 2 { return true }
-        let indented = lines.filter { $0.hasPrefix("    ") || $0.hasPrefix("\t") }.count
-        return indented >= 2 && trimmed.contains("=")
+        return indentedLines >= 2 && hasEquals
     }
 
     public var label: String {
@@ -93,24 +109,100 @@ public enum HistoryCardKind: String, Equatable, Sendable {
 
 /// Shortest-column-first waterfall balancer matching v1 `ClipboardMasonryLayout`.
 public enum HistoryMasonryLayout {
+    private struct CacheKey: Equatable {
+        let panel: Bool
+        let columnCount: Int
+        let count: Int
+        let digest: Int
+    }
+
+    private final class LayoutCache: @unchecked Sendable {
+        static let shared = LayoutCache()
+        private let lock = NSLock()
+        private var standardKey: CacheKey?
+        private var standardEntries: [HistoryEntry] = []
+        private var standardResult: [[HistoryEntry]] = []
+        private var panelKey: CacheKey?
+        private var panelEntries: [HistoryEntry] = []
+        private var panelResult: [[HistoryEntry]] = []
+
+        private static func entriesMatch(_ lhs: [HistoryEntry], _ rhs: [HistoryEntry]) -> Bool {
+            guard lhs.count == rhs.count else { return false }
+            for i in lhs.indices {
+                let a = lhs[i], b = rhs[i]
+                if a.id != b.id || a.lastUsedMilliseconds != b.lastUsedMilliseconds || a.title != b.title
+                    || a.preview != b.preview || a.favorite != b.favorite || a.availability != b.availability
+                    || a.formats != b.formats || a.listIDs != b.listIDs || a.recognizedPreview != b.recognizedPreview
+                    || a.sourceAppID != b.sourceAppID {
+                    return false
+                }
+            }
+            return true
+        }
+
+        func lookup(panel: Bool, entries: [HistoryEntry], columnCount: Int, compute: () -> [[HistoryEntry]]) -> [[HistoryEntry]] {
+            var hasher = Hasher()
+            hasher.combine(columnCount)
+            hasher.combine(entries.count)
+            for entry in entries {
+                hasher.combine(entry.id)
+                hasher.combine(entry.lastUsedMilliseconds)
+                hasher.combine(entry.title)
+                hasher.combine(entry.preview.utf8.count)
+            }
+            let key = CacheKey(panel: panel, columnCount: columnCount, count: entries.count, digest: hasher.finalize())
+            lock.lock()
+            if panel {
+                if panelKey == key, Self.entriesMatch(panelEntries, entries) {
+                    let result = panelResult
+                    lock.unlock()
+                    return result
+                }
+            } else {
+                if standardKey == key, Self.entriesMatch(standardEntries, entries) {
+                    let result = standardResult
+                    lock.unlock()
+                    return result
+                }
+            }
+            lock.unlock()
+
+            let computed = compute()
+            lock.lock()
+            if panel {
+                panelKey = key
+                panelEntries = entries
+                panelResult = computed
+            } else {
+                standardKey = key
+                standardEntries = entries
+                standardResult = computed
+            }
+            lock.unlock()
+            return computed
+        }
+    }
+
     public static func columns(for entries: [HistoryEntry], columnCount: Int) -> [[HistoryEntry]] {
         let count = max(1, columnCount)
-        var cols = Array(repeating: [HistoryEntry](), count: count)
-        var heights = Array(repeating: Double.zero, count: count)
+        return LayoutCache.shared.lookup(panel: false, entries: entries, columnCount: count) {
+            var cols = Array(repeating: [HistoryEntry](), count: count)
+            var heights = Array(repeating: Double.zero, count: count)
 
-        for entry in entries {
-            let target = heights.indices.min { lhs, rhs in
-                if heights[lhs] == heights[rhs] { return lhs < rhs }
-                return heights[lhs] < heights[rhs]
-            } ?? 0
-            cols[target].append(entry)
-            heights[target] += estimatedHeight(entry) + 10
+            for entry in entries {
+                let target = heights.indices.min { lhs, rhs in
+                    if heights[lhs] == heights[rhs] { return lhs < rhs }
+                    return heights[lhs] < heights[rhs]
+                } ?? 0
+                cols[target].append(entry)
+                heights[target] += estimatedHeight(entry) + 10
+            }
+            return cols
         }
-        return cols
     }
 
     public static func estimatedHeight(_ entry: HistoryEntry) -> Double {
-        let hasCustomTitle = !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasCustomTitle = entry.title.contains(where: { !$0.isWhitespace })
         let titleBonus = hasCustomTitle ? 28.0 : 0.0
         switch HistoryCardKind.classify(entry) {
         case .image:
@@ -118,10 +210,16 @@ public enum HistoryMasonryLayout {
         case .link:
             return 92 + titleBonus
         case .code:
-            let lines = min(4, max(2, entry.preview.components(separatedBy: "\n").count))
+            var newlines = 0
+            for byte in entry.preview.utf8.prefix(512) where byte == 0x0A {
+                newlines += 1
+                if newlines >= 3 { break }
+            }
+            let lines = min(4, max(2, newlines + 1))
             return 78 + Double(lines) * 16 + titleBonus
         case .rich, .text, .file:
-            let lines = min(4, max(1, (entry.preview.count + 24) / 28))
+            let approxChars = entry.preview.utf8.count > 120 ? 120 : entry.preview.count
+            let lines = min(4, max(1, (approxChars + 24) / 28))
             return 64 + Double(lines) * 18 + titleBonus
         }
     }
@@ -143,27 +241,30 @@ public enum HistoryMasonryLayout {
     /// matching v1 `ClipboardMasonryLayout` (`spacing: 12`, image `128`, 1-4 text lines).
     public static func panelColumns(for entries: [HistoryEntry], columnCount: Int) -> [[HistoryEntry]] {
         let count = max(1, columnCount)
-        var cols = Array(repeating: [HistoryEntry](), count: count)
-        var heights = Array(repeating: Double.zero, count: count)
+        return LayoutCache.shared.lookup(panel: true, entries: entries, columnCount: count) {
+            var cols = Array(repeating: [HistoryEntry](), count: count)
+            var heights = Array(repeating: Double.zero, count: count)
 
-        for entry in entries {
-            let target = heights.indices.min { lhs, rhs in
-                if heights[lhs] == heights[rhs] { return lhs < rhs }
-                return heights[lhs] < heights[rhs]
-            } ?? 0
-            cols[target].append(entry)
-            heights[target] += panelEstimatedHeight(entry) + 12
+            for entry in entries {
+                let target = heights.indices.min { lhs, rhs in
+                    if heights[lhs] == heights[rhs] { return lhs < rhs }
+                    return heights[lhs] < heights[rhs]
+                } ?? 0
+                cols[target].append(entry)
+                heights[target] += panelEstimatedHeight(entry) + 12
+            }
+            return cols
         }
-        return cols
     }
 
     public static func panelEstimatedHeight(_ entry: HistoryEntry) -> Double {
-        let hasTitle = !entry.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasTitle = entry.title.contains(where: { !$0.isWhitespace })
         let titleHeader = hasTitle ? 34.0 : 0.0
         if hasImage(entry) {
             return 128 + titleHeader
         }
-        let lines = min(4, max(1, entry.preview.count / 36))
+        let approxChars = entry.preview.utf8.count > 160 ? 160 : entry.preview.count
+        let lines = min(4, max(1, approxChars / 36))
         return 70 + Double(lines) * 18 + titleHeader
     }
 

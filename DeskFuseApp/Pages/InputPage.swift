@@ -335,7 +335,7 @@ struct InputPageView: View {
     }
 
     private func inputErrorBanner(_ error: String) -> some View {
-        let permission = MacInputEnvironment.current()
+        let permission = MacInputEnvironment.cached()
         return VStack(alignment: .leading, spacing: DFSpace.xs) {
             DFNotice(tone: .warning, title: "键鼠共享暂不可用", message: error)
             HStack(spacing: DFSpace.s) {
@@ -1334,16 +1334,17 @@ struct DFDotGrid: View {
     var body: some View {
         Canvas { context, size in
             let step: CGFloat = 16
+            var path = Path()
             var y: CGFloat = 8
             while y < size.height {
                 var x: CGFloat = 8
                 while x < size.width {
-                    let rect = CGRect(x: x, y: y, width: 1, height: 1)
-                    context.fill(Path(ellipseIn: rect), with: .color(.primary.opacity(0.10)))
+                    path.addEllipse(in: CGRect(x: x, y: y, width: 1, height: 1))
                     x += step
                 }
                 y += step
             }
+            context.fill(path, with: .color(.primary.opacity(0.10)))
         }
         .background(Color.primary.opacity(0.018))
     }
