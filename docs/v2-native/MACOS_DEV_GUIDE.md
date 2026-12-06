@@ -61,6 +61,7 @@ swift run deskfuse-remote-desktop-poc --main-display
 | `DeskFuseClipboardWorker/` | 一次性剪贴板采集 worker | 隔离阻塞式剪贴板读取，防止主进程卡死。 |
 | `DeskFuseHIDRecoveryHelper/` | Logitech HID++ Divert 崩溃恢复 helper | 仅在有本地 manifest 与有效状态时执行恢复。 |
 | `DeskFuseUpdateHelper/` / `DeskFuseMigrationTool/` | 应用外更新替换与离线 v1 数据迁移工具 | 独立进程完成原子替换与迁移回滚。 |
+| `DeskFuseRemoteAppDock/` | 远程应用在 Dock 与 ⌘-Tab 中的替身 | 每个远程应用一个带其名称和图标的壳 App，只把激活与退出转回 DeskFuse。 |
 | `AudioBroker/`、`AudioDriver/`、`CAudioRing/` | macOS 虚拟麦克风 HAL 驱动与共享内存代理 | 驱动生命周期与签名校验由 `scripts/v2-audio.py` 与 `scripts/tests/test_v2_audio_app_management.py` 守护。 |
 
 ## 5. 核心实现边界（调用责任）

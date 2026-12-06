@@ -68,6 +68,7 @@ final class RemoteAppWindowModel: ObservableObject {
 final class RemoteApplicationWindowController: NSWindowController, NSWindowDelegate {
     let sessionID = UUID()
     let app: RemoteAppInfo
+    private var dockTile: RemoteAppDockTile?
     let appKey: String
     let peerID: DeviceID
 
@@ -157,6 +158,13 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         // so AppKit does not shrink the proxy window to minSize.
         window.setFrame(initialRect, display: false)
         startStreaming()
+        dockTile = RemoteAppDockTile(
+            sessionID: sessionID,
+            app: app,
+            peerName: session.peerName,
+            onActivate: { [weak self] in self?.present() },
+            onQuit: { [weak self] in self?.window?.close() }
+        )
     }
 
     @available(*, unavailable)
@@ -588,6 +596,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         crossAppDismissTask?.cancel()
         canvasView.releaseAllLocalState()
         canvasView.resetDisplay()
+        dockTile?.stop()
+        dockTile = nil
         computerSession?.stopViewerSession(sessionID: sessionID)
         onClose?(sessionID)
     }

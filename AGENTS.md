@@ -19,7 +19,7 @@ DeskFuse `main` 是跨平台原生桌面协作应用：macOS 14+ 客户端（Swi
 - `DeskFuseAppSupport/`：历史会话、剪贴板/大对象编排、音频会话、Finder 粘贴、更新器、远程画面编解码与 AI 集成服务。
 - `DeskFuseApp/`：SwiftUI/AppKit 菜单栏、主窗口、辅助窗口与 `DesignSystem/`（唯一令牌源 `DFTokens.swift`）。
 - `native/windows/`：Windows 原生客户端，含跨平台可测的 C++23 协议/引擎/历史核心（`src/`、`tests/`）、C ABI 桥（`src/app/native_api.{h,cpp}`）与 WinUI 3 界面（`ui/`）。
-- 独立进程：`DeskFuseCLI/`、`DeskFuseOCRWorker/`、`DeskFuseClipboardWorker/`、`DeskFuseHIDRecoveryHelper/`、`DeskFuseUpdateHelper/`、`DeskFuseMigrationTool/`、`AudioBroker/`、`AudioDriver/`、`CAudioRing/`。
+- 独立进程：`DeskFuseCLI/`、`DeskFuseOCRWorker/`、`DeskFuseClipboardWorker/`、`DeskFuseHIDRecoveryHelper/`、`DeskFuseUpdateHelper/`、`DeskFuseRemoteAppDock/`、`DeskFuseMigrationTool/`、`AudioBroker/`、`AudioDriver/`、`CAudioRing/`。
 
 ## 沟通与交付标准
 
