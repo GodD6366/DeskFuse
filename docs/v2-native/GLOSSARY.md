@@ -26,7 +26,8 @@ flowchart LR
 |---|---|---|
 | 设备身份 | `DeviceIdentity` | P-256 私钥与自签证书；Keychain/CNG 保存，硬件支持可选，软件密钥路径必须可用 |
 | 设备 ID | `DeviceId` | 完整 32B SHA-256(SPKI DER)；发现前缀不能替代它 |
-| 可信对端 | `TrustedPeer` | 双端完成配对并可通过 pinned mTLS 的身份与本地授权策略；换密钥重新配对 |
+| 可信对端 | `TrustedPeer` | 双端直接配对或经已信任网内成员同步自动引入的身份与本地授权策略；换密钥重新配对，网络引入记录 `introducedBy` |
+| 网络成员同步 | `NetworkMembershipMessage` | 仅在活跃 mTLS Control 流协商 `networkMembership` 后交换的有界成员目录；触发网内传递性互信与按 `DeviceId` 字典序的确定性自动建连；受本地排除墓碑约束防复活 |
 | 配对会话 | `PairingSession` | 120s 用户开启窗口、对端弹窗允许/拒绝、pending pin、pinned reconnect；不显示或比较指纹，无静态 6 位码 |
 | 配对上下文 | `PairingContext` | 双方 DeviceId、双方新鲜 nonce、协议版本和角色；确认/取消/完成必须绑定同一上下文 |
 | 临时 pin | `PendingPin` | 仅允许完成配对的受限认证记录；不授权业务，不跨重启恢复 |

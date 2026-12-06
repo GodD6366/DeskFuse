@@ -30,6 +30,15 @@ Closed → PairingWindow → PeerObserved → LocalVerified
 - 不假设跨机器持久化是原子的。新业务连接必须双方报告 Trusted/Ready 才激活；一端提交后另一端断电时显示未完成，仅允许有效窗口内受限恢复，否则重新配对。PendingPin 不跨进程重启恢复。
 - PairingContext 不作为 bearer secret；首次信任依据是本地发起/对端允许，后续连接依据是已保存pin与TLS私钥证明。已配对 pin 冲突必须报错，不自动覆盖。
 
+### 1.3 网络成员传递信任与自动互联（Mesh Membership）
+
+配对的本质是将设备加入同一可信设备网络，无需在网内两两重复配对（A 与 B 配对、A 与 C 配对后，B 与 C 自动互信并直连）：
+
+- 仅允许在已完成完整 SPKI pin mTLS 且双向 `Ready` 激活的主连接 Control 流上，协商 `networkMembership` 能力后交换有界 `NetworkMembershipMessage`（最多 64 成员、<=32KiB、仅含已校验设备名与可选 IPv4 定位提示，定位提示不授予任何信任）。
+- 收到已信任对端发送的成员目录后，过滤本机与发送者自身，使用域分隔确定性上下文摘要 `SHA-256("DeskFuse/v2/mesh-trust\0" || min(local, peer) || max(local, peer) || introducer)` 并记录 `introducedBy` 持久化为 `TrustedPeer`；绝不覆盖已有 `.trusted`/`.revoked` 记录。
+- 自动引入的任意两台设备按完整 `DeviceId` 字典序确定主连接发起方（较小者拨号、较大者监听，与 2.1 节一致），并按本机服务名 `DeskFuse-<self12>-main-<peer12>` 避免同主机多对端监听 Bonjour 命名冲突；真实业务会话仍须经双方独立 mTLS pin 验证与双向 `Ready`。
+- 本机在网络内单独解除某设备配对时记录本地排除墓碑（`excludedPeers`），阻止其他在线成员再次通过同步复活该设备；显式重新配对或本机解除全部设备离开网络时清空墓碑。
+
 ## 2. 连接、逻辑会话与通道
 
 ### 2.1 连接绑定

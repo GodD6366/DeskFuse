@@ -31,6 +31,10 @@ final class DevicesModel: ObservableObject {
     private var lastPairWakeGlobalAt: UInt64 = 0
     private var lastPairWakeBySender: [DeviceID: UInt64] = [:]
     private var rejectedPairWakeCooldown: [DeviceID: UInt64] = [:]
+    var meshAutoConnectEnabled = true
+    private var pendingMeshDeliveries: [(sender: DeviceID, senderName: String, message: NetworkMembershipMessage)] = []
+    private var meshSyncTask: Task<Void, Never>?
+    private var meshHintAddressesByPeer: [DeviceID: [String]] = [:]
     @Published var networkInterfaces: [NativeNetworkInterface] = []
     @Published private(set) var ipv4Interfaces: [NativeIPv4Interface] = []
     @Published var selectedNetworkInterface = ""
@@ -366,6 +370,11 @@ final class DevicesModel: ObservableObject {
             guard let session = pool.session(for: peer.deviceID) ?? createSession(peer) else { continue }
             if session.restoreOnLaunch { await session.reconnect() }
         }
+        // Recover any network-introduced peers whose initial bookmark was not yet saved before exit.
+        for peer in ordered where peer.isNetworkIntroduced && bookmarks[peer.deviceID.fingerprint] == nil {
+            guard !stopping else { return }
+            await ensureMeshSession(for: peer)
+        }
     }
 
     func hasRememberedConnection(_ peer: TrustedPeer) -> Bool {
@@ -535,8 +544,9 @@ final class DevicesModel: ObservableObject {
             beacon.onPairRequest = { [weak self] sender, host, port, _ in
                 self?.handleRemotePairRequest(sender: sender, remoteHost: host, remotePort: port)
             }
-            beacon.onPeerSeen = { [weak self] _, host in
+            beacon.onPeerSeen = { [weak self] sender, host in
                 self?.discovery?.probeHost(host)
+                self?.handleKnownPeerSeenOnLan(sender, host: host)
             }
             if beacon.start() {
                 lanBeacon = beacon
@@ -634,7 +644,7 @@ final class DevicesModel: ObservableObject {
         }
     }
 
-    func rediscoverEndpoint(for peerID: DeviceID) async -> DiscoveredDevice? {
+    func rediscoverEndpoint(for peerID: DeviceID, hintHosts: [String] = []) async -> DiscoveredDevice? {
         guard let identity, !stopping else { return nil }
         interfaceInventory.refresh()
         let browser = NativeDiscovery(local: identity.deviceID)
@@ -648,8 +658,15 @@ final class DevicesModel: ObservableObject {
         browser.onFailure = { _ in failed = true }
         browser.start()
         defer { browser.stop() }
+        let probes = NetworkMeshPlanner.sanitizeHintAddresses(hintHosts + (meshHintAddressesByPeer[peerID] ?? []))
+        for host in probes { browser.probeHost(host, force: true) }
+        var nextHintProbeAt = ContinuousClock.now.advanced(by: .milliseconds(800))
         let deadline = ContinuousClock.now.advanced(by: .seconds(4))
         while found == nil, !failed, !Task.isCancelled, !stopping, ContinuousClock.now < deadline {
+            if !probes.isEmpty, ContinuousClock.now >= nextHintProbeAt {
+                for host in probes { browser.probeHost(host, force: true) }
+                nextHintProbeAt = ContinuousClock.now.advanced(by: .milliseconds(800))
+            }
             try? await Task.sleep(for: .milliseconds(50))
         }
         // Per-interface results of the same service arrive in separate batches;
@@ -839,7 +856,7 @@ final class DevicesModel: ObservableObject {
                    let context = value.contextID, let name = value.peerName, self.decidedPairingContext != context {
                     self.pairingRequest = PairingRequest(contextID: context, name: name)
                     self.onPairingRequestPresented?()
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp?.activate(ignoringOtherApps: true)
                 }
                 if value.phase != .pairingWindow { self.port = nil; self.syncLanBeaconAdvertisements() }
                 if let failure = value.failure { self.recordPairing(failure) } else { self.error = nil }
@@ -861,6 +878,7 @@ final class DevicesModel: ObservableObject {
                 } else {
                     self.peers.append(record)
                 }
+                self.broadcastNetworkMembership()
                 guard role == .acceptor else { return }
                 Task { [weak self, weak opened] in
                     guard let self, self.node === opened, let opened, !opened.isStopped else { return }
@@ -1117,10 +1135,202 @@ final class DevicesModel: ObservableObject {
         await primarySession?.reconnect()
     }
 
+    func broadcastNetworkMembership() {
+        guard !stopping, !peers.isEmpty else { return }
+        var hintsByDevice = meshHintAddressesByPeer
+        for session in sessions {
+            let known = session.knownHintAddresses
+            if !known.isEmpty {
+                hintsByDevice[session.peer.deviceID] = known
+            }
+        }
+        for session in sessions where session.networkMembershipAvailable {
+            let message = NetworkMeshPlanner.outboundMessage(
+                from: peers,
+                excluding: session.peer.deviceID,
+                hintsByDevice: hintsByDevice
+            )
+            guard !message.members.isEmpty else { continue }
+            session.sendNetworkMembershipIfNeeded(message)
+        }
+    }
+
+    func receiveNetworkMembership(_ message: NetworkMembershipMessage, from session: DevicesPeerSession) {
+        guard !stopping, session.mainActive,
+              peers.contains(where: { $0.deviceID == session.peer.deviceID }) else { return }
+        pendingMeshDeliveries.append((sender: session.peer.deviceID, senderName: session.peer.name, message: message))
+        guard meshSyncTask == nil else { return }
+        meshSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.meshSyncTask = nil }
+            while !self.stopping, !Task.isCancelled, !self.pendingMeshDeliveries.isEmpty {
+                let delivery = self.pendingMeshDeliveries.removeFirst()
+                await self.processNetworkMembership(
+                    delivery.message,
+                    from: delivery.sender,
+                    senderName: delivery.senderName
+                )
+            }
+        }
+    }
+
+    private func processNetworkMembership(
+        _ message: NetworkMembershipMessage,
+        from sender: DeviceID,
+        senderName: String
+    ) async {
+        guard !stopping, let identity,
+              peers.contains(where: { $0.deviceID == sender }) else { return }
+        let candidates = NetworkMeshPlanner.trustRecords(
+            from: message,
+            local: identity.deviceID,
+            sender: sender
+        )
+        var addedPeers: [TrustedPeer] = []
+        if !candidates.isEmpty {
+            do {
+                let result = try await admitNetworkMembersToStore(candidates)
+                guard !stopping else { return }
+                if peers != result.all { peers = result.all }
+                addedPeers = result.added
+            } catch {
+                recordDiagnostic(error)
+                DFLog.warning("devices", "同步网络成员写入失败：from=\(senderName) error=\(error)")
+            }
+        }
+        let trustedIDs = Set(peers.map(\.deviceID))
+        for member in message.members where trustedIDs.contains(member.deviceID) {
+            let sanitized = NetworkMeshPlanner.sanitizeHintAddresses(member.hintAddresses)
+            if !sanitized.isEmpty {
+                meshHintAddressesByPeer[member.deviceID] = sanitized
+            }
+        }
+        if !addedPeers.isEmpty {
+            let names = addedPeers.map(\.name).joined(separator: ", ")
+            DFLog.info("devices", "经由「\(senderName)」自动加入网络设备：\(names)")
+            broadcastNetworkMembership()
+            loadScreenLayout()
+        }
+        let addedIDs = Set(addedPeers.map(\.deviceID))
+        for peer in addedPeers {
+            let hints = meshHintAddressesByPeer[peer.deviceID] ?? []
+            Task { @MainActor [weak self] in
+                await self?.ensureMeshSession(for: peer, hintAddresses: hints)
+            }
+        }
+        for member in message.members where member.deviceID != identity.deviceID && member.deviceID != sender {
+            guard !addedIDs.contains(member.deviceID),
+                  let existingPeer = peers.first(where: { $0.deviceID == member.deviceID }) else { continue }
+            let hints = meshHintAddressesByPeer[existingPeer.deviceID] ?? []
+            if let existingSession = pool.session(for: existingPeer.deviceID) {
+                existingSession.wakeDialerIfIdle(hintAddresses: hints)
+            } else if !hasRememberedConnection(existingPeer) {
+                Task { @MainActor [weak self] in
+                    await self?.ensureMeshSession(for: existingPeer, hintAddresses: hints)
+                }
+            }
+        }
+    }
+
+    private func admitNetworkMembersToStore(_ candidates: [TrustedPeer]) async throws -> (all: [TrustedPeer], added: [TrustedPeer]) {
+        for attempt in 0..<6 {
+            if let activeNode = node, !activeNode.isStopped {
+                do {
+                    return try await activeNode.admitNetworkMembers(candidates)
+                } catch PairingError.windowClosed {
+                    // Pairing node closed concurrently; fall through to direct store lease.
+                }
+            }
+            do {
+                return try await PeerTrustAdministration.admitNetworkMembers(candidates, directory: directory)
+            } catch PairingError.trustStoreBusy where attempt < 5 {
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        return try await PeerTrustAdministration.admitNetworkMembers(candidates, directory: directory)
+    }
+
+    func ensureMeshSession(for peer: TrustedPeer, hintAddresses: [String] = []) async {
+        guard meshAutoConnectEnabled, !stopping, connectionBlocks.isEmpty, let identity,
+              peers.contains(where: { $0.deviceID == peer.deviceID }) else { return }
+        if let existing = pool.session(for: peer.deviceID) {
+            existing.update(peer: peer)
+            existing.wakeDialerIfIdle(hintAddresses: hintAddresses)
+            return
+        }
+        guard !pool.isFull else {
+            DFLog.warning("devices", "会话池已满(\(NativePeerSessionPool.maximumSessions))，暂不自动连接网络设备「\(peer.name)」")
+            return
+        }
+        if hasRememberedConnection(peer) {
+            guard let session = createSession(peer) else { return }
+            session.updateMeshHintAddresses(hintAddresses)
+            if session.restoreOnLaunch {
+                await session.reconnect()
+            }
+            return
+        }
+        let shouldDial = NetworkMeshPlanner.shouldDial(local: identity.deviceID, peer: peer.deviceID)
+        if !shouldDial {
+            DFLog.info("devices", "网络设备「\(peer.name)」自动建连（本机监听等待）")
+            _ = await openSession(
+                peer,
+                accepting: true,
+                bindHost: nil,
+                endpoint: nil,
+                keepPairing: true,
+                mode: mainTransport
+            )
+            return
+        }
+        DFLog.info("devices", "网络设备「\(peer.name)」自动建连（本机发现并拨号）")
+        let serviceName = NativeDiscovery.serviceName(
+            identity: peer.deviceID,
+            purpose: .main,
+            intendedPeer: identity.deviceID
+        )
+        let bonjourEndpoint = NWEndpoint.service(
+            name: serviceName,
+            type: NativeDiscovery.serviceType,
+            domain: "local.",
+            interface: nil
+        )
+        guard let session = createSession(peer) else { return }
+        session.updateMeshHintAddresses(hintAddresses)
+        let binding: NativeInterfaceBinding?
+        do { binding = try interfaceInventory.binding(named: selectedNetworkInterface) }
+        catch {
+            recordDiagnostic(error)
+            return
+        }
+        await session.begin(
+            accepting: false,
+            bindHost: nil,
+            endpoint: bonjourEndpoint,
+            mode: mainTransport,
+            interfaceBinding: binding,
+            discoverFirst: true,
+            persistInitialPlan: true
+        )
+        refreshSessions()
+    }
+
+    private func handleKnownPeerSeenOnLan(_ sender: DeviceID, host: String) {
+        guard !stopping, peers.contains(where: { $0.deviceID == sender }) else { return }
+        let updated = NetworkMeshPlanner.sanitizeHintAddresses([host] + (meshHintAddressesByPeer[sender] ?? []))
+        if !updated.isEmpty {
+            meshHintAddressesByPeer[sender] = updated
+        }
+        if let session = pool.session(for: sender) {
+            session.wakeDialerIfIdle(hintAddresses: updated)
+        }
+    }
+
     func forget(_ peer: TrustedPeer) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        meshHintAddressesByPeer.removeValue(forKey: peer.deviceID)
         if let session = pool.session(for: peer.deviceID) {
             await session.retire(reason: "local-unpaired")
             lastClosedMainSnapshot = session.mainSnapshot ?? lastClosedMainSnapshot
@@ -1146,11 +1356,52 @@ final class DevicesModel: ObservableObject {
         loadScreenLayout()
     }
 
+    func forgetAll() async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        let currentPeers = peers
+        meshHintAddressesByPeer.removeAll()
+        pendingMeshDeliveries.removeAll()
+        for peer in currentPeers {
+            if let session = pool.session(for: peer.deviceID) {
+                await session.retire(reason: "local-unpaired")
+                lastClosedMainSnapshot = session.mainSnapshot ?? lastClosedMainSnapshot
+                _ = pool.remove(peer.deviceID)
+            }
+        }
+        refreshSessions()
+        await stopPairing()
+        do {
+            try await PeerTrustAdministration.forgetAllLocally(directory: directory)
+            peers = []
+            if let runtime {
+                var next = runtime.preferences
+                for peer in currentPeers {
+                    next.peerConnections.removeValue(forKey: peer.deviceID.fingerprint)
+                    next.setClipboardSyncPaused(false, for: peer.deviceID)
+                    next.removePeerFromScreenLayoutPreferences(peer.deviceID.fingerprint)
+                }
+                next.inputWifiControllerRules.removeAll()
+                runtime.updatePreferences(next)
+            }
+            for peer in currentPeers {
+                inputEnvironmentEngine?.forgetPeer(peer.deviceID.fingerprint)
+                forgetMicrophonePeerHistory(peer.deviceID.fingerprint)
+            }
+            tickInputEnvironment(broadcastNow: true)
+        } catch { record(error) }
+        loadScreenLayout()
+    }
+
     func close() async {
         stopping = true; generation += 1
         inputGeneration += 1
         pendingClipboardCapture = nil
         clipboardCaptureTask?.cancel()
+        pendingMeshDeliveries.removeAll()
+        meshSyncTask?.cancel()
+        meshSyncTask = nil
         connectionEnvironment?.stop(); connectionEnvironment = nil
         connectionBlocks.removeAll()
         inputEnvironmentMonitor?.cancel(); inputEnvironmentMonitor = nil
@@ -1186,6 +1437,7 @@ final class DevicesModel: ObservableObject {
         if node != nil, snapshot?.peer == session.peer.deviceID {
             Task { await stopPairing() }
         }
+        broadcastNetworkMembership()
         tickInputEnvironment(broadcastNow: true)
         loadScreenLayout()
         autoEnableCrossingIfReady()

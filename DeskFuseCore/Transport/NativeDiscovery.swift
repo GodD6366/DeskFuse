@@ -89,16 +89,24 @@ public final class NativeDiscovery {
         self.lanExtraTargets = lanExtraTargets
     }
 
+    public nonisolated static func serviceName(identity: DeviceID, purpose: DiscoveryPurpose, intendedPeer: DeviceID? = nil) -> String {
+        let base = "DeskFuse-" + String(identity.fingerprint.prefix(12)) + "-" + purpose.rawValue
+        if purpose == .main, let intendedPeer {
+            return base + "-" + String(intendedPeer.fingerprint.prefix(12))
+        }
+        return base
+    }
+
     public static func service(identity: DeviceID, name: String, purpose: DiscoveryPurpose, intendedPeer: DeviceID? = nil) -> NWListener.Service {
         let safeName = PairingMessage.validDeviceName(name) ? name : "Mac"
         var record = NWTXTRecord(["v": "2", "id": identity.fingerprint, "name": safeName, "purpose": purpose.rawValue])
         if let intendedPeer { record["for"] = intendedPeer.fingerprint }
-        return NWListener.Service(name: "DeskFuse-" + String(identity.fingerprint.prefix(12)) + "-" + purpose.rawValue, type: serviceType, txtRecord: record)
+        return NWListener.Service(name: serviceName(identity: identity, purpose: purpose, intendedPeer: intendedPeer), type: serviceType, txtRecord: record)
     }
 
     public static func rawAdvertiseDescriptor(identity: DeviceID, name: String, purpose: DiscoveryPurpose, intendedPeer: DeviceID? = nil) -> nw_advertise_descriptor_t? {
         let safeName = PairingMessage.validDeviceName(name) ? name : "Mac"
-        let serviceName = "DeskFuse-" + String(identity.fingerprint.prefix(12)) + "-" + purpose.rawValue
+        let serviceName = serviceName(identity: identity, purpose: purpose, intendedPeer: intendedPeer)
         guard let descriptor = nw_advertise_descriptor_create_bonjour_service(serviceName, serviceType, nil) else {
             return nil
         }
@@ -224,8 +232,8 @@ public final class NativeDiscovery {
         }
     }
 
-    public func probeHost(_ host: String) {
-        lanScanner?.probeHost(host)
+    public func probeHost(_ host: String, force: Bool = false) {
+        lanScanner?.probeHost(host, force: force)
     }
 
     public func stop() {

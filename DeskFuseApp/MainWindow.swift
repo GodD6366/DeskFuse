@@ -622,7 +622,7 @@ struct PairingRequestAlert: ViewModifier {
                 Button("允许") { model.approvePairing(request) }
                 Button("拒绝", role: .cancel) { model.rejectPairing(request) }
             } message: { request in
-                Text("“\(request.name)”请求与这台 Mac 配对。配对后仍需分别开启剪贴板、键鼠或麦克风。")
+                Text("“\(request.name)”请求加入设备网络。允许后，同一网络内已配对的设备会自动互联。")
             }
         }
     }

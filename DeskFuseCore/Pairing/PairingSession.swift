@@ -80,6 +80,19 @@ public actor PairingSession {
                         deadlineMilliseconds: deadline, failure: failure, localTrustCommitted: committed != nil)
     }
     public func trustedPeers() -> [TrustedPeer] { store.peers.values.filter { $0.status == .trusted } }
+
+    /// Admits network-introduced peers through the active pairing session's
+    /// exclusive directory lease so live pairing windows never drop mesh sync
+    /// or overwrite newly admitted peers with a stale trust-store snapshot.
+    public func admitNetworkMembers(_ records: [TrustedPeer]) throws -> (all: [TrustedPeer], added: [TrustedPeer]) {
+        guard !ended else { throw PairingError.windowClosed }
+        let added = try store.trustNetworkMembers(records)
+        let all = store.peers.values
+            .filter { $0.status == .trusted }
+            .sorted { $0.deviceID.fingerprint < $1.deviceID.fingerprint }
+        return (all, added)
+    }
+
     public func close() -> PairingUpdate {
         guard !ended else { return update([]) }
         let result = cancelLocally()
