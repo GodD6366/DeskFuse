@@ -4,6 +4,7 @@
 #include <deque>
 #include <filesystem>
 #include <future>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -194,6 +195,7 @@ struct EngineCommand {
     std::string itemId;
     std::vector<std::string> itemIds;
     std::string auxText;
+    std::function<void(std::uint32_t)> clipboardCopyResult;
 };
 
 struct StoredConfig {

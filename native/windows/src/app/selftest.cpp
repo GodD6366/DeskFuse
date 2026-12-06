@@ -63,11 +63,20 @@ int main() {
     }
 
     auto previous = platform->readClipboard();
+    const bool clipboardNotifications = platform->startClipboardNotifications();
+    check(clipboardNotifications, "clipboard notification registration");
+    if (clipboardNotifications) platform->clipboardMayHaveChanged();
     const std::string marker = "DeskFuse Windows self-test";
     std::map<std::string, Bytes> text;
     text["public.utf8-plain-text"] = Bytes(marker.begin(), marker.end());
     check(platform->writeClipboard(text), "clipboard text write");
-    Sleep(80);
+    bool clipboardUpdate = false;
+    for (int attempt = 0; clipboardNotifications && attempt < 20 && !clipboardUpdate; ++attempt) {
+        clipboardUpdate = platform->clipboardMayHaveChanged();
+        if (!clipboardUpdate) Sleep(10);
+    }
+    check(clipboardUpdate, "WM_CLIPBOARDUPDATE delivery");
+    platform->stopClipboardNotifications();
     auto readBack = platform->readClipboard();
     const bool textOk =
         readBack.hasSnapshot() && readBack.snapshot.formats.contains("public.utf8-plain-text") &&

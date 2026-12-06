@@ -27,6 +27,7 @@ public sealed class TrayIconController : IDisposable
     private const uint NifMessage = 0x00000001;
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
+    private const uint NifInfo = 0x00000010;
 
     private const uint ImageIcon = 1;
     private const uint LrLoadFromFile = 0x00000010;
@@ -53,6 +54,7 @@ public sealed class TrayIconController : IDisposable
     private readonly Action _onOpen;
     private readonly Action<NavPage> _onNavigate;
     private readonly Action _onExit;
+    private readonly Action<IntPtr> _onClipboardHistory;
     private readonly uint _taskbarCreatedMsg;
 
     private IntPtr _trayIconHandle = IntPtr.Zero;
@@ -61,12 +63,13 @@ public sealed class TrayIconController : IDisposable
     private string _tooltip = "DeskFuse";
     private bool _lastLightTaskbar;
 
-    public TrayIconController(IntPtr hwnd, Action onOpen, Action<NavPage> onNavigate, Action onExit)
+    public TrayIconController(IntPtr hwnd, Action onOpen, Action<NavPage> onNavigate, Action<IntPtr> onClipboardHistory, Action onExit)
     {
         _hwnd = hwnd;
         _onOpen = onOpen;
         _onNavigate = onNavigate;
         _onExit = onExit;
+        _onClipboardHistory = onClipboardHistory;
         _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
         _lastLightTaskbar = IsSystemTaskbarLight();
 
@@ -82,6 +85,21 @@ public sealed class TrayIconController : IDisposable
         if (clean == _tooltip) return;
         _tooltip = clean;
         if (_added) AddOrUpdate(add: false);
+    }
+
+    public void ShowNotification(string message)
+    {
+        if (_disposed || !_added) return;
+        var notification = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = _hwnd,
+            uID = 1,
+            uFlags = NifInfo,
+            szInfo = message,
+            szInfoTitle = "DeskFuse",
+        };
+        Shell_NotifyIconW(NimModify, ref notification);
     }
 
     public bool HandleWindowMessage(uint msg, IntPtr wParam, IntPtr lParam)
@@ -180,7 +198,7 @@ public sealed class TrayIconController : IDisposable
             AppendMenuW(menu, MfString, (UIntPtr)CmdOpen, "打开 DeskFuse");
             SetMenuDefaultItem(menu, CmdOpen, 0);
             AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
-            AppendMenuW(menu, MfString, (UIntPtr)CmdClipboard, "剪贴板");
+            AppendMenuW(menu, MfString, (UIntPtr)CmdClipboard, "剪贴板历史");
             AppendMenuW(menu, MfString, (UIntPtr)CmdInput, "键鼠共享");
             AppendMenuW(menu, MfString, (UIntPtr)CmdDevices, "设备");
             AppendMenuW(menu, MfString, (UIntPtr)CmdSettings, "设置…");
@@ -188,6 +206,7 @@ public sealed class TrayIconController : IDisposable
             AppendMenuW(menu, MfString, (UIntPtr)CmdExit, "退出 DeskFuse");
 
             GetCursorPos(out var pt);
+            var previous = GetForegroundWindow();
             SetForegroundWindow(_hwnd);
             var cmd = TrackPopupMenuEx(
                 menu,
@@ -204,8 +223,7 @@ public sealed class TrayIconController : IDisposable
                     _onOpen();
                     break;
                 case CmdClipboard:
-                    _onOpen();
-                    _onNavigate(NavPage.Clipboard);
+                    _onClipboardHistory(previous);
                     break;
                 case CmdInput:
                     _onOpen();
@@ -340,6 +358,9 @@ public sealed class TrayIconController : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);

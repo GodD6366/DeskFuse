@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace DeskFuse.Windows;
 
@@ -16,9 +18,12 @@ public sealed class NativeBridge : IDisposable
 
     private IntPtr _handle;
     private bool _disposed;
+    private readonly ClipboardCopyResult _clipboardCopyCallback;
+    private TaskCompletionSource<uint>? _clipboardCopy;
 
     public NativeBridge(string? dataDir = null)
     {
+        _clipboardCopyCallback = serial => Interlocked.Exchange(ref _clipboardCopy, null)?.TrySetResult(serial);
         _handle = InvokeWithUtf8(dataDir, ptr => dfw_create(ptr));
         if (_handle == IntPtr.Zero)
         {
@@ -274,6 +279,15 @@ public sealed class NativeBridge : IDisposable
         InvokeWithUtf8(itemId, ptr => { dfw_copy_history_item(_handle, ptr); return 0; });
     }
 
+    public Task<uint> CopyHistoryItemWithResult(string itemId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return Task.FromResult(0u);
+        var completion = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _clipboardCopy, completion, null) is not null) return Task.FromResult(0u);
+        InvokeWithUtf8(itemId, ptr => { dfw_copy_history_item_with_result(_handle, ptr, _clipboardCopyCallback); return 0; });
+        return completion.Task;
+    }
+
     public void ToggleFavorite(string itemId)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return;
@@ -345,6 +359,7 @@ public sealed class NativeBridge : IDisposable
         {
             dfw_destroy(_handle);
             _handle = IntPtr.Zero;
+            Interlocked.Exchange(ref _clipboardCopy, null)?.TrySetResult(0);
         }
     }
 
@@ -506,6 +521,12 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_copy_history_item(IntPtr handle, IntPtr itemId);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void ClipboardCopyResult(uint serial);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_copy_history_item_with_result(IntPtr handle, IntPtr itemId, ClipboardCopyResult completion);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_toggle_favorite(IntPtr handle, IntPtr itemId);

@@ -308,6 +308,7 @@ void Engine::run() {
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
     refreshLocalDisplays();
     refreshLocalWallpaper();
+    platform_.startClipboardNotifications();
     clipboardSerialSeen_ = platform_.clipboardSerial();
     resetClipboardRetry();
     try {
@@ -321,7 +322,7 @@ void Engine::run() {
             clipboardRetryAttempts_ = 1;
             appendLog("启动时剪贴板暂时被其他程序占用（serial=" +
                       std::to_string(clipboardSerialSeen_) + "，第 1/" +
-                      std::to_string(clipboardOpenMaxAttempts) + " 次尝试），将在轮询中补读" +
+                      std::to_string(clipboardOpenMaxAttempts) + " 次尝试），将自动补读" +
                       (initialClip.diagnostic.empty() ? "" : "：" + initialClip.diagnostic));
         } else if (!initialClip.diagnostic.empty()) {
             appendLog("启动时剪贴板未入库（serial=" + std::to_string(clipboardSerialSeen_) +
@@ -493,6 +494,7 @@ void Engine::run() {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+    platform_.stopClipboardNotifications();
     discovery_.stop();
     pairingListener_.close();
     pinnedListener_.close();
@@ -721,6 +723,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             if (supportsTransfer()) transfer_.decline();
             break;
         case EngineCommand::Kind::copyHistoryItem: {
+            std::uint32_t copiedSerial = 0;
             std::optional<std::map<std::string, Bytes>> formats;
             {
                 std::lock_guard lock(historyMutex_);
@@ -739,6 +742,8 @@ void Engine::handleCommand(const EngineCommand& command) {
                     clipboardSerialSeen_ = clipboardAppliedSerial_;
                     resetClipboardRetry();
                     clipboardSuppressedUntil_ = nowMs() + 800;
+                    copiedSerial = static_cast<std::uint32_t>(clipboardAppliedSerial_);
+                    if (copiedSerial != 0 && command.clipboardCopyResult) command.clipboardCopyResult(copiedSerial);
                     appendLog("已从历史记录复制到剪贴板");
                     if (config_.clipboardEnabled && anyClipboardPeerReady()) {
                         sendLocalClipboard(*formats, true);
@@ -747,6 +752,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                     appendLog("写入剪贴板失败");
                 }
             }
+            if (copiedSerial == 0 && command.clipboardCopyResult) command.clipboardCopyResult(0);
             break;
         }
         case EngineCommand::Kind::toggleFavorite: {
@@ -3127,12 +3133,15 @@ bool Engine::anyClipboardPeerReady() const {
 void Engine::clipboardTick(std::uint64_t now) {
     if (clipboardPollAt_ != 0 && now >= clipboardPollAt_ && now - clipboardPollAt_ < 200) return;
     clipboardPollAt_ = now;
+    const bool clipboardChanged = platform_.clipboardMayHaveChanged();
     if (now < clipboardSuppressedUntil_) {
-        clipboardSerialSeen_ = platform_.clipboardSerial();
+        if (clipboardChanged) clipboardSerialSeen_ = platform_.clipboardSerial();
         resetClipboardRetry();
         return;
     }
-    const auto serial = platform_.clipboardSerial();
+    const auto serial = clipboardChanged || clipboardRetrySerial_
+                            ? platform_.clipboardSerial()
+                            : clipboardSerialSeen_;
     const bool retryingSameSerial =
         clipboardRetrySerial_.has_value() && *clipboardRetrySerial_ == serial;
     if (serial != clipboardSerialSeen_ || retryingSameSerial) {
@@ -3152,7 +3161,7 @@ void Engine::clipboardTick(std::uint64_t now) {
                 if (clipboardRetryAttempts_ == 1) {
                     appendLog("剪贴板暂时被其他程序占用（serial=" + std::to_string(serial) +
                               "，第 1/" + std::to_string(clipboardOpenMaxAttempts) +
-                              " 次尝试），将在下轮轮询补读" + detail);
+                              " 次尝试），将自动补读" + detail);
                 }
                 if (clipboardRetryAttempts_ >= clipboardOpenMaxAttempts) {
                     appendLog("剪贴板持续被占用，已连续 " +
