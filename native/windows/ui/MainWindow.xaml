@@ -1,0 +1,300 @@
+<Window
+  x:Class="DeskFuse.Windows.MainWindow"
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+  <Grid x:Name="RootGrid"
+        Background="{ThemeResource DFShellBackgroundBrush}"
+        KeyDown="RootGrid_KeyDown">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition x:Name="SidebarColumn" Width="212" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+
+    <!-- Left Translucent / Soft Sidebar -->
+    <Grid x:Name="SidebarContainer" Grid.Column="0" Background="Transparent">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="46" />
+        <RowDefinition Height="*" />
+        <RowDefinition Height="Auto" />
+      </Grid.RowDefinitions>
+
+      <!-- Sidebar Top Controls (Drag region + collapse icon) -->
+      <Grid Grid.Row="0" Padding="14,8,10,0">
+        <Border x:Name="SidebarDragArea" Background="Transparent" />
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="4">
+          <Button x:Name="SidebarStatusBellButton"
+                  Style="{StaticResource DFGhostIconButton}"
+                  Click="StatusPill_Click"
+                  ToolTipService.ToolTip="连接状态" />
+          <Button x:Name="CollapseSidebarButton"
+                  Style="{StaticResource DFGhostIconButton}"
+                  Click="ToggleSidebar_Click"
+                  ToolTipService.ToolTip="收起侧栏" />
+        </StackPanel>
+      </Grid>
+
+      <!-- Navigation List -->
+      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Hidden" Padding="10,4,10,8">
+        <StackPanel Spacing="2">
+          <!-- Four Core Features (matching macOS top group) -->
+          <Button x:Name="NavClipboard" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Clipboard" />
+          <Button x:Name="NavInput" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Input" />
+          <Button x:Name="NavRemoteControl" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="RemoteControl" />
+          <Button x:Name="NavFiles" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Files" />
+
+          <!-- Configuration Group -->
+          <TextBlock Text="配置"
+                     FontSize="11.5"
+                     FontWeight="Medium"
+                     Foreground="{ThemeResource DFTertiaryTextBrush}"
+                     Margin="12,18,8,6" />
+          <Button x:Name="NavDevices" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Devices" />
+          <Button x:Name="NavSettings" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Settings" />
+        </StackPanel>
+      </ScrollViewer>
+
+      <!-- Sidebar Footer: Brand + Theme Toggle + Help -->
+      <Border Grid.Row="2"
+              BorderBrush="{ThemeResource DFDividerBrush}"
+              BorderThickness="0,1,0,0"
+              Padding="14,10,10,12">
+        <Grid>
+          <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+            <Border Width="20" Height="20" CornerRadius="5" VerticalAlignment="Center">
+              <Image Source="ms-appx:///Assets/DeskFuse-icon.png" Stretch="UniformToFill" />
+            </Border>
+            <TextBlock Text="DeskFuse"
+                       FontSize="14"
+                       FontWeight="SemiBold"
+                       Foreground="{ThemeResource DFPrimaryTextBrush}"
+                       VerticalAlignment="Center" />
+          </StackPanel>
+
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
+            <Button x:Name="ThemeToggleButton"
+                    Style="{StaticResource DFGhostIconButton}"
+                    Click="ThemeToggle_Click"
+                    ToolTipService.ToolTip="切换浅色 / 深色外观" />
+            <Button x:Name="HelpButton"
+                    Style="{StaticResource DFGhostIconButton}"
+                    Click="HelpButton_Click"
+                    ToolTipService.ToolTip="快捷键与使用说明" />
+          </StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <!-- Main Floating Rounded Stage Card (macOS DeskFuse signature shell) -->
+    <Border x:Name="MainStageCard"
+            Grid.Column="1"
+            Margin="0,8,8,8"
+            CornerRadius="16"
+            Background="{ThemeResource DFStageBackgroundBrush}"
+            BorderBrush="{ThemeResource DFStageBorderBrush}"
+            BorderThickness="1">
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="48" />
+          <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- DFTopBar -->
+        <Border Grid.Row="0"
+                BorderBrush="{ThemeResource DFDividerBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="12,0,144,0">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <!-- Left: Show Sidebar (if hidden) + Back/Forward + Breadcrumb -->
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Spacing="6">
+              <Button x:Name="ExpandSidebarButton"
+                      Style="{StaticResource DFCircleIconButton}"
+                      Click="ToggleSidebar_Click"
+                      Visibility="Collapsed"
+                      ToolTipService.ToolTip="显示侧栏" />
+
+              <Border Background="{ThemeResource DFControlPillBgBrush}"
+                      BorderBrush="{ThemeResource DFBorderBrush}"
+                      BorderThickness="1"
+                      CornerRadius="14"
+                      Padding="2">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <Button x:Name="BackButton"
+                          Style="{StaticResource DFGhostIconButton}"
+                          Width="24" Height="24" CornerRadius="12"
+                          Click="BackButton_Click"
+                          ToolTipService.ToolTip="后退" />
+                  <Button x:Name="ForwardButton"
+                          Style="{StaticResource DFGhostIconButton}"
+                          Width="24" Height="24" CornerRadius="12"
+                          Click="ForwardButton_Click"
+                          ToolTipService.ToolTip="前进" />
+                </StackPanel>
+              </Border>
+
+              <Border Width="1" Height="14" Background="{ThemeResource DFDividerBrush}" Margin="4,0" />
+
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="7">
+                <ContentPresenter x:Name="TopBarIconHost" VerticalAlignment="Center" />
+                <TextBlock x:Name="TopBarTitle"
+                           Text="剪贴板"
+                           FontSize="13.5"
+                           FontWeight="SemiBold"
+                           Foreground="{ThemeResource DFPrimaryTextBrush}"
+                           VerticalAlignment="Center" />
+                <StackPanel x:Name="TopBarSubPanel" Orientation="Horizontal" Spacing="5" Visibility="Collapsed" VerticalAlignment="Center">
+                  <ContentPresenter x:Name="TopBarChevronHost" VerticalAlignment="Center" />
+                  <TextBlock x:Name="TopBarSubtitle"
+                             FontSize="13"
+                             Foreground="{ThemeResource DFSecondaryTextBrush}"
+                             VerticalAlignment="Center" />
+                </StackPanel>
+              </StackPanel>
+            </StackPanel>
+
+            <!-- Center Drag Strip -->
+            <Border x:Name="TitleBarDragRegion" Grid.Column="1" Background="Transparent" />
+
+            <!-- Right: Connection Status Pill + Overflow Menu -->
+            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+              <Button x:Name="TopBarStatusButton"
+                      Click="StatusPill_Click"
+                      Background="Transparent"
+                      BorderThickness="0"
+                      Padding="0"
+                      CornerRadius="14">
+                <Border x:Name="TopBarStatusPill"
+                        Background="{ThemeResource DFControlPillBgBrush}"
+                        BorderBrush="{ThemeResource DFBorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="14"
+                        Padding="10,5">
+                  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <Ellipse x:Name="TopBarStatusDot" Width="7" Height="7" Fill="{ThemeResource DFTertiaryTextBrush}" />
+                    <TextBlock x:Name="TopBarStatusText"
+                               Text="未连接"
+                               FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{ThemeResource DFSecondaryTextBrush}" />
+                  </StackPanel>
+                </Border>
+              </Button>
+
+              <Button x:Name="OverflowMenuButton"
+                      Style="{StaticResource DFCircleIconButton}"
+                      ToolTipService.ToolTip="更多操作">
+                <Button.Flyout>
+                  <MenuFlyout Placement="BottomEdgeAlignedRight">
+                    <MenuFlyoutItem x:Name="MenuToggleSidebar" Text="隐藏侧栏" Click="ToggleSidebar_Click" />
+                    <MenuFlyoutItem Text="配对新设备…" Click="OpenPairDialogMenu_Click" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="打开数据目录" Click="OpenDataDir_Click" />
+                    <MenuFlyoutItem Text="复制诊断摘要" Click="CopyDiagnostics_Click" />
+                  </MenuFlyout>
+                </Button.Flyout>
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Active Page Host -->
+        <Grid x:Name="PageHost" Grid.Row="1" />
+      </Grid>
+    </Border>
+
+    <!-- Full-Window Space Quick Preview Overlay -->
+    <Grid x:Name="QuickPreviewOverlay"
+          Grid.ColumnSpan="2"
+          Background="{ThemeResource DFOverlayScrimBrush}"
+          Visibility="Collapsed"
+          Tapped="QuickPreviewBackdrop_Tapped">
+      <Border x:Name="QuickPreviewCard"
+              MaxWidth="940"
+              MaxHeight="680"
+              MinWidth="460"
+              MinHeight="320"
+              Margin="40"
+              HorizontalAlignment="Center"
+              VerticalAlignment="Center"
+              CornerRadius="18"
+              Background="{ThemeResource DFCardBackgroundBrush}"
+              BorderBrush="{ThemeResource DFBorderBrush}"
+              BorderThickness="1"
+              Tapped="QuickPreviewCard_Tapped">
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
+
+          <!-- Preview Header -->
+          <Grid Grid.Row="0" Padding="20,14,14,12" BorderBrush="{ThemeResource DFDividerBrush}" BorderThickness="0,0,0,1">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <TextBlock x:Name="QuickPreviewTitle" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DFPrimaryTextBrush}" />
+              <Border Background="{ThemeResource DFSubtleSurfaceBrush}" CornerRadius="6" Padding="7,2">
+                <TextBlock x:Name="QuickPreviewMeta" FontSize="11.5" Foreground="{ThemeResource DFSecondaryTextBrush}" />
+              </Border>
+            </StackPanel>
+            <Button x:Name="QuickPreviewCloseBtn"
+                    Style="{StaticResource DFGhostIconButton}"
+                    HorizontalAlignment="Right"
+                    Click="CloseQuickPreview_Click" />
+          </Grid>
+
+          <!-- Preview Body -->
+          <Grid Grid.Row="1" Padding="18">
+            <ScrollViewer x:Name="QuickPreviewTextScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+              <TextBlock x:Name="QuickPreviewText"
+                         FontSize="15"
+                         LineHeight="24"
+                         TextWrapping="Wrap"
+                         IsTextSelectionEnabled="True"
+                         Foreground="{ThemeResource DFPrimaryTextBrush}" />
+            </ScrollViewer>
+            <Image x:Name="QuickPreviewImage"
+                   Visibility="Collapsed"
+                   Stretch="Uniform"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center" />
+          </Grid>
+
+          <!-- Preview Footer -->
+          <Grid Grid.Row="2" Padding="18,12" BorderBrush="{ThemeResource DFDividerBrush}" BorderThickness="0,1,0,0">
+            <TextBlock Text="按 Space 或 Esc 关闭预览"
+                       FontSize="12"
+                       Foreground="{ThemeResource DFTertiaryTextBrush}"
+                       VerticalAlignment="Center" />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+              <Button x:Name="QuickPreviewFavBtn" Style="{StaticResource DFSecondaryButton}" Click="QuickPreviewFav_Click" />
+              <Button x:Name="QuickPreviewCopyBtn" Style="{StaticResource DFPrimaryCtaButton}" Click="QuickPreviewCopy_Click" />
+            </StackPanel>
+          </Grid>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <!-- Floating Toast Feedback -->
+    <Border x:Name="ToastBanner"
+            Grid.ColumnSpan="2"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Bottom"
+            Margin="0,0,0,26"
+            Padding="16,9"
+            CornerRadius="18"
+            Background="{ThemeResource DFPrimaryCtaBgBrush}"
+            Visibility="Collapsed"
+            IsHitTestVisible="False">
+      <TextBlock x:Name="ToastText"
+                 FontSize="12.5"
+                 FontWeight="Medium"
+                 Foreground="{ThemeResource DFPrimaryCtaFgBrush}" />
+    </Border>
+  </Grid>
+</Window>

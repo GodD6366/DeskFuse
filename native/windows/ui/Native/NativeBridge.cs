@@ -1,0 +1,509 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+
+namespace DeskFuse.Windows;
+
+public sealed class NativeBridge : IDisposable
+{
+    private const string DllName = "dfw_native.dll";
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+    };
+
+    private IntPtr _handle;
+    private bool _disposed;
+
+    public NativeBridge(string? dataDir = null)
+    {
+        _handle = InvokeWithUtf8(dataDir, ptr => dfw_create(ptr));
+        if (_handle == IntPtr.Zero)
+        {
+            throw new InvalidOperationException("无法初始化 DeskFuse 原生核心引擎 (dfw_native.dll)。");
+        }
+    }
+
+    public EngineState GetState()
+    {
+        if (_handle == IntPtr.Zero) return new EngineState();
+        var json = TakeString(dfw_get_state_json(_handle));
+        if (string.IsNullOrWhiteSpace(json)) return new EngineState();
+        try
+        {
+            return JsonSerializer.Deserialize<EngineState>(json, JsonOpts) ?? new EngineState();
+        }
+        catch
+        {
+            return new EngineState();
+        }
+    }
+
+    public ClipboardHistoryData GetHistory()
+    {
+        if (_handle == IntPtr.Zero) return new ClipboardHistoryData();
+        var json = TakeString(dfw_get_history_json(_handle));
+        if (string.IsNullOrWhiteSpace(json)) return new ClipboardHistoryData();
+        try
+        {
+            return JsonSerializer.Deserialize<ClipboardHistoryData>(json, JsonOpts) ?? new ClipboardHistoryData();
+        }
+        catch
+        {
+            return new ClipboardHistoryData();
+        }
+    }
+
+    public string GetHistoryText(string itemId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return "";
+        return InvokeWithUtf8(itemId, ptr => TakeString(dfw_get_history_text(_handle, ptr)));
+    }
+
+    public void Pair(string host, ushort port)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(host, ptr => { dfw_pair(_handle, ptr, port); return 0; });
+    }
+
+    public void Connect(string? host, ushort mainPort)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(host ?? "", ptr => { dfw_connect(_handle, ptr, mainPort); return 0; });
+    }
+
+    public void Disconnect()
+    {
+        if (_handle != IntPtr.Zero) dfw_disconnect(_handle);
+    }
+
+    public void ForgetPairing()
+    {
+        if (_handle != IntPtr.Zero) dfw_forget_pairing(_handle);
+    }
+
+    public void RefreshDiscovery()
+    {
+        if (_handle != IntPtr.Zero) dfw_refresh_discovery(_handle);
+    }
+
+    public void PairDiscovered(string deviceKey)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey)) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_pair_discovered(_handle, ptr); return 0; });
+    }
+
+    public void StartPairingWindow()
+    {
+        if (_handle != IntPtr.Zero) dfw_start_pairing_window(_handle);
+    }
+
+    public void StopPairingWindow()
+    {
+        if (_handle != IntPtr.Zero) dfw_stop_pairing_window(_handle);
+    }
+
+    public void ApprovePairing(string contextHex)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(contextHex ?? "", ptr => { dfw_approve_pairing(_handle, ptr); return 0; });
+    }
+
+    public void RejectPairing(string contextHex)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(contextHex ?? "", ptr => { dfw_reject_pairing(_handle, ptr); return 0; });
+    }
+
+    public void WaitForConnection()
+    {
+        if (_handle != IntPtr.Zero) dfw_wait_for_connection(_handle);
+    }
+
+    public void SelectPeer(string deviceKey)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey)) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_select_peer(_handle, ptr); return 0; });
+    }
+
+    public void ConnectPeer(string deviceKey, string? host = null, ushort mainPort = 0)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(deviceKey ?? "", pKey =>
+            InvokeWithUtf8(host ?? "", pHost => { dfw_connect_peer(_handle, pKey, pHost, mainPort); return 0; }));
+    }
+
+    public void DisconnectPeer(string deviceKey)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(deviceKey ?? "", ptr => { dfw_disconnect_peer(_handle, ptr); return 0; });
+    }
+
+    public void ForgetPeer(string deviceKey)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(deviceKey ?? "", ptr => { dfw_forget_peer(_handle, ptr); return 0; });
+    }
+
+    public void ForgetAllPeers()
+    {
+        if (_handle != IntPtr.Zero) dfw_forget_all_peers(_handle);
+    }
+
+    public void WaitForPeerConnection(string deviceKey)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(deviceKey ?? "", ptr => { dfw_wait_for_peer_connection(_handle, ptr); return 0; });
+    }
+
+    public void SetClipboardSync(bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_clipboard_sync(_handle, enabled ? 1 : 0);
+    }
+
+    public void SetInputAllowed(bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_input_allowed(_handle, enabled ? 1 : 0);
+    }
+
+    public void ToggleControlMac()
+    {
+        if (_handle != IntPtr.Zero) dfw_toggle_control_mac(_handle);
+    }
+
+    public void EnableLocalController()
+    {
+        if (_handle != IntPtr.Zero) dfw_enable_local_controller(_handle);
+    }
+
+    public void StopLocalController()
+    {
+        if (_handle != IntPtr.Zero) dfw_stop_local_controller(_handle);
+    }
+
+    public void CloseIncomingControl()
+    {
+        if (_handle != IntPtr.Zero) dfw_close_incoming_control(_handle);
+    }
+
+    public void ResumeIncomingControl()
+    {
+        if (_handle != IntPtr.Zero) dfw_resume_incoming_control(_handle);
+    }
+
+    public void SetScreenCrossing(bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_screen_crossing(_handle, enabled ? 1 : 0);
+    }
+
+    public void ReturnToLocal()
+    {
+        if (_handle != IntPtr.Zero) dfw_return_to_local(_handle);
+    }
+
+    public void SetPeerInLayout(bool included)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_peer_in_layout(_handle, included ? 1 : 0);
+    }
+
+    public SnapPreviewResult PreviewMovePeer(double dx, double dy, double snapDistance = -1.0)
+    {
+        if (_handle == IntPtr.Zero) return new SnapPreviewResult { Dx = dx, Dy = dy };
+        var json = TakeString(dfw_preview_move_peer_json(_handle, dx, dy, snapDistance));
+        if (string.IsNullOrWhiteSpace(json)) return new SnapPreviewResult { Dx = dx, Dy = dy };
+        try
+        {
+            return JsonSerializer.Deserialize<SnapPreviewResult>(json, JsonOpts)
+                ?? new SnapPreviewResult { Dx = dx, Dy = dy };
+        }
+        catch
+        {
+            return new SnapPreviewResult { Dx = dx, Dy = dy };
+        }
+    }
+
+    public void MovePeerLayout(double dx, double dy)
+    {
+        if (_handle != IntPtr.Zero) dfw_move_peer_layout(_handle, dx, dy);
+    }
+
+    public void RequestWallpapers()
+    {
+        if (_handle != IntPtr.Zero) dfw_request_wallpapers(_handle);
+    }
+
+    public bool OpenRemoteDesktop(IntPtr ownerHwnd)
+    {
+        if (_handle == IntPtr.Zero) return false;
+        return dfw_open_remote_desktop(_handle, ownerHwnd) != 0;
+    }
+
+    public void CloseRemoteDesktop()
+    {
+        if (_handle != IntPtr.Zero) dfw_close_remote_desktop(_handle);
+    }
+
+    public bool PumpRemoteDesktop()
+    {
+        if (_handle == IntPtr.Zero) return false;
+        return dfw_pump_remote_desktop(_handle) != 0;
+    }
+
+    public void SendFile(string sourcePath)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(sourcePath)) return;
+        InvokeWithUtf8(sourcePath, ptr => { dfw_send_file(_handle, ptr); return 0; });
+    }
+
+    public void AcceptFile(string destPath)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(destPath)) return;
+        InvokeWithUtf8(destPath, ptr => { dfw_accept_file(_handle, ptr); return 0; });
+    }
+
+    public void DeclineFile()
+    {
+        if (_handle != IntPtr.Zero) dfw_decline_file(_handle);
+    }
+
+    public void CopyHistoryItem(string itemId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return;
+        InvokeWithUtf8(itemId, ptr => { dfw_copy_history_item(_handle, ptr); return 0; });
+    }
+
+    public void ToggleFavorite(string itemId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return;
+        InvokeWithUtf8(itemId, ptr => { dfw_toggle_favorite(_handle, ptr); return 0; });
+    }
+
+    public void DeleteHistoryItem(string itemId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return;
+        InvokeWithUtf8(itemId, ptr => { dfw_delete_history_item(_handle, ptr); return 0; });
+    }
+
+    public void ClearHistory()
+    {
+        if (_handle != IntPtr.Zero) dfw_clear_history(_handle);
+    }
+
+    public void CreateList(string name)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(name)) return;
+        InvokeWithUtf8(name, ptr => { dfw_create_list(_handle, ptr); return 0; });
+    }
+
+    public void CreateListWithItem(string name, string itemId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(name)) return;
+        InvokeWithUtf8(name, pName =>
+            InvokeWithUtf8(itemId ?? "", pItem => { dfw_create_list_with_item(_handle, pName, pItem); return 0; }));
+    }
+
+    public void DeleteList(string listId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(listId)) return;
+        InvokeWithUtf8(listId, ptr => { dfw_delete_list(_handle, ptr); return 0; });
+    }
+
+    public void ToggleItemList(string itemId, string listId)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId) || string.IsNullOrEmpty(listId)) return;
+        InvokeWithUtf8(itemId, p1 =>
+            InvokeWithUtf8(listId, p2 => { dfw_toggle_item_list(_handle, p1, p2); return 0; }));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_handle != IntPtr.Zero)
+        {
+            dfw_destroy(_handle);
+            _handle = IntPtr.Zero;
+        }
+    }
+
+    private static string TakeString(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero) return "";
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr) ?? "";
+        }
+        finally
+        {
+            dfw_free_string(ptr);
+        }
+    }
+
+    private static T InvokeWithUtf8<T>(string? text, Func<IntPtr, T> call)
+    {
+        if (text is null) return call(IntPtr.Zero);
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var buf = Marshal.AllocHGlobal(bytes.Length + 1);
+        try
+        {
+            Marshal.Copy(bytes, 0, buf, bytes.Length);
+            Marshal.WriteByte(buf, bytes.Length, 0);
+            return call(buf);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_create(IntPtr dataDirUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_destroy(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_get_state_json(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_get_history_json(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_get_history_text(IntPtr handle, IntPtr itemId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_free_string(IntPtr str);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_pair(IntPtr handle, IntPtr hostUtf8, ushort port);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_connect(IntPtr handle, IntPtr hostUtf8, ushort mainPort);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_disconnect(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_forget_pairing(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_refresh_discovery(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_pair_discovered(IntPtr handle, IntPtr deviceKeyUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_start_pairing_window(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_stop_pairing_window(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_approve_pairing(IntPtr handle, IntPtr contextHex);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_reject_pairing(IntPtr handle, IntPtr contextHex);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_wait_for_connection(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_select_peer(IntPtr handle, IntPtr deviceKeyUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_connect_peer(IntPtr handle, IntPtr deviceKeyUtf8, IntPtr hostUtf8, ushort mainPort);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_disconnect_peer(IntPtr handle, IntPtr deviceKeyUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_forget_peer(IntPtr handle, IntPtr deviceKeyUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_forget_all_peers(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_wait_for_peer_connection(IntPtr handle, IntPtr deviceKeyUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_clipboard_sync(IntPtr handle, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_input_allowed(IntPtr handle, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_toggle_control_mac(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_enable_local_controller(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_stop_local_controller(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_close_incoming_control(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_resume_incoming_control(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_screen_crossing(IntPtr handle, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_return_to_local(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_peer_in_layout(IntPtr handle, int included);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_preview_move_peer_json(IntPtr handle, double dx, double dy, double snapDistance);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_move_peer_layout(IntPtr handle, double dx, double dy);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_request_wallpapers(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int dfw_open_remote_desktop(IntPtr handle, IntPtr ownerHwnd);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_close_remote_desktop(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int dfw_pump_remote_desktop(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_send_file(IntPtr handle, IntPtr sourcePathUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_accept_file(IntPtr handle, IntPtr destPathUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_decline_file(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_copy_history_item(IntPtr handle, IntPtr itemId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_toggle_favorite(IntPtr handle, IntPtr itemId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_delete_history_item(IntPtr handle, IntPtr itemId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_clear_history(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_create_list(IntPtr handle, IntPtr nameUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_create_list_with_item(IntPtr handle, IntPtr nameUtf8, IntPtr itemId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_delete_list(IntPtr handle, IntPtr listId);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_toggle_item_list(IntPtr handle, IntPtr itemId, IntPtr listId);
+}

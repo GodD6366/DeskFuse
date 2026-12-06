@@ -71,10 +71,15 @@ class Mux {
     static constexpr std::size_t bufferLimit = 8 * 1024 * 1024;
     static constexpr std::size_t maximumPayload = 32 * 1024;
 
-    explicit Mux(bool initiator) : localInitiator_(initiator), nextId_(1) {}
+    explicit Mux(bool initiator) : localInitiator_(initiator), nextId_(initiator ? 1 : 2) {}
 
-    std::uint32_t open(Channel channel);
+    bool isInitiator() const { return localInitiator_; }
+
+    std::uint32_t open(Channel channel, std::span<const std::uint8_t> header = {});
     void enqueue(std::uint32_t streamId, std::span<const std::uint8_t> bytes);
+    bool canEnqueue(std::uint32_t streamId, std::size_t bytes) const;
+    void finishData(std::uint32_t streamId);
+    void cancelData(std::uint32_t streamId, ResetReason reason = ResetReason::cancelled);
     Bytes consume(std::uint32_t streamId, std::size_t maximum);
     bool contains(std::uint32_t streamId) const;
     std::optional<Frame> nextFrame(std::uint64_t now);
@@ -85,10 +90,11 @@ class Mux {
     std::size_t activeStreams() const { return streams_.size(); }
 
   private:
-    enum class Opening { requestPending, awaitingAccept, active };
+    enum class Opening { requestPending, awaitingAccept, acceptPending, active };
 
     struct Stream {
         Channel channel = Channel::control;
+        Bytes header;
         Opening opening = Opening::requestPending;
         std::uint32_t receiveWindow = defaultWindow;
         std::uint32_t sendWindow = 0;
@@ -102,10 +108,22 @@ class Mux {
         bool localFin = false;
         bool finSent = false;
         bool remoteFin = false;
+        std::optional<ResetReason> localReset;
+        std::optional<ResetReason> remoteReset;
+        bool resetSent = false;
+        bool resetAcknowledged = false;
+        bool acknowledgementSent = false;
+
+        bool cancelling() const { return localReset.has_value() || remoteReset.has_value(); }
+        bool resetComplete() const {
+            return cancelling() && (!localReset || resetAcknowledged) &&
+                   (!remoteReset || acknowledgementSent);
+        }
     };
 
     std::uint32_t localNextId() {
-        std::uint32_t id = nextId_;
+        if (nextId_ > UINT32_MAX) throw WireError("stream id exhausted");
+        auto id = static_cast<std::uint32_t>(nextId_);
         nextId_ += 2;
         return id;
     }
@@ -114,6 +132,7 @@ class Mux {
     bool closed_ = false;
     std::uint64_t nextId_;
     std::uint32_t highestRemoteId_ = 0;
+    std::uint32_t lastDataId_ = 0;
     std::map<std::uint32_t, Stream> streams_;
     std::deque<Frame> pendingFrames_;
 };

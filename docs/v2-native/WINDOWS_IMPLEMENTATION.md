@@ -1,7 +1,7 @@
 # Windows 原生端实现（预览）
 
-更新：2026-12-03。范围：与 v2 macOS 原生客户端直接互通的 Windows 进程内实现，先交付
-剪贴板与键鼠共享。没有 Rust、Go、WebView 或服务进程。
+范围：与 v2 macOS 原生客户端直接互通的 Windows 进程内实现，包含剪贴板、键鼠共享、
+远程控制与局域网传输。没有 Rust、Go、WebView 或服务进程。
 
 ## 已实现
 
@@ -15,9 +15,12 @@
 | 键鼠目标 | 显示器声明、租约/续约/释放、累计 Motion、可靠 Transition、按键释放、SendInput | Swift 控制器真实远端注入到 Windows target 状态机；Win32 注入仅交叉编译 |
 | 键鼠控制 | 低级键盘/鼠标 Hook、本地抑制、累计位移、租约请求、Windows→Mac 输入包、`Ctrl+Alt+Esc` 紧急退出 | 真实 Swift target 校验线格式；Win32 Hook 仅交叉编译 |
 
-Windows 窗口提供：Mac 地址/配对端口、主端口、配对、连接上次会话、断开、剪贴板同步
-开关、允许远程键鼠控制开关、控制 Mac（`Ctrl+Alt+F11`）、日志与复制日志。启动时使用
-已保存主端口自动尝试一次连接。另有 `DeskFuseSelfTest.exe` 检查身份/证书、显示器、
+| 远程控制 | Windows 查看并控制已配对 Mac 的物理显示器，不提供 Windows 桌面串流 | Windows 构建；双设备验收待补 |
+| 局域网传输 | 单个普通文件双向收发，复用 TCP Data Stream，Windows 接收时显式选择保存位置 | 文件协议测试；双设备验收待补 |
+
+Windows 端采用 C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面界面（`native/windows/ui/`，无 WebView），
+提供与 macOS 统一视觉语言的侧栏与六页结构（剪贴板历史、键鼠共享、远程控制、局域网传输、设备与设置）。
+启动时使用已保存主端口自动尝试一次连接。另有 `DeskFuseSelfTest.exe` 检查身份/证书、显示器、
 剪贴板 WIC 转换和低级 Hook 安装，日志写入 `%APPDATA%\DeskFuse\deskfuse.log`。
 
 ## 真实证据与未验证边界
@@ -38,7 +41,7 @@ Windows 窗口提供：Mac 地址/配对端口、主端口、配对、连接上�
   锁屏、RDP/多用户、防病毒/防火墙与签名安装验收（仓库提供 `DeskFuseSelfTest.exe`
   和人工清单，但尚未取得实机结果）；
 - macOS 真实 App UI 的端到端（当前使用同核心的 headless Swift peer）；
-- QUIC、mDNS 发现、多个 peer、文件、音频、工作流、自动更新；
+- QUIC、mDNS 发现、多个 peer、Windows desktop host、文件夹、音频、工作流、自动更新；
 - Windows 服务 + 用户 Session Agent 的 ADR-006 进程模型；当前是普通用户会话进程；
 - Windows ARM64、自动启动、安装器和代码签名。
 
@@ -68,6 +71,6 @@ Windows 端首次运行写入 `%APPDATA%\DeskFuse`。配对由 Windows 发起：
 ## 后续
 
 1. 在 Windows 实机验证 WIC、剪贴板、SendInput、Hook 与 UIPI/锁屏边界，补齐证据。
-2. 主端口变化时的自动发现（DNS-SD）或手动主端口入口；自动重连。
+2. 主端口变化时的自动发现（DNS-SD）与自动重连；已有手动主端口入口。
 3. 按 ADR-006 拆分 Session 0 服务与用户 Session Agent，完成 IPC 身份/epoch/ACL。
-4. QUIC 与 Bulk/文件、多 peer、签名安装器与 ARM64。
+4. QUIC、多 peer、签名安装器与 ARM64。
