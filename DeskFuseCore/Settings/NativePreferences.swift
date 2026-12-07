@@ -57,6 +57,10 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     /// screen sharing / KVM layout. `nil` preserves legacy configs by falling back
     /// to peers already present in `screenLayouts`.
     public var screenIncludedPeers: [String]? = nil
+    /// Per-scene explicit set of paired peer fingerprints included in the local
+    /// controller's screen sharing / KVM layout, keyed by scene storage key
+    /// (Wi-Fi SSID or `tb:<16 hex>`).
+    public var screenIncludedPeersByScene: [String: [String]] = [:]
     public var automaticPeerReconnect = true
     public var automaticPeerUpdate = false
     public var defaultMainTransport: MainTransportMode = .automatic
@@ -118,6 +122,34 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         return screenLayouts[fingerprint] != nil
     }
 
+    public func hasExplicitScreenIncludedPeers(forSceneKey sceneKey: String?) -> Bool {
+        guard let key = sceneKey else {
+            return screenIncludedPeers != nil
+        }
+        return screenIncludedPeersByScene[key] != nil
+    }
+
+    public func screenIncludedPeers(forSceneKey sceneKey: String?) -> [String]? {
+        guard let key = sceneKey else {
+            return screenIncludedPeers
+        }
+        return screenIncludedPeersByScene[key]
+    }
+
+    public func isPeerIncludedInScreenLayout(
+        _ fingerprint: String,
+        sceneKey: String?,
+        peerIsSameDesk: Bool = true
+    ) -> Bool {
+        if let key = sceneKey {
+            if let list = screenIncludedPeersByScene[key] {
+                return list.contains(fingerprint)
+            }
+            return isPeerIncludedInScreenLayout(fingerprint) && peerIsSameDesk
+        }
+        return isPeerIncludedInScreenLayout(fingerprint)
+    }
+
     public mutating func setPeerIncludedInScreenLayout(_ included: Bool, fingerprint: String) {
         var next = screenIncludedPeers ?? Array(screenLayouts.keys)
         if included {
@@ -130,11 +162,35 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         screenIncludedPeers = Array(Set(next)).sorted()
     }
 
+    public mutating func setPeerIncludedInScreenLayout(
+        _ included: Bool,
+        fingerprint: String,
+        sceneKey: String?,
+        seedPeers: [String] = []
+    ) {
+        guard let key = sceneKey else {
+            setPeerIncludedInScreenLayout(included, fingerprint: fingerprint)
+            return
+        }
+        var next = screenIncludedPeersByScene[key] ?? seedPeers
+        if included {
+            if !next.contains(fingerprint) {
+                next.append(fingerprint)
+            }
+        } else {
+            next.removeAll { $0 == fingerprint }
+        }
+        screenIncludedPeersByScene[key] = Array(Set(next)).sorted()
+    }
+
     public mutating func removePeerFromScreenLayoutPreferences(_ fingerprint: String) {
         screenLayouts.removeValue(forKey: fingerprint)
         if var included = screenIncludedPeers {
             included.removeAll { $0 == fingerprint }
             screenIncludedPeers = included
+        }
+        for key in Array(screenIncludedPeersByScene.keys) {
+            screenIncludedPeersByScene[key]?.removeAll { $0 == fingerprint }
         }
     }
 
@@ -143,7 +199,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         case clipboardPausedPeers
         case historyRetentionDays, historyExcludedBundleIDs
         case keepAwakeDuringInput, keepAwakeManualDuration
-        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
+        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
         case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
         case permissionOnboardingCompleted
     }
@@ -168,6 +224,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         transferPayloadBytes = try values.decode(UInt64.self, forKey: .transferPayloadBytes)
         screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
         screenIncludedPeers = try values.decodeIfPresent([String].self, forKey: .screenIncludedPeers)
+        screenIncludedPeersByScene = try values.decodeIfPresent([String: [String]].self, forKey: .screenIncludedPeersByScene) ?? [:]
         automaticPeerReconnect = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerReconnect) ?? false
         automaticPeerUpdate = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerUpdate) ?? false
         defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
@@ -237,11 +294,24 @@ public struct NativePreferences: Codable, Equatable, Sendable {
                 _ = try DeviceID(fullFingerprint: id)
             }
         }
+        guard screenIncludedPeersByScene.count <= InputSharingEnvironmentRules.maximumRules else {
+            throw HistoryError.invalidData
+        }
+        for (sceneKey, included) in screenIncludedPeersByScene {
+            guard InputSharingEnvironmentRules.isValidSceneStorageKey(sceneKey),
+                  included.count <= 256,
+                  Set(included).count == included.count else {
+                throw HistoryError.invalidData
+            }
+            for id in included {
+                _ = try DeviceID(fullFingerprint: id)
+            }
+        }
         guard inputWifiControllerRules.count <= InputSharingEnvironmentRules.maximumRules else {
             throw HistoryError.invalidData
         }
-        for (ssid, controller) in inputWifiControllerRules {
-            guard InputSharingEnvironmentRules.isValidSSID(ssid) else { throw HistoryError.invalidData }
+        for (sceneKey, controller) in inputWifiControllerRules {
+            guard InputSharingEnvironmentRules.isValidSceneStorageKey(sceneKey) else { throw HistoryError.invalidData }
             _ = try DeviceID(fullFingerprint: controller)
         }
         return self

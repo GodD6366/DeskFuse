@@ -28,8 +28,27 @@ public actor ScreenLayoutStore {
         return "screen-layout-wifi-\(hex).json"
     }
 
+    public nonisolated static func fileName(forSceneKey key: InputSceneKey) -> String {
+        switch key {
+        case let .wifi(ssid):
+            return fileName(forWifiSSID: ssid)
+        case let .thunderbolt(peers):
+            guard let hex = InputSceneKey.thunderboltDigestHex(for: peers) else {
+                return fileName
+            }
+            return "screen-layout-tb-\(hex).json"
+        case .defaultScene:
+            return fileName
+        }
+    }
+
     public init(directory: URL, wifiSSID: String? = nil) {
-        fileURL = directory.appendingPathComponent(Self.fileName(forWifiSSID: wifiSSID), isDirectory: false)
+        let key: InputSceneKey = InputSharingEnvironmentRules.sanitizedSSID(wifiSSID).map { .wifi($0) } ?? .defaultScene
+        self.init(directory: directory, sceneKey: key)
+    }
+
+    public init(directory: URL, sceneKey: InputSceneKey) {
+        fileURL = directory.appendingPathComponent(Self.fileName(forSceneKey: sceneKey), isDirectory: false)
     }
 
     public init(fileURL: URL) {

@@ -10,7 +10,13 @@ public enum NativeScreenLayout {
 
     /// Per-connection layout file under the app's private directory, optionally scoped to a Wi-Fi SSID.
     public static func store(directory: URL, wifiSSID: String? = nil) -> ScreenLayoutStore {
-        ScreenLayoutStore(directory: directory, wifiSSID: wifiSSID)
+        let key: InputSceneKey = InputSharingEnvironmentRules.sanitizedSSID(wifiSSID).map { .wifi($0) } ?? .defaultScene
+        return store(directory: directory, sceneKey: key)
+    }
+
+    /// Per-scene layout file under the app's private directory (Wi-Fi SSID, Thunderbolt direct link, or default).
+    public static func store(directory: URL, sceneKey: InputSceneKey) -> ScreenLayoutStore {
+        ScreenLayoutStore(directory: directory, sceneKey: sceneKey)
     }
 
     /// Combines the current local and peer display inventories with an optional
