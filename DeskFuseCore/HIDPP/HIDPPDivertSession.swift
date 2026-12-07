@@ -327,8 +327,7 @@ public actor HIDPPDivertSession<Event: Sendable> {
             }
             var rollbackErrors: [HIDPPControlID: String] = [:]
             for result in rollback?.results ?? [] {
-                guard result.outcome == .conflict
-                        || result.outcome == .notVerifiable,
+                guard result.outcome == .notVerifiable,
                       let controlID = HIDPPControlID(rawValue: result.controlID)
                 else { continue }
                 rollbackErrors[controlID] = result.detail

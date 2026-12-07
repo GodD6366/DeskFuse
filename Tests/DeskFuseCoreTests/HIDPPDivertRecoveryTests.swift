@@ -399,7 +399,7 @@ private final class SimulatedMXMouse: @unchecked Sendable {
         #expect(mouse.isDiverted(c3))
     }
 
-    @Test func staleManifestWithModifiedFlagsReturnsConflictWithoutWriting() async throws {
+    @Test func staleManifestWithModifiedFlagsIsSupersededWithoutWriting() async throws {
         let dir = try Self.makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let stateStore = HIDPPDivertStateStore(directory: dir)
@@ -429,15 +429,16 @@ private final class SimulatedMXMouse: @unchecked Sendable {
             feature: feature,
             stateStore: stateStore
         )
-        guard case let .conflict(path, receipt) = result else {
-            Issue.record("Expected .conflict, got \(result)")
+        guard case let .recovered(receipts) = result, let receipt = receipts.first else {
+            Issue.record("Expected .recovered, got \(result)")
             return
         }
-        #expect(path == arm.manifestPath)
-        #expect(!receipt.restored)
+        #expect(receipt.manifestPath == arm.manifestPath)
+        #expect(receipt.results.map(\.outcome) == [.superseded])
         #expect(mouse.setCallCount == 0)
         #expect(mouse.isDiverted(c3))
-        #expect(!stateStore.isRestored(URL(fileURLWithPath: arm.manifestPath)))
+        // Retired: the next launch must not block remapping on this manifest again.
+        #expect(stateStore.isRestored(URL(fileURLWithPath: arm.manifestPath)))
     }
 
     @Test func liveHelperLeaseBlocksStaleManifestRecovery() async throws {
