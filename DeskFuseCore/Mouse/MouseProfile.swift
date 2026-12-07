@@ -84,6 +84,10 @@ public struct MouseProfile: Codable, Equatable, Sendable {
             try Self.validate(application.controls)
         }
     }
+    public var hasAnyMapping: Bool {
+        !global.isEmpty || applications.contains { !$0.controls.isEmpty }
+    }
+
     public func mapsStandardButton(_ button: UInt8) -> Bool {
         guard let control = StandardMouseControl.id(forButton: button) else { return false }
         return global.contains { $0.controlID == control } || applications.contains { app in

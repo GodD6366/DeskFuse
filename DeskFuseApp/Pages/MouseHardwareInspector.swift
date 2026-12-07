@@ -878,6 +878,62 @@ struct MouseSmartShiftPopover: View {
     }
 }
 
+struct MouseWheelPopover: View {
+    @ObservedObject var profiles: MouseProfilesModel
+    let onWheelToggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                Text("鼠标滚轮").font(DFType.title)
+                Text("仅作用于外接鼠标滚轮，不影响触控板。")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+            }
+
+            VStack(spacing: DFSpace.m) {
+                DFSettingRow(
+                    title: "反转方向",
+                    detail: "反转鼠标滚轮上下滚动方向"
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { profiles.reverseWheel },
+                        set: { value in
+                            profiles.setReverseWheel(value)
+                            if value { onWheelToggle() }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("反转鼠标滚轮方向")
+                }
+
+                DFDivider()
+
+                DFSettingRow(
+                    title: "平滑滚动",
+                    detail: "将离散滚轮刻度转为连续平滑滚动"
+                ) {
+                    Toggle("", isOn: Binding(
+                        get: { profiles.smoothWheel },
+                        set: { value in
+                            profiles.setSmoothWheel(value)
+                            if value { onWheelToggle() }
+                        }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("启用鼠标平滑滚动")
+                }
+            }
+        }
+        .padding(DFSpace.l)
+        .frame(width: 288, alignment: .leading)
+    }
+}
+
 struct MouseDeviceInfoPopover: View {
     let mouse: MouseDeviceOption?
     @ObservedObject var profiles: MouseProfilesModel
@@ -898,7 +954,7 @@ struct MouseDeviceInfoPopover: View {
 
     private var standardStatusLabel: String {
         switch profiles.standardState {
-        case .disabled: "已关闭"
+        case .disabled: profiles.selected?.hasAnyMapping == true ? "已暂停" : "未配置"
         case .idleNoMappings: "已就绪（未配置标准按键）"
         case .active: "已启用"
         case .missingPermissions: "等待输入权限"

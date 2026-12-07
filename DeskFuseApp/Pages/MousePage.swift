@@ -18,6 +18,7 @@ struct MousePageView: View {
     @State private var recording: MousePhotoModel.Control?
     @State private var primaryEdit: MouseActionIntent?
     @State private var appPickerPresented = false
+    @State private var wheelPopoverPresented = false
     @State private var activeDockPopover: DockPopover?
     @State private var ioMessage: String?
     @State private var hoveredDockItem: DockPopover?
@@ -206,15 +207,14 @@ struct MousePageView: View {
         .accessibilityHidden(true)
     }
 
-    // MARK: - Top Overlay Bar (Device Identity + Master Toggle + App Scope Switcher)
+    // MARK: - Top Overlay Bar (Device Identity + Wheel Popover + App Scope Switcher)
 
     private var topOverlayBar: some View {
         HStack(spacing: DFSpace.m) {
             deviceIdentityCluster
             Spacer(minLength: DFSpace.s)
             HStack(spacing: DFSpace.s) {
-                wheelMenu
-                remapMasterToggle
+                wheelPopoverButton
                 appScopeCluster
                 overflowMenuButton
             }
@@ -310,82 +310,45 @@ struct MousePageView: View {
         return "已连接"
     }
 
-    private var remapMasterToggle: some View {
-        capsuleToggle("按键改键", isOn: profiles.standardEnabled, accessibilityLabel: "启用鼠标按键改键") { value in
-            profiles.setStandardEnabled(value)
-            hardware.refreshMXRemap()
-            if value {
-                PermissionCoordinator.shared.ensurePermissions(
-                    .mouseRemapping,
-                    onGrantedLater: { [weak profiles, weak hardware] in
-                        profiles?.refreshEnvironment()
-                        hardware?.refreshMXRemap()
-                    }
-                )
-            }
-        }
-    }
-
-    private func capsuleToggle(
-        _ title: String,
-        isOn: Bool,
-        accessibilityLabel: String,
-        onChange: @escaping (Bool) -> Void
-    ) -> some View {
-        HStack(spacing: DFSpace.s) {
-            Text(title)
-                .font(DFType.detail)
-                .foregroundStyle(isOn ? Color.primary : DFPalette.secondaryText(scheme))
-            Toggle("", isOn: Binding(get: { isOn }, set: onChange))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(!profiles.loaded)
-                .accessibilityLabel(accessibilityLabel)
-        }
-        .padding(.horizontal, DFSpace.m)
-        .frame(height: 30)
-        .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
-        }
-        .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
-    }
-
-    private var wheelMenu: some View {
+    private var wheelPopoverButton: some View {
         let active = profiles.reverseWheel || profiles.smoothWheel
-        return Menu {
-            Toggle("反转方向", isOn: Binding(get: { profiles.reverseWheel }, set: { setWheel { profiles.setReverseWheel($0) }($0) }))
-            Toggle("平滑滚动", isOn: Binding(get: { profiles.smoothWheel }, set: { setWheel { profiles.setSmoothWheel($0) }($0) }))
+        let highlighted = active || wheelPopoverPresented
+        return Button {
+            wheelPopoverPresented.toggle()
         } label: {
             HStack(spacing: DFSpace.xs + 2) {
+                DFIcon(.arrowUpDown, size: 12)
+                    .foregroundStyle(highlighted ? DFPalette.accent : DFPalette.secondaryText(scheme))
                 Text("滚轮")
-                    .font(DFType.detail)
-                    .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
+                    .font(DFType.detail.weight(.medium))
+                    .foregroundStyle(highlighted ? Color.primary : DFPalette.secondaryText(scheme))
                 DFIcon(.chevronDown, size: 11)
                     .dfSecondaryText()
+                    .rotationEffect(.degrees(wheelPopoverPresented ? 180 : 0))
             }
             .padding(.horizontal, DFSpace.s + 3)
             .frame(height: 30)
-            .background(DFPalette.glassSecondaryButtonFill(scheme), in: Capsule())
+            .background(
+                highlighted ? DFPalette.accentSoft : DFPalette.glassSecondaryButtonFill(scheme),
+                in: Capsule()
+            )
             .overlay {
-                Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
+                Capsule()
+                    .strokeBorder(
+                        highlighted ? DFPalette.systemAccent.opacity(0.38) : DFPalette.glassBlockBorder(scheme),
+                        lineWidth: 0.75
+                    )
             }
             .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
             .contentShape(Capsule())
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
+        .buttonStyle(.dfPressScale)
         .fixedSize()
         .accessibilityLabel("鼠标滚轮：反转方向与平滑滚动，不影响触控板")
-    }
-
-    private func setWheel(_ apply: @escaping (Bool) -> Void) -> (Bool) -> Void {
-        { value in
-            apply(value)
-            if value { PermissionCoordinator.shared.ensurePermissions(.mouseRemapping) }
+        .popover(isPresented: $wheelPopoverPresented, arrowEdge: .bottom) {
+            MouseWheelPopover(profiles: profiles) {
+                PermissionCoordinator.shared.ensurePermissions(.mouseRemapping)
+            }
         }
     }
 
@@ -583,7 +546,7 @@ struct MousePageView: View {
                 return AnyView(
                     compactFloatingBanner(
                         tone: .warning,
-                        text: "鼠标改键已打开，需要授予「辅助功能」和「输入监控」权限后生效。",
+                        text: "已配置鼠标改键，需要授予「辅助功能」和「输入监控」权限后生效。",
                         actionTitle: "前往授权",
                         action: { requestOrOpenMousePermissions() }
                     )
@@ -952,10 +915,21 @@ struct MousePageView: View {
               action == nil || mappingState(control).allowsNewMapping else { return }
         let targetScope = selectedAppBundleID
         saving = true
-        Task {
+        let profiles = self.profiles
+        let hardware = self.hardware
+        Task { [profiles, hardware] in
             defer { saving = false }
             await profiles.setButton(control.id, action: action, bundleID: targetScope)
             hardware.refreshMXRemap()
+            if action != nil {
+                PermissionCoordinator.shared.ensurePermissions(
+                    .mouseRemapping,
+                    onGrantedLater: { [weak profiles, weak hardware] in
+                        profiles?.refreshEnvironment()
+                        hardware?.refreshMXRemap()
+                    }
+                )
+            }
         }
     }
 
@@ -1005,13 +979,26 @@ struct MousePageView: View {
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
+        let profiles = self.profiles
+        let hardware = self.hardware
+        Task { [profiles, hardware] in
             do {
                 let data = try Data(contentsOf: url)
                 let ok = await profiles.importProfile(data)
                 if ok {
                     hardware.refreshMXRemap()
-                    ioMessage = "已导入配置，按需检查并确认启用状态。"
+                    if profiles.standardEnabled {
+                        PermissionCoordinator.shared.ensurePermissions(
+                            .mouseRemapping,
+                            onGrantedLater: { [weak profiles, weak hardware] in
+                                profiles?.refreshEnvironment()
+                                hardware?.refreshMXRemap()
+                            }
+                        )
+                        ioMessage = "已导入配置并自动启用改键。"
+                    } else {
+                        ioMessage = "已导入配置。"
+                    }
                 }
             } catch {
                 ioMessage = "读取配置文件失败：\(error.localizedDescription)"
