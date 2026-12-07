@@ -535,9 +535,9 @@ enum MacGestureField {
     static let swipeProgress = CGEventField(rawValue: 124)!
     static let swipeVelocityX = CGEventField(rawValue: 129)!
     static let swipeVelocityY = CGEventField(rawValue: 130)!
-    /// Raw travel is negative for fingers moving left except on macOS 26, which
-    /// reported it reversed (joshuarli/iss).
-    static let travelSign: Double = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 ? -1 : 1
+    /// Raw travel is positive for fingers moving left (measured on macOS 27);
+    /// macOS 26 reported it reversed (joshuarli/iss).
+    static let travelSign: Double = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 ? 1 : -1
     static let phase = CGEventField(rawValue: 132)!
     static let gestureEvent: Int64 = 29
     static let dockControlEvent: Int64 = 30
