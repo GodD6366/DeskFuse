@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
 #include "app/engine.hpp"
 
 #include <algorithm>
@@ -124,7 +133,120 @@ std::string sanitizeLocalDeviceName(const std::string& raw) {
     return cleaned;
 }
 
+std::optional<std::uint32_t> parseIPv4LiteralHostOrder(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
+    if (text.size() >= 2 && text.front() == '[' && text.back() == ']') {
+        text.remove_prefix(1);
+        text.remove_suffix(1);
+    }
+    if (text.size() > 7 && text[0] == ':' && text[1] == ':' &&
+        (text[2] == 'f' || text[2] == 'F') && (text[3] == 'f' || text[3] == 'F') &&
+        (text[4] == 'f' || text[4] == 'F') && (text[5] == 'f' || text[5] == 'F') &&
+        text[6] == ':') {
+        text.remove_prefix(7);
+    }
+    std::uint32_t value = 0;
+    std::size_t pos = 0;
+    for (int part = 0; part < 4; ++part) {
+        if (part > 0) {
+            if (pos >= text.size() || text[pos] != '.') return std::nullopt;
+            ++pos;
+        }
+        if (pos >= text.size() || text[pos] < '0' || text[pos] > '9') return std::nullopt;
+        std::uint32_t octet = 0;
+        std::size_t digits = 0;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            octet = octet * 10u + static_cast<std::uint32_t>(text[pos] - '0');
+            if (octet > 255u) return std::nullopt;
+            ++pos;
+            ++digits;
+            if (digits > 3) return std::nullopt;
+        }
+        value = (value << 8) | octet;
+    }
+    if (pos != text.size()) return std::nullopt;
+    return value;
+}
+
+bool isRfc1918Private(std::uint32_t ip) {
+    const auto first = static_cast<std::uint8_t>((ip >> 24) & 0xFFu);
+    const auto second = static_cast<std::uint8_t>((ip >> 16) & 0xFFu);
+    return first == 10u || (first == 172u && second >= 16u && second <= 31u) ||
+           (first == 192u && second == 168u);
+}
+
+std::string peerRemoteAddress(const TlsLink& tls, const std::string& fallbackHost) {
+    const auto rawSock = tls.nativeSocket();
+    if (rawSock != -1) {
+        sockaddr_storage ss{};
+#ifdef _WIN32
+        int len = static_cast<int>(sizeof(ss));
+        const int rc =
+            ::getpeername(static_cast<SOCKET>(rawSock), reinterpret_cast<sockaddr*>(&ss), &len);
+#else
+        socklen_t len = sizeof(ss);
+        const int rc =
+            ::getpeername(static_cast<int>(rawSock), reinterpret_cast<sockaddr*>(&ss), &len);
+#endif
+        if (rc == 0) {
+            char buf[INET6_ADDRSTRLEN]{};
+            if (ss.ss_family == AF_INET) {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(&ss);
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) return std::string(buf);
+            } else if (ss.ss_family == AF_INET6) {
+                const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+                if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) return std::string(buf);
+            }
+        }
+    }
+    const std::string host = tls.remoteHost();
+    return host.empty() ? fallbackHost : host;
+}
+
 }  // namespace
+
+PeerLinkLocality classifyPeerLinkLocality(const std::string& remoteHost,
+                                          const std::vector<LocalIPv4Interface>& localInterfaces) {
+    const auto ipOpt = parseIPv4LiteralHostOrder(remoteHost);
+    if (!ipOpt.has_value()) {
+        // Loopback hostnames ("localhost", "::1") or non-IPv4 targets stay unknown (same-desk
+        // backward-compatible unless SSIDs explicitly mismatch).
+        return PeerLinkLocality::unknown;
+    }
+    const std::uint32_t peerIp = *ipOpt;
+    const auto first = static_cast<std::uint8_t>((peerIp >> 24) & 0xFFu);
+    const auto second = static_cast<std::uint8_t>((peerIp >> 16) & 0xFFu);
+
+    // Loopback (127.0.0.0/8) or unspecified (0.0.0.0/8): keep unknown so loopback interop tests
+    // are never misclassified as remoteTunnel.
+    if (first == 0u || first == 127u) return PeerLinkLocality::unknown;
+
+    // Link-local (169.254.0.0/16): Thunderbolt / USB4 direct IP bridge or direct P2P Ethernet.
+    if (first == 169u && second == 254u) return PeerLinkLocality::thunderboltDirect;
+
+    // CGNAT (100.64.0.0/10, e.g. Tailscale) or proxy/VPN fake-IP TUN (198.18.0.0/15).
+    if ((peerIp & 0xFFC00000u) == 0x64400000u || (peerIp & 0xFFFE0000u) == 0xC6120000u) {
+        return PeerLinkLocality::remoteTunnel;
+    }
+
+    bool hadValidLocalInterface = false;
+    for (const auto& iface : localInterfaces) {
+        const auto localIp = parseIPv4LiteralHostOrder(iface.address);
+        const auto mask = parseIPv4LiteralHostOrder(iface.netmask);
+        if (!localIp.has_value() || !mask.has_value() || *mask == 0u || *mask == 0xFFFFFFFFu) {
+            continue;
+        }
+        hadValidLocalInterface = true;
+        if ((peerIp & *mask) == (*localIp & *mask)) {
+            return PeerLinkLocality::sameLan;
+        }
+    }
+    if (!hadValidLocalInterface) {
+        return isRfc1918Private(peerIp) ? PeerLinkLocality::unknown : PeerLinkLocality::remoteTunnel;
+    }
+    return PeerLinkLocality::remoteTunnel;
+}
 
 struct Engine::Link {
     std::string label;
@@ -310,12 +432,14 @@ void Engine::run() {
         history_.setSyncActorId(clipboardCollectionActorId(identity_->deviceId));
         history_.load();
     }
-    screenCrossingEnabled_ = config_.screenCrossingEnabled;
+    config_.screenCrossingEnabled = true;
+    screenCrossingEnabled_ = true;
     roleMachine_.configure(
         deviceIdFingerprint(identity_->deviceId),
         config_.trusted ? deviceIdFingerprint(config_.peer) : "",
         config_.localControllerEnabled,
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
+    refreshWifiSsid(nowMs(), true, false);
     refreshLocalDisplays();
     refreshLocalWallpaper();
     platform_.startClipboardNotifications();
@@ -442,6 +566,7 @@ void Engine::run() {
         });
     localAddresses_ = discovery_.localInterfaces();
     lastInterfacePoll_ = nowMs();
+    syncPeerLinkContext();
     syncDiscoveryAdvertisements();
     discovery_.triggerScan(nowMs());
 
@@ -617,6 +742,8 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::enableLocalController: {
             if (!identity_) break;
             if (lease_) revokeLease(3);
+            refreshWifiSsid(nowMs(), true, false);
+            syncPeerLinkContext();
             const auto msgs = roleMachine_.enableLocalController(identity_->deviceId, epochMs(), nowMs());
             config_.localControllerEnabled = true;
             config_.localClaimedAtMs = roleMachine_.localClaimedAtMs().value_or(epochMs());
@@ -673,6 +800,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             if (!command.enabled && (controllerCapturing_ || controllerRequesting_)) {
                 stopControlMac(true);
             }
+            syncPeerLinkContext();
+            roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
             saveConfig();
             rebuildScreenLayout();
             syncEdgeMonitor();
@@ -1516,8 +1645,9 @@ void Engine::loadConfig() {
         config_.localControllerEnabled = lc->asBool();
     if (auto lcm = root->find("localClaimedAtMs"); lcm && lcm->isNumber() && lcm->asInt() >= 0)
         config_.localClaimedAtMs = static_cast<std::uint64_t>(lcm->asInt());
-    if (auto sc = root->find("screenCrossingEnabled"); sc && sc->isBool())
-        config_.screenCrossingEnabled = sc->asBool();
+    // The "暂停跨屏" UI toggle was removed; always keep edge crossing enabled so legacy configs
+    // saved with screenCrossingEnabled=false cannot strand the user.
+    config_.screenCrossingEnabled = true;
 
     const auto nowSec = static_cast<std::int64_t>(epochMs() / 1000);
     if (auto peersArr = root->find("peers"); peersArr && peersArr->isArray()) {
@@ -2740,6 +2870,12 @@ void Engine::activateMain() {
         deviceIdFingerprint(config_.peer),
         config_.localControllerEnabled,
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
+    if (localAddresses_.empty()) {
+        localAddresses_ = discovery_.localInterfaces();
+        lastInterfacePoll_ = nowMs();
+    }
+    refreshWifiSsid(nowMs(), true, false);
+    syncPeerLinkContext();
     if (mainCapabilities_ & capInput) {
         if (mainIsInitiator_) {
             try {
@@ -2976,8 +3112,9 @@ void Engine::handleLease(const InputLeaseMessage& message) {
             sendLocalWallpapers();
             break;
         case LeaseKind::controllerPresence:
+            syncPeerLinkContext();
             roleMachine_.onPeerPresence(message.isController, message.claimedAtMs,
-                                        message.receiverPaused, nowMs());
+                                        message.receiverPaused, nowMs(), message.ssid);
             roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
             if ((controllerCapturing_ || controllerRequesting_) &&
                 roleMachine_.roleState(mainActive_, lease_.has_value()) !=
@@ -2987,7 +3124,9 @@ void Engine::handleLease(const InputLeaseMessage& message) {
             syncEdgeMonitor();
             break;
         case LeaseKind::controllerSelection:
-            roleMachine_.onPeerSelection(deviceIdFingerprint(message.selectedController), epochMs());
+            syncPeerLinkContext();
+            roleMachine_.onPeerSelection(deviceIdFingerprint(message.selectedController), epochMs(),
+                                         message.ssid);
             roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
             if ((controllerCapturing_ || controllerRequesting_) &&
                 roleMachine_.roleState(mainActive_, lease_.has_value()) !=
@@ -3778,6 +3917,8 @@ void Engine::tick(std::uint64_t now) {
             }
         }
     }
+    refreshWifiSsid(now, false, true);
+    syncPeerLinkContext();
     roleMachine_.tick(now, mainActive_, lease_.has_value());
     // Macs drop a presence after 12s, mesh Macs included.
     if (now - lastPresenceSent_ >= 2000) {
@@ -4164,6 +4305,48 @@ void Engine::rebuildScreenLayout() {
     ++layoutRevision_;
 }
 
+void Engine::refreshWifiSsid(std::uint64_t now, bool force, bool broadcastOnChange) {
+    if (!force && lastWifiSsidPoll_ != 0 && now >= lastWifiSsidPoll_ &&
+        now - lastWifiSsidPoll_ < 5000) {
+        return;
+    }
+    lastWifiSsidPoll_ = now;
+    std::optional<std::string> fresh;
+    try {
+        fresh = sanitizeWifiSsid(platform_.currentWifiSsid());
+    } catch (...) {
+        fresh.reset();
+    }
+    const bool changed = (fresh != localSsid_);
+    if (changed) {
+        localSsid_ = std::move(fresh);
+    }
+    if (changed || force) {
+        roleMachine_.setLocalSsid(localSsid_);
+    }
+    if (changed && broadcastOnChange && identity_) {
+        bool anyPeer = mainActive_;
+        if (!anyPeer) {
+            for (const auto& [_, session] : meshSessions_) {
+                if (session.active) {
+                    anyPeer = true;
+                    break;
+                }
+            }
+        }
+        if (anyPeer) broadcastControllerPresence(true);
+    }
+}
+
+void Engine::syncPeerLinkContext() {
+    PeerLinkLocality locality = PeerLinkLocality::unknown;
+    if (mainLink_) {
+        const std::string remoteAddr = peerRemoteAddress(mainLink_->tls, mainLink_->host);
+        locality = classifyPeerLinkLocality(remoteAddr, localAddresses_);
+    }
+    roleMachine_.setPeerLinkContext(locality, config_.peerIncludedInLayout);
+}
+
 void Engine::broadcastControllerPresence(bool force) {
     if (!identity_) return;
     (void)force;
@@ -4177,11 +4360,21 @@ void Engine::broadcastControllerPresence(bool force) {
 // Every Mac elects the controller from all peers' presence. A mesh link that advertises
 // capInputEnvironment but stays silent splits the election: one Mac elects us, another never sees us.
 void Engine::sendEnvironmentLease(const InputLeaseMessage& message) {
-    if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) sendLease(message);
+    const bool isSelection = (message.kind == LeaseKind::controllerSelection);
+    if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
+        if (!isSelection || roleMachine_.peerIsSameDesk()) {
+            sendLease(message);
+        }
+    }
     try {
         const auto encoded = encodeInputLease(message);
         for (auto& [_, session] : meshSessions_) {
             if (!session.active || !session.link || (session.capabilities & capInputEnvironment) == 0) continue;
+            if (isSelection) {
+                const auto locality = classifyPeerLinkLocality(
+                    peerRemoteAddress(session.link->tls, session.link->host), localAddresses_);
+                if (locality == PeerLinkLocality::remoteTunnel) continue;
+            }
             sendControlOnLink(*session.link, encodeControlInputLease(session.binding, encoded));
         }
     } catch (const std::exception& e) {
@@ -5901,6 +6094,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         config_.localControllerEnabled,
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs)
                                      : std::nullopt);
+    syncPeerLinkContext();
     saveConfig();
     syncDiscoveryAdvertisements();
     rebuildScreenLayout();

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/json.hpp"
@@ -164,6 +165,21 @@ class ScreenLayoutEngine {
     std::optional<std::pair<double, double>> peerOffset_;
 };
 
+// Matches macOS PeerLinkLocality in DeskFuseCore/Input/InputSharingEnvironment.swift.
+enum class PeerLinkLocality : std::uint8_t {
+    unknown = 0,
+    thunderboltDirect = 1,
+    sameLan = 2,
+    remoteTunnel = 3,
+};
+
+bool isValidWifiSsid(std::string_view value);
+std::optional<std::string> sanitizeWifiSsid(const std::optional<std::string>& ssid);
+bool isPeerOnSameDesk(const std::optional<std::string>& localSsid,
+                      const std::optional<std::string>& peerSsid,
+                      PeerLinkLocality locality,
+                      bool includedInLayout);
+
 // Matches macOS InputLocalRoleState in DeskFuseCore/Input/InputSharingEnvironment.swift.
 enum class InputRoleState : std::uint8_t {
     waitingForController = 0,
@@ -191,6 +207,8 @@ class InputRoleMachine {
     void configure(const std::string& localFp, const std::string& peerFp,
                    bool localControllerEnabled, std::optional<std::uint64_t> localClaimedAtMs);
 
+    void setLocalSsid(std::optional<std::string> ssid);
+    void setPeerLinkContext(PeerLinkLocality locality, bool includedInLayout);
     void setPeerDisconnected();
 
     std::vector<InputLeaseMessage> enableLocalController(const DeviceId& localId,
@@ -201,8 +219,10 @@ class InputRoleMachine {
     InputLeaseMessage resumeIncomingControl();
 
     void onPeerPresence(bool isController, std::optional<std::uint64_t> claimedAtMs,
-                        bool receiverPaused, std::uint64_t nowMs);
-    void onPeerSelection(const std::string& selectedFp, std::uint64_t wallMs);
+                        bool receiverPaused, std::uint64_t nowMs,
+                        std::optional<std::string> peerSsid = std::nullopt);
+    void onPeerSelection(const std::string& selectedFp, std::uint64_t wallMs,
+                         std::optional<std::string> peerSsid = std::nullopt);
 
     void tick(std::uint64_t nowMs, bool peerConnected, bool hasActiveIncomingLease);
 
@@ -211,6 +231,10 @@ class InputRoleMachine {
     InputRoleState roleState(bool peerConnected, bool hasActiveIncomingLease) const;
     bool localControllerEnabled() const { return localControllerEnabled_; }
     std::optional<std::uint64_t> localClaimedAtMs() const { return localClaimedAtMs_; }
+    const std::optional<std::string>& localSsid() const { return localSsid_; }
+    const std::optional<std::string>& peerSsid() const { return peerSsid_; }
+    PeerLinkLocality peerLocality() const { return peerLocality_; }
+    bool peerIsSameDesk() const;
     bool peerIsController() const { return peerPresent_ && peerIsController_; }
     bool peerReceiverPaused() const { return peerPresent_ && peerReceiverPaused_; }
     bool receiverPausedByUser() const { return receiverPaused_; }
@@ -224,6 +248,11 @@ class InputRoleMachine {
     bool localSuspended_ = false;
     bool receiverPaused_ = false;
     std::optional<std::uint64_t> pausedPeerClaimedAtMs_;
+
+    std::optional<std::string> localSsid_;
+    std::optional<std::string> peerSsid_;
+    PeerLinkLocality peerLocality_ = PeerLinkLocality::unknown;
+    bool peerIncludedInLayout_ = true;
 
     bool peerPresent_ = false;
     bool peerIsController_ = false;

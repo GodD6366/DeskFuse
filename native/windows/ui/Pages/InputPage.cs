@@ -508,8 +508,6 @@ public sealed class InputPage : Grid, IRefreshablePage
             VerticalAlignment = VerticalAlignment.Center,
         };
 
-        bool peerOnlineAndIncluded = _state.Connected && _state.PeerIncludedInLayout && _state.PeerDisplays.Count > 0;
-
         if (_state.Controlling)
         {
             var returnBtn = new Button
@@ -527,25 +525,6 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _shell.RefreshNow();
             };
             actions.Children.Add(returnBtn);
-        }
-        else if (peerOnlineAndIncluded)
-        {
-            var crossBtn = new Button
-            {
-                Style = DFTheme.Style("DFGlassPillButton"),
-                Content = _state.ScreenCrossingEnabled ? "暂停跨屏" : "开启跨屏",
-                MinHeight = 32,
-                Padding = new Thickness(14, 5, 14, 5),
-                FontSize = 12.5,
-            };
-            crossBtn.Click += (_, _) =>
-            {
-                bool next = !_state.ScreenCrossingEnabled;
-                _shell.Engine.SetScreenCrossing(next);
-                _shell.ShowToast(next ? "已开启边缘跨屏" : "已暂停边缘跨屏");
-                _shell.RefreshNow();
-            };
-            actions.Children.Add(crossBtn);
         }
 
         var stopBtn = new Button
@@ -869,20 +848,18 @@ public sealed class InputPage : Grid, IRefreshablePage
             });
             track.Children.Add(new Border
             {
-                Width = _state.Controlling ? 32 : (_state.ScreenCrossingEnabled ? 18 : 8),
+                Width = _state.Controlling ? 32 : 18,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 CornerRadius = new CornerRadius(2),
                 Background = _state.Controlling
                     ? DFTheme.Brush("DFAccentBrush")
-                    : (_state.ScreenCrossingEnabled ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFWarningBrush")),
+                    : DFTheme.Brush("DFSuccessBrush"),
             });
             pillContent.Children.Add(track);
 
             pillContent.Children.Add(new TextBlock
             {
-                Text = _state.Controlling
-                    ? "正在控制"
-                    : (_state.ScreenCrossingEnabled ? "键鼠在本机" : "跨屏已暂停"),
+                Text = _state.Controlling ? "正在控制" : "键鼠在本机",
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
@@ -891,7 +868,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
             var detailDotColor = _state.Controlling
                 ? DFTheme.Brush("DFAccentBrush")
-                : (_state.ScreenCrossingEnabled ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFWarningBrush"));
+                : DFTheme.Brush("DFSuccessBrush");
             var detailRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -1194,15 +1171,13 @@ public sealed class InputPage : Grid, IRefreshablePage
         // Render glowing seam lines along every touching cross-device seam
         if (_state.ScreenLayout?.Seams is { Count: > 0 } seams)
         {
-            var seamBrush = _state.Controlling
+            var seamBrush = _state.Controlling || _state.Connected
                 ? DFTheme.Brush("DFAccentBrush")
-                : (_state.Connected && _state.ScreenCrossingEnabled
-                    ? DFTheme.Brush("DFAccentBrush")
-                    : DFTheme.Brush("DFBorderBrush"));
+                : DFTheme.Brush("DFBorderBrush");
 
             foreach (var s in seams)
             {
-                var glowColor = _state.Connected && _state.ScreenCrossingEnabled
+                var glowColor = _state.Connected
                     ? Color.FromArgb(110, 50, 118, 243)
                     : Color.FromArgb(45, 130, 140, 160);
 
@@ -1278,12 +1253,9 @@ public sealed class InputPage : Grid, IRefreshablePage
         double w = Math.Max(48, d.Width * scale);
         double h = Math.Max(36, d.Height * scale);
         bool dimmed = (_state.Controlling && d.IsLocal) || d.Offline;
+        var innerCornerRadius = new CornerRadius(d.Controlling ? 8 : 9);
 
-        var tileGrid = new Grid
-        {
-            Width = w,
-            Height = h,
-        };
+        var tileGrid = new Grid();
 
         // 1. Wallpaper or rich fallback macOS-style artwork gradient
         string? wallPath = d.IsLocal
@@ -1295,7 +1267,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         {
             tileGrid.Children.Add(new Border
             {
-                CornerRadius = new CornerRadius(9),
+                CornerRadius = innerCornerRadius,
                 Background = new ImageBrush
                 {
                     ImageSource = wallpaperImg,
@@ -1308,7 +1280,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         }
         else
         {
-            tileGrid.Children.Add(BuildFallbackWallpaperArtwork(d.IsLocal, d.Offline));
+            tileGrid.Children.Add(BuildFallbackWallpaperArtwork(d.IsLocal, d.Offline, innerCornerRadius));
         }
 
         // Offline dim veil
@@ -1316,7 +1288,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         {
             tileGrid.Children.Add(new Border
             {
-                CornerRadius = new CornerRadius(9),
+                CornerRadius = innerCornerRadius,
                 Background = new SolidColorBrush(Color.FromArgb(95, 16, 18, 24)),
                 IsHitTestVisible = false,
             });
@@ -1325,7 +1297,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         // Bottom subtle readability scrim (matching InputPage.swift:1025)
         tileGrid.Children.Add(new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = innerCornerRadius,
             IsHitTestVisible = false,
             Background = new LinearGradientBrush
             {
@@ -1592,12 +1564,15 @@ public sealed class InputPage : Grid, IRefreshablePage
         }
     }
 
-    private static UIElement BuildFallbackWallpaperArtwork(bool isLocal, bool offline)
+    private static UIElement BuildFallbackWallpaperArtwork(
+        bool isLocal,
+        bool offline,
+        CornerRadius cornerRadius)
     {
         var inner = new Grid { IsHitTestVisible = false };
         var bg = new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = cornerRadius,
             IsHitTestVisible = false,
         };
         if (offline)
@@ -1647,7 +1622,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             : Color.FromArgb(95, 255, 196, 132);
         inner.Children.Add(new Border
         {
-            CornerRadius = new CornerRadius(9),
+            CornerRadius = cornerRadius,
             Background = new RadialGradientBrush
             {
                 Center = new Point(0.68, 0.34),

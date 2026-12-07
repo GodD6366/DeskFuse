@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
+#include <wlanapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -29,6 +31,7 @@
 #include <vector>
 
 #include "app/clipboard_format.hpp"
+#include "app/screen_layout.hpp"
 #include "common/crypto.hpp"
 #include "platform/platform.hpp"
 
@@ -451,6 +454,104 @@ BOOL CALLBACK monitorCallback(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
     search->displays.push_back(std::move(display));
     return TRUE;
 }
+
+#ifdef _WIN32
+struct WlanApiFns {
+    using OpenHandleFn = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
+    using CloseHandleFn = DWORD(WINAPI*)(HANDLE, PVOID);
+    using EnumInterfacesFn = DWORD(WINAPI*)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*);
+    using QueryInterfaceFn = DWORD(WINAPI*)(HANDLE, const GUID*, WLAN_INTF_OPCODE, PVOID, PDWORD,
+                                            PVOID*, PWLAN_OPCODE_VALUE_TYPE);
+    using FreeMemoryFn = VOID(WINAPI*)(PVOID);
+
+    HMODULE module = nullptr;
+    OpenHandleFn openHandle = nullptr;
+    CloseHandleFn closeHandle = nullptr;
+    EnumInterfacesFn enumInterfaces = nullptr;
+    QueryInterfaceFn queryInterface = nullptr;
+    FreeMemoryFn freeMemory = nullptr;
+
+    bool loaded() const {
+        return module && openHandle && closeHandle && enumInterfaces && queryInterface &&
+               freeMemory;
+    }
+};
+
+const WlanApiFns& wlanApi() {
+    static const WlanApiFns api = []() -> WlanApiFns {
+        WlanApiFns out;
+        out.module = LoadLibraryW(L"wlanapi.dll");
+        if (!out.module) return out;
+        out.openHandle = reinterpret_cast<WlanApiFns::OpenHandleFn>(
+            GetProcAddress(out.module, "WlanOpenHandle"));
+        out.closeHandle = reinterpret_cast<WlanApiFns::CloseHandleFn>(
+            GetProcAddress(out.module, "WlanCloseHandle"));
+        out.enumInterfaces = reinterpret_cast<WlanApiFns::EnumInterfacesFn>(
+            GetProcAddress(out.module, "WlanEnumInterfaces"));
+        out.queryInterface = reinterpret_cast<WlanApiFns::QueryInterfaceFn>(
+            GetProcAddress(out.module, "WlanQueryInterface"));
+        out.freeMemory = reinterpret_cast<WlanApiFns::FreeMemoryFn>(
+            GetProcAddress(out.module, "WlanFreeMemory"));
+        if (!out.loaded()) {
+            FreeLibrary(out.module);
+            out = {};
+        }
+        return out;
+    }();
+    return api;
+}
+
+std::optional<std::string> queryWin32WifiSsid() {
+    const auto& api = wlanApi();
+    if (!api.loaded()) return std::nullopt;
+
+    DWORD negotiatedVersion = 0;
+    HANDLE client = nullptr;
+    if (api.openHandle(2, nullptr, &negotiatedVersion, &client) != ERROR_SUCCESS || !client) {
+        return std::nullopt;
+    }
+    struct HandleGuard {
+        const WlanApiFns& api;
+        HANDLE handle = nullptr;
+        ~HandleGuard() {
+            if (handle) api.closeHandle(handle, nullptr);
+        }
+    } clientGuard{api, client};
+
+    PWLAN_INTERFACE_INFO_LIST ifList = nullptr;
+    if (api.enumInterfaces(client, nullptr, &ifList) != ERROR_SUCCESS || !ifList) {
+        return std::nullopt;
+    }
+    struct MemGuard {
+        const WlanApiFns& api;
+        PVOID ptr = nullptr;
+        ~MemGuard() {
+            if (ptr) api.freeMemory(ptr);
+        }
+    } listGuard{api, ifList};
+
+    for (DWORD i = 0; i < ifList->dwNumberOfItems; ++i) {
+        const auto& info = ifList->InterfaceInfo[i];
+        if (info.isState != wlan_interface_state_connected) continue;
+        DWORD dataSize = 0;
+        PVOID data = nullptr;
+        if (api.queryInterface(client, &info.InterfaceGuid, wlan_intf_opcode_current_connection,
+                               nullptr, &dataSize, &data, nullptr) != ERROR_SUCCESS ||
+            !data) {
+            continue;
+        }
+        MemGuard dataGuard{api, data};
+        if (dataSize < sizeof(WLAN_CONNECTION_ATTRIBUTES)) continue;
+        const auto* conn = static_cast<const WLAN_CONNECTION_ATTRIBUTES*>(data);
+        if (conn->isState != wlan_interface_state_connected) continue;
+        const auto& dot11 = conn->wlanAssociationAttributes.dot11Ssid;
+        if (dot11.uSSIDLength == 0 || dot11.uSSIDLength > inputSsidMaximum) continue;
+        std::string candidate(reinterpret_cast<const char*>(dot11.ucSSID), dot11.uSSIDLength);
+        if (isValidWifiSsid(candidate)) return candidate;
+    }
+    return std::nullopt;
+}
+#endif
 
 }  // namespace
 
@@ -1199,6 +1300,14 @@ class Win32Platform final : public Platform {
             return wideToUtf8(std::wstring(name, size));
         }
         return "Windows PC";
+    }
+
+    std::optional<std::string> currentWifiSsid() override {
+#ifdef _WIN32
+        return queryWin32WifiSsid();
+#else
+        return std::nullopt;
+#endif
     }
 
     std::string dataDirectory() override { return dataDirectory_; }

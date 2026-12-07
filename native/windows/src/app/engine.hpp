@@ -218,6 +218,9 @@ struct StoredConfig {
     std::vector<DisplayDescriptor> cachedPeerDisplays;
 };
 
+PeerLinkLocality classifyPeerLinkLocality(const std::string& remoteHost,
+                                          const std::vector<LocalIPv4Interface>& localInterfaces);
+
 class Engine {
   public:
     static constexpr std::uint32_t clipboardOpenMaxAttempts = 15;  // 15 * 200ms poll ~= 3.0s
@@ -405,6 +408,8 @@ class Engine {
     void syncEdgeMonitor();
     void rebuildScreenLayout();
     void broadcastControllerPresence(bool force = false);
+    void refreshWifiSsid(std::uint64_t now, bool force = false, bool broadcastOnChange = true);
+    void syncPeerLinkContext();
     void sendLocalWallpapers();
     void requestPeerWallpapers();
     void refreshLocalWallpaper();
@@ -652,6 +657,8 @@ class Engine {
     double localDisplayScale_ = 1.0;
     std::uint64_t layoutRevision_ = 0;
     std::uint64_t lastPresenceSent_ = 0;
+    std::optional<std::string> localSsid_;
+    std::uint64_t lastWifiSsidPoll_ = 0;
     bool edgeMonitorRunning_ = false;
     bool screenCrossingEnabled_ = true;
     std::string localWallpaperPath_;

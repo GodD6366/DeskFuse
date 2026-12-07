@@ -538,15 +538,102 @@ Json ScreenLayoutEngine::toJson(const std::string& localDeviceName, const std::s
     return Json(std::move(root));
 }
 
+// MARK: - Wi-Fi SSID & Same-Desk Proximity Rules
+
+bool isValidWifiSsid(std::string_view value) {
+    if (value.empty() || value.size() > inputSsidMaximum) return false;
+    std::size_t i = 0;
+    while (i < value.size()) {
+        const auto b0 = static_cast<unsigned char>(value[i]);
+        if (b0 < 0x80u) {
+            if (b0 < 0x20u || b0 == 0x7Fu) return false;
+            ++i;
+            continue;
+        }
+        std::uint32_t cp = 0;
+        std::size_t need = 0;
+        std::uint32_t minCp = 0;
+        if ((b0 & 0xE0u) == 0xC0u) {
+            cp = b0 & 0x1Fu;
+            need = 2;
+            minCp = 0x80u;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            cp = b0 & 0x0Fu;
+            need = 3;
+            minCp = 0x800u;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            cp = b0 & 0x07u;
+            need = 4;
+            minCp = 0x10000u;
+        } else {
+            return false;
+        }
+        if (i + need > value.size()) return false;
+        for (std::size_t j = 1; j < need; ++j) {
+            const auto bx = static_cast<unsigned char>(value[i + j]);
+            if ((bx & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6) | (bx & 0x3Fu);
+        }
+        if (cp < minCp || cp > 0x10FFFFu) return false;
+        if (cp >= 0xD800u && cp <= 0xDFFFu) return false;  // UTF-16 surrogates
+        if (cp >= 0x80u && cp <= 0x9Fu) return false;      // C1 control characters
+        i += need;
+    }
+    return true;
+}
+
+std::optional<std::string> sanitizeWifiSsid(const std::optional<std::string>& ssid) {
+    if (!ssid.has_value() || !isValidWifiSsid(*ssid)) return std::nullopt;
+    return *ssid;
+}
+
+bool isPeerOnSameDesk(const std::optional<std::string>& localSsid,
+                      const std::optional<std::string>& peerSsid,
+                      PeerLinkLocality locality,
+                      bool includedInLayout) {
+    const auto cleanLocal = sanitizeWifiSsid(localSsid);
+    const auto cleanPeer = sanitizeWifiSsid(peerSsid);
+    switch (locality) {
+        case PeerLinkLocality::thunderboltDirect:
+            return true;
+        case PeerLinkLocality::sameLan:
+            if (cleanLocal.has_value() && cleanPeer.has_value()) {
+                return (*cleanLocal == *cleanPeer) || includedInLayout;
+            }
+            return true;
+        case PeerLinkLocality::remoteTunnel:
+            return cleanLocal.has_value() && cleanPeer.has_value() && (*cleanLocal == *cleanPeer);
+        case PeerLinkLocality::unknown:
+            if (cleanLocal.has_value() && cleanPeer.has_value()) {
+                return *cleanLocal == *cleanPeer;
+            }
+            return true;
+    }
+    return true;
+}
+
 // MARK: - InputRoleMachine
 
 void InputRoleMachine::configure(const std::string& localFp, const std::string& peerFp,
                                  bool localControllerEnabled,
                                  std::optional<std::uint64_t> localClaimedAtMs) {
+    const bool peerChanged = (peerFp != peerFp_);
     localFp_ = localFp;
     peerFp_ = peerFp;
     localControllerEnabled_ = localControllerEnabled;
     localClaimedAtMs_ = localControllerEnabled ? localClaimedAtMs : std::nullopt;
+    if (peerChanged) {
+        setPeerDisconnected();
+    }
+}
+
+void InputRoleMachine::setLocalSsid(std::optional<std::string> ssid) {
+    localSsid_ = sanitizeWifiSsid(ssid);
+}
+
+void InputRoleMachine::setPeerLinkContext(PeerLinkLocality locality, bool includedInLayout) {
+    peerLocality_ = locality;
+    peerIncludedInLayout_ = includedInLayout;
 }
 
 void InputRoleMachine::setPeerDisconnected() {
@@ -554,10 +641,16 @@ void InputRoleMachine::setPeerDisconnected() {
     peerIsController_ = false;
     peerReceiverPaused_ = false;
     peerClaimedAtMs_.reset();
+    peerSsid_.reset();
+    peerLocality_ = PeerLinkLocality::unknown;
     peerSeenAtMs_ = 0;
     localSuspended_ = false;
     receiverPaused_ = false;
     pausedPeerClaimedAtMs_.reset();
+}
+
+bool InputRoleMachine::peerIsSameDesk() const {
+    return isPeerOnSameDesk(localSsid_, peerSsid_, peerLocality_, peerIncludedInLayout_);
 }
 
 std::vector<InputLeaseMessage> InputRoleMachine::enableLocalController(const DeviceId& localId,
@@ -572,11 +665,13 @@ std::vector<InputLeaseMessage> InputRoleMachine::enableLocalController(const Dev
     pausedPeerClaimedAtMs_.reset();
 
     (void)nowMs;
+    const auto cleanSsid = sanitizeWifiSsid(localSsid_);
     std::vector<InputLeaseMessage> out;
     InputLeaseMessage sel;
     sel.kind = LeaseKind::controllerSelection;
     sel.selectedController = localId;
-    sel.remember = false;
+    sel.ssid = cleanSsid;
+    sel.remember = cleanSsid.has_value();
     out.push_back(sel);
     out.push_back(presenceMessage(localId));
     return out;
@@ -590,6 +685,7 @@ std::vector<InputLeaseMessage> InputRoleMachine::stopLocalController(std::uint64
     InputLeaseMessage presence;
     presence.kind = LeaseKind::controllerPresence;
     presence.isController = false;
+    presence.ssid = sanitizeWifiSsid(localSsid_);
     presence.receiverPaused = receiverPaused_;
     return {presence};
 }
@@ -600,6 +696,7 @@ InputLeaseMessage InputRoleMachine::closeIncomingControl() {
     InputLeaseMessage presence;
     presence.kind = LeaseKind::controllerPresence;
     presence.isController = localControllerEnabled_;
+    presence.ssid = sanitizeWifiSsid(localSsid_);
     presence.claimedAtMs = localControllerEnabled_ ? localClaimedAtMs_ : std::nullopt;
     presence.receiverPaused = true;
     return presence;
@@ -611,17 +708,20 @@ InputLeaseMessage InputRoleMachine::resumeIncomingControl() {
     InputLeaseMessage presence;
     presence.kind = LeaseKind::controllerPresence;
     presence.isController = localControllerEnabled_;
+    presence.ssid = sanitizeWifiSsid(localSsid_);
     presence.claimedAtMs = localControllerEnabled_ ? localClaimedAtMs_ : std::nullopt;
     presence.receiverPaused = false;
     return presence;
 }
 
 void InputRoleMachine::onPeerPresence(bool isController, std::optional<std::uint64_t> claimedAtMs,
-                                      bool receiverPaused, std::uint64_t nowMs) {
+                                      bool receiverPaused, std::uint64_t nowMs,
+                                      std::optional<std::string> peerSsid) {
     peerPresent_ = true;
     peerIsController_ = isController;
     peerClaimedAtMs_ = isController ? claimedAtMs : std::nullopt;
     peerReceiverPaused_ = receiverPaused;
+    peerSsid_ = sanitizeWifiSsid(peerSsid);
     peerSeenAtMs_ = nowMs;
 
     if (receiverPaused_) {
@@ -633,7 +733,17 @@ void InputRoleMachine::onPeerPresence(bool isController, std::optional<std::uint
     }
 }
 
-void InputRoleMachine::onPeerSelection(const std::string& selectedFp, std::uint64_t wallMs) {
+void InputRoleMachine::onPeerSelection(const std::string& selectedFp, std::uint64_t wallMs,
+                                       std::optional<std::string> peerSsid) {
+    const auto cleanSelSsid = sanitizeWifiSsid(peerSsid);
+    const auto& effectivePeerSsid =
+        (peerPresent_ || !cleanSelSsid.has_value()) ? peerSsid_ : cleanSelSsid;
+    if (!isPeerOnSameDesk(localSsid_, effectivePeerSsid, peerLocality_, peerIncludedInLayout_)) {
+        return;
+    }
+    if (!peerPresent_ && cleanSelSsid.has_value()) {
+        peerSsid_ = cleanSelSsid;
+    }
     if (selectedFp == localFp_ && localControllerEnabled_) {
         localClaimedAtMs_ = std::max(wallMs, localClaimedAtMs_.value_or(0) + 1);
     } else if (selectedFp == peerFp_ && !localControllerEnabled_) {
@@ -652,11 +762,17 @@ void InputRoleMachine::tick(std::uint64_t nowMs, bool peerConnected, bool hasAct
         peerIsController_ = false;
         peerReceiverPaused_ = false;
         peerClaimedAtMs_.reset();
+        peerSsid_.reset();
     }
+
+    const bool sameDesk = peerIsSameDesk();
 
     // Arbitrate dual controllers identically to macOS newestControllerClaim:
     // newest claimedAtMs wins; tie-breaker is lexicographically greater fingerprint.
-    if (localControllerEnabled_ && peerPresent_ && peerIsController_) {
+    // Peers not on the same physical desk never suspend or take over the local controller.
+    if (!sameDesk) {
+        localSuspended_ = false;
+    } else if (localControllerEnabled_ && peerPresent_ && peerIsController_) {
         const std::uint64_t localClaim = localClaimedAtMs_.value_or(0);
         const std::uint64_t peerClaim = peerClaimedAtMs_.value_or(0);
         bool peerWins = (peerClaim > localClaim) || (peerClaim == localClaim && peerFp_ > localFp_);
@@ -667,7 +783,7 @@ void InputRoleMachine::tick(std::uint64_t nowMs, bool peerConnected, bool hasAct
         localSuspended_ = false;
     }
 
-    if (!peerIsController_ && !hasActiveIncomingLease) {
+    if ((!sameDesk || !peerIsController_) && !hasActiveIncomingLease) {
         receiverPaused_ = false;
         pausedPeerClaimedAtMs_.reset();
     }
@@ -677,6 +793,7 @@ InputLeaseMessage InputRoleMachine::presenceMessage(const DeviceId& localId) con
     InputLeaseMessage msg;
     msg.kind = LeaseKind::controllerPresence;
     msg.isController = localControllerEnabled_;
+    msg.ssid = sanitizeWifiSsid(localSsid_);
     if (localControllerEnabled_) {
         msg.preferredController = localId;
         msg.claimedAtMs = localClaimedAtMs_;
@@ -692,7 +809,7 @@ InputRoleState InputRoleMachine::roleState(bool peerConnected, bool hasActiveInc
     if (localControllerEnabled_ && !localSuspended_) {
         return InputRoleState::activeController;
     }
-    if (peerConnected && peerPresent_ && peerIsController_) {
+    if (peerConnected && peerIsSameDesk() && peerPresent_ && peerIsController_) {
         return receiverPaused_ ? InputRoleState::controlledPaused : InputRoleState::controlled;
     }
     if (localControllerEnabled_ && localSuspended_) {
@@ -703,6 +820,7 @@ InputRoleState InputRoleMachine::roleState(bool peerConnected, bool hasActiveInc
 
 bool InputRoleMachine::shouldAllowIncomingControl(bool peerConnected, bool peerSupportsEnv) const {
     if (!peerConnected || receiverPaused_) return false;
+    if (!peerIsSameDesk()) return false;
     if (localControllerEnabled_ && !localSuspended_) return false;
     if (!peerSupportsEnv) return true;  // Older peer without capInputEnvironment
     return (peerPresent_ && peerIsController_) || !localControllerEnabled_;

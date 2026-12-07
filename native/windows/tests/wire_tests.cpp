@@ -679,6 +679,175 @@ static void testInputRoleMachine() {
     CHECK(rm.roleState(true, false) == InputRoleState::waitingForController);
 }
 
+static void testInputRoleMachineSceneProximityAndSsid() {
+    // 0. SSID validation matches macOS InputSharingEnvironmentRules.isValidSSID
+    CHECK(isValidWifiSsid("Studio-5G"));
+    CHECK(isValidWifiSsid("工作室-5G"));
+    CHECK(isValidWifiSsid(std::string(32, 'a')));
+    CHECK(!isValidWifiSsid(""));
+    CHECK(!isValidWifiSsid(std::string(33, 'a')));
+    CHECK(!isValidWifiSsid(std::string("bad\nssid")));
+    CHECK(!isValidWifiSsid(std::string("bad\x1f" "ssid")));
+    CHECK(!isValidWifiSsid(std::string("bad\x7f" "ssid")));
+    CHECK(!isValidWifiSsid(std::string("c1\xC2\x80" "ctrl")));   // U+0080 C1 control
+    CHECK(!isValidWifiSsid(std::string("\xFF\xFE" "invalid")));  // Invalid UTF-8
+
+    // Pure isPeerOnSameDesk truth table
+    CHECK(isPeerOnSameDesk("Home-5G", "Office-WiFi", PeerLinkLocality::thunderboltDirect, false));
+    CHECK(isPeerOnSameDesk(std::nullopt, "Office-WiFi", PeerLinkLocality::thunderboltDirect, false));
+    CHECK(isPeerOnSameDesk("Home-5G", "Home-5G", PeerLinkLocality::sameLan, false));
+    CHECK(!isPeerOnSameDesk("Home-5G", "Home-2.4G", PeerLinkLocality::sameLan, false));
+    CHECK(isPeerOnSameDesk("Home-5G", "Home-2.4G", PeerLinkLocality::sameLan, true));
+    CHECK(isPeerOnSameDesk(std::nullopt, "Home-5G", PeerLinkLocality::sameLan, false));
+    CHECK(isPeerOnSameDesk("Home-5G", std::nullopt, PeerLinkLocality::sameLan, false));
+    CHECK(isPeerOnSameDesk("Home-5G", "Home-5G", PeerLinkLocality::remoteTunnel, false));
+    CHECK(!isPeerOnSameDesk("Home-5G", "Office-WiFi", PeerLinkLocality::remoteTunnel, true));
+    CHECK(!isPeerOnSameDesk("Home-5G", std::nullopt, PeerLinkLocality::remoteTunnel, true));
+    CHECK(!isPeerOnSameDesk(std::nullopt, "Office-WiFi", PeerLinkLocality::remoteTunnel, true));
+    CHECK(!isPeerOnSameDesk(std::nullopt, std::nullopt, PeerLinkLocality::remoteTunnel, true));
+    CHECK(isPeerOnSameDesk("Home-5G", "Home-5G", PeerLinkLocality::unknown, false));
+    CHECK(!isPeerOnSameDesk("Home-5G", "Office-WiFi", PeerLinkLocality::unknown, true));
+    CHECK(isPeerOnSameDesk(std::nullopt, std::nullopt, PeerLinkLocality::unknown, false));
+
+    DeviceId winId{};
+    winId[0] = 0x22;
+    const std::string winFp = deviceIdFingerprint(winId);
+    const std::string macFp = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // 1. Same-SSID / same-LAN dual-controller arbitration + presenceMessage carries valid localSsid
+    {
+        InputRoleMachine rm;
+        rm.configure(winFp, macFp, false, std::nullopt);
+        rm.setLocalSsid("Studio-5G");
+        rm.setPeerLinkContext(PeerLinkLocality::sameLan, true);
+
+        const auto pres = rm.presenceMessage(winId);
+        CHECK(pres.kind == LeaseKind::controllerPresence);
+        CHECK(pres.ssid.has_value() && *pres.ssid == "Studio-5G");
+        const auto wireRoundTrip = decodeInputLease(encodeInputLease(pres));
+        CHECK(wireRoundTrip.ssid.has_value() && *wireRoundTrip.ssid == "Studio-5G");
+
+        auto claimMsgs = rm.enableLocalController(winId, 1000, 100);
+        CHECK(claimMsgs.size() == 2);
+        CHECK(claimMsgs[0].kind == LeaseKind::controllerSelection);
+        CHECK(claimMsgs[0].remember);
+        CHECK(claimMsgs[0].ssid.has_value() && *claimMsgs[0].ssid == "Studio-5G");
+        CHECK(claimMsgs[1].kind == LeaseKind::controllerPresence);
+        CHECK(claimMsgs[1].ssid.has_value() && *claimMsgs[1].ssid == "Studio-5G");
+
+        // Same-SSID peer with newer claim arbitrates and takes over cleanly
+        rm.onPeerPresence(true, 2000, false, 200, "Studio-5G");
+        rm.tick(200, true, false);
+        CHECK(rm.peerIsSameDesk());
+        CHECK(rm.roleState(true, false) == InputRoleState::controlled);
+        CHECK(rm.shouldAllowIncomingControl(true, true));
+
+        // Invalid localSsid is rejected/sanitized out of presenceMessage
+        rm.setLocalSsid("bad\nssid");
+        CHECK(!rm.presenceMessage(winId).ssid.has_value());
+    }
+
+    // 2. Remote-tunnel peer with different SSID (otherLocation) does NOT suspend local controller,
+    //    does NOT become controlled, ignores selection, and rejects incoming control.
+    {
+        InputRoleMachine rm;
+        rm.configure(winFp, macFp, true, 1000);
+        rm.setLocalSsid("Home-5G");
+        rm.setPeerLinkContext(PeerLinkLocality::remoteTunnel, true);
+
+        rm.onPeerPresence(true, 999999, false, 100, "Office-5G");
+        rm.tick(100, true, false);
+        CHECK(!rm.peerIsSameDesk());
+        CHECK(rm.roleState(true, false) == InputRoleState::activeController);
+        CHECK(!rm.shouldAllowIncomingControl(true, true));
+        CHECK(!rm.shouldAllowIncomingControl(true, false));
+
+        // Even when local controller is disabled, remote-location peer must NOT make local controlled
+        rm.stopLocalController(200);
+        rm.onPeerSelection(macFp, 1000000, "Office-5G");
+        rm.tick(200, true, false);
+        CHECK(!rm.peerIsSameDesk());
+        CHECK(rm.roleState(true, false) == InputRoleState::waitingForController);
+        CHECK(!rm.shouldAllowIncomingControl(true, true));
+        CHECK(!rm.shouldAllowIncomingControl(true, false));
+    }
+
+    // 3. Thunderbolt-direct peer with different SSID stays same-desk and arbitrates/accepts selection
+    {
+        InputRoleMachine rm;
+        rm.configure(winFp, macFp, true, 1000);
+        rm.setLocalSsid("Home-5G");
+        rm.setPeerLinkContext(PeerLinkLocality::thunderboltDirect, false);
+
+        rm.onPeerPresence(true, 2000, false, 100, "Office-Guest");
+        rm.tick(100, true, false);
+        CHECK(rm.peerIsSameDesk());
+        CHECK(rm.roleState(true, false) == InputRoleState::controlled);
+        CHECK(rm.shouldAllowIncomingControl(true, true));
+
+        // Also accepts controllerSelection on thunderboltDirect even before presence with mismatched SSID
+        InputRoleMachine rm2;
+        rm2.configure(winFp, macFp, false, std::nullopt);
+        rm2.setLocalSsid("Home-5G");
+        rm2.setPeerLinkContext(PeerLinkLocality::thunderboltDirect, false);
+        rm2.onPeerSelection(macFp, 3000, "Office-Guest");
+        CHECK(rm2.peerIsSameDesk());
+        CHECK(rm2.roleState(true, false) == InputRoleState::controlled);
+        CHECK(rm2.shouldAllowIncomingControl(true, true));
+    }
+
+    // 4. Same-LAN different SSID (2.4G vs 5G) is isolated until includedInLayout == true, then participates
+    {
+        InputRoleMachine rm;
+        rm.configure(winFp, macFp, true, 1000);
+        rm.setLocalSsid("Home-5G");
+        rm.setPeerLinkContext(PeerLinkLocality::sameLan, false);
+
+        rm.onPeerPresence(true, 5000, false, 100, "Home-2.4G");
+        rm.tick(100, true, false);
+        CHECK(!rm.peerIsSameDesk());
+        CHECK(rm.roleState(true, false) == InputRoleState::activeController);
+        CHECK(!rm.shouldAllowIncomingControl(true, true));
+
+        // User explicitly adds peer to screen layout -> now same-desk and participates
+        rm.setPeerLinkContext(PeerLinkLocality::sameLan, true);
+        rm.tick(150, true, false);
+        CHECK(rm.peerIsSameDesk());
+        CHECK(rm.roleState(true, false) == InputRoleState::controlled);
+        CHECK(rm.shouldAllowIncomingControl(true, true));
+    }
+
+    // 5. classifyPeerLinkLocality: loopback stays unknown, link-local is thunderboltDirect,
+    //    same subnet is sameLan, CGNAT/cross-subnet/WAN is remoteTunnel.
+    {
+        const std::vector<LocalIPv4Interface> lanIfaces = {
+            {"Wi-Fi", "192.168.1.20", "255.255.255.0", "192.168.1.255"},
+        };
+        CHECK(classifyPeerLinkLocality("127.0.0.1", lanIfaces) == PeerLinkLocality::unknown);
+        CHECK(classifyPeerLinkLocality("::ffff:127.0.0.1", lanIfaces) == PeerLinkLocality::unknown);
+        CHECK(classifyPeerLinkLocality("localhost", lanIfaces) == PeerLinkLocality::unknown);
+        CHECK(classifyPeerLinkLocality("::1", lanIfaces) == PeerLinkLocality::unknown);
+        CHECK(classifyPeerLinkLocality("169.254.12.34", lanIfaces) ==
+              PeerLinkLocality::thunderboltDirect);
+        CHECK(classifyPeerLinkLocality("192.168.1.88", lanIfaces) == PeerLinkLocality::sameLan);
+        CHECK(classifyPeerLinkLocality("::ffff:192.168.1.88", lanIfaces) ==
+              PeerLinkLocality::sameLan);
+        CHECK(classifyPeerLinkLocality("100.64.10.2", lanIfaces) == PeerLinkLocality::remoteTunnel);
+        CHECK(classifyPeerLinkLocality("198.18.0.5", lanIfaces) == PeerLinkLocality::remoteTunnel);
+        CHECK(classifyPeerLinkLocality("10.8.0.5", lanIfaces) == PeerLinkLocality::remoteTunnel);
+        CHECK(classifyPeerLinkLocality("203.0.113.9", lanIfaces) == PeerLinkLocality::remoteTunnel);
+
+        // Empty local interfaces (e.g. non-Windows devhost): RFC1918 stays unknown, CGNAT/public is remoteTunnel
+        const std::vector<LocalIPv4Interface> emptyIfaces;
+        CHECK(classifyPeerLinkLocality("127.0.0.1", emptyIfaces) == PeerLinkLocality::unknown);
+        CHECK(classifyPeerLinkLocality("192.168.1.88", emptyIfaces) == PeerLinkLocality::unknown);
+        CHECK(classifyPeerLinkLocality("169.254.5.6", emptyIfaces) ==
+              PeerLinkLocality::thunderboltDirect);
+        CHECK(classifyPeerLinkLocality("100.90.1.2", emptyIfaces) == PeerLinkLocality::remoteTunnel);
+        CHECK(classifyPeerLinkLocality("203.0.113.9", emptyIfaces) == PeerLinkLocality::remoteTunnel);
+    }
+}
+
 static void testLanDiscoveryWire() {
     DeviceId sender{};
     DeviceId peer{};
@@ -2607,6 +2776,7 @@ int main() {
     testInputEnvironmentLeaseWire();
     testScreenLayoutAndCrossing();
     testInputRoleMachine();
+    testInputRoleMachineSceneProximityAndSsid();
     testLanDiscoveryWire();
     testServerMuxRoundTrip();
     testTlsListenerLoopback();
