@@ -673,13 +673,12 @@ public enum HIDPPDivertStaleRecoveryResult: Sendable, Equatable {
     case nonePending
     case recovered([HIDPPDivertRecoveryReceipt])
     case heldByLiveLease(ownerPID: Int32)
-    case conflict(manifestPath: String, receipt: HIDPPDivertRecoveryReceipt)
     case notVerifiable(manifestPath: String, receipt: HIDPPDivertRecoveryReceipt)
 
     public var isClearForArming: Bool {
         switch self {
         case .nonePending, .recovered: true
-        case .heldByLiveLease, .conflict, .notVerifiable: false
+        case .heldByLiveLease, .notVerifiable: false
         }
     }
 }
@@ -687,7 +686,9 @@ public enum HIDPPDivertStaleRecoveryResult: Sendable, Equatable {
 public enum HIDPPDivertRecoveryOutcome: String, Codable, Sendable, Equatable {
     case restored
     case alreadyClear
-    case conflict
+    /// Another tool changed this control after the manifest was written, so
+    /// the snapshot is stale and nothing here is DeskFuse's to restore.
+    case superseded
     case notVerifiable
 }
 
@@ -714,7 +715,7 @@ public struct HIDPPDivertRecoveryReceipt: Codable, Sendable, Equatable {
 
     public var restored: Bool {
         results.allSatisfy {
-            $0.outcome == .restored || $0.outcome == .alreadyClear
+            $0.outcome != .notVerifiable
         }
     }
 
@@ -758,7 +759,7 @@ public struct HIDPPDivertRecovery: Sendable {
                     results.append(
                         HIDPPDivertRecoveryControlResult(
                             controlID: record.controlID,
-                            outcome: .conflict,
+                            outcome: .superseded,
                             detail: String(
                                 format: "reporting changed outside this manifest: flags=0x%04x remap=%@",
                                 current.flags.rawValue,
@@ -781,7 +782,7 @@ public struct HIDPPDivertRecovery: Sendable {
                     results.append(
                         HIDPPDivertRecoveryControlResult(
                             controlID: record.controlID,
-                            outcome: .conflict,
+                            outcome: .superseded,
                             detail: "manifest recorded an already-diverted control"
                         )
                     )
@@ -885,9 +886,6 @@ public struct HIDPPDivertRecovery: Sendable {
                 continue
             }
 
-            if receipt.results.contains(where: { $0.outcome == .conflict }) {
-                return .conflict(manifestPath: entry.url.path, receipt: receipt)
-            }
             return .notVerifiable(manifestPath: entry.url.path, receipt: receipt)
         }
 

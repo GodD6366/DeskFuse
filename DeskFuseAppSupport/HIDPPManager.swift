@@ -1119,8 +1119,6 @@ public final class HIDPPManager {
                     "recovered=\(receipts.count)"
                 case let .heldByLiveLease(ownerPID):
                     "held-by-pid=\(ownerPID)"
-                case .conflict:
-                    "conflict"
                 case .notVerifiable:
                     "not-verifiable"
                 }
