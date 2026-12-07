@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public enum InputSharingEnvironmentRules {
@@ -5,6 +6,8 @@ public enum InputSharingEnvironmentRules {
     public static let maximumRules = 64
     public static let peerPresenceTimeoutMs: UInt64 = 12_000
     public static let ssidDebounceMs: UInt64 = 2_000
+    public static let thunderboltScenePrefix = "tb:"
+    public static let thunderboltDigestHexLength = 16
 
     public static func isValidSSID(_ value: String) -> Bool {
         !value.isEmpty
@@ -15,6 +18,128 @@ public enum InputSharingEnvironmentRules {
     public static func sanitizedSSID(_ value: String?) -> String? {
         guard let value, isValidSSID(value) else { return nil }
         return value
+    }
+
+    public static func isThunderboltSceneStorageKey(_ value: String) -> Bool {
+        guard value.hasPrefix(thunderboltScenePrefix) else { return false }
+        let hex = value.dropFirst(thunderboltScenePrefix.count)
+        guard hex.count == thunderboltDigestHexLength else { return false }
+        return hex.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    public static func isValidSceneStorageKey(_ value: String) -> Bool {
+        isThunderboltSceneStorageKey(value) || isValidSSID(value)
+    }
+}
+
+public enum PeerLinkLocality: String, Equatable, Hashable, Sendable {
+    /// Physical Thunderbolt bridge (`bridge0`-`bridge99`) or probe-verified Thunderbolt reachability.
+    case thunderboltDirect
+    /// Non-virtual physical interface on the same IPv4/LAN subnet.
+    case sameLan
+    /// Virtual tunnel interface (`utun*`/`ipsec*`/`ppp*`) or cross-subnet/WAN route.
+    case remoteTunnel
+    /// Default fallback when route/locality information is unavailable (legacy/tests).
+    case unknown
+}
+
+public enum PeerSameDeskReason: Equatable, Hashable, Sendable {
+    case thunderboltDirect
+    case sameSSID
+    case sameLanWired
+    case sameLanIncluded
+    case defaultLegacy
+}
+
+public enum PeerSceneScope: Equatable, Hashable, Sendable {
+    case sameDesk(PeerSameDeskReason)
+    case sameLanDifferentSSID(ssid: String)
+    case otherLocation(ssid: String?)
+
+    public var isSameDesk: Bool {
+        if case .sameDesk = self { return true }
+        return false
+    }
+}
+
+public struct PeerLinkContext: Equatable, Hashable, Sendable {
+    public let locality: PeerLinkLocality
+    public let includedInCurrentScene: Bool
+
+    public init(locality: PeerLinkLocality = .unknown, includedInCurrentScene: Bool = false) {
+        self.locality = locality
+        self.includedInCurrentScene = includedInCurrentScene
+    }
+}
+
+public enum InputSceneKey: Equatable, Hashable, Sendable {
+    case wifi(String)
+    case thunderbolt([String])
+    case defaultScene
+
+    public static func thunderboltDigestHex(for peers: [String]) -> String? {
+        let normalized = Array(Set(peers.filter { (try? DeviceID(fullFingerprint: $0)) != nil })).sorted()
+        guard !normalized.isEmpty else { return nil }
+        let digest = SHA256.hash(data: Data(normalized.joined(separator: ",").utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public var storageKey: String? {
+        switch self {
+        case let .wifi(ssid):
+            return InputSharingEnvironmentRules.sanitizedSSID(ssid)
+        case let .thunderbolt(peers):
+            guard let hex = Self.thunderboltDigestHex(for: peers) else { return nil }
+            return "\(InputSharingEnvironmentRules.thunderboltScenePrefix)\(hex)"
+        case .defaultScene:
+            return nil
+        }
+    }
+
+    public var wifiSSID: String? {
+        switch self {
+        case let .wifi(ssid):
+            return InputSharingEnvironmentRules.sanitizedSSID(ssid)
+        case .thunderbolt, .defaultScene:
+            return nil
+        }
+    }
+
+    public var displayTitle: String? {
+        switch self {
+        case let .wifi(ssid):
+            return InputSharingEnvironmentRules.sanitizedSSID(ssid)
+        case let .thunderbolt(peers):
+            return Self.thunderboltDigestHex(for: peers) != nil ? "雷电直连" : nil
+        case .defaultScene:
+            return nil
+        }
+    }
+}
+
+public struct PeerEnvironmentStatus: Equatable, Sendable, Identifiable {
+    public var id: String { fingerprint }
+    public let fingerprint: String
+    public let ssid: String?
+    public let locality: PeerLinkLocality
+    public let scope: PeerSceneScope
+    public let isController: Bool
+    public let receiverPaused: Bool
+
+    public init(
+        fingerprint: String,
+        ssid: String?,
+        locality: PeerLinkLocality,
+        scope: PeerSceneScope,
+        isController: Bool,
+        receiverPaused: Bool
+    ) {
+        self.fingerprint = fingerprint
+        self.ssid = ssid
+        self.locality = locality
+        self.scope = scope
+        self.isController = isController
+        self.receiverPaused = receiverPaused
     }
 }
 
@@ -35,11 +160,14 @@ public enum InputLocalRoleState: Equatable, Sendable {
 public struct InputEnvironmentSnapshot: Equatable, Sendable {
     public let localControllerEnabled: Bool
     public let localClaimedAtMs: UInt64?
+    public let sceneKey: InputSceneKey
     public let effectiveSSID: String?
     public let observedSSID: String?
     public let adoptedFromPeer: Bool
     public let peerSSIDs: [String: String]
     public let peerReceiverPaused: Set<String>
+    public let peerStatuses: [PeerEnvironmentStatus]
+    public let sameDeskPeers: Set<String>
     public let wifiRules: [String: String]
     public let candidates: [String]
     public let selectedController: String?
@@ -55,8 +183,12 @@ public struct InputEnvironmentSnapshot: Equatable, Sendable {
         roleState == .activeController
     }
 
+    public var preferredControllerForCurrentScene: String? {
+        sceneKey.storageKey.flatMap { wifiRules[$0] }
+    }
+
     public var preferredControllerForCurrentSSID: String? {
-        effectiveSSID.flatMap { wifiRules[$0] }
+        preferredControllerForCurrentScene
     }
 
     public var controlledByPeer: String? {
@@ -69,11 +201,12 @@ public struct InputEnvironmentSnapshot: Equatable, Sendable {
     }
 }
 
-/// Pure, deterministic controller-role and Wi-Fi scene state machine.
+/// Pure, deterministic controller-role and desk-scene state machine.
 ///
-/// Environment policy remembers which device is controller per Wi-Fi SSID
-/// without overwriting saved local controller intent or other networks' layouts.
-/// Wi-Fi SSID is strictly a scene switch key, never a trust or authorization boundary.
+/// Environment policy remembers which device is controller per physical desk scene
+/// (Wi-Fi SSID or Thunderbolt direct link) without overwriting saved local controller
+/// intent or other locations' layouts. Scene keys are strictly a scene-switch index,
+/// never a trust or authorization boundary.
 public struct InputEnvironmentEngine: Equatable, Sendable {
     public struct PeerPresence: Equatable, Sendable {
         public let isController: Bool
@@ -82,6 +215,8 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         public let claimedAtMs: UInt64?
         public let receiverPaused: Bool
         public let seenMs: UInt64
+        public let locality: PeerLinkLocality
+        public let includedInCurrentScene: Bool
     }
 
     private struct PendingSSID: Equatable, Sendable {
@@ -96,6 +231,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
     public private(set) var temporaryController: String?
     public private(set) var observedSSID: String?
     public private(set) var effectiveSSID: String?
+    public private(set) var effectiveSceneKey: InputSceneKey = .defaultScene
     public private(set) var layoutPending = false
     public private(set) var selectedController: String?
     public private(set) var localSuspended = false
@@ -104,6 +240,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
     private var pausedControllerClaimedAtMs: UInt64?
     private var pendingSSID: PendingSSID?
     private var peers: [String: PeerPresence] = [:]
+    private var peerContexts: [String: PeerLinkContext] = [:]
     private var lastClaimWinner: String?
     public private(set) var preferencesDirty = false
 
@@ -121,17 +258,84 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
 
     private static func sanitizedRules(_ input: [String: String]) -> [String: String] {
         var result: [String: String] = [:]
-        for (ssid, controller) in input.sorted(by: { $0.key < $1.key }) {
+        for (sceneKey, controller) in input.sorted(by: { $0.key < $1.key }) {
             guard result.count < InputSharingEnvironmentRules.maximumRules,
-                  InputSharingEnvironmentRules.isValidSSID(ssid),
+                  InputSharingEnvironmentRules.isValidSceneStorageKey(sceneKey),
                   (try? DeviceID(fullFingerprint: controller)) != nil else { continue }
-            result[ssid] = controller
+            result[sceneKey] = controller
         }
         return result
     }
 
+    public static func classifyPeerScope(
+        localSSID: String?,
+        peerSSID: String?,
+        locality: PeerLinkLocality,
+        includedInCurrentScene: Bool
+    ) -> PeerSceneScope {
+        let cleanLocal = InputSharingEnvironmentRules.sanitizedSSID(localSSID)
+        let cleanPeer = InputSharingEnvironmentRules.sanitizedSSID(peerSSID)
+        switch locality {
+        case .thunderboltDirect:
+            return .sameDesk(.thunderboltDirect)
+        case .sameLan:
+            if let cleanLocal, let cleanPeer {
+                if cleanLocal == cleanPeer {
+                    return .sameDesk(.sameSSID)
+                }
+                return includedInCurrentScene
+                    ? .sameDesk(.sameLanIncluded)
+                    : .sameLanDifferentSSID(ssid: cleanPeer)
+            }
+            return .sameDesk(.sameLanWired)
+        case .remoteTunnel:
+            if let cleanLocal, let cleanPeer, cleanLocal == cleanPeer {
+                return .sameDesk(.sameSSID)
+            }
+            return .otherLocation(ssid: cleanPeer)
+        case .unknown:
+            if let cleanLocal, let cleanPeer {
+                return cleanLocal == cleanPeer
+                    ? .sameDesk(.sameSSID)
+                    : .otherLocation(ssid: cleanPeer)
+            }
+            return .sameDesk(.defaultLegacy)
+        }
+    }
+
+    private func scope(for presence: PeerPresence) -> PeerSceneScope {
+        Self.classifyPeerScope(
+            localSSID: effectiveSSID ?? observedSSID,
+            peerSSID: presence.ssid,
+            locality: presence.locality,
+            includedInCurrentScene: presence.includedInCurrentScene
+        )
+    }
+
     public mutating func observeLocalSSID(_ ssid: String?) {
         observedSSID = InputSharingEnvironmentRules.sanitizedSSID(ssid)
+    }
+
+    public mutating func updatePeerContext(
+        peer: String,
+        locality: PeerLinkLocality,
+        includedInCurrentScene: Bool
+    ) {
+        guard peer != localDevice else { return }
+        let context = PeerLinkContext(locality: locality, includedInCurrentScene: includedInCurrentScene)
+        peerContexts[peer] = context
+        if let presence = peers[peer] {
+            peers[peer] = PeerPresence(
+                isController: presence.isController,
+                ssid: presence.ssid,
+                preferred: presence.preferred,
+                claimedAtMs: presence.claimedAtMs,
+                receiverPaused: presence.receiverPaused,
+                seenMs: presence.seenMs,
+                locality: locality,
+                includedInCurrentScene: includedInCurrentScene
+            )
+        }
     }
 
     public mutating func receivePresence(
@@ -142,7 +346,9 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         claimedAtMs: UInt64?,
         receiverPaused: Bool,
         nowMs: UInt64,
-        trustedPeers: Set<String>
+        trustedPeers: Set<String>,
+        locality: PeerLinkLocality? = nil,
+        includedInCurrentScene: Bool? = nil
     ) {
         guard peer != localDevice, trustedPeers.contains(peer) else { return }
         let cleanSSID = InputSharingEnvironmentRules.sanitizedSSID(ssid)
@@ -151,18 +357,32 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             return candidate
         }
         let cleanClaim = isController ? claimedAtMs : nil
-        peers[peer] = PeerPresence(
+        let existingContext = peerContexts[peer]
+        let resolvedLocality = locality ?? existingContext?.locality ?? .unknown
+        let resolvedIncluded = includedInCurrentScene ?? existingContext?.includedInCurrentScene ?? false
+        if locality != nil || includedInCurrentScene != nil {
+            peerContexts[peer] = PeerLinkContext(
+                locality: resolvedLocality,
+                includedInCurrentScene: resolvedIncluded
+            )
+        }
+        let presence = PeerPresence(
             isController: isController,
             ssid: cleanSSID,
             preferred: cleanPreferred,
             claimedAtMs: cleanClaim,
             receiverPaused: receiverPaused,
-            seenMs: nowMs
+            seenMs: nowMs,
+            locality: resolvedLocality,
+            includedInCurrentScene: resolvedIncluded
         )
-        // A newer same-scene claim outranks an older explicit pick; otherwise the
+        peers[peer] = presence
+        // A newer same-desk claim outranks an older explicit pick; otherwise the
         // pick counts as a unanimous rule and both Macs stay controller forever.
+        // Never allow an other-location or unincluded peer to clear our local pick.
+        let peerScope = scope(for: presence)
         if let claim = cleanClaim, let temporary = temporaryController, temporary != peer,
-           cleanSSID == nil || cleanSSID == effectiveSSID {
+           peerScope.isSameDesk {
             let temporaryClaim: UInt64? = temporary == localDevice
                 ? (localControllerEnabled ? localClaimedAtMs : nil)
                 : (peers[temporary]?.isController == true ? peers[temporary]?.claimedAtMs : nil)
@@ -190,6 +410,27 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         guard peer != localDevice, trustedPeers.contains(peer) else { return }
         guard controller == localDevice || trustedPeers.contains(controller) else { return }
         let cleanSSID = InputSharingEnvironmentRules.sanitizedSSID(ssid)
+
+        let peerIsSameDesk: Bool
+        if let presence = peers[peer] {
+            peerIsSameDesk = scope(for: presence).isSameDesk
+        } else if let ctx = peerContexts[peer] {
+            peerIsSameDesk = Self.classifyPeerScope(
+                localSSID: effectiveSSID ?? observedSSID,
+                peerSSID: cleanSSID,
+                locality: ctx.locality,
+                includedInCurrentScene: ctx.includedInCurrentScene
+            ).isSameDesk
+        } else {
+            let localSSID = effectiveSSID ?? observedSSID
+            peerIsSameDesk = cleanSSID == nil || localSSID == nil || cleanSSID == localSSID
+        }
+        guard peerIsSameDesk else { return }
+
+        if controller != localDevice, let controllerPresence = peers[controller], !scope(for: controllerPresence).isSameDesk {
+            return
+        }
+
         if controller == localDevice, localControllerEnabled {
             localClaimedAtMs = wallClockMs
             preferencesDirty = true
@@ -199,35 +440,56 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         if localControllerEnabled && !localSuspended {
             return
         }
-        if remember, let observed = observedSSID, observed != cleanSSID {
-            return
-        }
-        if remember, cleanSSID != effectiveSSID, observedSSID != nil {
-            return
-        }
         temporaryController = controller
-        if remember, let cleanSSID,
-           rules[cleanSSID] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
-            if rules[cleanSSID] != controller {
-                rules[cleanSSID] = controller
-                preferencesDirty = true
+        if remember, pendingSSID == nil {
+            let targetKey = effectiveSceneKey.storageKey ?? observedSSID ?? cleanSSID
+            if let targetKey,
+               InputSharingEnvironmentRules.isValidSceneStorageKey(targetKey),
+               rules[targetKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
+                if rules[targetKey] != controller {
+                    rules[targetKey] = controller
+                    preferencesDirty = true
+                }
             }
         }
     }
 
     public mutating func receiveForgetEnvironment(from peer: String, ssid: String, trustedPeers: Set<String>) {
         guard peer != localDevice, trustedPeers.contains(peer),
-              InputSharingEnvironmentRules.isValidSSID(ssid) else { return }
+              InputSharingEnvironmentRules.isValidSceneStorageKey(ssid) else { return }
+        let peerScope: PeerSceneScope? = peers[peer].map { scope(for: $0) }
+            ?? peerContexts[peer].map {
+                Self.classifyPeerScope(
+                    localSSID: effectiveSSID ?? observedSSID,
+                    peerSSID: ssid,
+                    locality: $0.locality,
+                    includedInCurrentScene: $0.includedInCurrentScene
+                )
+            }
+        if let peerScope, !peerScope.isSameDesk, ssid != effectiveSSID, ssid != effectiveSceneKey.storageKey {
+            return
+        }
         if rules.removeValue(forKey: ssid) != nil {
             preferencesDirty = true
         }
-        if effectiveSSID == ssid {
+        if effectiveSSID == ssid || effectiveSceneKey.storageKey == ssid {
             temporaryController = nil
+        }
+        if case .sameDesk(.thunderboltDirect) = peerScope,
+           let localKey = effectiveSceneKey.storageKey,
+           localKey != ssid,
+           rules[localKey] == peer {
+            rules.removeValue(forKey: localKey)
+            preferencesDirty = true
+            if temporaryController == peer {
+                temporaryController = nil
+            }
         }
     }
 
     public mutating func removeOfflinePeer(_ peer: String) {
         peers.removeValue(forKey: peer)
+        peerContexts.removeValue(forKey: peer)
         if pausedController == peer {
             pausedController = nil
             pausedControllerClaimedAtMs = nil
@@ -236,6 +498,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
 
     public mutating func forgetPeer(_ peer: String) {
         peers.removeValue(forKey: peer)
+        peerContexts.removeValue(forKey: peer)
         let before = rules.count
         rules = rules.filter { $0.value != peer }
         if rules.count != before {
@@ -254,14 +517,15 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
     }
 
     /// Explicitly enables this Mac as controller (or takes over if suspended),
-    /// refreshing its claim timestamp and remembering the choice for the settled Wi-Fi.
+    /// refreshing its claim timestamp and remembering the choice for the settled desk scene.
     public mutating func enableLocalController(
         wallClockMs: UInt64,
         nowMs: UInt64,
         trustedPeers: Set<String>,
         connectedPeers: Set<String>,
         activeIncomingPeer: String?,
-        isActivelyControlling: Bool
+        isActivelyControlling: Bool,
+        peerContexts incomingContexts: [String: PeerLinkContext] = [:]
     ) -> [InputLeaseWireMessage] {
         localControllerEnabled = true
         localClaimedAtMs = max(wallClockMs, (localClaimedAtMs ?? 0) &+ 1)
@@ -271,30 +535,52 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         preferencesDirty = true
 
         var outgoing: [InputLeaseWireMessage] = []
-        let settledSSID = pendingSSID == nil ? effectiveSSID : nil
-        if let ssid = settledSSID,
-           rules[ssid] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
-            rules[ssid] = localDevice
+        if pendingSSID == nil, let storageKey = effectiveSceneKey.storageKey,
+           rules[storageKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
+            rules[storageKey] = localDevice
         }
         tick(
             nowMs: nowMs,
             trustedPeers: trustedPeers,
             connectedPeers: connectedPeers,
             activeIncomingPeer: activeIncomingPeer,
-            isActivelyControlling: isActivelyControlling
+            isActivelyControlling: isActivelyControlling,
+            peerContexts: incomingContexts
         )
-        outgoing.append(.controllerSelection(controller: localDevice, ssid: settledSSID, remember: settledSSID != nil))
+        if temporaryController != localDevice {
+            temporaryController = localDevice
+            if pendingSSID == nil, let storageKey = effectiveSceneKey.storageKey,
+               rules[storageKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
+                rules[storageKey] = localDevice
+            }
+            tick(
+                nowMs: nowMs,
+                trustedPeers: trustedPeers,
+                connectedPeers: connectedPeers,
+                activeIncomingPeer: activeIncomingPeer,
+                isActivelyControlling: isActivelyControlling,
+                peerContexts: incomingContexts
+            )
+        }
+        let settledSSID = pendingSSID == nil ? effectiveSSID : nil
+        let settledStorageKey = pendingSSID == nil ? effectiveSceneKey.storageKey : nil
+        outgoing.append(.controllerSelection(
+            controller: localDevice,
+            ssid: settledSSID,
+            remember: settledStorageKey != nil
+        ))
         outgoing.append(presenceMessage())
         return outgoing
     }
 
-    /// Explicitly stops this Mac from acting as controller and forgets the current Wi-Fi rule if it pointed here.
+    /// Explicitly stops this Mac from acting as controller and forgets the current scene rule if it pointed here.
     public mutating func stopLocalController(
         nowMs: UInt64,
         trustedPeers: Set<String>,
         connectedPeers: Set<String>,
         activeIncomingPeer: String?,
-        isActivelyControlling: Bool
+        isActivelyControlling: Bool,
+        peerContexts incomingContexts: [String: PeerLinkContext] = [:]
     ) -> [InputLeaseWireMessage] {
         localControllerEnabled = false
         localClaimedAtMs = nil
@@ -302,9 +588,11 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             temporaryController = nil
         }
         var outgoing: [InputLeaseWireMessage] = []
-        if let ssid = effectiveSSID, pendingSSID == nil, rules[ssid] == localDevice {
-            rules.removeValue(forKey: ssid)
-            outgoing.append(.forgetControllerEnvironment(ssid: ssid))
+        if let storageKey = effectiveSceneKey.storageKey, pendingSSID == nil, rules[storageKey] == localDevice {
+            rules.removeValue(forKey: storageKey)
+            if InputSharingEnvironmentRules.isValidSSID(storageKey) {
+                outgoing.append(.forgetControllerEnvironment(ssid: storageKey))
+            }
         }
         preferencesDirty = true
         tick(
@@ -312,7 +600,8 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             trustedPeers: trustedPeers,
             connectedPeers: connectedPeers,
             activeIncomingPeer: activeIncomingPeer,
-            isActivelyControlling: isActivelyControlling
+            isActivelyControlling: isActivelyControlling,
+            peerContexts: incomingContexts
         )
         outgoing.append(presenceMessage())
         return outgoing
@@ -335,18 +624,18 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
     }
 
     public mutating func forgetRule(ssid: String) -> InputLeaseWireMessage? {
-        guard InputSharingEnvironmentRules.isValidSSID(ssid) else { return nil }
+        guard InputSharingEnvironmentRules.isValidSceneStorageKey(ssid) else { return nil }
         if rules.removeValue(forKey: ssid) != nil {
             preferencesDirty = true
         }
-        if effectiveSSID == ssid {
+        if effectiveSSID == ssid || effectiveSceneKey.storageKey == ssid {
             temporaryController = nil
         }
-        return .forgetControllerEnvironment(ssid: ssid)
+        return InputSharingEnvironmentRules.isValidSSID(ssid) ? .forgetControllerEnvironment(ssid: ssid) : nil
     }
 
     public func presenceMessage() -> InputLeaseWireMessage {
-        let own = temporaryController ?? effectiveSSID.flatMap { rules[$0] }
+        let own = temporaryController ?? effectiveSceneKey.storageKey.flatMap { rules[$0] }
         return .controllerPresence(
             isController: localControllerEnabled,
             ssid: observedSSID,
@@ -381,7 +670,8 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         trustedPeers: Set<String>,
         connectedPeers: Set<String>,
         activeIncomingPeer: String?,
-        isActivelyControlling: Bool
+        isActivelyControlling: Bool,
+        peerContexts incomingContexts: [String: PeerLinkContext] = [:]
     ) {
         peers = peers.filter { peer, presence in
             trustedPeers.contains(peer)
@@ -389,15 +679,42 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
                 && nowMs >= presence.seenMs
                 && nowMs - presence.seenMs < InputSharingEnvironmentRules.peerPresenceTimeoutMs
         }
-
-        let remoteSSIDs = Set(peers.values.compactMap(\.ssid))
-        let ambiguous: Bool = if let observed = observedSSID {
-            remoteSSIDs.contains { $0 != observed }
-        } else {
-            remoteSSIDs.count > 1
+        peerContexts = peerContexts.filter { peer, _ in
+            trustedPeers.contains(peer) && connectedPeers.contains(peer)
         }
-        let candidateSSID: String? = observedSSID ?? (remoteSSIDs.count == 1 ? remoteSSIDs.first : nil)
+        for (peer, ctx) in incomingContexts where peer != localDevice && trustedPeers.contains(peer) && connectedPeers.contains(peer) {
+            peerContexts[peer] = ctx
+        }
+        for (peer, presence) in peers {
+            if let ctx = peerContexts[peer],
+               presence.locality != ctx.locality || presence.includedInCurrentScene != ctx.includedInCurrentScene {
+                peers[peer] = PeerPresence(
+                    isController: presence.isController,
+                    ssid: presence.ssid,
+                    preferred: presence.preferred,
+                    claimedAtMs: presence.claimedAtMs,
+                    receiverPaused: presence.receiverPaused,
+                    seenMs: presence.seenMs,
+                    locality: ctx.locality,
+                    includedInCurrentScene: ctx.includedInCurrentScene
+                )
+            }
+        }
 
+        // Only local peers (never remote tunnel peers) may lend a Wi-Fi SSID to a wired Mac.
+        let localCandidateSSIDs = Set(
+            peers.values
+                .filter { $0.locality != .remoteTunnel }
+                .compactMap(\.ssid)
+        )
+        let ambiguous: Bool = if observedSSID != nil {
+            false
+        } else {
+            localCandidateSSIDs.count > 1
+        }
+        let candidateSSID: String? = observedSSID ?? (localCandidateSSIDs.count == 1 ? localCandidateSSIDs.first : nil)
+
+        var ssidChanged = false
         if candidateSSID != effectiveSSID {
             if pendingSSID == nil || pendingSSID?.ssid != candidateSSID {
                 pendingSSID = PendingSSID(ssid: candidateSSID, sinceMs: nowMs)
@@ -411,27 +728,67 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
                 temporaryController = nil
                 pendingSSID = nil
                 layoutPending = true
+                ssidChanged = true
             }
         } else {
             pendingSSID = nil
         }
 
-        var candidates = peers.compactMap { $0.value.isController ? $0.key : nil }
+        var thunderboltPeerSet: Set<String> = []
+        for (peer, presence) in peers where presence.locality == .thunderboltDirect {
+            if (try? DeviceID(fullFingerprint: peer)) != nil {
+                thunderboltPeerSet.insert(peer)
+            }
+        }
+        for (peer, ctx) in peerContexts where ctx.locality == .thunderboltDirect && trustedPeers.contains(peer) && connectedPeers.contains(peer) {
+            if (try? DeviceID(fullFingerprint: peer)) != nil {
+                thunderboltPeerSet.insert(peer)
+            }
+        }
+        let thunderboltPeers = thunderboltPeerSet.sorted()
+        let candidateSceneKey: InputSceneKey = if let ssid = effectiveSSID {
+            .wifi(ssid)
+        } else if !thunderboltPeers.isEmpty {
+            .thunderbolt(thunderboltPeers)
+        } else {
+            .defaultScene
+        }
+        if candidateSceneKey != effectiveSceneKey {
+            if ssidChanged || !isActivelyControlling {
+                effectiveSceneKey = candidateSceneKey
+                if !ssidChanged {
+                    temporaryController = nil
+                    layoutPending = true
+                }
+            }
+        }
+
+        let scopeByPeer: [String: PeerSceneScope] = peers.reduce(into: [:]) { partial, item in
+            partial[item.key] = scope(for: item.value)
+        }
+        let sameDeskPeers = Set(scopeByPeer.compactMap { $0.value.isSameDesk ? $0.key : nil })
+
+        var candidates = peers.compactMap { peer, presence in
+            (presence.isController && sameDeskPeers.contains(peer)) ? peer : nil
+        }
         if localControllerEnabled {
             candidates.append(localDevice)
         }
         candidates = Array(Set(candidates)).sorted()
 
-        let own = temporaryController ?? effectiveSSID.flatMap { rules[$0] }
+        let sceneStorageKey = effectiveSceneKey.storageKey
+        let own = temporaryController ?? sceneStorageKey.flatMap { rules[$0] }
         var votes: Set<String> = []
         if let own {
             votes.insert(own)
         }
         if temporaryController == nil {
-            for presence in peers.values {
-                if presence.ssid == nil || presence.ssid == effectiveSSID,
-                   let preferred = presence.preferred {
-                    votes.insert(preferred)
+            for (peer, presence) in peers where sameDeskPeers.contains(peer) {
+                if let preferred = presence.preferred {
+                    let preferredIsOtherLocation = scopeByPeer[preferred].map { !$0.isSameDesk } ?? false
+                    if !preferredIsOtherLocation {
+                        votes.insert(preferred)
+                    }
                 }
             }
         }
@@ -452,18 +809,13 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         nextConflict = nextConflict || remoteRequest
         var nextSelected: String? = remoteRequest ? nil : requested
 
-        // Multi-controller arbitration:
-        // - If all devices unanimously agree on a saved Wi-Fi rule for this network, honor it.
-        // - If a peer is still reporting a *different* SSID (e.g. mid-transition between Wi-Fis),
-        //   never let its stale claim from another network override a saved rule for this SSID.
-        // - Otherwise (same-scene conflict, new takeover, or no rule), the most recently claimed
-        //   controller on this scene wins, preventing dual-controller deadlocks.
+        // Multi-controller arbitration (strictly within same-desk peers):
+        // - If all same-desk devices unanimously agree on a saved rule for this scene, honor it.
+        // - Remote-location or unincluded same-LAN peers never enter candidates or votes.
+        // - Otherwise (same-desk conflict, new takeover, or no rule), the most recently claimed
+        //   controller on this desk wins, preventing dual-controller deadlocks.
         let unanimousSavedRule = !nextConflict && own != nil && nextSelected == own
-        let sameSceneCandidates = candidates.filter { candidate in
-            if candidate == localDevice { return true }
-            guard let peerSSID = peers[candidate]?.ssid else { return true }
-            return peerSSID == effectiveSSID
-        }
+        let sameSceneCandidates = candidates
         var claimWinner: String?
         if sameSceneCandidates.count > 1, !unanimousSavedRule {
             claimWinner = newestControllerClaim(candidates: sameSceneCandidates)
@@ -489,19 +841,18 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
                 selectedController = nextSelected
                 localSuspended = nextSelected.map { $0 != localDevice } ?? false
 
-                // Silently remember the settled effective controller for the current Wi-Fi,
+                // Silently remember the settled effective controller for the current scene,
                 // or clear it if local controller turned off and no replacement is active.
-                // Never overwrite a network's saved rule while peer SSIDs are mismatched/in-transition.
-                if let ssid = effectiveSSID, !ambiguous {
+                if let storageKey = sceneStorageKey, !ambiguous {
                     if !localControllerEnabled, temporaryController == nil,
-                       nextSelected == nil, rules[ssid] == localDevice {
-                        rules.removeValue(forKey: ssid)
+                       nextSelected == nil, rules[storageKey] == localDevice {
+                        rules.removeValue(forKey: storageKey)
                         preferencesDirty = true
                     } else if let winner = nextSelected,
                               sameSceneCandidates.contains(winner),
-                              rules[ssid] != winner,
-                              rules[ssid] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
-                        rules[ssid] = winner
+                              rules[storageKey] != winner,
+                              rules[storageKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
+                        rules[storageKey] = winner
                         preferencesDirty = true
                     }
                 }
@@ -536,7 +887,40 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
     }
 
     public func snapshot(activeIncomingPeer: String?, connectedPeers: Set<String>) -> InputEnvironmentSnapshot {
-        var candidates = peers.compactMap { $0.value.isController ? $0.key : nil }
+        var peerStatusMap: [String: PeerEnvironmentStatus] = [:]
+        for (peer, presence) in peers {
+            let peerScope = scope(for: presence)
+            peerStatusMap[peer] = PeerEnvironmentStatus(
+                fingerprint: peer,
+                ssid: presence.ssid,
+                locality: presence.locality,
+                scope: peerScope,
+                isController: presence.isController,
+                receiverPaused: presence.receiverPaused
+            )
+        }
+        for (peer, ctx) in peerContexts where connectedPeers.contains(peer) && peerStatusMap[peer] == nil {
+            let peerScope = Self.classifyPeerScope(
+                localSSID: effectiveSSID ?? observedSSID,
+                peerSSID: nil,
+                locality: ctx.locality,
+                includedInCurrentScene: ctx.includedInCurrentScene
+            )
+            peerStatusMap[peer] = PeerEnvironmentStatus(
+                fingerprint: peer,
+                ssid: nil,
+                locality: ctx.locality,
+                scope: peerScope,
+                isController: false,
+                receiverPaused: false
+            )
+        }
+        let peerStatuses = peerStatusMap.keys.sorted().compactMap { peerStatusMap[$0] }
+        let sameDeskPeers = Set(peerStatuses.compactMap { $0.scope.isSameDesk ? $0.fingerprint : nil })
+
+        var candidates = peers.compactMap { peer, presence in
+            (presence.isController && sameDeskPeers.contains(peer)) ? peer : nil
+        }
         if localControllerEnabled {
             candidates.append(localDevice)
         }
@@ -552,6 +936,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         } else if let selected = selectedController,
                   selected != localDevice,
                   connectedPeers.contains(selected),
+                  sameDeskPeers.contains(selected),
                   peers[selected]?.isController == true {
             roleState = pausedController == selected
                 ? .controlledPaused(controller: selected)
@@ -562,7 +947,8 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             roleState = .waitingForController
         }
 
-        let own = temporaryController ?? effectiveSSID.flatMap { rules[$0] }
+        let own = temporaryController ?? effectiveSceneKey.storageKey.flatMap { rules[$0] }
+        let isThunderboltScene: Bool = if case .thunderbolt = effectiveSceneKey { true } else { false }
         let message: String
         if pendingSSID != nil {
             message = "正在等待 Wi-Fi 场景稳定…"
@@ -571,9 +957,13 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         } else if localControllerEnabled && lastClaimWinner != nil && lastClaimWinner != localDevice {
             message = "另一台设备最近被设为主控，本机已自动转为被控"
         } else if let selected = selectedController, !candidates.contains(selected) {
-            message = "该 Wi-Fi 的首选主控不在线；保留本地操作，可临时选择其他主控"
+            message = isThunderboltScene
+                ? "该雷电直连场景的首选主控不在线；保留本地操作，可临时选择其他主控"
+                : "该 Wi-Fi 的首选主控不在线；保留本地操作，可临时选择其他主控"
         } else if own != nil {
-            message = "已应用 Wi-Fi 场景主控选择，原有主控设置与布局保持保存"
+            message = isThunderboltScene
+                ? "已应用雷电直连场景主控选择，原有主控设置与布局保持保存"
+                : "已应用 Wi-Fi 场景主控选择，原有主控设置与布局保持保存"
         } else {
             message = "沿用当前主控与布局；Wi-Fi 仅用于匹配已保存的场景"
         }
@@ -588,11 +978,14 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         return InputEnvironmentSnapshot(
             localControllerEnabled: localControllerEnabled,
             localClaimedAtMs: localClaimedAtMs,
+            sceneKey: effectiveSceneKey,
             effectiveSSID: effectiveSSID,
             observedSSID: observedSSID,
             adoptedFromPeer: effectiveSSID != nil && effectiveSSID != observedSSID,
             peerSSIDs: peerSSIDs,
             peerReceiverPaused: peerReceiverPaused,
+            peerStatuses: peerStatuses,
+            sameDeskPeers: sameDeskPeers,
             wifiRules: rules,
             candidates: candidates,
             selectedController: selectedController,

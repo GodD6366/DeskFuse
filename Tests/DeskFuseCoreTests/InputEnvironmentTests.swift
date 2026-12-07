@@ -668,4 +668,559 @@ struct InputEnvironmentTests {
         invalid.screenIncludedPeers = ["not-a-valid-fingerprint"]
         #expect(throws: IdentityError.invalidFingerprint) { _ = try invalid.validated() }
     }
+
+    @Test func rovingLaptopHomeAndOfficePeersSimultaneouslyOnline() {
+        let mbp14 = Self.makeDevice(0xB1).fingerprint
+        let officeMBP = Self.makeDevice(0xB2).fingerprint
+        let homeMini = Self.makeDevice(0xB3).fingerprint
+        let allPeers = [mbp14, officeMBP, homeMini]
+
+        var engines: [String: InputEnvironmentEngine] = [
+            mbp14: InputEnvironmentEngine(
+                localDevice: mbp14,
+                localControllerEnabled: true,
+                localClaimedAtMs: 100_000,
+                rules: ["S.H.I.E.L.D._IoT_5G": homeMini]
+            ),
+            officeMBP: InputEnvironmentEngine(
+                localDevice: officeMBP,
+                localControllerEnabled: false
+            ),
+            homeMini: InputEnvironmentEngine(
+                localDevice: homeMini,
+                localControllerEnabled: true,
+                localClaimedAtMs: 250_000,
+                rules: ["S.H.I.E.L.D._IoT_5G": homeMini]
+            ),
+        ]
+
+        func trusted(_ id: String) -> Set<String> { Set(allPeers).subtracting([id]) }
+
+        func syncAll(
+            nowMs: UInt64,
+            locality: (String, String) -> PeerLinkLocality
+        ) {
+            for from in allPeers {
+                let msg = engines[from]!.presenceMessage()
+                for to in allPeers where to != from {
+                    if case let .controllerPresence(isController, ssid, preferred, claimed, paused) = msg {
+                        engines[to]!.receivePresence(
+                            from: from,
+                            isController: isController,
+                            ssid: ssid,
+                            preferred: preferred,
+                            claimedAtMs: claimed,
+                            receiverPaused: paused,
+                            nowMs: nowMs,
+                            trustedPeers: trusted(to),
+                            locality: locality(to, from)
+                        )
+                    }
+                }
+            }
+            for id in allPeers {
+                engines[id]!.tick(
+                    nowMs: nowMs,
+                    trustedPeers: trusted(id),
+                    connectedPeers: trusted(id),
+                    activeIncomingPeer: nil,
+                    isActivelyControlling: false
+                )
+            }
+        }
+
+        // Phase 1: mbp14 at office (Youzankeji-office), connected to officeMBP (.sameLan)
+        // and homeMini (.remoteTunnel) simultaneously.
+        engines[mbp14]!.observeLocalSSID("Youzankeji-office")
+        engines[officeMBP]!.observeLocalSSID("Youzankeji-office")
+        engines[homeMini]!.observeLocalSSID("S.H.I.E.L.D._IoT_5G")
+
+        let officeLocality: (String, String) -> PeerLinkLocality = { a, b in
+            let pair = Set([a, b])
+            return pair == Set([mbp14, officeMBP]) ? .sameLan : .remoteTunnel
+        }
+        syncAll(nowMs: 1_000, locality: officeLocality)
+        syncAll(nowMs: 2_000, locality: officeLocality)
+
+        let mbpAtOffice = engines[mbp14]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(mbp14))
+        let officeSnap = engines[officeMBP]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(officeMBP))
+        let homeSnap = engines[homeMini]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(homeMini))
+
+        #expect(!mbpAtOffice.conflict)
+        #expect(mbpAtOffice.sceneKey == .wifi("Youzankeji-office"))
+        #expect(mbpAtOffice.sameDeskPeers == [officeMBP])
+        #expect(!mbpAtOffice.candidates.contains(homeMini))
+        #expect(mbpAtOffice.roleState == .activeController)
+        #expect(mbpAtOffice.canConfigureLayout)
+        #expect(mbpAtOffice.wifiRules["Youzankeji-office"] == mbp14)
+        #expect(mbpAtOffice.wifiRules["S.H.I.E.L.D._IoT_5G"] == homeMini)
+        #expect(mbpAtOffice.peerStatuses.first(where: { $0.fingerprint == homeMini })?.scope == .otherLocation(ssid: "S.H.I.E.L.D._IoT_5G"))
+        #expect(mbpAtOffice.peerStatuses.first(where: { $0.fingerprint == officeMBP })?.scope == .sameDesk(.sameSSID))
+
+        #expect(!officeSnap.conflict)
+        #expect(officeSnap.roleState == .controlled(controller: mbp14))
+        #expect(officeSnap.wifiRules["Youzankeji-office"] == mbp14)
+
+        // homeMini stays active controller at home with zero interference.
+        #expect(!homeSnap.conflict)
+        #expect(homeSnap.roleState == .activeController)
+        #expect(homeSnap.sameDeskPeers.isEmpty)
+        #expect(homeSnap.candidates == [homeMini])
+
+        // Phase 2: mbp14 moves home (S.H.I.E.L.D._IoT_5G).
+        // Even if mbp14 had a newer office enable claim, saved home rule + same-desk scoping restores homeMini cleanly.
+        engines[mbp14]!.observeLocalSSID("S.H.I.E.L.D._IoT_5G")
+        let homeLocality: (String, String) -> PeerLinkLocality = { a, b in
+            let pair = Set([a, b])
+            return pair == Set([mbp14, homeMini]) ? .sameLan : .remoteTunnel
+        }
+        // First tick settles mbp14's local SSID before presence broadcast, then exchange twice to converge.
+        engines[mbp14]!.tick(
+            nowMs: 5_000,
+            trustedPeers: trusted(mbp14),
+            connectedPeers: trusted(mbp14),
+            activeIncomingPeer: nil,
+            isActivelyControlling: false,
+            peerContexts: [
+                homeMini: PeerLinkContext(locality: .sameLan),
+                officeMBP: PeerLinkContext(locality: .remoteTunnel),
+            ]
+        )
+        syncAll(nowMs: 5_500, locality: homeLocality)
+        syncAll(nowMs: 6_000, locality: homeLocality)
+
+        let mbpAtHome = engines[mbp14]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(mbp14))
+        let homeAtHome = engines[homeMini]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(homeMini))
+        let officeRemote = engines[officeMBP]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(officeMBP))
+
+        #expect(!mbpAtHome.conflict)
+        #expect(mbpAtHome.sceneKey == .wifi("S.H.I.E.L.D._IoT_5G"))
+        #expect(mbpAtHome.sameDeskPeers == [homeMini])
+        #expect(!mbpAtHome.candidates.contains(officeMBP))
+        #expect(mbpAtHome.roleState == .controlled(controller: homeMini))
+        #expect(mbpAtHome.wifiRules["S.H.I.E.L.D._IoT_5G"] == homeMini)
+        #expect(mbpAtHome.wifiRules["Youzankeji-office"] == mbp14)
+        #expect(mbpAtHome.peerStatuses.first(where: { $0.fingerprint == officeMBP })?.scope == .otherLocation(ssid: "Youzankeji-office"))
+
+        #expect(!homeAtHome.conflict)
+        #expect(homeAtHome.roleState == .activeController)
+        #expect(homeAtHome.sameDeskPeers == [mbp14])
+        #expect(!officeRemote.conflict)
+
+        // Phase 3: mbp14 moves back to office -> automatically resumes office controller with zero conflict.
+        engines[mbp14]!.observeLocalSSID("Youzankeji-office")
+        engines[mbp14]!.tick(
+            nowMs: 9_000,
+            trustedPeers: trusted(mbp14),
+            connectedPeers: trusted(mbp14),
+            activeIncomingPeer: nil,
+            isActivelyControlling: false,
+            peerContexts: [
+                officeMBP: PeerLinkContext(locality: .sameLan),
+                homeMini: PeerLinkContext(locality: .remoteTunnel),
+            ]
+        )
+        syncAll(nowMs: 9_500, locality: officeLocality)
+        syncAll(nowMs: 10_000, locality: officeLocality)
+
+        let mbpBackAtOffice = engines[mbp14]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(mbp14))
+        let officeBackSnap = engines[officeMBP]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(officeMBP))
+        #expect(!mbpBackAtOffice.conflict)
+        #expect(mbpBackAtOffice.roleState == .activeController)
+        #expect(mbpBackAtOffice.canConfigureLayout)
+        #expect(mbpBackAtOffice.wifiRules["Youzankeji-office"] == mbp14)
+        #expect(mbpBackAtOffice.wifiRules["S.H.I.E.L.D._IoT_5G"] == homeMini)
+        #expect(officeBackSnap.roleState == .controlled(controller: mbp14))
+    }
+
+    @Test func thunderboltDirectPeersShareDeskAcrossDifferentSSIDs() {
+        let macA = Self.makeDevice(0xC1).fingerprint
+        let macB = Self.makeDevice(0xC2).fingerprint
+        let macC = Self.makeDevice(0xC3).fingerprint
+        let all = [macA, macB, macC]
+
+        var engines: [String: InputEnvironmentEngine] = [
+            macA: InputEnvironmentEngine(localDevice: macA),
+            macB: InputEnvironmentEngine(localDevice: macB),
+            macC: InputEnvironmentEngine(localDevice: macC, localControllerEnabled: true, localClaimedAtMs: 50_000),
+        ]
+        engines[macA]!.observeLocalSSID("Youzankeji-office")
+        engines[macB]!.observeLocalSSID("Corp-Guest")
+        engines[macC]!.observeLocalSSID("S.H.I.E.L.D._IoT_5G")
+
+        func trusted(_ id: String) -> Set<String> { Set(all).subtracting([id]) }
+        func locality(_ a: String, _ b: String) -> PeerLinkLocality {
+            Set([a, b]) == Set([macA, macB]) ? .thunderboltDirect : .remoteTunnel
+        }
+
+        func deliver(_ messages: [String: [InputLeaseWireMessage]] = [:], nowMs: UInt64, wallClockMs: UInt64) {
+            for from in all {
+                let batch = (messages[from] ?? []) + [engines[from]!.presenceMessage()]
+                for to in all where to != from {
+                    for msg in batch {
+                        switch msg {
+                        case let .controllerPresence(isController, ssid, preferred, claimed, paused):
+                            engines[to]!.receivePresence(
+                                from: from,
+                                isController: isController,
+                                ssid: ssid,
+                                preferred: preferred,
+                                claimedAtMs: claimed,
+                                receiverPaused: paused,
+                                nowMs: nowMs,
+                                trustedPeers: trusted(to),
+                                locality: locality(to, from)
+                            )
+                        case let .controllerSelection(controller, ssid, remember):
+                            engines[to]!.receiveSelection(
+                                from: from,
+                                controller: controller,
+                                ssid: ssid,
+                                remember: remember,
+                                trustedPeers: trusted(to),
+                                wallClockMs: wallClockMs
+                            )
+                        case let .forgetControllerEnvironment(ssid):
+                            engines[to]!.receiveForgetEnvironment(from: from, ssid: ssid, trustedPeers: trusted(to))
+                        default:
+                            break
+                        }
+                    }
+                }
+            }
+            for id in all {
+                engines[id]!.tick(
+                    nowMs: nowMs,
+                    trustedPeers: trusted(id),
+                    connectedPeers: trusted(id),
+                    activeIncomingPeer: nil,
+                    isActivelyControlling: false
+                )
+            }
+        }
+
+        deliver(nowMs: 1_000, wallClockMs: 100_000)
+
+        let initA = engines[macA]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(macA))
+        let initB = engines[macB]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(macB))
+        #expect(!initA.conflict)
+        #expect(!initB.conflict)
+        #expect(initA.peerStatuses.first(where: { $0.fingerprint == macB })?.scope == .sameDesk(.thunderboltDirect))
+        #expect(initA.peerStatuses.first(where: { $0.fingerprint == macC })?.scope == .otherLocation(ssid: "S.H.I.E.L.D._IoT_5G"))
+        #expect(initB.peerStatuses.first(where: { $0.fingerprint == macA })?.scope == .sameDesk(.thunderboltDirect))
+        #expect(initB.peerStatuses.first(where: { $0.fingerprint == macC })?.scope == .otherLocation(ssid: "S.H.I.E.L.D._IoT_5G"))
+
+        // Remote C's selection must be ignored on A and B.
+        engines[macA]!.receiveSelection(from: macC, controller: macC, ssid: "S.H.I.E.L.D._IoT_5G", remember: true, trustedPeers: trusted(macA), wallClockMs: 105_000)
+        #expect(engines[macA]!.temporaryController == nil)
+
+        // Mac A enables controller -> B accepts selection across different Wi-Fi SSIDs and saves under its own Corp-Guest key.
+        let outA = engines[macA]!.enableLocalController(
+            wallClockMs: 110_000,
+            nowMs: 2_000,
+            trustedPeers: trusted(macA),
+            connectedPeers: trusted(macA),
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        deliver([macA: outA], nowMs: 2_000, wallClockMs: 110_000)
+        deliver(nowMs: 2_500, wallClockMs: 110_500)
+
+        let snapA1 = engines[macA]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(macA))
+        let snapB1 = engines[macB]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(macB))
+        #expect(!snapA1.conflict)
+        #expect(!snapB1.conflict)
+        #expect(snapA1.roleState == .activeController)
+        #expect(snapA1.wifiRules["Youzankeji-office"] == macA)
+        #expect(snapB1.roleState == .controlled(controller: macA))
+        #expect(snapB1.wifiRules["Corp-Guest"] == macA)
+        #expect(snapB1.wifiRules["Youzankeji-office"] == nil)
+
+        // Mac B takes over -> A hands over cleanly and updates its own Youzankeji-office rule to B.
+        let outB = engines[macB]!.enableLocalController(
+            wallClockMs: 200_000,
+            nowMs: 4_000,
+            trustedPeers: trusted(macB),
+            connectedPeers: trusted(macB),
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        deliver([macB: outB], nowMs: 4_000, wallClockMs: 200_000)
+        deliver(nowMs: 4_500, wallClockMs: 200_500)
+
+        let snapA2 = engines[macA]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(macA))
+        let snapB2 = engines[macB]!.snapshot(activeIncomingPeer: nil, connectedPeers: trusted(macB))
+        #expect(!snapA2.conflict)
+        #expect(!snapB2.conflict)
+        #expect(snapB2.roleState == .activeController)
+        #expect(snapB2.wifiRules["Corp-Guest"] == macB)
+        #expect(snapA2.roleState == .controlled(controller: macB))
+        #expect(snapA2.wifiRules["Youzankeji-office"] == macB)
+    }
+
+    @Test func thunderboltDirectWithoutWifiUsesStableThunderboltSceneKey() async throws {
+        let macADev = Self.makeDevice(0xD1)
+        let macBDev = Self.makeDevice(0xD2)
+        let macCDev = Self.makeDevice(0xD3)
+        let macA = macADev.fingerprint
+        let macB = macBDev.fingerprint
+        let macC = macCDev.fingerprint
+        let trustedA: Set<String> = [macB, macC]
+
+        var engineA = InputEnvironmentEngine(localDevice: macA)
+        var engineB = InputEnvironmentEngine(localDevice: macB)
+        engineA.observeLocalSSID(nil)
+        engineB.observeLocalSSID(nil)
+
+        // Mac B is Thunderbolt direct with no Wi-Fi; Mac C is remoteTunnel reporting HomeWiFi.
+        engineA.receivePresence(
+            from: macB,
+            isController: false,
+            ssid: nil,
+            preferred: nil,
+            claimedAtMs: nil,
+            receiverPaused: false,
+            nowMs: 1_000,
+            trustedPeers: trustedA,
+            locality: .thunderboltDirect
+        )
+        engineA.receivePresence(
+            from: macC,
+            isController: true,
+            ssid: "HomeWiFi",
+            preferred: macC,
+            claimedAtMs: 50_000,
+            receiverPaused: false,
+            nowMs: 1_000,
+            trustedPeers: trustedA,
+            locality: .remoteTunnel
+        )
+
+        // Tick well past ssidDebounceMs (2_000 ms): must NEVER adopt remoteTunnel peer's HomeWiFi!
+        engineA.tick(nowMs: 1_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineA.tick(nowMs: 5_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let snapA = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        #expect(snapA.effectiveSSID == nil)
+        #expect(!snapA.adoptedFromPeer)
+        #expect(!snapA.conflict)
+        #expect(snapA.sceneKey == .thunderbolt([macB]))
+        #expect(snapA.sceneKey.displayTitle == "雷电直连")
+        let tbStorageKey = try #require(snapA.sceneKey.storageKey)
+        #expect(tbStorageKey.hasPrefix("tb:"))
+        #expect(tbStorageKey.count == 19)
+        #expect(InputSharingEnvironmentRules.isThunderboltSceneStorageKey(tbStorageKey))
+        #expect(InputSharingEnvironmentRules.isValidSceneStorageKey(tbStorageKey))
+        #expect(snapA.sameDeskPeers == [macB])
+        #expect(!snapA.candidates.contains(macC))
+
+        // Enabling local controller remembers rule under tb:<hex> and propagates cleanly to B.
+        engineB.receivePresence(
+            from: macA,
+            isController: false,
+            ssid: nil,
+            preferred: nil,
+            claimedAtMs: nil,
+            receiverPaused: false,
+            nowMs: 5_000,
+            trustedPeers: [macA],
+            locality: .thunderboltDirect
+        )
+        engineB.tick(nowMs: 5_000, trustedPeers: [macA], connectedPeers: [macA], activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let outA = engineA.enableLocalController(
+            wallClockMs: 120_000,
+            nowMs: 5_500,
+            trustedPeers: trustedA,
+            connectedPeers: trustedA,
+            activeIncomingPeer: nil,
+            isActivelyControlling: false
+        )
+        #expect(engineA.rules[tbStorageKey] == macA)
+        #expect(engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA).preferredControllerForCurrentScene == macA)
+
+        for msg in outA {
+            switch msg {
+            case let .controllerSelection(controller, ssid, remember):
+                engineB.receiveSelection(from: macA, controller: controller, ssid: ssid, remember: remember, trustedPeers: [macA], wallClockMs: 120_000)
+            case let .controllerPresence(isController, ssid, preferred, claimed, paused):
+                engineB.receivePresence(from: macA, isController: isController, ssid: ssid, preferred: preferred, claimedAtMs: claimed, receiverPaused: paused, nowMs: 5_500, trustedPeers: [macA], locality: .thunderboltDirect)
+            default: break
+            }
+        }
+        engineB.tick(nowMs: 5_500, trustedPeers: [macA], connectedPeers: [macA], activeIncomingPeer: nil, isActivelyControlling: false)
+        let snapB = engineB.snapshot(activeIncomingPeer: nil, connectedPeers: [macA])
+        let tbKeyOnB = try #require(snapB.sceneKey.storageKey)
+        #expect(snapB.sceneKey == .thunderbolt([macA]))
+        #expect(snapB.roleState == .controlled(controller: macA))
+        #expect(snapB.wifiRules[tbKeyOnB] == macA)
+
+        // ScreenLayoutStore(directory:sceneKey:) separates tb:<hex> layout from default and wifi layouts.
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("deskfuse-tb-layouts-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tbStore = ScreenLayoutStore(directory: tempDir, sceneKey: .thunderbolt([macB]))
+        let wifiStore = ScreenLayoutStore(directory: tempDir, sceneKey: .wifi("HomeWiFi"))
+        let defaultStore = ScreenLayoutStore(directory: tempDir, sceneKey: .defaultScene)
+        #expect(tbStore.fileURL.lastPathComponent.hasPrefix("screen-layout-tb-"))
+        #expect(tbStore.fileURL != wifiStore.fileURL)
+        #expect(tbStore.fileURL != defaultStore.fileURL)
+
+        let localKey = try ScreenLayoutDisplayKey(device: macADev, displayID: "main")
+        let peerKey = try ScreenLayoutDisplayKey(device: macBDev, displayID: "tb-peer")
+        let bounds = try InputDisplayBounds(x: 0, y: 0, width: 1920, height: 1080)
+        let tbLayout = try ScreenLayout(localDevice: macADev, displays: [
+            try ScreenLayoutDisplay(key: localKey, name: "A", role: .local, frame: try ScreenLayoutRect(x: 0, y: 0, width: 1920, height: 1080), nativeBounds: bounds),
+            try ScreenLayoutDisplay(key: peerKey, name: "B", role: .remote, frame: try ScreenLayoutRect(x: 1920, y: 0, width: 1920, height: 1080), nativeBounds: bounds),
+        ], revision: 1)
+
+        try await tbStore.save(tbLayout)
+        #expect(try await tbStore.load()?.display(peerKey)?.frame.x == 1920)
+        #expect(try await wifiStore.load() == nil)
+        #expect(try await defaultStore.load() == nil)
+    }
+
+    @Test func sameLanDifferentSSIDDoesNotConflictUntilExplicitlyIncluded() {
+        let macA = Self.makeDevice(0xE1).fingerprint
+        let macB = Self.makeDevice(0xE2).fingerprint
+        let trustedA: Set<String> = [macB]
+        let trustedB: Set<String> = [macA]
+
+        var engineA = InputEnvironmentEngine(localDevice: macA, localControllerEnabled: true, localClaimedAtMs: 100_000)
+        var engineB = InputEnvironmentEngine(localDevice: macB, localControllerEnabled: true, localClaimedAtMs: 200_000)
+        engineA.observeLocalSSID("Home_5G")
+        engineB.observeLocalSSID("Home_2.4G")
+
+        // Initially on same LAN with different SSIDs and NOT explicitly included -> no conflict, no controller fight.
+        engineA.receivePresence(
+            from: macB,
+            isController: true,
+            ssid: "Home_2.4G",
+            preferred: macB,
+            claimedAtMs: 200_000,
+            receiverPaused: false,
+            nowMs: 1_000,
+            trustedPeers: trustedA,
+            locality: .sameLan,
+            includedInCurrentScene: false
+        )
+        engineB.receivePresence(
+            from: macA,
+            isController: true,
+            ssid: "Home_5G",
+            preferred: macA,
+            claimedAtMs: 100_000,
+            receiverPaused: false,
+            nowMs: 1_000,
+            trustedPeers: trustedB,
+            locality: .sameLan,
+            includedInCurrentScene: false
+        )
+        engineA.tick(nowMs: 1_000, trustedPeers: trustedA, connectedPeers: trustedA, activeIncomingPeer: nil, isActivelyControlling: false)
+        engineB.tick(nowMs: 1_000, trustedPeers: trustedB, connectedPeers: trustedB, activeIncomingPeer: nil, isActivelyControlling: false)
+
+        let snapA1 = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        let snapB1 = engineB.snapshot(activeIncomingPeer: nil, connectedPeers: trustedB)
+        #expect(!snapA1.conflict)
+        #expect(!snapB1.conflict)
+        #expect(snapA1.roleState == .activeController)
+        #expect(snapB1.roleState == .activeController)
+        #expect(snapA1.sameDeskPeers.isEmpty)
+        #expect(snapB1.sameDeskPeers.isEmpty)
+        #expect(snapA1.peerStatuses.first(where: { $0.fingerprint == macB })?.scope == .sameLanDifferentSSID(ssid: "Home_2.4G"))
+        #expect(snapB1.peerStatuses.first(where: { $0.fingerprint == macA })?.scope == .sameLanDifferentSSID(ssid: "Home_5G"))
+
+        // Once explicitly included in the current scene via live peerContexts on tick,
+        // promoted immediately to .sameDesk(.sameLanIncluded) and participates cleanly in election.
+        engineA.tick(
+            nowMs: 2_000,
+            trustedPeers: trustedA,
+            connectedPeers: trustedA,
+            activeIncomingPeer: nil,
+            isActivelyControlling: false,
+            peerContexts: [macB: PeerLinkContext(locality: .sameLan, includedInCurrentScene: true)]
+        )
+        let snapA2 = engineA.snapshot(activeIncomingPeer: nil, connectedPeers: trustedA)
+        #expect(!snapA2.conflict)
+        #expect(snapA2.sameDeskPeers == [macB])
+        #expect(snapA2.candidates == [macA, macB].sorted())
+        #expect(snapA2.peerStatuses.first(where: { $0.fingerprint == macB })?.scope == .sameDesk(.sameLanIncluded))
+        #expect(snapA2.roleState == .controlled(controller: macB))
+        #expect(snapA2.wifiRules["Home_5G"] == macB)
+    }
+
+    @Test func screenIncludedPeersBySceneIsolatesHomeAndOfficeAndLegacyCompat() throws {
+        let officeMBP = Self.makeDevice(0xF1).fingerprint
+        let homeMini = Self.makeDevice(0xF2).fingerprint
+        let tbPeer = Self.makeDevice(0xF3).fingerprint
+        let tbKey = try #require(InputSceneKey.thunderbolt([tbPeer]).storageKey)
+
+        // 1. Legacy upgrade compatibility: no per-scene entry yet falls back to legacy
+        // screenIncludedPeers ONLY for same-desk peers, never leaking remote peers!
+        var legacyPrefs = NativePreferences()
+        legacyPrefs.setPeerIncludedInScreenLayout(true, fingerprint: officeMBP)
+        legacyPrefs.setPeerIncludedInScreenLayout(true, fingerprint: homeMini)
+        #expect(!legacyPrefs.hasExplicitScreenIncludedPeers(forSceneKey: "Youzankeji-office"))
+        #expect(legacyPrefs.screenIncludedPeers(forSceneKey: "Youzankeji-office") == nil)
+        #expect(legacyPrefs.isPeerIncludedInScreenLayout(officeMBP, sceneKey: "Youzankeji-office", peerIsSameDesk: true))
+        #expect(!legacyPrefs.isPeerIncludedInScreenLayout(homeMini, sceneKey: "Youzankeji-office", peerIsSameDesk: false))
+
+        // 2. Explicit per-scene isolation: office includes only officeMBP, home includes only homeMini, TB includes tbPeer.
+        var prefs = NativePreferences()
+        prefs.setPeerIncludedInScreenLayout(true, fingerprint: officeMBP, sceneKey: "Youzankeji-office")
+        prefs.setPeerIncludedInScreenLayout(true, fingerprint: homeMini, sceneKey: "S.H.I.E.L.D._IoT_5G")
+        prefs.setPeerIncludedInScreenLayout(true, fingerprint: tbPeer, sceneKey: tbKey)
+        prefs.inputWifiControllerRules[tbKey] = tbPeer
+
+        #expect(prefs.hasExplicitScreenIncludedPeers(forSceneKey: "Youzankeji-office"))
+        #expect(prefs.isPeerIncludedInScreenLayout(officeMBP, sceneKey: "Youzankeji-office"))
+        #expect(!prefs.isPeerIncludedInScreenLayout(homeMini, sceneKey: "Youzankeji-office"))
+        #expect(prefs.isPeerIncludedInScreenLayout(homeMini, sceneKey: "S.H.I.E.L.D._IoT_5G"))
+        #expect(!prefs.isPeerIncludedInScreenLayout(officeMBP, sceneKey: "S.H.I.E.L.D._IoT_5G"))
+        #expect(prefs.isPeerIncludedInScreenLayout(tbPeer, sceneKey: tbKey))
+
+        // Seed peers when mutating an uninitialized scene preserves existing seeds.
+        prefs.setPeerIncludedInScreenLayout(false, fingerprint: officeMBP, sceneKey: "Studio", seedPeers: [officeMBP, homeMini])
+        #expect(prefs.screenIncludedPeers(forSceneKey: "Studio") == [homeMini])
+
+        // 3. Round-trip JSON encode/decode and legacy JSON decode without screenIncludedPeersByScene.
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(NativePreferences.self, from: encoded)
+        #expect(decoded.screenIncludedPeersByScene == prefs.screenIncludedPeersByScene)
+        #expect(decoded.inputWifiControllerRules[tbKey] == tbPeer)
+
+        var raw = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        raw.removeValue(forKey: "screenIncludedPeersByScene")
+        let legacyDecoded = try JSONDecoder().decode(
+            NativePreferences.self,
+            from: JSONSerialization.data(withJSONObject: raw)
+        )
+        #expect(legacyDecoded.screenIncludedPeersByScene.isEmpty)
+
+        // 4. Validation rejects invalid scene keys, duplicate entries, and invalid fingerprints.
+        var invalidEmptyKey = prefs
+        invalidEmptyKey.screenIncludedPeersByScene[""] = [officeMBP]
+        #expect(throws: HistoryError.invalidData) { _ = try invalidEmptyKey.validated() }
+
+        var invalidControlKey = prefs
+        invalidControlKey.screenIncludedPeersByScene["Bad\nKey"] = [officeMBP]
+        #expect(throws: HistoryError.invalidData) { _ = try invalidControlKey.validated() }
+
+        var invalidDuplicate = prefs
+        invalidDuplicate.screenIncludedPeersByScene["Youzankeji-office"] = [officeMBP, officeMBP]
+        #expect(throws: HistoryError.invalidData) { _ = try invalidDuplicate.validated() }
+
+        var invalidFingerprint = prefs
+        invalidFingerprint.screenIncludedPeersByScene["Youzankeji-office"] = ["not-a-fingerprint"]
+        #expect(throws: IdentityError.invalidFingerprint) { _ = try invalidFingerprint.validated() }
+
+        // 5. removePeerFromScreenLayoutPreferences prunes peer from every scene entry.
+        var pruned = decoded
+        pruned.removePeerFromScreenLayoutPreferences(homeMini)
+        #expect(!pruned.isPeerIncludedInScreenLayout(homeMini, sceneKey: "S.H.I.E.L.D._IoT_5G"))
+        #expect(!pruned.isPeerIncludedInScreenLayout(homeMini, sceneKey: "Studio"))
+        #expect(pruned.isPeerIncludedInScreenLayout(officeMBP, sceneKey: "Youzankeji-office"))
+    }
 }
