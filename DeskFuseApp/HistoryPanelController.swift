@@ -546,9 +546,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         if abs(deltaY) > abs(deltaX), abs(deltaY) > 0.1 {
             horizontalStep = deltaY
         } else if abs(deltaX) > 0.1 {
-            // 触控板精密横向滑动在应用激活时保留系统原生惯性；
-            // Logi MX Master 等离散横向滚轮或非激活浮窗场景直接由本监控驱动，避免被系统丢弃。
-            guard !precise || !NSApp.isActive else { return false }
+            // 触控板横向滑动（带手势阶段）在应用激活时保留系统原生惯性；
+            // 鼠标横向滚轮没有阶段——包括被滚轮平滑改写成像素滚动的 MX Master 拇指滚轮——
+            // 以及非激活浮窗场景，直接由本监控驱动，避免被系统丢弃。
+            let trackpad = !event.phase.isEmpty || !event.momentumPhase.isEmpty
+            guard !trackpad || !NSApp.isActive else { return false }
             horizontalStep = deltaX
         } else {
             return false
