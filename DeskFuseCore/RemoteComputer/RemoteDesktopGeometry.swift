@@ -176,6 +176,34 @@ public enum RemoteVirtualDisplayLayout {
         return scale >= 1.5 ? 2.0 : 1.0
     }
 
+    /// Returns a larger even logical size when an application's actual window refused to shrink
+    /// into `visibleSize` (e.g. due to the app's own minimum window width/height), preventing
+    /// `SCStream` from cropping the right/bottom edges of the remote application.
+    public static func expandedLogicalSizeIfWindowOverflowed(
+        visibleSize: CGSize,
+        actualWindowSize: CGSize?
+    ) -> CGSize? {
+        guard let actual = actualWindowSize,
+              visibleSize.width.isFinite, visibleSize.height.isFinite,
+              actual.width.isFinite, actual.height.isFinite,
+              actual.width >= 60, actual.height >= 48 else {
+            return nil
+        }
+        guard (actual.width - visibleSize.width) > 2 || (actual.height - visibleSize.height) > 2 else {
+            return nil
+        }
+        let targetW = Int(ceil(max(visibleSize.width, actual.width)))
+        let targetH = Int(ceil(max(visibleSize.height, actual.height)))
+        let clampedW = min(max(targetW, appMinLogicalWidth), maxLogicalWidth)
+        let clampedH = min(max(targetH, appMinLogicalHeight), maxLogicalHeight)
+        let evenW = min(maxLogicalWidth, clampedW % 2 == 0 ? clampedW : clampedW + 1)
+        let evenH = min(maxLogicalHeight, clampedH % 2 == 0 ? clampedH : clampedH + 1)
+        guard Double(evenW) > visibleSize.width + 1 || Double(evenH) > visibleSize.height + 1 else {
+            return nil
+        }
+        return CGSize(width: evenW, height: evenH)
+    }
+
     /// Places a virtual display diagonally off the bottom-right corner of physical displays
     /// so it stays corner-connected for CoreGraphics while minimizing accidental physical cursor drift.
     public static func diagonalOrigin(
@@ -299,6 +327,89 @@ public struct RemoteApplicationWindowLayout: Equatable, Sendable {
 }
 
 /// Pure initial window sizing rules for Remote Desktop and Remote Application windows.
+public struct RemoteDisplayModeCandidate: Equatable, Sendable {
+    public let index: Int
+    public let logicalWidth: Int
+    public let logicalHeight: Int
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let refreshRate: Double
+
+    public init(
+        index: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        refreshRate: Double
+    ) {
+        self.index = index
+        self.logicalWidth = logicalWidth
+        self.logicalHeight = logicalHeight
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.refreshRate = refreshRate
+    }
+
+    public var isHiDPI: Bool {
+        logicalWidth > 0 && (Double(pixelWidth) / Double(logicalWidth)) >= 1.5
+    }
+}
+
+public enum RemoteDisplayModeMatcher {
+    /// Picks the physical display mode closest to `targetLogicalSize` and preferred HiDPI density,
+    /// matching macOS Screen Sharing's dynamic resolution behavior.
+    public static func bestMode(
+        from candidates: [RemoteDisplayModeCandidate],
+        targetLogicalSize: CGSize,
+        preferHiDPI: Bool
+    ) -> RemoteDisplayModeCandidate? {
+        guard targetLogicalSize.width.isFinite, targetLogicalSize.height.isFinite,
+              targetLogicalSize.width >= 640, targetLogicalSize.height >= 400 else {
+            return nil
+        }
+        let targetW = Double(targetLogicalSize.width)
+        let targetH = Double(targetLogicalSize.height)
+        let targetAspect = targetW / targetH
+
+        let usable = candidates.filter {
+            $0.logicalWidth >= 800 && $0.logicalHeight >= 500
+                && $0.pixelWidth >= $0.logicalWidth && $0.pixelHeight >= $0.logicalHeight
+        }
+        guard !usable.isEmpty else { return nil }
+
+        func score(_ mode: RemoteDisplayModeCandidate) -> Double {
+            let w = Double(mode.logicalWidth)
+            let h = Double(mode.logicalHeight)
+            let aspectDiff = abs(log((w / h) / targetAspect))
+            let sizeDiff = abs(log(w / targetW)) + abs(log(h / targetH))
+            let hiDPIPenalty: Double
+            if preferHiDPI {
+                hiDPIPenalty = mode.isHiDPI ? 0.0 : 0.35
+            } else {
+                hiDPIPenalty = mode.isHiDPI ? 0.08 : 0.0
+            }
+            let refreshPenalty: Double = (mode.refreshRate > 0 && mode.refreshRate < 50.0) ? 0.20 : 0.0
+            return aspectDiff * 3.0 + sizeDiff + hiDPIPenalty + refreshPenalty
+        }
+
+        return usable.min { lhs, rhs in
+            let lScore = score(lhs)
+            let rScore = score(rhs)
+            if abs(lScore - rScore) > 0.0001 {
+                return lScore < rScore
+            }
+            if lhs.isHiDPI != rhs.isHiDPI {
+                return preferHiDPI ? lhs.isHiDPI : !lhs.isHiDPI
+            }
+            if abs(lhs.refreshRate - rhs.refreshRate) > 0.5 {
+                return lhs.refreshRate > rhs.refreshRate
+            }
+            return lhs.pixelWidth > rhs.pixelWidth
+        }
+    }
+}
+
 public enum RemoteWindowSizing {
     /// Default fallback logical size when a freshly launched remote app has not yet created a window.
     public static let defaultApplicationSize = CGSize(width: 1040, height: 700)
@@ -306,13 +417,15 @@ public enum RemoteWindowSizing {
     /// Default windowed scale ratio for Remote Desktop relative to the active screen's dimensions.
     public static let desktopDefaultScreenRatio: CGFloat = 0.88
 
-    /// Computes a centered, windowed initial frame for Remote Desktop sized to 88% of the active
-    /// screen's width and height, cleanly bounded within `clientVisibleFrame`.
+    /// Computes a centered, windowed initial frame for Remote Desktop bounded within
+    /// `clientVisibleFrame`. For physical displays, the content area matches `remoteLogicalSize`'s
+    /// aspect ratio (accounting for `titlebarHeight`) so the window opens without side/top letterbox bars.
     public static func desktopInitialWindowFrame(
         remoteLogicalSize: CGSize,
         clientScreenFrame: CGRect,
         clientVisibleFrame: CGRect,
-        isVirtual: Bool
+        isVirtual: Bool,
+        titlebarHeight: CGFloat = 28
     ) -> CGRect {
         let visible = (clientVisibleFrame.width >= 320 && clientVisibleFrame.height >= 240)
             ? clientVisibleFrame
@@ -326,11 +439,26 @@ public enum RemoteWindowSizing {
         let maxW = max(640, (visible.width - marginX * 2).rounded(.down))
         let maxH = max(420, (visible.height - marginY * 2).rounded(.down))
 
-        let desiredW = (screen.width * desktopDefaultScreenRatio).rounded()
-        let desiredH = (screen.height * desktopDefaultScreenRatio).rounded()
+        let desiredW = min(maxW, (screen.width * desktopDefaultScreenRatio).rounded())
+        let desiredH = min(maxH, (screen.height * desktopDefaultScreenRatio).rounded())
+        let chromeH = max(0, min(64, titlebarHeight))
 
-        let targetW = max(640, min(maxW, CGFloat(Int(desiredW) & ~1)))
-        let targetH = max(420, min(maxH, CGFloat(Int(desiredH) & ~1)))
+        let targetW: CGFloat
+        let targetH: CGFloat
+        if !isVirtual,
+           remoteLogicalSize.width.isFinite, remoteLogicalSize.height.isFinite,
+           remoteLogicalSize.width >= 60, remoteLogicalSize.height >= 48 {
+            let maxContentW = max(640, desiredW)
+            let maxContentH = max(360, desiredH - chromeH)
+            let scale = min(maxContentW / remoteLogicalSize.width, maxContentH / remoteLogicalSize.height)
+            let contentW = max(640, min(maxW, (remoteLogicalSize.width * scale).rounded()))
+            let contentH = max(360, min(maxContentH, (remoteLogicalSize.height * scale).rounded()))
+            targetW = max(640, CGFloat(Int(contentW) & ~1))
+            targetH = max(400, min(maxH, CGFloat(Int((contentH + chromeH).rounded()) & ~1)))
+        } else {
+            targetW = max(640, min(maxW, CGFloat(Int(desiredW) & ~1)))
+            targetH = max(420, min(maxH, CGFloat(Int(desiredH) & ~1)))
+        }
 
         let originX = (visible.midX - targetW / 2).rounded()
         let originY = (visible.midY - targetH / 2).rounded()

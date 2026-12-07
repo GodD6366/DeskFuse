@@ -83,6 +83,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     private let initialWindowFrame: NSRect
     private var hasPresentedInitialFrame = false
     private var hasSyncedInitialSize = false
+    private var isSyncingLocalWindowSize = false
     private var userHasResized = false
     private var lastSurfaceShowsMenuBar = false
     /// 对端最近一次上报的画面逻辑尺寸与缩放，用来判断本机窗口是否已经贴合画面。
@@ -156,7 +157,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         applyChromeStyle()
         // Re-apply initial frame AFTER assigning contentViewController and chrome style
         // so AppKit does not shrink the proxy window to minSize.
-        window.setFrame(initialRect, display: false)
+        applyWindowFrame(initialRect, to: window, display: false)
         startStreaming()
         dockTile = RemoteAppDockTile(
             sessionID: sessionID,
@@ -178,7 +179,9 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     func present() {
         if !hasPresentedInitialFrame {
             hasPresentedInitialFrame = true
-            window?.setFrame(initialWindowFrame, display: false)
+            if let window {
+                applyWindowFrame(initialWindowFrame, to: window, display: false)
+            }
         }
         showWindow(nil)
         window?.deminiaturize(nil)
@@ -463,10 +466,36 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         } else if firstSurface {
             // 用户在画面接通前就改过窗口尺寸：让远端画面跟随窗口，而不是把窗口拽回去留黑边。
             scheduleDebouncedVirtualResize()
+        } else if let window, !window.styleMask.contains(.fullScreen) {
+            // 被控端应用可能因自身最小尺寸限制而撑大了虚拟屏：保持本机窗口与远端画面比例贴合，避免黑边与裁切。
+            let content = window.contentLayoutRect.size
+            if content.width > 1, content.height > 1, meta.logicalWidth > 1, meta.logicalHeight > 1 {
+                let localAspect = content.width / content.height
+                let remoteAspect = meta.logicalWidth / meta.logicalHeight
+                if abs(localAspect - remoteAspect) / max(remoteAspect, 0.01) > 0.02 {
+                    syncLocalWindowSize(
+                        logicalWidth: meta.logicalWidth,
+                        logicalHeight: meta.logicalHeight,
+                        preserveTopLeft: true,
+                        fitInsideCurrentContent: content
+                    )
+                }
+            }
         }
     }
 
-    private func syncLocalWindowSize(logicalWidth: Double, logicalHeight: Double, preserveTopLeft: Bool) {
+    private func applyWindowFrame(_ frame: NSRect, to window: NSWindow, display: Bool) {
+        isSyncingLocalWindowSize = true
+        defer { isSyncingLocalWindowSize = false }
+        window.setFrame(frame, display: display, animate: false)
+    }
+
+    private func syncLocalWindowSize(
+        logicalWidth: Double,
+        logicalHeight: Double,
+        preserveTopLeft: Bool,
+        fitInsideCurrentContent: CGSize? = nil
+    ) {
         guard let window,
               logicalWidth.isFinite, logicalHeight.isFinite,
               logicalWidth >= 60, logicalHeight >= 48,
@@ -475,15 +504,17 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         let visible = (window.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 60, y: 60, width: 1440, height: 900)
         let chromeW = max(0, window.frame.width - window.contentLayoutRect.width)
         let chromeH = max(0, window.frame.height - window.contentLayoutRect.height)
-        let maxContentW = max(360, visible.width - chromeW - 24)
-        let maxContentH = max(280, visible.height - chromeH - 24)
+        let screenMaxW = max(360, visible.width - chromeW - 24)
+        let screenMaxH = max(280, visible.height - chromeH - 24)
+        let maxContentW = fitInsideCurrentContent.map { min(screenMaxW, max(CGFloat(RemoteVirtualDisplayLayout.appMinLogicalWidth), $0.width)) } ?? screenMaxW
+        let maxContentH = fitInsideCurrentContent.map { min(screenMaxH, max(CGFloat(RemoteVirtualDisplayLayout.appMinLogicalHeight), $0.height)) } ?? screenMaxH
 
         let scale = min(1.0, min(maxContentW / logicalWidth, maxContentH / logicalHeight))
         viewScale = scale
         let targetW = (logicalWidth * scale).rounded() + chromeW
         let targetH = (logicalHeight * scale).rounded() + chromeH
 
-        if abs(window.frame.width - targetW) <= 4 && abs(window.frame.height - targetH) <= 4 {
+        if abs(window.frame.width - targetW) <= 1 && abs(window.frame.height - targetH) <= 1 {
             return
         }
 
@@ -496,7 +527,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             originX = (visible.midX - targetW / 2).rounded()
             originY = (visible.midY - targetH / 2).rounded()
         }
-        window.setFrame(NSRect(x: originX, y: originY, width: targetW, height: targetH), display: true, animate: false)
+        applyWindowFrame(NSRect(x: originX, y: originY, width: targetW, height: targetH), to: window, display: true)
     }
 
     private func presentCrossAppHint(_ hint: RemoteCrossAppHint) {
@@ -558,7 +589,14 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
     // 拖拽、缩放按钮、快捷键放大、进出全屏都会走到这里：窗口尺寸一变就让远端虚拟屏跟随，
     // 否则窗口和画面比例不一致，窗口里会留黑边。
+    // 本机程序化贴合远端画面（isSyncingLocalWindowSize）不回推对端，防止首帧触发反馈缩裁。
     func windowDidResize(_ notification: Notification) {
+        guard !isSyncingLocalWindowSize else { return }
+        if !hasSyncedInitialSize {
+            userHasResized = true
+            return
+        }
+        userHasResized = true
         scheduleDebouncedVirtualResize()
     }
 

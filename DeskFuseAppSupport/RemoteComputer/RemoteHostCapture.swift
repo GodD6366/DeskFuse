@@ -80,6 +80,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     private var quality: RemoteQualityPreset
     private var currentDisplayID: UInt32?
     private var isVirtualDisplay = false
+    private var originalPhysicalMode: (displayID: CGDirectDisplayID, mode: CGDisplayMode)?
     private var showsMenuBar = true
     private var hasMenuBar = false
     private var currentSourceRect: CGRect = .zero
@@ -246,6 +247,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     public func switchDisplay(_ displayID: UInt32) async throws {
         guard kind == .desktop else { return }
         try Self.checkAccess()
+        await restorePhysicalDisplayModeIfNeeded()
         let content = try await Self.fetchShareableContent()
         let displays = await MainActor.run { Self.buildDesktopDisplayInfos(from: content.displays) }
         guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
@@ -412,7 +414,39 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 }
             }
 
-            let logical = region.sourceRect.size
+            var activeRegion = region
+            if let expanded = RemoteVirtualDisplayLayout.expandedLogicalSizeIfWindowOverflowed(
+                visibleSize: activeRegion.visibleQuartzFrame.size,
+                actualWindowSize: resolvedSnap.pinnedPrimaryFrame?.size
+            ) {
+                let actualInset = showsMenuBar
+                    ? 0
+                    : max(0, Int((CGDisplayBounds(handle.displayID).height - activeRegion.visibleQuartzFrame.height).rounded()))
+                if let adjusted = try? await RemoteVirtualDisplayManager.shared.resizeDisplay(
+                    sessionID: sessionID,
+                    requestedWidth: Int(expanded.width),
+                    requestedHeight: Int(expanded.height) + actualInset,
+                    scaleFactor: handle.scaleFactor
+                ) {
+                    handle = adjusted
+                    let (expandedRegion, expandedSnap) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, RemoteAppVirtualSpaceCoordinator.ReconcileSnapshot) in
+                        let reg = RemoteVirtualDisplayManager.shared.captureRegion(
+                            for: adjusted.displayID,
+                            showsMenuBar: showsMenuBar
+                        )
+                        self.appCoordinator?.refitAfterDisplayResize(visibleQuartzFrame: reg.visibleQuartzFrame)
+                        let snap = self.appCoordinator?.reconcileWindows(
+                            displayBounds: CGDisplayBounds(adjusted.displayID),
+                            visibleQuartzFrame: reg.visibleQuartzFrame
+                        ) ?? resolvedSnap
+                        return (reg, snap)
+                    }
+                    activeRegion = expandedRegion
+                    resolvedSnap = expandedSnap
+                }
+            }
+
+            let logical = activeRegion.sourceRect.size
             let preset = stateLock.withLock { quality }
             let pixels = Self.computePixelSize(
                 logicalSize: logical,
@@ -424,9 +458,9 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 currentDisplayID = handle.displayID
                 isVirtualDisplay = true
                 self.showsMenuBar = showsMenuBar
-                hasMenuBar = region.hasMenuBar
-                currentSourceRect = region.sourceRect
-                currentQuartzBounds = region.quartzBounds
+                hasMenuBar = activeRegion.hasMenuBar
+                currentSourceRect = activeRegion.sourceRect
+                currentQuartzBounds = activeRegion.quartzBounds
                 currentAppPID = pid
                 currentAppBundleID = bundleIdentifier
                 currentAppName = appName
@@ -444,7 +478,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
             let config = makeStreamConfiguration(
                 pixelSize: pixels,
-                sourceRect: region.sourceRect
+                sourceRect: activeRegion.sourceRect
             )
             try await installAndStartStream(filter: filter, config: config)
 
@@ -453,7 +487,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 bundleIdentifier: bundleIdentifier,
                 appName: appName,
                 displayID: handle.displayID,
-                quartzBounds: region.quartzBounds
+                quartzBounds: activeRegion.quartzBounds
             ))
             emitSurface(availableDisplays: nil, availableWindows: resolvedSnap.availableWindows)
             startWatcher()
@@ -470,10 +504,21 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     // MARK: - Runtime Controls (Virtual Resize, Menu Bar Crop, Pause, Focus)
 
     public func resizeVirtualDisplay(width: Int, height: Int, scaleFactor: Double) async {
-        let (isVirtual, showBar, displayID) = stateLock.withLock {
-            (isVirtualDisplay && !stopped, showsMenuBar, currentDisplayID)
+        let (isVirtual, isStopped, showBar, displayID) = stateLock.withLock {
+            (isVirtualDisplay, stopped, showsMenuBar, currentDisplayID)
         }
-        guard isVirtual else { return }
+        guard !isStopped else { return }
+        if !isVirtual {
+            guard kind == .desktop, let displayID else { return }
+            await resizePhysicalDesktopDisplay(
+                displayID: displayID,
+                width: width,
+                height: height,
+                scaleFactor: scaleFactor
+            )
+            return
+        }
+        guard width > 0, height > 0 else { return }
 
         // When cropping the remote menu bar in application mode, add the display's menu bar inset
         // so the resulting visibleFrame matches the client window's exact content height.
@@ -496,7 +541,8 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         }
 
         let (latestShowBar, preset) = stateLock.withLock { (showsMenuBar, quality) }
-        let (region, updatedPinned) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, CGRect?) in
+        var resolvedHandle = updated
+        var (region, updatedPinned) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, CGRect?) in
             let reg = RemoteVirtualDisplayManager.shared.captureRegion(
                 for: updated.displayID,
                 showsMenuBar: latestShowBar
@@ -508,10 +554,36 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             return (reg, nil)
         }
 
+        if kind == .application,
+           let expanded = RemoteVirtualDisplayLayout.expandedLogicalSizeIfWindowOverflowed(
+               visibleSize: region.visibleQuartzFrame.size,
+               actualWindowSize: updatedPinned?.size
+           ) {
+            let inset = latestShowBar
+                ? 0
+                : max(0, Int((CGDisplayBounds(resolvedHandle.displayID).height - region.visibleQuartzFrame.height).rounded()))
+            if let adjusted = try? await RemoteVirtualDisplayManager.shared.resizeDisplay(
+                sessionID: sessionID,
+                requestedWidth: Int(expanded.width),
+                requestedHeight: Int(expanded.height) + inset,
+                scaleFactor: resolvedHandle.scaleFactor
+            ) {
+                resolvedHandle = adjusted
+                (region, updatedPinned) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, CGRect?) in
+                    let reg = RemoteVirtualDisplayManager.shared.captureRegion(
+                        for: adjusted.displayID,
+                        showsMenuBar: latestShowBar
+                    )
+                    self.appCoordinator?.refitAfterDisplayResize(visibleQuartzFrame: reg.visibleQuartzFrame)
+                    return (reg, self.appCoordinator?.currentPinnedFrame)
+                }
+            }
+        }
+
         let logical = region.sourceRect.size
         let pixels = Self.computePixelSize(
             logicalSize: logical,
-            scaleFactor: updated.scaleFactor,
+            scaleFactor: resolvedHandle.scaleFactor,
             maxLongEdge: preset.maxLongEdge
         )
 
@@ -524,17 +596,17 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             if self.kind == .application {
                 lastPinnedPrimaryFrame = updatedPinned
             }
-            currentScaleFactor = updated.scaleFactor
+            currentScaleFactor = resolvedHandle.scaleFactor
             if kind == .application, let pid = currentAppPID {
                 return .application(
                     pid: pid,
                     bundleIdentifier: currentAppBundleID,
                     appName: currentAppName ?? "应用",
-                    displayID: updated.displayID,
+                    displayID: resolvedHandle.displayID,
                     quartzBounds: region.quartzBounds
                 )
             }
-            return .desktop(displayID: updated.displayID, quartzBounds: region.quartzBounds)
+            return .desktop(displayID: resolvedHandle.displayID, quartzBounds: region.quartzBounds)
         }
 
         let sourceRect = kind == .application ? region.sourceRect : .zero
@@ -547,6 +619,160 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             encoder.requestKeyFrame()
         }
         onTargetChanged(target)
+        emitSurface(availableDisplays: nil, availableWindows: nil)
+    }
+
+    /// Dynamically matches a physical desktop display's CoreGraphics mode to the viewer's
+    /// target logical size & HiDPI preference (using `.forSession` so macOS automatically
+    /// restores the original mode on stop/disconnect/exit). Passing `width <= 0 || height <= 0`
+    /// restores the original display mode immediately.
+    private func resizePhysicalDesktopDisplay(
+        displayID: CGDirectDisplayID,
+        width: Int,
+        height: Int,
+        scaleFactor: Double
+    ) async {
+        let didChange: Bool
+        if width <= 0 || height <= 0 {
+            didChange = await restorePhysicalDisplayModeIfNeeded()
+        } else {
+            didChange = await applyBestPhysicalDisplayMode(
+                displayID: displayID,
+                targetLogicalSize: CGSize(width: width, height: height),
+                preferHiDPI: scaleFactor >= 1.5
+            )
+        }
+        guard didChange else { return }
+        await refreshPhysicalDesktopCaptureGeometry(displayID: displayID)
+    }
+
+    private func applyBestPhysicalDisplayMode(
+        displayID: CGDirectDisplayID,
+        targetLogicalSize: CGSize,
+        preferHiDPI: Bool
+    ) async -> Bool {
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        guard let rawModes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode],
+              !rawModes.isEmpty else {
+            return false
+        }
+        let usableModes = rawModes.filter { $0.isUsableForDesktopGUI() }
+        let candidates = usableModes.enumerated().map { idx, mode in
+            RemoteDisplayModeCandidate(
+                index: idx,
+                logicalWidth: mode.width,
+                logicalHeight: mode.height,
+                pixelWidth: mode.pixelWidth,
+                pixelHeight: mode.pixelHeight,
+                refreshRate: mode.refreshRate
+            )
+        }
+        guard let picked = RemoteDisplayModeMatcher.bestMode(
+            from: candidates,
+            targetLogicalSize: targetLogicalSize,
+            preferHiDPI: preferHiDPI
+        ) else {
+            return false
+        }
+        let chosenMode = usableModes[picked.index]
+        let currentMode = CGDisplayCopyDisplayMode(displayID)
+        if let currentMode,
+           currentMode.width == chosenMode.width,
+           currentMode.height == chosenMode.height,
+           currentMode.pixelWidth == chosenMode.pixelWidth,
+           currentMode.pixelHeight == chosenMode.pixelHeight {
+            return false
+        }
+
+        stateLock.withLock {
+            if originalPhysicalMode == nil, let currentMode {
+                originalPhysicalMode = (displayID, currentMode)
+            }
+        }
+
+        let applied = applyDisplayMode(chosenMode, to: displayID)
+        guard applied else { return false }
+        await waitForPhysicalDisplayBounds(
+            displayID: displayID,
+            expectedWidth: CGFloat(chosenMode.width),
+            expectedHeight: CGFloat(chosenMode.height)
+        )
+        return true
+    }
+
+    @discardableResult
+    private func restorePhysicalDisplayModeIfNeeded() async -> Bool {
+        let saved = stateLock.withLock { () -> (displayID: CGDirectDisplayID, mode: CGDisplayMode)? in
+            let current = originalPhysicalMode
+            originalPhysicalMode = nil
+            return current
+        }
+        guard let saved else { return false }
+        let applied = applyDisplayMode(saved.mode, to: saved.displayID)
+        guard applied else { return false }
+        await waitForPhysicalDisplayBounds(
+            displayID: saved.displayID,
+            expectedWidth: CGFloat(saved.mode.width),
+            expectedHeight: CGFloat(saved.mode.height)
+        )
+        return true
+    }
+
+    private func applyDisplayMode(_ mode: CGDisplayMode, to displayID: CGDirectDisplayID) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        guard CGConfigureDisplayWithDisplayMode(config, displayID, mode, nil) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+    }
+
+    private func waitForPhysicalDisplayBounds(
+        displayID: CGDirectDisplayID,
+        expectedWidth: CGFloat,
+        expectedHeight: CGFloat
+    ) async {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(500))
+        while ContinuousClock.now < deadline {
+            let bounds = CGDisplayBounds(displayID)
+            if abs(bounds.width - expectedWidth) <= 2, abs(bounds.height - expectedHeight) <= 2 {
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(35))
+        }
+    }
+
+    private func refreshPhysicalDesktopCaptureGeometry(displayID: CGDirectDisplayID) async {
+        let bounds = CGDisplayBounds(displayID)
+        guard bounds.width >= 2, bounds.height >= 2 else { return }
+        let mode = CGDisplayCopyDisplayMode(displayID)
+        let scale = mode.map { max(1.0, Double($0.pixelWidth) / max(1.0, Double($0.width))) } ?? 2.0
+        let logical = bounds.size
+        let preset = stateLock.withLock { quality }
+        let pixels = Self.computePixelSize(
+            logicalSize: logical,
+            scaleFactor: scale,
+            maxLongEdge: preset.maxLongEdge
+        )
+
+        let isStopped = stateLock.withLock { () -> Bool in
+            guard !stopped else { return true }
+            currentSourceRect = CGRect(origin: .zero, size: logical)
+            currentQuartzBounds = bounds
+            currentLogicalSize = logical
+            currentPixelSize = pixels
+            currentScaleFactor = scale
+            return false
+        }
+        guard !isStopped else { return }
+
+        let config = makeStreamConfiguration(pixelSize: pixels, sourceRect: .zero)
+        if let active = stateLock.withLock({ stream }) {
+            try? await active.updateConfiguration(config)
+            encoder.requestKeyFrame()
+        }
+        onTargetChanged(.desktop(displayID: displayID, quartzBounds: bounds))
         emitSurface(availableDisplays: nil, availableWindows: nil)
     }
 
@@ -719,6 +945,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             try? await activeStream.stopCapture()
         }
         encoder.invalidate()
+        await restorePhysicalDisplayModeIfNeeded()
 
         let restorer = await MainActor.run { () -> RemoteAppVirtualSpaceCoordinator? in
             let coordinator = self.appCoordinator
