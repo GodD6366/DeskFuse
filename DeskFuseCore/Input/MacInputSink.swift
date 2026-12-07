@@ -261,6 +261,7 @@ public final class MacInputEventBuilder {
             for control in keys.reversed() { try key(control, pressed: false) }
         }
         func perform(_ gesture: TrackpadEvent) throws {
+            if gesture.isLogWorthy { DFLog.info("trackpad", "perform \(gesture)") }
             if MacDockAction.notification(for: gesture) != nil {
                 // Posted as a CoreDock notification; the placeholder only carries it.
                 try append(CGEvent(source: source), mutation: .trackpad(gesture)); return

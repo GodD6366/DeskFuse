@@ -384,8 +384,10 @@ private final class MacTapContext {
     private var restoreLocalCaps: ((Bool) -> Bool)?
     private var currentLocalCaps: (() -> Bool?)?
     private var tap: CFMachPort?
+    private let forwardsTrackpad: Bool
     init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool, forwardsTrackpad: Bool) {
         self.buffer = buffer
+        self.forwardsTrackpad = forwardsTrackpad
         reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
     }
     func attach(tap: CFMachPort, gestureTap: CFMachPort?) {
@@ -491,8 +493,15 @@ private final class MacTapContext {
             guard event.getIntegerValueField(MacGestureField.hidType) == MacGestureField.dockSwipe,
                   let phase = MacTrackpadGestureTracker.Phase(rawValue: event.getIntegerValueField(MacGestureField.phase))
             else { return nil }
-            let motion = MacTrackpadGestureTracker.Motion(rawValue: event.getIntegerValueField(MacGestureField.swipeMotion))
-            if let gesture = gestures.dockSwipe(phase: phase, motion: motion) { recognized.append(gesture) }
+            let rawMotion = event.getIntegerValueField(MacGestureField.swipeMotion)
+            let motion = MacTrackpadGestureTracker.Motion(rawValue: rawMotion)
+            let samples = gestures.touchSamples
+            let gesture = gestures.dockSwipe(phase: phase, motion: motion)
+            if let gesture { recognized.append(gesture) }
+            if phase == .ended || phase == .cancelled {
+                DFLog.info("trackpad", "capture dockSwipe \(phase) motion=\(rawMotion) touchFrames=\(samples) "
+                           + "result=\(gesture.map { "\($0)" } ?? "none") forward=\(forwardsTrackpad)")
+            }
         } else if let ns = NSEvent(cgEvent: event) {
             if ns.type == .magnify {
                 let phase: TrackpadEvent.Phase = ns.phase.contains(.began) ? .began
@@ -507,6 +516,9 @@ private final class MacTapContext {
             }
         }
         for gesture in recognized {
+            if !dockControl, gesture.isLogWorthy {
+                DFLog.info("trackpad", "capture \(gesture) forward=\(forwardsTrackpad)")
+            }
             _ = reducer.append(.trackpad(gesture), synthetic: false, to: buffer, now: Self.now)
         }
         return nil
@@ -633,6 +645,7 @@ public final class MacInputCapture: Sendable {
                 let gestureTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                                    eventsOfInterest: MacGestureField.tapMask, callback: callback, userInfo: userInfo)
                 let gestureSource = gestureTap.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
+                if gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
                 do { try MacBackgroundCursor.hideForCapture() } catch {
                     if let gestureTap { CFMachPortInvalidate(gestureTap) }
                     CFMachPortInvalidate(tap)
