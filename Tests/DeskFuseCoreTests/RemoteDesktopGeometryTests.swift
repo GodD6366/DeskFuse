@@ -179,35 +179,38 @@ struct RemoteDesktopGeometryTests {
         #expect(RemoteVirtualDisplayLayout.normalizedScaleFactor(.nan) == 2.0)
     }
 
-    @Test func desktopInitialWindowFrameIsWindowedAt88PercentOfActiveScreen() {
+    @Test func desktopInitialWindowFrameMatchesPhysicalAspectWithoutBlackBars() {
         let screen16x10 = CGRect(x: 0, y: 0, width: 1512, height: 982)
         let visible16x10 = CGRect(x: 0, y: 36, width: 1512, height: 908)
 
-        // 16:9 physical desktop on 16:10 MacBook screen opens windowed at 88% width x 88% height.
+        // 16:9 physical desktop on 16:10 MacBook screen fits content to exact 16:9 (no top/bottom or side letterbox).
         let frame16x9 = RemoteWindowSizing.desktopInitialWindowFrame(
             remoteLogicalSize: CGSize(width: 1920, height: 1080),
             clientScreenFrame: screen16x10,
             clientVisibleFrame: visible16x10,
-            isVirtual: false
+            isVirtual: false,
+            titlebarHeight: 28
         )
         #expect(visible16x10.contains(frame16x9))
-        #expect(abs(frame16x9.width - 1330) <= 2)
-        #expect(abs(frame16x9.height - 864) <= 2)
+        let content16x9Aspect = frame16x9.width / (frame16x9.height - 28)
+        #expect(abs(content16x9Aspect - (1920.0 / 1080.0)) < 0.01)
 
-        // External 2048x1152 screen (visible 2048x1048) opens windowed at 1802x1014 (88% x 88%).
+        // 16:10 MBP 14 (1512x982) on external 16:9 2048x1152 screen shrinks width to match 16:10 content (no side black bars).
         let screenExternal = CGRect(x: 0, y: 0, width: 2048, height: 1152)
         let visibleExternal = CGRect(x: 0, y: 74, width: 2048, height: 1048)
         let frameExternal = RemoteWindowSizing.desktopInitialWindowFrame(
             remoteLogicalSize: CGSize(width: 1512, height: 982),
             clientScreenFrame: screenExternal,
             clientVisibleFrame: visibleExternal,
-            isVirtual: false
+            isVirtual: false,
+            titlebarHeight: 28
         )
         #expect(visibleExternal.contains(frameExternal))
-        #expect(abs(frameExternal.width - 1802) <= 2)
-        #expect(abs(frameExternal.height - 1014) <= 2)
+        let contentExternalAspect = frameExternal.width / (frameExternal.height - 28)
+        #expect(abs(contentExternalAspect - (1512.0 / 982.0)) < 0.01)
+        #expect(frameExternal.width < 1600)
 
-        // Virtual desktop on 27" 5K screen opens windowed at 88% x 88% (2252x1266).
+        // Virtual desktop on 27" 5K screen opens windowed at 88% x 88% (2252x1266) because the virtual display matches the window.
         let screen5K = CGRect(x: 0, y: 0, width: 2560, height: 1440)
         let visible5K = CGRect(x: 0, y: 40, width: 2560, height: 1366)
         let frameVirtual = RemoteWindowSizing.desktopInitialWindowFrame(
@@ -219,6 +222,62 @@ struct RemoteDesktopGeometryTests {
         #expect(visible5K.contains(frameVirtual))
         #expect(abs(frameVirtual.width - 2252) <= 2)
         #expect(abs(frameVirtual.height - 1266) <= 2)
+    }
+
+    @Test func expandedLogicalSizePreventsCroppingWhenAppRefusesToShrink() {
+        // Window fits inside visible virtual display -> no expansion needed.
+        #expect(RemoteVirtualDisplayLayout.expandedLogicalSizeIfWindowOverflowed(
+            visibleSize: CGSize(width: 1200, height: 800),
+            actualWindowSize: CGSize(width: 1200, height: 800)
+        ) == nil)
+
+        // Surge-style wide window refuses to shrink below 1450pt inside a 1040x700 display -> expand width to even 1450.
+        let expanded = RemoteVirtualDisplayLayout.expandedLogicalSizeIfWindowOverflowed(
+            visibleSize: CGSize(width: 1040, height: 700),
+            actualWindowSize: CGSize(width: 1449.2, height: 700)
+        )
+        #expect(expanded == CGSize(width: 1450, height: 700))
+
+        // Overflow clamped to maxLogicalWidth / maxLogicalHeight.
+        let clamped = RemoteVirtualDisplayLayout.expandedLogicalSizeIfWindowOverflowed(
+            visibleSize: CGSize(width: 1920, height: 1080),
+            actualWindowSize: CGSize(width: 5000, height: 3000)
+        )
+        #expect(clamped == CGSize(
+            width: RemoteVirtualDisplayLayout.maxLogicalWidth,
+            height: RemoteVirtualDisplayLayout.maxLogicalHeight
+        ))
+    }
+
+    @Test func dynamicDisplayModeMatcherPrefersMatchingAspectSizeAndHiDPI() {
+        let modes = [
+            RemoteDisplayModeCandidate(index: 0, logicalWidth: 640, logicalHeight: 480, pixelWidth: 640, pixelHeight: 480, refreshRate: 60),
+            RemoteDisplayModeCandidate(index: 1, logicalWidth: 1512, logicalHeight: 982, pixelWidth: 3024, pixelHeight: 1964, refreshRate: 120),
+            RemoteDisplayModeCandidate(index: 2, logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 1920, pixelHeight: 1080, refreshRate: 60),
+            RemoteDisplayModeCandidate(index: 3, logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, refreshRate: 60),
+            RemoteDisplayModeCandidate(index: 4, logicalWidth: 2560, logicalHeight: 1440, pixelWidth: 5120, pixelHeight: 2880, refreshRate: 60),
+        ]
+
+        let hiDPI1080 = RemoteDisplayModeMatcher.bestMode(
+            from: modes,
+            targetLogicalSize: CGSize(width: 1920, height: 1080),
+            preferHiDPI: true
+        )
+        #expect(hiDPI1080?.index == 3)
+
+        let loDPI1080 = RemoteDisplayModeMatcher.bestMode(
+            from: modes,
+            targetLogicalSize: CGSize(width: 1920, height: 1080),
+            preferHiDPI: false
+        )
+        #expect(loDPI1080?.index == 2)
+
+        let mbp16x10 = RemoteDisplayModeMatcher.bestMode(
+            from: modes,
+            targetLogicalSize: CGSize(width: 1512, height: 982),
+            preferHiDPI: true
+        )
+        #expect(mbp16x10?.index == 1)
     }
 
     @Test func applicationSizingMatchesOriginalSizeAndUpscalesTinyWindowsWithHiDPI() {

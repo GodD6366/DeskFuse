@@ -32,6 +32,15 @@ final class RemoteDesktopWindowModel: ObservableObject {
     @Published var scaleMode: RemoteScaleMode = .fit {
         didSet { onScaleModeChanged?(scaleMode) }
     }
+    @Published var dynamicResolutionEnabled: Bool {
+        didSet {
+            guard oldValue != dynamicResolutionEnabled else { return }
+            if !isVirtualDisplay {
+                UserDefaults.standard.set(dynamicResolutionEnabled, forKey: Self.dynamicResolutionDefaultsKey)
+            }
+            onDynamicResolutionChanged?(dynamicResolutionEnabled)
+        }
+    }
     @Published var quality: RemoteQualityPreset = .ultra
     @Published var stats = RemoteStreamStats()
     @Published var rttMilliseconds: UInt64?
@@ -45,7 +54,9 @@ final class RemoteDesktopWindowModel: ObservableObject {
 
     var onControlEnabledChanged: ((Bool) -> Void)?
     var onScaleModeChanged: ((RemoteScaleMode) -> Void)?
+    var onDynamicResolutionChanged: ((Bool) -> Void)?
     var onToolbarHoverChanged: ((Bool) -> Void)?
+    private static let dynamicResolutionDefaultsKey = "df.native.remoteDesktop.dynamicResolution"
 
     init(peerName: String, display: RemoteDisplayInfo, allDisplays: [RemoteDisplayInfo], isVirtual: Bool = false) {
         self.peerName = peerName
@@ -53,6 +64,13 @@ final class RemoteDesktopWindowModel: ObservableObject {
         self.activeDisplayID = display.displayID
         self.isVirtualDisplay = isVirtual || display.isVirtual
         self.availableDisplays = allDisplays.isEmpty ? [display] : allDisplays
+        if isVirtual || display.isVirtual {
+            self.dynamicResolutionEnabled = true
+        } else if UserDefaults.standard.object(forKey: Self.dynamicResolutionDefaultsKey) != nil {
+            self.dynamicResolutionEnabled = UserDefaults.standard.bool(forKey: Self.dynamicResolutionDefaultsKey)
+        } else {
+            self.dynamicResolutionEnabled = false
+        }
     }
 }
 
@@ -76,6 +94,10 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     private var rttTask: Task<Void, Never>?
     private let initialWindowFrame: NSRect
     private var hasPresentedInitialFrame = false
+    private var hasSyncedInitialSurface = false
+    private var isSyncingWindowFrame = false
+    private var userHasResized = false
+    private var pendingAspectSnap = true
     private var streamPaused = false
     private var closed = false
 
@@ -165,7 +187,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         setupContentHierarchy(in: window)
         // Re-apply initialFrame AFTER assigning contentViewController because AppKit
         // shrinks NSWindow to NSHostingController's fitting/min size on assignment.
-        window.setFrame(initialFrame, display: false)
+        applyWindowFrame(initialFrame, to: window, display: false)
         configureCallbacks()
         startStreaming()
         startRTTPolling()
@@ -189,7 +211,9 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     func present() {
         if !hasPresentedInitialFrame {
             hasPresentedInitialFrame = true
-            window?.setFrame(initialWindowFrame, display: false)
+            if let window {
+                applyWindowFrame(initialWindowFrame, to: window, display: false)
+            }
         }
         showWindow(nil)
         window?.deminiaturize(nil)
@@ -220,6 +244,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 guard let self else { return }
                 self.activeDisplayID = displayID
                 self.model.activeDisplayID = displayID
+                self.pendingAspectSnap = true
                 if let info = self.model.availableDisplays.first(where: { $0.displayID == displayID }) {
                     self.model.displayName = info.name
                     self.window?.title = "\(self.model.peerName) — \(info.name)"
@@ -268,6 +293,9 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         }
         model.onScaleModeChanged = { [weak self] mode in
             self?.canvasView.scaleMode = mode
+        }
+        model.onDynamicResolutionChanged = { [weak self] enabled in
+            self?.handleDynamicResolutionToggled(enabled)
         }
         model.onToolbarHoverChanged = { [weak self] hovered in
             self?.updateToolbarHover(nearTop: hovered)
@@ -369,6 +397,19 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                     self.model.availableDisplays = displays
                 }
                 self.window?.title = "\(self.model.peerName) — \(meta.title)"
+
+                let firstSurface = !self.hasSyncedInitialSurface
+                self.hasSyncedInitialSurface = true
+                if self.pendingAspectSnap || !self.userHasResized {
+                    self.pendingAspectSnap = false
+                    self.syncWindowAspectToRemoteSurface(
+                        logicalWidth: meta.logicalWidth,
+                        logicalHeight: meta.logicalHeight
+                    )
+                }
+                if firstSurface, !self.isVirtualSession, self.model.dynamicResolutionEnabled {
+                    self.scheduleDebouncedDynamicResolution(delayMilliseconds: 120)
+                }
             },
             onVideoFrame: { [weak self] frame in
                 guard let self else { return }
@@ -434,18 +475,73 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
-    private func scheduleDebouncedVirtualResize() {
-        guard !closed, isVirtualSession, model.isStreaming else { return }
+    private func applyWindowFrame(_ frame: NSRect, to window: NSWindow, display: Bool) {
+        isSyncingWindowFrame = true
+        defer { isSyncingWindowFrame = false }
+        window.setFrame(frame, display: display, animate: false)
+    }
+
+    /// Snaps the windowed remote desktop frame to match the remote display's aspect ratio
+    /// (accounting for the real native titlebar height) so no black pillarbox/letterbox bars remain.
+    private func syncWindowAspectToRemoteSurface(logicalWidth: Double, logicalHeight: Double) {
+        guard let window,
+              !window.styleMask.contains(.fullScreen),
+              logicalWidth.isFinite, logicalHeight.isFinite,
+              logicalWidth >= 60, logicalHeight >= 48 else { return }
+
+        let screen = window.screen ?? NSScreen.main
+        let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = screen?.visibleFrame ?? NSRect(x: 60, y: 60, width: 1440, height: 860)
+        let titlebarH = max(0, window.frame.height - window.contentLayoutRect.height)
+        let targetFrame = RemoteWindowSizing.desktopInitialWindowFrame(
+            remoteLogicalSize: CGSize(width: logicalWidth, height: logicalHeight),
+            clientScreenFrame: screenFrame,
+            clientVisibleFrame: visible,
+            isVirtual: isVirtualSession,
+            titlebarHeight: titlebarH
+        )
+        if abs(window.frame.width - targetFrame.width) <= 2 && abs(window.frame.height - targetFrame.height) <= 2 {
+            return
+        }
+        applyWindowFrame(targetFrame, to: window, display: true)
+    }
+
+    private func handleDynamicResolutionToggled(_ enabled: Bool) {
+        guard !closed else { return }
+        resizeDebounceTask?.cancel()
+        resizeDebounceTask = nil
+        if enabled {
+            pendingAspectSnap = true
+            scheduleDebouncedDynamicResolution(delayMilliseconds: 60)
+        } else if !isVirtualSession {
+            pendingAspectSnap = true
+            computerSession?.resizeVirtualDisplay(
+                sessionID: sessionID,
+                width: 0,
+                height: 0,
+                scaleFactor: 0
+            )
+        }
+    }
+
+    private func scheduleDebouncedDynamicResolution(delayMilliseconds: Int = 240) {
+        guard !closed, model.dynamicResolutionEnabled, (isVirtualSession || hasSyncedInitialSurface) else { return }
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
-            guard let self, !self.closed, self.isVirtualSession, let window = self.window else { return }
-            let size = window.contentLayoutRect.size
+            do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return }
+            guard let self, !self.closed, self.model.dynamicResolutionEnabled, let window = self.window else { return }
+            let targetSize: CGSize
+            if window.styleMask.contains(.fullScreen), let screen = window.screen {
+                targetSize = screen.frame.size
+            } else {
+                targetSize = window.contentLayoutRect.size
+            }
+            guard targetSize.width >= 320, targetSize.height >= 240 else { return }
             let scale = Double(window.backingScaleFactor)
             self.computerSession?.resizeVirtualDisplay(
                 sessionID: self.sessionID,
-                width: Int(size.width.rounded()),
-                height: Int(size.height.rounded()),
+                width: Int(targetSize.width.rounded()),
+                height: Int(targetSize.height.rounded()),
                 scaleFactor: scale
             )
         }
@@ -462,22 +558,25 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     // MARK: - NSWindowDelegate
 
     func windowWillStartLiveResize(_ notification: Notification) {
+        userHasResized = true
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
-        scheduleDebouncedVirtualResize()
+        guard !isSyncingWindowFrame else { return }
+        scheduleDebouncedDynamicResolution()
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
-        scheduleDebouncedVirtualResize()
+        guard !isSyncingWindowFrame else { return }
+        scheduleDebouncedDynamicResolution()
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         model.isFullScreen = true
         window?.makeFirstResponder(canvasView)
-        scheduleDebouncedVirtualResize()
+        scheduleDebouncedDynamicResolution()
         if !model.toolbarPinned {
             scheduleToolbarCollapse(delayMilliseconds: 1500)
         }
@@ -486,7 +585,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     func windowDidExitFullScreen(_ notification: Notification) {
         model.isFullScreen = false
         window?.makeFirstResponder(canvasView)
-        scheduleDebouncedVirtualResize()
+        scheduleDebouncedDynamicResolution()
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
@@ -710,6 +809,19 @@ private struct RemoteDesktopOverlayView: View {
             }
             .buttonStyle(.plain)
 
+            // Dynamic resolution toggle (matches macOS Screen Sharing dynamic resolution)
+            Button {
+                model.dynamicResolutionEnabled.toggle()
+            } label: {
+                toolbarChipLabel(
+                    icon: "rectangle.and.arrow.up.right.and.arrow.down.left",
+                    text: "动态分辨率",
+                    accentHighlighted: model.dynamicResolutionEnabled
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(model.dynamicResolutionEnabled ? "关闭动态分辨率" : "开启按当前窗口与屏幕动态匹配分辨率")
+
             // Quality & codec menu
             Menu {
                 ForEach(RemoteQualityPreset.allCases) { preset in
@@ -828,6 +940,7 @@ private struct RemoteDesktopOverlayView: View {
             statRow("实时帧率", model.stats.fps > 0 ? "\(model.stats.fps) FPS" : "—")
             statRow("实时码率", model.stats.bitrateMbps > 0 ? String(format: "%.1f Mbps", model.stats.bitrateMbps) : "—")
             statRow("画面分辨率", model.stats.pixelWidth > 0 ? "\(model.stats.pixelWidth) × \(model.stats.pixelHeight)" : "—")
+            statRow("动态分辨率", model.dynamicResolutionEnabled ? "已开启（随窗口/屏幕匹配）" : "已关闭")
             statRow("链路往返延迟", model.rttMilliseconds.map { "\($0) ms" } ?? "—")
             Divider()
             Text("快捷键：⌃⌥⌘F 切换全屏 · ⌃⌥Esc 释放焦点 · 1:1 模式下 ⌥+滚轮平移")
@@ -857,7 +970,12 @@ private struct RemoteDesktopOverlayView: View {
             .frame(width: 1, height: 14)
     }
 
-    private func toolbarChipLabel(icon: String, text: String, highlighted: Bool = false) -> some View {
+    private func toolbarChipLabel(
+        icon: String,
+        text: String,
+        highlighted: Bool = false,
+        accentHighlighted: Bool = false
+    ) -> some View {
         HStack(spacing: DFSpace.xs) {
             Image(systemName: icon)
                 .font(DFType.caption.weight(.medium))
@@ -869,7 +987,9 @@ private struct RemoteDesktopOverlayView: View {
         .padding(.horizontal, DFSpace.s)
         .frame(height: 28)
         .background(
-            highlighted ? DFPalette.warning.opacity(0.36) : Color.white.opacity(0.08),
+            accentHighlighted
+                ? DFPalette.systemAccent.opacity(0.42)
+                : (highlighted ? DFPalette.warning.opacity(0.36) : Color.white.opacity(0.08)),
             in: Capsule()
         )
         .contentShape(Capsule())
