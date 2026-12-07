@@ -11,12 +11,15 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.UI;
 
 namespace DeskFuse.Windows;
 
 public sealed class ClipboardPage : UserControl, IRefreshablePage
 {
     private readonly IAppShell _shell;
+    private static Brush? _selectedCardBrush;
+    private static bool _selectedCardBrushForDark;
 
     // Filter & presentation state
     private string? _kindFilter;       // null = all, or "text" / "image" / "rich" / "link"
@@ -1145,6 +1148,36 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         }
     }
 
+    /// <summary>
+    /// Selection wash composited over the card surface, matching macOS
+    /// `glassSelectedBlockFill` + `glassSelectionWash` layering.
+    /// </summary>
+    private static Brush SelectedCardBackgroundBrush()
+    {
+        if (_selectedCardBrush is not null && _selectedCardBrushForDark == DFTheme.IsDark)
+            return _selectedCardBrush;
+
+        var wash = DFTheme.Brush("DFSelectionWashBrush");
+        var surface = DFTheme.Brush("DFCardBackgroundBrush");
+        _selectedCardBrushForDark = DFTheme.IsDark;
+        if (wash is SolidColorBrush washSolid && surface is SolidColorBrush surfaceSolid)
+        {
+            var alpha = washSolid.Color.A / 255.0;
+            byte Blend(byte top, byte bottom) => (byte)Math.Round(top * alpha + bottom * (1 - alpha));
+            var blended = Color.FromArgb(
+                255,
+                Blend(washSolid.Color.R, surfaceSolid.Color.R),
+                Blend(washSolid.Color.G, surfaceSolid.Color.G),
+                Blend(washSolid.Color.B, surfaceSolid.Color.B));
+            _selectedCardBrush = new SolidColorBrush(blended);
+        }
+        else
+        {
+            _selectedCardBrush = surface;
+        }
+        return _selectedCardBrush;
+    }
+
     private Border BuildSelectionBadge(bool isChecked)
     {
         return new Border
@@ -1168,22 +1201,14 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         {
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(13, 11, 13, 10),
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
+            // macOS paints the selection wash across the whole glass block; a padded
+            // overlay would leave an inset rectangle inside the card.
+            Background = selected ? SelectedCardBackgroundBrush() : DFTheme.Brush("DFCardBackgroundBrush"),
             BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(selected ? 1.6 : 1),
         };
 
         var outer = new Grid();
-        if (selected)
-        {
-            outer.Children.Add(new Border
-            {
-                Background = DFTheme.Brush("DFSelectionWashBrush"),
-                CornerRadius = new CornerRadius(10),
-                Margin = new Thickness(-13, -11, -13, -10),
-                IsHitTestVisible = false,
-            });
-        }
 
         var stack = new StackPanel { Spacing = 8 };
 
@@ -1280,7 +1305,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         {
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(12, 9, 12, 9),
-            Background = selected ? DFTheme.Brush("DFSelectionWashBrush") : DFTheme.Brush("DFCardBackgroundBrush"),
+            Background = selected ? SelectedCardBackgroundBrush() : DFTheme.Brush("DFCardBackgroundBrush"),
             BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(selected ? 1.5 : 1),
         };
