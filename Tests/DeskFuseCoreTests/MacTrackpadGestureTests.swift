@@ -5,12 +5,25 @@ import Testing
 @Suite("Trackpad system gestures replayed on the peer")
 struct MacTrackpadGestureTests {
     private func swipe(_ motion: MacTrackpadGestureTracker.Motion, from start: CGPoint, to end: CGPoint) -> MacTrackpadGesture? {
+        gesture(motion, from: [start], to: [end])
+    }
+
+    private func gesture(_ motion: MacTrackpadGestureTracker.Motion, from start: [CGPoint], to end: [CGPoint]) -> MacTrackpadGesture? {
         var tracker = MacTrackpadGestureTracker()
         _ = tracker.dockSwipe(phase: .began, motion: motion)
-        tracker.touches(centroid: start)
+        tracker.touches(start)
         _ = tracker.dockSwipe(phase: .changed, motion: motion)
-        tracker.touches(centroid: end)
+        tracker.touches(end)
         return tracker.dockSwipe(phase: .ended, motion: motion)
+    }
+
+    @Test func thumbGesturesAndEdgeSwipe() {
+        let tight: [CGPoint] = [.init(x: 0.45, y: 0.5), .init(x: 0.55, y: 0.5), .init(x: 0.5, y: 0.45), .init(x: 0.5, y: 0.55)]
+        let wide: [CGPoint] = [.init(x: 0.25, y: 0.5), .init(x: 0.75, y: 0.5), .init(x: 0.5, y: 0.25), .init(x: 0.5, y: 0.75)]
+        #expect(gesture(.scale, from: tight, to: wide) == .showDesktop)
+        #expect(gesture(.scale, from: wide, to: tight) == .launcher)
+        #expect(gesture(.scale, from: tight, to: tight) == nil)
+        #expect(gesture(.fromRightEdge, from: [], to: []) == .notificationCenter)
     }
 
     @Test func fingerTravelPicksTheGesture() {
@@ -24,7 +37,7 @@ struct MacTrackpadGestureTests {
     @Test func cancelledOrTouchlessSwipeDoesNothing() {
         var tracker = MacTrackpadGestureTracker()
         _ = tracker.dockSwipe(phase: .began, motion: .horizontal)
-        tracker.touches(centroid: .init(x: 0.8, y: 0.5))
+        tracker.touches([.init(x: 0.8, y: 0.5)])
         _ = tracker.dockSwipe(phase: .cancelled, motion: .horizontal)
         let afterCancel = tracker.dockSwipe(phase: .ended, motion: .horizontal)
         _ = tracker.dockSwipe(phase: .began, motion: .horizontal)
@@ -55,10 +68,11 @@ struct MacTrackpadGestureTests {
         #expect(buffer.drain().events == expected)
     }
 
-    @Test func gestureWithoutPeerEquivalentIsStillSwallowed() {
+    @Test(arguments: [(MacTrackpadGesture.appExpose, false), (.lookUp, false), (.launcher, true), (.notificationCenter, true)])
+    func gestureWithoutPeerEquivalentIsStillSwallowed(gesture: MacTrackpadGesture, macPeer: Bool) {
         let buffer = MacCaptureBuffer(deadline: 1_000) { }
-        var reducer = MacCaptureReducer(forwardsAux: false)
-        let consumed = reducer.append(.gesture(.appExpose), synthetic: false, to: buffer, now: 1)
+        var reducer = MacCaptureReducer(forwardsAux: macPeer)
+        let consumed = reducer.append(.gesture(gesture), synthetic: false, to: buffer, now: 1)
         #expect(consumed)
         #expect(buffer.drain().events.isEmpty)
     }
