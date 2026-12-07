@@ -17,6 +17,7 @@
 #include <fstream>
 #include <random>
 
+#include "app/trackpad_actions.hpp"
 #include "common/json.hpp"
 
 namespace dfw {
@@ -34,7 +35,7 @@ constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInp
                                             transferCapabilities | capRemoteView |
                                             capScreenLayoutSync | capWallpaperPull |
                                             capInputEnvironment | capNetworkMembership |
-                                            capClipboardCollections;
+                                            capClipboardCollections | capInputTrackpad;
 
 std::string sanitizeWallpaperId(const std::string& id) {
     std::string out;
@@ -3288,7 +3289,12 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
                 default:
                     break;
             }
-            batch.events.push_back(semantic);
+            if (packet.semantic.kind == SemanticKind::trackpad) {
+                for (const auto& event : trackpadInjections(packet.semantic.trackpad, held_, trackpadZoom_))
+                    batch.events.push_back(event);
+            } else {
+                batch.events.push_back(semantic);
+            }
             if (packet.semantic.kind == SemanticKind::press)
                 held_.insert(packet.semantic.control);
             else if (packet.semantic.kind == SemanticKind::release)

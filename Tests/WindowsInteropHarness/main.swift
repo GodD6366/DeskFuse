@@ -132,7 +132,7 @@ private final class Harness {
 
     func openMain(peer: TrustedPeer) async {
         do {
-            var caps: ControlCapabilities = [.heartbeat, .clipboard, .input]
+            var caps: ControlCapabilities = [.heartbeat, .clipboard, .input, .inputTrackpad]
             if syncCollections { caps.insert(.clipboardCollections) }
             let options = ControlSessionOptions(
                 capabilities: caps,
@@ -348,6 +348,12 @@ private final class Harness {
                     try? await Task.sleep(for: .milliseconds(150))
                     self.sendSemantic(usage: 4, down: false)
                     try? await Task.sleep(for: .milliseconds(150))
+                    if self.main?.inputTrackpadAvailable == true {
+                        self.sendSemantic(.trackpad(.swipe(.up)))
+                        try? await Task.sleep(for: .milliseconds(150))
+                    } else {
+                        hlog("INPUT trackpad not negotiated")
+                    }
                     self.sendLeave()
                 }
             }
@@ -486,16 +492,19 @@ private final class Harness {
     }
 
     func sendSemantic(usage: UInt16, down: Bool) {
+        sendSemantic(down ? .press(.key(page: 7, usage: usage)) : .release(.key(page: 7, usage: usage)))
+    }
+
+    func sendSemantic(_ event: SemanticInput) {
         guard let main, let lease = inputLease(), let display = targets.first else { hlog("INPUT semantic no lease"); return }
         sequence += 1
         do {
             let anchor = InputAnchor(x: display.bounds.x + display.bounds.width / 2, y: display.bounds.y + display.bounds.height / 2)
             let final = MotionSample(epoch: epoch, sequence: 0, totals: .zero)
-            let event: SemanticInput = down ? .press(.key(page: 7, usage: usage)) : .release(.key(page: 7, usage: usage))
             let packet = InputWirePacket(lease: lease, payload: .reliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: sequence))
             epoch += 1
             try main.sendInput(packet)
-            hlog("INPUT sent \(down ? "press" : "release") usage=\(usage) sequence=\(sequence)")
+            hlog("INPUT sent \(event) sequence=\(sequence)")
         } catch {
             hlog("INPUT semantic failed \(error)")
         }

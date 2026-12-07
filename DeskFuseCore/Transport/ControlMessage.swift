@@ -50,6 +50,8 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let networkMembership = Self(rawValue: 8_388_608)
     /// Replicates favorited entries, custom lists, memberships, and their payloads across reconnects.
     public static let clipboardCollections = Self(rawValue: 16_777_216)
+    /// Semantic trackpad gestures and scroll phases; the receiver performs them natively.
+    public static let inputTrackpad = Self(rawValue: 33_554_432)
 }
 
 public struct ControlBinding: Equatable, Sendable {

@@ -70,6 +70,7 @@ public final class NativeControlPeer {
     public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public var inputAppleFnAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputAppleFn]) == true }
     public var inputMacAuxAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputMacAux]) == true }
+    public var inputTrackpadAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputTrackpad]) == true }
     public var screenLayoutSyncAvailable: Bool { isActive && session?.negotiated.contains([.input, .screenLayoutSync]) == true }
     public var wallpaperPullAvailable: Bool { isActive && session?.negotiated.contains([.input, .screenLayoutSync, .wallpaperPull]) == true }
     public var inputEnvironmentAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputEnvironment]) == true }

@@ -216,6 +216,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var inputAvailable: Bool { mainActive && inputTarget != nil }
     var inputAppleFnAvailable: Bool { main?.inputAppleFnAvailable == true }
     var inputMacAuxAvailable: Bool { main?.inputMacAuxAvailable == true }
+    var inputTrackpadAvailable: Bool { main?.inputTrackpadAvailable == true }
     var inputCanDeliverMouseIntent: Bool {
         mainActive && inputTarget != nil && inputSource?.canCapture == true
     }
@@ -496,7 +497,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             DFLog.info("peer", "\(logTag) dialing via \(routeInterface ?? "system-route") attempt=\(reconnectAttempts) direct=\(dialEndpoint.map { "\($0)" } ?? "none")")
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
+            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
             if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles]) }
             if exchange != nil { capabilities.insert(.clipboardCollections) }
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }

@@ -129,7 +129,9 @@ Phase 0B 固定下列 payload 的精确偏移及错误码，不沿用旧的裸 K
 | Leave | 当前 epoch 最终累计值、motion_seq、位置；关闭输入 gate |
 | ResetInputState | 原因；释放并撤销 lease，不等待丢失的旧事件 |
 
-语义事件：USB HID Usage ID KeyEvent（down/up/repeat）、MouseButtonEvent、DiscreteScrollEvent、MouseIntentEvent。离散滚轮可靠传输；鼠标意图事件统一为 `profile_id, profile_version:u64, control_id, phase, gesture_delta`，**不是已解析 intent_code**。受控端持有并 Ack 对应配置后按前台应用解析为 ActionIntent；缺版本请求同步并拒绝该事件，不猜测执行。down/up 使用同一次动作绑定，应用切换不得导致释放另一组键。
+语义事件：USB HID Usage ID KeyEvent（down/up/repeat）、MouseButtonEvent、DiscreteScrollEvent、MouseIntentEvent、TrackpadEvent。离散滚轮可靠传输；鼠标意图事件统一为 `profile_id, profile_version:u64, control_id, phase, gesture_delta`，**不是已解析 intent_code**。受控端持有并 Ack 对应配置后按前台应用解析为 ActionIntent；缺版本请求同步并拒绝该事件，不猜测执行。down/up 使用同一次动作绑定，应用切换不得导致释放另一组键。
+
+TrackpadEvent（语义 tag 6，需双方协商 `inputTrackpad` 能力，未协商时源端不发送、本机也不执行）：`[kind:u8][argument:u8][value:f64]`，描述触控板动作本身而非快捷键，由受控端按本机系统决定如何执行。kind：1 多指滑动（argument 为手指位移方向 left=1/right=2/up=3/down=4）、2 拇指加三指张开、3 拇指加三指捏合、4 自右边缘滑入、5 三指轻点、6 双指轻点两下、7 双指捏合（argument 为阶段 began=1/changed=2/ended=3，value 为放大率变化，有限且 |value|≤10）、8 滚动阶段（argument：began=1/ended=2/momentumBegan=3/momentumEnded=4，用于包住同一次连续滚动的位移，使受控端重建带阶段的滚动）。除 kind 7 外 value 必须为 0；无参数的 kind 其 argument 必须为 0，否则拒绝。
 
 ## 4. 音频
 

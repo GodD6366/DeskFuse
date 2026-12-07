@@ -367,6 +367,23 @@ bool MotionSample::valid(bool allowZero) const {
            finiteInRange(scrollX, 1e9) && finiteInRange(scrollY, 1e9);
 }
 
+bool TrackpadEvent::valid() const {
+    switch (kind) {
+        case TrackpadKind::swipe:
+        case TrackpadKind::scrollPhase:
+            return argument >= 1 && argument <= 4 && value == 0;
+        case TrackpadKind::spread:
+        case TrackpadKind::pinch:
+        case TrackpadKind::swipeFromRightEdge:
+        case TrackpadKind::threeFingerTap:
+        case TrackpadKind::smartMagnify:
+            return argument == 0 && value == 0;
+        case TrackpadKind::magnify:
+            return argument >= 1 && argument <= 3 && finiteInRange(value, 10);
+    }
+    return false;
+}
+
 namespace {
 void appendSample(Bytes& out, const MotionSample& sample, bool allowZero) {
     if (!sample.valid(allowZero)) throw WireError("invalid motion sample");
@@ -450,15 +467,26 @@ void appendSemantic(Bytes& out, const SemanticInput& semantic) {
             return;
         case SemanticKind::mouseIntent:
             throw WireError("mouse intent is not negotiated by this client");
+        case SemanticKind::trackpad:
+            if (!semantic.trackpad.valid()) throw WireError("invalid trackpad event");
+            out.push_back(static_cast<std::uint8_t>(semantic.trackpad.kind));
+            out.push_back(semantic.trackpad.argument);
+            storeDouble(out, semantic.trackpad.value);
+            return;
     }
 }
 
 SemanticInput readSemantic(Reader& reader) {
     SemanticInput semantic;
     const auto tag = reader.byte();
-    if (tag < 1 || tag > 4) throw WireError("unsupported semantic input");
+    if ((tag < 1 || tag > 4) && tag != 6) throw WireError("unsupported semantic input");
     semantic.kind = static_cast<SemanticKind>(tag);
-    if (tag <= 3) {
+    if (tag == 6) {
+        semantic.trackpad.kind = static_cast<TrackpadKind>(reader.byte());
+        semantic.trackpad.argument = reader.byte();
+        semantic.trackpad.value = reader.f64();
+        if (!semantic.trackpad.valid()) throw WireError("invalid trackpad event");
+    } else if (tag <= 3) {
         semantic.control = readControl(reader);
         if (tag == 3 && semantic.control == InputControl::key(0xFF, 3))
             throw WireError("cannot repeat Apple Fn");

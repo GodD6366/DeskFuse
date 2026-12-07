@@ -614,6 +614,7 @@ class Engine {
     double appliedScrollY_ = 0;
     bool motionGate_ = false;
     std::set<InputControl> held_;
+    double trackpadZoom_ = 0;  // pinch not yet worth a Ctrl+wheel notch
     std::map<std::uint64_t, std::pair<MotionSample, std::uint64_t>> futureMotion_;
 
     // Windows controller state (Windows -> Mac).

@@ -100,6 +100,10 @@ public final class MacInputEventBuilder {
     private var discretePointRemainderY = 0.0
     private var discreteFixedRemainderX = 0.0
     private var discreteFixedRemainderY = 0.0
+    /// Where the forwarded trackpad scroll is, so posted deltas carry the
+    /// phases apps use for rubber-banding and back/forward swipes.
+    private enum ScrollGesture { case idle, pending, active, momentumPending, momentum }
+    private var scrollGesture = ScrollGesture.idle
     public init(bounds: CGRect, initialLocation: CGPoint) throws {
         guard bounds.width >= 1, bounds.height >= 1, bounds.origin.x.isFinite, bounds.origin.y.isFinite,
               bounds.maxX.isFinite, bounds.maxY.isFinite, initialLocation.x.isFinite, initialLocation.y.isFinite else { throw MacInputError.invalidCoordinates }
@@ -134,6 +138,7 @@ public final class MacInputEventBuilder {
         var discretePointY = discretePointRemainderY
         var discreteFixedX = discreteFixedRemainderX
         var discreteFixedY = discreteFixedRemainderY
+        var scrollGesture = scrollGesture
         var events: [MacPreparedEvent] = []
         func append(_ event: CGEvent?, mutation: SemanticInput? = nil,
                     capsLockState: Bool? = nil, extraFlags: CGEventFlags = []) throws {
@@ -183,6 +188,13 @@ public final class MacInputEventBuilder {
                     event?.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(pointX))
                     event?.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: preciseY)
                     event?.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: preciseX)
+                    switch scrollGesture {
+                    case .idle: break
+                    case .pending: event?.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1); scrollGesture = .active
+                    case .active: event?.setIntegerValueField(.scrollWheelEventScrollPhase, value: 2)
+                    case .momentumPending: event?.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 1); scrollGesture = .momentum
+                    case .momentum: event?.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 2)
+                    }
                 } else {
                     let lineX = (chunkX + discreteLineX).rounded(.towardZero)
                     let lineY = (chunkY + discreteLineY).rounded(.towardZero)
@@ -232,6 +244,51 @@ public final class MacInputEventBuilder {
             }
             return clickStates[button]?.count ?? 1
         }
+        /// Presses keyboard-page usages in order and releases them in reverse,
+        /// skipping keys the controller is already holding.
+        func chord(_ usages: [UInt16]) throws {
+            let keys = usages.map { InputControl.key(page: 7, usage: $0) }.filter { !controls.contains($0) }
+            var down: Set<InputControl> = []
+            func key(_ control: InputControl, pressed: Bool) throws {
+                guard case let .key(_, usage) = control else { return }
+                if pressed { down.insert(control) } else { down.remove(control) }
+                let event = CGEvent(keyboardEventSource: source, virtualKey: try MacHIDKeyMap.virtualKey(page: 7, usage: usage), keyDown: pressed)
+                if control.isModifier { event?.type = .flagsChanged }
+                let arrow: CGEventFlags = (79...82).contains(usage) ? [.maskNumericPad, .maskSecondaryFn] : []
+                try append(event, extraFlags: Self.modifierFlags(down).union(arrow))
+            }
+            for control in keys { try key(control, pressed: true) }
+            for control in keys.reversed() { try key(control, pressed: false) }
+        }
+        func perform(_ gesture: TrackpadEvent) throws {
+            if MacDockAction.notification(for: gesture) != nil {
+                // Posted as a CoreDock notification; the placeholder only carries it.
+                try append(CGEvent(source: source), mutation: .trackpad(gesture)); return
+            }
+            switch gesture {
+            case let .scrollPhase(phase):
+                switch phase {
+                case .began: scrollGesture = .pending
+                case .momentumBegan: scrollGesture = .momentumPending
+                case .ended, .momentumEnded:
+                    scrollGesture = .idle
+                    let close = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0)
+                    close?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                    if phase == .ended { close?.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4) }
+                    else { close?.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 3) }
+                    try append(close)
+                }
+            // Fingers moving left reveal the space on the right.
+            case .swipe(.left): try chord([224, 79])
+            case .swipe(.right): try chord([224, 80])
+            case .threeFingerTap: try chord([224, 227, 7])  // Look Up: Control-Command-D
+            case .smartMagnify: try append(MacGestureEvent.make(source: source, hidType: MacGestureEvent.zoomToggle))
+            case let .magnify(phase, delta):
+                try append(MacGestureEvent.make(source: source, hidType: MacGestureEvent.zoom, phase: phase, value: delta))
+            // macOS has no API or default shortcut that opens Notification Center.
+            case .swipeFromRightEdge, .swipe, .spread, .pinch: break
+            }
+        }
         for injection in injections {
             switch injection {
             case let .anchor(anchor):
@@ -243,6 +300,7 @@ public final class MacInputEventBuilder {
                 if totals.scrollX != 0 || totals.scrollY != 0 { try scroll(totals.scrollX, totals.scrollY, continuous: true) }
             case let .semantic(semantic):
                 if case let .discreteScroll(x, y) = semantic { try scroll(x, y, continuous: false); continue }
+                if case let .trackpad(gesture) = semantic { try perform(gesture); continue }
                 let control: InputControl
                 let down: Bool
                 let repeating: Bool
@@ -252,6 +310,7 @@ public final class MacInputEventBuilder {
                 case let .keyRepeat(value): control = value; down = true; repeating = true
                 case .discreteScroll: continue
                 case .mouseIntent: throw MouseProfileError.invalidEvent // Must be expanded by MouseIntentBatchSink.
+                case .trackpad: continue
                 }
                 if control == MacHIDKeyMap.capsLockControl {
                     // Caps Lock is a latching toggle. Forward one flagsChanged
@@ -310,6 +369,7 @@ public final class MacInputEventBuilder {
         discretePointRemainderY = discretePointY
         discreteFixedRemainderX = discreteFixedX
         discreteFixedRemainderY = discreteFixedY
+        self.scrollGesture = scrollGesture
         return events
     }
     /// A locally executed button action must click where the system cursor is
@@ -425,6 +485,10 @@ public final class MacCGEventSink: InputBatchSink {
     }
     public func fenceMotion() { builder.fenceMotion() }
     private func post(_ prepared: MacPreparedEvent) throws {
+        if case let .trackpad(gesture)? = prepared.mutation, let name = MacDockAction.notification(for: gesture) {
+            if case .hid = destination { try MacDockAction.post(name) }
+            return
+        }
         if case .hid = destination {
             if let latched = prepared.capsLockState, !MacCapsLockState.set(latched) { throw MacInputError.capsDeliveryFailed }
             let specialty = InputControl.key(page: InputControl.macAuxPage, usage: 4)

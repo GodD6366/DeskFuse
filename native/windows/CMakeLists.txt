@@ -20,6 +20,7 @@ set(DFW_CORE_SOURCES
     src/app/engine.cpp
     src/app/file_transfer.cpp
     src/app/screen_layout.cpp
+    src/app/trackpad_actions.cpp
 )
 
 add_library(dfw-core STATIC ${DFW_CORE_SOURCES})

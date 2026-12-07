@@ -233,7 +233,7 @@ public struct InputReceiver: Sendable {
             switch event {
             case let .press(control): if held.contains(control) { return .invalidState }
             case let .release(control), let .keyRepeat(control): if !held.contains(control) { return .invalidState }
-            case .discreteScroll: break
+            case .discreteScroll, .trackpad: break
             case let .mouseIntent(event):
                 var next = mouseIntents
                 do { try next.apply(event) } catch { return .invalidState }
@@ -276,7 +276,7 @@ public struct InputReceiver: Sendable {
         switch event {
         case let .press(control): held.insert(control)
         case let .release(control): held.remove(control)
-        case .keyRepeat, .discreteScroll: break
+        case .keyRepeat, .discreteScroll, .trackpad: break
         case let .mouseIntent(event): try? mouseIntents.apply(event) // Entire transition was validated before mutation.
         }
     }

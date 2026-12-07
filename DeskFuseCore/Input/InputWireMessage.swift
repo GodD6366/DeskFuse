@@ -371,6 +371,19 @@ private struct InputWriter {
         case let .mouseIntent(event):
             byte(5); uuid(event.profileID); u64(event.profileVersion); u16(event.controlID)
             byte(event.phase.rawValue); number(event.deltaX); number(event.deltaY)
+        case let .trackpad(event):
+            byte(6)
+            let (kind, argument, value): (UInt8, UInt8, Double) = switch event {
+            case let .swipe(direction): (1, direction.rawValue, 0)
+            case .spread: (2, 0, 0)
+            case .pinch: (3, 0, 0)
+            case .swipeFromRightEdge: (4, 0, 0)
+            case .threeFingerTap: (5, 0, 0)
+            case .smartMagnify: (6, 0, 0)
+            case let .magnify(phase, delta): (7, phase.rawValue, delta)
+            case let .scrollPhase(phase): (8, phase.rawValue, 0)
+            }
+            byte(kind); byte(argument); number(value)
         }
     }
 }
@@ -484,6 +497,22 @@ private struct InputReader {
             let id = try uuid(), version = try u64(), control = try u16()
             guard let phase = MouseIntentPhase(rawValue: try byte()) else { throw InputWireError.invalidPayload }
             value = .mouseIntent(try MouseIntentEvent(profileID: id, profileVersion: version, controlID: control, phase: phase, deltaX: number(), deltaY: number()))
+        case 6:
+            let kind = try byte(), argument = try byte(), amount = try number()
+            guard kind == 7 || (amount == 0 && (kind == 1 || kind == 8 || argument == 0)) else { throw InputWireError.invalidPayload }
+            let event: TrackpadEvent? = switch kind {
+            case 1: TrackpadEvent.Direction(rawValue: argument).map { .swipe($0) }
+            case 2: .spread
+            case 3: .pinch
+            case 4: .swipeFromRightEdge
+            case 5: .threeFingerTap
+            case 6: .smartMagnify
+            case 7: TrackpadEvent.Phase(rawValue: argument).map { .magnify($0, amount) }
+            case 8: TrackpadEvent.ScrollPhase(rawValue: argument).map { .scrollPhase($0) }
+            default: nil
+            }
+            guard let event else { throw InputWireError.invalidPayload }
+            value = .trackpad(event)
         default: throw InputWireError.malformed
         }
         guard value.isValid else { throw InputWireError.invalidPayload }; return value

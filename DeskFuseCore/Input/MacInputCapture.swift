@@ -143,7 +143,7 @@ public struct MacCaptureReducer {
         case capsLock(down: Bool, on: Bool)
         case button(UInt8, down: Bool)
         case motion(MotionTotals)
-        case gesture(MacTrackpadGesture)
+        case trackpad(TrackpadEvent)
     }
     private static let reverseKeys: [CGKeyCode: UInt16] = {
         var result: [CGKeyCode: UInt16] = [:]
@@ -177,9 +177,11 @@ public struct MacCaptureReducer {
     private var capsLatch = MacCapsLockState.currentLatch
     private let forwardsFn: Bool
     private let forwardsAux: Bool
-    public init(forwardsFn: Bool = true, forwardsAux: Bool = false) {
+    private let forwardsTrackpad: Bool
+    public init(forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false) {
         self.forwardsFn = forwardsFn
         self.forwardsAux = forwardsAux
+        self.forwardsTrackpad = forwardsTrackpad
     }
     /// A tap disable can swallow the matching Caps up edge. Re-arm the edge
     /// tracker so the next physical press is still forwarded.
@@ -280,14 +282,10 @@ public struct MacCaptureReducer {
             if let restoreLocalCaps { _ = restoreLocalCaps(previous) }
             if let currentLocalCaps, let live = currentLocalCaps() { capsLatch = live }
             return pressed && released
-        case let .gesture(gesture):
-            // Only macOS peers negotiate .inputMacAux. The gesture stays swallowed
-            // locally even when the peer OS has no equivalent.
-            guard let chord = gesture.chord(macPeer: forwardsAux) else { return true }
-            let keys = chord.map { InputControl.key(page: 7, usage: $0) }.filter { !held.contains($0) }
-            for key in keys { guard buffer.append(.semantic(.press(key)), now: now) else { return false } }
-            for key in keys.reversed() { guard buffer.append(.semantic(.release(key)), now: now) else { return false } }
-            return true
+        case let .trackpad(event):
+            // A peer without the capability still never sees the gesture locally.
+            guard forwardsTrackpad else { return true }
+            action = .semantic(.trackpad(event))
         case let .button(index, down):
             let control = InputControl.button(index)
             guard control.isValid, down ? held.insert(control).inserted : held.remove(control) != nil else { buffer.stop(.unsupported); return false }
@@ -307,6 +305,17 @@ public struct MacCaptureReducer {
         case 54, 55: return flags.contains(.maskCommand)
         case MacHIDKeyMap.fnVirtualKey: return flags.contains(.maskSecondaryFn)
         default: return false
+        }
+    }
+
+    /// kCGScrollPhase began=1 ended=4 cancelled=8; momentum begin=1 end=3.
+    static func scrollPhases(of event: CGEvent) -> (opening: TrackpadEvent.ScrollPhase?, closing: TrackpadEvent.ScrollPhase?) {
+        switch (event.getIntegerValueField(.scrollWheelEventScrollPhase), event.getIntegerValueField(.scrollWheelEventMomentumPhase)) {
+        case (1, _): (.began, nil)
+        case (4, _), (8, _): (nil, .ended)
+        case (_, 1): (.momentumBegan, nil)
+        case (_, 3): (nil, .momentumEnded)
+        default: (nil, nil)
         }
     }
 
@@ -375,9 +384,9 @@ private final class MacTapContext {
     private var restoreLocalCaps: ((Bool) -> Bool)?
     private var currentLocalCaps: (() -> Bool?)?
     private var tap: CFMachPort?
-    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool) {
+    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool, forwardsTrackpad: Bool) {
         self.buffer = buffer
-        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux)
+        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
     }
     func attach(tap: CFMachPort, gestureTap: CFMachPort?) {
         self.tap = tap
@@ -444,10 +453,22 @@ private final class MacTapContext {
             input = .button(button, down: type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown)
         case .scrollWheel:
             guard !synthetic, buffer.check(now: Self.now) else { return Unmanaged.passUnretained(event) }
+            // Phase markers bracket the deltas so the receiver can rebuild a
+            // phased trackpad scroll (rubber-banding, back/forward swipes).
+            let phases = MacCaptureReducer.scrollPhases(of: event)
+            if let opening = phases.opening {
+                _ = reducer.append(.trackpad(.scrollPhase(opening)), synthetic: false, to: buffer, now: Self.now)
+            }
+            defer {
+                if let closing = phases.closing {
+                    _ = reducer.append(.trackpad(.scrollPhase(closing)), synthetic: false, to: buffer, now: Self.now)
+                }
+            }
             guard let captured = MacCaptureReducer.scrollInput(from: event) else { return nil }
             switch captured {
             case let .motion(totals):
-                input = .motion(totals)
+                let consumed = reducer.append(.motion(totals), synthetic: false, to: buffer, now: Self.now)
+                return consumed ? nil : Unmanaged.passUnretained(event)
             case let .semantic(semantic):
                 guard semantic.isValid else { buffer.stop(.unsupported); return Unmanaged.passUnretained(event) }
                 return buffer.append(.semantic(semantic), now: Self.now) ? nil : Unmanaged.passUnretained(event)
@@ -461,11 +482,11 @@ private final class MacTapContext {
         return consumed ? nil : Unmanaged.passUnretained(event)
     }
     /// Swallows every trackpad gesture while controlling, so neither the Dock
-    /// nor the app under the hidden cursor acts on it, and replays recognized
-    /// ones on the peer.
+    /// nor the app under the hidden cursor acts on it, and forwards recognized
+    /// ones to the peer.
     private func receiveGesture(dockControl: Bool, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         guard buffer.check(now: Self.now) else { return Unmanaged.passUnretained(event) }
-        var recognized: [MacTrackpadGesture] = []
+        var recognized: [TrackpadEvent] = []
         if dockControl {
             guard event.getIntegerValueField(MacGestureField.hidType) == MacGestureField.dockSwipe,
                   let phase = MacTrackpadGestureTracker.Phase(rawValue: event.getIntegerValueField(MacGestureField.phase))
@@ -474,16 +495,19 @@ private final class MacTapContext {
             if let gesture = gestures.dockSwipe(phase: phase, motion: motion) { recognized.append(gesture) }
         } else if let ns = NSEvent(cgEvent: event) {
             if ns.type == .magnify {
-                recognized = gestures.magnify(Double(ns.magnification), began: ns.phase.contains(.began),
-                                              ended: !ns.phase.isDisjoint(with: [.ended, .cancelled]))
+                let phase: TrackpadEvent.Phase = ns.phase.contains(.began) ? .began
+                    : ns.phase.isDisjoint(with: [.ended, .cancelled]) ? .changed : .ended
+                recognized = [.magnify(phase, min(max(Double(ns.magnification), -10), 10))]
             } else if ns.type == .quickLook {
-                recognized = [.lookUp]
+                recognized = [.threeFingerTap]
+            } else if ns.type == .smartMagnify {
+                recognized = [.smartMagnify]
             } else if ns.type == .gesture, gestures.isSwiping {
                 gestures.touches(ns.allTouches().map(\.normalizedPosition))
             }
         }
         for gesture in recognized {
-            _ = reducer.append(.gesture(gesture), synthetic: false, to: buffer, now: Self.now)
+            _ = reducer.append(.trackpad(gesture), synthetic: false, to: buffer, now: Self.now)
         }
         return nil
     }
@@ -511,15 +535,18 @@ public final class MacInputCapture: Sendable {
     public let buffer: MacCaptureBuffer
     private let forwardsFn: Bool
     private let forwardsAux: Bool
+    private let forwardsTrackpad: Bool
     private final class Lifetime: Sendable {
         struct State { var started = false; var finished = false; var returnPoint: CGPoint?; var restored = false }
         let state = Mutex(State())
     }
     private let lifetime = Lifetime()
-    public init(deadline: UInt64, forwardsFn: Bool = true, forwardsAux: Bool = false, onReady: @escaping @Sendable () -> Void) {
+    public init(deadline: UInt64, forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false,
+                onReady: @escaping @Sendable () -> Void) {
         buffer = MacCaptureBuffer(deadline: deadline, onReady: onReady)
         self.forwardsFn = forwardsFn
         self.forwardsAux = forwardsAux
+        self.forwardsTrackpad = forwardsTrackpad
     }
 
     /// Returns true when a physical mouse button or active modifier key is held,
@@ -558,7 +585,7 @@ public final class MacInputCapture: Sendable {
     public func start() async throws {
         let first = lifetime.state.withLock { value in if value.started { return false }; value.started = true; return true }
         guard first else { throw MacCaptureError.tapUnavailable }
-        let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn, forwardsAux = forwardsAux
+        let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn, forwardsAux = forwardsAux, forwardsTrackpad = forwardsTrackpad
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             let thread = Thread {
                 defer {
@@ -578,7 +605,7 @@ public final class MacInputCapture: Sendable {
                     completion.resume(throwing: MacCaptureError.keysHeld)
                     return
                 }
-                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux)
+                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
                 let types: [CGEventType] = [MacAuxiliaryKey.type, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
                                            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]
                 let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
