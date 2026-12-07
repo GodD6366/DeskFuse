@@ -32,6 +32,8 @@ public actor TransferReceiveStore {
     private let quotaBytes: UInt64
     private var jobs: [UUID: ReceiveJob] = [:]
     private var closed = false
+    private var nextOrder: UInt64 = 1
+    private var evictedHistory: [UUID] = []
 
     public init(directory: URL, quotaBytes: UInt64 = 1_073_741_824) throws {
         guard quotaBytes > 0, quotaBytes <= TransferManifest.maximumTotalBytes else { throw TransferError.tooLarge }
@@ -58,6 +60,7 @@ public actor TransferReceiveStore {
             try existing.authorize(source: source, hash: manifest.sha256)
             return existing.status
         }
+        try makeRoom(for: manifest.totalBytes)
         guard jobs.count < Self.maximumJobs else { throw TransferError.receiveCacheFull }
         let used = jobs.values.reduce(UInt64(0)) { $0 + $1.storageBytes }
         guard used <= quotaBytes, manifest.totalBytes <= quotaBytes - used else { throw TransferError.receiveQuotaExceeded }
@@ -81,6 +84,7 @@ public actor TransferReceiveStore {
             try root.move(staging, to: root, name: manifest.transferID.uuidString); renamed = true
             try root.synchronize()
             let job = try ReceiveJob(manifest: manifest, source: source, directory: directory, log: directory.openMutableFile("chunks.log"))
+            job.order = nextOrder; nextOrder += 1
             jobs[manifest.transferID] = job
             return job.status
         } catch {
@@ -346,6 +350,36 @@ public actor TransferReceiveStore {
 
     public func historyReferences() -> [UUID: UUID] { jobs.compactMapValues(\.historyID) }
 
+    /// History entries whose files were evicted to admit newer transfers; the
+    /// caller deletes them so history never offers files that are gone.
+    public func takeEvictedHistory() -> [UUID] {
+        defer { evictedHistory.removeAll() }
+        return evictedHistory
+    }
+
+    /// Finished jobs are kept only as a cache for history and Downloads. Without
+    /// eviction they fill every slot and block all further receives. Oldest
+    /// finished, unpinned jobs go first; partial jobs only if left over from a
+    /// previous launch. A partial job of this launch is never evicted.
+    private func makeRoom(for bytes: UInt64) throws {
+        func full() -> Bool {
+            let used = jobs.values.reduce(UInt64(0)) { $0 + $1.storageBytes }
+            return jobs.count >= Self.maximumJobs || used > quotaBytes || bytes > quotaBytes - used
+        }
+        while full() {
+            let victim = jobs.values.filter { job in
+                guard job.protections.isEmpty else { return false }
+                return job.status.phase == .verified || (job.order == 0 && job.historyID == nil)
+            }.min { ($0.status.phase == .verified ? 0 : 1, $0.order) < ($1.status.phase == .verified ? 0 : 1, $1.order) }
+            guard let victim else { return }
+            let historyID = victim.historyID
+            victim.historyID = nil
+            do { try remove(victim.manifest.transferID, allowMaterialized: true) }
+            catch { victim.historyID = historyID; throw error }
+            if let historyID { evictedHistory.append(historyID) }
+        }
+    }
+
     public func removeExpiredHistory(transferID: UUID, historyID: UUID) throws {
         guard let job = jobs[transferID], job.historyID == historyID, job.protections.isEmpty else { return }
         job.historyID = nil
@@ -565,6 +599,8 @@ private final class ReceiveJob {
     var materialized = false
     var savedToDownloads = false
     var historyID: UUID?
+    /// Admission order in this launch; 0 for jobs loaded from a previous launch.
+    var order: UInt64 = 0
     var hasLegacyParts = false
     var protections: Set<UUID> = []
     var lastFailure: String?
