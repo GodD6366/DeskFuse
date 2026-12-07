@@ -834,7 +834,7 @@ extension DevicesModel {
         }
         startingInput = true; inputError = nil; switchingInput = false
         let startedAt = NativePairingClock.milliseconds
-        mouseHardware.requestLocalMXStop()
+        mouseHardware.refreshMXRemap()
         mouseHardware.requestLocalG502Stop()
         mouseHardware.stopInputDiversion()
         inputGeneration += 1; let operation = inputGeneration
@@ -1307,7 +1307,7 @@ extension DevicesModel {
     }
 
     func stopInput() {
-        mouseHardware.requestLocalMXStop()
+        mouseHardware.refreshMXRemap()
         mouseHardware.requestLocalG502Stop()
         mouseHardware.stopInputDiversion()
         inputGeneration += 1

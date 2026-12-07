@@ -124,8 +124,6 @@ public enum HIDPPDivertSessionError: Error, Sendable, Equatable {
     case controlNotFound(HIDPPControlID)
     case duplicateControlInTable(HIDPPControlID)
     case controlNotDivertable(HIDPPControlID)
-    case controlNotClean(HIDPPControlID)
-    case alreadyDiverted(HIDPPControlID)
     case armFailed(
         underlying: String,
         rollbackErrors: [HIDPPControlID: String]
@@ -258,19 +256,14 @@ public actor HIDPPDivertSession<Event: Sendable> {
             guard info.isDivertable else {
                 throw HIDPPDivertSessionError.controlNotDivertable(controlID)
             }
-            let reporting = try await feature.reporting(for: controlID)
-            guard !reporting.isDiverted else {
-                throw HIDPPDivertSessionError.alreadyDiverted(controlID)
-            }
-            guard reporting.isCleanForTemporaryDivert else {
-                throw HIDPPDivertSessionError.controlNotClean(controlID)
-            }
+            // Forced takeover: whatever another client left on the control, the
+            // restore target is the device's native, undiverted state.
             controlRecords.append(
                 HIDPPDivertControlRecord(
                     controlID: controlID,
                     taskID: info.taskID,
                     controlFlags: info.flags,
-                    originalReporting: reporting
+                    originalReporting: HIDPPReprogReportingState(controlID: controlID, flags: [], remap: nil)
                 )
             )
             infos.append(info)
@@ -294,16 +287,6 @@ public actor HIDPPDivertSession<Event: Sendable> {
 
         do {
             for record in controlRecords {
-                // Re-check immediately before each write. HID++ has no atomic
-                // compare-and-set, so this narrows (but cannot eliminate) the
-                // window in which another client changes the control.
-                let current = try await feature.reporting(for: record.controlID)
-                guard !current.isDiverted else {
-                    throw HIDPPDivertSessionError.alreadyDiverted(record.controlID)
-                }
-                guard current.isCleanForTemporaryDivert else {
-                    throw HIDPPDivertSessionError.controlNotClean(record.controlID)
-                }
                 _ = try await feature.setTemporaryDivert(
                     true,
                     for: record.controlID,
@@ -354,6 +337,26 @@ public actor HIDPPDivertSession<Event: Sendable> {
             controls: infos,
             developmentOnly: request.gate.isDevelopmentOnly
         )
+    }
+
+    /// Re-sets the temporary divert on any control that lost it (device power
+    /// cycle, reconnect, or another mouse app clearing it). Returns the controls
+    /// that were re-taken.
+    @discardableResult
+    public func reassert(
+        beforeDeviceWrite: @escaping @Sendable () async throws -> Void = {}
+    ) async throws -> [HIDPPControlID] {
+        guard state == .armed, let manifest else { throw HIDPPDivertSessionError.notArmed }
+        var retaken: [HIDPPControlID] = []
+        for record in manifest.controls {
+            let controlID = record.controlID
+            guard try await !feature.reporting(for: controlID).isDiverted else { continue }
+            guard state == .armed else { break }
+            _ = try await feature.setTemporaryDivert(true, for: controlID, gate: request.gate,
+                                                     beforeWrite: beforeDeviceWrite)
+            retaken.append(controlID)
+        }
+        return retaken
     }
 
     /// Restores only the temporary divert bit. The observer is removed before

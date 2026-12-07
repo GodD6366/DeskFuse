@@ -1532,7 +1532,7 @@ final class DevicesModel: ObservableObject {
         } catch { recordInput(error); return false }
         inputStackOwner = .receive(session.id)
         receiveOwner = session
-        mouseHardware.requestLocalMXStop()
+        mouseHardware.refreshMXRemap()
         mouseHardware.requestLocalG502Stop()
         boundaryPoint = nil
         tickInputEnvironment()
