@@ -7,8 +7,6 @@ import Foundation
 /// diversion, input receiving, or permission to run a workflow.
 @MainActor
 final class MouseProfilesModel: ObservableObject {
-    private static let standardEnabledKey = "standardMouseMappingEnabled"
-    static var storedStandardEnabled: Bool { UserDefaults.standard.bool(forKey: standardEnabledKey) }
     private static let reverseWheelKey = "reverseMouseWheel"
     private static let smoothWheelKey = "smoothMouseWheel"
     @Published private(set) var reverseWheel = UserDefaults.standard.bool(forKey: MouseProfilesModel.reverseWheelKey)
@@ -22,7 +20,7 @@ final class MouseProfilesModel: ObservableObject {
     }
     @Published private(set) var status = ""
     @Published private(set) var selectionAcknowledged = false
-    @Published private(set) var standardEnabled = MouseProfilesModel.storedStandardEnabled
+    @Published private(set) var standardEnabled = false
     @Published private(set) var standardState: StandardMouseMappingState = .disabled
     var standardActive: Bool { standardState == .active }
     @Published var selection: UUID? { didSet { updateAcknowledgement() } }
@@ -53,11 +51,14 @@ final class MouseProfilesModel: ObservableObject {
         }
     }
 
-    func setStandardEnabled(_ enabled: Bool) {
-        guard standardEnabled != enabled else { return }
-        standardEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: Self.standardEnabledKey)
-        reconcileStandardMapping()
+    private func syncStandardEnabled() {
+        let shouldEnable = selected?.hasAnyMapping == true
+        if standardEnabled != shouldEnable {
+            standardEnabled = shouldEnable
+            reconcileStandardMapping()
+        } else if standardEnabled {
+            updateStandardMapping()
+        }
     }
 
     func setFeatureAllowsMapping(_ allowed: Bool) {
@@ -222,7 +223,7 @@ final class MouseProfilesModel: ObservableObject {
         profiles = values
         selection = active?.id
         error = nil
-        if standardEnabled { updateStandardMapping() }
+        syncStandardEnabled()
     }
 
     func register(_ peer: MouseProfileConnection) {

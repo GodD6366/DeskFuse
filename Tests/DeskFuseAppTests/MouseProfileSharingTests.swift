@@ -94,4 +94,35 @@ struct MouseProfileSharingTests {
         #expect(try captured.captured(.press(.button(1)), profile: profile) == .press(.button(1)))
         #expect(try captured.captured(.press(.button(3)), profile: nil) == .press(.button(3)))
     }
+
+    @Test func buttonRemappingAutoEnablesWhenMappingsExistAndDisablesWhenCleared() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = MouseProfilesModel(directory: directory)
+        model.setFeatureAllowsMapping(false)
+        await model.refresh()
+        #expect(!model.standardEnabled)
+
+        await model.setButton(3, action: .back)
+        #expect(model.standardEnabled)
+
+        await model.setButton(3, action: nil)
+        #expect(!model.standardEnabled)
+
+        await model.setButton(4, action: .copy, bundleID: "com.apple.Safari")
+        #expect(model.standardEnabled)
+
+        await model.resetScope(bundleID: "com.apple.Safari")
+        #expect(!model.standardEnabled)
+
+        await model.setButton(4, action: .paste, bundleID: "com.apple.finder")
+        #expect(model.standardEnabled)
+        await model.close()
+
+        let reopened = MouseProfilesModel(directory: directory)
+        reopened.setFeatureAllowsMapping(false)
+        await reopened.refresh()
+        #expect(reopened.standardEnabled)
+        await reopened.close()
+    }
 }
