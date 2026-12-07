@@ -29,11 +29,14 @@ public struct MacTrackpadGestureTracker: Sendable {
     public init() {}
 
     public var isSwiping: Bool { swipe != nil }
+    /// Touch frames seen in the current swipe; zero means direction was never measurable.
+    public private(set) var touchSamples = 0
 
     public mutating func dockSwipe(phase: Phase, motion: Motion?) -> TrackpadEvent? {
         switch phase {
         case .began:
             swipe = motion.map { ($0, nil, nil) }
+            touchSamples = 0
             return nil
         case .changed:
             return nil
@@ -67,8 +70,19 @@ public struct MacTrackpadGestureTracker: Sendable {
     /// Touching fingers from a companion gesture event.
     public mutating func touches(_ points: [CGPoint]) {
         guard swipe != nil, !points.isEmpty else { return }
+        touchSamples += 1
         let fingers = Fingers(points)
         if swipe?.start == nil { swipe?.start = fingers }
         swipe?.last = fingers
+    }
+}
+
+extension TrackpadEvent {
+    /// One diagnostic line per gesture: skips per-frame scroll and pinch updates.
+    var isLogWorthy: Bool {
+        switch self {
+        case .scrollPhase, .magnify(.changed, _): false
+        default: true
+        }
     }
 }
