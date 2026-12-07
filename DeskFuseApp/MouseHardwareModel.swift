@@ -172,6 +172,7 @@ final class MouseHardwareModel: ObservableObject {
     private var mxBackground: Task<Void, Never>?
     private var mxInventory: Task<Void, Never>?
     private var mxRetryAt: ContinuousClock.Instant?
+    private var mxReassertAt: ContinuousClock.Instant?
     private var mxActivity: NSObjectProtocol?
     private var g502Execution: MXButtonExecution?
     private var g502Sink: MacCGEventSink?
@@ -308,6 +309,11 @@ final class MouseHardwareModel: ObservableObject {
             // Crossing screens or switching profile only reroutes intents; rewriting divert
             // on every crossing raced live button reports and stranded the recovery manifest.
             if active != desired { rerouteMXRemap(to: desired, profile: profile) }
+            // Forced takeover: re-divert whatever a reconnect or another mouse app cleared.
+            if let sessionID = productionSessionID, mxReassertAt.map({ $0 <= .now }) ?? true {
+                mxReassertAt = .now.advanced(by: .seconds(3))
+                _ = try? await manager.reassertDivert(sessionID: sessionID)
+            }
             return
         }
         if mxToken != nil { await stopMXRemap(); return }
@@ -328,8 +334,7 @@ final class MouseHardwareModel: ObservableObject {
     private func localMXRecoveryAddress() -> MouseDeviceOption.Address? {
         guard mxBackground != nil, running, !helper.isRunning,
               let address = inventory.options.first(where: { $0.model == .mxMaster3 && $0.address != nil })?.address,
-              manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen }),
-              HIDPPOfficialDriverDetector().detect().isEmpty
+              manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen })
         else { return nil }
         return address
     }
@@ -337,15 +342,16 @@ final class MouseHardwareModel: ObservableObject {
     private func localMXConfiguration() -> (MXRemapDesired, MouseProfile)? {
         let lease = remoteMXLease()
         guard mxBackground != nil, running, !helper.isRunning, mxRecoveryManifest == nil,
-              localMXMappingEnabled?() == true, lease != nil || canAcceptLocalMXButtons(),
+              localMXMappingEnabled?() == true,
               let profile = lease == nil ? localMXProfile?() : acknowledgedProfile?(),
               let address = inventory.options.first(where: { $0.model == .mxMaster3 && $0.address != nil })?.address,
               manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen })
         else { return nil }
+        // Held for as long as mapping is on, across crossings, receiving and other
+        // mouse software; intents that cannot be delivered right now are dropped.
         let environment = MacInputEnvironment.cached()
         let controls = MXButtonExecution.configuredControls(profile)
-        guard !controls.isEmpty, environment.canCapture, environment.canPost,
-              HIDPPOfficialDriverDetector().detect().isEmpty else { return nil }
+        guard !controls.isEmpty, environment.canCapture, environment.canPost else { return nil }
         return (MXRemapDesired(address: address, remoteLease: lease, profileID: profile.id, profileVersion: profile.version,
                                controls: controls), profile)
     }
@@ -491,12 +497,7 @@ final class MouseHardwareModel: ObservableObject {
             continuation.finish()
             mxIntentContinuation = nil
             guard !(error is CancellationError) else { return }
-            if case let HIDPPDivertSessionError.alreadyDiverted(control) = error {
-                let button = control.rawValue == 0xC4 ? "滚轮模式切换键" : "手势键"
-                mxRemapError = "\(button)已处于接管状态。请退出其他鼠标改键软件，再把鼠标关机后重新打开。DeskFuse 会自动重试。"
-            } else {
-                mxRemapError = "实体键改键未能启用：\(String(describing: error).prefix(256))"
-            }
+            mxRemapError = "实体键改键未能启用：\(String(describing: error).prefix(256))"
             mxRetryAt = .now.advanced(by: .seconds(15))
         }
     }
@@ -508,20 +509,22 @@ final class MouseHardwareModel: ObservableObject {
     }
 
     private func receiveLocalMXIntent(_ armed: MouseIntentEvent) {
-        guard let sink = mxSink, mxExecution != nil, let desired = mxDesired else { return }
+        guard mxSink != nil, mxExecution != nil, let current = mxDesired else { return }
+        // Route under the live controller state, not the one-second reconcile snapshot.
+        if let (live, profile) = localMXConfiguration(), live != current, live.sameHardware(as: current) {
+            rerouteMXRemap(to: live, profile: profile)
+        }
+        guard let sink = mxSink, let desired = mxDesired else { return }
         do {
             // The divert router stamps the profile it was armed with; route under the current one.
             let event = try MouseIntentEvent(profileID: desired.profileID, profileVersion: desired.profileVersion,
                                              controlID: armed.controlID, phase: armed.phase,
                                              deltaX: armed.deltaX, deltaY: armed.deltaY)
             if let lease = desired.remoteLease {
-                guard lease == remoteMXLease(), let deliverIntent, localMXMappingEnabled?() == true else {
-                    requestLocalMXStop(); return
-                }
+                guard lease == remoteMXLease(), let deliverIntent, localMXMappingEnabled?() == true else { return }
                 if event.phase == .down {
-                    guard let profile = acknowledgedProfile?(), profile.id == event.profileID, profile.version == event.profileVersion else {
-                        requestLocalMXStop(); return
-                    }
+                    guard let profile = acknowledgedProfile?(), profile.id == event.profileID,
+                          profile.version == event.profileVersion else { return }
                 }
                 var next = remoteMXPresses
                 do { try next.apply(event) } catch MouseProfileError.unmatchedRelease { return } // pressed before rerouting
@@ -530,9 +533,9 @@ final class MouseHardwareModel: ObservableObject {
                 if event.phase == .down { mxRemapPressCount += 1 }
                 return
             }
-            guard canAcceptLocalMXButtons(), MacInputEnvironment.cached().canPost else {
-                throw MouseProfileError.permissionDenied
-            }
+            // Mid-transition or another device is driving this Mac: swallow, keep the takeover.
+            guard canAcceptLocalMXButtons() else { return }
+            guard MacInputEnvironment.cached().canPost else { throw MouseProfileError.permissionDenied }
             let hotKeys = CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, "com.apple.symbolichotkeys" as CFString)
                 as? [String: Any] ?? [:]
             let frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -543,8 +546,7 @@ final class MouseHardwareModel: ObservableObject {
         } catch {
             mxRemapError = error is MXButtonExecutionError
                 ? "系统快捷键未启用或没有可用绑定，请在系统键盘快捷键设置中检查。"
-                : "鼠标动作未能提交，正在恢复鼠标原有功能。"
-            requestLocalMXStop()
+                : "鼠标动作未能提交：\(String(describing: error).prefix(256))"
         }
     }
 

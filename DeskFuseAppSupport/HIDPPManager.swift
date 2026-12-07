@@ -141,6 +141,7 @@ public enum HIDPPManagerOperationKind: String, Sendable, Equatable {
     case write
     case divertArm
     case divertRestore
+    case divertReassert
     case buttonSpyStart
     case buttonSpyStop
 }
@@ -938,7 +939,7 @@ public final class HIDPPManager {
             target: "divert.arm endpoint=\(endpointID.uuidString) device=\(deviceIndex.rawValue)",
             endpointID: endpointID,
             deviceIndex: deviceIndex,
-            requiresWritePermission: true,
+            requiresWritePermission: false,
             describe: { (arm: HIDPPDivertArmReceipt) in
                 "controls=\(arm.controls.count) development=\(arm.developmentOnly)"
             }
@@ -1001,7 +1002,7 @@ public final class HIDPPManager {
                         try await self.writeDivertManifest(manifest)
                     },
                     beforeDeviceWrite: {
-                        try await self.ensureRunning(expected, requiresWritePermission: true)
+                        try await self.ensureRunning(expected, requiresWritePermission: false)
                         try await beforeDeviceWrite()
                     },
                     onRollbackReceipt: { rollback in
@@ -1095,6 +1096,29 @@ public final class HIDPPManager {
             return receipt
         }
         return receipt
+    }
+
+    /// Re-takes any control of a live session that lost its temporary divert,
+    /// even while another mouse app is running.
+    @discardableResult
+    public func reassertDivert(sessionID: UUID) async throws -> [HIDPPControlID] {
+        guard let session = divertSessions[sessionID],
+              let status = divertStatuses.first(where: { $0.id == sessionID && $0.state == .armed })
+        else {
+            throw HIDPPManagerError.divertSessionNotFound(sessionID)
+        }
+        let expected = generation
+        return try await perform(
+            kind: .divertReassert,
+            target: "divert.reassert session=\(sessionID.uuidString)",
+            endpointID: status.endpointID,
+            deviceIndex: status.deviceIndex,
+            describe: { (controls: [HIDPPControlID]) in "retaken=\(controls.count)" }
+        ) {
+            try await session.reassert {
+                try await self.ensureRunning(expected, requiresWritePermission: false)
+            }
+        }
     }
 
     /// Recovers DeskFuse's own unrecovered divert manifests left behind by an

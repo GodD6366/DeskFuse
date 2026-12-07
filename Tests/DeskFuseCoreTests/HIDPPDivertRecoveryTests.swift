@@ -278,19 +278,8 @@ private final class SimulatedMXMouse: @unchecked Sendable {
         #expect(mouse.isDiverted(c4))
         #expect(!stateStore.isRestored(URL(fileURLWithPath: oldArm.manifestPath)))
 
-        // 2. Updated DeskFuse launches: naive arm would fail with alreadyDiverted.
+        // 2. Updated DeskFuse launches with the old divert still on the mouse.
         let (newChannel, newFeature) = try mouse.makeChannelAndFeature()
-        let blockedSession = try Self.makeSession(
-            channel: newChannel,
-            endpoint: endpoint,
-            feature: newFeature,
-            controlIDs: [c3, c4]
-        )
-        await #expect(throws: HIDPPDivertSessionError.alreadyDiverted(c3)) {
-            _ = try await blockedSession.arm(beforeManifestWrite: { manifest in
-                try stateStore.write(manifest).path
-            })
-        }
 
         // 3. Startup stale-manifest recovery verifies and clears our own manifest.
         let result = try await HIDPPDivertRecovery().recoverUnrecoveredManifests(
@@ -363,7 +352,7 @@ private final class SimulatedMXMouse: @unchecked Sendable {
         #expect(mouse.sentReports.isEmpty)
     }
 
-    @Test func foreignAlreadyDivertedWithoutManifestIsNeverCleared() async throws {
+    @Test func foreignDivertIsNotRecoveredButForcedTakeoverRestoresNative() async throws {
         let dir = try Self.makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let stateStore = HIDPPDivertStateStore(directory: dir)
@@ -391,12 +380,20 @@ private final class SimulatedMXMouse: @unchecked Sendable {
             feature: feature,
             controlIDs: [c3]
         )
-        await #expect(throws: HIDPPDivertSessionError.alreadyDiverted(c3)) {
-            _ = try await session.arm(beforeManifestWrite: { manifest in
-                try stateStore.write(manifest).path
-            })
-        }
+        // Mapping on: DeskFuse takes the control over regardless of the other app.
+        _ = try await session.arm(beforeManifestWrite: { manifest in
+            try stateStore.write(manifest).path
+        })
         #expect(mouse.isDiverted(c3))
+        // Another app clears it (or the mouse reconnects): reassert re-takes it.
+        mouse.setHardwareState(c3, flags: [])
+        #expect(try await session.reassert() == [c3])
+        #expect(mouse.isDiverted(c3))
+        #expect(try await session.reassert().isEmpty)
+        // Mapping off: the mouse returns to its native, undiverted state.
+        let restore = try await session.restore(reason: .explicitStop)
+        #expect(restore.restored)
+        #expect(!mouse.isDiverted(c3))
     }
 
     @Test func staleManifestWithModifiedFlagsIsSupersededWithoutWriting() async throws {

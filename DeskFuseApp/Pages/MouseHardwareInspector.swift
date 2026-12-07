@@ -1026,7 +1026,7 @@ struct MouseDeviceInfoPopover: View {
                 DFNotice(
                     tone: .warning,
                     title: "检测到官方驱动运行",
-                    message: "当前正在运行 \(live.driverConflictNames.joined(separator: "、"))，硬件写入与实体扩展键改键会暂停以避免冲突。"
+                    message: "当前正在运行 \(live.driverConflictNames.joined(separator: "、"))。实体扩展键由 DeskFuse 强制接管；DPI 等硬件写入暂停以避免冲突。"
                 )
             }
 
