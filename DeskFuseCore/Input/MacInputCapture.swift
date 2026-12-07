@@ -563,10 +563,15 @@ public final class MacInputCapture: Sendable {
                 // return warp arms it (Deskflow avoidHesitatingCursor; v1 CursorGuard).
                 MacEventSuppression.clear()
                 let disassociated = CGAssociateMouseAndMouseCursorPosition(0) == .success
+                // Park the hidden cursor mid-display. Left on the exit edge it keeps a
+                // fullscreen app's menu bar (or Dock / hot corner) revealed, and that
+                // menu bar draws its own visible cursor beside the remote one.
+                let origin = CGEvent(source: nil)?.location
+                if let origin { _ = CGWarpMouseCursorPosition(Self.parkingPoint(near: origin)) }
                 defer {
                     // Warp first, then re-associate: re-association ends the ~250ms
                     // post-warp suppression, so the cursor moves at once.
-                    let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint }
+                    let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
                     if let point { _ = CGWarpMouseCursorPosition(point) }
                     if disassociated || point != nil { Self.recouple() }
                 }
@@ -579,6 +584,14 @@ public final class MacInputCapture: Sendable {
         }
     }
     public func stop() { buffer.stop() }
+    /// Centre of the display under `point` (global, top-left origin), away from
+    /// every edge-triggered system UI.
+    static func parkingPoint(near point: CGPoint) -> CGPoint {
+        var display = CGMainDisplayID(), count: UInt32 = 0
+        _ = CGGetDisplaysWithPoint(point, 1, &display, &count)
+        let bounds = CGDisplayBounds(count > 0 ? display : CGMainDisplayID())
+        return CGPoint(x: bounds.midX, y: bounds.midY)
+    }
     /// Re-couples hardware to the cursor after a warp and drops the ~250 ms of
     /// suppressed local motion macOS applies after one: the hitch on return.
     public static func recouple() {
