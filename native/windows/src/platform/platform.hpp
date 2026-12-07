@@ -3,6 +3,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,7 @@ class Platform {
     }
     virtual void stopCapture() {}
     virtual std::string deviceName() { return "Windows PC"; }
+    virtual std::optional<std::string> currentWifiSsid() { return std::nullopt; }
     virtual std::string dataDirectory() = 0;
     virtual void log(const std::string& line) = 0;
 };
