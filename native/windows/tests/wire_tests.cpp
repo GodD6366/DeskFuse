@@ -10,6 +10,7 @@
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
 #include "app/engine.hpp"
+#include "app/trackpad_actions.hpp"
 #include "app/file_transfer.hpp"
 #include "app/screen_layout.hpp"
 #include "platform/platform.hpp"
@@ -2762,7 +2763,80 @@ static void testPhase5PerfRegressions() {
     }
 }
 
+static InputPacket trackpadTransition(TrackpadEvent event) {
+    InputPacket packet;
+    packet.binding.session.fill(7);
+    packet.binding.generation = 1;
+    packet.leaseId.fill(9);
+    packet.reliableKind = ReliableKind::transition;
+    packet.controlSequence = 2;
+    packet.finalSample.epoch = 1;
+    packet.nextEpoch = 2;
+    packet.semantic.kind = SemanticKind::trackpad;
+    packet.semantic.trackpad = event;
+    return packet;
+}
+
+static std::vector<std::uint16_t> keyDowns(const std::vector<InjectionEvent>& events) {
+    std::vector<std::uint16_t> usages;
+    for (const auto& event : events)
+        if (event.kind == InjectionEvent::Kind::keyDown) usages.push_back(event.control.usage);
+    return usages;
+}
+
+static void testTrackpadGestureWireAndWindowsActions() {
+    // Same tail bytes as InputWireTests.trackpadSemanticBytesMatchTheWindowsVector.
+    const auto magnify = trackpadTransition({TrackpadKind::magnify, 2, 0.5});
+    const auto encoded = encodeInputPacket(magnify);
+    const Bytes tail{0x06, 0x07, 0x02, 0, 0, 0, 0, 0, 0, 0xE0, 0x3F};
+    CHECK(encoded.size() > tail.size() &&
+          std::equal(tail.begin(), tail.end(), encoded.end() - static_cast<std::ptrdiff_t>(tail.size())));
+    // encodeInputPacket adds the 4-byte stream length prefix; decode takes the body.
+    const auto decoded = decodeInputPacket(std::span(encoded).subspan(4), false, magnify.binding, magnify.leaseId);
+    CHECK(decoded && decoded->semantic.kind == SemanticKind::trackpad &&
+          decoded->semantic.trackpad.kind == TrackpadKind::magnify && decoded->semantic.trackpad.value == 0.5);
+
+    for (TrackpadEvent bad : {TrackpadEvent{TrackpadKind::swipe, 5, 0}, TrackpadEvent{TrackpadKind::spread, 1, 0},
+                              TrackpadEvent{TrackpadKind::magnify, 2, 11}, TrackpadEvent{TrackpadKind::scrollPhase, 1, 1},
+                              TrackpadEvent{static_cast<TrackpadKind>(9), 0, 0}}) {
+        bool threw = false;
+        try { encodeInputPacket(trackpadTransition(bad)); } catch (const WireError&) { threw = true; }
+        CHECK(threw);
+        // A forged packet with the same bytes is rejected on decode too.
+        auto forged = encodeInputPacket(magnify);
+        forged[forged.size() - 10] = static_cast<std::uint8_t>(bad.kind);
+        forged[forged.size() - 9] = bad.argument;
+        std::memcpy(forged.data() + forged.size() - 8, &bad.value, 8);
+        bool rejected = false;
+        try { rejected = !decodeInputPacket(std::span(forged).subspan(4), false, magnify.binding, magnify.leaseId); }
+        catch (const WireError&) { rejected = true; }
+        CHECK(rejected);
+    }
+
+    std::set<InputControl> held;
+    double zoom = 0;
+    CHECK((keyDowns(trackpadInjections({TrackpadKind::swipe, 1, 0}, held, zoom)) ==
+           std::vector<std::uint16_t>{227, 224, 79}));
+    CHECK((keyDowns(trackpadInjections({TrackpadKind::swipe, 3, 0}, held, zoom)) == std::vector<std::uint16_t>{227, 43}));
+    CHECK((keyDowns(trackpadInjections({TrackpadKind::pinch, 0, 0}, held, zoom)) == std::vector<std::uint16_t>{227}));
+    CHECK(trackpadInjections({TrackpadKind::threeFingerTap, 0, 0}, held, zoom).empty());
+    CHECK(trackpadInjections({TrackpadKind::scrollPhase, 1, 0}, held, zoom).empty());
+    const auto chord = trackpadInjections({TrackpadKind::swipeFromRightEdge, 0, 0}, held, zoom);
+    CHECK(chord.size() == 4 && chord[2].kind == InjectionEvent::Kind::keyUp && chord[2].control.usage == 17 &&
+          chord[3].control.usage == 227);
+
+    // Pinch: below one notch nothing, then Ctrl+wheel; a held Ctrl is left alone.
+    CHECK(trackpadInjections({TrackpadKind::magnify, 1, 0.1}, held, zoom).empty());
+    const auto zoomIn = trackpadInjections({TrackpadKind::magnify, 2, 0.45}, held, zoom);
+    CHECK(zoomIn.size() == 3 && zoomIn[1].kind == InjectionEvent::Kind::scrollDiscrete && zoomIn[1].y == 2);
+    held.insert(InputControl::key(7, 224));
+    const auto zoomOut = trackpadInjections({TrackpadKind::magnify, 1, -0.3}, held, zoom);
+    CHECK(zoomOut.size() == 1 && zoomOut[0].y == -1);
+    CHECK(keyDowns(trackpadInjections({TrackpadKind::swipe, 1, 0}, held, zoom)) == (std::vector<std::uint16_t>{227, 79}));
+}
+
 int main() {
+    testTrackpadGestureWireAndWindowsActions();
     testSha();
     testBase64();
     testControl();

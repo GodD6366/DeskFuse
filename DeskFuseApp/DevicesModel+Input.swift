@@ -904,7 +904,8 @@ extension DevicesModel {
     }
 
     func prepareCapture(session: DevicesPeerSession) -> MacInputCapture {
-        let capture = MacInputCapture(deadline: NativePairingClock.milliseconds + 1_000, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable) { [weak self] in
+        let capture = MacInputCapture(deadline: NativePairingClock.milliseconds + 1_000, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable,
+                                      forwardsTrackpad: session.inputTrackpadAvailable) { [weak self] in
             Task { @MainActor in self?.drainInputCapture() }
         }
         inputCapture?.stop()

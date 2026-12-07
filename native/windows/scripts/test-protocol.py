@@ -109,6 +109,8 @@ def run_target_scenario(root):
             log = (win_dir / "input.log").read_text()
             assert "kind=keyDown" in log and "usage=4" in log, log
             assert "kind=keyUp" in log and "usage=4" in log, log
+            # Forwarded trackpad swipe up performed the Windows way: Win+Tab.
+            assert "usage=227" in log and "usage=43" in log, log
             assert "releaseAll" in log, log
             devhost.wait(r"已发送剪贴板: public\.utf8-plain-text\(22\)")
         finally:

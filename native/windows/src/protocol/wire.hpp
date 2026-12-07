@@ -26,6 +26,7 @@ constexpr std::uint32_t capInputMacAux = 1u << 20;
 constexpr std::uint32_t capRemoteView = 1u << 22;
 constexpr std::uint32_t capNetworkMembership = 1u << 23;
 constexpr std::uint32_t capClipboardCollections = 1u << 24;
+constexpr std::uint32_t capInputTrackpad = 1u << 25;
 
 constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
 constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;
@@ -191,6 +192,29 @@ enum class SemanticKind : std::uint8_t {
     repeat = 3,
     discreteScroll = 4,
     mouseIntent = 5,
+    trackpad = 6,
+};
+
+// What a Mac trackpad did; the receiver decides how its OS performs it.
+enum class TrackpadKind : std::uint8_t {
+    swipe = 1,               // argument: TrackpadDirection of the fingers' travel
+    spread = 2,              // thumb and three fingers apart
+    pinch = 3,               // thumb and three fingers together
+    swipeFromRightEdge = 4,
+    threeFingerTap = 5,
+    smartMagnify = 6,        // two-finger double tap
+    magnify = 7,             // argument: TrackpadPhase; value: magnification change
+    scrollPhase = 8,         // argument: TrackpadScrollPhase
+};
+enum class TrackpadDirection : std::uint8_t { left = 1, right = 2, up = 3, down = 4 };
+enum class TrackpadPhase : std::uint8_t { began = 1, changed = 2, ended = 3 };
+enum class TrackpadScrollPhase : std::uint8_t { began = 1, ended = 2, momentumBegan = 3, momentumEnded = 4 };
+
+struct TrackpadEvent {
+    TrackpadKind kind = TrackpadKind::swipe;
+    std::uint8_t argument = 0;
+    double value = 0;
+    bool valid() const;
 };
 
 struct SemanticInput {
@@ -198,6 +222,7 @@ struct SemanticInput {
     InputControl control;
     double x = 0;
     double y = 0;
+    TrackpadEvent trackpad;
 };
 
 enum class ReliableKind : std::uint8_t {

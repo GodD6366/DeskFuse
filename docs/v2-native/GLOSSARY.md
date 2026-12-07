@@ -51,6 +51,7 @@ flowchart LR
 | HID++ 设备 | `HidppDevice` | 以型号/固件/连接方式/OS 能力矩阵确认特性；Divert 无恢复证据时不开启 |
 | 鼠标配置 | `MouseProfile` | profile_id/version、原始 control_id 到按应用 ActionIntent 的映射；受控端 Ack 后才能使用 |
 | 鼠标控制事件 | `MouseIntentEvent` | profile_id、profile_version:u64、control_id、phase、gesture_delta；发送原始控制事件，不发送预解析 intent_code |
+| 触控板手势事件 | `TrackpadEvent` | 多指滑动方向、拇指张开/捏合、边缘滑入、轻点、捏合阶段与放大率、滚动阶段；只描述动作，受控端按本机系统执行，需协商 `inputTrackpad` |
 | 本地动作意图 | `ActionIntent` | 受控端按前台应用解析的 Copy/Paste/CustomShortcut/RunWorkflow 等；down/up 绑定同一动作，本地权限仍生效 |
 
 同一共享控制组切换 Target 前撤销旧 lease 或等其过期；分区时不能各自形成两个主控。基线热切释放输入并重建租约，不自动恢复拖动。

@@ -108,6 +108,7 @@ public final class NativeMainNode {
     public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     public var inputAppleFnAvailable: Bool { isActive && socket?.inputAppleFnAvailable == true }
     public var inputMacAuxAvailable: Bool { isActive && socket?.inputMacAuxAvailable == true }
+    public var inputTrackpadAvailable: Bool { isActive && socket?.inputTrackpadAvailable == true }
     public var screenLayoutSyncAvailable: Bool { isActive && socket?.screenLayoutSyncAvailable == true }
     public var wallpaperPullAvailable: Bool { isActive && socket?.wallpaperPullAvailable == true }
     public var inputEnvironmentAvailable: Bool { isActive && socket?.inputEnvironmentAvailable == true }

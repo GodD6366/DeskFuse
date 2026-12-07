@@ -106,12 +106,38 @@ public enum InputControl: Hashable, Sendable {
     }
 }
 
+/// What the trackpad did, as recognized on the source Mac. The receiver decides
+/// how its own OS performs it; nothing here names a shortcut.
+public enum TrackpadEvent: Equatable, Sendable {
+    public enum Direction: UInt8, Sendable { case left = 1, right, up, down }
+    public enum Phase: UInt8, Sendable { case began = 1, changed, ended }
+    /// Brackets the continuous scroll deltas of one two-finger scroll or its momentum.
+    public enum ScrollPhase: UInt8, Sendable { case began = 1, ended, momentumBegan, momentumEnded }
+    /// Three/four-finger swipe, by the direction the fingers travelled.
+    case swipe(Direction)
+    /// Thumb and three fingers moving apart / together.
+    case spread, pinch
+    case swipeFromRightEdge
+    case threeFingerTap
+    /// Two-finger double tap.
+    case smartMagnify
+    /// Two-finger pinch; delta is the magnification change (+ grows).
+    case magnify(Phase, Double)
+    case scrollPhase(ScrollPhase)
+
+    var isValid: Bool {
+        if case let .magnify(_, delta) = self { return delta.isFinite && abs(delta) <= 10 }
+        return true
+    }
+}
+
 public enum SemanticInput: Equatable, Sendable {
     case press(InputControl)
     case release(InputControl)
     case keyRepeat(InputControl)
     case discreteScroll(x: Double, y: Double)
     case mouseIntent(MouseIntentEvent)
+    case trackpad(TrackpadEvent)
 
     var isValid: Bool {
         switch self {
@@ -121,6 +147,7 @@ public enum SemanticInput: Equatable, Sendable {
         case let .discreteScroll(x, y):
             x.isFinite && y.isFinite && abs(x) <= 1_000_000 && abs(y) <= 1_000_000
         case let .mouseIntent(event): (try? event.validate()) != nil
+        case let .trackpad(event): event.isValid
         }
     }
 }

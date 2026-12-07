@@ -190,6 +190,8 @@ public final class NativeInputController {
             case let .release(control): guard nextHeld.remove(control) != nil else { throw InputControllerError.invalidState }
             case let .keyRepeat(control): guard nextHeld.contains(control) else { throw InputControllerError.invalidState }
             case .discreteScroll: break
+            case .trackpad:
+                guard main.inputTrackpadAvailable else { throw ControlProtocolError.unsupportedCapability }
             case let .mouseIntent(event):
                 guard main.mouseProfilesAvailable else { throw ControlProtocolError.unsupportedCapability }
                 // Releases of a held old version remain valid after a profile
