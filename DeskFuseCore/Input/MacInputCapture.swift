@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Carbon.HIToolbox
@@ -142,6 +143,7 @@ public struct MacCaptureReducer {
         case capsLock(down: Bool, on: Bool)
         case button(UInt8, down: Bool)
         case motion(MotionTotals)
+        case gesture(MacTrackpadGesture)
     }
     private static let reverseKeys: [CGKeyCode: UInt16] = {
         var result: [CGKeyCode: UInt16] = [:]
@@ -278,6 +280,14 @@ public struct MacCaptureReducer {
             if let restoreLocalCaps { _ = restoreLocalCaps(previous) }
             if let currentLocalCaps, let live = currentLocalCaps() { capsLatch = live }
             return pressed && released
+        case let .gesture(gesture):
+            // Only macOS peers negotiate .inputMacAux. The gesture stays swallowed
+            // locally even when the peer OS has no equivalent.
+            guard let chord = gesture.chord(macPeer: forwardsAux) else { return true }
+            let keys = chord.map { InputControl.key(page: 7, usage: $0) }.filter { !held.contains($0) }
+            for key in keys { guard buffer.append(.semantic(.press(key)), now: now) else { return false } }
+            for key in keys.reversed() { guard buffer.append(.semantic(.release(key)), now: now) else { return false } }
+            return true
         case let .button(index, down):
             let control = InputControl.button(index)
             guard control.isValid, down ? held.insert(control).inserted : held.remove(control) != nil else { buffer.stop(.unsupported); return false }
@@ -360,6 +370,8 @@ public struct MacCaptureReducer {
 private final class MacTapContext {
     let buffer: MacCaptureBuffer
     var reducer: MacCaptureReducer
+    private var gestures = MacTrackpadGestureTracker()
+    private var gestureTap: CFMachPort?
     private var restoreLocalCaps: ((Bool) -> Bool)?
     private var currentLocalCaps: (() -> Bool?)?
     private var tap: CFMachPort?
@@ -367,8 +379,9 @@ private final class MacTapContext {
         self.buffer = buffer
         reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux)
     }
-    func attach(tap: CFMachPort) {
+    func attach(tap: CFMachPort, gestureTap: CFMachPort?) {
         self.tap = tap
+        self.gestureTap = gestureTap
         restoreLocalCaps = { MacCapsLockState.set($0) }
         currentLocalCaps = { MacCapsLockState.isOn }
     }
@@ -385,10 +398,15 @@ private final class MacTapContext {
                     to: buffer, now: Self.now)
                 reducer.resetCapsEdge()
                 CGEvent.tapEnable(tap: tap, enable: true)
+                if let gestureTap { CGEvent.tapEnable(tap: gestureTap, enable: true) }
             } else {
                 buffer.stop(.tapDisabled)
             }
             return Unmanaged.passUnretained(event)
+        }
+        let cgsType = event.getIntegerValueField(MacGestureField.cgsType)
+        if cgsType == MacGestureField.gestureEvent || cgsType == MacGestureField.dockControlEvent {
+            return receiveGesture(dockControl: cgsType == MacGestureField.dockControlEvent, event)
         }
         let synthetic = MacSyntheticInput.isSynthetic(
             userData: event.getIntegerValueField(.eventSourceUserData),
@@ -442,7 +460,50 @@ private final class MacTapContext {
                                        to: buffer, now: Self.now)
         return consumed ? nil : Unmanaged.passUnretained(event)
     }
+    /// Swallows every trackpad gesture while controlling, so neither the Dock
+    /// nor the app under the hidden cursor acts on it, and replays recognized
+    /// ones on the peer.
+    private func receiveGesture(dockControl: Bool, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        guard buffer.check(now: Self.now) else { return Unmanaged.passUnretained(event) }
+        var recognized: [MacTrackpadGesture] = []
+        if dockControl {
+            guard event.getIntegerValueField(MacGestureField.hidType) == MacGestureField.dockSwipe,
+                  let phase = MacTrackpadGestureTracker.Phase(rawValue: event.getIntegerValueField(MacGestureField.phase))
+            else { return nil }
+            let motion = MacTrackpadGestureTracker.Motion(rawValue: event.getIntegerValueField(MacGestureField.swipeMotion))
+            if let gesture = gestures.dockSwipe(phase: phase, motion: motion) { recognized.append(gesture) }
+        } else if let ns = NSEvent(cgEvent: event) {
+            if ns.type == .magnify {
+                recognized = gestures.magnify(Double(ns.magnification), began: ns.phase.contains(.began),
+                                              ended: !ns.phase.isDisjoint(with: [.ended, .cancelled]))
+            } else if ns.type == .gesture, gestures.isSwiping {
+                let points = ns.allTouches().map(\.normalizedPosition)
+                if !points.isEmpty {
+                    let count = CGFloat(points.count)
+                    gestures.touches(centroid: CGPoint(x: points.map(\.x).reduce(0, +) / count,
+                                                       y: points.map(\.y).reduce(0, +) / count))
+                }
+            }
+        }
+        for gesture in recognized {
+            _ = reducer.append(.gesture(gesture), synthetic: false, to: buffer, now: Self.now)
+        }
+        return nil
+    }
     static var now: UInt64 { NativePairingClock.milliseconds }
+}
+
+/// Private CGS gesture event types and fields, as used by joshuarli/iss and
+/// maman/pace. Undocumented but stable across macOS 14-27.
+enum MacGestureField {
+    static let cgsType = CGEventField(rawValue: 55)!
+    static let hidType = CGEventField(rawValue: 110)!
+    static let swipeMotion = CGEventField(rawValue: 123)!
+    static let phase = CGEventField(rawValue: 132)!
+    static let gestureEvent: Int64 = 29
+    static let dockControlEvent: Int64 = 30
+    static let dockSwipe: Int64 = 23  // kIOHIDEventTypeDockSwipe
+    static let tapMask = CGEventMask(1) << 29 | CGEventMask(1) << 30
 }
 
 /// Explicitly started global session event tap. Construction performs no capture
@@ -543,14 +604,21 @@ public final class MacInputCapture: Sendable {
                 guard let tap = installed, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
                     completion.resume(throwing: MacCaptureError.tapUnavailable); return
                 }
+                // Dock swipes and pinch reach a session tap; a HID tap may not see them.
+                // Without it gestures simply stay local, as before.
+                let gestureTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                                   eventsOfInterest: MacGestureField.tapMask, callback: callback, userInfo: userInfo)
+                let gestureSource = gestureTap.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
                 do { try MacBackgroundCursor.hideForCapture() } catch {
+                    if let gestureTap { CFMachPortInvalidate(gestureTap) }
                     CFMachPortInvalidate(tap)
                     completion.resume(throwing: error); return
                 }
                 defer { _ = CGDisplayShowCursor(CGMainDisplayID()) }
-                context.attach(tap: tap)
+                context.attach(tap: tap, gestureTap: gestureSource == nil ? nil : gestureTap)
                 let loop = CFRunLoopGetCurrent()
                 CFRunLoopAddSource(loop, source, .commonModes)
+                if let gestureSource { CFRunLoopAddSource(loop, gestureSource, .commonModes) }
                 let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
                     if let blocker = MacInputEnvironment.cached().captureBlocker {
                         buffer.stop(blocker == .secureInput ? .secureInput : .permissionRevoked)
@@ -559,6 +627,7 @@ public final class MacInputCapture: Sendable {
                 }
                 RunLoop.current.add(timer, forMode: .common)
                 CGEvent.tapEnable(tap: tap, enable: true)
+                if let gestureTap, gestureSource != nil { CGEvent.tapEnable(tap: gestureTap, enable: true) }
                 // Clear the window server's post-warp hardware suppression before the
                 // return warp arms it (Deskflow avoidHesitatingCursor; v1 CursorGuard).
                 MacEventSuppression.clear()
@@ -579,6 +648,11 @@ public final class MacInputCapture: Sendable {
                 withExtendedLifetime(context) { CFRunLoopRun() }
                 CGEvent.tapEnable(tap: tap, enable: false)
                 timer.invalidate(); CFRunLoopRemoveSource(loop, source, .commonModes); CFMachPortInvalidate(tap)
+                if let gestureTap {
+                    CGEvent.tapEnable(tap: gestureTap, enable: false)
+                    if let gestureSource { CFRunLoopRemoveSource(loop, gestureSource, .commonModes) }
+                    CFMachPortInvalidate(gestureTap)
+                }
             }
             thread.name = "DeskFuse v2 input capture"; thread.qualityOfService = .userInteractive; thread.start()
         }
