@@ -36,31 +36,37 @@ if [[ "$lan" == 1 ]]; then
   args+=(--lan --auto)
 fi
 
+edition="开发版"
+[[ "$lan" == 1 ]] && edition="局域网版"
+
+# 终端里经 build-tui.py 渲染成阶段进度条，完整日志写入 artifacts/build.log；管道/CI 下原样输出。
 os_name="$(uname -s)"
 case "$os_name" in
   Darwin)
-    exec python3 "$ROOT_DIR/interop/build-native-dev-app.py" \
-      ${args[@]+"${args[@]}"} ${passthrough[@]+"${passthrough[@]}"}
+    py=(python3)
+    script="$ROOT_DIR/interop/build-native-dev-app.py"
+    platform="macOS"
     ;;
   MINGW*|MSYS*|CYGWIN*)
     # Windows 上 WindowsApps 的 python3 可能是商店空壳，优先选择能正常执行的真实 Python 3。
-    py_cmd=""
     if command -v python >/dev/null 2>&1 && python -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
-      py_cmd="python"
+      py=(python)
     elif command -v python3 >/dev/null 2>&1 && python3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
-      py_cmd="python3"
+      py=(python3)
     elif command -v py >/dev/null 2>&1 && py -3 -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
-      exec py -3 "$ROOT_DIR/interop/build-windows-native-app.py" \
-        ${args[@]+"${args[@]}"} ${passthrough[@]+"${passthrough[@]}"}
+      py=(py -3)
     else
       echo "error: Python 3.10+ not found on Windows PATH" >&2
       exit 1
     fi
-    exec "$py_cmd" "$ROOT_DIR/interop/build-windows-native-app.py" \
-      ${args[@]+"${args[@]}"} ${passthrough[@]+"${passthrough[@]}"}
+    script="$ROOT_DIR/interop/build-windows-native-app.py"
+    platform="Windows"
     ;;
   *)
     echo "error: build.sh supports macOS and Windows (got: $os_name)" >&2
     exit 1
     ;;
 esac
+
+exec "${py[@]}" "$ROOT_DIR/scripts/build-tui.py" --title "DeskFuse · $platform $edition" -- \
+  "${py[@]}" "$script" ${args[@]+"${args[@]}"} ${passthrough[@]+"${passthrough[@]}"}
