@@ -476,13 +476,10 @@ private final class MacTapContext {
             if ns.type == .magnify {
                 recognized = gestures.magnify(Double(ns.magnification), began: ns.phase.contains(.began),
                                               ended: !ns.phase.isDisjoint(with: [.ended, .cancelled]))
+            } else if ns.type == .quickLook {
+                recognized = [.lookUp]
             } else if ns.type == .gesture, gestures.isSwiping {
-                let points = ns.allTouches().map(\.normalizedPosition)
-                if !points.isEmpty {
-                    let count = CGFloat(points.count)
-                    gestures.touches(centroid: CGPoint(x: points.map(\.x).reduce(0, +) / count,
-                                                       y: points.map(\.y).reduce(0, +) / count))
-                }
+                gestures.touches(ns.allTouches().map(\.normalizedPosition))
             }
         }
         for gesture in recognized {
