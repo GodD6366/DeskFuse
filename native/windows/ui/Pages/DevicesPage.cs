@@ -7,28 +7,39 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
-using Windows.ApplicationModel.DataTransfer;
-using Windows.UI;
+using Windows.Foundation;
 
 namespace DeskFuse.Windows;
 
 /// <summary>
-/// Devices page closely mirroring macOS DeskFuseApp/Pages/DevicesPage.swift:
-/// studio hardware product icons, floating dot-lattice topology hub & squircle peer tiles,
-/// teal wired link & floating latency badge, right hero-metric inspector with 5-bar signal indicator,
-/// and 2-column peer detail strip with bottom-right solid red unpair pill.
+/// Devices page aligned with macOS DeskFuseApp/Pages/DevicesPage.swift:
+/// a liquid-glass stage with the local hub centred and paired peers on a ring (paginated
+/// above 8), curved links tinted by latency with the medium shown by icon, a floating
+/// latency badge per link, the 248 px inspector, and the same bottom selection strip
+/// (three local cards, or route + LAN-update cards for a peer).
 /// </summary>
 public sealed class DevicesPage : UserControl, IRefreshablePage
 {
     private readonly IAppShell _shell;
     private EngineState _state = new();
-    private bool _selectPeer = true;
+    private bool _selectPeer;
     private string? _selectedPeerKey;
+    private int _topologyPage;
 
-    private readonly StackPanel _rootStack = new() { Spacing = 14, MaxWidth = 1080 };
+    private readonly StackPanel _rootStack = new() { Spacing = 12, MaxWidth = 1080 };
     private string _hostDraft = "";
     private string _portDraft = "";
     private string _draftForPeerKey = "";
+
+    // macOS DFType sizes (DFTokens.swift) so both platforms share one type scale.
+    private const double FontTiny = 10;
+    private const double FontCaption = 11;
+    private const double FontDetail = 12;
+    private const double FontBody = 13;
+    private const double FontSection = 12.5;
+    private const double FontTitle = 15;
+    private const double FontHeroMetric = 36;
+    private const double FontMetricSmall = 17;
 
     private List<PeerStateInfo> AllPeers()
     {
@@ -74,18 +85,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         return primary;
     }
 
-    private string TrustProvenanceLabel(PeerStateInfo peer)
-    {
-        var date = DFFormat.ShortDateFromSeconds(peer.TrustedAtEpochSeconds);
-        if (peer.IsNetworkIntroduced)
-        {
-            if (!string.IsNullOrWhiteSpace(peer.IntroducedByName))
-                return $"经由「{peer.IntroducedByName}」自动加入 · {date}";
-            return $"自动加入网络 · {date}";
-        }
-        return peer.TrustedAtEpochSeconds > 0 ? $"配对于 {date}" : "双向证书已互信";
-    }
-
     public DevicesPage(IAppShell shell)
     {
         _shell = shell;
@@ -94,10 +93,12 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             HorizontalScrollMode = ScrollMode.Disabled,
-            Padding = new Thickness(20, 14, 20, 22),
+            Padding = new Thickness(20, 12, 20, 24),
             Content = _rootStack,
         };
     }
+
+    private int OnlineCount() => AllPeers().Count(p => p.Connected);
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
@@ -110,9 +111,11 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         }
         else if (_selectPeer && (string.IsNullOrEmpty(_selectedPeerKey) || peers.All(p => p.DeviceKey != _selectedPeerKey)))
         {
-            var primary = peers.FirstOrDefault(p => p.IsPrimary) ?? peers[0];
-            _selectedPeerKey = primary.DeviceKey;
+            _selectPeer = false;
+            _selectedPeerKey = null;
         }
+        _topologyPage = DevicesTopologyPlanner.ClampedPage(_topologyPage, peers.Count);
+
         var sel = SelectedPeer();
         if (sel is not null && _draftForPeerKey != sel.DeviceKey)
         {
@@ -134,6 +137,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
     private void Rebuild()
     {
+        _topologyPage = DevicesTopologyPlanner.ClampedPage(_topologyPage, AllPeers().Count);
         _rootStack.Children.Clear();
 
         // 1. Incoming pairing approval card (receiverConfirmation)
@@ -142,7 +146,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             _rootStack.Children.Add(BuildIncomingPairBanner(pending));
         }
 
-        // 3. Error / transient status banner
+        // 2. Error / transient status banner
         if (_state.Phase == "error" && !string.IsNullOrWhiteSpace(_state.Status))
         {
             _rootStack.Children.Add(BuildBanner(_state.Status, isWarning: true));
@@ -154,10 +158,10 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             _rootStack.Children.Add(BuildBanner(_state.Status, isWarning: false));
         }
 
-        // 4. Network Topology Well + Right Inspector Card (matching macOS DevicesPage)
+        // 3. Liquid-glass topology stage + right inspector
         _rootStack.Children.Add(BuildNetworkWell());
 
-        // 5. Bottom Selection Strip (Local 3-card bento OR macOS 2-column Peer detail strip)
+        // 4. Bottom selection strip (local cards or peer detail cards)
         _rootStack.Children.Add(BuildBottomSection());
     }
 
@@ -186,7 +190,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         textStack.Children.Add(new TextBlock
         {
             Text = "允许后将保存互信，并与网内已配对设备自动互联。",
-            FontSize = 12,
+            FontSize = FontDetail,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
         });
         Grid.SetColumn(textStack, 1);
@@ -239,7 +243,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         row.Children.Add(new TextBlock
         {
             Text = text,
-            FontSize = 12.5,
+            FontSize = FontDetail,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
         });
@@ -248,43 +252,62 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     }
 
     // =========================================================================
-    // MARK: - Network Topology Well (macOS DevicesPage.swift exact structure)
+    // MARK: - Network stage (macOS networkWell)
     // =========================================================================
 
     private UIElement BuildNetworkWell()
     {
+        var peers = AllPeers();
+        var pageCount = DevicesTopologyPlanner.PageCount(peers.Count);
+        var visible = DevicesTopologyPlanner.PageSlice(peers, _topologyPage);
+
         var well = new Border
         {
             Background = DFTheme.Brush("DFCanvasWellBrush"),
             BorderBrush = DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(20),
-            MinHeight = 376,
+            MinHeight = visible.Count > 6 || pageCount > 1 ? 420 : 340,
         };
 
         var outerGrid = new Grid();
         outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(268) });
+        outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(248) });
 
-        // Left: Dot Lattice Topology Map
+        // Left: dot lattice + curved links + ring nodes
         var mapArea = new Grid();
         var dotCanvas = new Canvas { IsHitTestVisible = false };
         dotCanvas.SizeChanged += (_, e) => DFTheme.PopulateDotLattice(dotCanvas, e.NewSize.Width, e.NewSize.Height);
         mapArea.Children.Add(dotCanvas);
 
-        // Top-left floating glass control cluster (matches macOS wellControls!)
+        var stage = new Canvas { Background = new SolidColorBrush(Colors.Transparent) };
+        mapArea.Children.Add(stage);
+
+        var selectedKey = SelectedPeer()?.DeviceKey;
+        stage.SizeChanged += (_, e) =>
+        {
+            if (e.NewSize.Width > 40 && e.NewSize.Height > 40)
+                RenderStage(stage, visible, selectedKey, pageCount);
+        };
+
+        // Top-left floating glass controls (online pill / refresh / 添加电脑)
         mapArea.Children.Add(BuildWellControls());
-
-        // Center Hub (borderless floating Windows PC product icon) + Teal Link + Peer Squircle Tile
-        mapArea.Children.Add(BuildTopologyNodes());
-
-        // Bottom-left minimal medium legend (matches macOS mapLegend!)
-        mapArea.Children.Add(BuildMapLegend());
+        // Bottom-left pagination + latency legend
+        var bottomLeft = new StackPanel
+        {
+            Spacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(18, 0, 0, 14),
+        };
+        if (pageCount > 1) bottomLeft.Children.Add(BuildPaginationBar(pageCount, peers.Count));
+        bottomLeft.Children.Add(BuildMapLegend(visible));
+        mapArea.Children.Add(bottomLeft);
 
         Grid.SetColumn(mapArea, 0);
         outerGrid.Children.Add(mapArea);
 
-        // Right Inspector Card
+        // Right inspector
         var inspector = BuildInspectorCard();
         inspector.Margin = new Thickness(0, 12, 12, 12);
         Grid.SetColumn(inspector, 1);
@@ -302,32 +325,24 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(18, 16, 0, 0),
+            Margin = new Thickness(16, 14, 0, 0),
         };
 
-        // 1. Online summary glass capsule ("● 2 / 3 在线" / "● 未配对")
         var peers = AllPeers();
-        int totalPeers = peers.Count;
-        int onlinePeers = peers.Count(p => p.Connected);
-        var pillRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        var dotColor = totalPeers == 0
+        var online = peers.Count(p => p.Connected);
+
+        var pillRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        var dotColor = peers.Count == 0
             ? DFTheme.Brush("DFTertiaryTextBrush")
-            : (onlinePeers > 0 ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFWarningBrush"));
+            : (online > 0 ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFWarningBrush"));
         pillRow.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = dotColor, VerticalAlignment = VerticalAlignment.Center });
-        if (totalPeers > 0)
+        if (peers.Count == 0)
         {
             pillRow.Children.Add(new TextBlock
             {
-                Text = onlinePeers.ToString(),
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            pillRow.Children.Add(new TextBlock
-            {
-                Text = onlinePeers > 0 ? $"/ {totalPeers} 在线" : $"/ {totalPeers} 离线",
-                FontSize = 12,
+                Text = "尚无配对设备",
+                FontSize = FontCaption,
+                FontWeight = FontWeights.Medium,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Center,
             });
@@ -336,8 +351,17 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         {
             pillRow.Children.Add(new TextBlock
             {
-                Text = "未配对",
-                FontSize = 12,
+                Text = online.ToString(),
+                FontSize = FontCaption,
+                FontWeight = FontWeights.SemiBold,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            pillRow.Children.Add(new TextBlock
+            {
+                Text = $"/ {peers.Count} 在线",
+                FontSize = FontCaption,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Center,
             });
@@ -354,34 +378,27 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Child = pillRow,
         });
 
-        // 2. Circular refresh glass icon button (30x30)
         var refreshBtn = new Button
         {
             Style = DFTheme.Style("DFCircleIconButton"),
             Width = 30,
             Height = 30,
             CornerRadius = new CornerRadius(15),
-            Content = DFIcons.Make(DFIconKind.RefreshCw, 13, DFTheme.Brush("DFSecondaryTextBrush")),
+            Content = DFIcons.Make(DFIconKind.RefreshCw, 13.5, DFTheme.Brush("DFSecondaryTextBrush")),
         };
-        ToolTipService.SetToolTip(refreshBtn, "刷新附近设备");
-        refreshBtn.Click += (_, _) =>
-        {
-            _shell.Engine.RefreshDiscovery();
-            _shell.ShowToast("正在刷新局域网发现…");
-            _shell.RefreshNow();
-        };
+        ToolTipService.SetToolTip(refreshBtn, "刷新设备");
+        refreshBtn.Click += (_, _) => RefreshDevices();
         bar.Children.Add(refreshBtn);
 
-        // 3. "+ 添加电脑" pill (macOS rule: solid dark CTA when empty, soft white glass pill when paired!)
         var addBtn = new Button
         {
-            Style = DFTheme.Style(_state.Trusted ? "DFGlassPillButton" : "DFPrimaryCtaButton"),
+            Style = DFTheme.Style(peers.Count == 0 ? "DFPrimaryCtaButton" : "DFGlassPillButton"),
             Height = 30,
             MinHeight = 30,
             CornerRadius = new CornerRadius(15),
             Padding = new Thickness(13, 0, 14, 0),
         };
-        var addFg = _state.Trusted ? DFTheme.Brush("DFPrimaryTextBrush") : DFTheme.Brush("DFPrimaryCtaFgBrush");
+        var addFg = peers.Count == 0 ? DFTheme.Brush("DFPrimaryCtaFgBrush") : DFTheme.Brush("DFPrimaryTextBrush");
         var addRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
         addRow.Children.Add(DFIcons.Make(DFIconKind.Plus, 12, addFg, 2.1));
         addRow.Children.Add(new TextBlock { Text = "添加电脑", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = addFg });
@@ -392,387 +409,547 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         return bar;
     }
 
-    private UIElement BuildTopologyNodes()
+    private void RefreshDevices()
     {
-        var peers = AllPeers();
-        var selectedPeer = SelectedPeer();
-        bool localSelected = selectedPeer is null;
-        bool multiPeer = peers.Count > 1;
-
-        var nodesGrid = new Grid
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = multiPeer ? new Thickness(16, 46, 16, 18) : new Thickness(20, 26, 20, 20),
-        };
-        nodesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); // Hub label ("本机 / PC")
-        nodesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(multiPeer ? 96 : 104) }); // Floating Hub Icon
-        nodesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = multiPeer ? GridLength.Auto : new GridLength(168) }); // Teal Link + Floating Pill
-        nodesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = multiPeer ? GridLength.Auto : new GridLength(136) }); // Peer Tile(s)
-
-        // 0. Hub Label cleanly on the left (exact macOS DevicesPage.swift hubLabel!)
-        var hubLabel = new StackPanel
-        {
-            Spacing = 1,
-            VerticalAlignment = VerticalAlignment.Center,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 0, 10, 0),
-        };
-        hubLabel.Children.Add(new TextBlock
-        {
-            Text = "本机",
-            FontSize = 11,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-            HorizontalAlignment = HorizontalAlignment.Right,
-        });
-        hubLabel.Children.Add(new TextBlock
-        {
-            Text = _state.LocalDeviceName,
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            MaxLines = 1,
-        });
-        Grid.SetColumn(hubLabel, 0);
-        nodesGrid.Children.Add(hubLabel);
-
-        // 1. Hub Node — floating studio Windows PC icon directly on dot lattice (circular halo only when selected!)
-        var hubHost = new Grid
-        {
-            Width = 98,
-            Height = 98,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Background = new SolidColorBrush(Colors.Transparent),
-        };
-        if (localSelected)
-        {
-            hubHost.Children.Add(new Ellipse
-            {
-                Width = 94,
-                Height = 94,
-                Fill = DFTheme.Brush("DFSelectionWashBrush"),
-                Stroke = DFTheme.Brush("DFAccentBrush"),
-                StrokeThickness = 1.6,
-            });
-        }
-        hubHost.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, 82, preferWindows: true));
-        hubHost.PointerPressed += (_, _) => { _selectPeer = false; Rebuild(); };
-        Grid.SetColumn(hubHost, 1);
-        nodesGrid.Children.Add(hubHost);
-
-        FrameworkElement BuildLinkElement(PeerStateInfo? peer, double lineLength)
-        {
-            bool connected = peer?.Connected ?? false;
-            bool connecting = peer?.Connecting ?? (_state.Phase is "pairing" or "connecting");
-            bool waiting = peer?.WaitingForConnection ?? false;
-            long rtt = peer?.PingRttMs ?? -1;
-
-            var linkGrid = new Grid
-            {
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            var lineStroke = connected ? DFTheme.Brush("DFTealLinkBrush") : DFTheme.Brush("DFDashedBorderBrush");
-            linkGrid.Children.Add(new Line
-            {
-                X1 = 0,
-                Y1 = 14,
-                X2 = lineLength,
-                Y2 = 14,
-                Stroke = lineStroke,
-                StrokeThickness = connected ? 2.2 : 1.6,
-                StrokeDashArray = connected ? null : new DoubleCollection { 4, 4 },
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-
-            var badgeContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-            if (connected)
-            {
-                badgeContent.Children.Add(DFIcons.Make(DFIconKind.Link, 11.5, DFTheme.Brush("DFTealLinkBrush"), 2.0));
-                badgeContent.Children.Add(new TextBlock
-                {
-                    Text = rtt >= 0 ? (rtt == 0 ? "<1 ms" : $"{rtt} ms") : "已连接",
-                    FontSize = 11.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-            }
-            else
-            {
-                var badgeLabel = peer is null
-                    ? (_state.Phase == "pairing" ? "配对中" : "未配对")
-                    : (connecting ? "连接中" : (waiting ? "等待连接" : "离线"));
-                badgeContent.Children.Add(new Ellipse
-                {
-                    Width = 6,
-                    Height = 6,
-                    Fill = connecting ? DFTheme.Brush("DFWarningBrush") : DFTheme.Brush("DFTertiaryTextBrush"),
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-                badgeContent.Children.Add(new TextBlock
-                {
-                    Text = badgeLabel,
-                    FontSize = 11.5,
-                    FontWeight = FontWeights.Medium,
-                    Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-            }
-
-            linkGrid.Children.Add(new Border
-            {
-                Background = DFTheme.Brush("DFCardBackgroundBrush"),
-                BorderBrush = connected ? DFTheme.Brush("DFTealSoftBrush") : DFTheme.Brush("DFBorderBrush"),
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(13),
-                Height = 26,
-                Padding = new Thickness(10, 0, 10, 0),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = badgeContent,
-            });
-            return linkGrid;
-        }
-
-        FrameworkElement BuildPeerTile(PeerStateInfo peer, bool compact)
-        {
-            var peerCopy = peer;
-            bool peerSelected = selectedPeer?.DeviceKey == peerCopy.DeviceKey;
-
-            void OnSelectPeer()
-            {
-                _selectPeer = true;
-                _selectedPeerKey = peerCopy.DeviceKey;
-                _draftForPeerKey = peerCopy.DeviceKey;
-                _hostDraft = peerCopy.Host;
-                _portDraft = peerCopy.MainPort > 0 ? peerCopy.MainPort.ToString() : "";
-                if (!peerCopy.IsPrimary && !string.IsNullOrEmpty(peerCopy.DeviceKey))
-                {
-                    _shell.Engine.SelectPeer(peerCopy.DeviceKey);
-                }
-                Rebuild();
-            }
-
-            if (compact)
-            {
-                // Horizontal compact peer pill card for multi-peer mesh (fits 4+ peers cleanly inside well)
-                var row = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    Spacing = 10,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                row.Children.Add(DFDeviceIcons.Create(
-                    peerCopy.DisplayName,
-                    38,
-                    preferWindows: false,
-                    statusDotBrush: peerCopy.Connected ? DFTheme.Brush("DFSuccessBrush") : null));
-
-                var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 152 };
-                textCol.Children.Add(new TextBlock
-                {
-                    Text = peerCopy.DisplayName,
-                    FontSize = 12,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = peerCopy.Connected ? DFTheme.Brush("DFPrimaryTextBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    MaxLines = 1,
-                });
-                textCol.Children.Add(new TextBlock
-                {
-                    Text = peerCopy.IsNetworkIntroduced ? "网内自动加入" : "直接配对",
-                    FontSize = 10.5,
-                    Foreground = DFTheme.Brush("DFTertiaryTextBrush"),
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    MaxLines = 1,
-                });
-                row.Children.Add(textCol);
-
-                var card = new Border
-                {
-                    Width = 216,
-                    Padding = new Thickness(10, 7, 12, 7),
-                    CornerRadius = new CornerRadius(14),
-                    Background = peerSelected ? DFTheme.Brush("DFSelectionWashBrush") : DFTheme.Brush("DFCardBackgroundBrush"),
-                    BorderBrush = peerSelected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
-                    BorderThickness = new Thickness(peerSelected ? 1.6 : 1),
-                    Child = row,
-                };
-                card.PointerPressed += (_, _) => OnSelectPeer();
-                return card;
-            }
-
-            double tileSize = peerSelected ? 82 : 74;
-            var outerTile = new StackPanel
-            {
-                Spacing = 7,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Background = new SolidColorBrush(Colors.Transparent),
-            };
-
-            var tileHost = new Grid
-            {
-                Width = tileSize + 10,
-                Height = tileSize + 10,
-                HorizontalAlignment = HorizontalAlignment.Center,
-            };
-            if (peerSelected)
-            {
-                tileHost.Children.Add(new Border
-                {
-                    Width = tileSize + 8,
-                    Height = tileSize + 8,
-                    CornerRadius = new CornerRadius(22),
-                    Background = DFTheme.Brush("DFSelectionWashBrush"),
-                });
-            }
-            tileHost.Children.Add(new Border
-            {
-                Width = tileSize,
-                Height = tileSize,
-                CornerRadius = new CornerRadius(peerSelected ? 18 : 16),
-                Background = DFTheme.Brush("DFCardBackgroundBrush"),
-                BorderBrush = peerSelected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
-                BorderThickness = new Thickness(peerSelected ? 1.8 : 1),
-                Child = DFDeviceIcons.Create(
-                    peerCopy.DisplayName,
-                    tileSize - 14,
-                    preferWindows: false,
-                    statusDotBrush: peerCopy.Connected ? DFTheme.Brush("DFSuccessBrush") : null),
-            });
-            outerTile.Children.Add(tileHost);
-            outerTile.Children.Add(new TextBlock
-            {
-                Text = peerCopy.DisplayName,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = peerCopy.Connected ? DFTheme.Brush("DFPrimaryTextBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                MaxLines = 1,
-                MaxWidth = 140,
-            });
-            outerTile.PointerPressed += (_, _) => OnSelectPeer();
-            return outerTile;
-        }
-
-        if (peers.Count == 0)
-        {
-            var linkEl = BuildLinkElement(null, 166);
-            Grid.SetColumn(linkEl, 2);
-            nodesGrid.Children.Add(linkEl);
-
-            var addStack = new StackPanel
-            {
-                Spacing = 7,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Background = new SolidColorBrush(Colors.Transparent),
-            };
-            var dashedHost = new Grid { Width = 74, Height = 74, HorizontalAlignment = HorizontalAlignment.Center };
-            dashedHost.Children.Add(new Rectangle
-            {
-                Width = 74,
-                Height = 74,
-                RadiusX = 16,
-                RadiusY = 16,
-                Fill = DFTheme.Brush("DFCardBackgroundBrush"),
-                Stroke = DFTheme.Brush("DFDashedBorderBrush"),
-                StrokeThickness = 1.2,
-                StrokeDashArray = new DoubleCollection { 4, 3 },
-            });
-            dashedHost.Children.Add(DFIcons.Make(DFIconKind.Plus, 22, DFTheme.Brush("DFAccentBrush"), 1.9));
-            addStack.Children.Add(dashedHost);
-            addStack.Children.Add(new TextBlock
-            {
-                Text = "添加电脑",
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-            });
-            addStack.PointerPressed += (_, _) => _shell.OpenPairDialog();
-            Grid.SetColumn(addStack, 3);
-            nodesGrid.Children.Add(addStack);
-        }
-        else if (peers.Count == 1)
-        {
-            var linkEl = BuildLinkElement(peers[0], 166);
-            Grid.SetColumn(linkEl, 2);
-            nodesGrid.Children.Add(linkEl);
-
-            var rightNode = BuildPeerTile(peers[0], compact: false);
-            Grid.SetColumn(rightNode, 3);
-            nodesGrid.Children.Add(rightNode);
-        }
-        else
-        {
-            var multiStack = new StackPanel
-            {
-                Spacing = 9,
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Left,
-            };
-            foreach (var p in peers)
-            {
-                var rowGrid = new Grid { ColumnSpacing = 8 };
-                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(108) });
-                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                var linkEl = BuildLinkElement(p, 102);
-                Grid.SetColumn(linkEl, 0);
-                rowGrid.Children.Add(linkEl);
-                var tile = BuildPeerTile(p, compact: true);
-                Grid.SetColumn(tile, 1);
-                rowGrid.Children.Add(tile);
-                multiStack.Children.Add(rowGrid);
-            }
-            Grid.SetColumn(multiStack, 2);
-            Grid.SetColumnSpan(multiStack, 2);
-            nodesGrid.Children.Add(multiStack);
-        }
-
-        return nodesGrid;
+        _shell.Engine.RefreshDiscovery();
+        _shell.RefreshNow();
     }
 
-    private UIElement BuildMapLegend()
+    private UIElement BuildMapLegend(IReadOnlyList<PeerStateInfo> peers)
     {
-        var legend = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 14,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Margin = new Thickness(18, 0, 0, 14),
-        };
+        var legend = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        if (peers.Count == 0) return legend;
 
-        bool anyOnline = AllPeers().Any(p => p.Connected);
-        var activeBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        activeBar.Children.Add(new Border
+        var infos = peers.Select(peer => new
         {
-            Width = 14,
-            Height = 3,
-            CornerRadius = new CornerRadius(1.5),
-            Background = anyOnline ? DFTheme.Brush("DFTealLinkBrush") : DFTheme.Brush("DFTertiaryTextBrush"),
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        activeBar.Children.Add(new TextBlock
+            Medium = MediumFor(peer),
+            Rtt = RttFor(peer),
+        }).ToList();
+
+        var tiers = new (int Level, string Label)[]
         {
-            Text = anyOnline ? "局域网" : "离线",
-            FontSize = 11,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-        });
-        legend.Children.Add(activeBar);
+            (3, "≤ 6 ms"),
+            (2, "≤ 20 ms"),
+            (1, "> 20 ms"),
+        };
+        foreach (var (level, label) in tiers)
+        {
+            var present = infos.Any(info => info.Medium.IsActive() &&
+                Math.Min(3, LinkLatency.Level(info.Rtt)) == level);
+            if (!present) continue;
+            var item = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+            item.Children.Add(new Border
+            {
+                Width = 14,
+                Height = 3,
+                CornerRadius = new CornerRadius(1.5),
+                Background = DFTheme.Brush(LinkLatency.TintBrushKey(level)),
+            });
+            item.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = FontTiny,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            });
+            legend.Children.Add(item);
+        }
+
+        if (infos.Any(info => !info.Medium.IsActive()))
+        {
+            var item = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+            item.Children.Add(new Border
+            {
+                Width = 14,
+                Height = 3,
+                CornerRadius = new CornerRadius(1.5),
+                BorderBrush = DFTheme.Brush("DFTertiaryTextBrush"),
+                BorderThickness = new Thickness(1.5),
+                Background = new SolidColorBrush(Colors.Transparent),
+            });
+            item.Children.Add(new TextBlock
+            {
+                Text = "离线",
+                FontSize = FontTiny,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            });
+            legend.Children.Add(item);
+        }
 
         return legend;
     }
 
+    private UIElement BuildPaginationBar(int pageCount, int totalPeers)
+    {
+        var page = _topologyPage;
+        var track = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+
+        var prev = GlassIconButton(DFIconKind.ChevronLeft, 12.5, 24);
+        prev.IsEnabled = page > 0;
+        prev.Click += (_, _) =>
+        {
+            if (_topologyPage > 0) _topologyPage--;
+            Rebuild();
+        };
+        track.Children.Add(prev);
+
+        var dots = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+        for (var index = 0; index < pageCount; index++)
+        {
+            var target = index;
+            var active = index == page;
+            var dotButton = new Button
+            {
+                Background = new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(2, 6, 2, 6),
+                MinHeight = 0,
+                MinWidth = 0,
+            };
+            dotButton.Content = new Border
+            {
+                Width = active ? 18 : 6,
+                Height = 6,
+                CornerRadius = new CornerRadius(3),
+                Background = active ? DFTheme.Brush("DFAccentBrush") : WithOpacity(DFTheme.Brush("DFTertiaryTextBrush"), 0.38),
+            };
+            dotButton.Click += (_, _) =>
+            {
+                _topologyPage = target;
+                Rebuild();
+            };
+            dots.Children.Add(dotButton);
+        }
+        track.Children.Add(dots);
+
+        track.Children.Add(new TextBlock
+        {
+            Text = $"第 {page + 1}/{pageCount} 页 · 共 {totalPeers} 台",
+            FontSize = FontTiny,
+            FontWeight = FontWeights.Medium,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 4, 0),
+        });
+
+        var next = GlassIconButton(DFIconKind.ChevronRight, 12.5, 24);
+        next.IsEnabled = page < pageCount - 1;
+        next.Click += (_, _) =>
+        {
+            if (_topologyPage < pageCount - 1) _topologyPage++;
+            Rebuild();
+        };
+        track.Children.Add(next);
+
+        return new Border
+        {
+            Background = DFTheme.Brush("DFControlPillBgBrush"),
+            BorderBrush = DFTheme.Brush("DFBorderBrush"),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(15),
+            Padding = new Thickness(3),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = track,
+        };
+    }
+
+    private Button GlassIconButton(DFIconKind icon, double size, double box)
+    {
+        return new Button
+        {
+            Style = DFTheme.Style("DFCircleIconButton"),
+            Width = box,
+            Height = box,
+            CornerRadius = new CornerRadius(box / 2),
+            Content = DFIcons.Make(icon, size, DFTheme.Brush("DFSecondaryTextBrush")),
+        };
+    }
+
     // =========================================================================
-    // MARK: - Right Inspector Panel (exact match to macOS Image 4!)
+    // MARK: - Ring rendering (links, badges, hub, peer tiles)
+    // =========================================================================
+
+    private void RenderStage(Canvas stage, IReadOnlyList<PeerStateInfo> peers, string? focusedKey, int pageCount)
+    {
+        stage.Children.Clear();
+        var width = stage.ActualWidth;
+        var height = stage.ActualHeight;
+        if (width < 40 || height < 40) return;
+
+        var descriptors = peers.Select(peer => new TopologyPeerDescriptor
+        {
+            Id = peer.DeviceKey,
+            Medium = MediumFor(peer),
+            BadgeText = BadgeFor(peer),
+            Reconnecting = peer.Connecting,
+            RttMilliseconds = RttFor(peer),
+        }).ToList();
+
+        var layout = DevicesTopologyPlanner.Layout(width, height, descriptors, pageCount > 1 ? 72 : 40);
+        foreach (var node in layout.Nodes) node.Segment.Highlighted = node.Id == focusedKey;
+
+        foreach (var node in layout.Nodes) AddLink(stage, node.Segment);
+        foreach (var node in layout.Nodes)
+        {
+            if (!string.IsNullOrEmpty(node.Segment.BadgeText))
+                AddLinkBadge(stage, node);
+        }
+
+        AddHubLabel(stage, layout.HubLabelCenter);
+        AddHub(stage, layout.HubCenter, focusedKey is null);
+
+        if (peers.Count == 0)
+        {
+            AddAddNode(stage, layout.Nodes[0].Center);
+            return;
+        }
+
+        foreach (var node in layout.Nodes)
+        {
+            var peer = peers.FirstOrDefault(p => p.DeviceKey == node.Id);
+            if (peer is null) continue;
+            AddPeerNode(stage, peer, node, focusedKey == node.Id);
+        }
+    }
+
+    private void AddLink(Canvas stage, TopologySegment segment)
+    {
+        var tint = DFTheme.Brush(segment.TintBrushKey);
+        var active = segment.Medium.IsActive();
+        var emphasized = segment.Highlighted && active;
+        var weight = emphasized ? 1.6 : 1.0;
+
+        if (emphasized)
+        {
+            stage.Children.Add(MakePath(segment, WithOpacity(tint, 0.24), 11));
+        }
+
+        switch (segment.Medium)
+        {
+            case DeviceLinkMedium.Thunderbolt:
+                stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.24 : 0.16), 6.0 * weight));
+                stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.88 : 0.82), 2.0 * weight));
+                AddTerminalNode(stage, segment.From, tint);
+                AddTerminalNode(stage, segment.To, tint);
+                break;
+            case DeviceLinkMedium.Wired:
+                stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.22 : 0.14), 5.2 * weight));
+                stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.84 : 0.78), 1.85 * weight));
+                AddTerminalNode(stage, segment.From, tint);
+                AddTerminalNode(stage, segment.To, tint);
+                break;
+            case DeviceLinkMedium.Wifi:
+                stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.16 : 0.10), 4.4 * weight));
+                stage.Children.Add(MakePath(
+                    segment,
+                    WithOpacity(tint, 0.68),
+                    1.9 * weight,
+                    new DoubleCollection { 5, 6 }));
+                AddTerminalNode(stage, segment.From, tint);
+                AddTerminalNode(stage, segment.To, tint);
+                break;
+            default:
+                var tertiary = DFTheme.Brush("DFTertiaryTextBrush");
+                stage.Children.Add(MakePath(
+                    segment,
+                    WithOpacity(tertiary, DFTheme.IsDark ? 0.56 : 0.46),
+                    1.65,
+                    new DoubleCollection { 4.5, 5 }));
+                AddTerminalNode(stage, segment.From, tertiary);
+                AddTerminalNode(stage, segment.To, tertiary);
+                break;
+        }
+    }
+
+    private static Path MakePath(TopologySegment segment, Brush brush, double thickness, DoubleCollection? dash = null)
+    {
+        var geometry = new PathGeometry();
+        var figure = new PathFigure { StartPoint = ToPoint(segment.From), IsClosed = false, IsFilled = false };
+        figure.Segments.Add(new BezierSegment
+        {
+            Point1 = ToPoint(segment.Control1),
+            Point2 = ToPoint(segment.Control2),
+            Point3 = ToPoint(segment.To),
+        });
+        geometry.Figures.Add(figure);
+        return new Path
+        {
+            Data = geometry,
+            Stroke = brush,
+            StrokeThickness = thickness,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            StrokeLineJoin = PenLineJoin.Round,
+            StrokeDashArray = dash,
+            IsHitTestVisible = false,
+        };
+    }
+
+    private void AddTerminalNode(Canvas stage, TopologyPoint point, Brush tint)
+    {
+        var outer = new Ellipse
+        {
+            Width = 8.4,
+            Height = 8.4,
+            Fill = DFTheme.Brush("DFCardBackgroundBrush"),
+            Stroke = WithOpacity(tint, 0.86),
+            StrokeThickness = 1.5,
+            IsHitTestVisible = false,
+        };
+        Canvas.SetLeft(outer, point.X - 4.2);
+        Canvas.SetTop(outer, point.Y - 4.2);
+        stage.Children.Add(outer);
+
+        var inner = new Ellipse
+        {
+            Width = 3.4,
+            Height = 3.4,
+            Fill = tint,
+            IsHitTestVisible = false,
+        };
+        Canvas.SetLeft(inner, point.X - 1.7);
+        Canvas.SetTop(inner, point.Y - 1.7);
+        stage.Children.Add(inner);
+    }
+
+    private void AddLinkBadge(Canvas stage, TopologyNode node)
+    {
+        var segment = node.Segment;
+        var active = segment.Medium.IsActive();
+        var tint = DFTheme.Brush(segment.TintBrushKey);
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(DFIcons.Make(
+            segment.Medium.Icon(),
+            11,
+            active ? tint : DFTheme.Brush("DFSecondaryTextBrush"),
+            1.9));
+        row.Children.Add(new TextBlock
+        {
+            Text = segment.BadgeText,
+            FontSize = FontTiny,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
+            Foreground = segment.Highlighted ? tint : DFTheme.Brush("DFPrimaryTextBrush"),
+            MaxLines = 1,
+        });
+
+        var badge = new Border
+        {
+            Background = DFTheme.Brush(segment.Highlighted ? "DFGlassSelectedBlockFillBrush" : "DFCardBackgroundBrush"),
+            BorderBrush = segment.Highlighted
+                ? WithOpacity(tint, DFTheme.IsDark ? 0.62 : 0.5)
+                : (active ? WithOpacity(tint, DFTheme.IsDark ? 0.42 : 0.34) : DFTheme.Brush("DFBorderBrush")),
+            BorderThickness = new Thickness(0.75),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(9, 3.5, 9, 3.5),
+            Child = row,
+            IsHitTestVisible = false,
+        };
+        badge.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var w = badge.DesiredSize.Width;
+        var h = badge.DesiredSize.Height;
+        Canvas.SetLeft(badge, node.BadgeCenter.X - w / 2);
+        Canvas.SetTop(badge, node.BadgeCenter.Y - h / 2);
+        stage.Children.Add(badge);
+    }
+
+    private void AddHubLabel(Canvas stage, TopologyPoint center)
+    {
+        var stack = new StackPanel
+        {
+            Width = DevicesTopologyPlanner.HubLabelWidth,
+            Spacing = 1,
+        };
+        stack.Children.Add(new TextBlock
+        {
+            Text = "本机",
+            FontSize = FontTiny,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = _state.LocalDeviceName,
+            FontSize = FontDetail,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            MaxLines = 1,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        stack.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Canvas.SetLeft(stack, center.X - DevicesTopologyPlanner.HubLabelWidth);
+        Canvas.SetTop(stack, center.Y - stack.DesiredSize.Height / 2);
+        stage.Children.Add(stack);
+    }
+
+    private void AddHub(Canvas stage, TopologyPoint center, bool selected)
+    {
+        var size = 96.0;
+        var host = new Grid
+        {
+            Width = size,
+            Height = size,
+            Background = new SolidColorBrush(Colors.Transparent),
+        };
+        if (selected)
+        {
+            host.Children.Add(new Ellipse
+            {
+                Width = DevicesTopologyPlanner.HubSize,
+                Height = DevicesTopologyPlanner.HubSize,
+                Fill = DFTheme.Brush("DFSelectionWashBrush"),
+                Stroke = DFTheme.Brush("DFAccentBrush"),
+                StrokeThickness = 1.75,
+            });
+        }
+        host.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, DevicesTopologyPlanner.HubSize, preferWindows: true));
+        host.PointerPressed += (_, _) =>
+        {
+            _selectPeer = false;
+            _selectedPeerKey = null;
+            Rebuild();
+        };
+        Canvas.SetLeft(host, center.X - size / 2);
+        Canvas.SetTop(host, center.Y - size / 2);
+        stage.Children.Add(host);
+    }
+
+    private void AddPeerNode(Canvas stage, PeerStateInfo peer, TopologyNode node, bool selected)
+    {
+        var tile = selected ? DevicesTopologyPlanner.SelectedTileSize : DevicesTopologyPlanner.TileSize;
+        var radius = selected ? 16 : 12;
+        var name = new TextBlock
+        {
+            Text = peer.DisplayName,
+            FontSize = FontCaption,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = peer.Connected ? DFTheme.Brush("DFPrimaryTextBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            MaxWidth = DevicesTopologyPlanner.NodeWidth,
+        };
+
+        var tileGrid = new Grid
+        {
+            Width = tile + 6,
+            Height = tile + 6,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        if (selected)
+        {
+            tileGrid.Children.Add(new Border
+            {
+                Width = tile + 6,
+                Height = tile + 6,
+                CornerRadius = new CornerRadius(radius + 3),
+                Background = DFTheme.Brush("DFSelectionWashBrush"),
+            });
+        }
+
+        var border = new Border
+        {
+            Width = tile,
+            Height = tile,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(radius),
+            Background = DFTheme.Brush("DFCardBackgroundBrush"),
+            BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
+            BorderThickness = new Thickness(selected ? 1.75 : 0.75),
+            Child = DFDeviceIcons.Create(
+                peer.DisplayName,
+                tile - 16,
+                preferWindows: false,
+                statusDotBrush: peer.Connected ? DFTheme.Brush("DFSuccessBrush") : null),
+        };
+        tileGrid.Children.Add(border);
+
+        var stack = new StackPanel
+        {
+            Width = DevicesTopologyPlanner.NodeWidth,
+            Spacing = 6,
+            Background = new SolidColorBrush(Colors.Transparent),
+        };
+        if (node.LabelAbove) stack.Children.Add(name);
+        stack.Children.Add(tileGrid);
+        if (!node.LabelAbove) stack.Children.Add(name);
+
+        border.PointerEntered += (_, _) =>
+        {
+            if (!selected) border.BorderBrush = WithOpacity(DFTheme.Brush("DFSecondaryTextBrush"), 0.45);
+        };
+        border.PointerExited += (_, _) =>
+        {
+            if (!selected) border.BorderBrush = DFTheme.Brush("DFBorderBrush");
+        };
+        stack.PointerPressed += (_, _) => SelectPeer(peer);
+        const double nameHeight = 18;
+        var topOffset = (tile + 6) / 2 + (node.LabelAbove ? nameHeight + 6 : 0);
+        Canvas.SetLeft(stack, node.Center.X - DevicesTopologyPlanner.NodeWidth / 2);
+        Canvas.SetTop(stack, node.Center.Y - topOffset);
+        stage.Children.Add(stack);
+    }
+
+    private void AddAddNode(Canvas stage, TopologyPoint center)
+    {
+        var stack = new StackPanel
+        {
+            Width = DevicesTopologyPlanner.NodeWidth,
+            Spacing = 7,
+            Background = new SolidColorBrush(Colors.Transparent),
+        };
+        var host = new Grid
+        {
+            Width = DevicesTopologyPlanner.TileSize,
+            Height = DevicesTopologyPlanner.TileSize,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        host.Children.Add(new Border
+        {
+            Width = DevicesTopologyPlanner.TileSize,
+            Height = DevicesTopologyPlanner.TileSize,
+            CornerRadius = new CornerRadius(12),
+            Background = DFTheme.Brush("DFCardBackgroundBrush"),
+            BorderBrush = DFTheme.Brush("DFDashedBorderBrush"),
+            BorderThickness = new Thickness(1),
+        });
+        host.Children.Add(DFIcons.Make(DFIconKind.Plus, 20, DFTheme.Brush("DFAccentBrush"), 1.8));
+        stack.Children.Add(host);
+        stack.Children.Add(new TextBlock
+        {
+            Text = "添加电脑",
+            FontSize = FontCaption,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+        });
+        stack.PointerPressed += (_, _) => _shell.OpenPairDialog();
+        Canvas.SetLeft(stack, center.X - DevicesTopologyPlanner.NodeWidth / 2);
+        Canvas.SetTop(stack, center.Y - (DevicesTopologyPlanner.TileSize + 6) / 2 - 4);
+        stage.Children.Add(stack);
+    }
+
+    private void SelectPeer(PeerStateInfo peer)
+    {
+        _selectPeer = true;
+        _selectedPeerKey = peer.DeviceKey;
+        _draftForPeerKey = peer.DeviceKey;
+        _hostDraft = peer.Host;
+        _portDraft = peer.MainPort > 0 ? peer.MainPort.ToString() : "";
+        if (!peer.IsPrimary && !string.IsNullOrEmpty(peer.DeviceKey))
+        {
+            _shell.Engine.SelectPeer(peer.DeviceKey);
+        }
+        var ids = AllPeers().Select(p => p.DeviceKey).ToList();
+        var page = DevicesTopologyPlanner.PageIndex(peer.DeviceKey, ids);
+        if (page is { } target) _topologyPage = target;
+        Rebuild();
+    }
+
+    // =========================================================================
+    // MARK: - Inspector (macOS inspector / peerInspector / localInspector)
     // =========================================================================
 
     private Border BuildInspectorCard()
@@ -783,7 +960,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             BorderBrush = DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(18, 18, 18, 16),
+            Padding = new Thickness(16),
         };
 
         var outer = new Grid();
@@ -791,215 +968,16 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var topStack = new StackPanel { Spacing = 0 };
-        var actions = new StackPanel { Spacing = 8, Margin = new Thickness(0, 14, 0, 0) };
+        var actions = new StackPanel { Spacing = 8, Margin = new Thickness(0, 12, 0, 0) };
 
         var selectedPeer = SelectedPeer();
         if (selectedPeer is not null)
         {
-            var peerCopy = selectedPeer;
-            // Peer Inspector — exact visual match to macOS right card!
-            topStack.Children.Add(DFDeviceIcons.Create(peerCopy.DisplayName, 102));
-
-            topStack.Children.Add(new TextBlock
-            {
-                Text = peerCopy.DisplayName,
-                FontSize = 16,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 10, 0, 0),
-            });
-
-            var statusLabel = peerCopy.Connected
-                ? "在线 · 已连接"
-                : peerCopy.Connecting
-                    ? "正在连接…"
-                    : peerCopy.WaitingForConnection
-                        ? "等待对方连接"
-                        : "离线";
-            topStack.Children.Add(new TextBlock
-            {
-                Text = statusLabel,
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                Foreground = peerCopy.Connected
-                    ? DFTheme.Brush("DFSuccessBrush")
-                    : (peerCopy.Connecting ? DFTheme.Brush("DFWarningBrush") : DFTheme.Brush("DFSecondaryTextBrush")),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 2, 0, 0),
-            });
-
-            topStack.Children.Add(new Border
-            {
-                Height = 1,
-                Background = DFTheme.Brush("DFDividerBrush"),
-                Margin = new Thickness(0, 14, 0, 12),
-            });
-
-            topStack.Children.Add(new TextBlock
-            {
-                Text = "延迟",
-                FontSize = 11.5,
-                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-            });
-
-            // Hero RTT metric on left + 5-bar signal strength on right (exact macOS RouteLatencyBars!)
-            var metricGrid = new Grid { Margin = new Thickness(0, 2, 0, 0) };
-            metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var rttRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-            bool hasRtt = peerCopy.Connected && peerCopy.PingRttMs >= 0;
-            rttRow.Children.Add(new TextBlock
-            {
-                Text = hasRtt ? (peerCopy.PingRttMs == 0 ? "<1" : peerCopy.PingRttMs.ToString()) : "—",
-                FontSize = hasRtt ? 32 : 20,
-                FontWeight = FontWeights.SemiBold,
-                FontFamily = new FontFamily("Segoe UI Variable Display, Segoe UI, Microsoft YaHei UI"),
-                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-            });
-            if (hasRtt)
-            {
-                rttRow.Children.Add(new TextBlock
-                {
-                    Text = "ms",
-                    FontSize = 14,
-                    Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-                    VerticalAlignment = VerticalAlignment.Bottom,
-                    Margin = new Thickness(0, 0, 0, 6),
-                });
-            }
-            Grid.SetColumn(rttRow, 0);
-            metricGrid.Children.Add(rttRow);
-
-            var bars = DFDeviceIcons.CreateLatencyBars(
-                peerCopy.PingRttMs,
-                peerCopy.Connected,
-                DFTheme.Brush("DFTealLinkBrush"),
-                scale: 1.55);
-            bars.Margin = new Thickness(0, 0, 0, 6);
-            Grid.SetColumn(bars, 1);
-            metricGrid.Children.Add(bars);
-            topStack.Children.Add(metricGrid);
-
-            topStack.Children.Add(new TextBlock
-            {
-                Text = peerCopy.Connected
-                    ? "局域网 · TCP"
-                    : (peerCopy.WaitingForConnection ? "已开启主连接端口，等待接入" : "未连接"),
-                FontSize = 12,
-                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-                Margin = new Thickness(0, 4, 0, 0),
-                TextWrapping = TextWrapping.Wrap,
-            });
-
-            // Actions — soft macOS glass pills (unpair button moved cleanly to bottom-right strip!)
-            if (peerCopy.Connected)
-            {
-                var remoteBtn = new Button { Style = DFTheme.Style("DFGlassPillButton"), HorizontalAlignment = HorizontalAlignment.Stretch, Height = 34 };
-                var remoteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-                remoteRow.Children.Add(DFIcons.Make(DFIconKind.Monitor, 13.5, DFTheme.Brush("DFPrimaryTextBrush")));
-                remoteRow.Children.Add(new TextBlock { Text = "远程控制", FontSize = 12.5, FontWeight = FontWeights.Medium });
-                remoteBtn.Content = remoteRow;
-                remoteBtn.Click += (_, _) =>
-                {
-                    if (!peerCopy.IsPrimary && !string.IsNullOrEmpty(peerCopy.DeviceKey))
-                        _shell.Engine.SelectPeer(peerCopy.DeviceKey);
-                    _shell.Navigate(NavPage.RemoteControl);
-                };
-                actions.Children.Add(remoteBtn);
-
-                var discBtn = new Button { Style = DFTheme.Style("DFGlassPillButton"), Content = "断开", HorizontalAlignment = HorizontalAlignment.Stretch, Height = 34 };
-                discBtn.Click += (_, _) =>
-                {
-                    _shell.Engine.DisconnectPeer(peerCopy.DeviceKey);
-                    _shell.ShowToast($"已断开与 {peerCopy.DisplayName} 的连接");
-                    _shell.RefreshNow();
-                };
-                actions.Children.Add(discBtn);
-            }
-            else
-            {
-                var connBtn = new Button { Style = DFTheme.Style("DFPrimaryCtaButton"), Content = "重新连接", HorizontalAlignment = HorizontalAlignment.Stretch, Height = 34 };
-                connBtn.Click += (_, _) =>
-                {
-                    _shell.Engine.ConnectPeer(peerCopy.DeviceKey, _hostDraft, ushort.TryParse(_portDraft, out var p) ? p : (ushort)0);
-                    _shell.ShowToast($"正在查找并连接 {peerCopy.DisplayName}…");
-                    _shell.RefreshNow();
-                };
-                actions.Children.Add(connBtn);
-
-                if (!peerCopy.WaitingForConnection)
-                {
-                    var waitBtn = new Button { Style = DFTheme.Style("DFGlassPillButton"), Content = "等待对方连接", HorizontalAlignment = HorizontalAlignment.Stretch, Height = 34 };
-                    waitBtn.Click += (_, _) =>
-                    {
-                        _shell.Engine.WaitForPeerConnection(peerCopy.DeviceKey);
-                        _shell.ShowToast("已开启主会话等待端口");
-                        _shell.RefreshNow();
-                    };
-                    actions.Children.Add(waitBtn);
-                }
-            }
+            BuildPeerInspector(selectedPeer, topStack, actions);
         }
         else
         {
-            // Local Inspector — exact match to macOS localInspector!
-            topStack.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, 102, preferWindows: true));
-
-            topStack.Children.Add(new TextBlock
-            {
-                Text = _state.LocalDeviceName,
-                FontSize = 16,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 10, 0, 0),
-            });
-
-            topStack.Children.Add(new TextBlock
-            {
-                Text = "本机 · Windows x64",
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                Foreground = DFTheme.Brush("DFSuccessBrush"),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Margin = new Thickness(0, 2, 0, 0),
-            });
-
-            topStack.Children.Add(new Border
-            {
-                Height = 1,
-                Background = DFTheme.Brush("DFDividerBrush"),
-                Margin = new Thickness(0, 14, 0, 12),
-            });
-
-            var (inputHeadline, inputDetail) = LocalInputSummary();
-            topStack.Children.Add(MakeInspectorSection("键鼠协同", inputHeadline, inputDetail));
-
-            topStack.Children.Add(new Border
-            {
-                Height = 1,
-                Background = DFTheme.Brush("DFDividerBrush"),
-                Margin = new Thickness(0, 12, 0, 12),
-            });
-
-            var discHeadline = _state.DiscoveryReady ? "局域网发现已开启" : "正在准备局域网发现";
-            // Nearby devices only appear in 添加电脑, so the page never reflows when one shows up.
-            var discDetail = "在「添加电脑」中查找附近设备";
-            topStack.Children.Add(MakeInspectorSection("局域网发现", discHeadline, discDetail));
-
-            var addCta = new Button { Style = DFTheme.Style("DFGlassPillButton"), HorizontalAlignment = HorizontalAlignment.Stretch, Height = 34 };
-            var addCtaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-            addCtaRow.Children.Add(DFIcons.Make(DFIconKind.Plus, 12, DFTheme.Brush("DFPrimaryTextBrush"), 2.1));
-            addCtaRow.Children.Add(new TextBlock { Text = "添加电脑", FontSize = 12.5, FontWeight = FontWeights.Medium });
-            addCta.Content = addCtaRow;
-            addCta.Click += (_, _) => _shell.OpenPairDialog();
-            actions.Children.Add(addCta);
+            BuildLocalInspector(topStack, actions);
         }
 
         Grid.SetRow(topStack, 0);
@@ -1011,516 +989,855 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         return card;
     }
 
-    private (string Headline, string Detail) LocalInputSummary()
+    private void BuildPeerInspector(PeerStateInfo peer, StackPanel topStack, StackPanel actions)
     {
-        return _state.InputRoleState switch
+        var medium = MediumFor(peer);
+        var rtt = RttFor(peer);
+        var statusText = peer.Connected
+            ? "在线 · 已连接"
+            : peer.Connecting
+                ? "正在重连"
+                : peer.WaitingForConnection
+                    ? "已配对 · 等待接入"
+                    : "离线";
+        var linkText = peer.Connected
+            ? $"{medium.Label()} · TCP"
+            : peer.Connecting
+                ? "正在尝试恢复链路"
+                : "未连接";
+
+        topStack.Children.Add(DFDeviceIcons.Create(peer.DisplayName, 104));
+        topStack.Children.Add(new TextBlock
         {
-            "activeController" => ("本机主控", _state.ScreenCrossingEnabled ? "移到屏幕边缘即可进入对端" : "已暂停边缘跨屏"),
-            "controlled" => ("由对端主控", _state.Connected ? $"正由 {_state.DisplayPeerName} 共享键鼠" : "连接后接受主控端键鼠"),
-            "controlledPaused" => ("已关闭被控", "暂不接受远程键鼠输入"),
-            "controllerSuspended" => ("主控已退让", "其他设备已接管当前主控"),
-            _ => ("等待主控", "可在键鼠共享页启用本机主控"),
-        };
+            Text = peer.DisplayName,
+            FontSize = FontTitle,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            MaxLines = 2,
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+        topStack.Children.Add(new TextBlock
+        {
+            Text = statusText,
+            FontSize = FontCaption,
+            FontWeight = FontWeights.Medium,
+            Foreground = peer.Connected
+                ? DFTheme.Brush("DFSuccessBrush")
+                : (peer.Connecting ? DFTheme.Brush("DFWarningBrush") : DFTheme.Brush("DFSecondaryTextBrush")),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 2, 0, 0),
+        });
+        topStack.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
+
+        topStack.Children.Add(new TextBlock
+        {
+            Text = "延迟",
+            FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+        });
+
+        var metricGrid = new Grid { Margin = new Thickness(0, 2, 0, 0) };
+        metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        metricGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var rttRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Bottom };
+        rttRow.Children.Add(new TextBlock
+        {
+            Text = rtt is { } value ? (value == 0 ? "<1" : value.ToString()) : "—",
+            FontSize = rtt is null ? FontMetricSmall : FontHeroMetric,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+        });
+        if (rtt is not null)
+        {
+            rttRow.Children.Add(new TextBlock
+            {
+                Text = "ms",
+                FontSize = 14,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 5),
+            });
+        }
+        Grid.SetColumn(rttRow, 0);
+        metricGrid.Children.Add(rttRow);
+
+        var bars = DFDeviceIcons.CreateLatencyBars(rtt, peer.Connected, 1.6);
+        bars.Margin = new Thickness(0, 0, 0, 5);
+        Grid.SetColumn(bars, 1);
+        metricGrid.Children.Add(bars);
+        topStack.Children.Add(metricGrid);
+
+        topStack.Children.Add(new TextBlock
+        {
+            Text = linkText,
+            FontSize = FontDetail,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0),
+        });
+
+        actions.Children.Add(ActionButton("远程控制", primary: false, () =>
+        {
+            if (!peer.IsPrimary && !string.IsNullOrEmpty(peer.DeviceKey))
+                _shell.Engine.SelectPeer(peer.DeviceKey);
+            _shell.Navigate(NavPage.RemoteControl);
+        }, DFIconKind.Monitor));
+
+        if (peer.Connected)
+        {
+            actions.Children.Add(ActionButton("断开", primary: false, () =>
+            {
+                _shell.Engine.DisconnectPeer(peer.DeviceKey);
+                _shell.ShowToast($"已断开与 {peer.DisplayName} 的连接");
+                _shell.RefreshNow();
+            }));
+        }
+        else
+        {
+            actions.Children.Add(ActionButton("重新连接", primary: true, () => ConnectWithDraft(peer)));
+            actions.Children.Add(ActionButton("等待对方连接", primary: false, () =>
+            {
+                _shell.Engine.WaitForPeerConnection(peer.DeviceKey);
+                _shell.ShowToast("已开启主会话等待端口");
+                _shell.RefreshNow();
+            }));
+        }
     }
 
-    private UIElement MakeInspectorSection(string caption, string headline, string detail)
+    private void BuildLocalInspector(StackPanel topStack, StackPanel actions)
+    {
+        topStack.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, 104, preferWindows: true));
+        topStack.Children.Add(new TextBlock
+        {
+            Text = _state.LocalDeviceName,
+            FontSize = FontTitle,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            MaxLines = 2,
+            Margin = new Thickness(0, 8, 0, 0),
+        });
+        topStack.Children.Add(new TextBlock
+        {
+            Text = "本机 · Windows x64",
+            FontSize = FontCaption,
+            FontWeight = FontWeights.Medium,
+            Foreground = DFTheme.Brush("DFSuccessBrush"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 2, 0, 0),
+        });
+        topStack.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
+
+        var (headline, detail) = LocalInputSummary();
+        topStack.Children.Add(InspectorSection("键鼠协同", headline, detail));
+        topStack.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
+        topStack.Children.Add(InspectorSection("局域网发现", DiscoveryHeadline(), "在「添加电脑」中查找附近设备"));
+
+        actions.Children.Add(ActionButton("添加电脑", primary: false, () => _shell.OpenPairDialog(), DFIconKind.Plus));
+    }
+
+    private UIElement InspectorSection(string caption, string headline, string detail)
     {
         var stack = new StackPanel { Spacing = 2 };
-        stack.Children.Add(new TextBlock { Text = caption, FontSize = 11.5, Foreground = DFTheme.Brush("DFTertiaryTextBrush") });
-        stack.Children.Add(new TextBlock { Text = headline, FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });
-        stack.Children.Add(new TextBlock { Text = detail, FontSize = 11.5, Foreground = DFTheme.Brush("DFSecondaryTextBrush"), TextWrapping = TextWrapping.Wrap });
+        stack.Children.Add(new TextBlock
+        {
+            Text = caption,
+            FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = headline,
+            FontSize = FontBody,
+            FontWeight = FontWeights.Medium,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            MaxLines = 1,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = detail,
+            FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        });
         return stack;
     }
 
+    private static Border Divider(Thickness margin) => new()
+    {
+        Height = 1,
+        Background = DFTheme.Brush("DFDividerBrush"),
+        Margin = margin,
+    };
+
+    private Button ActionButton(string text, bool primary, Action onClick, DFIconKind? icon = null)
+    {
+        var button = new Button
+        {
+            Style = DFTheme.Style(primary ? "DFPrimaryCtaButton" : "DFGlassPillButton"),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Height = 28,
+            MinHeight = 28,
+            FontSize = 12,
+            Padding = new Thickness(12, 0, 12, 0),
+        };
+        if (icon is { } kind)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(DFIcons.Make(
+                kind,
+                13.5,
+                DFTheme.Brush(primary ? "DFPrimaryCtaFgBrush" : "DFPrimaryTextBrush")));
+            row.Children.Add(new TextBlock { Text = text, FontSize = 12, FontWeight = FontWeights.Medium });
+            button.Content = row;
+        }
+        else
+        {
+            button.Content = text;
+        }
+        button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    private (string Headline, string Detail) LocalInputSummary()
+    {
+        var peer = _state.DisplayPeerName;
+        return _state.InputRoleState switch
+        {
+            "activeController" => ($"控制 {peer}", "当前正将本机键鼠输入发送至对端设备。"),
+            "controlled" => ($"接收 {peer}", "当前正接收来自远端设备的键鼠控制。"),
+            "controlledPaused" => ("键鼠在本机", "暂不接受远端设备的键鼠控制。"),
+            "controllerSuspended" => ("键鼠在本机", "其他设备已接管当前主控。"),
+            _ => ("键鼠在本机", _state.ScreenCrossingEnabled
+                ? "光标移出屏幕边缘时自动切换设备。"
+                : "配对并排列屏幕位置后即可跨屏控制。"),
+        };
+    }
+
+    private string DiscoveryHeadline()
+    {
+        if (_state.DiscoveryReady) return "正在监听局域网";
+        if (_state.Phase is "pairing" or "connecting") return "正在扫描…";
+        return "未开启";
+    }
+
     // =========================================================================
-    // MARK: - Bottom Strip (Local 3-Card Bento OR macOS 2-Column Peer Cards)
+    // MARK: - Bottom strip (local cards or peer detail)
     // =========================================================================
 
     private UIElement BuildBottomSection()
     {
         var peer = SelectedPeer();
-        if (peer is null)
-        {
-            return BuildLocalBentoGrid();
-        }
-        return BuildPeerDetailsRow(peer);
+        return peer is null ? BuildLocalBento() : BuildPeerDetail(peer);
     }
 
-    private UIElement BuildLocalBentoGrid()
+    private UIElement BuildLocalBento()
     {
-        var grid = new Grid { ColumnSpacing = 14 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var grid = new Grid { ColumnSpacing = 12 };
+        for (var i = 0; i < 3; i++)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var peers = AllPeers();
-        int totalPeers = peers.Count;
-        int onlinePeers = peers.Count(p => p.Connected);
-        var pairedCard = BuildBentoCard(
-            "设备网络",
-            totalPeers > 0 ? $"{totalPeers} 台已配对" : "尚未配对设备",
-            totalPeers > 0
-                ? (onlinePeers > 0 ? $"当前有 {onlinePeers} / {totalPeers} 台网内设备在线互联。" : $"已记住 {totalPeers} 台网内设备，打开对端后将自动重连。")
-                : "在另一台电脑上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联。",
-            "添加电脑",
-            () => _shell.OpenPairDialog());
-        Grid.SetColumn(pairedCard, 0);
-        grid.Children.Add(pairedCard);
+        var online = peers.Count(p => p.Connected);
 
-        var (roleTitle, roleDesc) = LocalInputSummary();
-        var inputCard = BuildBentoCard(
-            "键鼠协同",
-            roleTitle,
-            roleDesc,
-            "打开键鼠共享",
-            () => _shell.Navigate(NavPage.Input));
-        Grid.SetColumn(inputCard, 1);
-        grid.Children.Add(inputCard);
-
-        // Card 3: LAN discovery + Local IPv4 addresses
-        var lanStack = new StackPanel { Spacing = 8 };
-        var lanHeader = new Grid();
-        lanHeader.Children.Add(new TextBlock
+        // Card 1: paired devices
+        var paired = new StackPanel { Spacing = 8 };
+        paired.Children.Add(CardHeader(DFIconKind.Laptop, "已配对设备"));
+        var metric = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Bottom };
+        metric.Children.Add(new TextBlock
         {
-            Text = "局域网发现",
-            FontSize = 12,
-            Foreground = DFTheme.Brush("DFTertiaryTextBrush"),
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-        var refreshBtn = new Button
-        {
-            Style = DFTheme.Style("DFGlassPillButton"),
-            Content = "刷新",
-            MinHeight = 26,
-            Height = 26,
-            CornerRadius = new CornerRadius(13),
-            Padding = new Thickness(10, 0, 10, 0),
-            FontSize = 11.5,
-            HorizontalAlignment = HorizontalAlignment.Right,
-        };
-        refreshBtn.Click += (_, _) =>
-        {
-            _shell.Engine.RefreshDiscovery();
-            _shell.ShowToast("正在刷新局域网发现…");
-            _shell.RefreshNow();
-        };
-        lanHeader.Children.Add(refreshBtn);
-        lanStack.Children.Add(lanHeader);
-
-        lanStack.Children.Add(new TextBlock
-        {
-            Text = _state.DiscoveryReady ? "自动发现已就绪" : "正在初始化发现服务",
-            FontSize = 15,
+            Text = online.ToString(),
+            FontSize = 24,
             FontWeight = FontWeights.SemiBold,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         });
-
-        if (_state.LocalAddresses.Count > 0)
+        metric.Children.Add(new TextBlock
         {
-            var addrList = new StackPanel { Spacing = 5 };
-            foreach (var addr in _state.LocalAddresses)
-            {
-                var ip = addr.Address;
-                var row = new Grid { ColumnSpacing = 8 };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Text = $"/ {peers.Count} 台在线",
+            FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 3),
+        });
+        paired.Children.Add(metric);
 
-                var lbl = new TextBlock
-                {
-                    Text = $"{addr.Label} · {ip}",
-                    FontSize = 12,
-                    FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
-                    Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-                    TextTrimming = TextTrimming.CharacterEllipsis,
-                    VerticalAlignment = VerticalAlignment.Center,
-                };
-                var copyBtn = new Button
-                {
-                    Style = DFTheme.Style("DFGlassPillButton"),
-                    Content = "复制",
-                    MinHeight = 24,
-                    Height = 24,
-                    CornerRadius = new CornerRadius(12),
-                    Padding = new Thickness(10, 0, 10, 0),
-                    FontSize = 11,
-                };
-                copyBtn.Click += (_, _) =>
-                {
-                    var pkg = new DataPackage();
-                    pkg.SetText(ip);
-                    Clipboard.SetContent(pkg);
-                    _shell.ShowToast($"已复制本机地址 {ip}");
-                };
-                Grid.SetColumn(lbl, 0);
-                Grid.SetColumn(copyBtn, 1);
-                row.Children.Add(lbl);
-                row.Children.Add(copyBtn);
-                addrList.Children.Add(row);
-            }
-            lanStack.Children.Add(addrList);
+        if (peers.Count == 0)
+        {
+            var addSmall = new Button
+            {
+                Style = DFTheme.Style("DFGlassPillButton"),
+                Content = "添加电脑",
+                Height = 28,
+                MinHeight = 28,
+                FontSize = 12,
+                Padding = new Thickness(12, 0, 12, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            addSmall.Click += (_, _) => _shell.OpenPairDialog();
+            paired.Children.Add(addSmall);
         }
         else
         {
-            lanStack.Children.Add(new TextBlock
+            var list = new StackPanel { Spacing = 4 };
+            foreach (var peer in peers)
             {
-                Text = "未检测到可用的局域网 IPv4 接口。",
-                FontSize = 12,
+                var peerCopy = peer;
+                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+                row.Children.Add(new Ellipse
+                {
+                    Width = 6,
+                    Height = 6,
+                    Fill = peerCopy.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFTertiaryTextBrush"),
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                row.Children.Add(new TextBlock
+                {
+                    Text = peerCopy.DisplayName,
+                    FontSize = FontCaption,
+                    Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+                    MaxLines = 1,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                row.Children.Add(DFIcons.Make(DFIconKind.ChevronRight, 11, DFTheme.Brush("DFSecondaryTextBrush")));
+                var rowButton = new Button
+                {
+                    Content = row,
+                    Background = new SolidColorBrush(Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(0, 2, 0, 2),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    MinHeight = 0,
+                };
+                rowButton.Click += (_, _) => SelectPeer(peerCopy);
+                list.Children.Add(rowButton);
+            }
+            paired.Children.Add(new ScrollViewer
+            {
+                Content = list,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                MaxHeight = 84,
+            });
+            if (peers.Count > 3)
+            {
+                paired.Children.Add(new TextBlock
+                {
+                    Text = $"共 {peers.Count} 台 · 向下滚动查看全部",
+                    FontSize = FontTiny,
+                    Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                });
+            }
+        }
+        var pairedCard = Card(paired);
+        Grid.SetColumn(pairedCard, 0);
+        grid.Children.Add(pairedCard);
+
+        // Card 2: keyboard & mouse
+        var (headline, detail) = LocalInputSummary();
+        var input = new StackPanel { Spacing = 8 };
+        input.Children.Add(CardHeader(DFIconKind.Keyboard, "键鼠协同"));
+        input.Children.Add(new TextBlock
+        {
+            Text = headline,
+            FontSize = FontTitle,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            MaxLines = 1,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        input.Children.Add(new TextBlock
+        {
+            Text = detail,
+            FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var inputCard = Card(input);
+        Grid.SetColumn(inputCard, 1);
+        grid.Children.Add(inputCard);
+
+        // Card 3: LAN discovery
+        var lan = new StackPanel { Spacing = 8 };
+        var lanHeader = new Grid();
+        lanHeader.Children.Add(CardHeader(DFIconKind.Wifi, "局域网发现"));
+        var rescan = GlassIconButton(DFIconKind.RefreshCw, 12, 26);
+        rescan.HorizontalAlignment = HorizontalAlignment.Right;
+        rescan.VerticalAlignment = VerticalAlignment.Center;
+        ToolTipService.SetToolTip(rescan, "重新扫描局域网设备");
+        rescan.Click += (_, _) => RefreshDevices();
+        lanHeader.Children.Add(rescan);
+        lan.Children.Add(lanHeader);
+        lan.Children.Add(new TextBlock
+        {
+            Text = DiscoveryHeadline(),
+            FontSize = FontTitle,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            MaxLines = 1,
+        });
+        var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        var labels = _state.LocalAddresses
+            .Select(a => a.Label)
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .Distinct()
+            .Take(2)
+            .ToList();
+        if (labels.Count == 0)
+        {
+            chips.Children.Add(new TextBlock
+            {
+                Text = "在「添加电脑」中查找附近设备",
+                FontSize = FontCaption,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                 TextWrapping = TextWrapping.Wrap,
             });
         }
-
-        var lanCard = new Border
+        else
         {
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(16),
-            Child = lanStack,
-        };
+            foreach (var label in labels) chips.Children.Add(MicroBadge(label));
+        }
+        lan.Children.Add(chips);
+        var lanCard = Card(lan);
         Grid.SetColumn(lanCard, 2);
         grid.Children.Add(lanCard);
 
         return grid;
     }
 
-    private Border BuildBentoCard(string caption, string title, string detail, string actionLabel, Action onAction)
+    private StackPanel CardHeader(DFIconKind icon, string title)
     {
-        var outer = new Grid();
-        outer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var stack = new StackPanel { Spacing = 6 };
-        stack.Children.Add(new TextBlock { Text = caption, FontSize = 12, Foreground = DFTheme.Brush("DFTertiaryTextBrush") });
-        stack.Children.Add(new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });
-        stack.Children.Add(new TextBlock { Text = detail, FontSize = 12, LineHeight = 18, Foreground = DFTheme.Brush("DFSecondaryTextBrush"), TextWrapping = TextWrapping.Wrap });
-
-        var btn = new Button
+        var row = new StackPanel
         {
-            Style = DFTheme.Style("DFGlassPillButton"),
-            Content = actionLabel,
-            Height = 30,
-            MinHeight = 30,
-            CornerRadius = new CornerRadius(15),
-            Padding = new Thickness(14, 0, 14, 0),
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Margin = new Thickness(0, 12, 0, 0),
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+            Height = 26,
         };
-        btn.Click += (_, _) => onAction();
+        row.Children.Add(DFIcons.Make(icon, 13, DFTheme.Brush("DFSecondaryTextBrush")));
+        row.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = FontCaption,
+            FontWeight = FontWeights.Medium,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        return row;
+    }
 
-        Grid.SetRow(stack, 0);
-        Grid.SetRow(btn, 1);
-        outer.Children.Add(stack);
-        outer.Children.Add(btn);
+    private Border Card(UIElement child) => new()
+    {
+        Background = DFTheme.Brush("DFCardBackgroundBrush"),
+        BorderBrush = DFTheme.Brush("DFBorderBrush"),
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(16),
+        Padding = new Thickness(12),
+        MinHeight = 136,
+        VerticalAlignment = VerticalAlignment.Stretch,
+        Child = new Grid { Children = { child } },
+    };
+
+    private Border MicroBadge(string text, Brush? tint = null)
+    {
+        var fg = tint ?? DFTheme.Brush("DFSecondaryTextBrush");
+        return new Border
+        {
+            Background = DFTheme.Brush("DFControlPillBgBrush"),
+            BorderBrush = DFTheme.Brush("DFBorderBrush"),
+            BorderThickness = new Thickness(0.75),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(7, 2, 7, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = text,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = fg,
+                MaxLines = 1,
+            },
+        };
+    }
+
+    private UIElement BuildPeerDetail(PeerStateInfo peer)
+    {
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.65, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+        var routeCard = BuildRouteCard(peer);
+        Grid.SetColumn(routeCard, 0);
+        grid.Children.Add(routeCard);
+
+        var sideCard = BuildPeerSideCard(peer);
+        Grid.SetColumn(sideCard, 1);
+        grid.Children.Add(sideCard);
+
+        return grid;
+    }
+
+    private Border BuildRouteCard(PeerStateInfo peer)
+    {
+        var medium = MediumFor(peer);
+        var rtt = RttFor(peer);
+        var stack = new StackPanel { Spacing = 12 };
+
+        var header = new Grid();
+        var headerLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        headerLeft.Children.Add(DFIcons.Make(DFIconKind.ArrowUpDown, 12, DFTheme.Brush("DFSecondaryTextBrush")));
+        headerLeft.Children.Add(new TextBlock
+        {
+            Text = "链路",
+            FontSize = FontSection,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        if (peer.Connected)
+        {
+            headerLeft.Children.Add(MicroBadge("1 条可达", DFTheme.Brush("DFSuccessBrush")));
+        }
+        header.Children.Add(headerLeft);
+
+        var refresh = GlassIconButton(DFIconKind.RefreshCw, 13, 28);
+        refresh.HorizontalAlignment = HorizontalAlignment.Right;
+        refresh.VerticalAlignment = VerticalAlignment.Center;
+        ToolTipService.SetToolTip(refresh, "刷新链路");
+        refresh.Click += (_, _) => RefreshDevices();
+        header.Children.Add(refresh);
+        stack.Children.Add(header);
+
+        var rows = new StackPanel { Spacing = 6 };
+        if (peer.Connected)
+        {
+            rows.Children.Add(RouteRow(new RouteRowItem
+            {
+                Title = medium.Label(),
+                Subtitle = string.IsNullOrWhiteSpace(peer.Host) ? "局域网直连" : peer.Host,
+                Active = true,
+                Badge = "当前",
+                Rtt = rtt,
+                Medium = medium,
+            }));
+        }
+
+        foreach (var address in _state.LocalAddresses)
+        {
+            if (peer.Connected && !string.IsNullOrWhiteSpace(peer.Host) && SameSubnet24(peer.Host, address.Address))
+                continue;
+            rows.Children.Add(RouteRow(new RouteRowItem
+            {
+                Title = string.IsNullOrWhiteSpace(address.Label) ? "局域网" : address.Label,
+                Subtitle = address.Address,
+                Badge = "本机 IPv4",
+                Medium = DeviceLinkMediumExtensions.Classify(address.Label, address.Address, true),
+            }));
+        }
+
+        if (rows.Children.Count == 0)
+        {
+            rows.Children.Add(new TextBlock
+            {
+                Text = "暂未发现连接地址",
+                FontSize = FontDetail,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                Margin = new Thickness(0, 4, 0, 4),
+            });
+        }
+        stack.Children.Add(rows);
+
+        stack.Children.Add(BuildManualAddressSection(peer));
 
         return new Border
         {
             Background = DFTheme.Brush("DFCardBackgroundBrush"),
             BorderBrush = DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(16),
-            Child = outer,
+            CornerRadius = new CornerRadius(18),
+            Padding = new Thickness(14),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Child = stack,
         };
     }
 
-    /// <summary>
-    /// 2-column peer detail strip matching macOS Image 4 bottom row:
-    /// Left wide "链路" card + Right compact "设备与互信" card with solid red "解除配对…" pill.
-    /// </summary>
-    private UIElement BuildPeerDetailsRow(PeerStateInfo peer)
+    private sealed class RouteRowItem
     {
-        var peerCopy = peer;
-        var grid = new Grid { ColumnSpacing = 14 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.65, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        public string Title { get; init; } = "";
+        public string Subtitle { get; init; } = "";
+        public string? Badge { get; init; }
+        public bool Active { get; init; }
+        public long? Rtt { get; init; }
+        public DeviceLinkMedium Medium { get; init; } = DeviceLinkMedium.Offline;
+    }
 
-        // ---- Left Card: 链路 & 能力 ----
-        var linkStack = new StackPanel { Spacing = 12 };
-
-        var headerGrid = new Grid();
-        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, VerticalAlignment = VerticalAlignment.Center };
-        titleRow.Children.Add(DFIcons.Make(DFIconKind.ArrowUpDown, 14, DFTheme.Brush("DFSecondaryTextBrush")));
-        titleRow.Children.Add(new TextBlock { Text = "链路", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });
-        headerGrid.Children.Add(titleRow);
-
-        var pillText = peerCopy.Connected ? "在线 · TCP" : (peerCopy.WaitingForConnection ? "等待接入" : "当前离线");
-        headerGrid.Children.Add(new Border
+    private UIElement RouteRow(RouteRowItem item)
+    {
+        // macOS route rows keep the glyph neutral; only the latency read-out and bars carry
+        // the green/yellow/red quality colour.
+        var tint = DFTheme.Brush("DFSecondaryTextBrush");
+        var iconBox = new Border
         {
-            Background = peerCopy.Connected ? DFTheme.Brush("DFSuccessSoftBrush") : DFTheme.Brush("DFSubtleSurfaceBrush"),
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(10, 3, 10, 3),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock
-            {
-                Text = pillText,
-                FontSize = 11.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = peerCopy.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
-            },
-        });
-        linkStack.Children.Add(headerGrid);
-
-        // Active route highlight row
-        var caps = new List<string>();
-        if ((peerCopy.MainCapabilities & 4) != 0) caps.Add("剪贴板");
-        if ((peerCopy.MainCapabilities & 8) != 0) caps.Add("键鼠共享");
-        if ((peerCopy.MainCapabilities & (1L << 22)) != 0) caps.Add("远程桌面");
-        if ((peerCopy.MainCapabilities & 32) != 0) caps.Add("局域网传输");
-        if ((peerCopy.MainCapabilities & (1L << 23)) != 0) caps.Add("网内互联");
-        var capSummary = peerCopy.Connected
-            ? (caps.Count > 0 ? string.Join(" · ", caps) : "基础心跳")
-            : "连接后自动协商能力";
-
-        var routeGrid = new Grid { ColumnSpacing = 10 };
-        routeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        routeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        routeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var routeIcon = new Border
-        {
-            Width = 30,
-            Height = 30,
-            CornerRadius = new CornerRadius(9),
-            Background = peerCopy.Connected ? DFTheme.Brush("DFTealSoftBrush") : DFTheme.Brush("DFSubtleSurfaceBrush"),
-            Child = DFIcons.Make(DFIconKind.Link, 14, peerCopy.Connected ? DFTheme.Brush("DFTealLinkBrush") : DFTheme.Brush("DFTertiaryTextBrush")),
+            Width = 28,
+            Height = 28,
+            CornerRadius = new CornerRadius(8),
+            Background = WithOpacity(tint, DFTheme.IsDark ? 0.22 : 0.14),
+            Child = DFIcons.Make(item.Medium.Icon(), 14, tint),
         };
-        Grid.SetColumn(routeIcon, 0);
-        routeGrid.Children.Add(routeIcon);
 
-        var routeMeta = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        var routeTop = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        routeTop.Children.Add(new TextBlock
+        var textStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        titleRow.Children.Add(new TextBlock
         {
-            Text = string.IsNullOrWhiteSpace(peerCopy.Host) ? "局域网 TCP" : $"局域网 · {peerCopy.Host}",
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
+            Text = item.Title,
+            FontSize = FontBody,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-        });
-        if (peerCopy.Connected)
-        {
-            routeTop.Children.Add(new Border
-            {
-                Background = DFTheme.Brush("DFTealSoftBrush"),
-                CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 1, 6, 1),
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = new TextBlock { Text = "当前", FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFTealLinkBrush") },
-            });
-        }
-        routeMeta.Children.Add(routeTop);
-        routeMeta.Children.Add(new TextBlock
-        {
-            Text = $"已协商：{capSummary}",
-            FontSize = 11.5,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            MaxLines = 1,
             TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
         });
-        Grid.SetColumn(routeMeta, 1);
-        routeGrid.Children.Add(routeMeta);
-
-        var routeRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        if (peerCopy.Connected && peerCopy.PingRttMs >= 0)
+        if (!string.IsNullOrEmpty(item.Badge))
         {
-            routeRight.Children.Add(new TextBlock
+            titleRow.Children.Add(MicroBadge(
+                item.Badge,
+                item.Active ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFSecondaryTextBrush")));
+        }
+        textStack.Children.Add(titleRow);
+        if (!string.IsNullOrWhiteSpace(item.Subtitle))
+        {
+            textStack.Children.Add(new TextBlock
             {
-                Text = peerCopy.PingRttMs == 0 ? "<1 ms" : $"{peerCopy.PingRttMs} ms",
-                FontSize = 12.5,
-                FontWeight = FontWeights.Medium,
-                Foreground = DFTheme.Brush("DFTealLinkBrush"),
-                VerticalAlignment = VerticalAlignment.Center,
+                Text = item.Subtitle,
+                FontSize = FontCaption,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                MaxLines = 1,
+                TextTrimming = TextTrimming.CharacterEllipsis,
             });
         }
-        routeRight.Children.Add(DFDeviceIcons.CreateLatencyBars(peerCopy.PingRttMs, peerCopy.Connected, DFTheme.Brush("DFTealLinkBrush"), scale: 1.0));
-        Grid.SetColumn(routeRight, 2);
-        routeGrid.Children.Add(routeRight);
 
-        linkStack.Children.Add(new Border
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        if (item.Rtt is { } value)
         {
-            Background = peerCopy.Connected ? DFTheme.Brush("DFTealSoftBrush") : DFTheme.Brush("DFSubtleSurfaceBrush"),
-            CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(12, 10, 14, 10),
-            Child = routeGrid,
-        });
+            right.Children.Add(new TextBlock
+            {
+                Text = value == 0 ? "<1 ms" : $"{value} ms",
+                FontSize = FontDetail,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
+                Foreground = DFTheme.Brush(LinkLatency.TintBrushKey(LinkLatency.Level(value))),
+                VerticalAlignment = VerticalAlignment.Center,
+                MinWidth = 44,
+                TextAlignment = TextAlignment.Right,
+            });
+        }
+        right.Children.Add(DFDeviceIcons.CreateLatencyBars(item.Rtt, item.Active, 1.0));
 
-        // Collapsed manual address override
-        var addrGrid = new Grid { ColumnSpacing = 10 };
-        addrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        addrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(108) });
-        addrGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var content = new Grid { ColumnSpacing = 8 };
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        content.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(iconBox, 0);
+        Grid.SetColumn(textStack, 1);
+        Grid.SetColumn(right, 2);
+        content.Children.Add(iconBox);
+        content.Children.Add(textStack);
+        content.Children.Add(right);
+
+        return new Border
+        {
+            Background = item.Active ? DFTheme.Brush("DFSelectionWashBrush") : new SolidColorBrush(Colors.Transparent),
+            BorderBrush = item.Active ? WithOpacity(DFTheme.Brush("DFAccentBrush"), 0.24) : new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0.75),
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(8, 6, 8, 6),
+            Child = content,
+        };
+    }
+
+    private UIElement BuildManualAddressSection(PeerStateInfo peer)
+    {
+        var grid = new Grid { ColumnSpacing = 8 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var hostBox = new TextBox { Header = "对端 IPv4 或主机名", PlaceholderText = "例如 192.168.1.42", Text = _hostDraft };
         hostBox.TextChanged += (_, _) => _hostDraft = hostBox.Text.Trim();
         Grid.SetColumn(hostBox, 0);
-        addrGrid.Children.Add(hostBox);
+        grid.Children.Add(hostBox);
 
-        var portBox = new TextBox { Header = "主连接端口", PlaceholderText = "端口", Text = _portDraft };
+        var portBox = new TextBox { Header = "端口", PlaceholderText = "端口", Text = _portDraft };
         portBox.TextChanged += (_, _) => _portDraft = portBox.Text.Trim();
         Grid.SetColumn(portBox, 1);
-        addrGrid.Children.Add(portBox);
+        grid.Children.Add(portBox);
 
-        var applyBtn = new Button
+        var connect = new Button
         {
-            Style = DFTheme.Style("DFPrimaryCtaButton"),
+            Style = DFTheme.Style("DFGlassPillButton"),
             Content = "连接",
             VerticalAlignment = VerticalAlignment.Bottom,
-            Height = 34,
+            Height = 32,
         };
-        applyBtn.Click += (_, _) => ConnectWithDraft(peerCopy);
-        Grid.SetColumn(applyBtn, 2);
-        addrGrid.Children.Add(applyBtn);
+        connect.Click += (_, _) => ConnectWithDraft(peer);
+        Grid.SetColumn(connect, 2);
+        grid.Children.Add(connect);
 
-        linkStack.Children.Add(new Expander
+        return new Expander
         {
-            Header = "无法自动重连时，手动输入地址",
+            Header = "更改地址",
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             IsExpanded = false,
-            Content = addrGrid,
+            Content = grid,
+        };
+    }
+
+    private Border BuildPeerSideCard(PeerStateInfo peer)
+    {
+        var outer = new Grid();
+        outer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var updateStack = new StackPanel { Spacing = 4, Padding = new Thickness(14, 14, 14, 12) };
+        var updateHeader = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        updateHeader.Children.Add(DFIcons.Make(DFIconKind.Download, 12, DFTheme.Brush("DFSecondaryTextBrush")));
+        updateHeader.Children.Add(new TextBlock
+        {
+            Text = "局域网更新",
+            FontSize = FontSection,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+        });
+        updateStack.Children.Add(updateHeader);
+        updateStack.Children.Add(new TextBlock
+        {
+            Text = peer.Connected ? "已连接，等待版本信息同步。" : "连接建立后可直接在局域网内同步应用版本。",
+            FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            TextWrapping = TextWrapping.Wrap,
         });
 
-        var leftCard = new Border
+        var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(14, 12, 14, 14) };
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer.Children.Add(new TextBlock
         {
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(18, 16, 18, 16),
-            Child = linkStack,
-        };
-        Grid.SetColumn(leftCard, 0);
-        grid.Children.Add(leftCard);
-
-        // ---- Right Card: 加密互信 + trustProvenanceLabel + solid red 解除配对… pill ----
-        var rightOuter = new Grid();
-        rightOuter.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        rightOuter.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var rightTop = new StackPanel { Spacing = 10 };
-        var secHeader = new Grid();
-        var secTitle = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 7, VerticalAlignment = VerticalAlignment.Center };
-        secTitle.Children.Add(DFIcons.Make(DFIconKind.Shield, 14, DFTheme.Brush("DFSecondaryTextBrush")));
-        secTitle.Children.Add(new TextBlock { Text = "加密互信", FontSize = 14, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });
-        secHeader.Children.Add(secTitle);
-        secHeader.Children.Add(new Border
-        {
-            Background = DFTheme.Brush("DFSuccessSoftBrush"),
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(9, 3, 9, 3),
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Child = new TextBlock { Text = "TLS 1.3", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFSuccessBrush") },
-        });
-        rightTop.Children.Add(secHeader);
-
-        // Two compact info tiles (本机 / 对方)
-        var pairBox = new Border
-        {
-            Background = DFTheme.Brush("DFSubtleSurfaceBrush"),
-            CornerRadius = new CornerRadius(11),
-            Padding = new Thickness(12, 10, 12, 10),
-        };
-        var pairCols = new Grid { ColumnSpacing = 8 };
-        pairCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        pairCols.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        pairCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var colA = new StackPanel { Spacing = 2 };
-        colA.Children.Add(new TextBlock { Text = "本机", FontSize = 11, Foreground = DFTheme.Brush("DFTertiaryTextBrush") });
-        colA.Children.Add(new TextBlock { Text = _state.LocalDeviceName, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
-        Grid.SetColumn(colA, 0);
-        pairCols.Children.Add(colA);
-
-        var checkIcon = DFIcons.Make(DFIconKind.Check, 13, DFTheme.Brush("DFSuccessBrush"), 2.2);
-        checkIcon.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(checkIcon, 1);
-        pairCols.Children.Add(checkIcon);
-
-        var colB = new StackPanel { Spacing = 2 };
-        colB.Children.Add(new TextBlock { Text = "对方", FontSize = 11, Foreground = DFTheme.Brush("DFTertiaryTextBrush") });
-        colB.Children.Add(new TextBlock { Text = peerCopy.DisplayName, FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextTrimming = TextTrimming.CharacterEllipsis });
-        Grid.SetColumn(colB, 2);
-        pairCols.Children.Add(colB);
-
-        pairBox.Child = pairCols;
-        rightTop.Children.Add(pairBox);
-
-        if (peerCopy.WaitingForConnection && peerCopy.ListenPort > 0)
-        {
-            var waitText = _state.LocalAddresses.Count > 0
-                ? $"等待接入：{_state.LocalAddresses[0].Address}:{peerCopy.ListenPort}"
-                : $"本机等待端口：{peerCopy.ListenPort}";
-            rightTop.Children.Add(new TextBlock { Text = waitText, FontSize = 11.5, Foreground = DFTheme.Brush("DFSecondaryTextBrush") });
-        }
-
-        // Bottom footer: trust provenance label + solid red "解除配对..." capsule button (matching macOS DevicesPage.swift!)
-        var footerStack = new StackPanel { Spacing = 10, Margin = new Thickness(0, 12, 0, 0) };
-        footerStack.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
-        var footerGrid = new Grid { ColumnSpacing = 8 };
-        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var provenanceText = new TextBlock
-        {
-            Text = TrustProvenanceLabel(peerCopy),
-            FontSize = 11.5,
+            Text = TrustProvenanceLabel(peer),
+            FontSize = FontCaption,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
-        };
-        Grid.SetColumn(provenanceText, 0);
-        footerGrid.Children.Add(provenanceText);
-
-        var footerActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        if (AllPeers().Count >= 2)
-        {
-            var leaveBtn = new Button
-            {
-                Style = DFTheme.Style("DFGlassPillButton"),
-                Content = "退出网络…",
-                Height = 32,
-                MinHeight = 32,
-                FontSize = 11.5,
-                Padding = new Thickness(10, 0, 10, 0),
-            };
-            leaveBtn.Click += (_, _) => ConfirmLeaveNetwork();
-            footerActions.Children.Add(leaveBtn);
-        }
-        var unpairBtn = new Button
+        });
+        var unpair = new Button
         {
             Style = DFTheme.Style("DFDangerSolidButton"),
-            Content = "解除配对...",
-            Height = 32,
-            MinHeight = 32,
+            Content = "解除配对…",
+            Height = 30,
+            MinHeight = 30,
+            FontSize = 12,
+            Padding = new Thickness(12, 0, 12, 0),
+            VerticalAlignment = VerticalAlignment.Center,
         };
-        unpairBtn.Click += (_, _) => ConfirmUnpair(peerCopy);
-        footerActions.Children.Add(unpairBtn);
+        unpair.Click += (_, _) => ConfirmUnpair(peer);
+        Grid.SetColumn(unpair, 1);
+        footer.Children.Add(unpair);
 
-        Grid.SetColumn(footerActions, 1);
-        footerGrid.Children.Add(footerActions);
-        footerStack.Children.Add(footerGrid);
+        var footerHost = new StackPanel();
+        footerHost.Children.Add(Divider(new Thickness(0)));
+        footerHost.Children.Add(footer);
 
-        Grid.SetRow(rightTop, 0);
-        Grid.SetRow(footerStack, 1);
-        rightOuter.Children.Add(rightTop);
-        rightOuter.Children.Add(footerStack);
+        Grid.SetRow(updateStack, 0);
+        Grid.SetRow(footerHost, 1);
+        outer.Children.Add(updateStack);
+        outer.Children.Add(footerHost);
 
-        var rightCard = new Border
+        return new Border
         {
             Background = DFTheme.Brush("DFCardBackgroundBrush"),
             BorderBrush = DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(16),
-            Padding = new Thickness(18, 16, 18, 16),
-            Child = rightOuter,
+            CornerRadius = new CornerRadius(18),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Child = outer,
         };
-        Grid.SetColumn(rightCard, 1);
-        grid.Children.Add(rightCard);
-
-        return grid;
     }
+
+    private string TrustProvenanceLabel(PeerStateInfo peer)
+    {
+        var date = DFFormat.ShortDateFromSeconds(peer.TrustedAtEpochSeconds);
+        if (peer.IsNetworkIntroduced)
+        {
+            if (!string.IsNullOrWhiteSpace(peer.IntroducedByName))
+                return $"经由「{peer.IntroducedByName}」自动加入 · {date}";
+            return $"自动加入网络 · {date}";
+        }
+        return peer.TrustedAtEpochSeconds > 0 ? $"配对于 {date}" : "双向证书已互信";
+    }
+
+    // =========================================================================
+    // MARK: - Link state helpers
+    // =========================================================================
+
+    private DeviceLinkMedium MediumFor(PeerStateInfo peer)
+    {
+        if (!peer.Connected) return DeviceLinkMedium.Offline;
+        var host = peer.Host ?? "";
+        string? label = null;
+        if (host.Contains('.'))
+        {
+            label = _state.LocalAddresses
+                .FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.Address) && SameSubnet24(host, a.Address))?.Label;
+        }
+        label ??= _state.LocalAddresses.FirstOrDefault()?.Label;
+        return DeviceLinkMediumExtensions.Classify(label, host, true);
+    }
+
+    private long? RttFor(PeerStateInfo peer)
+        => peer.Connected && peer.PingRttMs >= 0 ? peer.PingRttMs : null;
+
+    private string? BadgeFor(PeerStateInfo peer)
+    {
+        if (peer.Connected)
+        {
+            if (peer.PingRttMs >= 0)
+                return peer.PingRttMs == 0 ? "<1 ms" : $"{peer.PingRttMs} ms";
+            return MediumFor(peer).Label();
+        }
+        if (peer.Connecting) return "重连中";
+        return "离线";
+    }
+
+    private static bool SameSubnet24(string left, string right)
+    {
+        var a = left.Split('.');
+        var b = right.Split('.');
+        if (a.Length != 4 || b.Length != 4) return false;
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    }
+
+    private static Point ToPoint(TopologyPoint point) => new(point.X, point.Y);
+
+    private static Brush WithOpacity(Brush brush, double opacity)
+    {
+        if (brush is SolidColorBrush solid)
+            return new SolidColorBrush(solid.Color) { Opacity = opacity };
+        return brush;
+    }
+
+    // =========================================================================
+    // MARK: - Manual connect / unpair
+    // =========================================================================
 
     private void ConnectWithDraft(PeerStateInfo peer)
     {
@@ -1529,7 +1846,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         if (ushort.TryParse(_portDraft, out var parsed) && parsed > 0) port = parsed;
         if (string.IsNullOrWhiteSpace(host) || port == 0)
         {
-            _shell.ShowToast("请先填写有效的对端地址与主连接端口");
+            _shell.ShowToast("请先填写有效的对端地址与端口");
             return;
         }
         _shell.Engine.ConnectPeer(peer.DeviceKey, host, port);
@@ -1542,7 +1859,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = $"解除本机与「{peer.DisplayName}」的配对？",
+            Title = "解除本机与这台设备的配对？",
             Content = "本机将移除信任记录并关闭当前会话，且不会再自动重新加入这台设备。若需彻底断开，请在对端单独移除。",
             PrimaryButtonText = "解除配对",
             CloseButtonText = "取消",
@@ -1553,31 +1870,9 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         if (res == ContentDialogResult.Primary)
         {
             _shell.Engine.ForgetPeer(peer.DeviceKey);
-            _selectedPeerKey = null;
-            _shell.ShowToast($"已解除与「{peer.DisplayName}」的配对");
-            _shell.RefreshNow();
-        }
-    }
-
-    private async void ConfirmLeaveNetwork()
-    {
-        var dialog = new ContentDialog
-        {
-            XamlRoot = XamlRoot,
-            Title = "退出当前设备网络？",
-            Content = "本机将移除所有已配对设备的信任记录并关闭全部会话，同时清除排除记录；之后重新配对任意设备即可加入新网络。",
-            PrimaryButtonText = "退出网络",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Close,
-            RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
-        };
-        var res = await dialog.ShowAsync();
-        if (res == ContentDialogResult.Primary)
-        {
-            _shell.Engine.ForgetAllPeers();
             _selectPeer = false;
             _selectedPeerKey = null;
-            _shell.ShowToast("已退出当前设备网络");
+            _shell.ShowToast($"已解除与「{peer.DisplayName}」的配对");
             _shell.RefreshNow();
         }
     }

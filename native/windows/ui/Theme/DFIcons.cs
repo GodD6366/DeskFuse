@@ -59,6 +59,8 @@ public enum DFIconKind
     LayoutVertical,
     XCircle,
     File,
+    Zap,
+    Cable,
 }
 
 public static class DFIcons
@@ -260,6 +262,15 @@ public static class DFIcons
         {
             "M 14,2 H 6 A 2,2 0 0 0 4,4 V 20 A 2,2 0 0 0 6,22 H 18 A 2,2 0 0 0 20,20 V 8 Z",
             "M 14,2 V 8 H 20",
+        },
+        [DFIconKind.Zap] = new[] { "M 13,2 L 3,14 H 12 L 11,22 L 21,10 H 12 Z" },
+        [DFIconKind.Cable] = new[]
+        {
+            "M 17,21 V 19 A 1,1 0 0 1 16,18 V 17 A 2,2 0 0 1 18,15 H 20 A 2,2 0 0 1 22,17 V 18 A 1,1 0 0 1 21,19 H 20",
+            "M 19,15 V 6.5 A 1,1 0 0 0 12,6.5 V 17.5 A 1,1 0 0 1 5,17.5 V 9",
+            "M 21,21 V 19 H 17",
+            "M 3,5 H 7 V 3",
+            "M 7,5 A 1,1 0 0 1 8,6 V 7 A 2,2 0 0 1 6,9 H 4 A 2,2 0 0 1 2,7 V 6 A 1,1 0 0 1 3,5 V 3",
         },
     };
 

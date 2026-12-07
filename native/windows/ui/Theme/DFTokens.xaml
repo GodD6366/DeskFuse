@@ -44,6 +44,7 @@
       <SolidColorBrush x:Key="DFWarningSoftBrush" Color="#1FED8B23" />
       <SolidColorBrush x:Key="DFDangerBrush" Color="#E53935" />
       <SolidColorBrush x:Key="DFDangerSoftBrush" Color="#1AE53935" />
+      <SolidColorBrush x:Key="DFCautionBrush" Color="#C99A00" />
       <SolidColorBrush x:Key="DFStarGoldBrush" Color="#F2A918" />
 
       <!-- Solid Primary CTA (Mac dark pill button for Copy / Primary actions) -->
@@ -114,6 +115,7 @@
       <SolidColorBrush x:Key="DFWarningSoftBrush" Color="#28F59E38" />
       <SolidColorBrush x:Key="DFDangerBrush" Color="#FF5E57" />
       <SolidColorBrush x:Key="DFDangerSoftBrush" Color="#26FF5E57" />
+      <SolidColorBrush x:Key="DFCautionBrush" Color="#FFD60A" />
       <SolidColorBrush x:Key="DFStarGoldBrush" Color="#F6BD41" />
 
       <SolidColorBrush x:Key="DFPrimaryCtaBgBrush" Color="#F4F5F8" />
@@ -179,6 +181,7 @@
       <SolidColorBrush x:Key="DFWarningSoftBrush" Color="#1FED8B23" />
       <SolidColorBrush x:Key="DFDangerBrush" Color="#E53935" />
       <SolidColorBrush x:Key="DFDangerSoftBrush" Color="#1AE53935" />
+      <SolidColorBrush x:Key="DFCautionBrush" Color="#C99A00" />
       <SolidColorBrush x:Key="DFStarGoldBrush" Color="#F2A918" />
       <SolidColorBrush x:Key="DFPrimaryCtaBgBrush" Color="#111318" />
       <SolidColorBrush x:Key="DFPrimaryCtaHoverBrush" Color="#252936" />

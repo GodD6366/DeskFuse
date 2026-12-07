@@ -124,29 +124,34 @@ public static class DFDeviceIcons
     }
 
     /// <summary>
-    /// Renders macOS-matching 5-bar signal strength indicator (RouteLatencyBars).
+    /// Renders the macOS RouteLatencyBars meter: four bars, tinted green/yellow/red by
+    /// LinkLatency so link quality reads without parsing the number.
     /// </summary>
-    public static FrameworkElement CreateLatencyBars(long rttMs, bool active, Brush tint, double scale = 1.45)
+    public static FrameworkElement CreateLatencyBars(long? rttMs, bool active, double scale = 1.0)
     {
-        int level = !active ? 0 : rttMs < 0 ? 4 : rttMs <= 5 ? 5 : rttMs <= 15 ? 4 : rttMs <= 35 ? 3 : rttMs <= 80 ? 2 : 1;
+        int level = active ? LinkLatency.Level(rttMs) : 0;
+        var tint = DFTheme.Brush(LinkLatency.TintBrushKey(level));
+        var muted = DFTheme.Brush("DFTertiaryTextBrush");
+        var mutedColor = muted is SolidColorBrush scb ? scb.Color : Colors.Gray;
         var panel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
-            Spacing = 2.5 * scale,
+            Spacing = 2 * scale,
             VerticalAlignment = VerticalAlignment.Bottom,
+            Height = 16 * scale,
         };
-        double[] heights = { 5, 8, 11, 14, 17 };
-        var muted = DFTheme.Brush("DFTrackBgBrush");
-        for (int i = 0; i < 5; i++)
+        for (int bar = 1; bar <= 4; bar++)
         {
-            double w = Math.Round(3.0 * scale);
-            double h = Math.Round(heights[i] * scale);
+            double w = 3 * scale;
+            double h = (4 + bar * 3) * scale;
             panel.Children.Add(new Border
             {
                 Width = w,
                 Height = h,
                 CornerRadius = new CornerRadius(w / 2.0),
-                Background = i < level ? tint : muted,
+                Background = bar <= level
+                    ? tint
+                    : new SolidColorBrush(mutedColor) { Opacity = 0.35 },
                 VerticalAlignment = VerticalAlignment.Bottom,
             });
         }
