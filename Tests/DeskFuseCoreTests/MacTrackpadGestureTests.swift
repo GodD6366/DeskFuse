@@ -5,45 +5,39 @@ import Testing
 
 @Suite("Trackpad gestures forwarded to the peer")
 struct MacTrackpadGestureTests {
-    private func gesture(_ motion: MacTrackpadGestureTracker.Motion, from start: [CGPoint], to end: [CGPoint]) -> TrackpadEvent? {
+    private func swipe(_ motion: MacTrackpadGestureTracker.Motion, progress: [Double], endVelocity: Double = 0) -> TrackpadEvent? {
         var tracker = MacTrackpadGestureTracker()
         _ = tracker.dockSwipe(phase: .began, motion: motion)
-        tracker.touches(start)
-        _ = tracker.dockSwipe(phase: .changed, motion: motion)
-        tracker.touches(end)
-        return tracker.dockSwipe(phase: .ended, motion: motion)
+        for value in progress { _ = tracker.dockSwipe(phase: .changed, motion: motion, travel: value) }
+        return tracker.dockSwipe(phase: .ended, motion: motion, travel: endVelocity)
     }
 
-    private func swipe(_ motion: MacTrackpadGestureTracker.Motion, from start: CGPoint, to end: CGPoint) -> TrackpadEvent? {
-        gesture(motion, from: [start], to: [end])
+    @Test func signedTravelPicksTheDirection() {
+        #expect(swipe(.horizontal, progress: [-0.1, -0.4]) == .swipe(.left))
+        #expect(swipe(.horizontal, progress: [0.2, 0.5]) == .swipe(.right))
+        #expect(swipe(.vertical, progress: [-0.3]) == .swipe(.up))
+        #expect(swipe(.vertical, progress: [0.3]) == .swipe(.down))
+        #expect(swipe(.scale, progress: [0.2]) == .spread)
+        #expect(swipe(.scale, progress: [-0.2]) == .pinch)
+        // The last cumulative progress wins over an early wobble.
+        #expect(swipe(.horizontal, progress: [0.05, -0.3]) == .swipe(.left))
     }
 
-    @Test func fingerTravelPicksTheDirection() {
-        #expect(swipe(.horizontal, from: .init(x: 0.6, y: 0.5), to: .init(x: 0.3, y: 0.5)) == .swipe(.left))
-        #expect(swipe(.horizontal, from: .init(x: 0.3, y: 0.5), to: .init(x: 0.6, y: 0.5)) == .swipe(.right))
-        #expect(swipe(.vertical, from: .init(x: 0.5, y: 0.3), to: .init(x: 0.5, y: 0.7)) == .swipe(.up))
-        #expect(swipe(.vertical, from: .init(x: 0.5, y: 0.7), to: .init(x: 0.5, y: 0.3)) == .swipe(.down))
-        #expect(swipe(.horizontal, from: .init(x: 0.5, y: 0.5), to: .init(x: 0.51, y: 0.5)) == nil)
+    @Test func aFlickWithoutChangesUsesTheEndingVelocity() {
+        #expect(swipe(.horizontal, progress: [], endVelocity: -400) == .swipe(.left))
+        #expect(swipe(.horizontal, progress: [0, 0], endVelocity: 300) == .swipe(.right))
+        #expect(swipe(.fromRightEdge, progress: []) == .swipeFromRightEdge)
     }
 
-    @Test func thumbGesturesAndEdgeSwipe() {
-        let tight: [CGPoint] = [.init(x: 0.45, y: 0.5), .init(x: 0.55, y: 0.5), .init(x: 0.5, y: 0.45), .init(x: 0.5, y: 0.55)]
-        let wide: [CGPoint] = [.init(x: 0.25, y: 0.5), .init(x: 0.75, y: 0.5), .init(x: 0.5, y: 0.25), .init(x: 0.5, y: 0.75)]
-        #expect(gesture(.scale, from: tight, to: wide) == .spread)
-        #expect(gesture(.scale, from: wide, to: tight) == .pinch)
-        #expect(gesture(.scale, from: tight, to: tight) == nil)
-        #expect(gesture(.fromRightEdge, from: [], to: []) == .swipeFromRightEdge)
-    }
-
-    @Test func cancelledOrTouchlessSwipeDoesNothing() {
+    @Test func cancelledOrMotionlessSwipeDoesNothing() {
         var tracker = MacTrackpadGestureTracker()
         _ = tracker.dockSwipe(phase: .began, motion: .horizontal)
-        tracker.touches([.init(x: 0.8, y: 0.5)])
+        _ = tracker.dockSwipe(phase: .changed, motion: .horizontal, travel: -0.5)
         _ = tracker.dockSwipe(phase: .cancelled, motion: .horizontal)
-        let afterCancel = tracker.dockSwipe(phase: .ended, motion: .horizontal)
-        _ = tracker.dockSwipe(phase: .began, motion: .horizontal)
-        let touchless = tracker.dockSwipe(phase: .ended, motion: .horizontal)
-        #expect(afterCancel == nil && touchless == nil)
+        let afterCancel = tracker.dockSwipe(phase: .ended, motion: .horizontal, travel: -1)
+        #expect(afterCancel == nil)
+        #expect(swipe(.horizontal, progress: [0]) == nil)
+        #expect(swipe(.horizontal, progress: [.nan], endVelocity: .infinity) == nil)
         #expect(!tracker.isSwiping)
     }
 

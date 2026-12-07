@@ -495,11 +495,13 @@ private final class MacTapContext {
             else { return nil }
             let rawMotion = event.getIntegerValueField(MacGestureField.swipeMotion)
             let motion = MacTrackpadGestureTracker.Motion(rawValue: rawMotion)
-            let samples = gestures.touchSamples
-            let gesture = gestures.dockSwipe(phase: phase, motion: motion)
+            let progress = event.getDoubleValueField(MacGestureField.swipeProgress)
+            let velocity = event.getDoubleValueField(motion == .vertical ? MacGestureField.swipeVelocityY : MacGestureField.swipeVelocityX)
+            let raw = phase == .changed ? progress : progress != 0 ? progress : velocity
+            let gesture = gestures.dockSwipe(phase: phase, motion: motion, travel: raw * MacGestureField.travelSign)
             if let gesture { recognized.append(gesture) }
             if phase == .ended || phase == .cancelled {
-                DFLog.info("trackpad", "capture dockSwipe \(phase) motion=\(rawMotion) touchFrames=\(samples) "
+                DFLog.info("trackpad", "capture dockSwipe \(phase) motion=\(rawMotion) progress=\(progress) velocity=\(velocity) "
                            + "result=\(gesture.map { "\($0)" } ?? "none") forward=\(forwardsTrackpad)")
             }
         } else if let ns = NSEvent(cgEvent: event) {
@@ -511,8 +513,6 @@ private final class MacTapContext {
                 recognized = [.threeFingerTap]
             } else if ns.type == .smartMagnify {
                 recognized = [.smartMagnify]
-            } else if ns.type == .gesture, gestures.isSwiping {
-                gestures.touches(ns.allTouches().map(\.normalizedPosition))
             }
         }
         for gesture in recognized {
@@ -532,6 +532,12 @@ enum MacGestureField {
     static let cgsType = CGEventField(rawValue: 55)!
     static let hidType = CGEventField(rawValue: 110)!
     static let swipeMotion = CGEventField(rawValue: 123)!
+    static let swipeProgress = CGEventField(rawValue: 124)!
+    static let swipeVelocityX = CGEventField(rawValue: 129)!
+    static let swipeVelocityY = CGEventField(rawValue: 130)!
+    /// Raw travel is negative for fingers moving left except on macOS 26, which
+    /// reported it reversed (joshuarli/iss).
+    static let travelSign: Double = ProcessInfo.processInfo.operatingSystemVersion.majorVersion == 26 ? -1 : 1
     static let phase = CGEventField(rawValue: 132)!
     static let gestureEvent: Int64 = 29
     static let dockControlEvent: Int64 = 30
