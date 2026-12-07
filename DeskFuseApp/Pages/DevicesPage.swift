@@ -231,7 +231,8 @@ struct DevicesPageView: View {
                 .frame(width: tile, height: tile)
                 .overlay {
                     if selected {
-                        shape.strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
+                        RoundedRectangle(cornerRadius: (selected ? DFRadius.panel : DFRadius.card) + 6, style: .continuous)
+                            .strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
                             .padding(-6)
                     }
                 }
@@ -246,6 +247,7 @@ struct DevicesPageView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.dfPressScale)
+        .focusEffectDisabled()
         .onHover { hoveredDeviceID = $0 ? node.id : (hoveredDeviceID == node.id ? nil : hoveredDeviceID) }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

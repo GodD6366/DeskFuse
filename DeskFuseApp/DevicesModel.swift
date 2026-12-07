@@ -106,7 +106,6 @@ final class DevicesModel: ObservableObject {
     }
     var inputRetryDisplay: ScreenLayoutDisplayKey?
     @Published var screenCrossing = false
-    @Published var userPausedCrossing = false
     @Published var usesArbitraryScreenLayout = false
     @Published var inputEnvironment: InputEnvironmentSnapshot?
     @Published var wifiPermissionState: NativeWifiPermissionState = NativeWifiEnvironmentObserver.currentPermissionState()
@@ -192,8 +191,15 @@ final class DevicesModel: ObservableObject {
     }
     var mainStatus: String { primarySession?.mainStatus ?? "尚未连接" }
     var inputAvailable: Bool { primarySession?.inputAvailable == true }
+    var currentInputSceneKey: InputSceneKey { inputEnvironment?.sceneKey ?? .defaultScene }
+    var currentInputSceneStorageKey: String? { currentInputSceneKey.storageKey }
     func isPeerIncludedInScreenLayout(_ fingerprint: String) -> Bool {
-        runtime?.preferences.isPeerIncludedInScreenLayout(fingerprint) ?? true
+        let peerIsSameDesk = inputEnvironment?.sameDeskPeers.contains(fingerprint) ?? true
+        return runtime?.preferences.isPeerIncludedInScreenLayout(
+            fingerprint,
+            sceneKey: currentInputSceneStorageKey,
+            peerIsSameDesk: peerIsSameDesk
+        ) ?? true
     }
     var includedScreenPeers: [TrustedPeer] {
         peers.filter { isPeerIncludedInScreenLayout($0.deviceID.fingerprint) }
@@ -323,6 +329,7 @@ final class DevicesModel: ObservableObject {
             self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: interfaces)
             self.wifiEnvironmentObserver?.refreshNow()
             for session in self.sessions { session.networkInterfacesDidChange(interfaces) }
+            self.tickInputEnvironment(broadcastNow: false)
             self.syncLanBeaconAdvertisements()
         }
         self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: [])
@@ -1515,17 +1522,7 @@ final class DevicesModel: ObservableObject {
     /// Called by the input target right before it grants a remote lease.
     func admitInputReceive(_ session: DevicesPeerSession) -> Bool {
         guard !canConfigureInputLayout else { return false }
-        switch inputRoleState {
-        case .activeController, .controlledPaused:
-            return false
-        case let .controlled(controllerFP):
-            guard session.peer.deviceID.fingerprint == controllerFP else { return false }
-        case let .controllerSuspended(elected):
-            if let elected, session.peer.deviceID.fingerprint != elected { return false }
-            if elected == nil { return false }
-        case .waitingForController:
-            break
-        }
+        guard shouldAllowIncomingInput(from: session) else { return false }
         if receiveOwner === session { return true }
         guard receiveOwner == nil, controlSession == nil, !startingInput, inputCleanup == nil,
               inputStackOwner == nil || inputStackOwner == .armed,

@@ -848,7 +848,8 @@ struct RemoteDisplayScreen: View {
                 }
                 .overlay {
                     if isSelected {
-                        shape.strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
+                        RoundedRectangle(cornerRadius: DFRadius.control + 6, style: .continuous)
+                            .strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
                             .padding(-6)
                     }
                 }
@@ -888,9 +889,10 @@ struct RemoteDisplayScreen: View {
                 }
                 .frame(width: captionWidth, alignment: .center)
             }
-            .contentShape(Rectangle())
+            .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering = $0 }
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .contextMenu {
@@ -1435,7 +1437,8 @@ struct RemoteRunningAppCard: View {
             .background(shape.fill(DFPalette.glassStagePillFill(scheme)))
             .overlay {
                 if isOpen {
-                    shape.strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
+                    RoundedRectangle(cornerRadius: DFRadius.card + 6, style: .continuous)
+                        .strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
                         .padding(-6)
                 }
             }
@@ -1453,6 +1456,7 @@ struct RemoteRunningAppCard: View {
             .contentShape(shape)
         }
         .buttonStyle(.dfPressScale)
+        .focusEffectDisabled()
         .onChange(of: app.iconPNG) { _, newData in
             iconImage = RemotePreviewImageCache.shared.image(for: newData, key: "app-\(app.id.uuidString)")
         }
