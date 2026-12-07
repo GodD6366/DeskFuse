@@ -365,17 +365,10 @@ struct FilesPageView: View {
     }
 
     private func copyLanAddress(_ address: String) {
-        let item = NSPasteboardItem()
-        let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
-        let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
-        guard item.setString(address, forType: .string), item.setData(Data([1]), forType: concealed),
-              item.setData(Data([1]), forType: transient) else {
-            lanActionError = "无法复制地址，请重试或直接扫码。"
-            return
-        }
+        // A plain copy: it enters history and syncs, so the link can be pasted on another device.
         let board = NSPasteboard.general
-        board.prepareForNewContents(with: .currentHostOnly)
-        if board.writeObjects([item]) {
+        board.clearContents()
+        if board.setString(address, forType: .string) {
             lanActionError = nil
             addressCopied = true
             copyFeedbackTask?.cancel()
