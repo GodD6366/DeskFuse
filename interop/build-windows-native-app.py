@@ -335,10 +335,16 @@ def ensure_vcpkg_openssl(vcpkg_root: Path | None, installed_dir: Path) -> Path |
     return target
 
 
+def stage(name: str) -> None:
+    """Stage marker rendered by scripts/build-tui.py; readable as-is in plain output."""
+    print(f"==> {name}", flush=True)
+
+
 def build_native_core(
     configuration: str,
     run_tests: bool,
 ) -> Path:
+    stage("准备工具链")
     vs_root = find_vs_installation()
     cmake_exe, ctest_exe = find_cmake_and_ctest(vs_root)
     vcpkg_root = find_vcpkg_root(vs_root)
@@ -373,6 +379,7 @@ def build_native_core(
         print("Configuring C++23 native core ...")
         subprocess.run(configure_cmd, cwd=ROOT, check=True)
 
+    stage("编译 C++ 核心")
     print(f"Building C++23 native targets ({cmake_cfg}) ...")
     subprocess.run(
         [
@@ -392,6 +399,7 @@ def build_native_core(
     )
 
     if run_tests:
+        stage("运行 C++ 测试")
         print("Running native C++ tests (ctest) ...")
         subprocess.run(
             [
@@ -439,6 +447,7 @@ def publish_winui_app(
     build_num = int(release_descriptor["build_number"])
     file_version = f"{version}.{build_num}"
 
+    stage("发布 WinUI 界面")
     print(f"Publishing WinUI 3 app ({dotnet_cfg}, v{file_version}) ...")
     subprocess.run(
         [
@@ -691,6 +700,16 @@ def main(argv: list[str] | None = None) -> int:
     channel = args.channel or ("lan" if is_lan else "development")
     install_local = (is_lan or args.auto) and not args.no_install
     auto_replace = args.auto or is_lan
+    make_zip = not args.no_zip and (is_lan or args.zip_output is not None)
+    launch = install_local and auto_replace and not args.no_launch
+    print("==> 计划: " + " · ".join(
+        ["准备工具链", "编译 C++ 核心"]
+        + ([] if args.skip_tests else ["运行 C++ 测试"])
+        + ["发布 WinUI 界面"]
+        + (["生成安装包"] if make_zip else [])
+        + (["安装"] if install_local else [])
+        + (["启动"] if launch else [])
+    ), flush=True)
 
     native_bin_dir = build_native_core(configuration=configuration, run_tests=not args.skip_tests)
 
@@ -724,13 +743,15 @@ def main(argv: list[str] | None = None) -> int:
     commit_suffix = f", commit {release_descriptor['commit']}" if release_descriptor.get("commit") else ""
     print(f"Release: {short_version} (build {bundle_version}, id {release_descriptor['release_id']}{commit_suffix})")
 
-    if not args.no_zip and (is_lan or args.zip_output is not None):
+    if make_zip:
+        stage("生成安装包")
         zip_path = (args.zip_output or default_zip_path(short_version, bundle_version, "windows-x64")).resolve()
         digest = create_zip_archive(output_dir, zip_path)
         print(f"Distributable zip: {zip_path}")
         print(f"SHA-256: {digest}")
 
     if install_local:
+        stage("安装")
         target_dir = (args.install_dir or default_install_dir()).resolve()
         if auto_replace:
             stopped = stop_running_install(target_dir)
@@ -744,7 +765,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Installed locally: {target_dir}")
         print(f"Executable: {target_dir / APP_EXE_NAME}")
-        if auto_replace and not args.no_launch:
+        if launch:
+            stage("启动")
             launch_installed_app(target_dir)
             print(f"Launched: {target_dir / APP_EXE_NAME}")
 

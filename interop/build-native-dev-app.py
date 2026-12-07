@@ -900,6 +900,11 @@ def extract_app_intents_metadata(
     return metadata
 
 
+def stage(name: str) -> None:
+    """Stage marker rendered by scripts/build-tui.py; readable as-is in plain output."""
+    print(f"==> {name}", flush=True)
+
+
 def should_install_to_applications(*, install: bool, no_install: bool, auto_replace: bool, is_production: bool) -> bool:
     if no_install:
         return False
@@ -946,7 +951,6 @@ def main() -> None:
     args = parser.parse_args()
 
     t_start = time.monotonic()
-    subprocess.run([str(ROOT / "scripts/check-ui-tokens.sh")], check=True)  # crash-prone .help etc. never ship
     is_lan = bool(args.lan)
     bundle_id = args.bundle_id or (PRODUCTION_BUNDLE_ID if (args.production or is_lan) else BUNDLE_ID)
     is_production = bundle_id == PRODUCTION_BUNDLE_ID
@@ -985,6 +989,15 @@ def main() -> None:
         auto_replace=auto_replace,
         is_production=is_production,
     )
+    make_zip = not args.no_zip and (args.zip or is_lan or is_production or args.zip_output is not None)
+    print("==> 计划: " + " · ".join(
+        ["检查与准备", "编译主程序", "编译辅助进程", "打包与签名"]
+        + (["生成安装包"] if make_zip else [])
+        + (["安装到应用程序"] if install_to_applications else [])
+        + (["启动"] if auto_replace else [])
+    ), flush=True)
+    stage("检查与准备")
+    subprocess.run([str(ROOT / "scripts/check-ui-tokens.sh")], check=True)  # crash-prone .help etc. never ship
 
     release_descriptor: dict[str, object] | None = None
     with tempfile.TemporaryDirectory(prefix="deskfuse-release-meta-") as meta_tmp:
@@ -1067,6 +1080,7 @@ def main() -> None:
         subprocess.check_output([*base_swift_cmd, "--show-bin-path"], cwd=ROOT, text=True).strip()
     )
     t_swift_start = time.monotonic()
+    stage("编译主程序")
     subprocess.run([*base_swift_cmd, "--product", "DeskFuseNativeApp"], cwd=ROOT, check=True)
     if not (bin_path / "DeskFuseNativeApp").is_file():
         bin_path = Path(
@@ -1080,6 +1094,7 @@ def main() -> None:
 
     helper_build_key = " ".join(base_swift_cmd)
     stamp_dir = scratch_path / ".helper-stamps"
+    stage("编译辅助进程")
     for product in HELPER_PRODUCTS:
         target_bin = bin_path / product
         if helper_is_up_to_date(product, target_bin, helper_build_key, stamp_dir):
@@ -1089,6 +1104,7 @@ def main() -> None:
     t_swift_elapsed = time.monotonic() - t_swift_start
 
     t_bundle_start = time.monotonic()
+    stage("打包与签名")
     output.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".deskfuse-native-dev-", suffix=".app", dir=output.parent))
     backup = output.with_name(f".deskfuse-native-backup-{uuid.uuid4()}.app")
@@ -1179,7 +1195,8 @@ def main() -> None:
     t_bundle_elapsed = time.monotonic() - t_bundle_start
 
     t_zip_elapsed = 0.0
-    if not args.no_zip and (args.zip or is_lan or is_production or args.zip_output is not None):
+    if make_zip:
+        stage("生成安装包")
         t_zip_start = time.monotonic()
         arch_label = args.arch or ("arm64" if os.uname().machine == "arm64" else os.uname().machine)
         zip_path = (args.zip_output or default_zip_path(short_version, bundle_version, arch_label)).resolve()
@@ -1200,6 +1217,7 @@ def main() -> None:
 
     t_install_elapsed = 0.0
     if install_to_applications:
+        stage("安装到应用程序")
         t_install_start = time.monotonic()
         target_app = INSTALLED_APP_BUNDLE
         if not auto_replace:
@@ -1229,6 +1247,7 @@ def main() -> None:
         t_install_elapsed = time.monotonic() - t_install_start
 
     if auto_replace:
+        stage("启动")
         launch_target = INSTALLED_APP_BUNDLE if install_to_applications else output
         launch_app_bundle(launch_target)
 
