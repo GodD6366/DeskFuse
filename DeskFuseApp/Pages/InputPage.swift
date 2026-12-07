@@ -372,19 +372,6 @@ struct InputPageView: View {
                 if model.inputControlling {
                     Button("返回本机") { model.endInputControl() }
                         .buttonStyle(.dfGlassSecondary)
-                } else if model.screenInputAvailable {
-                    Button(model.screenCrossing ? "暂停跨屏" : "开启跨屏") {
-                        if model.screenCrossing {
-                            model.setUserScreenCrossing(false)
-                        } else {
-                            PermissionCoordinator.shared.ensurePermissions(
-                                .inputCrossing,
-                                onAlreadyGranted: { model.setUserScreenCrossing(true) },
-                                onGrantedLater: { [weak model] in model?.setUserScreenCrossing(true) }
-                            )
-                        }
-                    }
-                    .buttonStyle(.dfGlassSecondary)
                 }
                 Button("结束主控") {
                     model.stopAsInputController()
@@ -402,20 +389,37 @@ struct InputPageView: View {
     }
 
     private var addScreenPopover: some View {
+        let env = model.inputEnvironment
+        let sceneTitle = env?.sceneKey.displayTitle
+        let headerTitle = sceneTitle.map { "添加到「\($0)」的屏幕排布" } ?? "添加屏幕到排布"
+        let statusByFingerprint = Dictionary(
+            uniqueKeysWithValues: (env?.peerStatuses ?? []).map { ($0.fingerprint, $0) }
+        )
         let candidates = model.availableScreenCandidatePeers
+        var localCandidates: [TrustedPeer] = []
+        var otherLocationCandidates: [(peer: TrustedPeer, ssid: String?)] = []
+        for peer in candidates {
+            let fp = peer.deviceID.fingerprint
+            let online = model.session(for: peer)?.mainActive == true
+            if online, case let .otherLocation(ssid) = statusByFingerprint[fp]?.scope {
+                otherLocationCandidates.append((peer: peer, ssid: ssid))
+            } else {
+                localCandidates.append(peer)
+            }
+        }
         let onlineIncluded = model.onlineIncludedScreenSessions
         let offlineIncluded = model.offlineIncludedScreenPeers
         return VStack(alignment: .leading, spacing: DFSpace.m) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("添加屏幕到排布")
+                Text(headerTitle)
                     .font(DFType.bodyMedium)
-                Text("仅加入排布的设备参与跨屏与键鼠控制，其余设备仍可同步剪贴板。")
+                Text("仅加入当前场景排布的设备参与跨屏与键鼠控制，其余设备仍可同步剪贴板。")
                     .font(DFType.caption)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if candidates.isEmpty {
+            if localCandidates.isEmpty && otherLocationCandidates.isEmpty {
                 HStack(spacing: DFSpace.s) {
                     DFIcon(.monitor, size: 14)
                         .dfSecondaryText()
@@ -426,39 +430,106 @@ struct InputPageView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, DFSpace.s)
             } else {
-                VStack(spacing: DFSpace.xs) {
-                    ForEach(candidates, id: \.deviceID.fingerprint) { peer in
-                        let fp = peer.deviceID.fingerprint
-                        let session = model.session(for: peer)
-                        let online = session?.mainActive == true
-                        let displaysCount = session?.inputRemoteDisplays.count ?? 0
-                        HStack(spacing: DFSpace.s) {
-                            DeviceProductIconView(
-                                displayName: peer.name,
-                                modelIdentifier: nil,
-                                size: 26,
-                                statusTint: online ? DFPalette.success : nil
-                            )
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(peer.name)
-                                    .font(DFType.body)
-                                    .lineLimit(1)
-                                Text(online
-                                    ? (displaysCount > 0 ? "在线 · \(displaysCount) 个屏幕" : "在线")
-                                    : "离线 · 上线后自动显示")
-                                    .font(DFType.tiny)
-                                    .dfSecondaryText()
-                            }
-                            Spacer(minLength: DFSpace.s)
-                            Button("添加") {
-                                model.addPeerToScreenLayout(fp)
-                                if model.availableScreenCandidatePeers.isEmpty {
-                                    showAddScreenPopover = false
-                                }
-                            }
-                            .buttonStyle(.df(.primary, compact: true))
+                if !localCandidates.isEmpty {
+                    VStack(alignment: .leading, spacing: DFSpace.xs) {
+                        if !otherLocationCandidates.isEmpty {
+                            Text("当前场景可添加")
+                                .font(DFType.caption)
+                                .dfSecondaryText()
                         }
-                        .padding(.vertical, 3)
+                        ForEach(localCandidates, id: \.deviceID.fingerprint) { peer in
+                            let fp = peer.deviceID.fingerprint
+                            let session = model.session(for: peer)
+                            let online = session?.mainActive == true
+                            let displaysCount = session?.inputRemoteDisplays.count ?? 0
+                            let scope = statusByFingerprint[fp]?.scope
+                            let detailText: String = {
+                                guard online else { return "离线 · 上线后自动显示" }
+                                let screenSuffix = displaysCount > 0 ? " · \(displaysCount) 个屏幕" : ""
+                                switch scope {
+                                case .sameDesk(.thunderboltDirect):
+                                    return "雷电直连\(screenSuffix)"
+                                case let .sameLanDifferentSSID(ssid):
+                                    return "同局域网（\(ssid)）\(screenSuffix)"
+                                default:
+                                    return "在线\(screenSuffix)"
+                                }
+                            }()
+                            HStack(spacing: DFSpace.s) {
+                                DeviceProductIconView(
+                                    displayName: peer.name,
+                                    modelIdentifier: nil,
+                                    size: 26,
+                                    statusTint: online ? DFPalette.success : nil
+                                )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(peer.name)
+                                        .font(DFType.body)
+                                        .lineLimit(1)
+                                    Text(detailText)
+                                        .font(DFType.tiny)
+                                        .dfSecondaryText()
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: DFSpace.s)
+                                Button("添加") {
+                                    model.addPeerToScreenLayout(fp)
+                                    if model.availableScreenCandidatePeers.isEmpty {
+                                        showAddScreenPopover = false
+                                    }
+                                }
+                                .buttonStyle(.df(.primary, compact: true))
+                            }
+                            .padding(.vertical, 3)
+                        }
+                    }
+                } else {
+                    HStack(spacing: DFSpace.s) {
+                        DFIcon(.monitor, size: 14)
+                            .dfSecondaryText()
+                        Text("当前场景暂无其他可添加的屏幕")
+                            .font(DFType.detail)
+                            .dfSecondaryText()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, DFSpace.xs)
+                }
+
+                if !otherLocationCandidates.isEmpty {
+                    if !localCandidates.isEmpty {
+                        DFDivider()
+                    }
+                    VStack(alignment: .leading, spacing: DFSpace.xs) {
+                        Text("其他网络在线（异地）")
+                            .font(DFType.caption)
+                            .dfSecondaryText()
+                        ForEach(otherLocationCandidates, id: \.peer.deviceID.fingerprint) { item in
+                            HStack(spacing: DFSpace.s) {
+                                DeviceProductIconView(
+                                    displayName: item.peer.name,
+                                    modelIdentifier: nil,
+                                    size: 26,
+                                    statusTint: nil
+                                )
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.peer.name)
+                                        .font(DFType.body)
+                                        .dfSecondaryText()
+                                        .lineLimit(1)
+                                    Text(item.ssid.map { "\($0) · 其他网络" } ?? "其他网络")
+                                        .font(DFType.tiny)
+                                        .dfSecondaryText()
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: DFSpace.s)
+                                Button("远程控制") {
+                                    showAddScreenPopover = false
+                                    navigate(.remoteControl)
+                                }
+                                .buttonStyle(.df(.secondary, compact: true))
+                            }
+                            .padding(.vertical, 3)
+                        }
                     }
                 }
             }
@@ -521,12 +592,12 @@ struct InputPageView: View {
             }
         }
         .padding(DFSpace.l)
-        .frame(width: 332)
+        .frame(width: 344)
     }
 
     private var stateSubtitle: String {
         if let owner = model.controlSession { return "正在控制 \(owner.peer.name)。按 ⌃⌥⌘Esc 可返回本机。" }
-        return "拖动屏幕以匹配实际位置；当前 Wi-Fi 的主控与屏幕排布会自动记住。"
+        return "拖动屏幕以匹配实际位置；当前场景的主控与屏幕排布会自动记住。"
     }
 }
 
@@ -1002,9 +1073,10 @@ private struct ScreenCanvasSurface: View {
         let hovered = hoveredDisplayID == screen.id
         let dimmed = (model.controlSession != nil && !controlling && screen.local) || screen.offline
         let displayTitle = screen.showDisplayName ? "\(screen.deviceLabel) · \(screen.displayName)" : screen.deviceLabel
+        let tileShape = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
 
         ZStack(alignment: .bottomLeading) {
-            RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+            tileShape
                 .fill(DFPalette.control(scheme))
 
             if let image = screen.image {
@@ -1051,20 +1123,28 @@ private struct ScreenCanvasSurface: View {
             .padding(7)
         }
         .frame(width: rect.width, height: rect.height)
-        .clipShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .clipShape(tileShape)
         .overlay {
             if screen.offline {
-                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                tileShape
                     .strokeBorder(Color.primary.opacity(0.35),
                                   style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
             } else {
-                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                tileShape
                     .strokeBorder(
                         isDraggingDevice || controlling
                             ? DFPalette.glassSelectionBorder(scheme)
                             : Color.white.opacity(hovered ? 0.56 : 0.34),
                         lineWidth: (isDraggingDevice || controlling) ? 2 : 1
                     )
+            }
+        }
+        .overlay {
+            if !screen.offline, isDraggingDevice || controlling {
+                RoundedRectangle(cornerRadius: DFRadius.control + 3, style: .continuous)
+                    .strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 3)
+                    .padding(-3)
+                    .allowsHitTesting(false)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -1088,6 +1168,7 @@ private struct ScreenCanvasSurface: View {
                     .allowsHitTesting(false)
             }
         }
+        .compositingGroup()
         .shadow(
             color: (isDraggingDevice || controlling)
                 ? DFPalette.glassSelectionShadow(scheme)
@@ -1096,7 +1177,8 @@ private struct ScreenCanvasSurface: View {
             y: isDraggingDevice ? 6 : 3
         )
         .opacity(dimmed ? 0.62 : 1)
-        .contentShape(RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous))
+        .contentShape(tileShape)
+        .focusEffectDisabled()
         .onHover { over in
             hoveredDisplayID = over ? screen.id : (hoveredDisplayID == screen.id ? nil : hoveredDisplayID)
         }
@@ -1190,28 +1272,32 @@ private struct ScreenCanvasSurface: View {
                     switch seam.sourceEdge {
                     case .right:
                         let x = CGFloat(source.frame.maxX) * viewport.scale + viewport.offset.width
-                        let y1 = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
-                        let y2 = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
-                        path.move(to: CGPoint(x: x, y: y1))
-                        path.addLine(to: CGPoint(x: x, y: y2))
+                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
+                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
+                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
+                        path.move(to: CGPoint(x: x, y: lower + cornerInset))
+                        path.addLine(to: CGPoint(x: x, y: upper - cornerInset))
                     case .left:
                         let x = CGFloat(source.frame.minX) * viewport.scale + viewport.offset.width
-                        let y1 = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
-                        let y2 = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
-                        path.move(to: CGPoint(x: x, y: y1))
-                        path.addLine(to: CGPoint(x: x, y: y2))
+                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
+                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
+                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
+                        path.move(to: CGPoint(x: x, y: lower + cornerInset))
+                        path.addLine(to: CGPoint(x: x, y: upper - cornerInset))
                     case .below:
                         let y = CGFloat(source.frame.maxY) * viewport.scale + viewport.offset.height
-                        let x1 = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
-                        let x2 = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
-                        path.move(to: CGPoint(x: x1, y: y))
-                        path.addLine(to: CGPoint(x: x2, y: y))
+                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
+                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
+                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
+                        path.move(to: CGPoint(x: lower + cornerInset, y: y))
+                        path.addLine(to: CGPoint(x: upper - cornerInset, y: y))
                     case .above:
                         let y = CGFloat(source.frame.minY) * viewport.scale + viewport.offset.height
-                        let x1 = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
-                        let x2 = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
-                        path.move(to: CGPoint(x: x1, y: y))
-                        path.addLine(to: CGPoint(x: x2, y: y))
+                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
+                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
+                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
+                        path.move(to: CGPoint(x: lower + cornerInset, y: y))
+                        path.addLine(to: CGPoint(x: upper - cornerInset, y: y))
                     }
                     context.stroke(path, with: .color(color),
                                    style: StrokeStyle(lineWidth: width, lineCap: .round))
@@ -1469,7 +1555,7 @@ private struct ReceiverAccessibilityBanner: View {
     }
 }
 
-// MARK: - Wi-Fi 标识胶囊与详情弹层（对齐 V1 InputWifiIdentityView）
+// MARK: - 场景标识胶囊与详情弹层（支持 Wi-Fi 与雷电直连场景）
 
 private struct InputWifiIdentityPill: View {
     @ObservedObject var model: DevicesModel
@@ -1479,58 +1565,82 @@ private struct InputWifiIdentityPill: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var env: InputEnvironmentSnapshot? { model.inputEnvironment }
+    private var sceneKey: InputSceneKey { env?.sceneKey ?? .defaultScene }
+    private var isThunderboltScene: Bool {
+        if case .thunderbolt = sceneKey { return true }
+        return false
+    }
     private var observedSSID: String? { env?.observedSSID }
-    private var effectiveSSID: String? { env?.effectiveSSID }
     private var wifiGranted: Bool { model.wifiPermissionState.isGranted }
     private var adoptedFromPeer: Bool { env?.adoptedFromPeer == true }
 
-    private struct PeerRow: Identifiable {
+    private struct PeerStatusRow: Identifiable {
         let id: String
         let name: String
-        let ssid: String
-        let matches: Bool?
+        let status: PeerEnvironmentStatus
     }
 
-    private var peerRows: [PeerRow] {
-        guard let env else { return [] }
-        let reference = effectiveSSID ?? observedSSID
-        let localFP = model.identity?.deviceID.fingerprint
-        return env.peerSSIDs.map { fingerprint, ssid in
-            let name: String
-            if fingerprint == localFP {
-                name = "这台 Mac"
-            } else if let peer = model.peers.first(where: { $0.deviceID.fingerprint == fingerprint }) {
-                name = peer.name
-            } else {
-                name = String(fingerprint.prefix(8))
-            }
-            return PeerRow(id: fingerprint, name: name, ssid: ssid, matches: reference.map { $0 == ssid })
+    private func peerDisplayName(for fingerprint: String) -> String {
+        if fingerprint == model.identity?.deviceID.fingerprint {
+            return "这台 Mac"
         }
-        .sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+        if let peer = model.peers.first(where: { $0.deviceID.fingerprint == fingerprint }) {
+            return peer.name
+        }
+        if let session = model.sessions.first(where: { $0.peer.deviceID.fingerprint == fingerprint }) {
+            return session.peer.name
+        }
+        return String(fingerprint.prefix(8))
+    }
+
+    private var sameDeskRows: [PeerStatusRow] {
+        guard let env else { return [] }
+        return env.peerStatuses
+            .filter { $0.scope.isSameDesk }
+            .map { PeerStatusRow(id: $0.fingerprint, name: peerDisplayName(for: $0.fingerprint), status: $0) }
+            .sorted { ($0.name, $0.id) < ($1.name, $1.id) }
+    }
+
+    private var otherNetworkRows: [PeerStatusRow] {
+        guard let env else { return [] }
+        return env.peerStatuses
+            .filter { !$0.scope.isSameDesk }
+            .map { PeerStatusRow(id: $0.fingerprint, name: peerDisplayName(for: $0.fingerprint), status: $0) }
+            .sorted { lhs, rhs in
+                let lhsOrder: Int = if case .sameLanDifferentSSID = lhs.status.scope { 0 } else { 1 }
+                let rhsOrder: Int = if case .sameLanDifferentSSID = rhs.status.scope { 0 } else { 1 }
+                if lhsOrder != rhsOrder { return lhsOrder < rhsOrder }
+                return (lhs.name, lhs.id) < (rhs.name, rhs.id)
+            }
     }
 
     private var preferredControllerName: String? {
-        guard let preferred = env?.preferredControllerForCurrentSSID else { return nil }
-        if preferred == model.identity?.deviceID.fingerprint { return "这台 Mac" }
-        return model.peers.first(where: { $0.deviceID.fingerprint == preferred })?.name ?? String(preferred.prefix(8))
+        guard let preferred = env?.preferredControllerForCurrentScene else { return nil }
+        return peerDisplayName(for: preferred)
     }
 
     private var summary: String {
-        if let effectiveSSID { return effectiveSSID }
+        if let title = env?.sceneKey.displayTitle { return title }
         if let observedSSID { return observedSSID }
         return wifiGranted ? "未连接 Wi-Fi" : "未读取 Wi-Fi"
     }
 
     private var needsAttention: Bool {
-        !wifiGranted || env?.conflict == true || peerRows.contains(where: { $0.matches == false })
+        if env?.conflict == true { return true }
+        return !wifiGranted && sceneKey == .defaultScene
+    }
+
+    private var pillIcon: DFLucideIcon {
+        if needsAttention { return .alert }
+        return isThunderboltScene ? .zap : .wifi
     }
 
     var body: some View {
-        return Button {
+        Button {
             showingDetail.toggle()
         } label: {
             HStack(spacing: DFSpace.xs + 2) {
-                DFIcon(needsAttention ? .alert : .wifi, size: 12, lineWidth: 1.9)
+                DFIcon(pillIcon, size: 12, lineWidth: 1.9)
                     .foregroundStyle(needsAttention ? DFPalette.warning : DFPalette.secondaryText(scheme))
                 Text(summary)
                     .font(DFType.detail.weight(.medium))
@@ -1563,20 +1673,20 @@ private struct InputWifiIdentityPill: View {
         .buttonStyle(.dfPressScale)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .onHover { hovering = $0 }
-        .accessibilityLabel("Wi-Fi 标识：\(summary)")
+        .accessibilityLabel("当前场景标识：\(summary)")
         .popover(isPresented: $showingDetail, arrowEdge: .bottom) {
             detailPopover
                 .padding(DFSpace.l)
-                .frame(width: 390, alignment: .leading)
+                .frame(width: 400, alignment: .leading)
         }
     }
 
     private var detailPopover: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
             HStack(spacing: DFSpace.s) {
-                DFIcon(.wifi, size: 14, lineWidth: 1.9)
+                DFIcon(isThunderboltScene ? .zap : .wifi, size: 14, lineWidth: 1.9)
                     .foregroundStyle(DFPalette.accent)
-                Text("Wi-Fi 场景标识")
+                Text("当前场景标识")
                     .font(DFType.section)
             }
 
@@ -1587,37 +1697,41 @@ private struct InputWifiIdentityPill: View {
                 }
                 GridRow {
                     label("场景判定")
-                    if let effectiveSSID {
-                        HStack(spacing: DFSpace.s) {
-                            Text(effectiveSSID)
-                                .font(DFType.mono)
-                                .textSelection(.enabled)
-                            if adoptedFromPeer {
-                                Text("采用对端上报")
-                                    .font(DFType.caption)
-                                    .dfSecondaryText()
-                            }
-                        }
-                    } else {
-                        Text("未确定").font(DFType.detail).dfSecondaryText()
-                    }
+                    sceneDecisionValue
                 }
                 GridRow {
                     label("首选主控")
                     HStack(spacing: DFSpace.s) {
-                        Text(preferredControllerName ?? "该网络未保存主控")
+                        Text(preferredControllerName ?? "当前场景未保存主控")
                             .font(DFType.detail)
-                        if let ssid = effectiveSSID, preferredControllerName != nil {
+                        if let storageKey = env?.sceneKey.storageKey, preferredControllerName != nil {
                             Button("清除记忆") {
-                                model.forgetWifiControllerRule(ssid: ssid)
+                                model.forgetSceneControllerRule(storageKey: storageKey)
                             }
                             .buttonStyle(.df(.plain, compact: true))
                         }
                     }
                 }
                 GridRow {
-                    label("对端上报")
-                    peerList
+                    label("当前桌面")
+                    sameDeskPeerList
+                }
+            }
+
+            if !otherNetworkRows.isEmpty {
+                DFDivider()
+                VStack(alignment: .leading, spacing: DFSpace.xs) {
+                    Text("其他网络在线")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                    ForEach(otherNetworkRows) { row in
+                        otherNetworkPeerRow(row)
+                    }
+                    Text("其他网络设备仍可正常同步剪贴板、传输文件与远程控制。")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, DFSpace.xxs)
                 }
             }
 
@@ -1636,6 +1750,30 @@ private struct InputWifiIdentityPill: View {
     }
 
     @ViewBuilder
+    private var sceneDecisionValue: some View {
+        HStack(spacing: DFSpace.s) {
+            if let title = env?.sceneKey.displayTitle {
+                Text(title)
+                    .font(isThunderboltScene ? DFType.detail.weight(.medium) : DFType.mono)
+                    .textSelection(.enabled)
+                if adoptedFromPeer {
+                    Text("采用对端上报")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                } else if isThunderboltScene {
+                    Text("雷电直连自动识别")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                }
+            } else {
+                Text("默认场景")
+                    .font(DFType.detail)
+                    .dfSecondaryText()
+            }
+        }
+    }
+
+    @ViewBuilder
     private var localValue: some View {
         if let observedSSID {
             Text(observedSSID)
@@ -1645,7 +1783,7 @@ private struct InputWifiIdentityPill: View {
             VStack(alignment: .leading, spacing: DFSpace.xs) {
                 Text("未读取：需要定位授权才能读取 Wi-Fi 名称（不会收集地理位置）")
                     .font(DFType.detail)
-                    .foregroundStyle(DFPalette.warning)
+                    .foregroundStyle(needsAttention ? DFPalette.warning : DFPalette.secondaryText(scheme))
                     .fixedSize(horizontal: false, vertical: true)
                 Button("前往授权") {
                     showingDetail = false
@@ -1658,7 +1796,9 @@ private struct InputWifiIdentityPill: View {
                 .buttonStyle(.df(.secondary, compact: true))
             }
         } else {
-            Text("未连接 Wi-Fi；有线网络会采用对端上报的标识")
+            Text(isThunderboltScene
+                ? "未连接 Wi-Fi；已通过雷电直连识别当前桌面"
+                : "未连接 Wi-Fi；有线网络会采用对端上报的标识")
                 .font(DFType.detail)
                 .dfSecondaryText()
                 .fixedSize(horizontal: false, vertical: true)
@@ -1666,29 +1806,132 @@ private struct InputWifiIdentityPill: View {
     }
 
     @ViewBuilder
-    private var peerList: some View {
-        if peerRows.isEmpty {
-            Text("暂无；对端与本机连接后会自动上报")
+    private var sameDeskPeerList: some View {
+        if sameDeskRows.isEmpty {
+            Text("暂无；同桌面设备连接后会自动归入")
                 .font(DFType.detail)
                 .dfSecondaryText()
                 .fixedSize(horizontal: false, vertical: true)
         } else {
             VStack(alignment: .leading, spacing: DFSpace.xs) {
-                ForEach(peerRows) { peer in
-                    HStack(spacing: DFSpace.s) {
-                        Text(peer.name).font(DFType.detail)
-                        Text(peer.ssid).font(DFType.mono).textSelection(.enabled)
-                        if let matches = peer.matches {
-                            HStack(spacing: 3) {
-                                DFIcon(matches ? .checkCircle : .alert, size: 11, lineWidth: 2)
-                                Text(matches ? "一致" : "不一致")
-                            }
-                            .font(DFType.caption)
-                            .foregroundStyle(matches ? DFPalette.success : DFPalette.warning)
-                        }
-                    }
+                ForEach(sameDeskRows) { row in
+                    sameDeskPeerRow(row)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func sameDeskPeerRow(_ row: PeerStatusRow) -> some View {
+        switch row.status.scope {
+        case .sameDesk(.thunderboltDirect):
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: DFSpace.s) {
+                    Text(row.name)
+                        .font(DFType.detail)
+                        .lineLimit(1)
+                    HStack(spacing: 3) {
+                        DFIcon(.zap, size: 11, lineWidth: 2)
+                        Text("雷电直连 · 同桌面")
+                    }
+                    .font(DFType.caption)
+                    .foregroundStyle(DFPalette.success)
+                }
+                if let ssid = row.status.ssid {
+                    Text("Wi-Fi: \(ssid)")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .textSelection(.enabled)
+                }
+            }
+        case .sameDesk(.sameSSID):
+            HStack(spacing: DFSpace.s) {
+                Text(row.name)
+                    .font(DFType.detail)
+                    .lineLimit(1)
+                if let ssid = row.status.ssid {
+                    Text(ssid)
+                        .font(DFType.mono)
+                        .textSelection(.enabled)
+                }
+                HStack(spacing: 3) {
+                    DFIcon(.checkCircle, size: 11, lineWidth: 2)
+                    Text("同场景")
+                }
+                .font(DFType.caption)
+                .foregroundStyle(DFPalette.success)
+            }
+        case .sameDesk(.sameLanWired), .sameDesk(.sameLanIncluded), .sameDesk(.defaultLegacy):
+            HStack(spacing: DFSpace.s) {
+                Text(row.name)
+                    .font(DFType.detail)
+                    .lineLimit(1)
+                if let ssid = row.status.ssid {
+                    Text(ssid)
+                        .font(DFType.mono)
+                        .dfSecondaryText()
+                        .textSelection(.enabled)
+                }
+                HStack(spacing: 3) {
+                    DFIcon(.checkCircle, size: 11, lineWidth: 2)
+                    Text("同桌面")
+                }
+                .font(DFType.caption)
+                .foregroundStyle(DFPalette.success)
+            }
+        case .sameLanDifferentSSID, .otherLocation:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func otherNetworkPeerRow(_ row: PeerStatusRow) -> some View {
+        switch row.status.scope {
+        case let .sameLanDifferentSSID(ssid):
+            HStack(alignment: .center, spacing: DFSpace.s) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: DFSpace.xs + 2) {
+                        Text(row.name)
+                            .font(DFType.detail)
+                            .lineLimit(1)
+                        Text(ssid)
+                            .font(DFType.mono)
+                            .dfSecondaryText()
+                            .textSelection(.enabled)
+                    }
+                    Text("同局域网不同 Wi-Fi")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                }
+                Spacer(minLength: DFSpace.s)
+                if model.canConfigureInputLayout {
+                    Button("加入桌面") {
+                        model.addPeerToScreenLayout(row.status.fingerprint)
+                    }
+                    .buttonStyle(.df(.secondary, compact: true))
+                }
+            }
+            .padding(.vertical, 2)
+        case let .otherLocation(ssid):
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: DFSpace.xs + 2) {
+                    Text(row.name)
+                        .font(DFType.detail)
+                        .lineLimit(1)
+                    if let ssid {
+                        Text(ssid)
+                            .font(DFType.mono)
+                            .dfSecondaryText()
+                            .textSelection(.enabled)
+                    }
+                }
+                Text("其他网络 · 不参与当前跨屏")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+            }
+            .padding(.vertical, 2)
+        case .sameDesk:
+            EmptyView()
         }
     }
 }

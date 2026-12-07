@@ -38,6 +38,83 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard mainActive else { return [] }
         return routeInterface.map { [$0] } ?? main?.connectionRoute?.interfaceNames ?? []
     }
+    var inputPeerLinkLocality: PeerLinkLocality {
+        guard mainActive else { return .unknown }
+        let cachedIPv4s = coordinator?.ipv4Interfaces ?? []
+        let localIPv4s = cachedIPv4s.isEmpty
+            ? NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: coordinator?.networkInterfaces ?? [])
+            : cachedIPv4s
+        return Self.resolveInputPeerLinkLocality(
+            activeInterfaceNames: activeInterfaceNames,
+            probedRoutes: probedRoutes,
+            remoteEndpoint: main?.connectionRoute?.remoteEndpoint,
+            hasConnectionRoute: main?.connectionRoute != nil,
+            routeInterface: routeInterface,
+            localIPv4Interfaces: localIPv4s
+        )
+    }
+    nonisolated static func isPhysicalThunderboltBridge(_ name: String) -> Bool {
+        guard name.hasPrefix("bridge"),
+              let number = Int(name.dropFirst("bridge".count)) else { return false }
+        return (0..<100).contains(number)
+    }
+    nonisolated static func extractIPv4Host(from raw: String?) -> String? {
+        guard var candidate = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !candidate.isEmpty else { return nil }
+        guard !NativeConnectionRoute.isIPv6Address(candidate) else { return nil }
+        if let hash = candidate.lastIndex(of: "#") {
+            candidate = String(candidate[..<hash])
+        } else if let colon = candidate.lastIndex(of: ":") {
+            candidate = String(candidate[..<colon])
+        }
+        if let scope = candidate.firstIndex(of: "%") {
+            candidate = String(candidate[..<scope])
+        }
+        guard !candidate.isEmpty, LanDiscoveryNetworking.parseIPv4(candidate) != nil else { return nil }
+        return candidate
+    }
+    nonisolated static func resolveInputPeerLinkLocality(
+        activeInterfaceNames: [String],
+        probedRoutes: [PeerRouteProbeResult],
+        remoteEndpoint: String?,
+        hasConnectionRoute: Bool,
+        routeInterface: String?,
+        localIPv4Interfaces: [NativeIPv4Interface]
+    ) -> PeerLinkLocality {
+        if activeInterfaceNames.contains(where: { isPhysicalThunderboltBridge($0) })
+            || probedRoutes.contains(where: { $0.reachable && isPhysicalThunderboltBridge($0.interfaceName) }) {
+            return .thunderboltDirect
+        }
+        guard hasConnectionRoute || routeInterface != nil else {
+            return .unknown
+        }
+        let remoteHost = extractIPv4Host(from: remoteEndpoint)
+        if let remoteHost, remoteHost.hasPrefix("127.") {
+            return .sameLan
+        }
+        let physicalActiveNames = activeInterfaceNames.filter {
+            !NativeNetworkInterfaces.isSystemVirtualInterface($0)
+        }
+        if !activeInterfaceNames.isEmpty && physicalActiveNames.isEmpty {
+            return hasConnectionRoute ? .remoteTunnel : .unknown
+        }
+        if let remoteHost {
+            let candidates: [NativeIPv4Interface] = physicalActiveNames.isEmpty
+                ? localIPv4Interfaces
+                : localIPv4Interfaces.filter { physicalActiveNames.contains($0.name) }
+            let searchPool = candidates.isEmpty ? localIPv4Interfaces : candidates
+            if searchPool.contains(where: {
+                !NativeNetworkInterfaces.isSystemVirtualInterface($0.name)
+                    && NativeNetworkInterfaces.ipv4SubnetMatches($0.address, netmask: $0.netmask, remoteHost)
+            }) {
+                return .sameLan
+            }
+            if hasConnectionRoute {
+                return .remoteTunnel
+            }
+        }
+        return .unknown
+    }
     var activeRouteDisplayKind: String? {
         guard mainActive else { return nil }
         if let routeKind { return routeKind }
@@ -866,12 +943,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 return collected
             }
             guard !Task.isCancelled, self.mainActive else { return }
+            let previousLocality = self.inputPeerLinkLocality
             self.probedRoutes = results.sorted {
                 ($0.reachable ? 0 : 1, $0.rank, $0.rttMilliseconds ?? UInt64.max, $0.interfaceName)
                 < ($1.reachable ? 0 : 1, $1.rank, $1.rttMilliseconds ?? UInt64.max, $1.interfaceName)
             }
             DFLog.info("peer", "\(self.logTag) route probe active=\(self.activeInterfaceNames.first ?? "none") "
                 + self.probedRoutes.map { "\($0.interfaceName)=\($0.rttMilliseconds.map { "\($0)ms" } ?? "unreachable")" }.joined(separator: " "))
+            if self.inputPeerLinkLocality != previousLocality {
+                self.coordinator?.tickInputEnvironment(broadcastNow: false)
+            }
             if autoUpgrade {
                 self.scheduleAutoRouteUpgradeIfNeeded(interfaces: self.coordinator?.networkInterfaces ?? [])
             }

@@ -70,14 +70,36 @@ extension DevicesModel {
     }
 
     var arbitraryLayoutStore: ScreenLayoutStore {
-        arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        arbitraryLayoutStore(for: currentInputSceneKey)
     }
 
-    func arbitraryLayoutStore(for wifiSSID: String?) -> ScreenLayoutStore {
+    func arbitraryLayoutStore(for sceneKey: InputSceneKey) -> ScreenLayoutStore {
         NativeScreenLayout.store(
             directory: directory.appendingPathComponent("ScreenLayouts", isDirectory: true),
-            wifiSSID: wifiSSID
+            sceneKey: sceneKey
         )
+    }
+
+    func currentInputPeerContexts(for engine: InputEnvironmentEngine? = nil) -> [String: PeerLinkContext] {
+        let resolvedEngine = engine ?? inputEnvironmentEngine
+        let sceneStorageKey = resolvedEngine?.effectiveSceneKey.storageKey
+            ?? resolvedEngine?.observedSSID
+            ?? currentInputSceneStorageKey
+        var contexts: [String: PeerLinkContext] = [:]
+        for session in sessions where session.mainActive {
+            let fp = session.peer.deviceID.fingerprint
+            let included: Bool
+            if let sceneStorageKey {
+                included = runtime?.preferences.screenIncludedPeers(forSceneKey: sceneStorageKey)?.contains(fp) == true
+            } else {
+                included = runtime?.preferences.isPeerIncludedInScreenLayout(fp) == true
+            }
+            contexts[fp] = PeerLinkContext(
+                locality: session.inputPeerLinkLocality,
+                includedInCurrentScene: included
+            )
+        }
+        return contexts
     }
 
     func initializeInputEnvironment(localDevice: DeviceID) {
@@ -127,6 +149,8 @@ extension DevicesModel {
         let wallMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
         switch message {
         case let .controllerPresence(isController, ssid, preferred, claimedAtMs, receiverPaused):
+            let contexts = currentInputPeerContexts(for: engine)
+            let context = contexts[peerFP]
             engine.receivePresence(
                 from: peerFP,
                 isController: isController,
@@ -135,7 +159,9 @@ extension DevicesModel {
                 claimedAtMs: claimedAtMs,
                 receiverPaused: receiverPaused,
                 nowMs: nowMs,
-                trustedPeers: trusted
+                trustedPeers: trusted,
+                locality: context?.locality ?? session.inputPeerLinkLocality,
+                includedInCurrentScene: context?.includedInCurrentScene ?? false
             )
             inputEnvironmentEngine = engine
             tickInputEnvironment(broadcastNow: false)
@@ -161,7 +187,6 @@ extension DevicesModel {
 
     func enableAsInputController() {
         guard !stopping, var engine = inputEnvironmentEngine else { return }
-        userPausedCrossing = false
         inputError = nil
         // Immediately drop any incoming control before taking over as controller.
         if let owner = receiveOwner {
@@ -173,6 +198,7 @@ extension DevicesModel {
         }
         let trusted = Set(peers.map(\.deviceID.fingerprint))
         let connected = Set(sessions.filter(\.mainActive).map(\.peer.deviceID.fingerprint))
+        let contexts = currentInputPeerContexts(for: engine)
         let nowMs = NativePairingClock.milliseconds
         let wallMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
         let outgoing = engine.enableLocalController(
@@ -181,35 +207,40 @@ extension DevicesModel {
             trustedPeers: trusted,
             connectedPeers: connected,
             activeIncomingPeer: nil,
-            isActivelyControlling: inputControlling
+            isActivelyControlling: inputControlling,
+            peerContexts: contexts
         )
+        let sameDesk = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected).sameDeskPeers
         inputEnvironmentEngine = engine
         for message in outgoing {
-            broadcastInputEnvironment(message)
+            broadcastInputEnvironment(message, sameDeskPeers: sameDesk)
         }
         tickInputEnvironment(broadcastNow: true)
     }
 
     func stopAsInputController() {
         guard !stopping, var engine = inputEnvironmentEngine else { return }
-        userPausedCrossing = false
         inputError = nil
         if screenCrossing || controlSession != nil || activeBoundary != nil || activeLayoutDisplay != nil {
             setScreenCrossing(false)
         }
         let trusted = Set(peers.map(\.deviceID.fingerprint))
         let connected = Set(sessions.filter(\.mainActive).map(\.peer.deviceID.fingerprint))
+        let contexts = currentInputPeerContexts(for: engine)
+        let activeIncoming = receiveOwner?.peer.deviceID.fingerprint
         let nowMs = NativePairingClock.milliseconds
         let outgoing = engine.stopLocalController(
             nowMs: nowMs,
             trustedPeers: trusted,
             connectedPeers: connected,
-            activeIncomingPeer: receiveOwner?.peer.deviceID.fingerprint,
-            isActivelyControlling: false
+            activeIncomingPeer: activeIncoming,
+            isActivelyControlling: false,
+            peerContexts: contexts
         )
+        let sameDesk = engine.snapshot(activeIncomingPeer: activeIncoming, connectedPeers: connected).sameDeskPeers
         inputEnvironmentEngine = engine
         for message in outgoing {
-            broadcastInputEnvironment(message)
+            broadcastInputEnvironment(message, sameDeskPeers: sameDesk)
         }
         tickInputEnvironment(broadcastNow: true)
     }
@@ -241,12 +272,19 @@ extension DevicesModel {
     }
 
     func forgetWifiControllerRule(ssid: String) {
+        forgetSceneControllerRule(storageKey: ssid)
+    }
+
+    func forgetSceneControllerRule(storageKey: String) {
         guard !stopping, var engine = inputEnvironmentEngine else { return }
-        if let message = engine.forgetRule(ssid: ssid) {
-            inputEnvironmentEngine = engine
-            broadcastInputEnvironment(message)
-            tickInputEnvironment(broadcastNow: true)
+        guard InputSharingEnvironmentRules.isValidSceneStorageKey(storageKey) else { return }
+        let message = engine.forgetRule(ssid: storageKey)
+        let sameDesk = inputEnvironment?.sameDeskPeers ?? []
+        inputEnvironmentEngine = engine
+        if let message {
+            broadcastInputEnvironment(message, sameDeskPeers: sameDesk)
         }
+        tickInputEnvironment(broadcastNow: true)
     }
 
     func authorizeWifiPermission() {
@@ -258,9 +296,22 @@ extension DevicesModel {
         wifiPermissionState = observer.permissionState
     }
 
-    private func broadcastInputEnvironment(_ message: InputLeaseWireMessage) {
-        for session in sessions where session.mainActive && session.inputEnvironmentAvailable {
-            session.sendInputEnvironment(message)
+    private func broadcastInputEnvironment(_ message: InputLeaseWireMessage, sameDeskPeers: Set<String>? = nil) {
+        switch message {
+        case .controllerPresence:
+            for session in sessions where session.mainActive && session.inputEnvironmentAvailable {
+                session.sendInputEnvironment(message)
+            }
+        case .controllerSelection, .forgetControllerEnvironment:
+            let targets = sameDeskPeers ?? inputEnvironment?.sameDeskPeers ?? []
+            for session in sessions where session.mainActive && session.inputEnvironmentAvailable {
+                guard targets.contains(session.peer.deviceID.fingerprint) else { continue }
+                session.sendInputEnvironment(message)
+            }
+        default:
+            for session in sessions where session.mainActive && session.inputEnvironmentAvailable {
+                session.sendInputEnvironment(message)
+            }
         }
     }
 
@@ -269,18 +320,20 @@ extension DevicesModel {
         let nowMs = NativePairingClock.milliseconds
         let trusted = Set(peers.map(\.deviceID.fingerprint))
         let connected = Set(sessions.filter(\.mainActive).map(\.peer.deviceID.fingerprint))
+        let contexts = currentInputPeerContexts(for: engine)
         let activeIncoming = receiveOwner?.peer.deviceID.fingerprint
         let controlling = inputControlling
 
         let previousCanConfigure = inputEnvironment?.canConfigureLayout ?? false
-        let previousEffectiveSSID = inputEnvironment?.effectiveSSID
+        let previousSceneKey = inputEnvironment?.sceneKey
 
         engine.tick(
             nowMs: nowMs,
             trustedPeers: trusted,
             connectedPeers: connected,
             activeIncomingPeer: activeIncoming,
-            isActivelyControlling: controlling
+            isActivelyControlling: controlling,
+            peerContexts: contexts
         )
         let shouldReloadLayout = engine.consumeLayoutPending(
             activeIncomingPeer: activeIncoming,
@@ -305,7 +358,8 @@ extension DevicesModel {
 
         if inputEnvironment != next {
             if inputEnvironment?.roleState != next.roleState {
-                DFLog.info("input", "role \(String(describing: inputEnvironment?.roleState))→\(next.roleState) ssid=\(next.effectiveSSID != nil) conflict=\(next.conflict)")
+                let sceneKind = next.effectiveSSID != nil ? "wifi" : (next.sceneKey.storageKey != nil ? "tb" : "default")
+                DFLog.info("input", "role \(String(describing: inputEnvironment?.roleState))→\(next.roleState) scene=\(sceneKind) conflict=\(next.conflict)")
             }
             inputEnvironment = next
         }
@@ -319,12 +373,11 @@ extension DevicesModel {
                 owner.revokeInputTarget()
                 releaseReceiveOwner(owner)
             }
-            if shouldReloadLayout || !previousCanConfigure || previousEffectiveSSID != next.effectiveSSID {
+            if shouldReloadLayout || !previousCanConfigure || previousSceneKey != next.sceneKey {
                 loadScreenLayout()
             }
             autoEnableCrossingIfReady()
         } else {
-            userPausedCrossing = false
             if screenCrossing || controlSession != nil || activeBoundary != nil || activeLayoutDisplay != nil {
                 setScreenCrossing(false)
             }
@@ -350,9 +403,9 @@ extension DevicesModel {
         layoutLoad?.cancel()
         guard identity != nil, !inputLocalDisplays.isEmpty else { return }
         if present, !canConfigureInputLayout { return }
-        let effectiveSSID = inputEnvironment?.effectiveSSID
-        let store = arbitraryLayoutStore(for: effectiveSSID)
-        let fallbackStore = effectiveSSID != nil ? arbitraryLayoutStore(for: nil) : nil
+        let sceneKey = currentInputSceneKey
+        let store = arbitraryLayoutStore(for: sceneKey)
+        let fallbackStore = sceneKey != .defaultScene ? arbitraryLayoutStore(for: .defaultScene) : nil
         let localDisplays = inputLocalDisplays
         let preferred = primaryScreenSession
         let includedPeerSet = Set(includedScreenPeers.map(\.deviceID.fingerprint))
@@ -452,10 +505,18 @@ extension DevicesModel {
 
     func addPeerToScreenLayout(_ fingerprint: String) {
         guard !fingerprint.isEmpty, let runtime else { return }
+        let sceneStorageKey = currentInputSceneStorageKey
+        let seedPeers = includedScreenPeers.map(\.deviceID.fingerprint)
         var next = runtime.preferences
-        next.setPeerIncludedInScreenLayout(true, fingerprint: fingerprint)
+        next.setPeerIncludedInScreenLayout(
+            true,
+            fingerprint: fingerprint,
+            sceneKey: sceneStorageKey,
+            seedPeers: seedPeers
+        )
         runtime.updatePreferences(next)
         objectWillChange.send()
+        tickInputEnvironment(broadcastNow: false)
         loadScreenLayout()
         autoEnableCrossingIfReady()
     }
@@ -465,15 +526,26 @@ extension DevicesModel {
         if controlSession?.peer.deviceID.fingerprint == fingerprint {
             endInputControl()
         }
+        let sceneKey = currentInputSceneKey
+        let sceneStorageKey = sceneKey.storageKey
+        let seedPeers = includedScreenPeers.map(\.deviceID.fingerprint)
         var next = runtime.preferences
-        next.setPeerIncludedInScreenLayout(false, fingerprint: fingerprint)
-        next.screenLayouts.removeValue(forKey: fingerprint)
+        next.setPeerIncludedInScreenLayout(
+            false,
+            fingerprint: fingerprint,
+            sceneKey: sceneStorageKey,
+            seedPeers: seedPeers
+        )
+        if sceneStorageKey == nil {
+            next.screenLayouts.removeValue(forKey: fingerprint)
+        }
         runtime.updatePreferences(next)
         objectWillChange.send()
+        tickInputEnvironment(broadcastNow: false)
         if !screenInputAvailable, screenCrossing {
             setScreenCrossing(false)
         }
-        let targetStore = arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        let targetStore = arbitraryLayoutStore(for: sceneKey)
         let includedSet = Set(includedScreenPeers.map(\.deviceID.fingerprint))
         Task { [weak self] in
             guard let self else { return }
@@ -512,11 +584,11 @@ extension DevicesModel {
             return
         }
         guard inputEnvironment?.pendingTransition != true, inputEnvironment?.layoutPending != true else {
-            inputError = "正在切换 Wi-Fi 场景，请稍候再调整屏幕布局。"
+            inputError = "正在切换场景，请稍候再调整屏幕布局。"
             return
         }
         guard !inputControlling, let current = routingLayout, let identity else { return }
-        let targetStore = arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        let targetStore = arbitraryLayoutStore(for: currentInputSceneKey)
         do {
             let moved = try current.movingDevice(
                 deviceFingerprint: deviceFingerprint,
@@ -568,7 +640,10 @@ extension DevicesModel {
         let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
         let revision = max(nowMs, max(lastSyncedLayoutRevision, layout.revision))
         lastSyncedLayoutRevision = revision
+        let sameDesk = inputEnvironment?.sameDeskPeers
         for session in sessions where session.mainActive && session.screenLayoutSyncAvailable {
+            let fp = session.peer.deviceID.fingerprint
+            guard sameDesk?.contains(fp) ?? true, isPeerIncludedInScreenLayout(fp) else { continue }
             session.sendScreenLayout(layout, revision: revision)
         }
     }
@@ -577,6 +652,8 @@ extension DevicesModel {
         guard canConfigureInputLayout, session.mainActive, session.screenLayoutSyncAvailable,
               usesArbitraryScreenLayout, let layout = routingLayout else { return }
         let peerFP = session.peer.deviceID.fingerprint
+        guard inputEnvironment?.sameDeskPeers.contains(peerFP) ?? true,
+              isPeerIncludedInScreenLayout(peerFP) else { return }
         guard layout.displays.contains(where: { $0.deviceFingerprint == peerFP }) else { return }
         let revision = max(lastSyncedLayoutRevision, max(layout.revision, 1))
         lastSyncedLayoutRevision = revision
@@ -590,12 +667,15 @@ extension DevicesModel {
               inputEnvironment?.pendingTransition != true else { return }
         guard !inputControlling, let identity, !inputLocalDisplays.isEmpty else { return }
         guard revision > lastSyncedLayoutRevision else { return }
-        let targetStore = arbitraryLayoutStore(for: inputEnvironment?.effectiveSSID)
+        let targetStore = arbitraryLayoutStore(for: currentInputSceneKey)
         do {
             let remote = try ScreenLayoutStore.decode(payload)
             let retargeted = try remote.retargeted(toLocalDevice: identity.deviceID, revision: revision)
+            let sameDesk = inputEnvironment?.sameDeskPeers
             var layoutPeers: [ScreenLayoutPeerDisplays] = []
             for peerSession in sessions where peerSession.mainActive && !peerSession.inputRemoteDisplays.isEmpty {
+                let peerFP = peerSession.peer.deviceID.fingerprint
+                guard sameDesk?.contains(peerFP) ?? true else { continue }
                 if let peer = try? ScreenLayoutPeerDisplays(device: peerSession.peer.deviceID, displays: peerSession.inputRemoteDisplays) {
                     layoutPeers.append(peer)
                 }
@@ -650,13 +730,9 @@ extension DevicesModel {
         case let .controllerSuspended(elected):
             return elected != nil && session.peer.deviceID.fingerprint == elected
         case .waitingForController:
-            return true
+            return !session.inputEnvironmentAvailable
+                || (inputEnvironment?.sameDeskPeers.contains(session.peer.deviceID.fingerprint) ?? true)
         }
-    }
-
-    func setUserScreenCrossing(_ enabled: Bool) {
-        userPausedCrossing = !enabled
-        setScreenCrossing(enabled)
     }
 
     /// Automatically arms screen-edge crossing in the background whenever this Mac
@@ -664,7 +740,7 @@ extension DevicesModel {
     /// without requiring the user to open the window or switch to InputPage.
     func autoEnableCrossingIfReady() {
         guard !stopping, connectionBlocks.isEmpty,
-              canConfigureInputLayout, !userPausedCrossing, !DFDeveloper.enabled,
+              canConfigureInputLayout, !DFDeveloper.enabled,
               runtime?.preferences.isFeatureEnabled(.input) != false,
               screenInputAvailable, !screenCrossing,
               !inputControlling, !startingInput, receiveOwner == nil,
