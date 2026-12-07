@@ -629,6 +629,11 @@ final class AppRuntime: ObservableObject {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 guard let self, !self.stopping, let session = self.session else { return }
                 if let receiver = await self.transfers?.receiver {
+                    let evicted = await receiver.takeEvictedHistory()
+                    if !evicted.isEmpty {
+                        _ = try? await session.remove(evicted, options: .explicitUnprotected)
+                        self.historyChanged()
+                    }
                     do {
                         for (transferID, historyID) in await receiver.historyReferences() {
                             if try await session.fileReference(historyID) == nil {

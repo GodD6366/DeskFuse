@@ -106,4 +106,39 @@ struct TransferReceiveStoreTests {
         #expect(try Data(contentsOf: #require(published.roots.first)) == bytes)
         await reopened.close()
     }
+    @Test func fullCacheEvictsOldestFinishedJobAndReportsItsHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-receive-evict-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = Data([1])
+        func manifest() throws -> TransferManifest {
+            try TransferManifest(entries: [TransferEntry(path: "a.txt", kind: .file, byteCount: 1, sha256: Data(SHA256.hash(data: data)))])
+        }
+        let peer = try DeviceID(spkiSHA256: Array(repeating: 3, count: 32))
+        let store = try TransferReceiveStore(directory: root)
+        var kept: [(TransferManifest, UUID)] = []
+        for _ in 0..<TransferReceiveStore.maximumJobs {
+            let m = try manifest(), historyID = UUID()
+            _ = try await store.admit(m, source: peer)
+            _ = try await store.appendChunk(transferID: m.transferID, source: peer, manifestHash: m.sha256, fileIndex: 0, chunkIndex: 0, bytes: data)
+            try await store.retainForHistory(transferID: m.transferID, source: peer, manifestHash: m.sha256, historyID: historyID)
+            kept.append((m, historyID))
+        }
+        // The oldest job is pinned by the pasteboard, so the next oldest goes.
+        let pinned = try await store.materialize(transferID: kept[0].0.transferID, source: peer, manifestHash: kept[0].0.sha256)
+        let next = try manifest()
+        _ = try await store.admit(next, source: peer)
+        #expect(await store.takeEvictedHistory() == [kept[1].1])
+        #expect(await store.takeEvictedHistory().isEmpty)
+        let ids = Set(try await store.list().map(\.transferID))
+        #expect(ids.contains(kept[0].0.transferID) && !ids.contains(kept[1].0.transferID) && ids.contains(next.transferID))
+        try await store.releaseMaterialization(transferID: kept[0].0.transferID, protection: pinned.protection)
+        await store.close()
+
+        // After a restart, a leftover partial job is evicted only after finished ones.
+        let reopened = try TransferReceiveStore(directory: root)
+        _ = try await reopened.admit(try manifest(), source: peer)
+        #expect(await reopened.takeEvictedHistory().count == 1)
+        #expect(try await reopened.list().contains { $0.transferID == next.transferID })
+        await reopened.close()
+    }
 }
