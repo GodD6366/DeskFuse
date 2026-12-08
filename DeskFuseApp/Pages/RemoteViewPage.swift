@@ -1,7 +1,9 @@
 import AppKit
 import Combine
+import DeskFuseAppSupport
 import DeskFuseCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum RemoteAppCategoryFilter: String, CaseIterable, Identifiable {
     case all = "全部"
@@ -33,6 +35,8 @@ struct RemoteViewPage: View {
     @Binding var selection: String
     let openDevices: () -> Void
     @StateObject private var observer = RemoteSessionsObserver()
+    @AppStorage("deskfuse.remote.peerOrder") private var peerOrderRaw = ""
+    @State private var draggingPeer: String?
     @ObservedObject private var windows = RemoteWindowManager.shared
     @Environment(\.colorScheme) private var scheme
 
@@ -41,8 +45,12 @@ struct RemoteViewPage: View {
             + model.sessions.compactMap(\.remoteComputer).map(ObjectIdentifier.init)
     }
 
+    private var peers: [TrustedPeer] {
+        ManualOrder.apply(model.peers, saved: peerOrderRaw.split(separator: ",").map(String.init)) { $0.deviceID.fingerprint }
+    }
+
     private var selectedPeer: TrustedPeer? {
-        model.peers.first { $0.deviceID.fingerprint == selection } ?? model.peers.first
+        peers.first { $0.deviceID.fingerprint == selection } ?? peers.first
     }
 
     private var selectedSession: DevicesPeerSession? {
@@ -115,8 +123,17 @@ struct RemoteViewPage: View {
             ScrollView(.horizontal) {
                 DFGlassCapsuleTrack(padding: 3, luminous: true) {
                     HStack(spacing: 2) {
-                        ForEach(model.peers, id: \.deviceID.fingerprint) { peer in
+                        ForEach(peers, id: \.deviceID.fingerprint) { peer in
                             peerTabButton(peer)
+                                .onDrag {
+                                    draggingPeer = peer.deviceID.fingerprint
+                                    return NSItemProvider(object: peer.deviceID.fingerprint as NSString)
+                                }
+                                .onDrop(of: [.text], delegate: PeerTabDropDelegate(
+                                    target: peer.deviceID.fingerprint,
+                                    dragging: $draggingPeer,
+                                    reorder: movePeer
+                                ))
                         }
                     }
                 }
@@ -209,6 +226,13 @@ struct RemoteViewPage: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private func movePeer(_ moving: String, to target: String) {
+        let keys = peers.map(\.deviceID.fingerprint)
+        let next = ManualOrder.move(moving, to: target, in: keys)
+        guard next != keys else { return }
+        withMotion(DFMotion.snappy) { peerOrderRaw = next.joined(separator: ",") }
+    }
+
     private func openWindowCount(for peerID: DeviceID) -> Int {
         let desktops = windows.openDesktopDisplaysByPeer[peerID]?.count ?? 0
         let virtual = windows.hasVirtualDesktopOpen(for: peerID) ? 1 : 0
@@ -222,9 +246,26 @@ struct RemoteViewPage: View {
         }
         if let online = model.peers.first(where: { model.session(for: $0)?.mainActive == true }) {
             selection = online.deviceID.fingerprint
-        } else if let first = model.peers.first {
+        } else if let first = peers.first {
             selection = first.deviceID.fingerprint
         }
+    }
+}
+
+/// 拖拽经过其他电脑标签时即时换位，松手即结束；顺序已在换位时写入。
+private struct PeerTabDropDelegate: DropDelegate {
+    let target: String
+    @Binding var dragging: String?
+    let reorder: (String, String) -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let dragging, dragging != target else { return }
+        reorder(dragging, target)
+    }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        return true
     }
 }
 

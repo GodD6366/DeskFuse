@@ -764,3 +764,14 @@ struct RestoredFeaturesTests {
         #expect(!legacyDifferent.isUpToDate)
     }
 }
+
+@Suite("Manual drag order")
+struct ManualOrderTests {
+    @Test func savedOrderWinsAndNewItemsKeepTheirPlaceAtTheEnd() {
+        #expect(ManualOrder.apply(["a", "b", "c", "d"], saved: ["c", "x", "a"]) { $0 } == ["c", "a", "b", "d"])
+        #expect(ManualOrder.apply(["a", "b"], saved: []) { $0 } == ["a", "b"])
+        #expect(ManualOrder.move("c", to: "a", in: ["a", "b", "c"]) == ["c", "a", "b"])
+        #expect(ManualOrder.move("a", to: "c", in: ["a", "b", "c"]) == ["b", "c", "a"])
+        #expect(ManualOrder.move("z", to: "a", in: ["a", "b"]) == ["a", "b"])
+    }
+}
