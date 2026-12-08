@@ -37,7 +37,7 @@ tag 必须同时满足：tag 为 `vX.Y.Z`、tag 提交内 `VERSION` 为 `X.Y.Z`�
 ## v2 发行流水线要点
 
 1. **打包与签名**：`scripts/package-macos.sh --homebrew` 调用 `interop/build-native-dev-app.py --production --release --arch <arm64|x86_64>` 生成带 `release.json`、许可证、AppIntents 元数据与音频组件的 `DeskFuse.app`，清理非系统 `LC_RPATH` 并完成 Developer ID + hardened runtime 签名。
-2. **Windows 安装包**：`windows-core` job 在 macOS runner 上用 MinGW 交叉编译 `dfw_native.dll`，`windows-package` job 在 Windows runner 上执行 `native/windows/scripts/package-windows.ps1`：`dotnet publish` 产出 WinUI 3 应用目录，NSIS（`native/windows/installer/DeskFuse.nsi`）打成按用户目录安装的 `DeskFuse-windows-x64-setup.exe`，并写出 `.manifest.json` 与 `.sha256`。当前没有代码签名证书，因此该产物固定为 `not-signed`；`scripts/release.py` 只要求签名声明与 Authenticode 实际状态一致，不会把未签名包当作签名包发布。
+2. **Windows 安装包**：`windows-core` job 在 macOS runner 上用 MinGW 交叉编译 `dfw_native.dll`，`windows-package` job 在 GitHub 托管 runner（`windows-latest`，先装 NSIS）上执行 `native/windows/scripts/package-windows.ps1`：`dotnet publish` 产出 WinUI 3 应用目录，NSIS（`native/windows/installer/DeskFuse.nsi`）打成按用户目录安装的 `DeskFuse-windows-x64-setup.exe`，并写出 `.manifest.json` 与 `.sha256`。当前没有代码签名证书，因此该产物固定为 `not-signed`；`scripts/release.py` 只要求签名声明与 Authenticode 实际状态一致，不会把未签名包当作签名包发布。
 3. **磁盘映像与校验**：打包脚本生成 `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg`，由 `scripts/verify-dmg.sh` 校验架构、最低系统 `14.0`、动态库、rpath、签名与元数据一致性。
 4. **公证与离线票据**：`scripts/notarize-macos.sh` 提交 DMG 至 Apple notarytool 并 staple，再对同一签名的 `DeskFuse.app` staple 后重建 `DeskFuse-<version>-<arch>.zip`。
 5. **发布、Cask 与站点**：`.github/workflows/release.yml` 在 `ubuntu-24.04` 上汇总双架构产物，通过 `scripts/release.py inventory --swift ...` 与 `publish` 把 macOS 与 Windows 产物一起发布为 GitHub Prerelease，更新 `Casks/deskfuse.rb` 与 `web/src/config/distribution.json`，并显式触发 `pages.yml` 部署。
