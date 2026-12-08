@@ -5,6 +5,25 @@ import Testing
 
 @MainActor
 struct RemoteClipboardPasteControllerTests {
+    /// 实机：在 Finder 里按 ⌘V 等待跨设备文件，传完后总是回退成「请手动按 ⌘V」，因为 Finder 的 launchDate 为 nil。
+    @Test func finderWithoutLaunchDateIsStillAValidPasteTarget() throws {
+        let finder = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first)
+        let target = NativeWorkflowPasteTarget(
+            processIdentifier: finder.processIdentifier,
+            bundleIdentifier: finder.bundleIdentifier,
+            localizedName: "访达",
+            launchDate: finder.launchDate
+        )
+        #expect(NativeWorkflowPasteController.preflight(target) != .targetTerminated)
+        let relaunched = NativeWorkflowPasteTarget(
+            processIdentifier: finder.processIdentifier,
+            bundleIdentifier: finder.bundleIdentifier,
+            localizedName: "访达",
+            launchDate: Date(timeIntervalSince1970: 1)
+        )
+        #expect(NativeWorkflowPasteController.preflight(relaunched) == .targetTerminated)
+    }
+
     private func makeOffer(_ title: String, bytes: Int = 4 * 1024 * 1024) -> RemoteClipboardPasteController.Offer {
         RemoteClipboardPasteController.Offer(
             offerID: UUID(),

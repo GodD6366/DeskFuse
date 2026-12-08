@@ -243,6 +243,50 @@ struct TransferConnectionTests {
         #expect(receiver.items.first?.progress?.savedToDownloads == true)
     }
 
+    /// 正文走 main 数据流时 Bulk 会因空闲被关闭；这不能暂停接收或撤掉发送端读流（实机：>30s 的文件最后报「文件操作未完成」）。
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func bulkIdleCloseDoesNotInterruptDataStreamTransfer(mode: MainTransportMode) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = try NativeIdentity.ephemeral(), remote = try NativeIdentity.ephemeral()
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        var firstTrust = try PeerTrustStore(directory: first), secondTrust = try PeerTrustStore(directory: second)
+        let context = Data(repeating: 7, count: 32)
+        try firstTrust.trust(.init(deviceID: remote.deviceID, pairingContextID: context, trustedAt: Date()))
+        try secondTrust.trust(.init(deviceID: local.deviceID, pairingContextID: context, trustedAt: Date()))
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles, .dataStreams], receiveMaximum: 2 * 1024 * 1024)
+        let transport: NativeTransport = mode == .automatic ? .quic : .tcp
+        let client = try await NativeMainNode.open(identity: local, peer: remote.deviceID, directory: first, options: options, transport: transport, tcpFallback: mode == .automatic)
+        let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: options, transport: transport, tcpFallback: mode == .automatic)
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await wait { client.isActive && server.isActive }
+        try #require(client.dataStreamsAvailable && server.dataStreamsAvailable)
+        let sendingBulk = ClipboardBulkTransport(main: client, bindHost: .ipv4(.loopback)), receivingBulk = ClipboardBulkTransport(main: server, bindHost: .ipv4(.loopback))
+        defer { sendingBulk.stop(); receivingBulk.stop() }
+        let sender = TransferConnection(main: client, bulk: sendingBulk, library: try await .open(directory: first.appendingPathComponent("cache")))
+        let downloads = second.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let receiver = TransferConnection(main: server, bulk: receivingBulk, library: try await .open(directory: second.appendingPathComponent("cache")), downloadsDirectory: downloads)
+        defer { sender.stop(); receiver.stop() }
+        try receiver.setReceiveAllowed(true)
+        let source = root.appendingPathComponent("deskfuse-idle-\(UUID()).bin")
+        let payload = Data((0..<(TransferManifest.chunkBytes * 512 + 7)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        try payload.write(to: source)
+        var statuses: [UUID: OutgoingTransferState] = [:]
+        sender.onOutgoingStatus = { statuses = $0 }
+        try await sender.share([source])
+        // 正文传到一半时模拟 Bulk 空闲关闭（实机只在 Bulk 无流量 30s 后发生一次）。
+        try await wait { (receiver.items.first?.progress?.receivedBytes ?? 0) > 0 }
+        let midway = receiver.items.first?.progress?.receivedBytes ?? 0
+        try #require(midway < UInt64(payload.count))
+        try sender.bulkClosed(); try receiver.bulkClosed()
+        try await wait { statuses.values.contains(.receipt(.complete)) }
+        #expect(receiver.items.first?.failure == nil)
+        #expect(try Data(contentsOf: downloads.appendingPathComponent(source.lastPathComponent)) == payload)
+    }
+
     @Test func withdrawalFreesAnnouncementSlotAndQuotaFailureIsTaskScoped() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-transfer-capacity-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
