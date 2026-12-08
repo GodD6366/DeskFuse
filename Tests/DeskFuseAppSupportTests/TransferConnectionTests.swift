@@ -316,6 +316,32 @@ struct TransferConnectionTests {
         await files.close(); await library.close()
     }
 
+    @Test func deliveredSendSnapshotsAreReleasedWhenTheQuotaIsFull() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-transfer-quota-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (peer, local) = try TestMainLink.pair()
+        let library = try await TransferLibrary.open(directory: root.appendingPathComponent("cache"), quotaBytes: 100)
+        let files = TransferConnection(main: local, bulk: TestBulkLink(), library: library)
+        defer { files.stop() }
+        var offers: [TransferManifest] = [], withdrawn: [UUID] = []
+        peer.onTransfer = { message in
+            if case let .offer(manifest) = message { offers.append(manifest) }
+            if case let .withdraw(id, _) = message { withdrawn.append(id) }
+        }
+        let first = root.appendingPathComponent("first.bin"), second = root.appendingPathComponent("second.bin")
+        try Data(repeating: 1, count: 60).write(to: first); try Data(repeating: 2, count: 60).write(to: second)
+        try await files.share([first])
+        try await wait { offers.count == 1 }
+        // 未送达的快照不能被挤掉：第二个文件放不下就照常报容量不足。
+        await #expect(throws: TransferError.tooLarge) { try await files.share([second]) }
+        try await peer.sendTransfer(.receipt(transferID: offers[0].transferID, manifestHash: offers[0].sha256, status: .complete))
+        try await files.share([second])
+        try await wait { offers.count == 2 }
+        #expect(withdrawn == [offers[0].transferID])
+        #expect(try await library.source.list().map(\.transferID) == [offers[1].transferID])
+        await files.close(); await library.close()
+    }
+
     @Test func protocolFaultStopsTransferConnectionWithoutClosingMain() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
