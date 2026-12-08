@@ -254,8 +254,35 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
 
             HistoryPanelMenuSession.isTracking = true
             defer { HistoryPanelMenuSession.isTracking = false }
+            // macOS 27 上带 Dock 图标的普通 App 无法在其他 App 的全屏桌面弹出菜单，跟踪期间临时切为 accessory。
+            let restorePolicy: NSApplication.ActivationPolicy? =
+                NSApp.activationPolicy() == .regular && Self.isOverFullScreenApp(window) ? .regular : nil
+            if restorePolicy != nil { NSApp.setActivationPolicy(.accessory) }
+            defer { if let restorePolicy { NSApp.setActivationPolicy(restorePolicy) } }
             withExtendedLifetime(targets) {
                 NSMenu.popUpContextMenu(menu, with: event, for: self)
+            }
+        }
+
+        /// 前台其他 App 在面板所在屏幕上有一个铺满整屏的普通层级窗口，即视为处于其全屏桌面。
+        private static func isOverFullScreenApp(_ window: NSWindow?) -> Bool {
+            guard let screen = window?.screen ?? NSScreen.main,
+                  let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                  let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                    as? [[String: Any]],
+                  let primaryHeight = NSScreen.screens.first?.frame.height
+            else { return false }
+            // CGWindow 坐标原点在主屏左上角，换算成 AppKit 坐标后与屏幕 frame 比较。
+            let f = screen.frame
+            let target = CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+            return infos.contains { info in
+                guard (info[kCGWindowOwnerPID as String] as? pid_t) == front.processIdentifier,
+                      (info[kCGWindowLayer as String] as? Int) == 0,
+                      let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                      let bounds = CGRect(dictionaryRepresentation: dict as CFDictionary)
+                else { return false }
+                return bounds.integral == target.integral
             }
         }
     }
