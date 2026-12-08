@@ -1,10 +1,20 @@
 import AppKit
 import DeskFuseAppSupport
+import DeskFuseCore
 import Testing
 @testable import DeskFuseApp
 
 @MainActor
 struct RemoteClipboardPasteControllerTests {
+    /// 实机：主控复制、在被控上用主控键盘按 ⌘V 没反应——转发来的 ⌘V 带 DeskFuse 注入标记，被当成自己发的放过了。
+    @Test func forwardedCommandVIsInterceptedButPasteReplayIsNot() {
+        #expect(RemoteClipboardPasteController.isUserPaste(keycode: 9, flags: .maskCommand, autorepeat: 0, userData: 0))
+        #expect(RemoteClipboardPasteController.isUserPaste(keycode: 9, flags: .maskCommand, autorepeat: 0, userData: MacSyntheticInput.marker))
+        #expect(!RemoteClipboardPasteController.isUserPaste(keycode: 9, flags: .maskCommand, autorepeat: 0, userData: MacSyntheticInput.pasteReplayMarker))
+        #expect(!RemoteClipboardPasteController.isUserPaste(keycode: 9, flags: [.maskCommand, .maskShift], autorepeat: 0, userData: 0))
+        #expect(!RemoteClipboardPasteController.isUserPaste(keycode: 9, flags: .maskCommand, autorepeat: 1, userData: 0))
+    }
+
     /// 实机：在 Finder 里按 ⌘V 等待跨设备文件，传完后总是回退成「请手动按 ⌘V」，因为 Finder 的 launchDate 为 nil。
     @Test func finderWithoutLaunchDateIsStillAValidPasteTarget() throws {
         let finder = try #require(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first)
