@@ -36,10 +36,10 @@ public actor TransferSourceStore {
         self.root = root; self.quotaBytes = quotaBytes; self.manifests = manifests
     }
     public func list() throws -> [TransferManifest] { try live(); return manifests.values.sorted { $0.transferID.uuidString < $1.transferID.uuidString } }
-    public func prepareClipboard(_ sources: [URL]) throws -> TransferManifest {
+    public func prepareClipboard(_ sources: [URL], chunkBytes: Int = TransferManifest.chunkBytes) throws -> TransferManifest {
         while true {
             do {
-                let manifest = try prepare(sources)
+                let manifest = try prepare(sources, chunkBytes: chunkBytes)
                 clipboardOrder.append(manifest.transferID)
                 return manifest
             } catch TransferError.tooLarge {
@@ -51,7 +51,7 @@ public actor TransferSourceStore {
             }
         }
     }
-    public func prepare(_ sources: [URL]) throws -> TransferManifest {
+    public func prepare(_ sources: [URL], chunkBytes: Int = TransferManifest.chunkBytes) throws -> TransferManifest {
         try live(); try Task.checkCancellation()
         guard (1...16).contains(sources.count), manifests.count < Self.maximumJobs else { throw TransferError.tooLarge }
         var names: [String: URL] = [:]
@@ -76,7 +76,7 @@ public actor TransferSourceStore {
                 defer { Darwin.close(fd) }
                 try copy(descriptor: fd, relative: name, job: job, entries: &entries, payloads: &payloads, total: &total, remainingQuota: quotaBytes - used)
             }
-            let manifest = try TransferManifest(transferID: id, entries: entries)
+            let manifest = try TransferManifest(transferID: id, entries: entries, chunkBytes: chunkBytes)
             var preparedSignatures: [Int: TransferFileSignature] = [:]
             for (index, entry) in manifest.entries.enumerated() where entry.kind == .file {
                 guard let name = payloads[entry.path] else { throw TransferError.invalidManifest }
@@ -142,7 +142,7 @@ public actor TransferSourceStore {
         guard let reader = readers[token] else { throw TransferError.missingFile }
         do {
             let count = try reader.manifest.chunkLength(fileIndex: reader.fileIndex, chunkIndex: chunkIndex)
-            let targetOffset = chunkIndex * UInt64(TransferManifest.chunkBytes)
+            let targetOffset = chunkIndex * UInt64(reader.manifest.chunkBytes)
             if reader.nextOffset != targetOffset {
                 try reader.handle.seek(toOffset: targetOffset)
             }

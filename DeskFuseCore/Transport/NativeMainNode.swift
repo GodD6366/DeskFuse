@@ -124,6 +124,7 @@ public final class NativeMainNode {
     public var updateSendChunkMaximum: Int { socket?.updateSendChunkMaximum ?? 0 }
     public var updateReceiveChunkMaximum: Int { socket?.updateReceiveChunkMaximum ?? 0 }
     public var dataStreamsAvailable: Bool { isActive && socket?.dataStreamsAvailable == true }
+    public var largeTransferChunksAvailable: Bool { isActive && socket?.largeTransferChunksAvailable == true }
     public var isMainInitiator: Bool { socket?.isMainInitiator == true }
     public var audioAvailable: Bool { isActive && socket?.audioAvailable == true }
     public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
@@ -190,7 +191,7 @@ public final class NativeMainNode {
         // bit still falls back to the Bulk socket.
         var normalized = options
         if normalized.capabilities.contains([.transfer, .bulk]) {
-            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union(.dataStreams),
+            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union([.dataStreams, .largeTransferChunks]),
                                                required: normalized.required,
                                                receiveMaximum: normalized.receiveMaximum)
         }

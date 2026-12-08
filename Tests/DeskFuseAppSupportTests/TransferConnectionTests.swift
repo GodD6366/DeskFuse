@@ -284,6 +284,8 @@ struct TransferConnectionTests {
         try sender.bulkClosed(); try receiver.bulkClosed()
         try await wait { statuses.values.contains(.receipt(.complete)) }
         #expect(receiver.items.first?.failure == nil)
+        // 双方都协商了大分块：正文按 256 KiB 分块切片走数据流（QUIC 与 TCP 都要能续写背压）。
+        #expect(receiver.items.first?.manifest.chunkBytes == TransferManifest.largeChunkBytes)
         #expect(try Data(contentsOf: downloads.appendingPathComponent(source.lastPathComponent)) == payload)
     }
 
@@ -385,6 +387,7 @@ private final class TestMainLink: TransferMainLink {
     func dataStreamHeader(transferID: UUID, manifestHash: Data, requestID: UUID, fileIndex: UInt32, role: MainDataStreamRole) throws -> MainDataStreamHeader { throw TransferError.closed }
     func openDataStream(_ header: MainDataStreamHeader) throws -> UInt32 { throw TransferError.closed }
     func sendDataStream(_ bytes: Data, on id: UInt32) throws { throw TransferError.closed }
+    var largeTransferChunksAvailable: Bool { false }
     func consumeDataStream(_ id: UInt32, maximum: Int) throws -> Data { throw TransferError.closed }
     func closeDataStream(_ id: UInt32) { }
 }

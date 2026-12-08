@@ -26,6 +26,7 @@ protocol TransferMainLink: AnyObject {
     var isActive: Bool { get }
     var isMainInitiator: Bool { get }
     var dataStreamsAvailable: Bool { get }
+    var largeTransferChunksAvailable: Bool { get }
     var onTransfer: @MainActor (TransferControlMessage) throws -> Void { get set }
     var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void { get set }
     func observeClose(_ handler: @escaping @MainActor (String) -> Void) throws -> UUID
@@ -157,13 +158,24 @@ public final class TransferConnection {
     private var restored = false
     private var closeToken: UUID?
     public static let chunkWindow = 32
+    /// 大分块下按字节保持同样量级的在途数据（8 × 256 KiB = 2 MiB/文件），不撑爆接收队列。
+    public static let largeChunkWindow = 8
     public static let maximumConcurrentFiles = 2
     public static let maximumInFlightChunks = chunkWindow * maximumConcurrentFiles
+    private static func window(_ manifest: TransferManifest) -> Int {
+        manifest.chunkBytes == TransferManifest.chunkBytes ? chunkWindow : largeChunkWindow
+    }
+    /// 新建清单的分块大小：只有对端协商了大分块（必然也走主连接数据流）才用 256 KiB。
+    public var manifestChunkBytes: Int {
+        main.largeTransferChunksAvailable ? TransferManifest.largeChunkBytes : TransferManifest.chunkBytes
+    }
     public static let maximumTrackedRequests = 1_024
     private static let reliableQueueLimit = 16
     private static let reliableByteLimit = 2 * 1024 * 1024
     private static let bulkQueueLimit = 128
-    private static let bulkByteLimit = 4 * 1024 * 1024
+    private static let bulkByteLimit = 8 * 1024 * 1024
+    private static let dataStreamDecodeMaximum = max(BulkMessage.maximumPayloadBytes, TransferBulkMessage.maximumEncodedBytes)
+    private static let backpressureTimeoutMs: UInt64 = 10_000
     private static let maximumDataStreams = 8
     private var lastProgressPublishMs: UInt64 = 0
     private let now: @MainActor () -> UInt64
@@ -297,7 +309,7 @@ public final class TransferConnection {
         guard dataStreams[id] == nil, dataStreamByRequest[header.requestID] == nil,
               dataStreams.count < Self.maximumDataStreams else { throw TransferError.inUse }
         let file = Int(header.fileIndex)
-        let decoder = try ControlMessageDecoder(maximum: BulkMessage.maximumPayloadBytes)
+        let decoder = try ControlMessageDecoder(maximum: Self.dataStreamDecodeMaximum)
         switch header.role {
         case .send:
             // The peer is the sender; this side is receiving this file.
@@ -353,19 +365,34 @@ public final class TransferConnection {
         let header = try main.dataStreamHeader(transferID: transfer, manifestHash: manifestHash,
                                                requestID: request, fileIndex: UInt32(file), role: role)
         let id = try main.openDataStream(header)
-        let decoder = try ControlMessageDecoder(maximum: BulkMessage.maximumPayloadBytes)
+        let decoder = try ControlMessageDecoder(maximum: Self.dataStreamDecodeMaximum)
         dataStreams[id] = DataStream(id: id, localRole: role, transfer: transfer, manifestHash: manifestHash,
                                      file: file, request: request, decoder: decoder)
         dataStreamByRequest[request] = id
         return id
     }
-    private func sendDataStream(_ message: TransferBulkMessage, on id: UInt32) throws {
+    /// 数据流是字节流：大分块消息按传输帧上限切片写入，切片遇到背压就等对端消费后续写，
+    /// 不能丢弃已写出的半条消息。
+    private func sendDataStream(_ message: TransferBulkMessage, on id: UInt32) async throws {
         let body = try message.encoded()
-        guard body.count <= BulkMessage.maximumPayloadBytes else { throw TransferError.tooLarge }
+        guard body.count <= Self.dataStreamDecodeMaximum else { throw TransferError.tooLarge }
         let length = UInt32(body.count)
         let framed = Data([UInt8(length & 255), UInt8((length >> 8) & 255),
                            UInt8((length >> 16) & 255), UInt8(length >> 24)]) + body
-        try main.sendDataStream(framed, on: id)
+        var offset = framed.startIndex
+        var waitingSince: UInt64?
+        while offset < framed.endIndex {
+            let end = min(offset + TCPFrame.maximumPayload, framed.endIndex)
+            do {
+                try main.sendDataStream(framed.subdata(in: offset..<end), on: id)
+                offset = end; waitingSince = nil
+            } catch TCPMuxError.backpressure {
+                let start = waitingSince ?? now()
+                waitingSince = start
+                guard now() - start < Self.backpressureTimeoutMs, !isStopped else { throw TCPMuxError.backpressure }
+                try await Task.sleep(nanoseconds: 500_000)
+            }
+        }
     }
     private func run() async {
         defer { worker = nil }
@@ -422,7 +449,7 @@ public final class TransferConnection {
         switch work {
         case let .share(urls):
             guard outgoing.count - outgoingClipboard.count < 8 else { throw TransferError.announcementLimit }
-            let manifest = try await library.source.prepare(urls)
+            let manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes)
             try live(); onOutgoing(try await library.source.list())
             try await sendOffer(manifest)
         case let .announce(id):
@@ -669,16 +696,17 @@ public final class TransferConnection {
         guard let id = receiving?.transfer, let index = items.firstIndex(where: { $0.id == id }) else { return }
         let manifest = items[index].manifest, count = Self.chunkCount(manifest: manifest, file: file)
         guard count > 0 else { return }
+        let window = Self.window(manifest)
         for _ in 0..<2 {
             guard let job = receiving, let channel = job.files[file],
-                  channel.inFlight.count < Self.chunkWindow, job.inFlight < Self.maximumInFlightChunks else { return }
+                  channel.inFlight.count < window, job.inFlight < window * Self.maximumConcurrentFiles else { return }
             if channel.stream == nil, main.dataStreamsAvailable, !opensDataStreams, !channel.inFlight.isEmpty {
                 // Wait for the main initiator's sender-opened stream before
                 // filling the window. One priming Pull is already in flight.
                 return
             }
             let start = channel.scan < count ? channel.scan : 0
-            let page = try await missingPage(job, manifest: manifest, file: file, start: start, limit: Self.chunkWindow, generation: generation)
+            let page = try await missingPage(job, manifest: manifest, file: file, start: start, limit: window, generation: generation)
             if page.isEmpty {
                 if start != 0 {
                     guard var job = receiving, var wrapped = job.files[file] else { return }
@@ -691,7 +719,7 @@ public final class TransferConnection {
             for chunk in page {
                 guard var job = receiving, var current = job.files[file], current.request == channel.request else { return }
                 if current.inFlight.contains(chunk) { nextScan = chunk + 1; continue }
-                guard current.inFlight.count < Self.chunkWindow, job.inFlight < Self.maximumInFlightChunks else { break }
+                guard current.inFlight.count < window, job.inFlight < window * Self.maximumConcurrentFiles else { break }
                 current.inFlight.insert(chunk)
                 let request = current.request
                 job.files[file] = current; receiving = job
@@ -704,7 +732,7 @@ public final class TransferConnection {
             current.scan = nextScan
             if current.scan >= count { current.scan = 0 }
             job.files[file] = current; receiving = job
-            if page.count < Self.chunkWindow { return }
+            if page.count < window { return }
         }
     }
     /// One file uses exactly one independently bound main stream. The main
@@ -717,7 +745,7 @@ public final class TransferConnection {
         let pull = TransferBulkMessage.pull(transferID: transferID, manifestHash: manifest.sha256,
                                             requestID: request, fileIndex: UInt32(file), chunkIndex: chunk)
         if let stream = receiving?.files[file]?.stream {
-            try sendDataStream(pull, on: stream)
+            try await sendDataStream(pull, on: stream)
         } else if opensDataStreams {
             let stream = try openDataStream(transfer: transferID, manifestHash: manifest.sha256,
                                             request: request, file: file, role: .receive)
@@ -726,7 +754,7 @@ public final class TransferConnection {
             }
             job.files[file]?.stream = stream
             receiving = job
-            try sendDataStream(pull, on: stream)
+            try await sendDataStream(pull, on: stream)
         } else {
             try await send(pull)
         }
@@ -775,9 +803,7 @@ public final class TransferConnection {
         return !(try await missingPage(job, manifest: manifest, file: file, start: start, limit: 1, generation: generation)).isEmpty
     }
     private static func chunkCount(manifest: TransferManifest, file: Int) -> UInt64 {
-        guard manifest.entries.indices.contains(file), manifest.entries[file].kind == .file else { return 0 }
-        let size = manifest.entries[file].byteCount
-        return size == 0 ? 1 : (size - 1) / UInt64(TransferManifest.chunkBytes) + 1
+        manifest.chunkCount(fileIndex: file)
     }
     private func bulkReceived(_ message: TransferBulkMessage) async throws {
         switch message {
@@ -803,7 +829,7 @@ public final class TransferConnection {
                 try await servePull(transferID: id, manifestHash: hash, request: request,
                                     fileIndex: file, chunk: chunk) { [weak self] reply in
                     guard let self else { throw TransferError.closed }
-                    try self.sendDataStream(reply, on: stream)
+                    try await self.sendDataStream(reply, on: stream)
                 }
                 return
             }
@@ -918,7 +944,7 @@ public final class TransferConnection {
             try await servePull(transferID: transferID, manifestHash: hash, request: request,
                                 fileIndex: file, chunk: chunk) { [weak self] reply in
                 guard let self else { throw TransferError.closed }
-                try self.sendDataStream(reply, on: id)
+                try await self.sendDataStream(reply, on: id)
             }
         case let .chunk(request, chunk, bytes):
             guard channel.localRole == .receive, channel.request == request else {
