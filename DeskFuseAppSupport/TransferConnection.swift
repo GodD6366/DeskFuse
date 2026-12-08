@@ -398,6 +398,7 @@ public final class TransferConnection {
                 guard !isStopped else { break }
                 if pending.completion == nil {
                     let reason = Self.recovery(error)
+                    DFLog.warning("transfer", "work failed: \(String(describing: error))")
                     onError(reason)
                     if case .start = pending.work { publish(); continue }
                     await pauseDownloads(reason: reason)
@@ -485,7 +486,7 @@ public final class TransferConnection {
         case .bulkClosed:
             for pending in bulkQueue { pending.completion?.resume(throwing: TransferError.closed) }
             bulkQueue.removeAll(); bulkBytes = 0
-            await pauseDownloads(reason: "传输中断，已保存进度，可继续下载")
+            await pauseDownloads(reason: Self.bulkInterrupted)
         case .tick:
             if !restored {
                 let saved = try await library.receiver.list()
@@ -939,12 +940,12 @@ public final class TransferConnection {
         switch channel.localRole {
         case .receive:
             if receiving?.files[channel.file]?.stream == id {
-                try await cancelReceiving(reason: "文件流中断，已保存进度，可继续")
+                DFLog.warning("transfer", "receive stream \(id) closed reason=\(reason)")
+                try await cancelReceiving(reason: Self.streamInterrupted)
             }
         case .send:
             await releaseReader(channel.request)
         }
-        _ = reason
     }
     private func retireDataStream(_ id: UInt32?) {
         guard let id, let channel = dataStreams.removeValue(forKey: id) else { return }
@@ -1010,6 +1011,12 @@ public final class TransferConnection {
     private static func isCapacityFailure(_ error: any Error) -> Bool {
         let errorCode = error as? TransferError
         return errorCode == .receiveCacheFull || errorCode == .receiveQuotaExceeded || isDiskFull(error)
+    }
+    static let streamInterrupted = "文件流中断，已保存进度，可继续"
+    static let bulkInterrupted = "传输中断，已保存进度，可继续下载"
+    /// 连接仍在、只是子通道掉了：进度已落盘，直接再次 download 即可续传。
+    public static func isResumableInterruption(_ reason: String) -> Bool {
+        reason == streamInterrupted || reason == bulkInterrupted
     }
     public static func recovery(_ error: any Error) -> String {
         if isDiskFull(error) { return "磁盘可用空间不足。请释放空间后继续，已保存的传输进度会保留。" }

@@ -1518,8 +1518,20 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             await previous?.value
             do {
                 try Task.checkCancellation()
-                try await downloadClipboardFile(item.id, using: files) { fraction in
-                    paste.updateProgress(offerID: item.id, receivedBytes: Int(fraction * Double(total)), totalBytes: total)
+                // 子通道中断时进度已落盘，在同一个弹窗里续传，保留用户按 ⌘V 时记下的粘贴目标。
+                var resumes = 0
+                while true {
+                    do {
+                        try await downloadClipboardFile(item.id, using: files) { fraction in
+                            paste.updateProgress(offerID: item.id, receivedBytes: Int(fraction * Double(total)), totalBytes: total)
+                        }
+                        break
+                    } catch FinderPasteFailure.transfer(let reason)
+                        where resumes < 3 && TransferConnection.isResumableInterruption(reason) && !files.isStopped {
+                        resumes += 1
+                        DFLog.info("peer", "\(logTag) clipboard file resume attempt=\(resumes) reason=\(reason)")
+                        try await Task.sleep(for: .milliseconds(300 * resumes))
+                    }
                 }
                 try Task.checkCancellation()
                 guard paste.activeOfferID == item.id, clipboardFileSyncActive else { return }
