@@ -285,7 +285,7 @@ struct TransferConnectionTests {
         try sender.bulkClosed(); try receiver.bulkClosed()
         try await wait { statuses.values.contains(.receipt(.complete)) }
         #expect(receiver.items.first?.failure == nil)
-        // 双方都协商了大分块：正文按 256 KiB 分块切片走数据流（QUIC 与 TCP 都要能续写背压）。
+        // 双方都协商了大分块：正文按 1 MiB 大分块走独立传输链路（QUIC 与 TCP 主连接下都一样）。
         #expect(receiver.items.first?.manifest.chunkBytes == TransferManifest.largeChunkBytes)
         #expect(try Data(contentsOf: downloads.appendingPathComponent(source.lastPathComponent)) == payload)
     }
@@ -339,6 +339,30 @@ struct TransferConnectionTests {
         try await wait { offers.count == 2 }
         #expect(withdrawn == [offers[0].transferID])
         #expect(try await library.source.list().map(\.transferID) == [offers[1].transferID])
+        await files.close(); await library.close()
+    }
+
+    @Test func sendSnapshotsLeftFromBeforeARestartAreReleasedWhenTheQuotaIsFull() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-transfer-orphan-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = root.appendingPathComponent("cache")
+        let first = root.appendingPathComponent("first.bin"), second = root.appendingPathComponent("second.bin")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 60).write(to: first); try Data(repeating: 2, count: 60).write(to: second)
+        let before = try await TransferLibrary.open(directory: cache, quotaBytes: 100)
+        let stale = try await before.source.prepare([first])
+        await before.close()
+        // 重启后：旧快照只剩发送记录，不挂在任何连接上。
+        let library = try await TransferLibrary.open(directory: cache, quotaBytes: 100)
+        let (peer, local) = try TestMainLink.pair()
+        let files = TransferConnection(main: local, bulk: TestBulkLink(), library: library)
+        defer { files.stop() }
+        var offers: [TransferManifest] = []
+        peer.onTransfer = { if case let .offer(manifest) = $0 { offers.append(manifest) } }
+        try await files.share([second])
+        try await wait { offers.count == 1 }
+        #expect(try await library.source.list().map(\.transferID) == [offers[0].transferID])
+        #expect(offers[0].transferID != stale.transferID)
         await files.close(); await library.close()
     }
 

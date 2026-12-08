@@ -9,6 +9,18 @@ public actor TransferLibrary {
     public let clipboardSource: TransferSourceStore
     public let receiver: TransferReceiveStore
     private var lease: TransferLibraryLease?
+    private var claims: [ObjectIdentifier: (version: UInt64, ids: Set<UUID>)] = [:]
+    /// 启动时已存在的发送快照：重启后不再挂在任何连接上，只剩「重新发送」记录。
+    private var startupSources: Set<UUID> = []
+    func setClaims(_ ids: Set<UUID>, owner: ObjectIdentifier, version: UInt64) {
+        if let current = claims[owner], current.version >= version { return }
+        claims[owner] = (version, ids)
+    }
+    /// 只返回重启前留下且当前没有连接重新发送的快照，刚准备好、尚未登记的新快照不会被误删。
+    func unclaimedSources() async throws -> [UUID] {
+        let claimed = claims.values.reduce(into: Set<UUID>()) { $0.formUnion($1.ids) }
+        return try await source.list().map(\.transferID).filter { startupSources.contains($0) && !claimed.contains($0) }
+    }
     private init(directory: URL, quotaBytes: UInt64) throws {
         let lease = try TransferLibraryLease(directory: directory)
         source = try TransferSourceStore(directory: directory.appendingPathComponent("Source"), quotaBytes: quotaBytes)
@@ -16,7 +28,12 @@ public actor TransferLibrary {
         receiver = try TransferReceiveStore(directory: directory.appendingPathComponent("Received"), quotaBytes: quotaBytes)
         self.lease = lease
     }
-    @concurrent public static func open(directory: URL, quotaBytes: UInt64 = 1_073_741_824) async throws -> TransferLibrary { try TransferLibrary(directory: directory, quotaBytes: quotaBytes) }
+    @concurrent public static func open(directory: URL, quotaBytes: UInt64 = 1_073_741_824) async throws -> TransferLibrary {
+        let library = try TransferLibrary(directory: directory, quotaBytes: quotaBytes)
+        try await library.recordStartupSources()
+        return library
+    }
+    private func recordStartupSources() async throws { startupSources = Set(try await source.list().map(\.transferID)) }
     public static func setAsideUnavailableCache(directory: URL) throws {
         guard directory.isFileURL, directory.lastPathComponent == "Transfers" else { throw TransferError.unsafeFile }
         let lease = try TransferLibraryLease(directory: directory)

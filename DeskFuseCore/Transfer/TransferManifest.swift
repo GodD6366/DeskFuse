@@ -49,8 +49,9 @@ public enum TransferPath {
 public struct TransferManifest: Equatable, Sendable {
     /// v1 固定分块，所有版本与 Windows 端都支持。
     public static let chunkBytes = 16 * 1024
-    /// v2 大分块：每块的往返与落盘开销是吞吐瓶颈，双方协商 `.largeTransferChunks` 后才使用。
-    public static let largeChunkBytes = 256 * 1024
+    /// v2 大分块：每块都要在传输工作队列与文件存储之间往返数次，块越小越被往返延迟卡住；
+    /// 实测 256 KiB 在雷电直连上只到 ~160 MB/s。双方协商 `.largeTransferChunks` 后才使用。
+    public static let largeChunkBytes = 1024 * 1024
     public static let maximumChunkBytes = largeChunkBytes
     public static let maximumEntries = 4096
     public static let maximumEncodedBytes = 1024 * 1024

@@ -1,10 +1,10 @@
 import Foundation
 
 /// Bounds application enqueue rate independently of TCP/QUIC congestion control.
-/// Burst credit is 10 ms of the current rate (at least 1 MiB): the ms clock and
+/// Burst credit is 10 ms of the current rate (at least 2 MiB, one 1 MiB file chunk plus framing): the ms clock and
 /// ≥1 ms sleeps would otherwise cap a 4 GiB/s link near 1 GiB/s.
 struct BulkSendBudget {
-    static let burstBytes = 1024 * 1024
+    static let burstBytes = 2 * 1024 * 1024
     private var credit = 0.0
     private var updated: UInt64?
     private var previousRate: UInt64 = 0

@@ -323,10 +323,13 @@ public final class NativeMainNode {
         let token = UUID(); closeObservers[token] = handler; return token
     }
     public func removeCloseObserver(_ token: UUID) { closeObservers.removeValue(forKey: token) }
+    /// 独立传输链路固定走 TLS over TCP：内核分段卸载让雷电/有线跑满带宽，用户态 QUIC 按 1500 字节逐包加解密会卡在 ~150 MB/s。
+    /// 双方都协商了 `.transferLink` 才切换，因此两端对 Bulk 传输方式的判断一致。
+    public var bulkTransport: NativeTransport { transferLinkAvailable ? .tcp : transport }
     public func bulkParameters() throws -> NWParameters {
         guard isActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
         try socket.validateBulk(binding)
-        let parameters = try NativeTLS.parameters(transport: transport, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
+        let parameters = try NativeTLS.parameters(transport: bulkTransport, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
         try interfaceBinding?.apply(to: parameters)
         return parameters
     }

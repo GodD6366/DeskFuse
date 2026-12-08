@@ -25,7 +25,7 @@ public enum BulkControlMessage: Equatable, Sendable {
 public enum BulkMessage: Equatable, Sendable {
     /// 剪贴板 Blob 与旧版文件回退的单条上限。
     public static let maximumPayloadBytes = 32 * 1024
-    /// 协商 `.transferLink` 后文件分块整条走 Bulk（最大一个 256 KiB 分块消息）；只放宽接收上限，发送端按清单分块决定。
+    /// 协商 `.transferLink` 后文件分块整条走 Bulk（最大一个 1 MiB 分块消息）；只放宽接收上限，发送端按清单分块决定。
     public static let maximumLinkPayloadBytes = TransferBulkMessage.maximumEncodedBytes
     public static let maximumBodyBytes = maximumLinkPayloadBytes + 49
     private static let magic = Data("DF2BULK1".utf8)
