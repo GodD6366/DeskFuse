@@ -133,8 +133,8 @@ public enum NativeWorkflowPasteController {
         }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        down.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)
-        up.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)
+        down.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.pasteReplayMarker)
+        up.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.pasteReplayMarker)
         down.postToPid(target.processIdentifier)
         up.postToPid(target.processIdentifier)
         return nil

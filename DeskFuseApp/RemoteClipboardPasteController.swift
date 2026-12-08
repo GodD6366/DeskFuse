@@ -309,15 +309,12 @@ final class RemoteClipboardPasteController: ObservableObject {
             eventsOfInterest: mask,
             callback: { _, type, event, context in
                 guard let context else { return Unmanaged.passUnretained(event) }
-                let modifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
-                let intendedPaste = type == .keyDown
-                    && event.getIntegerValueField(.keyboardEventKeycode) == 9
-                    && event.flags.intersection(modifiers) == .maskCommand
-                    && event.getIntegerValueField(.keyboardEventAutorepeat) == 0
-                    && !MacSyntheticInput.isSynthetic(
-                        userData: event.getIntegerValueField(.eventSourceUserData),
-                        sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID)
-                    )
+                let intendedPaste = type == .keyDown && RemoteClipboardPasteController.isUserPaste(
+                    keycode: event.getIntegerValueField(.keyboardEventKeycode),
+                    flags: event.flags,
+                    autorepeat: event.getIntegerValueField(.keyboardEventAutorepeat),
+                    userData: event.getIntegerValueField(.eventSourceUserData)
+                )
                 let targetPID = event.getIntegerValueField(.eventTargetUnixProcessID)
                 let consumed = MainActor.assumeIsolated {
                     let owner = Unmanaged<RemoteClipboardPasteController>.fromOpaque(context).takeUnretainedValue()
@@ -330,6 +327,14 @@ final class RemoteClipboardPasteController: ObservableObject {
         self.tap = tap
         tapSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
+
+    /// 被控端上用户按的 ⌘V 是键盘共享由 DeskFuse 注入的（带 `MacSyntheticInput.marker`），同样要拦截；
+    /// 只放过自动粘贴自己补发的那一下，否则会再次拦住自己。
+    nonisolated static func isUserPaste(keycode: Int64, flags: CGEventFlags, autorepeat: Int64, userData: Int64) -> Bool {
+        let modifiers: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
+        return keycode == 9 && flags.intersection(modifiers) == .maskCommand && autorepeat == 0
+            && userData != MacSyntheticInput.pasteReplayMarker
     }
 
     private func stopTap() {
