@@ -68,34 +68,93 @@ public sealed partial class MainWindow
                 0xC0 => "grave", 0xDB => "[", 0xDC => "\\", 0xDD => "]", 0xDE => "'", _ => key.ToString() });
     }
 
-    private void LoadUiPreferences(string? dataDirOverride)
+    internal static string ResolveEffectiveDataDirectory(string? dataDirOverride)
     {
-        var directory = dataDirOverride ?? CurrentState.DataDirectory;
-        if (string.IsNullOrWhiteSpace(directory))
-            directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DeskFuse");
-        _uiPreferencesFile = Path.Combine(directory, "ui-prefs.json");
+        if (!string.IsNullOrWhiteSpace(dataDirOverride)) return dataDirOverride;
+        var envDir = Environment.GetEnvironmentVariable("DESKFUSE_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(envDir)) return envDir;
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DeskFuse");
+    }
+
+    internal static bool HasExistingInstallState(string dataDir)
+    {
+        if (string.IsNullOrWhiteSpace(dataDir) || !Directory.Exists(dataDir)) return false;
         try
         {
-            if (!File.Exists(_uiPreferencesFile)) return;
-            using var doc = JsonDocument.Parse(File.ReadAllText(_uiPreferencesFile));
-            var root = doc.RootElement;
-            if (root.TryGetProperty("theme", out var theme) && theme.ValueKind == JsonValueKind.String &&
-                theme.GetString() is "light" or "dark" or "system") _themePreference = theme.GetString()!;
-            if (root.TryGetProperty("historyHotkeyEnabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                _historyHotkeyEnabled = enabled.GetBoolean();
-            if (root.TryGetProperty("historyModifiers", out var mods) && mods.ValueKind == JsonValueKind.Number && mods.TryGetUInt32(out var modifiers) &&
-                root.TryGetProperty("historyKey", out var key) && key.ValueKind == JsonValueKind.Number && key.TryGetUInt32(out var keyCode) &&
-                IsHistoryHotkeyValid(modifiers, (VirtualKey)keyCode))
-            {
-                _historyModifiers = modifiers;
-                _historyKey = (VirtualKey)keyCode;
-            }
-            if (root.TryGetProperty("historyPanelHorizontal", out var horiz) && horiz.ValueKind is JsonValueKind.True or JsonValueKind.False)
-                _historyPanelHorizontal = horiz.GetBoolean();
-            if (root.TryGetProperty("historyPanelDisplayMode", out var mode) && mode.ValueKind == JsonValueKind.String)
-                _historyPanelGridMode = string.Equals(mode.GetString(), "grid", StringComparison.OrdinalIgnoreCase);
+            if (File.Exists(Path.Combine(dataDir, "ui-prefs.json"))) return true;
+            if (File.Exists(Path.Combine(dataDir, "config.json"))) return true;
+            if (File.Exists(Path.Combine(dataDir, "peer.json"))) return true;
+            if (File.Exists(Path.Combine(dataDir, "history.db"))) return true;
+
+            var identityPath = Path.Combine(dataDir, "identity");
+            if (Directory.Exists(identityPath) || File.Exists(identityPath)) return true;
+
+            var historyDir = Path.Combine(dataDir, "history");
+            if (Directory.Exists(historyDir)) return true;
+
+            var clipboardPath = Path.Combine(dataDir, "clipboard");
+            if (Directory.Exists(clipboardPath) || File.Exists(clipboardPath)) return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    private void LoadUiPreferences(string? dataDirOverride, bool hadExistingInstall, bool persistInitialDefault)
+    {
+        var directory = !string.IsNullOrWhiteSpace(dataDirOverride) ? dataDirOverride : CurrentState.DataDirectory;
+        if (string.IsNullOrWhiteSpace(directory))
+            directory = ResolveEffectiveDataDirectory(dataDirOverride);
+        _uiPreferencesFile = Path.Combine(directory, "ui-prefs.json");
+
+        bool prefsFileExisted = File.Exists(_uiPreferencesFile);
+        bool hasStoredHorizontalPref = false;
+
+        if (prefsFileExisted)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(_uiPreferencesFile));
+                var root = doc.RootElement;
+                if (root.TryGetProperty("theme", out var theme) && theme.ValueKind == JsonValueKind.String &&
+                    theme.GetString() is "light" or "dark" or "system") _themePreference = theme.GetString()!;
+                if (root.TryGetProperty("historyHotkeyEnabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                    _historyHotkeyEnabled = enabled.GetBoolean();
+                if (root.TryGetProperty("historyModifiers", out var mods) && mods.ValueKind == JsonValueKind.Number && mods.TryGetUInt32(out var modifiers) &&
+                    root.TryGetProperty("historyKey", out var key) && key.ValueKind == JsonValueKind.Number && key.TryGetUInt32(out var keyCode) &&
+                    IsHistoryHotkeyValid(modifiers, (VirtualKey)keyCode))
+                {
+                    _historyModifiers = modifiers;
+                    _historyKey = (VirtualKey)keyCode;
+                }
+                if (root.TryGetProperty("historyPanelHorizontal", out var horiz) && horiz.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                {
+                    _historyPanelHorizontal = horiz.GetBoolean();
+                    hasStoredHorizontalPref = true;
+                }
+                if (root.TryGetProperty("historyPanelDisplayMode", out var mode) && mode.ValueKind == JsonValueKind.String)
+                    _historyPanelGridMode = string.Equals(mode.GetString(), "grid", StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+        }
+
+        if (!hasStoredHorizontalPref)
+        {
+            if (prefsFileExisted || hadExistingInstall)
+            {
+                _historyPanelHorizontal = false;
+            }
+            else
+            {
+                _historyPanelHorizontal = true;
+                if (persistInitialDefault)
+                {
+                    SaveUiPreferences();
+                }
+            }
+        }
     }
 
     private bool SaveUiPreferences()

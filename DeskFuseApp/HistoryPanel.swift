@@ -8,7 +8,12 @@ import SwiftUI
 final class HistoryPanelModel: ObservableObject {
     let runtime: AppRuntime
     @Published var query = "" {
-        didSet { if query != oldValue { reload(immediate: false) } }
+        didSet {
+            if query != oldValue {
+                dismissDockHoverPreview(suppressPointer: true)
+                reload(immediate: false)
+            }
+        }
     }
     @Published private(set) var rows: [HistoryEntry] = []
     @Published private(set) var totalCount = 0
@@ -32,14 +37,18 @@ final class HistoryPanelModel: ObservableObject {
     @Published var commandHeld = false
     @Published var dockRevealed = false
     @Published var pasteTargetName: String?
-    @Published var editingTitleEntry: HistoryEntry?
-    @Published var creatingListEntry: HistoryEntry?
     @Published var pendingDeleteEntry: HistoryEntry?
     @Published private(set) var previewingID: UUID?
     @Published private(set) var appearance: NativeAppearanceMode
 
     var onQuickPreviewPaste: ((UUID) -> Void)?
+    var hostWindowProvider: (() -> NSWindow?)?
     let previewAnchor = HistoryPanelQuickLookAnchor()
+
+    private var dockCardAnchors: [UUID: WeakNSViewBox] = [:]
+    private var dockHoverMachine = DockHoverPreviewStateMachine<UUID>()
+    private var dockHoverTimerTask: Task<Void, Never>?
+    var dockHoverActiveEntryID: UUID? { dockHoverMachine.activeEntryID }
 
     private var searchTask: Task<Void, Never>?
     private var retryTask: Task<Void, Never>?
@@ -129,9 +138,9 @@ final class HistoryPanelModel: ObservableObject {
         error = nil
         status = ""
         copying = false
-        editingTitleEntry = nil
-        creatingListEntry = nil
         pendingDeleteEntry = nil
+        resetDockHoverPreview()
+        HistoryPanelInputPromptController.shared.close(restoreParent: false)
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
@@ -146,6 +155,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func selectFilter(favorites: Bool = false, kind: HistoryKind? = nil, listID: String? = nil) {
+        dismissDockHoverPreview(suppressPointer: true)
         self.favoritesOnly = favorites
         self.selectedKind = kind
         self.listID = listID
@@ -339,6 +349,9 @@ final class HistoryPanelModel: ObservableObject {
                 if let previewing = self.previewingID, !found.contains(where: { $0.id == previewing }) {
                     self.dismissBubblePreview()
                 }
+                if let hovered = self.dockHoverMachine.activeEntryID, !found.contains(where: { $0.id == hovered }) {
+                    self.dismissDockHoverPreview(suppressPointer: false)
+                }
                 if let selected = self.selection, found.contains(where: { $0.id == selected }) {
                     // Keep the current selection across a refresh.
                 } else {
@@ -436,6 +449,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation) {
+        dismissDockHoverPreview(suppressPointer: true)
         guard !rows.isEmpty else { return }
         let base = followID ?? previewingID ?? selection
         let targetID: UUID?
@@ -462,8 +476,28 @@ final class HistoryPanelModel: ObservableObject {
         select(targetID, followPreview: true)
     }
 
+    func toggleFavorite(_ entry: HistoryEntry) {
+        guard let session = runtime.session else { return }
+        let nextMode: HistoryFavorite = entry.favorite ? .none : .reference
+        Task { [weak self] in
+            do {
+                try await session.favorite(entry.id, mode: nextMode)
+                self?.runtime.historyChanged()
+            } catch {
+                self?.showStatus(HistoryPresentation.recovery(error), error: true)
+            }
+        }
+    }
+
     func requestTitleEdit(_ entry: HistoryEntry) {
-        editingTitleEntry = entry
+        dismissDockHoverPreview(suppressPointer: true)
+        dismissBubblePreview()
+        HistoryPanelInputPromptController.shared.presentTitleEditor(
+            initialTitle: entry.title,
+            parentPanel: hostWindowProvider?()
+        ) { [weak self] updated in
+            self?.rename(entry.id, title: updated)
+        }
     }
 
     func rename(_ id: UUID, title: String) {
@@ -498,7 +532,13 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func requestCreateList(for entry: HistoryEntry) {
-        creatingListEntry = entry
+        dismissDockHoverPreview(suppressPointer: true)
+        dismissBubblePreview()
+        HistoryPanelInputPromptController.shared.presentListCreator(
+            parentPanel: hostWindowProvider?()
+        ) { [weak self] name in
+            self?.createList(named: name, adding: entry)
+        }
     }
 
     /// 新建手动列表并把发起右键菜单的条目加入其中。
@@ -526,6 +566,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        dismissDockHoverPreview(suppressPointer: true)
         if let entry = rows.first(where: { $0.id == id }), entry.isCollectionProtected {
             pendingDeleteEntry = entry
             return
@@ -577,9 +618,179 @@ final class HistoryPanelModel: ObservableObject {
         delete(entry.id)
     }
 
+    // MARK: - 横版 Dock 悬停预览状态机驱动
+
+    func registerDockCardAnchor(_ id: UUID, view: NSView) {
+        dockCardAnchors[id] = WeakNSViewBox(view)
+    }
+
+    func unregisterDockCardAnchor(_ id: UUID, view: NSView) {
+        if dockCardAnchors[id]?.view === view || dockCardAnchors[id]?.view == nil {
+            dockCardAnchors.removeValue(forKey: id)
+        }
+    }
+
+    func dockCardScreenRect(for id: UUID) -> NSRect? {
+        guard let view = dockCardAnchors[id]?.view, let window = view.window else { return nil }
+        let rectInWindow = view.convert(view.bounds, to: nil)
+        return window.convertToScreen(rectInWindow)
+    }
+
+    private var canTriggerDockHoverPreview: Bool {
+        guard isDockMode else { return false }
+        guard !HistoryPanelMenuSession.isTracking else { return false }
+        guard !HistoryPanelQuickPreviewController.shared.isVisible else { return false }
+        guard !HistoryPanelInputPromptController.shared.isVisible else { return false }
+        guard pendingDeleteEntry == nil else { return false }
+        guard previewingID == nil && !HistoryPanelQuickLookBubbleController.shared.isShown else { return false }
+        guard let hostWindow = hostWindowProvider?(), hostWindow.isVisible, hostWindow.attachedSheet == nil else {
+            return false
+        }
+        return true
+    }
+
+    func dockCardHoverChanged(_ id: UUID, inside: Bool) {
+        let nowMs = Self.nowMilliseconds()
+        if inside {
+            guard canTriggerDockHoverPreview else { return }
+            let effect = dockHoverMachine.pointerEnteredCard(id, at: Self.currentPointer(), nowMs: nowMs)
+            applyDockHoverEffect(effect)
+        } else {
+            let effect = dockHoverMachine.pointerExitedCard(id, nowMs: nowMs)
+            applyDockHoverEffect(effect)
+        }
+    }
+
+    func dockCardHoverMoved(_ id: UUID) {
+        guard dockHoverMachine.suppressedPointer != nil else { return }
+        dockCardHoverChanged(id, inside: true)
+    }
+
+    func dockHoverPreviewSurfaceChanged(inside: Bool) {
+        let effect: DockHoverPreviewEffect<UUID> = inside
+            ? dockHoverMachine.pointerEnteredPreview()
+            : dockHoverMachine.pointerExitedPreview(nowMs: Self.nowMilliseconds())
+        applyDockHoverEffect(effect)
+    }
+
+    @discardableResult
+    func dismissDockHoverPreview(suppressPointer: Bool, preserveWarmWindow: Bool = false) -> Bool {
+        let wasActive = dockHoverMachine.activeEntryID != nil || HistoryDockHoverPreviewController.shared.isVisible
+        dockHoverTimerTask?.cancel()
+        dockHoverTimerTask = nil
+        let point = suppressPointer ? Self.currentPointer() : nil
+        _ = dockHoverMachine.dismissAndSuppress(
+            at: point,
+            nowMs: Self.nowMilliseconds(),
+            preserveWarmWindow: preserveWarmWindow
+        )
+        hideDockHoverPreviewRestoringKeyIfNeeded()
+        return wasActive
+    }
+
+    func resetDockHoverPreview() {
+        dockHoverTimerTask?.cancel()
+        dockHoverTimerTask = nil
+        dockHoverMachine.reset()
+        HistoryDockHoverPreviewController.shared.hide()
+    }
+
+    private func hideDockHoverPreviewRestoringKeyIfNeeded() {
+        let wasKey = HistoryDockHoverPreviewController.shared.isKeyWindow
+        HistoryDockHoverPreviewController.shared.hide()
+        if wasKey, let hostWindow = hostWindowProvider?(), hostWindow.isVisible {
+            hostWindow.makeKey()
+        }
+    }
+
+    private func applyDockHoverEffect(_ effect: DockHoverPreviewEffect<UUID>) {
+        switch effect {
+        case .none:
+            break
+        case .cancelTimer:
+            dockHoverTimerTask?.cancel()
+            dockHoverTimerTask = nil
+        case .scheduleTimer(let afterMs):
+            dockHoverTimerTask?.cancel()
+            dockHoverTimerTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(afterMs))
+                guard let self, !Task.isCancelled else { return }
+                self.dockHoverTimerTask = nil
+                let next = self.dockHoverMachine.timerFired(nowMs: Self.nowMilliseconds())
+                self.applyDockHoverEffect(next)
+            }
+        case .show(let id):
+            dockHoverTimerTask?.cancel()
+            dockHoverTimerTask = nil
+            presentDockHoverPreview(for: id, animateTransition: false)
+        case .switchTo(let id):
+            dockHoverTimerTask?.cancel()
+            dockHoverTimerTask = nil
+            presentDockHoverPreview(for: id, animateTransition: true)
+        case .hide:
+            dockHoverTimerTask?.cancel()
+            dockHoverTimerTask = nil
+            hideDockHoverPreviewRestoringKeyIfNeeded()
+        }
+    }
+
+    private func presentDockHoverPreview(for id: UUID, animateTransition: Bool) {
+        guard canTriggerDockHoverPreview,
+              let entry = rows.first(where: { $0.id == id }),
+              let dockWindow = hostWindowProvider?() else {
+            dismissDockHoverPreview(suppressPointer: false)
+            return
+        }
+        let dockRect = dockWindow.frame
+        let cardRect = dockCardScreenRect(for: id)
+            ?? NSRect(x: dockRect.midX - 126, y: dockRect.minY + 14, width: 252, height: 234)
+        let screen = dockWindow.screen
+            ?? NSScreen.screens.first(where: { $0.frame.intersects(dockRect) })
+            ?? NSScreen.main
+        let visibleScreen = screen?.visibleFrame ?? dockRect
+
+        HistoryDockHoverPreviewController.shared.present(
+            entry: entry,
+            originDeviceName: originDeviceName(for: entry),
+            isRemote: isRemote(entry),
+            runtime: runtime,
+            cardRect: cardRect,
+            dockRect: dockRect,
+            visibleScreen: visibleScreen,
+            animateTransition: animateTransition,
+            onPointerHoverChanged: { [weak self] inside in
+                self?.dockHoverPreviewSurfaceChanged(inside: inside)
+            },
+            onRequestDismiss: { [weak self] in
+                guard let self else { return }
+                self.dismissDockHoverPreview(suppressPointer: true)
+                self.hostWindowProvider?()?.makeKey()
+            },
+            onRequestSpaceQuickLook: { [weak self] in
+                self?.toggleSystemQuickLook()
+            }
+        )
+    }
+
+    private static func nowMilliseconds() -> Int64 {
+        Int64(ProcessInfo.processInfo.systemUptime * 1000)
+    }
+
+    private static func currentPointer() -> DockHoverPoint {
+        let pt = NSEvent.mouseLocation
+        return DockHoverPoint(x: Double(pt.x), y: Double(pt.y))
+    }
+
     // MARK: - 预览气泡与系统快速查看（对齐 v1 MenuBarClipboardView）
 
     func toggleSystemQuickLook() {
+        let hoveredID = dockHoverMachine.activeEntryID
+        if hoveredID != nil || HistoryDockHoverPreviewController.shared.isVisible {
+            dismissDockHoverPreview(suppressPointer: true)
+        }
+        if let hoveredID, rows.contains(where: { $0.id == hoveredID }) {
+            selection = hoveredID
+        }
         guard let entry = selectedEntry else { return }
         dismissBubblePreview()
         let displayMode = HistoryPanelView.currentDisplayMode()
@@ -611,6 +822,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func previewFromMenu(_ entry: HistoryEntry, displayMode: ClipboardPresentation) {
+        dismissDockHoverPreview(suppressPointer: true)
         let gridMode = isDockMode || displayMode == .grid
         select(entry.id, followPreview: false)
         guard HistoryMasonryLayout.shouldPreview(entry, gridPresentation: gridMode) else { return }
@@ -772,10 +984,11 @@ final class HistoryPanelModel: ObservableObject {
         retryTask?.cancel()
         searchTask = nil
         retryTask = nil
+        resetDockHoverPreview()
+        dockCardAnchors.removeAll()
+        HistoryPanelInputPromptController.shared.close(restoreParent: false)
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
-        editingTitleEntry = nil
-        creatingListEntry = nil
         pendingDeleteEntry = nil
         loading = false
         commandHeld = false
@@ -850,22 +1063,6 @@ struct HistoryPanelView: View {
 
             dockStatusToast
         }
-        .sheet(item: Binding(
-            get: { model.editingTitleEntry.map(TitleSheetItem.init(entry:)) },
-            set: { if $0 == nil { model.editingTitleEntry = nil } }
-        )) { item in
-            HistoryPanelTitleEditor(title: item.entry.title) { updated in
-                model.rename(item.entry.id, title: updated)
-            }
-        }
-        .sheet(item: Binding(
-            get: { model.creatingListEntry.map(TitleSheetItem.init(entry:)) },
-            set: { if $0 == nil { model.creatingListEntry = nil } }
-        )) { item in
-            HistoryPanelListCreator { name in
-                model.createList(named: name, adding: item.entry)
-            }
-        }
         .confirmationDialog(
             "删除这条受保护的历史记录？",
             isPresented: Binding(
@@ -891,11 +1088,6 @@ struct HistoryPanelView: View {
         .onChange(of: model.sessionID) { _, _ in
             searchFocused = false
         }
-    }
-
-    private struct TitleSheetItem: Identifiable {
-        let entry: HistoryEntry
-        var id: UUID { entry.id }
     }
 
     private var panelDeleteMessage: String {
@@ -1224,10 +1416,25 @@ struct HistoryPanelView: View {
                                     },
                                     onEditTitle: {
                                         model.requestTitleEdit(entry)
+                                    },
+                                    onHoverChanged: { inside in
+                                        model.dockCardHoverChanged(entry.id, inside: inside)
+                                    },
+                                    onHoverMoved: {
+                                        model.dockCardHoverMoved(entry.id)
                                     }
                                 )
                                 .frame(width: 252, height: 234)
                                 .background {
+                                    HistoryDockCardAnchorView(
+                                        entryID: entry.id,
+                                        onRegister: { id, view in
+                                            model.registerDockCardAnchor(id, view: view)
+                                        },
+                                        onUnregister: { id, view in
+                                            model.unregisterDockCardAnchor(id, view: view)
+                                        }
+                                    )
                                     if selected {
                                         HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
                                     }
@@ -1298,11 +1505,15 @@ struct HistoryPanelView: View {
             workflows: model.workflows,
             pasteTargetName: model.pasteTargetName,
             showsPreview: HistoryMasonryLayout.shouldPreview(entry, gridPresentation: gridMode),
+            onMenuWillOpen: {
+                model.dismissDockHoverPreview(suppressPointer: true)
+            },
             onSelect: {
                 searchFocused = false
                 model.select(entry.id)
             },
             onCopy: { onCopy(entry.id) },
+            onToggleFavorite: { model.toggleFavorite(entry) },
             onPaste: { onPaste(entry.id) },
             onPastePlainText: { onPastePlainText(entry.id) },
             onCopyImageText: {
@@ -1647,6 +1858,12 @@ private struct HistoryPanelRow: View {
                         DFGlassMicroBadge(metaLabel)
                     }
                     DFGlassMicroBadge(isRemote ? originDeviceName : "本机")
+                    if entry.favorite {
+                        Image(systemName: "star.fill")
+                            .font(DFType.scaledIcon(10.5, weight: .semibold))
+                            .foregroundStyle(DFPalette.warning)
+                            .accessibilityLabel("已收藏")
+                    }
                     if entry.ocrMatched {
                         DFGlassMicroBadge("OCR", tint: DFPalette.success)
                     }
@@ -1982,6 +2199,12 @@ private struct HistoryPanelGridCard: View {
             if isRemote {
                 DFGlassMicroBadge(originDeviceName)
             }
+            if entry.favorite {
+                Image(systemName: "star.fill")
+                    .font(DFType.scaledIcon(10, weight: .semibold))
+                    .foregroundStyle(DFPalette.warning)
+                    .accessibilityLabel("已收藏")
+            }
             if entry.ocrMatched {
                 Image(systemName: "text.viewfinder")
                     .font(DFType.tiny)
@@ -2048,6 +2271,8 @@ private struct HistoryDockCard: View {
     let onSelect: () -> Void
     let onPaste: () -> Void
     let onEditTitle: () -> Void
+    let onHoverChanged: (Bool) -> Void
+    let onHoverMoved: () -> Void
 
     @State private var thumbnail: NSImage?
     @State private var loadingThumbnail = false
@@ -2108,7 +2333,22 @@ private struct HistoryDockCard: View {
         .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: selected)
         .contentShape(cardShape)
-        .onHover { hovering = $0 }
+        .onContinuousHover { phase in
+            switch phase {
+            case .active:
+                if !hovering {
+                    hovering = true
+                    onHoverChanged(true)
+                } else {
+                    onHoverMoved()
+                }
+            case .ended:
+                if hovering {
+                    hovering = false
+                    onHoverChanged(false)
+                }
+            }
+        }
         .historyPanelContextMenu(menuContext)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(customTitle ?? HistoryMasonryLayout.panelClipboardTitle(entry))
@@ -2222,6 +2462,12 @@ private struct HistoryDockCard: View {
                 DFGlassMicroBadge(metaLabel)
             }
             DFGlassMicroBadge(isRemote ? originDeviceName : "本机")
+            if entry.favorite {
+                Image(systemName: "star.fill")
+                    .font(DFType.scaledIcon(10.5, weight: .semibold))
+                    .foregroundStyle(DFPalette.warning)
+                    .accessibilityLabel("已收藏")
+            }
             if entry.ocrMatched {
                 DFGlassMicroBadge("OCR", tint: DFPalette.success)
             }
@@ -2436,5 +2682,49 @@ private struct PanelOptionalMatchedGeometry: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+@MainActor
+private final class WeakNSViewBox {
+    weak var view: NSView?
+    init(_ view: NSView?) {
+        self.view = view
+    }
+}
+
+private struct HistoryDockCardAnchorView: NSViewRepresentable {
+    let entryID: UUID
+    let onRegister: @MainActor (UUID, NSView) -> Void
+    let onUnregister: @MainActor (UUID, NSView) -> Void
+
+    func makeNSView(context: Context) -> AnchorNSView {
+        let view = AnchorNSView()
+        view.entryID = entryID
+        view.onUnregister = onUnregister
+        onRegister(entryID, view)
+        return view
+    }
+
+    func updateNSView(_ view: AnchorNSView, context: Context) {
+        if let oldID = view.entryID, oldID != entryID {
+            onUnregister(oldID, view)
+        }
+        view.entryID = entryID
+        view.onUnregister = onUnregister
+        onRegister(entryID, view)
+    }
+
+    static func dismantleNSView(_ view: AnchorNSView, coordinator: Void) {
+        if let id = view.entryID {
+            view.onUnregister?(id, view)
+        }
+    }
+
+    @MainActor
+    final class AnchorNSView: NSView {
+        var entryID: UUID?
+        var onUnregister: (@MainActor (UUID, NSView) -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }

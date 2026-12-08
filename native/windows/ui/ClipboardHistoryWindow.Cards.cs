@@ -338,7 +338,11 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void AttachFlyoutAutoDismissGuard(MenuFlyout flyout)
     {
-        flyout.Opening += (_, _) => _suppressAutoDismissCount++;
+        flyout.Opening += (_, _) =>
+        {
+            _suppressAutoDismissCount++;
+            DismissHoverPreview(suppressPointer: true);
+        };
         flyout.Closed += (_, _) =>
         {
             DispatcherQueue.TryEnqueue(() =>
@@ -489,6 +493,12 @@ internal sealed partial class ClipboardHistoryWindow
         else
         {
             RenderVerticalCards();
+        }
+
+        if (_hoverMachine.ActiveItemId is { } activeHoverId &&
+            (!_isDockMode || !_filteredItems.Any(i => i.Id == activeHoverId)))
+        {
+            DismissHoverPreview(suppressPointer: false);
         }
 
         UpdatePasteButtonState();
@@ -988,7 +998,7 @@ internal sealed partial class ClipboardHistoryWindow
 
         bodyHost.Children.Add(layout);
 
-        RegisterAndWireCard(item, card, wash, shortcutBadge, shortcutText);
+        RegisterAndWireCard(item, card, wash, shortcutBadge, shortcutText, isDockCard: true);
         return card;
     }
 
@@ -1140,7 +1150,8 @@ internal sealed partial class ClipboardHistoryWindow
         Border card,
         Border wash,
         Border? shortcutBadge,
-        TextBlock? shortcutText)
+        TextBlock? shortcutText,
+        bool isDockCard = false)
     {
         var itemCopy = item;
         var handle = new CardVisualHandle
@@ -1159,6 +1170,17 @@ internal sealed partial class ClipboardHistoryWindow
             {
                 card.BorderBrush = DFTheme.Brush("DFGlassBlockHoverBorderBrush");
             }
+            if (isDockCard)
+            {
+                OnDockCardPointerEntered(itemCopy.Id);
+            }
+        };
+        card.PointerMoved += (_, _) =>
+        {
+            if (isDockCard && _hoverMachine.IsSuppressed)
+            {
+                OnDockCardPointerEntered(itemCopy.Id);
+            }
         };
         card.PointerExited += (_, _) =>
         {
@@ -1166,6 +1188,10 @@ internal sealed partial class ClipboardHistoryWindow
             if (_selectedItemId != itemCopy.Id)
             {
                 card.BorderBrush = DFTheme.Brush("DFGlassBlockBorderBrush");
+            }
+            if (isDockCard)
+            {
+                OnDockCardPointerExited(itemCopy.Id);
             }
         };
         card.PointerPressed += (_, e) =>
@@ -1182,6 +1208,10 @@ internal sealed partial class ClipboardHistoryWindow
         };
         card.RightTapped += (_, e) =>
         {
+            if (isDockCard)
+            {
+                DismissHoverPreview(suppressPointer: true);
+            }
             FocusPanelSink();
             SelectItem(itemCopy.Id, scrollIntoView: false, followPreview: true);
             var flyout = BuildCardContextFlyout(itemCopy);

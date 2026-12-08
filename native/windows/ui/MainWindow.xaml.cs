@@ -100,6 +100,9 @@ public sealed partial class MainWindow : Window, IAppShell
                 _capturePanelDir = arg["--capture-panel-dir=".Length..].Trim('"');
         }
 
+        var effectiveDataDir = ResolveEffectiveDataDirectory(dataDirOverride);
+        bool hadExistingInstall = HasExistingInstallState(effectiveDataDir);
+
         _engine = new NativeBridge(dataDirOverride);
 
         _hwnd = WindowNative.GetWindowHandle(this);
@@ -124,7 +127,7 @@ public sealed partial class MainWindow : Window, IAppShell
         }
 
         CurrentState = _engine.GetState();
-        LoadUiPreferences(dataDirOverride);
+        LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
         RebuildShellIcons();
