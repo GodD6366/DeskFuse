@@ -27,6 +27,7 @@ protocol TransferMainLink: AnyObject {
     var isMainInitiator: Bool { get }
     var dataStreamsAvailable: Bool { get }
     var largeTransferChunksAvailable: Bool { get }
+    var transferLinkAvailable: Bool { get }
     var onTransfer: @MainActor (TransferControlMessage) throws -> Void { get set }
     var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void { get set }
     func observeClose(_ handler: @escaping @MainActor (String) -> Void) throws -> UUID
@@ -222,7 +223,7 @@ public final class TransferConnection {
     /// 文件正文走 main 数据流时，Bulk 只承载零星的 done/pull/cancel，传输中会因空闲 30s 被关闭；
     /// 这不是传输中断，不能作废接收代次或撤掉发送端读流，只让下一条 Bulk 消息重新建连。
     public func bulkClosed() throws {
-        if !main.dataStreamsAvailable { epoch += 1 }
+        if !fileStreamsActive { epoch += 1 }
         try enqueue(.bulkClosed, cost: 1)
     }
     public func receive(_ message: TransferControlMessage) throws {
@@ -300,11 +301,13 @@ public final class TransferConnection {
         case .done, .cancel, .unavailable: return false
         }
     }
+    /// 文件正文走主连接 `.data` 流；协商了独立传输链路时改走 Bulk 连接，主连接只留控制/键鼠/音频。
+    private var fileStreamsActive: Bool { main.dataStreamsAvailable && !main.transferLinkAvailable }
     private var opensDataStreams: Bool {
-        main.isActive && main.dataStreamsAvailable && main.isMainInitiator
+        main.isActive && fileStreamsActive && main.isMainInitiator
     }
     private func bindDataStream(id: UInt32, header: MainDataStreamHeader) throws {
-        guard !isStopped, main.isActive, main.dataStreamsAvailable else { throw TransferError.closed }
+        guard !isStopped, main.isActive, fileStreamsActive else { throw TransferError.closed }
         guard header.binding == main.transferBinding else { throw TransferError.bindingMismatch }
         guard dataStreams[id] == nil, dataStreamByRequest[header.requestID] == nil,
               dataStreams.count < Self.maximumDataStreams else { throw TransferError.inUse }
@@ -425,6 +428,12 @@ public final class TransferConnection {
                 }
                 pending.completion?.resume()
             }
+            catch is StaleGeneration {
+                // 代际号被撤销/断链/停止推进过；推进方已排队自己的处理，过期结果直接丢弃，不能再暂停新一代任务。
+                pending.completion?.resume(throwing: TransferError.paused)
+                guard !isStopped else { break }
+                publish()
+            }
             catch {
                 pending.completion?.resume(throwing: error)
                 guard !isStopped else { break }
@@ -500,6 +509,7 @@ public final class TransferConnection {
         case let .streamClosed(id, reason): try await streamClosed(id, reason: reason)
         case let .start(id):
             do { try await beginDownload(id) }
+            catch is StaleGeneration { throw StaleGeneration() }
             catch {
                 if receiving?.transfer == id { try await cancelReceiving(reason: Self.recovery(error)) }
                 try await recordDownloadFailure(id, error: error)
@@ -522,7 +532,12 @@ public final class TransferConnection {
             }
             for pending in lost { pending.completion?.resume(throwing: TransferError.closed) }
             bulkQueue = kept; bulkBytes = kept.reduce(0) { $0 + $1.cost }
-            if !main.dataStreamsAvailable { await pauseDownloads(reason: Self.bulkInterrupted) }
+            if !fileStreamsActive {
+                let interrupted = receiving?.transfer
+                await pauseDownloads(reason: Self.bulkInterrupted)
+                // 独立链路上正文随连接断开而中断：按已落盘的进度自动续传一次，重连失败由 Bulk 的尝试次数上限兜住。
+                if main.transferLinkAvailable, receiveAllowed, let interrupted { try? enqueue(.start(interrupted), cost: 0) }
+            }
         case .tick:
             if !restored {
                 let saved = try await library.receiver.list()
@@ -700,7 +715,7 @@ public final class TransferConnection {
         for _ in 0..<2 {
             guard let job = receiving, let channel = job.files[file],
                   channel.inFlight.count < window, job.inFlight < window * Self.maximumConcurrentFiles else { return }
-            if channel.stream == nil, main.dataStreamsAvailable, !opensDataStreams, !channel.inFlight.isEmpty {
+            if channel.stream == nil, fileStreamsActive, !opensDataStreams, !channel.inFlight.isEmpty {
                 // Wait for the main initiator's sender-opened stream before
                 // filling the window. One priming Pull is already in flight.
                 return
@@ -808,7 +823,7 @@ public final class TransferConnection {
     private func bulkReceived(_ message: TransferBulkMessage) async throws {
         switch message {
         case let .pull(id, hash, request, file, chunk):
-            if main.dataStreamsAvailable, opensDataStreams {
+            if opensDataStreams {
                 // The receiver is the non-initiator, so the initiator opens the
                 // sender-side stream when the priming Pull arrives. Subsequent
                 // Pulls travel on that same stream.
@@ -1038,7 +1053,11 @@ public final class TransferConnection {
         try await bulk.sendTransfer(message); try live()
     }
     private func live() throws { guard !isStopped, main.isActive else { throw TransferError.closed } }
-    private func receiveLive(_ generation: UInt64) throws { try live(); guard receiveAllowed, generation == epoch else { throw TransferError.paused } }
+    private struct StaleGeneration: Error {}
+    private func receiveLive(_ generation: UInt64) throws {
+        try live(); guard receiveAllowed else { throw TransferError.paused }
+        guard generation == epoch else { throw StaleGeneration() }
+    }
     private func publish() { guard !isStopped else { return }; onUpdate(items) }
     private static func isDiskFull(_ error: any Error) -> Bool {
         if error as? TransferError == .insufficientDiskSpace { return true }

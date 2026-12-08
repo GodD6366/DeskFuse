@@ -64,6 +64,15 @@ struct NativeBulkNodeTests {
         await #expect(throws: BulkProtocolError.notReady) { try await connector.send(Data([1])) }
         #expect(connector.peakQueuedBytes <= 128 * 1024)
     }
+    @Test func sendBudgetDoesNotStallFastLinksButStillThrottlesRealtime() throws {
+        // 4 GiB/s：同一毫秒内连发 16 个 256 KiB 分块不应被毫秒时钟卡住。
+        var fast = BulkSendBudget()
+        for _ in 0..<16 { #expect(try fast.admit(bytes: 256 * 1024, now: 10, rate: 4 * 1024 * 1024 * 1024) == 0) }
+        // 键鼠/音频活跃（64 MiB/s）：突发仍是 1 MiB，第 5 个分块要等。
+        var realtime = BulkSendBudget()
+        for _ in 0..<4 { #expect(try realtime.admit(bytes: 256 * 1024, now: 10, rate: 64 * 1024 * 1024) == 0) }
+        #expect(try realtime.admit(bytes: 256 * 1024, now: 10, rate: 64 * 1024 * 1024) > 0)
+    }
     @Test func wrongTicketAndUnnegotiatedCapabilityCannotAuthorizeBulk() async throws {
         let f = BulkFixture(); defer { f.remove() }
         let (plainClient, plainServer) = try await f.pair(capabilities: [.heartbeat]); defer { plainClient.close(); plainServer.close() }
@@ -111,7 +120,14 @@ struct NativeBulkNodeTests {
                 #expect(try bodies.map(BulkMessage.decode) == [message])
             }
         }
-        #expect(throws: BulkProtocolError.tooLarge) { try BulkMessage.payload(Data(repeating: 0, count: 32_769)).framed() }
+        let chunk = BulkMessage.payload(Data(repeating: 5, count: BulkMessage.maximumLinkPayloadBytes))
+        var linkDecoder = try ControlMessageDecoder(maximum: BulkMessage.maximumBodyBytes)
+        let framedChunk = try chunk.framed()
+        let decoded = try stride(from: 0, to: framedChunk.count, by: 64 * 1024).flatMap {
+            try linkDecoder.append(framedChunk.subdata(in: $0..<min($0 + 64 * 1024, framedChunk.count)), now: 1)
+        }
+        #expect(try decoded.map(BulkMessage.decode) == [chunk])
+        #expect(throws: BulkProtocolError.tooLarge) { try BulkMessage.payload(Data(repeating: 0, count: BulkMessage.maximumLinkPayloadBytes + 1)).framed() }
         #expect(throws: BulkProtocolError.tooLarge) { try BulkMessage.payload(Data()).framed() }
         #expect(throws: BulkProtocolError.malformed) { try BulkMessage.decode(Data([1])) }
         for message: BulkControlMessage in [.offer(ticket: ticket, port: 123), .confirmed(ticket: ticket)] {
