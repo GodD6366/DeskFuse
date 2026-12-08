@@ -101,6 +101,18 @@ private final class LanWebNoRedirect: NSObject, URLSessionTaskDelegate {
 
 @Suite("Restored clipboard masonry, shortcut recorder, and LAN web sharing")
 struct RestoredFeaturesTests {
+    @Test func singleImageFileCardsShowThumbnails() {
+        func file(_ preview: String) -> HistoryEntry {
+            HistoryEntry(id: UUID(), preview: preview, title: "", favorite: false, offlineFavorite: false,
+                         availability: .local, lastUsedMilliseconds: 0, formats: [FinderHistoryReference.format], recognizedPreview: nil)
+        }
+        #expect(HistoryMasonryLayout.isImageFile(file("Snapzy_2026-12-08_23-30-42_006.png")))
+        #expect(HistoryMasonryLayout.isImageFile(file("photo.HEIC")))
+        #expect(!HistoryMasonryLayout.isImageFile(file("report.pdf")))
+        #expect(!HistoryMasonryLayout.isImageFile(file("a.png、b.png")))
+        #expect(!HistoryMasonryLayout.isImageFile(file("README")))
+    }
+
     @Test func masonryClassifiesKindsAndBalancesShortestColumn() {
         let nowMs: Int64 = 1_750_000_000_000
         let image = HistoryEntry(

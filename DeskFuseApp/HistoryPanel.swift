@@ -1794,7 +1794,7 @@ private struct HistoryPanelRow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var hasImage: Bool { HistoryMasonryLayout.hasImage(entry) }
+    private var hasImage: Bool { HistoryMasonryLayout.hasImage(entry) || HistoryMasonryLayout.isImageFile(entry) }
     private var remoteUnavailable: Bool { entry.availability != .local }
     private var customTitle: String? {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2042,7 +2042,7 @@ private struct HistoryPanelGridCard: View {
 
     private static let maxContentHeight: CGFloat = 148
 
-    private var hasImage: Bool { HistoryMasonryLayout.hasImage(entry) }
+    private var hasImage: Bool { HistoryMasonryLayout.hasImage(entry) || HistoryMasonryLayout.isImageFile(entry) }
     private var remoteUnavailable: Bool { entry.availability != .local }
     private var customTitle: String? {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2536,6 +2536,7 @@ private struct HistoryDockCard: View {
         case text, image, link, file
 
         init(entry: HistoryEntry) {
+            if HistoryMasonryLayout.isImageFile(entry) { self = .image; return }
             if entry.formats.contains(FinderHistoryReference.format) { self = .file; return }
             if HistoryMasonryLayout.hasImage(entry) {
                 self = .image
