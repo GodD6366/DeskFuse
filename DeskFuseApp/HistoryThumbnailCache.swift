@@ -2,6 +2,7 @@ import AppKit
 import DeskFuseAppSupport
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 /// In-memory thumbnail cache shared by the Clipboard masonry grid and the
 /// floating History Panel dock cards, avoiding redundant ImageIO decodes and
@@ -38,7 +39,9 @@ final class HistoryThumbnailCache: NSObject {
         }
         let generation = self.generation
         let task = Task<NSImage?, Never> {
-            guard let image = try? await session.renderThumbnailImage(for: id, maxPixelSize: bucket) else {
+            var stored = try? await session.renderThumbnailImage(for: id, maxPixelSize: bucket)
+            if stored == nil { stored = await Self.imageFileThumbnail(id, session: session, maxPixelSize: bucket) }
+            guard let image = stored else {
                 return nil
             }
             let result = NSImage(cgImage: image, size: .zero)
@@ -57,6 +60,22 @@ final class HistoryThumbnailCache: NSObject {
     @objc func clear() {
         generation += 1
         cache.removeAllObjects()
+    }
+
+    /// 以文件形式复制的单张图片：从原文件按需降采样，不复制进历史库。
+    private static func imageFileThumbnail(_ id: UUID, session: HistorySession, maxPixelSize: Int) async -> CGImage? {
+        guard case .local(let urls) = try? await session.fileReference(id), urls.count == 1, let url = urls.first,
+              UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }.value
     }
 
     private static func cacheBucket(for maxPixelSize: Int) -> Int {

@@ -1,5 +1,6 @@
 import DeskFuseCore
 import Foundation
+import UniformTypeIdentifiers
 
 public enum HistoryCardKind: String, Equatable, Sendable {
     case image, code, link, rich, text, file
@@ -260,7 +261,7 @@ public enum HistoryMasonryLayout {
     public static func panelEstimatedHeight(_ entry: HistoryEntry) -> Double {
         let hasTitle = entry.title.contains(where: { !$0.isWhitespace })
         let titleHeader = hasTitle ? 34.0 : 0.0
-        if hasImage(entry) {
+        if hasImage(entry) || isImageFile(entry) {
             return 128 + titleHeader
         }
         let approxChars = entry.preview.utf8.count > 160 ? 160 : entry.preview.count
@@ -270,6 +271,13 @@ public enum HistoryMasonryLayout {
 
     public static func hasImage(_ entry: HistoryEntry) -> Bool {
         entry.formats.contains("public.png") || entry.formats.contains("public.tiff")
+    }
+
+    /// 以文件形式复制的单张图片（如截图工具），卡片显示缩略图而非文件名；多文件预览用「、」连接。
+    public static func isImageFile(_ entry: HistoryEntry) -> Bool {
+        guard entry.formats.contains(FinderHistoryReference.format), !entry.preview.contains("、") else { return false }
+        let ext = (entry.preview as NSString).pathExtension
+        return !ext.isEmpty && UTType(filenameExtension: ext)?.conforms(to: .image) == true
     }
 
     /// Display title matching v1 `HistoryItem.clipboardTitle`.
