@@ -99,6 +99,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     private var lastPinnedPrimaryFrame: CGRect?
     private var emptyWindowsSince: ContinuousClock.Instant?
     private var lastTitlebarTint: RemoteTitlebarTint?
+    private var lastCornerRadius: Double?
     private var lastTitlebarSampleAt: CFAbsoluteTime = 0
 
     @MainActor
@@ -1051,6 +1052,15 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 lastTitlebarSampleAt = now
                 return true
             }
+            if shouldSample, let pixels = RemoteTitlebarSampler.cornerRadiusPixels(buffer: pixelBuffer) {
+                let changed = stateLock.withLock { () -> Bool in
+                    let points = (pixels / max(1, currentScaleFactor)).rounded()
+                    guard lastCornerRadius != points else { return false }
+                    lastCornerRadius = points
+                    return true
+                }
+                if changed { emitSurface(availableDisplays: nil, availableWindows: nil) }
+            }
             if shouldSample, let tint = RemoteTitlebarSampler.sample(buffer: pixelBuffer) {
                 let changed = stateLock.withLock { () -> Bool in
                     if let prev = lastTitlebarTint,
@@ -1198,6 +1208,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 pixelHeight: Int(currentPixelSize.height),
                 scaleFactor: currentScaleFactor,
                 titlebarTint: lastTitlebarTint,
+                windowCornerRadius: kind == .application ? lastCornerRadius : nil,
                 availableWindows: availableWindows ?? (kind == .application ? lastAvailableWindows : nil),
                 availableDisplays: availableDisplays,
                 inputPermitted: AXIsProcessTrusted(),
