@@ -45,6 +45,8 @@ public final class NativeBulkNode {
     private var budget = BulkSendBudget()
     private var pacing: Task<Void, Never>?
     private var writeCompletion: CheckedContinuation<Void, any Error>?
+    /// 一个 1 MiB 文件分块按 256 KiB 读要回主线程四跳；一次读够，减少逐块往返。
+    private static let readBytes = 4 * 1024 * 1024
     private var closeToken: UUID?
     private var waiting: CheckedContinuation<UInt16, any Error>?
     private var started = false
@@ -68,7 +70,7 @@ public final class NativeBulkNode {
         guard accepting, !started, !isStopped else { throw BulkProtocolError.unexpected }
         if let bindHost, NativeConnectionRoute.isIPv6Host(bindHost) { throw BulkProtocolError.unexpected }
         started = true; phase = .waiting; startTimer()
-        if main.transport == .quic {
+        if main.bulkTransport == .quic {
             return try await startAcceptingQUIC(bindHost: bindHost)
         }
         return try await withCheckedThrowingContinuation { waiter in
@@ -142,7 +144,7 @@ public final class NativeBulkNode {
         guard !accepting, !started, !isStopped, port > 0, let port = NWEndpoint.Port(rawValue: port),
               !NativeConnectionRoute.isIPv6Host(host) else { throw BulkProtocolError.unexpected }
         started = true; phase = .connecting; startTimer()
-        if main.transport == .quic {
+        if main.bulkTransport == .quic {
             let parameters = try main.bulkQUICParameters()
             let hostText = NativeConnectionRoute.nwEndpointHostString(host)
             let remote = nw_endpoint_create_host(hostText, String(port.rawValue))
@@ -334,7 +336,7 @@ public final class NativeBulkNode {
 
     private func readQUIC(_ connection: nw_connection_t) {
         guard !isStopped else { return }
-        nw_connection_receive(connection, 1, 256 * 1024) { @Sendable [weak self] data, context, complete, error in
+        nw_connection_receive(connection, 1, UInt32(Self.readBytes)) { @Sendable [weak self] data, context, complete, error in
             let bytes = data.map { Data($0 as DispatchData) }
             let failure = error.map { String(describing: $0) }
             let final = context.map { nw_content_context_get_is_final($0) } ?? false
@@ -359,7 +361,7 @@ public final class NativeBulkNode {
                 do {
                     switch state {
                     case .ready:
-                        self.authenticatedPeer = try NativeTLS.authenticatedPeer(socket, transport: self.main.transport, expected: self.main.snapshot.peer, purpose: .bulk)
+                        self.authenticatedPeer = try NativeTLS.authenticatedPeer(socket, transport: self.main.bulkTransport, expected: self.main.snapshot.peer, purpose: .bulk)
                         guard self.main.isActive, self.main.snapshot.binding == self.binding else { throw BulkProtocolError.bindingMismatch }
                         if !self.accepting { try self.enqueue(.hello(self.binding, ticket: self.ticket)); if self.mainConfirmed { try self.sendReady() } }
                         self.read(socket)
@@ -374,7 +376,7 @@ public final class NativeBulkNode {
     }
     private func read(_ socket: NWConnection) {
         guard !isStopped else { return }
-        socket.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self, weak socket] data, context, complete, error in
+        socket.receive(minimumIncompleteLength: 1, maximumLength: Self.readBytes) { [weak self, weak socket] data, context, complete, error in
             Task { @MainActor in
                 guard let self, !self.isStopped, let socket, self.socket === socket else { return }
                 do {

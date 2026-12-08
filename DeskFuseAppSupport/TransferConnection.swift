@@ -129,7 +129,17 @@ public final class TransferConnection {
     private let bulk: any TransferBulkLink
     private let library: TransferLibrary
     private let downloadsDirectory: URL
-    private var outgoing: [UUID: TransferManifest] = [:]
+    private var outgoing: [UUID: TransferManifest] = [:] {
+        didSet { if Set(outgoing.keys) != Set(oldValue.keys) { publishClaims() } }
+    }
+    private var claimsVersion: UInt64 = 0
+    /// 让共享缓存知道哪些发送快照仍挂在某条连接上；不属于任何连接的（如重启前的发送记录）在配额不足时可释放。
+    private func publishClaims() {
+        claimsVersion += 1
+        let library = library, owner = ObjectIdentifier(self), version = claimsVersion
+        let ids = isStopped ? [] : Set(outgoing.keys)
+        Task { await library.setClaims(ids, owner: owner, version: version) }
+    }
     private var outgoingClipboard: [UUID] = []
     private var outgoingStatus: [UUID: OutgoingTransferState] = [:]
     private var readers: [UUID: Sending] = [:]
@@ -159,14 +169,14 @@ public final class TransferConnection {
     private var restored = false
     private var closeToken: UUID?
     public static let chunkWindow = 32
-    /// 大分块下按字节保持同样量级的在途数据（8 × 256 KiB = 2 MiB/文件），不撑爆接收队列。
-    public static let largeChunkWindow = 8
+    /// 大分块下在途 4 × 1 MiB = 4 MiB/文件，两个文件并发仍在接收队列字节上限内。
+    public static let largeChunkWindow = 4
     public static let maximumConcurrentFiles = 2
     public static let maximumInFlightChunks = chunkWindow * maximumConcurrentFiles
     private static func window(_ manifest: TransferManifest) -> Int {
         manifest.chunkBytes == TransferManifest.chunkBytes ? chunkWindow : largeChunkWindow
     }
-    /// 新建清单的分块大小：只有对端协商了大分块（必然也走主连接数据流）才用 256 KiB。
+    /// 新建清单的分块大小：只有对端协商了大分块（必然也走主连接数据流）才用 1 MiB。
     public var manifestChunkBytes: Int {
         main.largeTransferChunksAvailable ? TransferManifest.largeChunkBytes : TransferManifest.chunkBytes
     }
@@ -174,7 +184,7 @@ public final class TransferConnection {
     private static let reliableQueueLimit = 16
     private static let reliableByteLimit = 2 * 1024 * 1024
     private static let bulkQueueLimit = 128
-    private static let bulkByteLimit = 8 * 1024 * 1024
+    private static let bulkByteLimit = 12 * 1024 * 1024
     private static let dataStreamDecodeMaximum = max(BulkMessage.maximumPayloadBytes, TransferBulkMessage.maximumEncodedBytes)
     private static let backpressureTimeoutMs: UInt64 = 10_000
     private static let maximumDataStreams = 8
@@ -247,6 +257,7 @@ public final class TransferConnection {
     }
     public func stop() {
         guard !isStopped else { return }; isStopped = true; receiveAllowed = false; epoch += 1
+        publishClaims()
         timer?.cancel(); timer = nil; worker?.cancel()
         for pending in reliableQueue { pending.completion?.resume(throwing: TransferError.closed) }
         for pending in bulkQueue { pending.completion?.resume(throwing: TransferError.closed) }
@@ -633,11 +644,12 @@ public final class TransferConnection {
             } else { items.remove(at: index) }
         }
     }
-    /// 对方已确认收完的发送快照仍占配额与任务名额；新发送放不下时释放它们（只限本连接、非剪贴板）。
+    /// 新发送放不下时释放：本连接对方已确认收完的快照（仍占配额与任务名额），以及不属于任何连接的快照（重启前的发送记录）。
     private func releaseDeliveredSources() async throws -> Bool {
         let delivered = outgoing.keys.filter { outgoingStatus[$0] == .receipt(.complete) && !outgoingClipboard.contains($0) }
-        for id in delivered { try await perform(.removeSource(id)) }
-        return !delivered.isEmpty
+        let orphaned = try await library.unclaimedSources()
+        for id in Set(delivered).union(orphaned) { try await perform(.removeSource(id)) }
+        return !delivered.isEmpty || !orphaned.isEmpty
     }
     private func recordDownloadFailure(_ id: UUID, error: any Error) async throws {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }

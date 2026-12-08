@@ -68,10 +68,13 @@ struct NativeBulkNodeTests {
         // 4 GiB/s：同一毫秒内连发 16 个 256 KiB 分块不应被毫秒时钟卡住。
         var fast = BulkSendBudget()
         for _ in 0..<16 { #expect(try fast.admit(bytes: 256 * 1024, now: 10, rate: 4 * 1024 * 1024 * 1024) == 0) }
-        // 键鼠/音频活跃（64 MiB/s）：突发仍是 1 MiB，第 5 个分块要等。
+        // 键鼠/音频活跃（64 MiB/s）：突发只有 2 MiB，同一毫秒内第 9 个 256 KiB 要等。
         var realtime = BulkSendBudget()
-        for _ in 0..<4 { #expect(try realtime.admit(bytes: 256 * 1024, now: 10, rate: 64 * 1024 * 1024) == 0) }
+        for _ in 0..<8 { #expect(try realtime.admit(bytes: 256 * 1024, now: 10, rate: 64 * 1024 * 1024) == 0) }
         #expect(try realtime.admit(bytes: 256 * 1024, now: 10, rate: 64 * 1024 * 1024) > 0)
+        // 一个 1 MiB 大分块消息（含帧头）必须能在限速下发出，而不是被判超限关闭连接。
+        var single = BulkSendBudget()
+        #expect(try single.admit(bytes: BulkMessage.maximumBodyBytes + 4, now: 10, rate: 64 * 1024 * 1024) == 0)
     }
     @Test func wrongTicketAndUnnegotiatedCapabilityCannotAuthorizeBulk() async throws {
         let f = BulkFixture(); defer { f.remove() }
