@@ -385,6 +385,11 @@ public final class RemoteVirtualDisplayManager {
         CGDisplayVendorNumber(displayID) == vendorID && CGDisplayModelNumber(displayID) == applicationProductID
     }
 
+    /// 远程应用/远程桌面为对端建的虚拟屏：本机用户看不见，不能参与键鼠共享的屏幕布局。
+    nonisolated public static func isDeskFuseVirtualDisplay(_ displayID: UInt32) -> Bool {
+        CGDisplayVendorNumber(displayID) == vendorID
+    }
+
     public var ownedVirtualDisplayIDs: Set<UInt32> {
         Set(entriesBySession.values.map(\.handle.displayID))
     }

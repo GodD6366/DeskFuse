@@ -970,6 +970,8 @@ final class DevicesModel: ObservableObject {
         try NSScreen.screens.compactMap { screen in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             let id = CGDirectDisplayID(number.uint32Value), bounds = CGDisplayBounds(id)
+            // 虚拟屏挂在物理屏旁边，若上报进布局，对端划过那段屏幕边缘就会钻进这块看不见的屏。
+            guard !RemoteVirtualDisplayManager.isDeskFuseVirtualDisplay(id) else { return nil }
             var name = screen.localizedName.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }.map(String.init).joined()
             while name.utf8.count > 128 { name.removeLast() }
             if name.isEmpty { name = "显示器" }
