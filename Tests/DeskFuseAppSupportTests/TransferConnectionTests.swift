@@ -22,6 +22,14 @@ struct TransferConnectionTests {
         try TransferManifest(entries: [TransferEntry(path: name, kind: .file, byteCount: UInt64(bytes.count), sha256: Data(SHA256.hash(data: bytes)))])
     }
 
+    @Test func subchannelInterruptionsAreResumableButOtherFailuresAreNot() {
+        // 跨设备粘贴文件按这些原因原地续传；改动文案须同步，否则会退回直接失败。
+        #expect(TransferConnection.isResumableInterruption("文件流中断，已保存进度，可继续"))
+        #expect(TransferConnection.isResumableInterruption("传输中断，已保存进度，可继续下载"))
+        #expect(!TransferConnection.isResumableInterruption(TransferConnection.recovery(TransferError.integrityFailure)))
+        #expect(!TransferConnection.isResumableInterruption("已暂停，可继续下载"))
+    }
+
     @Test func clipboardFileOffersRequireSyncAndOnlySendBytesAfterDownload() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-clipboard-file-link-\(UUID())", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
