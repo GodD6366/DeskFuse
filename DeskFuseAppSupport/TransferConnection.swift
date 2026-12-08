@@ -343,13 +343,13 @@ public final class TransferConnection {
         try enqueue(.streamReady(id), cost: 1)
     }
     private func readDataStream(_ id: UInt32) throws {
-        guard var channel = dataStreams[id] else { return }
+        guard dataStreams[id] != nil else { return }
         do {
             while true {
                 let bytes = try main.consumeDataStream(id, maximum: TCPFrame.maximumPayload)
                 if bytes.isEmpty { break }
-                let bodies = try channel.decoder.append(bytes, now: NativePairingClock.milliseconds)
-                dataStreams[id] = channel
+                // 原地修改字典里的解码器：拷出副本再写回会让缓冲区双引用，每次追加都整段复制（大分块下呈平方级开销）。
+                guard let bodies = try dataStreams[id]?.decoder.append(bytes, now: NativePairingClock.milliseconds) else { break }
                 for body in bodies {
                     try enqueue(.dataStream(try TransferBulkMessage.decode(body), id), cost: body.count)
                 }
