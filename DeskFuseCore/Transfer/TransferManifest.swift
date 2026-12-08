@@ -47,7 +47,11 @@ public enum TransferPath {
 /// the job, relative tree, type, lengths, hashes and chunk size. This is not yet
 /// the frozen cross-stack Transfer schema.
 public struct TransferManifest: Equatable, Sendable {
+    /// v1 固定分块，所有版本与 Windows 端都支持。
     public static let chunkBytes = 16 * 1024
+    /// v2 大分块：每块的往返与落盘开销是吞吐瓶颈，双方协商 `.largeTransferChunks` 后才使用。
+    public static let largeChunkBytes = 256 * 1024
+    public static let maximumChunkBytes = largeChunkBytes
     public static let maximumEntries = 4096
     public static let maximumEncodedBytes = 1024 * 1024
     public static let maximumTotalBytes: UInt64 = 8 * 1024 * 1024 * 1024
@@ -55,14 +59,16 @@ public struct TransferManifest: Equatable, Sendable {
     public let entries: [TransferEntry]
     public let totalBytes: UInt64
     public let sha256: Data
-    public init(transferID: UUID = UUID(), entries: [TransferEntry]) throws {
+    public let chunkBytes: Int
+    public init(transferID: UUID = UUID(), entries: [TransferEntry], chunkBytes: Int = Self.chunkBytes) throws {
+        guard chunkBytes == Self.chunkBytes || chunkBytes == Self.largeChunkBytes else { throw TransferError.invalidManifest }
         guard !entries.isEmpty, entries.count <= Self.maximumEntries else { throw TransferError.tooLarge }
         let sorted = entries.sorted { $0.path.utf8.lexicographicallyPrecedes($1.path.utf8) }
         var keys: [String: String] = [:], tree: [String: TransferEntryKind] = [:], total: UInt64 = 0
         var canonical = Data("DF2FILES1\0".utf8)
         var uuid = transferID.uuid
         canonical.append(withUnsafeBytes(of: &uuid) { Data($0) })
-        canonical.append(UInt64(Self.chunkBytes).transferBytes); canonical.append(UInt64(sorted.count).transferBytes)
+        canonical.append(UInt64(chunkBytes).transferBytes); canonical.append(UInt64(sorted.count).transferBytes)
         for entry in sorted {
             // Revalidate even if a future caller constructs entries differently.
             _ = try TransferEntry(path: entry.path, kind: entry.kind, byteCount: entry.byteCount, sha256: entry.sha256)
@@ -81,12 +87,12 @@ public struct TransferManifest: Equatable, Sendable {
             if let hash = entry.sha256 { canonical.append(hash) }
             guard canonical.count <= Self.maximumEncodedBytes else { throw TransferError.tooLarge }
         }
-        self.transferID = transferID; self.entries = sorted; totalBytes = total
+        self.transferID = transferID; self.entries = sorted; totalBytes = total; self.chunkBytes = chunkBytes
         sha256 = Data(SHA256.hash(data: canonical))
         _ = try encoded()
     }
     public func encoded() throws -> Data {
-        let dto = ManifestDTO(version: 1, transferID: transferID, chunkBytes: Self.chunkBytes,
+        let dto = ManifestDTO(version: chunkBytes == Self.chunkBytes ? 1 : 2, transferID: transferID, chunkBytes: chunkBytes,
                               entries: entries.map { .init(path: $0.path, kind: $0.kind, byteCount: $0.byteCount, sha256: $0.sha256) }, sha256: sha256)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(dto)
@@ -95,11 +101,12 @@ public struct TransferManifest: Equatable, Sendable {
     }
     public static func decode(_ bytes: Data) throws -> Self {
         guard bytes.count <= maximumEncodedBytes else { throw TransferError.tooLarge }
-        guard let dto = try? JSONDecoder().decode(ManifestDTO.self, from: bytes), dto.version == 1, dto.chunkBytes == chunkBytes,
+        guard let dto = try? JSONDecoder().decode(ManifestDTO.self, from: bytes),
+              (dto.version == 1 && dto.chunkBytes == chunkBytes) || (dto.version == 2 && dto.chunkBytes == largeChunkBytes),
               dto.entries.count <= maximumEntries else { throw TransferError.invalidManifest }
         let manifest = try Self(transferID: dto.transferID, entries: dto.entries.map {
             try TransferEntry(path: $0.path, kind: $0.kind, byteCount: $0.byteCount, sha256: $0.sha256)
-        })
+        }, chunkBytes: dto.chunkBytes)
         guard manifest.sha256 == dto.sha256 else { throw TransferError.invalidManifest }
         return manifest
     }
@@ -108,9 +115,14 @@ public struct TransferManifest: Equatable, Sendable {
         let size = entries[fileIndex].byteCount
         // Empty files have one explicit, empty terminal chunk.
         if size == 0 { guard chunkIndex == 0 else { throw TransferError.invalidChunk }; return 0 }
-        let count = (size - 1) / UInt64(Self.chunkBytes) + 1
+        let count = (size - 1) / UInt64(chunkBytes) + 1
         guard chunkIndex < count else { throw TransferError.invalidChunk }
-        return Int(min(UInt64(Self.chunkBytes), size - chunkIndex * UInt64(Self.chunkBytes)))
+        return Int(min(UInt64(chunkBytes), size - chunkIndex * UInt64(chunkBytes)))
+    }
+    public func chunkCount(fileIndex: Int) -> UInt64 {
+        guard entries.indices.contains(fileIndex), entries[fileIndex].kind == .file else { return 0 }
+        let size = entries[fileIndex].byteCount
+        return size == 0 ? 1 : (size - 1) / UInt64(chunkBytes) + 1
     }
 }
 private struct ManifestDTO: Codable {

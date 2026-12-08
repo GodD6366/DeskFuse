@@ -40,6 +40,19 @@ struct TransferSourceTests {
         dto["entries"] = []
         #expect(throws: TransferError.tooLarge) { try TransferManifest.decode(JSONSerialization.data(withJSONObject: dto)) }
         #expect(throws: TransferError.tooLarge) { try TransferManifest.decode(Data(repeating: 0, count: TransferManifest.maximumEncodedBytes + 1)) }
+        // v2 大分块：分块大小进哈希，v1 解码器（Windows/旧版）因 version 不认而拒收。
+        let large = try TransferManifest(transferID: id, entries: first.entries, chunkBytes: TransferManifest.largeChunkBytes)
+        #expect(large.sha256 != first.sha256)
+        #expect(try TransferManifest.decode(large.encoded()) == large)
+        var largeDTO = try #require(JSONSerialization.jsonObject(with: large.encoded()) as? [String: Any])
+        #expect(largeDTO["version"] as? Int == 2)
+        largeDTO["chunkBytes"] = TransferManifest.chunkBytes
+        #expect(throws: TransferError.invalidManifest) { try TransferManifest.decode(JSONSerialization.data(withJSONObject: largeDTO)) }
+        #expect(throws: TransferError.invalidManifest) { try TransferManifest(entries: first.entries, chunkBytes: 64 * 1024) }
+        let big = try transferFile("big.bin", Data(count: TransferManifest.largeChunkBytes + 1))
+        let bigManifest = try TransferManifest(entries: [big], chunkBytes: TransferManifest.largeChunkBytes)
+        #expect(bigManifest.chunkCount(fileIndex: 0) == 2)
+        #expect(try bigManifest.chunkLength(fileIndex: 0, chunkIndex: 1) == 1)
     }
     @Test func traversalAliasesDeviceNamesAndTreeConflictsAreRejected() throws {
         for path in ["", "/absolute", "../escape", "a/../escape", "a/./b", "a//b", "a/", "a\\b", "C:/file", "file:stream", "a\n.txt", "a\0b", "trailing.", "trailing ", "NUL", "con.txt", "COM1.log", "Lpt9", "COM¹", "aux .txt", "a?b", "a*b", "a|b", "a<b", "a>b", "a\"b", "e\u{301}", String(repeating: "a", count: 256), Array(repeating: "a", count: 65).joined(separator: "/")] {

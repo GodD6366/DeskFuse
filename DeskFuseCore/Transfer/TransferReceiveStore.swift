@@ -68,7 +68,7 @@ public actor TransferReceiveStore {
         // missing payload and receipt records before admitting another job.
         let pending = jobs.values.reduce(UInt64(0)) { $0 + $1.remainingDiskBytes }
         let chunks = manifest.entries.filter { $0.kind == .file }.reduce(UInt64(0)) {
-            $0 + ($1.byteCount == 0 ? 1 : ($1.byteCount - 1) / UInt64(TransferManifest.chunkBytes) + 1)
+            $0 + ($1.byteCount == 0 ? 1 : ($1.byteCount - 1) / UInt64(manifest.chunkBytes) + 1)
         }
         try root.requireAvailable(pending + manifest.totalBytes + chunks * 44 + UInt64(manifest.entries.count) * 8192 + UInt64(TransferManifest.maximumEncodedBytes))
         let staging = ".\(manifest.transferID).admitting", directory = try root.child(staging, create: true)
@@ -140,7 +140,7 @@ public actor TransferReceiveStore {
                 job.bytesSinceSpaceCheck = 0
             }
             let handle = try job.writerHandle(for: fileIndex)
-            let targetOffset = chunkIndex * UInt64(TransferManifest.chunkBytes)
+            let targetOffset = chunkIndex * UInt64(job.manifest.chunkBytes)
             guard targetOffset + UInt64(bytes.count) <= job.manifest.entries[fileIndex].byteCount else {
                 throw TransferError.integrityFailure
             }
@@ -547,7 +547,7 @@ public actor TransferReceiveStore {
         let count = try manifest.chunkLength(fileIndex: fileIndex, chunkIndex: chunkIndex)
         let handle = try directory.openFile("\(fileIndex).part"); defer { try? handle.close() }
         let before = try TransferFileSignature(handle.fileDescriptor)
-        let offset = chunkIndex * UInt64(TransferManifest.chunkBytes)
+        let offset = chunkIndex * UInt64(manifest.chunkBytes)
         guard before.size <= manifest.entries[fileIndex].byteCount, UInt64(before.size) >= offset + UInt64(count) else { throw TransferError.integrityFailure }
         try handle.seek(toOffset: offset)
         let bytes = try handle.read(upToCount: count) ?? Data()
@@ -608,7 +608,7 @@ private final class ReceiveJob {
         self.manifest = manifest; self.source = source; self.directory = directory; self.log = log
         var files: [Int: ReceiveFileProgress] = [:]
         for (index, entry) in manifest.entries.enumerated() where entry.kind == .file {
-            let chunks = entry.byteCount == 0 ? 1 : Int((entry.byteCount - 1) / UInt64(TransferManifest.chunkBytes) + 1)
+            let chunks = entry.byteCount == 0 ? 1 : Int((entry.byteCount - 1) / UInt64(manifest.chunkBytes) + 1)
             files[index] = ReceiveFileProgress(count: chunks)
         }
         progress = files

@@ -58,6 +58,8 @@ public enum TransferBulkMessage: Equatable, Sendable {
     case cancel(requestID: UUID)
     case unavailable(requestID: UUID)
     public static func matches(_ data: Data) -> Bool { data.prefix(8) == Data("DF2FILE1".utf8) }
+    /// 一条 chunk 消息的上限（33 字节头 + 最大分块）；真实长度再由清单的 chunkLength 精确校验。
+    public static let maximumEncodedBytes = 33 + TransferManifest.maximumChunkBytes
     public func encoded() throws -> Data {
         var data = Data("DF2FILE1".utf8)
         switch self {
@@ -67,7 +69,7 @@ public enum TransferBulkMessage: Equatable, Sendable {
             data.append(1); data.append(id.transferBytes); data.append(hash); data.append(request.transferBytes)
             data.append(file.littleEndianData); data.append(chunk.transferBytes)
         case let .chunk(request, chunk, bytes):
-            guard bytes.count <= TransferManifest.chunkBytes, chunk <= TransferManifest.maximumTotalBytes / UInt64(TransferManifest.chunkBytes) else { throw TransferError.invalidChunk }
+            guard bytes.count <= TransferManifest.maximumChunkBytes, chunk <= TransferManifest.maximumTotalBytes / UInt64(TransferManifest.chunkBytes) else { throw TransferError.invalidChunk }
             data.append(2); data.append(request.transferBytes); data.append(chunk.transferBytes); data.append(bytes)
         case let .done(request): data.append(3); data.append(request.transferBytes)
         case let .cancel(request): data.append(4); data.append(request.transferBytes)
@@ -77,7 +79,7 @@ public enum TransferBulkMessage: Equatable, Sendable {
     }
     public static func decode(_ input: Data) throws -> Self {
         let data = Data(input)
-        guard matches(data), (25...BulkMessage.maximumPayloadBytes).contains(data.count) else { throw TransferError.invalidChunk }
+        guard matches(data), (25...maximumEncodedBytes).contains(data.count) else { throw TransferError.invalidChunk }
         let message: Self
         switch data[8] {
         case 1:
@@ -85,7 +87,7 @@ public enum TransferBulkMessage: Equatable, Sendable {
             let file = (0..<4).reduce(UInt32(0)) { $0 | UInt32(data[73 + $1]) << ($1 * 8) }
             message = .pull(transferID: data.transferUUID(9), manifestHash: Data(data[25..<57]), requestID: data.transferUUID(57), fileIndex: file, chunkIndex: data.transferUInt64(77))
         case 2:
-            guard (33...(33 + TransferManifest.chunkBytes)).contains(data.count) else { throw TransferError.invalidChunk }
+            guard (33...maximumEncodedBytes).contains(data.count) else { throw TransferError.invalidChunk }
             message = .chunk(requestID: data.transferUUID(9), chunkIndex: data.transferUInt64(25), bytes: Data(data.dropFirst(33)))
         case 3, 4, 5:
             guard data.count == 25 else { throw TransferError.invalidChunk }

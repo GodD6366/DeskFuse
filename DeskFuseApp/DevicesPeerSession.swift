@@ -227,6 +227,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var clipboardSyncActive: Bool { clipboardAvailable && !clipboardSyncPaused && receiveClipboard && automaticClipboardSync }
     private var clipboardFileSyncActive: Bool { clipboardSyncActive && main?.clipboardFilesAvailable == true && receiveFiles }
     var canShareClipboardFiles: Bool { clipboardFileSyncActive && transfer?.peerAllowsClipboardFiles == true }
+    var transferManifestChunkBytes: Int { transfer?.manifestChunkBytes ?? TransferManifest.chunkBytes }
     var canChangeClipboardSync: Bool { runtime?.preferencesLoaded == true && runtime?.preferences.isFeatureEnabled(.clipboard) == true }
     var clipboardSyncStatus: String {
         if clipboardSyncActive { return "同步中" }

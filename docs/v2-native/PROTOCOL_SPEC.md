@@ -155,7 +155,7 @@ TrackpadEvent（语义 tag 6，需双方协商 `inputTrackpad` 能力，未协�
 
 - BlobPull：客户端发送 blob_id/representation 和请求结束；服务端响应状态／长度／哈希、字节、FIN。
 - FileChunkPush：发送 job_id、manifest_hash、file_index、chunk_index、offset、length、可选 CRC32C、字节及 FIN；接收端校验并落盘后 Ack。CRC 使用显式 presence，不能用 0 同时表示合法 CRC 和缺失。
-- 文件清单不可变，固定每文件分块大小；续传绑定 manifest_hash 并确认源文件未变。最终 SHA-256 验证后原子落盘。AEAD 不替代持久化完整性校验。
+- 文件清单不可变，固定每文件分块大小：清单 v1 为 16 KiB（所有版本与 Windows 支持）；双方协商 `largeTransferChunks`（`1 << 26`）后新清单用 v2 = 256 KiB，大于传输帧的分块消息在数据流上按帧切片续写。分块大小计入 manifest_hash；续传绑定 manifest_hash 并确认源文件未变。最终 SHA-256 验证后原子落盘。AEAD 不替代持久化完整性校验。
 - 校验目录路径穿越、符号链接、跨平台文件名冲突、配额和块边界；失败保留可诊断任务状态，不报告完成。取消中断流和临时写入，临时文件按任务策略清理。
 
 ## 6. TCP 降级逻辑流

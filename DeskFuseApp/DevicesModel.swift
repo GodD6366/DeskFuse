@@ -434,7 +434,9 @@ final class DevicesModel: ObservableObject {
                         let recipients = candidate.recipients.filter { $0.session.canShareClipboardFiles }
                         guard !recipients.isEmpty, let transfers = runtime.transfers else { continue }
                         do {
-                            let manifest = try await transfers.clipboardSource.prepareClipboard(urls)
+                            // 一份清单发给所有对端：全员支持大分块才用，否则退回 16 KiB 兼容旧版与 Windows。
+                            let chunkBytes = recipients.map(\.session.transferManifestChunkBytes).min() ?? TransferManifest.chunkBytes
+                            let manifest = try await transfers.clipboardSource.prepareClipboard(urls, chunkBytes: chunkBytes)
                             for recipient in recipients {
                                 guard !self.stopping, !Task.isCancelled, runtime.board.changeCount == generation else { break }
                                 await recipient.session.shareClipboardFiles(manifest, generation: generation, epoch: recipient.epoch)

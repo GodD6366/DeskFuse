@@ -93,6 +93,9 @@ public final class NativeControlPeer {
     public var dataStreamsAvailable: Bool {
         isActive && socket.supportsDataStreams && session?.negotiated.contains([.transfer, .dataStreams]) == true
     }
+    public var largeTransferChunksAvailable: Bool {
+        dataStreamsAvailable && session?.negotiated.contains(.largeTransferChunks) == true
+    }
     /// QUIC/TCP stream creation is pinned to the connection initiator. The
     /// file layer uses this to choose which role opens a per-file stream.
     public var isMainInitiator: Bool { initiator }

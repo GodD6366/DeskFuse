@@ -52,6 +52,8 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let clipboardCollections = Self(rawValue: 16_777_216)
     /// Semantic trackpad gestures and scroll phases; the receiver performs them natively.
     public static let inputTrackpad = Self(rawValue: 33_554_432)
+    /// File bodies may use 256 KiB manifest chunks (manifest v2) on main data streams.
+    public static let largeTransferChunks = Self(rawValue: 67_108_864)
 }
 
 public struct ControlBinding: Equatable, Sendable {
