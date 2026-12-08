@@ -36,6 +36,8 @@ final class RemoteAppWindowModel: ObservableObject {
     }
     @Published var menuOpen = false
     @Published var titlebarTint: RemoteTitlebarTint?
+    /// 跟随远端窗口真实圆角裁切，避免两层圆角之间露出黑边。
+    @Published var windowCornerRadius: CGFloat = DFRadius.card
     @Published var seamlessNativeChrome: Bool {
         didSet {
             UserDefaults.standard.set(seamlessNativeChrome, forKey: Self.chromeModeDefaultsKey)
@@ -271,7 +273,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             window.isOpaque = false
             window.backgroundColor = .clear
             window.appearance = nil
-            canvasView.cornerRadius = DFRadius.card
+            canvasView.cornerRadius = model.windowCornerRadius
         } else {
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.titleVisibility = .visible
@@ -444,6 +446,13 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         model.applicationState = meta.applicationState
         if let wid = meta.windowID { model.activeWindowID = wid }
         if let windows = meta.availableWindows { model.availableWindows = windows }
+        if let radius = meta.windowCornerRadius {
+            let clamped = CGFloat(min(40, max(0, radius)))
+            if model.windowCornerRadius != clamped {
+                model.windowCornerRadius = clamped
+                if model.seamlessNativeChrome { canvasView.cornerRadius = clamped }
+            }
+        }
         if let tint = meta.titlebarTint {
             model.titlebarTint = tint
             if let window { applyTitlebarTint(to: window) }
@@ -671,13 +680,13 @@ private struct RemoteAppWindowOverlayView: View {
             }
         }
         .background {
-            RoundedRectangle(cornerRadius: model.seamlessNativeChrome ? DFRadius.card : 0, style: .continuous)
+            RoundedRectangle(cornerRadius: model.seamlessNativeChrome ? model.windowCornerRadius : 0, style: .continuous)
                 .fill(model.isStreaming ? Color.black.opacity(0.92) : Color(nsColor: .windowBackgroundColor))
         }
-        .clipShape(RoundedRectangle(cornerRadius: model.seamlessNativeChrome ? DFRadius.card : 0, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: model.seamlessNativeChrome ? model.windowCornerRadius : 0, style: .continuous))
         .overlay {
             if model.seamlessNativeChrome {
-                RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
+                RoundedRectangle(cornerRadius: model.windowCornerRadius, style: .continuous)
                     .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.18 : 0.14), lineWidth: 0.75)
                     .allowsHitTesting(false)
             }

@@ -6,6 +6,24 @@ import Foundation
 import Testing
 
 struct RemoteVideoCodecTests {
+    @Test func cornerRadiusIsMeasuredFromTheTransparentWindowCorner() {
+        // 合成一张左上角为 r=52px 圆角的 BGRA 窗口画面（2x 屏即 26pt），外侧透明。
+        let width = 200, height = 120, stride = width * 4, radius = 52.0
+        var bytes = [UInt8](repeating: 255, count: stride * height)
+        for y in 0..<Int(radius) { for x in 0..<Int(radius) {
+            let dx = radius - Double(x) - 0.5, dy = radius - Double(y) - 0.5
+            if (dx * dx + dy * dy).squareRoot() > radius { bytes[y * stride + x * 4 + 3] = 0 }
+        } }
+        let measured = bytes.withUnsafeBufferPointer {
+            RemoteTitlebarSampler.cornerRadiusPixels(bytes: $0.baseAddress!, width: width, height: height, stride: stride)
+        }
+        #expect(abs((measured ?? 0) - radius) <= 4)
+        let square = [UInt8](repeating: 255, count: stride * height)
+        #expect(square.withUnsafeBufferPointer {
+            RemoteTitlebarSampler.cornerRadiusPixels(bytes: $0.baseAddress!, width: width, height: height, stride: stride)
+        } == 0)
+    }
+
     @Test func encoderProducesKeyframeThatSampleBufferBuilderAccepts() async throws {
         var pixelBuffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(

@@ -248,6 +248,8 @@ public struct RemoteSurfaceMetadata: Codable, Equatable, Sendable {
     public let pixelHeight: Int
     public let scaleFactor: Double
     public let titlebarTint: RemoteTitlebarTint?
+    /// 被控端从采集画面量出的应用窗口圆角（逻辑点）；旧版本不发送时为 nil。
+    public let windowCornerRadius: Double?
     public let availableWindows: [RemoteAppWindowInfo]?
     public let availableDisplays: [RemoteDisplayInfo]?
     public let inputPermitted: Bool
@@ -270,6 +272,7 @@ public struct RemoteSurfaceMetadata: Codable, Equatable, Sendable {
         pixelHeight: Int,
         scaleFactor: Double,
         titlebarTint: RemoteTitlebarTint? = nil,
+        windowCornerRadius: Double? = nil,
         availableWindows: [RemoteAppWindowInfo]? = nil,
         availableDisplays: [RemoteDisplayInfo]? = nil,
         inputPermitted: Bool = true,
@@ -291,6 +294,7 @@ public struct RemoteSurfaceMetadata: Codable, Equatable, Sendable {
         self.pixelHeight = pixelHeight
         self.scaleFactor = scaleFactor
         self.titlebarTint = titlebarTint
+        self.windowCornerRadius = windowCornerRadius
         self.availableWindows = availableWindows
         self.availableDisplays = availableDisplays
         self.inputPermitted = inputPermitted

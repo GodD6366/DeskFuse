@@ -526,6 +526,29 @@ public final class RemoteSampleBufferBuilder {
 /// Samples the dominant background color of a captured macOS application's titlebar
 /// so optional standard-titlebar mode blends natively with the remote app's theme.
 public enum RemoteTitlebarSampler {
+    /// 沿左上角对角线找到第一个不透明像素，按圆角几何 d = r(1 - 1/√2) 反推半径（像素）；直角窗口返回 0。
+    public static func cornerRadiusPixels(buffer: CVPixelBuffer) -> Double? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        return cornerRadiusPixels(
+            bytes: base.assumingMemoryBound(to: UInt8.self),
+            width: CVPixelBufferGetWidth(buffer),
+            height: CVPixelBufferGetHeight(buffer),
+            stride: CVPixelBufferGetBytesPerRow(buffer)
+        )
+    }
+
+    public static func cornerRadiusPixels(bytes: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int) -> Double? {
+        let limit = min(width, height, 120)
+        guard limit >= 16 else { return nil }
+        for i in 0..<limit where bytes[i * stride + i * 4 + 3] >= 128 {
+            return i == 0 ? 0 : Double(i) / (1 - 1 / 2.0.squareRoot())
+        }
+        return nil
+    }
+
     public static func sample(buffer: CVPixelBuffer) -> RemoteTitlebarTint? {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
