@@ -961,7 +961,7 @@ private struct ScreenCanvasSurface: View {
                 }
                 let id = CGDirectDisplayID(number.uint32Value)
                 let bounds = CGDisplayBounds(id)
-                guard bounds.width > 0, bounds.height > 0 else { return nil }
+                guard bounds.width > 0, bounds.height > 0, !RemoteVirtualDisplayManager.isDeskFuseVirtualDisplay(id) else { return nil }
                 return (String(id), screen.localizedName, bounds)
             }
             locals = live.isEmpty
