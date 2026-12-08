@@ -62,3 +62,29 @@ jobs:
         # Loopback TCP/QUIC suites own real sockets and deadlines; parallel test
         # runners oversubscribe the Mac and turn timing assertions into flakes.
         run: swift test --no-parallel
+
+  # WinUI 3 界面是 C#，macOS runner 只交叉编译 C++ 核心，所以只有到发版时才会发现
+  # 界面代码编不过。这里用托管 Windows runner 在每次推送和 PR 上做一次与打包一致的
+  # dotnet publish，让编译错误在合并前就暴露。
+  windows-ui:
+    name: Windows UI build
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.user.login != 'dependabot[bot]')
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the WinUI 3 client
+        shell: pwsh
+        run: |
+          dotnet publish native/windows/ui/DeskFuse.Windows.csproj -c Release -r win-x64 `
+            --self-contained true -p:WindowsAppSDKSelfContained=true -p:Version=0.0.0 `
+            -o build/windows-ui-check
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path build/windows-ui-check/DeskFuseWin.exe)) {
+            throw 'DeskFuseWin.exe was not produced'
+          }

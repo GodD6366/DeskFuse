@@ -56,7 +56,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private ClipboardQuickPreviewWindow? _previewWindow;
     private readonly DockHoverPreviewStateMachine _hoverMachine = new();
-    private readonly DispatcherQueueTimer _hoverTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _hoverTimer;
     private ClipboardHoverPreviewWindow? _hoverPreviewWindow;
     private Filter _activeFilter = AllFilter;
     private string _query = "";
