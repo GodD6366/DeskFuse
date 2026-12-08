@@ -457,8 +457,14 @@ public final class TransferConnection {
     private func perform(_ work: Work) async throws {
         switch work {
         case let .share(urls):
+            if outgoing.count - outgoingClipboard.count >= 8 { _ = try await releaseDeliveredSources() }
             guard outgoing.count - outgoingClipboard.count < 8 else { throw TransferError.announcementLimit }
-            let manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes)
+            let manifest: TransferManifest
+            do { manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes) }
+            catch TransferError.tooLarge {
+                guard try await releaseDeliveredSources() else { throw TransferError.tooLarge }
+                manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes)
+            }
             try live(); onOutgoing(try await library.source.list())
             try await sendOffer(manifest)
         case let .announce(id):
@@ -626,6 +632,12 @@ public final class TransferConnection {
                 items[index].failure = progress.phase == .verified ? nil : "发送方已撤回，请让对方重发后继续下载。"
             } else { items.remove(at: index) }
         }
+    }
+    /// 对方已确认收完的发送快照仍占配额与任务名额；新发送放不下时释放它们（只限本连接、非剪贴板）。
+    private func releaseDeliveredSources() async throws -> Bool {
+        let delivered = outgoing.keys.filter { outgoingStatus[$0] == .receipt(.complete) && !outgoingClipboard.contains($0) }
+        for id in delivered { try await perform(.removeSource(id)) }
+        return !delivered.isEmpty
     }
     private func recordDownloadFailure(_ id: UUID, error: any Error) async throws {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
