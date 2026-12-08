@@ -207,7 +207,12 @@ public final class TransferConnection {
         if receiving?.transfer == id { epoch += 1 }
         try enqueue(.cancel(id), cost: 1)
     }
-    public func bulkClosed() throws { epoch += 1; try enqueue(.bulkClosed, cost: 1) }
+    /// 文件正文走 main 数据流时，Bulk 只承载零星的 done/pull/cancel，传输中会因空闲 30s 被关闭；
+    /// 这不是传输中断，不能作废接收代次或撤掉发送端读流，只让下一条 Bulk 消息重新建连。
+    public func bulkClosed() throws {
+        if !main.dataStreamsAvailable { epoch += 1 }
+        try enqueue(.bulkClosed, cost: 1)
+    }
     public func receive(_ message: TransferControlMessage) throws {
         if case let .clipboardAvailability(allowed) = message { peerAllowsClipboardFiles = allowed }
         let generation: Int? = if case .clipboardOffer = message { clipboardGeneration() } else { nil }
@@ -484,9 +489,13 @@ public final class TransferConnection {
             for index in items.indices { items[index].awaitingAutomaticDownload = false }
             try await cancelReceiving(reason: "本机已关闭文件接收")
         case .bulkClosed:
-            for pending in bulkQueue { pending.completion?.resume(throwing: TransferError.closed) }
-            bulkQueue.removeAll(); bulkBytes = 0
-            await pauseDownloads(reason: Self.bulkInterrupted)
+            // 数据流的文件块与 Bulk 消息共用这条正文队列；只丢弃 Bulk 自己的消息，数据流照常处理。
+            let (lost, kept) = bulkQueue.reduce(into: ([Pending](), [Pending]())) { split, pending in
+                if case .bulk = pending.work { split.0.append(pending) } else { split.1.append(pending) }
+            }
+            for pending in lost { pending.completion?.resume(throwing: TransferError.closed) }
+            bulkQueue = kept; bulkBytes = kept.reduce(0) { $0 + $1.cost }
+            if !main.dataStreamsAvailable { await pauseDownloads(reason: Self.bulkInterrupted) }
         case .tick:
             if !restored {
                 let saved = try await library.receiver.list()
@@ -998,7 +1007,10 @@ public final class TransferConnection {
     private func control(_ message: TransferControlMessage) async throws {
         try live(); try await main.sendTransfer(message) { !self.isStopped }; try live()
     }
-    private func send(_ message: TransferBulkMessage) async throws { try live(); try await bulk.sendTransfer(message); try live() }
+    private func send(_ message: TransferBulkMessage) async throws {
+        try live(); try await bulk.ensureActive(); try live()
+        try await bulk.sendTransfer(message); try live()
+    }
     private func live() throws { guard !isStopped, main.isActive else { throw TransferError.closed } }
     private func receiveLive(_ generation: UInt64) throws { try live(); guard receiveAllowed, generation == epoch else { throw TransferError.paused } }
     private func publish() { guard !isStopped else { return }; onUpdate(items) }

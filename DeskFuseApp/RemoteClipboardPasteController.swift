@@ -289,13 +289,15 @@ final class RemoteClipboardPasteController: ObservableObject {
     }
 
     private func progressStatus(received: Int, total: Int) -> String {
-        guard total > 0 else { return "正在获取…" }
+        // 新复制的内容已占用剪贴板时，传完不会粘贴，这一点必须写明。
+        let ending = ownsClipboard ? "" : " · 完成后存入剪贴板历史"
+        guard total > 0 else { return "正在获取…" + ending }
         if received >= total {
             return ownsClipboard ? "正在校验并写入剪贴板…" : "正在校验…"
         }
         let receivedText = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
         let totalText = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
-        return "\(receivedText) / \(totalText)"
+        return "\(receivedText) / \(totalText)" + ending
     }
 
     private func startTap() {
@@ -435,7 +437,7 @@ private struct RemoteClipboardPasteHUD: View {
     @Environment(\.colorScheme) private var scheme
 
     private var subtitle: String {
-        [model.sourceName, model.status]
+        [model.status, model.sourceName]
             .compactMap { $0?.isEmpty == false ? $0 : nil }
             .joined(separator: " · ")
     }

@@ -88,8 +88,8 @@ public enum NativeWorkflowPasteController {
            running.bundleIdentifier != expected {
             return .targetTerminated
         }
-        guard let expected = target.launchDate, let actual = running.launchDate,
-              expected == actual else {
+        // Finder、Dock 等由系统拉起的进程 launchDate 为 nil：两边都为 nil 也算同一进程（pid 与 bundle 已匹配）。
+        guard target.launchDate == running.launchDate else {
             return .targetTerminated
         }
         guard let frontmost = NSWorkspace.shared.frontmostApplication,
