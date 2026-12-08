@@ -41,6 +41,16 @@ final class RemoteDesktopWindowModel: ObservableObject {
             onDynamicResolutionChanged?(dynamicResolutionEnabled)
         }
     }
+    /// 关闭动态分辨率时固定使用的逻辑分辨率；nil 表示远端原始分辨率。
+    @Published var fixedResolution: RemoteResolutionPreset? {
+        didSet {
+            guard !isVirtualDisplay else { return }
+            UserDefaults.standard.set(fixedResolution?.rawValue, forKey: Self.fixedResolutionDefaultsKey)
+        }
+    }
+    @Published var resolutionHiDPI: Bool {
+        didSet { UserDefaults.standard.set(resolutionHiDPI, forKey: Self.resolutionHiDPIDefaultsKey) }
+    }
     @Published var quality: RemoteQualityPreset = .ultra
     @Published var stats = RemoteStreamStats()
     @Published var rttMilliseconds: UInt64?
@@ -57,6 +67,13 @@ final class RemoteDesktopWindowModel: ObservableObject {
     var onDynamicResolutionChanged: ((Bool) -> Void)?
     var onToolbarHoverChanged: ((Bool) -> Void)?
     private static let dynamicResolutionDefaultsKey = "df.native.remoteDesktop.dynamicResolution"
+    private static let fixedResolutionDefaultsKey = "df.native.remoteDesktop.fixedResolution"
+    private static let resolutionHiDPIDefaultsKey = "df.native.remoteDesktop.resolutionHiDPI"
+
+    var resolutionLabel: String {
+        if dynamicResolutionEnabled { return "自动" }
+        return fixedResolution?.title ?? "原始"
+    }
 
     init(peerName: String, display: RemoteDisplayInfo, allDisplays: [RemoteDisplayInfo], isVirtual: Bool = false) {
         self.peerName = peerName
@@ -64,6 +81,11 @@ final class RemoteDesktopWindowModel: ObservableObject {
         self.activeDisplayID = display.displayID
         self.isVirtualDisplay = isVirtual || display.isVirtual
         self.availableDisplays = allDisplays.isEmpty ? [display] : allDisplays
+        let defaults = UserDefaults.standard
+        self.fixedResolution = (isVirtual || display.isVirtual) ? nil
+            : defaults.string(forKey: Self.fixedResolutionDefaultsKey).flatMap(RemoteResolutionPreset.init(rawValue:))
+        self.resolutionHiDPI = defaults.object(forKey: Self.resolutionHiDPIDefaultsKey) == nil
+            ? true : defaults.bool(forKey: Self.resolutionHiDPIDefaultsKey)
         if isVirtual || display.isVirtual {
             self.dynamicResolutionEnabled = true
         } else if UserDefaults.standard.object(forKey: Self.dynamicResolutionDefaultsKey) != nil {
@@ -256,6 +278,12 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 self.model.quality = preset
                 self.computerSession?.updateQuality(sessionID: self.sessionID, quality: preset)
             },
+            onSelectResolution: { [weak self] preset, dynamic in
+                self?.selectResolution(preset, dynamic: dynamic)
+            },
+            onToggleHiDPI: { [weak self] enabled in
+                self?.setResolutionHiDPI(enabled)
+            },
             onRefreshKeyFrame: { [weak self] in
                 guard let self else { return }
                 self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
@@ -409,6 +437,8 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 }
                 if firstSurface, !self.isVirtualSession, self.model.dynamicResolutionEnabled {
                     self.scheduleDebouncedDynamicResolution(delayMilliseconds: 120)
+                } else if firstSurface, self.model.fixedResolution != nil {
+                    self.applyFixedResolution()
                 }
             },
             onVideoFrame: { [weak self] frame in
@@ -513,15 +543,41 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         if enabled {
             pendingAspectSnap = true
             scheduleDebouncedDynamicResolution(delayMilliseconds: 60)
-        } else if !isVirtualSession {
+        } else {
+            applyFixedResolution()
+        }
+    }
+
+    /// 手动档位：固定逻辑分辨率；未选档位时恢复远端原始分辨率（虚拟桌面没有原始分辨率，保持当前）。
+    private func applyFixedResolution() {
+        guard !closed, !model.dynamicResolutionEnabled else { return }
+        if let preset = model.fixedResolution {
             pendingAspectSnap = true
             computerSession?.resizeVirtualDisplay(
                 sessionID: sessionID,
-                width: 0,
-                height: 0,
-                scaleFactor: 0
+                width: preset.width,
+                height: preset.height,
+                scaleFactor: model.resolutionHiDPI ? 2 : 1
             )
+        } else if !isVirtualSession {
+            pendingAspectSnap = true
+            computerSession?.resizeVirtualDisplay(sessionID: sessionID, width: 0, height: 0, scaleFactor: 0)
         }
+    }
+
+    func selectResolution(_ preset: RemoteResolutionPreset?, dynamic: Bool) {
+        model.fixedResolution = preset
+        if model.dynamicResolutionEnabled != dynamic {
+            model.dynamicResolutionEnabled = dynamic
+        } else if !dynamic {
+            applyFixedResolution()
+        }
+    }
+
+    func setResolutionHiDPI(_ enabled: Bool) {
+        guard model.resolutionHiDPI != enabled else { return }
+        model.resolutionHiDPI = enabled
+        if model.fixedResolution != nil { applyFixedResolution() }
     }
 
     private func scheduleDebouncedDynamicResolution(delayMilliseconds: Int = 240) {
@@ -629,6 +685,8 @@ private struct RemoteDesktopOverlayView: View {
     let canvas: RemoteVideoCanvasView
     let onSwitchDisplay: (UInt32) -> Void
     let onSelectQuality: (RemoteQualityPreset) -> Void
+    let onSelectResolution: (RemoteResolutionPreset?, Bool) -> Void
+    let onToggleHiDPI: (Bool) -> Void
     let onRefreshKeyFrame: () -> Void
     let onSendShortcut: (RemoteSystemShortcut) -> Void
     let onToggleFullScreen: () -> Void
@@ -809,18 +867,32 @@ private struct RemoteDesktopOverlayView: View {
             }
             .buttonStyle(.plain)
 
-            // Dynamic resolution toggle (matches macOS Screen Sharing dynamic resolution)
-            Button {
-                model.dynamicResolutionEnabled.toggle()
+            Menu {
+                resolutionItem("自动（跟随窗口）", selected: model.dynamicResolutionEnabled) {
+                    onSelectResolution(nil, true)
+                }
+                if !model.isVirtualDisplay {
+                    resolutionItem("原始分辨率", selected: !model.dynamicResolutionEnabled && model.fixedResolution == nil) {
+                        onSelectResolution(nil, false)
+                    }
+                }
+                Divider()
+                ForEach(RemoteResolutionPreset.allCases) { preset in
+                    resolutionItem(preset.title, selected: !model.dynamicResolutionEnabled && model.fixedResolution == preset) {
+                        onSelectResolution(preset, false)
+                    }
+                }
+                Divider()
+                resolutionItem("高清（HiDPI）", selected: model.resolutionHiDPI) {
+                    onToggleHiDPI(!model.resolutionHiDPI)
+                }
             } label: {
-                toolbarChipLabel(
-                    icon: "rectangle.and.arrow.up.right.and.arrow.down.left",
-                    text: "动态分辨率",
-                    accentHighlighted: model.dynamicResolutionEnabled
-                )
+                toolbarChipLabel(icon: "rectangle.and.arrow.up.right.and.arrow.down.left", text: model.resolutionLabel)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(model.dynamicResolutionEnabled ? "关闭动态分辨率" : "开启按当前窗口与屏幕动态匹配分辨率")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("分辨率：\(model.resolutionLabel)")
 
             // Quality & codec menu
             Menu {
@@ -970,6 +1042,13 @@ private struct RemoteDesktopOverlayView: View {
             .frame(width: 1, height: 14)
     }
 
+    @ViewBuilder
+    private func resolutionItem(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
+        }
+    }
+
     private func toolbarChipLabel(
         icon: String,
         text: String,
@@ -994,4 +1073,16 @@ private struct RemoteDesktopOverlayView: View {
         )
         .contentShape(Capsule())
     }
+}
+
+/// 远程桌面手动分辨率档位（逻辑点），远端选最接近的显示模式。
+enum RemoteResolutionPreset: String, CaseIterable, Identifiable {
+    case w1280x800 = "1280x800", w1440x900 = "1440x900", w1680x1050 = "1680x1050"
+    case w1920x1080 = "1920x1080", w2560x1440 = "2560x1440"
+
+    var id: String { rawValue }
+    private var parts: [Int] { rawValue.split(separator: "x").compactMap { Int($0) } }
+    var width: Int { parts[0] }
+    var height: Int { parts[1] }
+    var title: String { "\(width) × \(height)" }
 }
