@@ -125,7 +125,6 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 checked: Bool = false,
                 key: String = "",
                 modifiers: NSEvent.ModifierFlags = .command,
-                image: String? = nil,
                 action: @escaping () -> Void
             ) {
                 let target = MenuAction(action)
@@ -135,9 +134,6 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 item.isEnabled = enabled
                 item.state = checked ? .on : .off
                 if !key.isEmpty { item.keyEquivalentModifierMask = modifiers }
-                if let image {
-                    item.image = NSImage(systemSymbolName: image, accessibilityDescription: title)
-                }
                 targetMenu.addItem(item)
             }
 
@@ -160,7 +156,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
             }
 
             if let targetName = value.pasteTargetName {
-                add("粘贴至“\(targetName)”", to: menu, image: "arrow.uturn.forward") {
+                add("粘贴至“\(targetName)”", to: menu) {
                     value.onPaste()
                 }
                 if !hasImage && !hasFiles {
@@ -175,7 +171,6 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
             add(
                 entry.favorite ? "取消收藏" : "收藏",
                 to: menu,
-                image: entry.favorite ? "star.slash" : "star",
                 action: value.onToggleFavorite
             )
             if hasImage, let preview = entry.recognizedPreview, !preview.isEmpty,
@@ -212,10 +207,10 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                     }
                 }
                 if !value.lists.isEmpty { child.addItem(.separator()) }
-                add("新建列表…", to: child, image: "plus", action: value.onCreateList)
+                add("新建列表…", to: child, action: value.onCreateList)
             }
             menu.addItem(.separator())
-            add(entry.isCollectionProtected ? "删除…" : "删除", to: menu, image: "delete.left", action: value.onDelete)
+            add(entry.isCollectionProtected ? "删除…" : "删除", to: menu, action: value.onDelete)
             menu.addItem(.separator())
 
             if value.showsPreview {
@@ -2455,7 +2450,7 @@ final class HistoryDockHoverPreviewController: NSObject {
             model.metaLabel = sourceURLs.count == 1 ? "1 个文件" : "\(sourceURLs.count) 个文件"
             let rowsHeight = Double(min(items.count, 5)) * 42.0
             let titleExtra = customTitle != nil ? 34.0 : 0.0
-            let nextSize = (width: min(500.0, anchor.availableWidth), height: min(360.0, max(168.0, rowsHeight + 68.0 + titleExtra)))
+            let nextSize = (width: min(600.0, anchor.availableWidth), height: min(440.0, max(200.0, rowsHeight + 68.0 + titleExtra)))
             refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
             return
         }
@@ -2715,7 +2710,7 @@ final class HistoryDockHoverPreviewController: NSObject {
     }
 
     private static func preferredCodeSize(availableWidth: Double, availableHeight: Double) -> (width: Double, height: Double) {
-        (min(640, max(360, availableWidth * 0.72)), min(460, max(220, availableHeight)))
+        (min(820, max(420, availableWidth * 0.8)), min(600, max(260, availableHeight)))
     }
 
     private static func preferredLinkSize(
@@ -2724,10 +2719,10 @@ final class HistoryDockHoverPreviewController: NSObject {
         availableWidth: Double,
         availableHeight: Double
     ) -> (width: Double, height: Double) {
-        let baseWidth = min(560.0, max(360.0, Double(urlString.count) * 7.5 + 72.0))
+        let baseWidth = min(680.0, max(420.0, Double(urlString.count) * 7.5 + 72.0))
         let width = min(baseWidth, max(280.0, availableWidth))
         let lines = max(1, Int(ceil(Double(urlString.count) / max(32.0, (width - 48.0) / 7.5))))
-        let height = min(280.0, min(availableHeight, max(152.0, Double(lines) * 20.0 + (hasTitle ? 116.0 : 86.0))))
+        let height = min(340.0, min(availableHeight, max(180.0, Double(lines) * 20.0 + (hasTitle ? 116.0 : 86.0))))
         return (width, height)
     }
 
@@ -2741,14 +2736,14 @@ final class HistoryDockHoverPreviewController: NSObject {
         let sample = String(text.prefix(4_000))
         let font = NSFont.systemFont(ofSize: 13.5)
         let naturalWidth = Double((sample as NSString).size(withAttributes: [.font: font]).width) + 44.0
-        let width = min(580.0, min(max(280.0, availableWidth * 0.68), max(340.0, naturalWidth)))
+        let width = min(720.0, min(max(320.0, availableWidth * 0.75), max(400.0, naturalWidth)))
         let bounds = (sample as NSString).boundingRect(
             with: NSSize(width: max(240.0, width - 36.0), height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font]
         )
         let chromeHeight = 32.0 + 28.0 + (hasTitle ? 34.0 : 0.0) + extraHeight
-        let height = min(460.0, min(availableHeight, max(148.0, ceil(Double(bounds.height)) * 1.2 + chromeHeight)))
+        let height = min(600.0, min(availableHeight, max(180.0, ceil(Double(bounds.height)) * 1.2 + chromeHeight)))
         return (width, height)
     }
 
