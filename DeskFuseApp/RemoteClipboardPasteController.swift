@@ -289,14 +289,13 @@ final class RemoteClipboardPasteController: ObservableObject {
     }
 
     private func progressStatus(received: Int, total: Int) -> String {
-        let ending = ownsClipboard ? "完成后自动粘贴" : "完成后存入剪贴板历史"
-        guard total > 0 else { return "正在获取内容，\(ending)" }
+        guard total > 0 else { return "正在获取…" }
         if received >= total {
             return ownsClipboard ? "正在校验并写入剪贴板…" : "正在校验…"
         }
         let receivedText = ByteCountFormatter.string(fromByteCount: Int64(received), countStyle: .file)
         let totalText = ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
-        return "正在传输 \(receivedText) / \(totalText)，\(ending)"
+        return "\(receivedText) / \(totalText)"
     }
 
     private func startTap() {
@@ -388,7 +387,7 @@ final class RemoteClipboardPasteController: ObservableObject {
             existing.orderFrontRegardless()
             return
         }
-        let rect = NSRect(x: 0, y: 0, width: 340, height: 124)
+        let rect = NSRect(x: 0, y: 0, width: 340, height: 64)
         let panel = NSPanel(
             contentRect: rect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -402,15 +401,24 @@ final class RemoteClipboardPasteController: ObservableObject {
         panel.isMovable = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let hosting = NSHostingView(
-            rootView: RemoteClipboardPasteHUD(model: self)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(DFSpace.m)
-                .dfGlassFloatingSurface(cornerRadius: DFRadius.glassShell)
-        )
+        let hud = RemoteClipboardPasteHUD(model: self)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, DFSpace.m)
         // Frame-based hosting keeps the panel at one size; content constraints would resize the window on every status change.
-        hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
+        if #available(macOS 26.0, *), !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            let hosting = NSHostingView(rootView: hud)
+            hosting.autoresizingMask = [.width, .height]
+            let glass = NSGlassEffectView(frame: rect)
+            glass.style = .regular
+            glass.cornerRadius = rect.height / 2
+            glass.autoresizingMask = [.width, .height]
+            glass.contentView = hosting
+            panel.contentView = glass
+        } else {
+            let hosting = NSHostingView(rootView: hud.dfGlassFloatingSurface(cornerRadius: rect.height / 2))
+            hosting.autoresizingMask = [.width, .height]
+            panel.contentView = hosting
+        }
         if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main {
             panel.setFrameTopLeftPoint(.init(
                 x: screen.visibleFrame.maxX - rect.width - DFSpace.m,
@@ -426,52 +434,69 @@ private struct RemoteClipboardPasteHUD: View {
     @ObservedObject var model: RemoteClipboardPasteController
     @Environment(\.colorScheme) private var scheme
 
+    private var subtitle: String {
+        [model.sourceName, model.status]
+            .compactMap { $0?.isEmpty == false ? $0 : nil }
+            .joined(separator: " · ")
+    }
+
+    private var subtitleColor: Color { model.failed ? DFPalette.warning : DFPalette.glassLegibleText(scheme) }
+    private var badgeSymbol: DFLucideIcon { model.failed ? .x : (model.finished ? .check : .download) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            HStack(spacing: DFSpace.xs) {
-                DFIcon(.download, size: 15)
-                    .foregroundStyle(DFPalette.accent)
-                Text("\(model.finished ? "已接收" : "正在接收")\(model.title ?? "剪贴板内容")")
+        HStack(spacing: DFSpace.s + DFSpace.xs) {
+            badge
+            VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                Text(model.title ?? "剪贴板内容")
                     .font(DFType.bodyMedium)
                     .lineLimit(1)
-                Spacer()
-                if let source = model.sourceName, !source.isEmpty {
-                    Text(source)
+                    .truncationMode(.middle)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
                         .font(DFType.caption)
-                        .foregroundStyle(DFPalette.glassLegibleText(scheme))
+                        .monospacedDigit()
+                        .foregroundStyle(subtitleColor)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
-            if let status = model.status {
-                Text(status)
-                    .font(DFType.detail)
-                    .foregroundStyle(model.failed ? DFPalette.warning : DFPalette.glassLegibleText(scheme))
-                    .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                if model.active { model.cancel() } else { model.dismissPanel() }
+            } label: {
+                DFIcon(.x, size: 11)
+                    .foregroundStyle(DFPalette.glassLegibleText(scheme))
+                    .frame(width: 26, height: 26)
+                    .background(Circle().fill(DFPalette.glassLegibleTrack(scheme)))
+                    .contentShape(Circle())
             }
-            if model.active {
-                if let progress = model.progress {
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(DFPalette.glassLegibleTrack(scheme))
-                            Capsule().fill(DFPalette.accent).frame(width: proxy.size.width * progress)
-                        }
-                    }
-                    .frame(height: 6)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
+            .buttonStyle(.plain)
+            .contentShape(Circle())
+            .accessibilityLabel(model.active ? "取消接收" : "关闭")
+        }
+    }
+
+    /// 进度环包住状态图标：传输中显示比例，未知大小时转圈，完成/失败换成对应图标。
+    @ViewBuilder private var badge: some View {
+        let tint = model.failed ? DFPalette.warning : DFPalette.accent
+        ZStack {
+            Circle().stroke(DFPalette.glassLegibleTrack(scheme), lineWidth: 3)
+            if model.active, let progress = model.progress {
+                Circle()
+                    .trim(from: 0, to: max(0.02, progress))
+                    .stroke(tint, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.2), value: progress)
+            } else if model.active {
+                ProgressView().controlSize(.small)
+            } else {
+                Circle().stroke(tint, lineWidth: 3)
             }
-            HStack {
-                if model.active {
-                    Button("取消", action: model.cancel)
-                        .buttonStyle(.df(.secondary, compact: true))
-                } else {
-                    Button("关闭", action: model.dismissPanel)
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
-                Spacer()
+            if !(model.active && model.progress == nil) {
+                DFIcon(badgeSymbol, size: 13)
+                    .foregroundStyle(tint)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(width: 34, height: 34)
     }
 }
