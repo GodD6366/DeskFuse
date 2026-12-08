@@ -146,6 +146,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             autoMigration.phase = .migrating
         }
         installMenus()
+        if !selfChecking {
+            HistoryPanelLayoutPreference.seedDefaultIfNeeded(runtimeDirectory: selected)
+        }
         runtime.start()
         observeHistoryPanelPreferences()
         HistoryPanelTargetTracker.shared.start()
@@ -485,6 +488,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         controller?.window?.appearance = target
         historyPanelController?.panelWindow?.appearance = target
         HistoryPanelQuickLookBubbleController.shared.syncAppearance(target)
+        HistoryDockHoverPreviewController.shared.syncAppearance(target)
+        HistoryPanelInputPromptController.shared.syncAppearance(target)
         permissionCoordinator.syncAppearance(target)
     }
     private func applyDockIconPolicy(_ preferences: NativePreferences) {

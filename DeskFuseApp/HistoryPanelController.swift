@@ -8,13 +8,74 @@ import UniformTypeIdentifiers
 /// dock or a vertical 440pt panel, using the exact same UserDefaults key as v1.
 enum HistoryPanelLayoutPreference {
     static let horizontalKey = "deskfuse.clipboard.bottomPanelHorizontal"
+    private static let existingDefaultsKeys = [
+        "df.native.lastPage",
+        "deskfuse.lastPage",
+        "deskfuse.clipboard.displayMode",
+    ]
+    private static let existingDirectoryItems = [
+        "history.sqlite",
+        "identity.p256.key",
+        "Peers",
+        "Transfers",
+        "Workflows",
+        "Settings/preferences.json",
+        "Identity",
+        "History",
+    ]
 
     static var isHorizontal: Bool {
-        UserDefaults.standard.bool(forKey: horizontalKey)
+        (UserDefaults.standard.object(forKey: horizontalKey) as? Bool) ?? true
     }
 
-    static func setHorizontal(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: horizontalKey)
+    static func setHorizontal(_ enabled: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: horizontalKey)
+    }
+
+    static func resolveInitialHorizontal(
+        existingInstall: Bool,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        if let stored = defaults.object(forKey: horizontalKey) as? Bool {
+            return stored
+        }
+        return !existingInstall
+    }
+
+    static func isExistingInstall(
+        runtimeDirectory: URL,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        for relative in existingDirectoryItems {
+            let path = runtimeDirectory.appendingPathComponent(relative).path
+            if fileManager.fileExists(atPath: path) {
+                return true
+            }
+        }
+        for key in existingDefaultsKeys where defaults.object(forKey: key) != nil {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    static func seedDefaultIfNeeded(
+        runtimeDirectory: URL,
+        defaults: UserDefaults = .standard,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        if let stored = defaults.object(forKey: horizontalKey) as? Bool {
+            return stored
+        }
+        let existing = isExistingInstall(
+            runtimeDirectory: runtimeDirectory,
+            defaults: defaults,
+            fileManager: fileManager
+        )
+        let resolved = resolveInitialHorizontal(existingInstall: existing, defaults: defaults)
+        defaults.set(resolved, forKey: horizontalKey)
+        return resolved
     }
 }
 
@@ -164,6 +225,9 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         model.onQuickPreviewPaste = { [weak self] id in
             self?.requestCopy(id, paste: true, plainText: false)
         }
+        model.hostWindowProvider = { [weak self] in
+            self?.window
+        }
 
         let root = HistoryPanelView(
             model: model,
@@ -259,6 +323,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         for delay in [0.0, 0.08] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak panel] in
                 guard let self, let panel, self.isPresented, panel.attachedSheet == nil,
+                      !HistoryPanelInputPromptController.shared.isVisible,
                       panel.firstResponder is NSTextView else { return }
                 panel.makeFirstResponder(nil)
             }
@@ -266,6 +331,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     }
 
     func toggleLayout() {
+        model.dismissDockHoverPreview(suppressPointer: true)
         model.dismissBubblePreview()
         let nextDock = !model.isDockMode
         HistoryPanelLayoutPreference.setHorizontal(nextDock)
@@ -306,10 +372,23 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     private func ownsInteractionWindow(_ candidate: NSWindow?) -> Bool {
         guard let candidate, let panel = window else { return false }
         if candidate === panel { return true }
-        if candidate.sheetParent === panel { return true }
+        if candidate === panel.attachedSheet || candidate.sheetParent === panel { return true }
         if candidate === HistoryPanelQuickLookBubbleController.shared.window { return true }
         if candidate === HistoryPanelQuickPreviewController.shared.window { return true }
+        if candidate === HistoryDockHoverPreviewController.shared.window { return true }
+        if candidate === HistoryPanelInputPromptController.shared.window { return true }
         if HistoryPanelContentEditorController.shared.owns(candidate) { return true }
+        return false
+    }
+
+    private func containsInteractionWindow(at point: NSPoint) -> Bool {
+        if let panel = window, panel.isVisible, panel.frame.contains(point) { return true }
+        if let sheet = window?.attachedSheet, sheet.isVisible, sheet.frame.contains(point) { return true }
+        if let preview = HistoryPanelQuickPreviewController.shared.window, preview.frame.contains(point) { return true }
+        if let hover = HistoryDockHoverPreviewController.shared.window, hover.frame.contains(point) { return true }
+        if let bubble = HistoryPanelQuickLookBubbleController.shared.window, bubble.frame.contains(point) { return true }
+        if let prompt = HistoryPanelInputPromptController.shared.window, prompt.frame.contains(point) { return true }
+        if HistoryPanelContentEditorController.shared.containsWindow(at: point) { return true }
         return false
     }
 
@@ -317,6 +396,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         guard isPresented, autoDismissEnabled, !closingForPaste else { return }
         if HistoryPanelMenuSession.isTracking { return }
         if window?.attachedSheet != nil { return }
+        if HistoryPanelInputPromptController.shared.isVisible { return }
         if ownsInteractionWindow(NSApp.keyWindow) { return }
         // 若应用不再活跃或焦点切到主窗口等无关窗口，则收起面板。
         closePanel()
@@ -426,8 +506,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                 Task { @MainActor [weak self] in
                     guard let self, self.isPresented, !self.closingForPaste, !HistoryPanelMenuSession.isTracking else { return }
                     let mouse = NSEvent.mouseLocation
-                    if let previewFrame = HistoryPanelQuickPreviewController.shared.window?.frame,
-                       previewFrame.contains(mouse) {
+                    if self.containsInteractionWindow(at: mouse) {
+                        return
+                    }
+                    if self.window?.attachedSheet != nil {
                         return
                     }
                     self.closePanel()
@@ -463,7 +545,8 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let handled = MainActor.assumeIsolated { () -> Bool in
                 guard let self, self.isPresented, let panel = self.window, event.window === panel,
-                      panel.attachedSheet == nil else {
+                      panel.attachedSheet == nil,
+                      !HistoryPanelInputPromptController.shared.isVisible else {
                     return false
                 }
                 return self.handleKeyDown(event)
@@ -542,6 +625,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         let deltaY = rawY * scale
         let deltaX = rawX * scale
 
+        if abs(deltaY) > 0.1 || abs(deltaX) > 0.1 {
+            model.dismissDockHoverPreview(suppressPointer: true)
+        }
+
         let horizontalStep: CGFloat
         if abs(deltaY) > abs(deltaX), abs(deltaY) > 0.1 {
             horizontalStep = deltaY
@@ -609,7 +696,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     // MARK: - Keyboard Contract (与 v1 MenuBarClipboardView.handleKey 完全对齐)
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
-        if window?.attachedSheet != nil || model.pendingDeleteEntry != nil { return false }
+        if window?.attachedSheet != nil || HistoryPanelInputPromptController.shared.isVisible || model.pendingDeleteEntry != nil { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let fieldEditor = window?.firstResponder as? NSTextView
         if fieldEditor?.hasMarkedText() == true { return false }
@@ -683,8 +770,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
         let displayMode = HistoryPanelView.currentDisplayMode()
         switch event.keyCode {
-        case 53: // Esc：先关快速查看或预览气泡，再清筛选，最后关面板
+        case 53: // Esc：先关快速查看、悬停预览或预览气泡，再清筛选，最后关面板
             if HistoryPanelQuickPreviewController.shared.close() {
+                return true
+            }
+            if model.dismissDockHoverPreview(suppressPointer: true) {
                 return true
             }
             if model.dismissBubblePreview() {
@@ -737,6 +827,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     }
 
     private func beginTyping(_ event: NSEvent) {
+        model.dismissDockHoverPreview(suppressPointer: true)
         model.requestFocus()
         let panel = window
         DispatchQueue.main.async {
@@ -749,6 +840,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     // MARK: - Copy & Paste (含纯文本粘贴与跨设备按需拉取)
 
     private func requestCopy(_ id: UUID, paste: Bool, plainText: Bool) {
+        model.dismissDockHoverPreview(suppressPointer: true)
         guard model.actionGeneration(for: id) != nil else { return }
         actionTask?.cancel()
         let token = UUID()
@@ -853,6 +945,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         guard isActionAdmitted(token) else { return }
         let generation = runtime.board.changeCount
         closingForPaste = true
+        model.dismissDockHoverPreview(suppressPointer: true)
         model.dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         window?.orderOut(nil)
@@ -990,6 +1083,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     }
 
     private func editEntry(_ entry: HistoryEntry, at point: NSPoint?) {
+        model.dismissDockHoverPreview(suppressPointer: true)
         if HistoryMasonryLayout.hasImage(entry) {
             openInPreview(entry)
             return

@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -54,6 +55,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private List<ClipboardItem>[] _masonryColumns = Array.Empty<List<ClipboardItem>>();
 
     private ClipboardQuickPreviewWindow? _previewWindow;
+    private readonly DockHoverPreviewStateMachine _hoverMachine = new();
+    private readonly DispatcherQueueTimer _hoverTimer;
+    private ClipboardHoverPreviewWindow? _hoverPreviewWindow;
     private Filter _activeFilter = AllFilter;
     private string _query = "";
     private string? _selectedItemId;
@@ -96,6 +100,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
 
         ConfigureBorderlessChrome();
+        _hoverTimer = DispatcherQueue.CreateTimer();
+        _hoverTimer.IsRepeating = false;
+        _hoverTimer.Tick += (_, _) => OnHoverPreviewTimerTick();
         WireEvents();
         ApplyTheme(_host.GetTheme());
     }
@@ -168,6 +175,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
 
         _captureMode = false;
+        DismissHoverPreview(suppressPointer: false);
         _pasteTarget = target != IntPtr.Zero ? target : GetForegroundWindow();
         if (_pasteTarget == _hwnd) _pasteTarget = IntPtr.Zero;
         _pasteTargetName = ResolveWindowAppName(_pasteTarget);
@@ -199,6 +207,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         _captureMode = true;
         _previewWindow?.HidePreview();
+        DismissHoverPreview(suppressPointer: false);
         _history = history;
         _state = state;
         _isDockMode = dockMode;
@@ -264,6 +273,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
         StyleStaticChrome();
         _previewWindow?.ApplyTheme(_isDark);
+        _hoverPreviewWindow?.ApplyTheme(_isDark);
         if (_visible)
         {
             RebuildAllViews(preserveSelection: true);
@@ -276,6 +286,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _visible = false;
         _captureMode = false;
         _ctrlHeld = false;
+        DismissHoverPreview(suppressPointer: true);
         _previewWindow?.HidePreview();
         AppWindow.Hide();
     }
@@ -284,6 +295,10 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         _closing = true;
         _visible = false;
+        DismissHoverPreview(suppressPointer: true);
+        _hoverMachine.Reset();
+        _hoverPreviewWindow?.Close();
+        _hoverPreviewWindow = null;
         _previewWindow?.Close();
         _previewWindow = null;
         base.Close();
@@ -304,6 +319,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _suppressAutoDismissCount++;
         try
         {
+            DismissHoverPreview(suppressPointer: true);
             _previewWindow?.HidePreview();
             _isDockMode = !_isDockMode;
             _host.SavePanelLayout(_isDockMode, _isGridMode);
@@ -333,6 +349,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void SelectFilter(Filter next)
     {
         if (_activeFilter.Key == next.Key) return;
+        DismissHoverPreview(suppressPointer: true);
         _activeFilter = next;
         RebuildFilterTabs();
         RebuildCards(preserveSelection: false);
@@ -357,6 +374,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void OnSearchTextChanged(TextBox source)
     {
         if (_syncingSearch) return;
+        DismissHoverPreview(suppressPointer: true);
         _query = source.Text ?? "";
         SyncSearchBoxesFromQuery(except: source);
         UpdateSearchDecorations();
@@ -389,6 +407,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void ClearSearch()
     {
+        DismissHoverPreview(suppressPointer: true);
         SetQueryInternal("");
         RebuildCards(preserveSelection: true);
         RebuildFooterAndPeerPills();
@@ -405,6 +424,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void FocusSearchBox()
     {
+        DismissHoverPreview(suppressPointer: true);
         _previewWindow?.HidePreview();
         var box = ActiveSearchBox;
         box.Focus(FocusState.Keyboard);
@@ -461,6 +481,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void CommitItem(ClipboardItem item, bool paste, bool plainText)
     {
+        DismissHoverPreview(suppressPointer: true);
         var target = _pasteTarget;
         Dismiss();
         _host.Commit(item, paste, plainText, target);
@@ -486,6 +507,16 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void ToggleQuickPreview()
     {
+        if (_hoverMachine.ActiveItemId is { } hoveredId)
+        {
+            DismissHoverPreview(suppressPointer: true);
+            SelectItem(hoveredId, scrollIntoView: false, followPreview: false);
+        }
+        else
+        {
+            DismissHoverPreview(suppressPointer: true);
+        }
+
         var item = SelectedItem;
         if (item is null) return;
         var preview = EnsurePreviewWindow();
@@ -503,9 +534,180 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void OpenQuickPreviewForItem(ClipboardItem item)
     {
+        DismissHoverPreview(suppressPointer: true);
         SelectItem(item.Id, scrollIntoView: false, followPreview: false);
         EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: true);
     }
+
+    private bool CanShowDockHoverPreview() =>
+        _isDockMode
+        && _visible
+        && !_captureMode
+        && _suppressAutoDismissCount == 0
+        && _previewWindow?.IsVisible != true;
+
+    private ClipboardHoverPreviewWindow EnsureHoverPreviewWindow()
+    {
+        _hoverPreviewWindow ??= new ClipboardHoverPreviewWindow(
+            _engine,
+            onPointerHoverChanged: entered =>
+            {
+                if (entered)
+                {
+                    if (!CanShowDockHoverPreview())
+                    {
+                        DismissHoverPreview(suppressPointer: false);
+                        return;
+                    }
+                    ExecuteHoverEffect(_hoverMachine.PointerEnteredPreview());
+                }
+                else
+                {
+                    ExecuteHoverEffect(_hoverMachine.PointerExitedPreview(NowMonotonicMs()));
+                }
+            });
+        return _hoverPreviewWindow;
+    }
+
+    private void OnDockCardPointerEntered(string itemId)
+    {
+        if (!CanShowDockHoverPreview()) return;
+        if (!GetCursorPos(out var cursor)) return;
+        var effect = _hoverMachine.PointerEnteredCard(
+            itemId,
+            new DockHoverPoint(cursor.X, cursor.Y),
+            NowMonotonicMs(),
+            GetWindowDpiScale());
+        ExecuteHoverEffect(effect);
+    }
+
+    private void OnDockCardPointerExited(string itemId)
+    {
+        if (!_isDockMode) return;
+        ExecuteHoverEffect(_hoverMachine.PointerExitedCard(itemId, NowMonotonicMs()));
+    }
+
+    private void OnHoverPreviewTimerTick()
+    {
+        _hoverTimer.Stop();
+        if (!CanShowDockHoverPreview())
+        {
+            DismissHoverPreview(suppressPointer: false);
+            return;
+        }
+        ExecuteHoverEffect(_hoverMachine.TimerFired(NowMonotonicMs()));
+    }
+
+    private void ExecuteHoverEffect(DockHoverEffect effect)
+    {
+        switch (effect.Kind)
+        {
+            case DockHoverEffectKind.None:
+                break;
+
+            case DockHoverEffectKind.CancelTimer:
+                _hoverTimer.Stop();
+                break;
+
+            case DockHoverEffectKind.ScheduleTimer:
+                _hoverTimer.Stop();
+                if (effect.DelayMs > 0)
+                {
+                    _hoverTimer.Interval = TimeSpan.FromMilliseconds(effect.DelayMs);
+                    _hoverTimer.Start();
+                }
+                break;
+
+            case DockHoverEffectKind.Show:
+            case DockHoverEffectKind.SwitchTo:
+                _hoverTimer.Stop();
+                if (effect.ItemId is { } itemId)
+                {
+                    ShowOrSwitchHoverPreview(itemId);
+                }
+                break;
+
+            case DockHoverEffectKind.Hide:
+                _hoverTimer.Stop();
+                _hoverPreviewWindow?.HidePreview();
+                break;
+        }
+    }
+
+    private void ShowOrSwitchHoverPreview(string itemId)
+    {
+        if (!CanShowDockHoverPreview())
+        {
+            DismissHoverPreview(suppressPointer: false);
+            return;
+        }
+
+        var item = _filteredItems.FirstOrDefault(i => i.Id == itemId);
+        if (item is null ||
+            !_cardHandles.TryGetValue(itemId, out var handle) ||
+            !TryGetCardScreenRect(handle.CardBorder, out var cardRect))
+        {
+            DismissHoverPreview(suppressPointer: false);
+            return;
+        }
+
+        var dockRect = GetCurrentWindowRect();
+        if (dockRect.Width <= 0 || dockRect.Height <= 0)
+        {
+            DismissHoverPreview(suppressPointer: false);
+            return;
+        }
+
+        EnsureHoverPreviewWindow().ShowOrSwitch(item, cardRect, dockRect, _isDark, GetWindowDpiScale());
+    }
+
+    private void DismissHoverPreview(bool suppressPointer, bool preserveWarmWindow = false)
+    {
+        _hoverTimer.Stop();
+        if (suppressPointer)
+        {
+            DockHoverPoint? point = GetCursorPos(out var cursor)
+                ? new DockHoverPoint(cursor.X, cursor.Y)
+                : null;
+            var effect = _hoverMachine.DismissAndSuppress(point, NowMonotonicMs(), preserveWarmWindow);
+            if (effect.Kind == DockHoverEffectKind.Hide || _hoverPreviewWindow?.IsVisible == true)
+            {
+                _hoverPreviewWindow?.HidePreview();
+            }
+        }
+        else
+        {
+            _hoverMachine.Reset();
+            _hoverPreviewWindow?.HidePreview();
+        }
+    }
+
+    private bool TryGetCardScreenRect(Border card, out RectInt32 rect)
+    {
+        rect = default;
+        if (card.ActualWidth <= 0 || card.ActualHeight <= 0 || Root.XamlRoot is null) return false;
+        try
+        {
+            var transform = card.TransformToVisual(Root);
+            var topLeft = transform.TransformPoint(new global::Windows.Foundation.Point(0, 0));
+            double dpiScale = GetWindowDpiScale();
+            var winPos = AppWindow.Position;
+            int x = winPos.X + (int)Math.Round(topLeft.X * dpiScale);
+            int y = winPos.Y + (int)Math.Round(topLeft.Y * dpiScale);
+            int w = Math.Max(1, (int)Math.Round(card.ActualWidth * dpiScale));
+            int h = Math.Max(1, (int)Math.Round(card.ActualHeight * dpiScale));
+            rect = new RectInt32(x, y, w, h);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private double GetWindowDpiScale() => Math.Max(1.0, GetDpiForWindow(_hwnd) / 96.0);
+
+    private static long NowMonotonicMs() => Environment.TickCount64;
 
     private void ScheduleAutoDismissCheck()
     {
@@ -519,6 +721,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
                 var fg = GetForegroundWindow();
                 if (fg == _hwnd) return;
                 if (_previewWindow is { IsVisible: true } && fg == _previewWindow.Handle) return;
+                if (_hoverPreviewWindow is { IsVisible: true } && fg == _hoverPreviewWindow.Handle) return;
                 Dismiss();
             });
         });
@@ -603,12 +806,17 @@ internal sealed partial class ClipboardHistoryWindow : Window
             return;
         }
 
-        // Esc layered dismiss: Quick Preview -> Search -> Filter -> Close panel
+        // Esc layered dismiss: Quick Preview -> Hover Preview -> Search -> Filter -> Close panel
         if (e.Key == VirtualKey.Escape)
         {
             if (_previewWindow?.IsVisible == true)
             {
                 _previewWindow.HidePreview();
+                FocusPanelSink();
+            }
+            else if (_hoverPreviewWindow?.IsVisible == true || _hoverMachine.ActiveItemId is not null)
+            {
+                DismissHoverPreview(suppressPointer: true);
                 FocusPanelSink();
             }
             else if (!string.IsNullOrEmpty(_query))
@@ -671,6 +879,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         int ch = e.Character;
         if (ch < 0x21 || ch > 0x10ffff || ch is >= 0x7f and <= 0x9f or >= 0xd800 and <= 0xdfff) return;
 
+        DismissHoverPreview(suppressPointer: true);
         _previewWindow?.HidePreview();
         var box = ActiveSearchBox;
         box.Focus(FocusState.Keyboard);
@@ -682,6 +891,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private bool HandleNavigationKey(VirtualKey key)
     {
         if (_filteredItems.Count == 0) return false;
+        DismissHoverPreview(suppressPointer: true);
 
         if (_isDockMode)
         {
@@ -716,6 +926,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
         var props = e.GetCurrentPoint(sv).Properties;
         int delta = props.MouseWheelDelta;
         if (delta == 0) return;
+
+        DismissHoverPreview(suppressPointer: true);
 
         // Vertical wheel translates cleanly to horizontal scroll (macOS forwardWheelToHorizontal parity).
         double step = props.IsHorizontalMouseWheel ? delta : -delta;

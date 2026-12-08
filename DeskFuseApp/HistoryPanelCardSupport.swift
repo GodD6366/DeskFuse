@@ -1,6 +1,7 @@
 import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
+import ImageIO
 import Observation
 import QuickLookUI
 import SwiftUI
@@ -32,8 +33,10 @@ struct HistoryPanelMenuContext {
     let workflows: [WorkflowDefinition]
     let pasteTargetName: String?
     let showsPreview: Bool
+    let onMenuWillOpen: () -> Void
     let onSelect: () -> Void
     let onCopy: () -> Void
+    let onToggleFavorite: () -> Void
     let onPaste: () -> Void
     let onPastePlainText: () -> Void
     let onCopyImageText: (() -> Void)?
@@ -106,6 +109,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
             let value = configuration.context
             let entry = value.entry
             let clickPoint = NSEvent.mouseLocation
+            value.onMenuWillOpen()
             value.onSelect()
 
             let hasImage = HistoryMasonryLayout.hasImage(entry)
@@ -168,6 +172,12 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
             add("复制", to: menu, key: "c") {
                 value.onCopy()
             }
+            add(
+                entry.favorite ? "取消收藏" : "收藏",
+                to: menu,
+                image: entry.favorite ? "star.slash" : "star",
+                action: value.onToggleFavorite
+            )
             if hasImage, let preview = entry.recognizedPreview, !preview.isEmpty,
                let copyImageText = value.onCopyImageText {
                 add("复制图中文字", to: menu) {
@@ -256,96 +266,363 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
     }
 }
 
-// MARK: - 新建列表弹窗（右键“添加到列表 → 新建列表…”，创建后自动加入当前条目）
+// MARK: - 非激活浮窗输入弹窗（修复 macOS 14 下 .sheet 无法点击/聚焦输入框的问题）
 
-struct HistoryPanelListCreator: View {
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var focused: Bool
-    @State private var name = ""
-    let onCreate: (String) -> Void
+final class HistoryPromptPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
 
-    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+@MainActor
+private final class HistoryPromptFieldBridge {
+    weak var textField: NSTextField?
+}
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.l) {
-            Text("新建列表").font(DFType.pageTitle.weight(.bold))
-            TextField("列表名称", text: $name)
-                .textFieldStyle(.roundedBorder)
-                .focused($focused)
-                .onSubmit(save)
-            Text("创建后会把这条内容加入新列表；列表只改变分组，不会复制或删除历史内容。")
-                .font(DFType.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("创建", action: save)
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.dfPrimary)
-                    .disabled(trimmed.isEmpty)
-            }
-        }
-        .padding(DFSpace.xl)
-        .frame(width: 360)
-        .onAppear { focused = true }
+@MainActor
+@Observable
+private final class HistoryPromptModel {
+    var heading = ""
+    var placeholder = ""
+    var helperText = ""
+    var confirmTitle = "保存"
+    var allowEmpty = false
+    var text = ""
+    var initialText = ""
+}
+
+@MainActor
+final class HistoryPanelInputPromptController: NSObject, NSWindowDelegate {
+    static let shared = HistoryPanelInputPromptController()
+
+    struct Configuration {
+        let windowTitle: String
+        let heading: String
+        let placeholder: String
+        let helperText: String
+        let initialText: String
+        let confirmTitle: String
+        let allowEmpty: Bool
     }
 
-    private func save() {
-        guard !trimmed.isEmpty else { return }
-        onCreate(trimmed)
-        dismiss()
+    private let model = HistoryPromptModel()
+    private let fieldBridge = HistoryPromptFieldBridge()
+    private var panel: HistoryPromptPanel?
+    private var hostingController: NSHostingController<HistoryPromptView>?
+    private weak var parentPanel: NSWindow?
+    private var confirmHandler: ((String) -> Void)?
+
+    override init() {
+        super.init()
+    }
+
+    var isVisible: Bool { panel?.isVisible == true }
+    var window: NSWindow? { isVisible ? panel : nil }
+    var promptPanel: NSPanel { ensurePanel() }
+
+    func syncAppearance(_ appearance: NSAppearance?) {
+        panel?.appearance = appearance
+    }
+
+    func presentTitleEditor(
+        initialTitle: String,
+        parentPanel: NSWindow?,
+        onSave: @escaping (String) -> Void
+    ) {
+        let trimmed = initialTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config = Configuration(
+            windowTitle: trimmed.isEmpty ? "添加标题" : "编辑标题",
+            heading: trimmed.isEmpty ? "添加标题" : "编辑标题",
+            placeholder: "标题",
+            helperText: "留空并保存可移除自定义标题，不会修改剪贴板内容。",
+            initialText: trimmed,
+            confirmTitle: "保存",
+            allowEmpty: true
+        )
+        present(config, parentPanel: parentPanel) { updated in
+            if updated != trimmed {
+                onSave(updated)
+            }
+        }
+    }
+
+    func presentListCreator(
+        parentPanel: NSWindow?,
+        onCreate: @escaping (String) -> Void
+    ) {
+        let config = Configuration(
+            windowTitle: "新建列表",
+            heading: "新建列表",
+            placeholder: "列表名称",
+            helperText: "创建后会把这条内容加入新列表；列表只改变分组，不会复制或删除历史内容。",
+            initialText: "",
+            confirmTitle: "创建",
+            allowEmpty: false
+        )
+        present(config, parentPanel: parentPanel, onConfirm: onCreate)
+    }
+
+    func present(
+        _ configuration: Configuration,
+        parentPanel: NSWindow?,
+        onConfirm: @escaping (String) -> Void
+    ) {
+        self.parentPanel = parentPanel
+        self.confirmHandler = onConfirm
+
+        model.heading = configuration.heading
+        model.placeholder = configuration.placeholder
+        model.helperText = configuration.helperText
+        model.confirmTitle = configuration.confirmTitle
+        model.allowEmpty = configuration.allowEmpty
+        model.initialText = configuration.initialText
+        model.text = configuration.initialText
+
+        let panel = ensurePanel()
+        panel.title = configuration.windowTitle
+        panel.appearance = NSApp.appearance
+        hostingController?.view.layoutSubtreeIfNeeded()
+        position(panel, relativeTo: parentPanel)
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        let shouldSelectAll = !configuration.initialText.isEmpty
+        focusTextField(selectAll: shouldSelectAll)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isVisible else { return }
+            self.focusTextField(selectAll: shouldSelectAll)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+            guard let self, self.isVisible else { return }
+            self.focusTextField(selectAll: shouldSelectAll)
+        }
+    }
+
+    func close(restoreParent: Bool = true) {
+        let parent = restoreParent ? parentPanel : nil
+        parentPanel = nil
+        confirmHandler = nil
+        panel?.makeFirstResponder(nil)
+        panel?.orderOut(nil)
+        if let parent, parent.isVisible {
+            parent.makeKey()
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        let parent = parentPanel
+        parentPanel = nil
+        confirmHandler = nil
+        panel?.makeFirstResponder(nil)
+        if let parent, parent.isVisible {
+            parent.makeKey()
+        }
+    }
+
+    private func ensurePanel() -> HistoryPromptPanel {
+        if let panel { return panel }
+        let created = HistoryPromptPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 360, height: 176),
+            styleMask: [.titled, .closable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        created.isFloatingPanel = true
+        created.hidesOnDeactivate = false
+        created.isReleasedWhenClosed = false
+        created.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 3)
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        created.delegate = self
+
+        let root = HistoryPromptView(
+            model: model,
+            bridge: fieldBridge,
+            onConfirm: { [weak self] value in
+                guard let self else { return }
+                let handler = self.confirmHandler
+                self.close(restoreParent: true)
+                handler?(value)
+            },
+            onCancel: { [weak self] in
+                self?.close(restoreParent: true)
+            }
+        )
+        let hosting = NSHostingController(rootView: root)
+        hosting.sizingOptions = []
+        created.contentViewController = hosting
+        self.hostingController = hosting
+        self.panel = created
+        return created
+    }
+
+    private func position(_ panel: HistoryPromptPanel, relativeTo parent: NSWindow?) {
+        let fittingHeight = hostingController?.view.fittingSize.height ?? 176
+        let contentSize = NSSize(width: 360, height: max(168, min(260, ceil(fittingHeight))))
+        let frameSize = panel.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        let screen = parent?.screen
+            ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let minX = visible.minX + 12
+        let maxX = max(minX, visible.maxX - 12 - frameSize.width)
+        let minY = visible.minY + 12
+        let maxY = max(minY, visible.maxY - 12 - frameSize.height)
+
+        let targetX: CGFloat
+        let targetY: CGFloat
+        if let parent {
+            targetX = min(max(parent.frame.midX - frameSize.width / 2, minX), maxX)
+            let aboveY = parent.frame.maxY + 14
+            if aboveY <= maxY {
+                targetY = aboveY
+            } else {
+                targetY = min(max(parent.frame.midY - frameSize.height / 2, minY), maxY)
+            }
+        } else {
+            targetX = min(max(visible.midX - frameSize.width / 2, minX), maxX)
+            targetY = min(max(visible.midY - frameSize.height / 2, minY), maxY)
+        }
+        panel.setFrame(NSRect(origin: NSPoint(x: targetX, y: targetY), size: frameSize), display: true)
+    }
+
+    private func focusTextField(selectAll: Bool) {
+        guard let panel, panel.isVisible, let textField = fieldBridge.textField else { return }
+        panel.makeKey()
+        panel.makeFirstResponder(textField)
+        if selectAll {
+            textField.currentEditor()?.selectAll(nil)
+        }
     }
 }
 
-// MARK: - 标题编辑弹窗（与 v1 ClipboardTitleEditor 对齐）
+private struct HistoryPromptView: View {
+    @Bindable var model: HistoryPromptModel
+    let bridge: HistoryPromptFieldBridge
+    let onConfirm: (String) -> Void
+    let onCancel: () -> Void
 
-struct HistoryPanelTitleEditor: View {
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var focused: Bool
-    @State private var draft: String
-    private let initialTitle: String
-    private let onSave: (String) -> Void
-
-    init(title: String, onSave: @escaping (String) -> Void) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        initialTitle = trimmed
-        _draft = State(initialValue: trimmed)
-        self.onSave = onSave
-    }
+    private var trimmed: String { model.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSubmit: Bool { model.allowEmpty || !trimmed.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.l) {
-            Text("编辑标题").font(DFType.pageTitle.weight(.bold))
-            TextField("标题", text: $draft)
-                .textFieldStyle(.roundedBorder)
-                .focused($focused)
-                .onSubmit(save)
-            Text("留空并保存可移除自定义标题，不会修改剪贴板内容。")
+            Text(model.heading)
+                .font(DFType.pageTitle.weight(.bold))
+            HistoryPromptTextField(
+                text: $model.text,
+                placeholder: model.placeholder,
+                bridge: bridge,
+                onSubmit: submit,
+                onCancel: onCancel
+            )
+            .frame(height: 28)
+            Text(model.helperText)
                 .font(DFType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("保存", action: save)
+                Button(model.confirmTitle, action: submit)
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.dfPrimary)
+                    .disabled(!canSubmit)
             }
         }
         .padding(DFSpace.xl)
         .frame(width: 360)
-        .onAppear { focused = true }
     }
 
-    private func save() {
-        let value = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value != initialTitle {
-            onSave(value)
+    private func submit() {
+        guard canSubmit else { return }
+        onConfirm(trimmed)
+    }
+}
+
+private final class HistoryPromptNSTextField: NSTextField {
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if let window, !window.isKeyWindow {
+            window.makeKey()
         }
-        dismiss()
+        super.mouseDown(with: event)
+        if window?.firstResponder !== currentEditor() {
+            window?.makeFirstResponder(self)
+        }
+    }
+}
+
+private struct HistoryPromptTextField: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let bridge: HistoryPromptFieldBridge
+    let onSubmit: () -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(text: $text, onSubmit: onSubmit, onCancel: onCancel)
+    }
+
+    func makeNSView(context: Context) -> HistoryPromptNSTextField {
+        let field = HistoryPromptNSTextField()
+        field.stringValue = text
+        field.placeholderString = placeholder
+        field.isEditable = true
+        field.isSelectable = true
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.focusRingType = .default
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.font = .systemFont(ofSize: 13)
+        field.delegate = context.coordinator
+        bridge.textField = field
+        return field
+    }
+
+    func updateNSView(_ field: HistoryPromptNSTextField, context: Context) {
+        context.coordinator.text = $text
+        context.coordinator.onSubmit = onSubmit
+        context.coordinator.onCancel = onCancel
+        field.placeholderString = placeholder
+        bridge.textField = field
+        if field.stringValue != text, (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {
+            field.stringValue = text
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+        var onSubmit: () -> Void
+        var onCancel: () -> Void
+
+        init(text: Binding<String>, onSubmit: @escaping () -> Void, onCancel: @escaping () -> Void) {
+            self.text = text
+            self.onSubmit = onSubmit
+            self.onCancel = onCancel
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            text.wrappedValue = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if textView.hasMarkedText() {
+                return false
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                onSubmit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                onCancel()
+                return true
+            }
+            return false
+        }
     }
 }
 
@@ -359,6 +636,10 @@ final class HistoryPanelContentEditorController: NSObject, NSWindowDelegate {
     func owns(_ window: NSWindow?) -> Bool {
         guard let window else { return false }
         return windows.values.contains { $0 === window }
+    }
+
+    func containsWindow(at point: NSPoint) -> Bool {
+        windows.values.contains { $0.isVisible && $0.frame.contains(point) }
     }
 
     func present(
@@ -1854,6 +2135,920 @@ final class HistoryPanelQuickPreviewController: NSObject, NSWindowDelegate {
 
         static func dismantleNSView(_ view: QLPreviewView, coordinator: ()) {
             view.close()
+        }
+    }
+}
+
+// MARK: - 横版 Dock 悬停预览浮窗（严格位于 Dock 上方空白区，支持 0ms 平滑 A→B 切换）
+
+final class HistoryHoverPreviewPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class HoverTrackingContainerView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+}
+
+@MainActor
+@Observable
+private final class HistoryDockHoverPreviewModel {
+    struct FileItem: Equatable, Identifiable {
+        let id = UUID()
+        let name: String
+        let path: String
+    }
+
+    enum Content {
+        case loading
+        case image(NSImage, pixelSize: String)
+        case code(HistoryPanelCodeDocument)
+        case link(urlString: String, host: String?, customTitle: String?)
+        case text(String, customTitle: String?)
+        case files(items: [FileItem], totalCount: Int, icon: NSImage?, customTitle: String?)
+        case remoteOnly(summary: String?, image: NSImage?, customTitle: String?, originDeviceName: String)
+        case unavailable(String)
+    }
+
+    var content: Content = .loading
+    var metaLabel = ""
+    var sourceLabel = ""
+}
+
+@MainActor
+final class HistoryDockHoverPreviewController: NSObject {
+    static let shared = HistoryDockHoverPreviewController()
+
+    private struct AnchorGeometry {
+        let cardRect: DockHoverRect
+        let dockRect: DockHoverRect
+        let visibleScreen: DockHoverRect
+        let availableWidth: Double
+        let availableHeight: Double
+    }
+
+    private struct DecodedHoverImage: Sendable {
+        let cgImage: CGImage
+        let originalWidth: Int
+        let originalHeight: Int
+    }
+
+    private let model = HistoryDockHoverPreviewModel()
+    private var panel: HistoryHoverPreviewPanel?
+    private var trackingContainer: HoverTrackingContainerView?
+    private var hostingController: NSHostingController<HoverPreviewRootView>?
+    private var currentEntryID: UUID?
+    private var currentAnchor: AnchorGeometry?
+    private var loadTask: Task<Void, Never>?
+    private var keyMonitor: Any?
+
+    var onPointerHoverChanged: ((Bool) -> Void)?
+    var onRequestDismiss: (() -> Void)?
+    var onRequestSpaceQuickLook: (() -> Void)?
+
+    var isVisible: Bool { panel?.isVisible == true }
+    var isKeyWindow: Bool { panel?.isKeyWindow == true }
+    var window: NSWindow? { isVisible ? panel : nil }
+
+    func syncAppearance(_ appearance: NSAppearance?) {
+        panel?.appearance = appearance
+    }
+
+    func present(
+        entry: HistoryEntry,
+        originDeviceName: String,
+        isRemote: Bool,
+        runtime: AppRuntime,
+        cardRect: NSRect,
+        dockRect: NSRect,
+        visibleScreen: NSRect,
+        animateTransition: Bool,
+        onPointerHoverChanged: @escaping (Bool) -> Void,
+        onRequestDismiss: (() -> Void)? = nil,
+        onRequestSpaceQuickLook: (() -> Void)? = nil
+    ) {
+        loadTask?.cancel()
+        loadTask = nil
+
+        self.onPointerHoverChanged = onPointerHoverChanged
+        self.onRequestDismiss = onRequestDismiss
+        self.onRequestSpaceQuickLook = onRequestSpaceQuickLook
+        trackingContainer?.onHoverChanged = { [weak self] inside in
+            self?.onPointerHoverChanged?(inside)
+        }
+
+        let targetID = entry.id
+        currentEntryID = targetID
+
+        let hoverCardRect = Self.hoverRect(from: cardRect)
+        let hoverDockRect = Self.hoverRect(from: dockRect)
+        let hoverScreenRect = Self.hoverRect(from: visibleScreen)
+        let availableWidth = max(280.0, hoverScreenRect.width - 24.0)
+        let availableHeight = max(120.0, hoverScreenRect.maxY - 12.0 - (hoverDockRect.maxY + 10.0))
+        let anchor = AnchorGeometry(
+            cardRect: hoverCardRect,
+            dockRect: hoverDockRect,
+            visibleScreen: hoverScreenRect,
+            availableWidth: availableWidth,
+            availableHeight: availableHeight
+        )
+        currentAnchor = anchor
+
+        let custom = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let customTitle: String? = custom.isEmpty ? nil : custom
+        let hasImage = HistoryMasonryLayout.hasImage(entry)
+        let hasFiles = entry.formats.contains(FinderHistoryReference.format)
+        let trimmedPreview = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        model.metaLabel = HistoryMasonryLayout.dockMetaLabel(for: entry)
+        model.sourceLabel = isRemote ? originDeviceName : "本机"
+
+        let initialSize: (width: Double, height: Double)
+        if entry.availability != .local {
+            let cached = hasImage
+                ? (HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 480)
+                    ?? HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 320))
+                : nil
+            let summary = trimmedPreview.isEmpty ? nil : entry.preview
+            model.content = .remoteOnly(
+                summary: summary,
+                image: cached,
+                customTitle: customTitle,
+                originDeviceName: originDeviceName
+            )
+            if let cached {
+                let px = Self.pixelDimensions(for: cached)
+                initialSize = DockHoverPreviewLayout.fittedImageSize(
+                    pixelWidth: Double(px.width),
+                    pixelHeight: Double(px.height),
+                    availableWidth: availableWidth,
+                    availableHeight: availableHeight,
+                    footerHeight: 68
+                )
+            } else if let summary {
+                let textSize = Self.preferredTextSize(
+                    summary,
+                    hasTitle: customTitle != nil,
+                    availableWidth: availableWidth,
+                    availableHeight: availableHeight,
+                    extraHeight: 36
+                )
+                initialSize = (max(360, textSize.width), max(160, textSize.height))
+            } else {
+                initialSize = (380, 168)
+            }
+            showPanel(preferredSize: initialSize, anchor: anchor, animateTransition: animateTransition)
+            return
+        }
+
+        if hasImage {
+            if let cached = HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 480)
+                ?? HistoryThumbnailCache.shared.cached(entry.id, maxPixelSize: 320) {
+                let px = Self.pixelDimensions(for: cached)
+                model.content = .image(cached, pixelSize: "\(px.width) × \(px.height)")
+                initialSize = DockHoverPreviewLayout.fittedImageSize(
+                    pixelWidth: Double(px.width),
+                    pixelHeight: Double(px.height),
+                    availableWidth: availableWidth,
+                    availableHeight: availableHeight
+                )
+            } else {
+                model.content = .loading
+                initialSize = (360, 240)
+            }
+        } else if hasFiles {
+            let fallbackName = HistoryMasonryLayout.panelClipboardTitle(entry)
+            model.content = .files(
+                items: [HistoryDockHoverPreviewModel.FileItem(name: fallbackName, path: "")],
+                totalCount: 1,
+                icon: nil,
+                customTitle: customTitle
+            )
+            initialSize = (420, 176)
+        } else if HistoryCardKind.linkURL(in: trimmedPreview) != nil {
+            let parts = HistoryCardKind.linkParts(in: trimmedPreview)
+            model.content = .link(urlString: trimmedPreview, host: parts?.host, customTitle: customTitle)
+            initialSize = Self.preferredLinkSize(
+                trimmedPreview,
+                hasTitle: customTitle != nil,
+                availableWidth: availableWidth,
+                availableHeight: availableHeight
+            )
+        } else if !trimmedPreview.isEmpty {
+            if let doc = HistoryPanelCodeDocument.detect(entry.preview) {
+                model.content = .code(doc)
+                initialSize = Self.preferredCodeSize(availableWidth: availableWidth, availableHeight: availableHeight)
+            } else {
+                model.content = .text(entry.preview, customTitle: customTitle)
+                initialSize = Self.preferredTextSize(
+                    entry.preview,
+                    hasTitle: customTitle != nil,
+                    availableWidth: availableWidth,
+                    availableHeight: availableHeight
+                )
+            }
+        } else {
+            model.content = .loading
+            initialSize = (380, 180)
+        }
+
+        showPanel(preferredSize: initialSize, anchor: anchor, animateTransition: animateTransition)
+
+        guard let session = runtime.session else { return }
+        let backingScale = Double(panel?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        let maxDecodePx = max(1520, Int(ceil(max(availableWidth, availableHeight) * backingScale)))
+        loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadLocalContent(
+                entry: entry,
+                customTitle: customTitle,
+                session: session,
+                anchor: anchor,
+                maxDecodePx: maxDecodePx
+            )
+        }
+    }
+
+    func hide() {
+        loadTask?.cancel()
+        loadTask = nil
+        currentEntryID = nil
+        currentAnchor = nil
+        removeKeyMonitor()
+        panel?.orderOut(nil)
+        model.content = .loading
+    }
+
+    private func loadLocalContent(
+        entry: HistoryEntry,
+        customTitle: String?,
+        session: HistorySession,
+        anchor: AnchorGeometry,
+        maxDecodePx: Int
+    ) async {
+        let targetID = entry.id
+        guard entry.availability == .local else { return }
+
+        if entry.formats.contains(FinderHistoryReference.format) {
+            guard case .local(let urls) = try? await session.fileReference(targetID) else { return }
+            guard !Task.isCancelled, currentEntryID == targetID, isVisible else { return }
+            let existing = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+            if existing.count == 1,
+               let onlyURL = existing.first,
+               UTType(filenameExtension: onlyURL.pathExtension)?.conforms(to: .image) == true {
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    Self.decodeHoverImage(url: onlyURL, maxPixelSize: maxDecodePx)
+                }.value
+                guard !Task.isCancelled, currentEntryID == targetID, isVisible else { return }
+                if let decoded {
+                    let image = NSImage(
+                        cgImage: decoded.cgImage,
+                        size: NSSize(width: decoded.cgImage.width, height: decoded.cgImage.height)
+                    )
+                    model.content = .image(image, pixelSize: "\(decoded.originalWidth) × \(decoded.originalHeight)")
+                    let nextSize = DockHoverPreviewLayout.fittedImageSize(
+                        pixelWidth: Double(decoded.originalWidth),
+                        pixelHeight: Double(decoded.originalHeight),
+                        availableWidth: anchor.availableWidth,
+                        availableHeight: anchor.availableHeight
+                    )
+                    refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
+                    return
+                }
+            }
+
+            let sourceURLs = existing.isEmpty ? urls : existing
+            guard !sourceURLs.isEmpty else {
+                model.content = .unavailable("原文件已移动或不在本机")
+                return
+            }
+            let items = sourceURLs.prefix(8).map {
+                HistoryDockHoverPreviewModel.FileItem(name: $0.lastPathComponent, path: $0.path)
+            }
+            let icon = existing.first.map { NSWorkspace.shared.icon(forFile: $0.path) }
+            model.content = .files(items: items, totalCount: sourceURLs.count, icon: icon, customTitle: customTitle)
+            model.metaLabel = sourceURLs.count == 1 ? "1 个文件" : "\(sourceURLs.count) 个文件"
+            let rowsHeight = Double(min(items.count, 5)) * 42.0
+            let titleExtra = customTitle != nil ? 34.0 : 0.0
+            let nextSize = (width: min(500.0, anchor.availableWidth), height: min(360.0, max(168.0, rowsHeight + 68.0 + titleExtra)))
+            refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
+            return
+        }
+
+        guard let materialized = try? await session.publication(targetID) else {
+            if !Task.isCancelled, currentEntryID == targetID, case .loading = model.content {
+                model.content = .unavailable("暂时无法加载本地预览")
+            }
+            return
+        }
+        guard !Task.isCancelled, currentEntryID == targetID, isVisible else { return }
+
+        if let data = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"] {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                Self.decodeHoverImage(data: data, maxPixelSize: maxDecodePx)
+            }.value
+            guard !Task.isCancelled, currentEntryID == targetID, isVisible else { return }
+            guard let decoded else {
+                if case .loading = model.content {
+                    model.content = .unavailable("无法解码此图片预览")
+                }
+                return
+            }
+            let image = NSImage(
+                cgImage: decoded.cgImage,
+                size: NSSize(width: decoded.cgImage.width, height: decoded.cgImage.height)
+            )
+            model.content = .image(image, pixelSize: "\(decoded.originalWidth) × \(decoded.originalHeight)")
+            let nextSize = DockHoverPreviewLayout.fittedImageSize(
+                pixelWidth: Double(decoded.originalWidth),
+                pixelHeight: Double(decoded.originalHeight),
+                availableWidth: anchor.availableWidth,
+                availableHeight: anchor.availableHeight
+            )
+            refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
+            return
+        }
+
+        let resolvedText: String? = {
+            if let textData = materialized.bytes["public.utf8-plain-text"],
+               let text = String(data: textData, encoding: .utf8),
+               !text.isEmpty {
+                return text
+            }
+            if let rtfData = materialized.bytes["public.rtf"],
+               let attributed = NSAttributedString(rtf: rtfData, documentAttributes: nil),
+               !attributed.string.isEmpty {
+                return attributed.string
+            }
+            return nil
+        }()
+
+        guard let fullText = resolvedText else {
+            if case .loading = model.content {
+                model.content = .unavailable("此剪贴板格式暂不支持悬停预览")
+            }
+            return
+        }
+
+        let trimmedFull = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if HistoryCardKind.linkURL(in: trimmedFull) != nil {
+            let parts = HistoryCardKind.linkParts(in: trimmedFull)
+            model.content = .link(urlString: trimmedFull, host: parts?.host, customTitle: customTitle)
+            model.metaLabel = "URL"
+            let nextSize = Self.preferredLinkSize(
+                trimmedFull,
+                hasTitle: customTitle != nil,
+                availableWidth: anchor.availableWidth,
+                availableHeight: anchor.availableHeight
+            )
+            refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
+            return
+        }
+
+        model.metaLabel = "\(fullText.count) 字符"
+        if let doc = HistoryPanelCodeDocument.detect(fullText) {
+            model.content = .code(doc)
+            let nextSize = Self.preferredCodeSize(availableWidth: anchor.availableWidth, availableHeight: anchor.availableHeight)
+            refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
+        } else {
+            model.content = .text(fullText, customTitle: customTitle)
+            let nextSize = Self.preferredTextSize(
+                fullText,
+                hasTitle: customTitle != nil,
+                availableWidth: anchor.availableWidth,
+                availableHeight: anchor.availableHeight
+            )
+            refineFrameIfNeeded(preferredSize: nextSize, anchor: anchor)
+        }
+    }
+
+    private func showPanel(
+        preferredSize: (width: Double, height: Double),
+        anchor: AnchorGeometry,
+        animateTransition: Bool
+    ) {
+        let panel = ensurePanel()
+        panel.appearance = NSApp.appearance
+        let targetHoverRect = DockHoverPreviewLayout.frameAboveDock(
+            cardRect: anchor.cardRect,
+            dockRect: anchor.dockRect,
+            visibleScreen: anchor.visibleScreen,
+            preferredSize: preferredSize
+        )
+        let targetFrame = Self.nsRect(from: targetHoverRect)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if animateTransition, panel.isVisible {
+            panel.alphaValue = 1
+            if reduceMotion {
+                panel.setFrame(targetFrame, display: true)
+            } else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.16
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().setFrame(targetFrame, display: true)
+                }
+            }
+            panel.orderFrontRegardless()
+        } else if panel.isVisible {
+            panel.alphaValue = 1
+            panel.setFrame(targetFrame, display: true)
+            panel.orderFrontRegardless()
+        } else {
+            panel.setFrame(targetFrame, display: true)
+            if reduceMotion {
+                panel.alphaValue = 1
+                panel.orderFrontRegardless()
+            } else {
+                panel.alphaValue = 0
+                panel.orderFrontRegardless()
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.14
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 1
+                }
+            }
+        }
+        installKeyMonitor()
+    }
+
+    private func refineFrameIfNeeded(preferredSize: (width: Double, height: Double), anchor: AnchorGeometry) {
+        guard let panel, panel.isVisible else { return }
+        let targetHoverRect = DockHoverPreviewLayout.frameAboveDock(
+            cardRect: anchor.cardRect,
+            dockRect: anchor.dockRect,
+            visibleScreen: anchor.visibleScreen,
+            preferredSize: preferredSize
+        )
+        let targetFrame = Self.nsRect(from: targetHoverRect)
+        let deltaW = abs(panel.frame.width - targetFrame.width)
+        let deltaH = abs(panel.frame.height - targetFrame.height)
+        let deltaX = abs(panel.frame.origin.x - targetFrame.origin.x)
+        let deltaY = abs(panel.frame.origin.y - targetFrame.origin.y)
+        guard deltaW > 8 || deltaH > 8 || deltaX > 8 || deltaY > 2 else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.setFrame(targetFrame, display: true)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.14
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        }
+    }
+
+    private func ensurePanel() -> HistoryHoverPreviewPanel {
+        if let panel { return panel }
+        let created = HistoryHoverPreviewPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 260),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        created.isFloatingPanel = true
+        created.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        created.hidesOnDeactivate = false
+        created.isReleasedWhenClosed = false
+        created.isOpaque = false
+        created.backgroundColor = .clear
+        created.hasShadow = true
+
+        let hosting = NSHostingController(rootView: HoverPreviewRootView(model: model))
+        hosting.sizingOptions = []
+        hosting.view.wantsLayer = true
+        hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.view.autoresizingMask = [.width, .height]
+
+        let container = HoverTrackingContainerView(frame: NSRect(origin: .zero, size: created.frame.size))
+        container.autoresizingMask = [.width, .height]
+        container.onHoverChanged = { [weak self] inside in
+            self?.onPointerHoverChanged?(inside)
+        }
+        hosting.view.frame = container.bounds
+        container.addSubview(hosting.view)
+        created.contentView = container
+
+        self.hostingController = hosting
+        self.trackingContainer = container
+        self.panel = created
+        return created
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let handled: Bool = MainActor.assumeIsolated {
+                guard let self, self.isVisible, event.window === self.panel else { return false }
+                let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                guard modifiers.isEmpty else { return false }
+                switch event.keyCode {
+                case 53: // Esc
+                    self.onRequestDismiss?()
+                    return true
+                case 49: // Space
+                    self.onRequestSpaceQuickLook?()
+                    return true
+                default:
+                    return false
+                }
+            }
+            return handled ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        keyMonitor = nil
+    }
+
+    private static func hoverRect(from rect: NSRect) -> DockHoverRect {
+        DockHoverRect(
+            minX: Double(rect.minX),
+            minY: Double(rect.minY),
+            width: Double(rect.width),
+            height: Double(rect.height)
+        )
+    }
+
+    private static func nsRect(from rect: DockHoverRect) -> NSRect {
+        NSRect(
+            x: round(rect.minX),
+            y: round(rect.minY),
+            width: round(rect.width),
+            height: round(rect.height)
+        )
+    }
+
+    private static func pixelDimensions(for image: NSImage) -> (width: Int, height: Int) {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return (rep.pixelsWide, rep.pixelsHigh)
+        }
+        return (max(1, Int(round(image.size.width))), max(1, Int(round(image.size.height))))
+    }
+
+    private static func preferredCodeSize(availableWidth: Double, availableHeight: Double) -> (width: Double, height: Double) {
+        (min(640, max(360, availableWidth * 0.72)), min(460, max(220, availableHeight)))
+    }
+
+    private static func preferredLinkSize(
+        _ urlString: String,
+        hasTitle: Bool,
+        availableWidth: Double,
+        availableHeight: Double
+    ) -> (width: Double, height: Double) {
+        let baseWidth = min(560.0, max(360.0, Double(urlString.count) * 7.5 + 72.0))
+        let width = min(baseWidth, max(280.0, availableWidth))
+        let lines = max(1, Int(ceil(Double(urlString.count) / max(32.0, (width - 48.0) / 7.5))))
+        let height = min(280.0, min(availableHeight, max(152.0, Double(lines) * 20.0 + (hasTitle ? 116.0 : 86.0))))
+        return (width, height)
+    }
+
+    private static func preferredTextSize(
+        _ text: String,
+        hasTitle: Bool,
+        availableWidth: Double,
+        availableHeight: Double,
+        extraHeight: Double = 0
+    ) -> (width: Double, height: Double) {
+        let sample = String(text.prefix(4_000))
+        let font = NSFont.systemFont(ofSize: 13.5)
+        let naturalWidth = Double((sample as NSString).size(withAttributes: [.font: font]).width) + 44.0
+        let width = min(580.0, min(max(280.0, availableWidth * 0.68), max(340.0, naturalWidth)))
+        let bounds = (sample as NSString).boundingRect(
+            with: NSSize(width: max(240.0, width - 36.0), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        let chromeHeight = 32.0 + 28.0 + (hasTitle ? 34.0 : 0.0) + extraHeight
+        let height = min(460.0, min(availableHeight, max(148.0, ceil(Double(bounds.height)) * 1.2 + chromeHeight)))
+        return (width, height)
+    }
+
+    private nonisolated static func decodeHoverImage(data: Data, maxPixelSize: Int) -> DecodedHoverImage? {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+            return nil
+        }
+        return decodeHoverImage(source: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func decodeHoverImage(url: URL, maxPixelSize: Int) -> DecodedHoverImage? {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary) else {
+            return nil
+        }
+        return decodeHoverImage(source: source, maxPixelSize: maxPixelSize)
+    }
+
+    private nonisolated static func decodeHoverImage(source: CGImageSource, maxPixelSize: Int) -> DecodedHoverImage? {
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        var rawW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        var rawH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        if let orientation = (props?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value,
+           (5...8).contains(orientation) {
+            swap(&rawW, &rawH)
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1520, maxPixelSize),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let finalW = rawW > 0 ? rawW : cgImage.width
+        let finalH = rawH > 0 ? rawH : cgImage.height
+        return DecodedHoverImage(cgImage: cgImage, originalWidth: finalW, originalHeight: finalH)
+    }
+
+    private struct HoverPreviewRootView: View {
+        @Bindable var model: HistoryDockHoverPreviewModel
+        @Environment(\.colorScheme) private var scheme
+
+        private var containerShape: RoundedRectangle {
+            RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous)
+        }
+
+        var body: some View {
+            VStack(spacing: 0) {
+                contentBody
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                footerBar
+            }
+            .background(DFPalette.contentCanvas(scheme))
+            .clipShape(containerShape)
+            .overlay {
+                containerShape.strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
+            }
+        }
+
+        @ViewBuilder
+        private var contentBody: some View {
+            switch model.content {
+            case .loading:
+                ProgressView("正在加载预览…")
+                    .font(DFType.detail)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            case .image(let image, _):
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            case .code(let document):
+                HistoryPanelCodePreview(document: document)
+
+            case .link(let urlString, let host, let customTitle):
+                VStack(alignment: .leading, spacing: 0) {
+                    if let customTitle {
+                        titleHeader(customTitle)
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DFSpace.s) {
+                            HStack(spacing: DFSpace.s) {
+                                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                    .fill(DFPalette.clipTint("link", scheme).opacity(scheme == .dark ? 0.18 : 0.11))
+                                    .frame(width: 28, height: 28)
+                                    .overlay {
+                                        Image(systemName: "link")
+                                            .font(DFType.scaledIcon(13, weight: .semibold))
+                                            .foregroundStyle(DFPalette.clipTint("link", scheme))
+                                    }
+                                Text(host ?? "链接")
+                                    .font(DFType.title)
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                            }
+                            Text(urlString)
+                                .font(DFType.mono)
+                                .foregroundStyle(DFPalette.accent)
+                                .lineSpacing(3)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(DFSpace.l)
+                    }
+                }
+
+            case .text(let text, let customTitle):
+                VStack(alignment: .leading, spacing: 0) {
+                    if let customTitle {
+                        titleHeader(customTitle)
+                    }
+                    ScrollView {
+                        Text(text)
+                            .font(DFType.body)
+                            .lineSpacing(3.5)
+                            .foregroundStyle(Color.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, DFSpace.l)
+                            .padding(.vertical, DFSpace.m)
+                    }
+                }
+
+            case .files(let items, let totalCount, let icon, let customTitle):
+                VStack(alignment: .leading, spacing: 0) {
+                    if let customTitle {
+                        titleHeader(customTitle)
+                    }
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: DFSpace.s) {
+                            HStack(spacing: DFSpace.s) {
+                                if let icon {
+                                    Image(nsImage: icon)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 28, height: 28)
+                                } else {
+                                    RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                        .fill(DFPalette.clipTint("file", scheme).opacity(scheme == .dark ? 0.18 : 0.11))
+                                        .frame(width: 28, height: 28)
+                                        .overlay {
+                                            Image(systemName: "doc.fill")
+                                                .font(DFType.scaledIcon(13, weight: .semibold))
+                                                .foregroundStyle(DFPalette.clipTint("file", scheme))
+                                        }
+                                }
+                                Text(totalCount == 1 ? "本地文件" : "共 \(totalCount) 个文件")
+                                    .font(DFType.section)
+                                    .foregroundStyle(Color.primary)
+                            }
+
+                            ForEach(items) { item in
+                                VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                                    Text(item.name)
+                                        .font(DFType.bodyMedium)
+                                        .foregroundStyle(Color.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    if !item.path.isEmpty {
+                                        Text(item.path)
+                                            .font(DFType.caption)
+                                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, DFSpace.xs)
+                                .padding(.horizontal, DFSpace.s)
+                                .background(
+                                    DFPalette.control(scheme),
+                                    in: RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
+                                )
+                            }
+
+                            if totalCount > items.count {
+                                Text("还有 \(totalCount - items.count) 个文件…")
+                                    .font(DFType.caption)
+                                    .foregroundStyle(DFPalette.tertiaryText(scheme))
+                            }
+                        }
+                        .padding(DFSpace.l)
+                    }
+                }
+
+            case .remoteOnly(let summary, let image, let customTitle, let originDeviceName):
+                VStack(alignment: .leading, spacing: 0) {
+                    if let customTitle {
+                        titleHeader(customTitle)
+                    }
+                    HStack(spacing: DFSpace.xs) {
+                        Image(systemName: "arrow.down.circle")
+                            .font(DFType.scaledIcon(11.5, weight: .semibold))
+                            .foregroundStyle(DFPalette.accent)
+                        Text("来自 \(originDeviceName) · 点击或按空格获取完整内容")
+                            .font(DFType.caption.weight(.medium))
+                            .foregroundStyle(DFPalette.accent)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, DFSpace.m)
+                    .padding(.vertical, DFSpace.s)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DFPalette.accentFaint)
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(DFPalette.line(scheme))
+                            .frame(height: DFMetrics.hairline)
+                    }
+
+                    if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let summary, !summary.isEmpty {
+                        ScrollView {
+                            Text(summary)
+                                .font(DFType.body)
+                                .lineSpacing(3.5)
+                                .foregroundStyle(Color.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, DFSpace.l)
+                                .padding(.vertical, DFSpace.m)
+                        }
+                    } else {
+                        VStack(spacing: DFSpace.s) {
+                            Image(systemName: "icloud.and.arrow.down")
+                                .font(DFType.scaledIcon(22, weight: .regular))
+                                .foregroundStyle(DFPalette.secondaryText(scheme))
+                            Text("内容保存在 \(originDeviceName)")
+                                .font(DFType.detail)
+                                .foregroundStyle(DFPalette.secondaryText(scheme))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+
+            case .unavailable(let message):
+                VStack(spacing: DFSpace.s) {
+                    DFIcon(.alert, size: 20)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                    Text(message)
+                        .font(DFType.detail)
+                        .foregroundStyle(DFPalette.secondaryText(scheme))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+
+        private func titleHeader(_ title: String) -> some View {
+            Text(title)
+                .font(DFType.section)
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, DFSpace.l)
+                .padding(.vertical, DFSpace.s)
+                .background(DFPalette.glassBlockSubtle(scheme))
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(DFPalette.line(scheme))
+                        .frame(height: DFMetrics.hairline)
+                }
+        }
+
+        private var footerBar: some View {
+            HStack(spacing: DFSpace.s) {
+                if case .image(_, let pixelSize) = model.content {
+                    DFGlassMicroBadge(pixelSize)
+                }
+                if !model.metaLabel.isEmpty {
+                    DFGlassMicroBadge(model.metaLabel)
+                }
+                if !model.sourceLabel.isEmpty {
+                    DFGlassMicroBadge(model.sourceLabel)
+                }
+                Spacer(minLength: DFSpace.s)
+                Text("空格大图预览")
+                    .font(DFType.tiny)
+                    .foregroundStyle(DFPalette.tertiaryText(scheme))
+            }
+            .padding(.horizontal, DFSpace.m)
+            .frame(height: 32)
+            .background(DFPalette.contentCanvas(scheme))
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(DFPalette.line(scheme))
+                    .frame(height: DFMetrics.hairline)
+            }
         }
     }
 }
