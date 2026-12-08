@@ -45,7 +45,16 @@ final class RemoteAppWindowModel: ObservableObject {
         }
     }
 
+    @Published var clarity: RemoteAppClarity {
+        didSet {
+            guard oldValue != clarity else { return }
+            UserDefaults.standard.set(clarity.rawValue, forKey: Self.clarityDefaultsKey)
+            onClarityChanged?()
+        }
+    }
+    var onClarityChanged: (() -> Void)?
     var onChromeStyleChanged: ((Bool) -> Void)?
+    private static let clarityDefaultsKey = "df.native.remoteApp.clarity"
     var onCapsuleHoverChanged: ((Bool) -> Void)?
     private static let chromeModeDefaultsKey = "df.native.remoteApp.seamlessChrome"
 
@@ -54,6 +63,8 @@ final class RemoteAppWindowModel: ObservableObject {
         self.windowTitle = app.name
         self.peerName = peerName
         self.appIcon = app.iconPNG.flatMap { NSImage(data: $0) }
+        self.clarity = UserDefaults.standard.string(forKey: Self.clarityDefaultsKey)
+            .flatMap(RemoteAppClarity.init(rawValue:)) ?? .auto
         if UserDefaults.standard.object(forKey: Self.chromeModeDefaultsKey) != nil {
             self.seamlessNativeChrome = UserDefaults.standard.bool(forKey: Self.chromeModeDefaultsKey)
         } else {
@@ -150,6 +161,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
         setupContentHierarchy(in: window)
         configureCanvasCallbacks()
+        model.onClarityChanged = { [weak self] in self?.scheduleDebouncedVirtualResize() }
         model.onChromeStyleChanged = { [weak self] _ in
             self?.applyChromeStyle()
         }
@@ -381,7 +393,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
         let screen = window?.screen ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 120, y: 120, width: 1440, height: 900)
-        let scale = Double(window?.backingScaleFactor ?? screen?.backingScaleFactor ?? 2.0)
+        let scale = model.clarity.scaleFactor(backing: Double(window?.backingScaleFactor ?? screen?.backingScaleFactor ?? 2.0))
 
         let callbacks = RemoteViewerCallbacks(
             onSurface: { [weak self] meta in
@@ -566,7 +578,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             let content = window.contentLayoutRect.size
             let ratio = max(0.25, self.viewScale)
             let size = CGSize(width: content.width / ratio, height: content.height / ratio)
-            let scale = Double(window.backingScaleFactor)
+            let scale = self.model.clarity.scaleFactor(backing: Double(window.backingScaleFactor))
             // 窗口已经贴合远端画面时不再请求，避免对端反复重排应用窗口。
             guard abs(size.width - self.surfaceSize.width) > 2
                 || abs(size.height - self.surfaceSize.height) > 2
@@ -931,6 +943,20 @@ private struct RemoteAppWindowOverlayView: View {
                     Button("刷新画面（重新同步关键帧）", action: onRefreshKeyFrame)
                 }
 
+                Section("清晰度") {
+                    ForEach(RemoteAppClarity.allCases) { option in
+                        Button {
+                            model.clarity = option
+                        } label: {
+                            if option == model.clarity {
+                                Label(option.title, systemImage: "checkmark")
+                            } else {
+                                Text(option.title)
+                            }
+                        }
+                    }
+                }
+
                 Section("窗口外观") {
                     Button {
                         model.seamlessNativeChrome = true
@@ -1086,6 +1112,28 @@ private struct RemoteWindowDragHandle: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             window?.performDrag(with: event)
+        }
+    }
+}
+
+/// 远程应用虚拟屏的渲染倍率：窗口大小不变，只改远端画面的像素密度。
+enum RemoteAppClarity: String, CaseIterable, Identifiable {
+    case auto, standard, high
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: "自动（跟随本机屏幕）"
+        case .standard: "标准 1x · 省带宽"
+        case .high: "高清 2x · 更锐利"
+        }
+    }
+
+    func scaleFactor(backing: Double) -> Double {
+        switch self {
+        case .auto: backing
+        case .standard: 1
+        case .high: 2
         }
     }
 }
