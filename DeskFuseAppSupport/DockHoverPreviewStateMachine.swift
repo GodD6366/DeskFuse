@@ -273,8 +273,8 @@ public enum DockHoverPreviewLayout {
         guard pixelWidth > 0, pixelHeight > 0 else {
             return (280, 160)
         }
-        let maxImageWidth = max(1, min(availableWidth * 0.72, 760))
-        let maxImageHeight = max(1, min(max(140, availableHeight - footerHeight), 560))
+        let maxImageWidth = max(1, min(availableWidth * 0.8, 960))
+        let maxImageHeight = max(1, min(max(140, availableHeight - footerHeight), 720))
         let scale = min(1.0, min(maxImageWidth / pixelWidth, maxImageHeight / pixelHeight))
         let fitW = pixelWidth * scale
         let fitH = pixelHeight * scale

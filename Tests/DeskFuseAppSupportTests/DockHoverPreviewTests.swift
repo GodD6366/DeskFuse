@@ -193,7 +193,7 @@ struct DockHoverPreviewTests {
             availableWidth: 1416,
             availableHeight: 558
         )
-        #expect(landscape.width <= 760 + 0.001)
+        #expect(landscape.width <= 960 + 0.001)
         #expect(landscape.height <= 558 + 0.001)
         let landscapeImageHeight = landscape.height - 32
         #expect(abs((landscape.width / landscapeImageHeight) - (1920.0 / 1080.0)) < 0.01)

@@ -494,8 +494,8 @@ internal sealed class ClipboardHoverPreviewWindow : Window
         var effectiveKind = ClipboardPanelFormatting.EffectiveKind(item);
         if (effectiveKind == "image")
         {
-            double maxImgW = Math.Max(260, Math.Min(760, availableW * 0.72));
-            double maxImgH = Math.Max(78, Math.Min(560, availableH - FooterHeightDip));
+            double maxImgW = Math.Max(260, Math.Min(960, availableW * 0.8));
+            double maxImgH = Math.Max(78, Math.Min(720, availableH - FooterHeightDip));
             double maxTotalH = maxImgH + FooterHeightDip;
 
             if (item.ImageWidth > 0 && item.ImageHeight > 0)
@@ -521,20 +521,20 @@ internal sealed class ClipboardHoverPreviewWindow : Window
         {
             var urlText = string.IsNullOrWhiteSpace(fullText) ? item.Preview : fullText.Trim();
             int estLines = Math.Clamp((int)Math.Ceiling(Math.Max(1, urlText.Length) / 50.0), 1, 8);
-            logicalW = ClampSafe(urlText.Length > 70 ? 520 : 440, 320, Math.Min(600, availableW));
-            logicalH = ClampSafe(86 + estLines * 20 + FooterHeightDip, 140, Math.Min(320, availableH));
+            logicalW = ClampSafe(urlText.Length > 70 ? 620 : 520, 380, Math.Min(720, availableW));
+            logicalH = ClampSafe(86 + estLines * 20 + FooterHeightDip, 170, Math.Min(380, availableH));
         }
         else if (ClipboardPanelFormatting.LooksLikeCode(fullText))
         {
-            int estLines = EstimateWrappedLines(fullText, charsPerLine: 64, maxLines: 22);
-            logicalW = ClampSafe(580, 340, Math.Min(680, availableW));
-            logicalH = ClampSafe(56 + estLines * 20 + FooterHeightDip, 160, Math.Min(460, availableH));
+            int estLines = EstimateWrappedLines(fullText, charsPerLine: 80, maxLines: 28);
+            logicalW = ClampSafe(720, 400, Math.Min(820, availableW));
+            logicalH = ClampSafe(56 + estLines * 20 + FooterHeightDip, 200, Math.Min(600, availableH));
         }
         else
         {
-            int estLines = EstimateWrappedLines(fullText, charsPerLine: 44, maxLines: 18);
-            logicalW = ClampSafe(fullText.Length > 180 || estLines > 4 ? 520 : 420, 300, Math.Min(600, availableW));
-            logicalH = ClampSafe(38 + estLines * 21.5 + FooterHeightDip, 130, Math.Min(420, availableH));
+            int estLines = EstimateWrappedLines(fullText, charsPerLine: 54, maxLines: 24);
+            logicalW = ClampSafe(fullText.Length > 180 || estLines > 4 ? 640 : 500, 340, Math.Min(720, availableW));
+            logicalH = ClampSafe(38 + estLines * 21.5 + FooterHeightDip, 160, Math.Min(560, availableH));
         }
 
         int preferredWidthPx = (int)Math.Round(logicalW * scale);
