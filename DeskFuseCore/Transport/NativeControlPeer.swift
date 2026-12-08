@@ -93,6 +93,9 @@ public final class NativeControlPeer {
     public var dataStreamsAvailable: Bool {
         isActive && socket.supportsDataStreams && session?.negotiated.contains([.transfer, .dataStreams]) == true
     }
+    public var transferLinkAvailable: Bool {
+        isActive && session?.negotiated.contains([.transfer, .bulk, .transferLink]) == true
+    }
     public var largeTransferChunksAvailable: Bool {
         dataStreamsAvailable && session?.negotiated.contains(.largeTransferChunks) == true
     }

@@ -245,7 +245,7 @@ struct TransferConnectionTests {
 
     /// 正文走 main 数据流时 Bulk 会因空闲被关闭；这不能暂停接收或撤掉发送端读流（实机：>30s 的文件最后报「文件操作未完成」）。
     @Test(arguments: [MainTransportMode.automatic, .tcp])
-    func bulkIdleCloseDoesNotInterruptDataStreamTransfer(mode: MainTransportMode) async throws {
+    func transferLinkCloseMidTransferResumesAutomatically(mode: MainTransportMode) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let local = try NativeIdentity.ephemeral(), remote = try NativeIdentity.ephemeral()
@@ -262,7 +262,8 @@ struct TransferConnectionTests {
         let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
         try client.connect(host: .ipv4(.loopback), port: port)
         try await wait { client.isActive && server.isActive }
-        try #require(client.dataStreamsAvailable && server.dataStreamsAvailable)
+        // 双方协商独立传输链路：文件正文走 Bulk 连接，不占主连接。
+        try #require(client.transferLinkAvailable && server.transferLinkAvailable)
         let sendingBulk = ClipboardBulkTransport(main: client, bindHost: .ipv4(.loopback)), receivingBulk = ClipboardBulkTransport(main: server, bindHost: .ipv4(.loopback))
         defer { sendingBulk.stop(); receivingBulk.stop() }
         let sender = TransferConnection(main: client, bulk: sendingBulk, library: try await .open(directory: first.appendingPathComponent("cache")))
@@ -277,7 +278,7 @@ struct TransferConnectionTests {
         var statuses: [UUID: OutgoingTransferState] = [:]
         sender.onOutgoingStatus = { statuses = $0 }
         try await sender.share([source])
-        // 正文传到一半时模拟 Bulk 空闲关闭（实机只在 Bulk 无流量 30s 后发生一次）。
+        // 正文传到一半时 Bulk 断开：接收端按已落盘进度自动续传，不留失败状态。
         try await wait { (receiver.items.first?.progress?.receivedBytes ?? 0) > 0 }
         let midway = receiver.items.first?.progress?.receivedBytes ?? 0
         try #require(midway < UInt64(payload.count))
@@ -388,6 +389,7 @@ private final class TestMainLink: TransferMainLink {
     func openDataStream(_ header: MainDataStreamHeader) throws -> UInt32 { throw TransferError.closed }
     func sendDataStream(_ bytes: Data, on id: UInt32) throws { throw TransferError.closed }
     var largeTransferChunksAvailable: Bool { false }
+    var transferLinkAvailable: Bool { false }
     func consumeDataStream(_ id: UInt32, maximum: Int) throws -> Data { throw TransferError.closed }
     func closeDataStream(_ id: UInt32) { }
 }

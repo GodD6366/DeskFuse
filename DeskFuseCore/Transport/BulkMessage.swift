@@ -23,8 +23,11 @@ public enum BulkControlMessage: Equatable, Sendable {
     }
 }
 public enum BulkMessage: Equatable, Sendable {
+    /// 剪贴板 Blob 与旧版文件回退的单条上限。
     public static let maximumPayloadBytes = 32 * 1024
-    public static let maximumBodyBytes = maximumPayloadBytes + 49
+    /// 协商 `.transferLink` 后文件分块整条走 Bulk（最大一个 256 KiB 分块消息）；只放宽接收上限，发送端按清单分块决定。
+    public static let maximumLinkPayloadBytes = TransferBulkMessage.maximumEncodedBytes
+    public static let maximumBodyBytes = maximumLinkPayloadBytes + 49
     private static let magic = Data("DF2BULK1".utf8)
     case hello(ControlBinding, ticket: UUID)
     case ready(ControlBinding, ticket: UUID)
@@ -35,7 +38,7 @@ public enum BulkMessage: Equatable, Sendable {
         case let .hello(binding, ticket): body = Data([1]) + Self.magic + binding.sessionID.bulkBytes + binding.generation.bulkBytes + ticket.bulkBytes
         case let .ready(binding, ticket): body = Data([2]) + Self.magic + binding.sessionID.bulkBytes + binding.generation.bulkBytes + ticket.bulkBytes
         case let .payload(bytes):
-            guard !bytes.isEmpty, bytes.count <= Self.maximumPayloadBytes else { throw BulkProtocolError.tooLarge }
+            guard !bytes.isEmpty, bytes.count <= Self.maximumLinkPayloadBytes else { throw BulkProtocolError.tooLarge }
             body = Data([3]) + bytes
         }
         return UInt32(body.count).littleEndianData + body
@@ -44,7 +47,7 @@ public enum BulkMessage: Equatable, Sendable {
         let bytes = Data(bytes)
         guard let tag = bytes.first else { throw BulkProtocolError.malformed }
         if tag == 3 {
-            guard (2...(1 + maximumPayloadBytes)).contains(bytes.count) else { throw BulkProtocolError.tooLarge }
+            guard (2...(1 + maximumLinkPayloadBytes)).contains(bytes.count) else { throw BulkProtocolError.tooLarge }
             return .payload(Data(bytes.dropFirst()))
         }
         guard (tag == 1 || tag == 2), bytes.count == 49, Data(bytes[1..<9]) == magic else { throw BulkProtocolError.malformed }

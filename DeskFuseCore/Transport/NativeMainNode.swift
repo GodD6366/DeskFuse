@@ -125,6 +125,7 @@ public final class NativeMainNode {
     public var updateReceiveChunkMaximum: Int { socket?.updateReceiveChunkMaximum ?? 0 }
     public var dataStreamsAvailable: Bool { isActive && socket?.dataStreamsAvailable == true }
     public var largeTransferChunksAvailable: Bool { isActive && socket?.largeTransferChunksAvailable == true }
+    public var transferLinkAvailable: Bool { isActive && socket?.transferLinkAvailable == true }
     public var isMainInitiator: Bool { socket?.isMainInitiator == true }
     public var audioAvailable: Bool { isActive && socket?.audioAvailable == true }
     public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
@@ -136,7 +137,10 @@ public final class NativeMainNode {
     }
     public var bulkBytesPerSecond: UInt64 {
         if let rtt = controlRoundTripMilliseconds, rtt >= 150 { return 16 * 1024 * 1024 }
-        return inputRecentlyActive ? 64 * 1024 * 1024 : 512 * 1024 * 1024
+        // 独立传输链路空闲时不应成为瓶颈（雷电直连可达 GB/s）；键鼠或音频活跃时让路给实时流。
+        let audio = audioMediaStatus
+        let realtime = inputRecentlyActive || audio.sendArmed || audio.receiveArmed
+        return realtime ? 64 * 1024 * 1024 : 4 * 1024 * 1024 * 1024
     }
     /// Bulk connects only to the already authenticated main endpoint's host.
     /// The peer supplies a port, never a redirect hostname or URL.
@@ -191,7 +195,7 @@ public final class NativeMainNode {
         // bit still falls back to the Bulk socket.
         var normalized = options
         if normalized.capabilities.contains([.transfer, .bulk]) {
-            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union([.dataStreams, .largeTransferChunks]),
+            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink]),
                                                required: normalized.required,
                                                receiveMaximum: normalized.receiveMaximum)
         }

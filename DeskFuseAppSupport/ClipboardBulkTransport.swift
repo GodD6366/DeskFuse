@@ -3,9 +3,9 @@ import Foundation
 import Network
 
 /// Per-main, on-demand Bulk socket owner. It carries clipboard objects, file
-/// relay state (Done/Cancel/Unavailable), and the legacy file-body fallback
-/// when the peer never negotiated main `.data` streams. Independent file
-/// bodies travel on `NativeMainNode` data streams instead. A listener/connector
+/// relay state (Done/Cancel/Unavailable) and file bodies: with `.transferLink`
+/// this is the dedicated transfer connection; peers without it use main `.data`
+/// streams, and the oldest peers fall back to Bulk bodies as before. A listener/connector
 /// is never an object authorization; the clipboard FIFO checks every Offer and
 /// Blob itself.
 @MainActor
@@ -27,8 +27,10 @@ public final class ClipboardBulkTransport {
     private enum Lane { case state, clipboard, transfer }
     private struct Outbound {
         let bytes: Data
-        let completion: CheckedContinuation<Void, any Error>
+        /// nil：文件分块入队即返回，读盘与写网络重叠；写失败会关闭 Bulk，由传输层按断链续传。
+        let completion: CheckedContinuation<Void, any Error>?
     }
+    private var capacityWaiters: [CheckedContinuation<Void, any Error>] = []
     private var stateQueue: [Outbound] = []
     private var clipboardQueue: [Outbound] = []
     private var transferQueue: [Outbound] = []
@@ -38,7 +40,7 @@ public final class ClipboardBulkTransport {
     private var outboundEpoch: UInt64 = 0
     private var turn = 0
     private static let maximumOutbound = 64
-    private static let maximumOutboundBytes = 1024 * 1024
+    private static let maximumOutboundBytes = 4 * 1024 * 1024
     public static let maximumAttempts = 16
 
     public init(main: NativeMainNode, bindHost: NWEndpoint.Host? = nil) {
@@ -89,7 +91,22 @@ public final class ClipboardBulkTransport {
         case .done, .cancel, .unavailable: lane = .state
         case .pull, .chunk: lane = .transfer
         }
-        try await enqueue(try message.encoded(), lane: lane)
+        if lane == .transfer { try await enqueueDetached(try message.encoded()) }
+        else { try await enqueue(try message.encoded(), lane: lane) }
+    }
+    private func enqueueDetached(_ bytes: Data) async throws {
+        while isActive, node != nil, !(outboundCount < Self.maximumOutbound && bytes.count <= Self.maximumOutboundBytes - outboundBytes) {
+            try Task.checkCancellation()
+            try await withCheckedThrowingContinuation { capacityWaiters.append($0) }
+        }
+        guard isActive, node != nil else { throw BulkProtocolError.notReady }
+        transferQueue.append(Outbound(bytes: bytes, completion: nil))
+        outboundBytes += bytes.count
+        pumpOutbound()
+    }
+    private func wakeCapacityWaiters(_ error: (any Error)? = nil) {
+        let waiters = capacityWaiters; capacityWaiters.removeAll()
+        for waiter in waiters { if let error { waiter.resume(throwing: error) } else { waiter.resume() } }
     }
     /// Synchronously close socket and waiters; disk cleanup belongs to the FIFO.
     public func stop() {
@@ -163,10 +180,11 @@ public final class ClipboardBulkTransport {
         else { next = nil }
         guard let next else { return }
         outboundBytes -= next.bytes.count
+        wakeCapacityWaiters()
         pumping = true
         let epoch = outboundEpoch
         Task { [weak self, node] in
-            guard let self else { next.completion.resume(throwing: BulkProtocolError.closed); return }
+            guard let self else { next.completion?.resume(throwing: BulkProtocolError.closed); return }
             do {
                 try await node.send(next.bytes)
                 self.finish(next, error: nil, node: node, epoch: epoch)
@@ -175,24 +193,25 @@ public final class ClipboardBulkTransport {
     }
     private func finish(_ pending: Outbound, error: (any Error)?, node: NativeBulkNode, epoch: UInt64) {
         guard epoch == outboundEpoch, self.node === node, !isStopped else {
-            pending.completion.resume(throwing: BulkProtocolError.closed)
+            pending.completion?.resume(throwing: BulkProtocolError.closed)
             return
         }
         pumping = false
         if let error {
-            pending.completion.resume(throwing: error)
+            pending.completion?.resume(throwing: error)
             failQueued(error)
             if self.node === node { node.close(reason: "bulk-send:\(error)") }
             return
         }
-        pending.completion.resume()
+        pending.completion?.resume()
         pumpOutbound()
     }
     private func failQueued(_ error: any Error) {
         let pending = stateQueue + clipboardQueue + transferQueue
         stateQueue.removeAll(); clipboardQueue.removeAll(); transferQueue.removeAll()
         outboundBytes = 0
-        for item in pending { item.completion.resume(throwing: error) }
+        for item in pending { item.completion?.resume(throwing: error) }
+        wakeCapacityWaiters(error)
     }
     private func receive(_ message: BulkControlMessage) {
         guard !isStopped, main.isActive else { return }
