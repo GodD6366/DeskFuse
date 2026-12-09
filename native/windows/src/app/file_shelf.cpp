@@ -1,6 +1,7 @@
 #include "app/file_shelf.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include "common/crypto.hpp"
 
 namespace dfw {
@@ -23,15 +24,21 @@ FileShelf::~FileShelf() {
     std::error_code ignored;
     std::filesystem::remove_all(cache_, ignored);
 }
-void FileShelf::signal(std::uint8_t kind, std::optional<Uuid> id, bool enabled) {
+void FileShelf::signal(std::uint8_t kind, std::optional<Uuid> id, bool enabled,
+                       std::optional<std::pair<double, double>> anchor) {
     Bytes message;
     append(message, std::string_view("DF2XFER1")); message.push_back(kind);
     if (id) append(message, *id);
     if (kind == 10) message.push_back(enabled);
+    if (kind == 6 && syncSupported_ && anchor &&
+        std::isfinite(anchor->first) && std::isfinite(anchor->second)) {
+        storeDouble(message, std::clamp(anchor->first, 0.0, 1.0));
+        storeDouble(message, std::clamp(anchor->second, 0.0, 1.0));
+    }
     callbacks_.sendControl(message);
 }
-void FileShelf::configure(std::optional<Binding> binding, bool participant) {
-    if (binding == binding_ && local_ == participant) return;
+void FileShelf::configure(std::optional<Binding> binding, bool participant, bool supportsSync) {
+    if (binding == binding_ && local_ == participant && syncSupported_ == supportsSync) return;
     const bool changed = binding != binding_;
     if (changed || !participant) {
         if (binding_ && local_) signal(10, {}, false);
@@ -40,12 +47,14 @@ void FileShelf::configure(std::optional<Binding> binding, bool participant) {
     if (changed) peer_ = false;
     binding_ = binding;
     local_ = participant && binding_.has_value();
+    syncSupported_ = supportsSync && binding_.has_value();
     if (binding_ && (changed || local_)) signal(10, {}, local_);
     if (participating()) beginSharing();
 }
 void FileShelf::stopSharing() {
     for (auto& [id, job] : jobs_) job->cancel();
     revealed_ = false;
+    pendingAnchor_.reset();
     jobs_.clear(); advertised_.clear(); reservations_.clear(); cacheBytes_ = 0;
     std::erase_if(entries_, [](const Entry& entry) { return !entry.local; });
     std::error_code ignored;
@@ -58,12 +67,23 @@ void FileShelf::setPeerParticipation(bool enabled) {
     if (!peer_) stopSharing(); else if (participating()) beginSharing();
 }
 void FileShelf::beginSharing() {
-    if (revealed_) { signal(6); revealed_ = false; }
+    if (revealed_) { signal(6, {}, false, pendingAnchor_); revealed_ = false; pendingAnchor_.reset(); }
     for (const auto& entry : entries_) if (entry.local) announce(entry);
 }
-void FileShelf::reveal() {
-    if (participating()) signal(6);
-    else if (binding_ && local_) revealed_ = true;
+void FileShelf::reveal(std::optional<std::pair<double, double>> anchor) {
+    if (anchor && std::isfinite(anchor->first) && std::isfinite(anchor->second)) {
+        anchorX_ = std::clamp(anchor->first, 0.0, 1.0);
+        anchorY_ = std::clamp(anchor->second, 0.0, 1.0);
+        hasAnchor_ = true;
+        anchor = std::make_pair(anchorX_, anchorY_);
+    }
+    if (participating()) signal(6, {}, false, anchor);
+    else if (binding_ && local_) { revealed_ = true; pendingAnchor_ = anchor; }
+}
+void FileShelf::hide() {
+    revealed_ = false;
+    pendingAnchor_.reset();
+    if (participating() && syncSupported_) signal(11);
 }
 void FileShelf::announce(const Entry& entry) {
     if (!participating() || advertised_.contains(entry.id)) return;
@@ -115,7 +135,12 @@ Json FileShelf::snapshot() const {
     Json::Array entries;
     for (const auto& entry : entries_) entries.emplace_back(Json::Object{{"id", uuidString(entry.id)},
         {"name", utf8(entry.path.filename())}, {"path", utf8(entry.path)}, {"isDirectory", entry.folder}});
-    return Json::Object{{"revision", static_cast<std::int64_t>(revision_)}, {"revealSerial", static_cast<std::int64_t>(revealSerial_)},
+    return Json::Object{{"revision", static_cast<std::int64_t>(revision_)},
+        {"revealSerial", static_cast<std::int64_t>(revealSerial_)},
+        {"hideSerial", static_cast<std::int64_t>(hideSerial_)},
+        {"hasAnchor", hasAnchor_},
+        {"anchorX", anchorX_},
+        {"anchorY", anchorY_},
         {"receivingCount", static_cast<std::int64_t>(std::ranges::count_if(jobs_, [this](const auto& job) { return reservations_.contains(job.first); }))},
         {"entries", std::move(entries)}, {"error", error_}};
 }
@@ -130,14 +155,31 @@ bool FileShelf::onControl(const Bytes& payload) {
             }
         }
     }
-    if (kind < 6 || kind > 10) return false;
+    if (kind < 6 || kind > 11) return false;
     if (!binding_) return true;
     if (kind == 10) {
         if (payload.size() == 10 && payload[9] <= 1) setPeerParticipation(payload[9] != 0);
         return true;
     }
     if (!participating()) return true;
-    if (kind == 6 && payload.size() == 9) { ++revealSerial_; ++revision_; return true; }
+    if (kind == 6 && (payload.size() == 9 || payload.size() == 25)) {
+        if (payload.size() == 25) {
+            try {
+                Reader r(std::span<const std::uint8_t>(payload).subspan(9));
+                const double x = r.f64();
+                const double y = r.f64();
+                if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0)
+                    return true;
+                anchorX_ = x; anchorY_ = y; hasAnchor_ = true;
+            } catch (...) {
+                return true;
+            }
+        }
+        ++revealSerial_; ++revision_; return true;
+    }
+    if (kind == 11 && payload.size() == 9) {
+        ++hideSerial_; ++revision_; return true;
+    }
     if (payload.size() < 25) return true;
     Uuid id; std::copy_n(payload.begin() + 9, id.size(), id.begin());
     if (kind == 8 && payload.size() == 25 && advertised_.contains(id)) erase(id);

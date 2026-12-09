@@ -105,6 +105,7 @@ public final class NativeMainNode {
     public var controlRoundTripMilliseconds: UInt64? { socket?.roundTripMilliseconds }
     public var clipboardAvailable: Bool { isActive && socket?.clipboardAvailable == true }
     public var sharedShelfAvailable: Bool { isActive && socket?.sharedShelfAvailable == true }
+    public var sharedShelfSyncAvailable: Bool { isActive && socket?.sharedShelfSyncAvailable == true }
     public var clipboardFilesAvailable: Bool { isActive && socket?.clipboardFilesAvailable == true }
     public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     public var inputAppleFnAvailable: Bool { isActive && socket?.inputAppleFnAvailable == true }

@@ -94,6 +94,8 @@ enum DFMetrics {
     static let windowMinimum = NSSize(width: 1000, height: 660)
     static let fileShelfSize = NSSize(width: 240, height: 240)
     static let fileShelfExpandedSize = NSSize(width: 480, height: 420)
+    /// Transparent canvas margin around the floating glass tray so cutout ambient shadow never clips.
+    static let fileShelfShadowPad: CGFloat = 24
     static let fileShelfStackIcon: CGFloat = 82
     static let clipboardRail: CGFloat = 196
     static let clipboardList: CGFloat = 330
@@ -122,6 +124,14 @@ enum DFShadow {
     static func sheetShadowColor(_ scheme: ColorScheme) -> Color {
         Color.black.opacity(scheme == .dark ? 0.28 : 0.045)
     }
+
+    static let shelfAmbientRadius: CGFloat = 18
+    static let shelfAmbientYOffset: CGFloat = -8
+    static let shelfContactRadius: CGFloat = 4
+    static let shelfContactYOffset: CGFloat = -2
+
+    static func shelfAmbientOpacity(isDark: Bool) -> Float { isDark ? 0.38 : 0.16 }
+    static func shelfContactOpacity(isDark: Bool) -> Float { isDark ? 0.24 : 0.09 }
 }
 
 enum DFTone: Equatable {
@@ -233,6 +243,35 @@ enum DFPalette {
         default: NSColor(white: 0, alpha: 0.075)
         }
     })
+
+    static func shelfTopSheen(_ scheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: Color.white.opacity(scheme == .dark ? 0.11 : 0.26), location: 0),
+                .init(color: Color.white.opacity(scheme == .dark ? 0.03 : 0.07), location: 0.16),
+                .init(color: Color.clear, location: 0.34),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    static func shelfRimGradient(_ scheme: ColorScheme) -> LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: Color.white.opacity(scheme == .dark ? 0.36 : 0.78), location: 0),
+                .init(color: Color.white.opacity(scheme == .dark ? 0.14 : 0.28), location: 0.35),
+                .init(color: Color.white.opacity(scheme == .dark ? 0.06 : 0.12), location: 0.72),
+                .init(color: Color.white.opacity(scheme == .dark ? 0.20 : 0.42), location: 1),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    static func shelfInnerBevel(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.06)
+    }
 
     static func canvas(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color(red: 0x1A / 255.0, green: 0x1A / 255.0, blue: 0x1E / 255.0)

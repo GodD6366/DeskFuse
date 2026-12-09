@@ -30,6 +30,7 @@ protocol TransferMainLink: AnyObject {
     var dataStreamsAvailable: Bool { get }
     var largeTransferChunksAvailable: Bool { get }
     var transferLinkAvailable: Bool { get }
+    var sharedShelfSyncAvailable: Bool { get }
     var onTransfer: @MainActor (TransferControlMessage) throws -> Void { get set }
     var onDataStream: @MainActor (MainDataStreamEvent) throws -> Void { get set }
     func observeClose(_ handler: @escaping @MainActor (String) -> Void) throws -> UUID
@@ -235,7 +236,14 @@ public final class TransferConnection {
         if !enabled { localShelf = false; shelfEpoch &+= 1; localShelfRevocations &+= 1 }
         try await submit(.shelfParticipation(enabled, remote: false, version: localShelfRevocations))
     }
-    public func showSharedShelf() async throws { try await submit(.shelfAction(.shelfShow, shelfEpoch)) }
+    public func showSharedShelf(anchor: ShelfAnchor? = nil) async throws {
+        let wireAnchor = main.sharedShelfSyncAvailable ? anchor : nil
+        try await submit(.shelfAction(.shelfShow(wireAnchor), shelfEpoch))
+    }
+    public func hideSharedShelf() async throws {
+        guard main.sharedShelfSyncAvailable else { return }
+        try await submit(.shelfAction(.shelfHide, shelfEpoch))
+    }
     public func offerSharedShelf(itemID: UUID, url: URL) async throws { try await submit(.shelfShare(itemID, url, shelfEpoch)) }
     public func consumeSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfConsumed(itemID), shelfEpoch)) }
     public func withdrawSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfWithdraw(itemID), shelfEpoch)) }
@@ -679,7 +687,8 @@ public final class TransferConnection {
     private func controlReceived(_ message: TransferControlMessage, clipboardGeneration generation: Int?) async throws {
         switch message {
         case .shelfParticipation: break
-        case .shelfShow: if shelfActive { onShelfEvent(.show) }
+        case let .shelfShow(anchor): if shelfActive { onShelfEvent(.show(anchor)) }
+        case .shelfHide: if shelfActive { onShelfEvent(.hide) }
         case let .shelfOffer(item, manifest):
             let version = shelfEpoch
             guard shelfActive, receiveAllowed,

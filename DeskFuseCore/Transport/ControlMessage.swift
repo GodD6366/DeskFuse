@@ -9,55 +9,60 @@ public enum ControlProtocolError: String, Error, Sendable {
 public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public let rawValue: UInt32
     public init(rawValue: UInt32) { self.rawValue = rawValue }
-    public static let heartbeat = Self(rawValue: 1)
+    public static let heartbeat = Self(rawValue: 1 << 0)
     /// Phase 0A arbitrary-byte delivery probe, NOT clipboard/input authorization.
-    public static let deliveryProbe = Self(rawValue: 2)
-    public static let clipboard = Self(rawValue: 4)
-    public static let input = Self(rawValue: 8)
-    public static let bulk = Self(rawValue: 16)
-    public static let transfer = Self(rawValue: 32)
-    public static let inputReceipts = Self(rawValue: 64)
-    public static let mouseProfiles = Self(rawValue: 128)
-    public static let workflows = Self(rawValue: 256)
+    public static let deliveryProbe = Self(rawValue: 1 << 1)
+    public static let clipboard = Self(rawValue: 1 << 2)
+    public static let input = Self(rawValue: 1 << 3)
+    public static let bulk = Self(rawValue: 1 << 4)
+    public static let transfer = Self(rawValue: 1 << 5)
+    public static let inputReceipts = Self(rawValue: 1 << 6)
+    public static let mouseProfiles = Self(rawValue: 1 << 7)
+    public static let workflows = Self(rawValue: 1 << 8)
     /// Audio Control negotiation only. Media never travels on this stream, and
     /// enabling the capability does not grant any local audio access.
-    public static let audio = Self(rawValue: 512)
+    public static let audio = Self(rawValue: 1 << 9)
     /// Remote workflow trigger/result. Negotiation only: running anything still
     /// requires an explicit, session-bound local grant on the receiver.
-    public static let workflowRemote = Self(rawValue: 1024)
+    public static let workflowRemote = Self(rawValue: 1 << 10)
     /// Independent, bounded main `.data` streams for file bodies. This is a
     /// transport capability, never file authorization: every stream header is
     /// still bound to the authenticated main binding and one transfer request.
-    public static let dataStreams = Self(rawValue: 2048)
+    public static let dataStreams = Self(rawValue: 1 << 11)
     /// Trusted peer-to-peer LAN app updates over the authenticated Control stream.
-    public static let updates = Self(rawValue: 4096)
-    public static let updateVersion = Self(rawValue: 8192)
-    public static let clipboardFiles = Self(rawValue: 16384)
+    public static let updates = Self(rawValue: 1 << 12)
+    public static let updateVersion = Self(rawValue: 1 << 13)
+    public static let clipboardFiles = Self(rawValue: 1 << 14)
     /// Synchronized 2D screen layout positions and display wallpaper thumbnails.
-    public static let screenLayoutSync = Self(rawValue: 32768)
+    public static let screenLayoutSync = Self(rawValue: 1 << 15)
     /// Lets a peer on an older build ask a newer peer to announce its package.
-    public static let updatePull = Self(rawValue: 65536)
+    public static let updatePull = Self(rawValue: 1 << 16)
     /// Lets a peer request fresh display wallpaper thumbnails on demand (e.g. when opening InputPage).
-    public static let wallpaperPull = Self(rawValue: 131072)
-    public static let inputAppleFn = Self(rawValue: 262144)
-    public static let inputMacAux = Self(rawValue: 1048576)
+    public static let wallpaperPull = Self(rawValue: 1 << 17)
+    public static let inputAppleFn = Self(rawValue: 1 << 18)
     /// Exchanges controller role presence, Wi-Fi scene SSID, and handover selections.
-    public static let inputEnvironment = Self(rawValue: 524288)
+    public static let inputEnvironment = Self(rawValue: 1 << 19)
+    public static let inputMacAux = Self(rawValue: 1 << 20)
     /// Exchanges peer IPv4 addresses and UDP echo probe port for lowest-latency link selection.
-    public static let routeProbe = Self(rawValue: 2_097_152)
-    public static let remoteView = Self(rawValue: 4_194_304)
+    public static let routeProbe = Self(rawValue: 1 << 21)
+    public static let remoteView = Self(rawValue: 1 << 22)
     /// Exchanges trusted network membership roster so peers sharing a member auto-pair and mesh.
-    public static let networkMembership = Self(rawValue: 8_388_608)
+    public static let networkMembership = Self(rawValue: 1 << 23)
     /// Replicates favorited entries, custom lists, memberships, and their payloads across reconnects.
-    public static let clipboardCollections = Self(rawValue: 16_777_216)
+    public static let clipboardCollections = Self(rawValue: 1 << 24)
     /// Semantic trackpad gestures and scroll phases; the receiver performs them natively.
-    public static let inputTrackpad = Self(rawValue: 33_554_432)
+    public static let inputTrackpad = Self(rawValue: 1 << 25)
     /// File bodies may use 256 KiB manifest chunks (manifest v2) on main data streams.
-    public static let largeTransferChunks = Self(rawValue: 67_108_864)
+    public static let largeTransferChunks = Self(rawValue: 1 << 26)
     /// File bodies use the dedicated Bulk connection (ADR-002) instead of main `.data` streams,
     /// so bulk traffic never shares the main connection's congestion window or send queue.
-    public static let transferLink = Self(rawValue: 134_217_728)
+    public static let transferLink = Self(rawValue: 1 << 27)
+    /// Permanently reserved: legacy cross-screen drag / early shelf used bit 28 with incompatible wire payloads.
+    /// NEVER reuse or advertise bit 28.
+    public static let reservedLegacyBit28RawValue: UInt32 = 1 << 28
     public static let sharedShelf = Self(rawValue: 1 << 29)
+    /// Synchronizes shelf hide events and normalized relative display anchors across participating peers.
+    public static let sharedShelfSync = Self(rawValue: 1 << 30)
 }
 
 public struct ControlBinding: Equatable, Sendable {
@@ -70,7 +75,15 @@ public struct ControlBinding: Equatable, Sendable {
     }
 }
 
+public struct ControlHelloExtension: Equatable, Sendable {
+    public let type: UInt16
+    public let value: Data
+    public init(type: UInt16, value: Data) { self.type = type; self.value = value }
+}
+
 public struct ControlHello: Equatable, Sendable {
+    public static let fixedBodyBytes = 82
+    public static let maximumBodyBytes = 4096
     public let device: DeviceID
     public let initiator: Bool
     public let binding: ControlBinding
@@ -78,11 +91,16 @@ public struct ControlHello: Equatable, Sendable {
     public let capabilities: ControlCapabilities
     public let required: ControlCapabilities
     public let receiveMaximum: Int
+    /// Optional trailing TLV extensions (`[type:u16 LE][len:u16 LE][value]`).
+    /// When empty, Hello encodes to the exact legacy 82 bytes for full backwards compatibility.
+    public let extensions: [ControlHelloExtension]
 
     public init(device: DeviceID, initiator: Bool, binding: ControlBinding, version: UInt32 = 2,
-                capabilities: ControlCapabilities, required: ControlCapabilities, receiveMaximum: Int) {
+                capabilities: ControlCapabilities, required: ControlCapabilities, receiveMaximum: Int,
+                extensions: [ControlHelloExtension] = []) {
         self.device = device; self.initiator = initiator; self.binding = binding; self.version = version
         self.capabilities = capabilities; self.required = required; self.receiveMaximum = receiveMaximum
+        self.extensions = extensions
     }
 }
 
@@ -110,6 +128,21 @@ public enum ControlMessage: Equatable, Sendable {
     case routeEndpoints(ControlBinding, PeerRouteAdvertisement)
     case networkMembership(ControlBinding, NetworkMembershipMessage)
     case clipboardCollections(ControlBinding, ClipboardCollectionSyncMessage)
+    /// Forward-compatible container for unknown business control tags (or unknown sub-payloads
+    /// decoded via `decodeForwardCompatible`), preserving the session binding for validation.
+    case unknown(tag: UInt8, binding: ControlBinding, payload: Data)
+
+    var businessBinding: ControlBinding? {
+        switch self {
+        case .hello, .ready, .ping, .pong: nil
+        case let .deliveryProbe(b, _), let .clipboard(b, _), let .inputLease(b, _),
+             let .bulk(b, _), let .transfer(b, _), let .mouseProfile(b, _),
+             let .workflow(b, _), let .audio(b, _), let .workflowRemote(b, _),
+             let .update(b, _), let .routeEndpoints(b, _), let .networkMembership(b, _),
+             let .clipboardCollections(b, _), let .unknown(_, b, _):
+            b
+        }
+    }
 
     public func framed(maximum: Int = Self.maximumBodyBytes) throws -> Data {
         var body: Data
@@ -122,6 +155,13 @@ public enum ControlMessage: Equatable, Sendable {
             body.append(hello.capabilities.rawValue.littleEndianData)
             body.append(hello.required.rawValue.littleEndianData)
             body.append(UInt32(hello.receiveMaximum).littleEndianData)
+            for ext in hello.extensions {
+                guard ext.value.count <= Int(UInt16.max) else { throw ControlProtocolError.tooLarge }
+                body.append(ext.type.littleEndianData)
+                body.append(UInt16(ext.value.count).littleEndianData)
+                body.append(ext.value)
+            }
+            guard body.count <= ControlHello.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         case let .ready(binding, trusted): body = Data([2]) + binding.encoded + Data([trusted ? 1 : 0])
         case let .ping(binding, nonce): body = Data([3]) + binding.encoded + nonce.controlBytes
         case let .pong(binding, nonce): body = Data([4]) + binding.encoded + nonce.controlBytes
@@ -140,6 +180,9 @@ public enum ControlMessage: Equatable, Sendable {
         case let .routeEndpoints(binding, ad): body = Data([15]) + binding.encoded + (try ad.encoded())
         case let .networkMembership(binding, message): body = Data([16]) + binding.encoded + (try message.encoded())
         case let .clipboardCollections(binding, message): body = Data([17]) + binding.encoded + (try message.encoded())
+        case let .unknown(tag, binding, payload):
+            guard tag >= 5, payload.count <= Self.maximumBodyBytes - 25 else { throw ControlProtocolError.malformed }
+            body = Data([tag]) + binding.encoded + payload
         }
         guard body.count <= maximum, body.count <= Self.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
         return UInt32(body.count).littleEndianData + body
@@ -149,13 +192,26 @@ public enum ControlMessage: Equatable, Sendable {
         guard let tag = body.first, body.count <= maximumBodyBytes else { throw ControlProtocolError.malformed }
         let data = Data(body) // All offsets below are relative to a zero-based value.
         if tag == 1 {
-            guard data.count == 82, data.subdata(in: 1..<9) == magic, data[45] <= 1 else { throw ControlProtocolError.malformed }
+            guard data.count >= ControlHello.fixedBodyBytes, data.count <= ControlHello.maximumBodyBytes,
+                  data.subdata(in: 1..<9) == magic, data[45] <= 1 else { throw ControlProtocolError.malformed }
             let maximum = Int(data.littleEndianUInt32(at: 78))
             guard (minimumReceiveMaximum...maximumBodyBytes).contains(maximum) else { throw ControlProtocolError.malformed }
+            var extensions: [ControlHelloExtension] = []
+            var cursor = ControlHello.fixedBodyBytes
+            while cursor < data.count {
+                guard data.count - cursor >= 4 else { throw ControlProtocolError.malformed }
+                let extType = data.littleEndianUInt16(at: cursor)
+                let extLength = Int(data.littleEndianUInt16(at: cursor + 2))
+                cursor += 4
+                guard data.count - cursor >= extLength else { throw ControlProtocolError.malformed }
+                extensions.append(ControlHelloExtension(type: extType, value: Data(data[cursor..<(cursor + extLength)])))
+                cursor += extLength
+            }
             return .hello(ControlHello(device: try DeviceID(spkiSHA256: Array(data[13..<45])), initiator: data[45] == 1,
                                        binding: binding(data, at: 46), version: data.littleEndianUInt32(at: 9),
                                        capabilities: .init(rawValue: data.littleEndianUInt32(at: 70)),
-                                       required: .init(rawValue: data.littleEndianUInt32(at: 74)), receiveMaximum: maximum))
+                                       required: .init(rawValue: data.littleEndianUInt32(at: 74)),
+                                       receiveMaximum: maximum, extensions: extensions))
         }
         guard data.count >= 25 else { throw ControlProtocolError.malformed }
         let binding = binding(data, at: 1)
@@ -195,7 +251,28 @@ public enum ControlMessage: Equatable, Sendable {
         case 17:
             guard data.count <= 25 + ClipboardCollectionSyncMessage.maximumBodyBytes else { throw ControlProtocolError.tooLarge }
             return .clipboardCollections(binding, try ClipboardCollectionSyncMessage.decode(Data(data.dropFirst(25))))
-        default: throw ControlProtocolError.malformed
+        default:
+            guard tag >= 18, binding.generation > 0, binding.generation < .max else { throw ControlProtocolError.malformed }
+            return .unknown(tag: tag, binding: binding, payload: Data(data.dropFirst(25)))
+        }
+    }
+
+    /// Forward-compatible decoder for live main connections:
+    /// Core session frames (Hello/Ready/Ping/Pong, tags 1...4) stay strictly decoded so
+    /// framing, auth and liveness violations close the link immediately. Optional business
+    /// frames (tags >= 5) whose sub-protocol payload is unrecognized fall back to `.unknown`
+    /// while preserving the 25-byte envelope and session binding for validation.
+    public static func decodeForwardCompatible(_ body: Data) throws -> Self {
+        guard let tag = body.first, body.count <= maximumBodyBytes else { throw ControlProtocolError.malformed }
+        if tag <= 4 { return try decode(body) }
+        let data = Data(body)
+        guard data.count >= 25 else { throw ControlProtocolError.malformed }
+        let envelopeBinding = binding(data, at: 1)
+        guard envelopeBinding.generation > 0, envelopeBinding.generation < .max else { throw ControlProtocolError.malformed }
+        do {
+            return try decode(data)
+        } catch {
+            return .unknown(tag: tag, binding: envelopeBinding, payload: Data(data.dropFirst(25)))
         }
     }
 
@@ -212,10 +289,16 @@ private func uuid(_ bytes: [UInt8]) -> UUID {
 private extension ControlBinding {
     var encoded: Data { var value = sessionID.uuid; return withUnsafeBytes(of: &value) { Data($0) } + generation.controlBytes }
 }
+private extension UInt16 {
+    var littleEndianData: Data { Data([UInt8(self & 255), UInt8((self >> 8) & 255)]) }
+}
 private extension UInt64 {
     var controlBytes: Data { Data((0..<8).map { UInt8(truncatingIfNeeded: self >> ($0 * 8)) }) }
 }
 private extension Data {
+    func littleEndianUInt16(at offset: Int) -> UInt16 {
+        UInt16(self[offset]) | UInt16(self[offset + 1]) << 8
+    }
     func controlUInt64(at offset: Int) -> UInt64 { (0..<8).reduce(0) { $0 | UInt64(self[offset + $1]) << ($1 * 8) } }
 }
 

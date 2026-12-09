@@ -20,9 +20,107 @@ using WinRT.Interop;
 
 namespace DeskFuse.Windows;
 
+internal sealed class FileShelfCluster
+{
+    private readonly NativeBridge engine;
+    private readonly Dictionary<ulong, FileShelfWindow> windows = new();
+    private double anchorX = 0.5;
+    private double anchorY = 0.5;
+    private bool expanded;
+
+    public FileShelfCluster(NativeBridge engine) => this.engine = engine;
+    public bool Dragging => windows.Values.Any(window => window.Dragging);
+
+    internal void RevealLocal(ShelfSnapshot state)
+    {
+        ShelfDragShakeMonitor.GetCursorPos(out var cursor);
+        var display = DisplayArea.GetFromPoint(cursor, DisplayAreaFallback.Nearest);
+        (anchorX, anchorY) = FileShelfWindow.ComputeAnchor(cursor, display, expanded);
+        engine.ShelfReveal(anchorX, anchorY);
+        ShowOnAllDisplays(state, anchorX, anchorY);
+    }
+
+    internal void RevealRemote(ShelfSnapshot state)
+    {
+        if (state.HasAnchor)
+        {
+            anchorX = Math.Clamp(state.AnchorX, 0.0, 1.0);
+            anchorY = Math.Clamp(state.AnchorY, 0.0, 1.0);
+        }
+        ShowOnAllDisplays(state, anchorX, anchorY);
+    }
+
+    internal void HideLocal()
+    {
+        HideAll();
+        engine.ShelfHide();
+    }
+
+    internal void HideRemote() => HideAll();
+
+    internal void Update(ShelfSnapshot state)
+    {
+        foreach (var window in windows.Values) window.Update(state);
+    }
+
+    internal void ApplyTheme()
+    {
+        foreach (var window in windows.Values) window.ApplyTheme();
+    }
+
+    internal void Shutdown()
+    {
+        foreach (var window in windows.Values) window.Shutdown();
+        windows.Clear();
+    }
+
+    private void HideAll()
+    {
+        foreach (var window in windows.Values) window.HideFromCluster();
+    }
+
+    private void SetExpanded(bool value)
+    {
+        expanded = value;
+        var displays = DisplayArea.FindAll();
+        for (int i = 0; i < displays.Count; i++)
+        {
+            var display = displays[i];
+            if (windows.TryGetValue(display.DisplayId.Value, out var window))
+                window.ApplyLayout(display, anchorX, anchorY, expanded);
+        }
+    }
+
+    private void ShowOnAllDisplays(ShelfSnapshot state, double rx, double ry)
+    {
+        var displays = DisplayArea.FindAll();
+        var activeIds = new HashSet<ulong>();
+        for (int i = 0; i < displays.Count; i++)
+        {
+            var display = displays[i];
+            var id = display.DisplayId.Value;
+            activeIds.Add(id);
+            if (!windows.TryGetValue(id, out var window))
+            {
+                window = new FileShelfWindow(engine, HideLocal, SetExpanded);
+                windows[id] = window;
+            }
+            window.ShowAt(state, display, rx, ry, expanded);
+        }
+        foreach (var stale in windows.Keys.Where(id => !activeIds.Contains(id)).ToArray())
+        {
+            windows[stale].Shutdown();
+            windows.Remove(stale);
+        }
+    }
+}
+
 internal sealed class FileShelfWindow : Window
 {
     private readonly NativeBridge engine;
+    private readonly Action onLocalClose;
+    private readonly Action<bool> onExpandedChanged;
+    private readonly Border shell = new() { CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1) };
     private readonly Grid root = new() { AllowDrop = true, Padding = new Thickness(12), RowSpacing = 8 };
     private readonly Grid body = new();
     private readonly StackPanel receiving = new() { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
@@ -36,13 +134,16 @@ internal sealed class FileShelfWindow : Window
     private readonly SemaphoreSlim thumbnailSlots = new(4);
     private CancellationTokenSource visuals = new();
     private ShelfSnapshot snapshot = new();
-    private bool expanded, closing;
-    private PointInt32 anchor;
+    private bool expanded, closing, pendingHide;
+    private double anchorX = 0.5, anchorY = 0.5;
+    private DisplayArea? currentDisplay;
     public bool Dragging { get; private set; }
 
-    public FileShelfWindow(NativeBridge engine)
+    public FileShelfWindow(NativeBridge engine, Action onLocalClose, Action<bool> onExpandedChanged)
     {
         this.engine = engine;
+        this.onLocalClose = onLocalClose;
+        this.onExpandedChanged = onExpandedChanged;
         Title = "文件暂存抽屉";
         hwnd = WindowNative.GetWindowHandle(this);
         presenter = OverlappedPresenter.Create();
@@ -59,12 +160,12 @@ internal sealed class FileShelfWindow : Window
         root.RowDefinitions.Add(new RowDefinition());
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var header = new Grid();
-        var hide = Tool("收起暂存抽屉", "\uE711", () => AppWindow.Hide());
+        var hide = Tool("收起暂存抽屉", "\uE711", () => onLocalClose());
         hide.HorizontalAlignment = HorizontalAlignment.Left;
         header.Children.Add(hide);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 4 };
         send = Tool("发送到设备", "\uE724", OpenSendMenu);
-        expand = Tool("展开或收起文件列表", "\uE740", () => { expanded = !expanded; Position(); Render(); });
+        expand = Tool("展开或收起文件列表", "\uE740", () => onExpandedChanged(!expanded));
         actions.Children.Add(send); actions.Children.Add(expand); header.Children.Add(actions);
         root.Children.Add(header); Grid.SetRow(body, 1); root.Children.Add(body);
         receiving.Children.Add(receivingSpinner); receiving.Children.Add(receivingLabel);
@@ -72,9 +173,10 @@ internal sealed class FileShelfWindow : Window
         Grid.SetRow(footer, 2); root.Children.Add(footer);
         root.DragOver += (_, args) => { args.AcceptedOperation = Accepts(args) ? DataPackageOperation.Copy : DataPackageOperation.None; args.Handled = true; };
         root.Drop += Drop;
-        Content = root;
+        shell.Child = root;
+        Content = shell;
         ApplyTheme();
-        AppWindow.Closing += (_, args) => { if (!closing) { args.Cancel = true; AppWindow.Hide(); } };
+        AppWindow.Closing += (_, args) => { if (!closing) { args.Cancel = true; onLocalClose(); } };
     }
 
     private void HighContrastChanged(global::Windows.UI.ViewManagement.AccessibilitySettings sender, object args)
@@ -82,14 +184,29 @@ internal sealed class FileShelfWindow : Window
 
     internal void ApplyTheme()
     {
-        root.RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light;
+        bool dark = DFTheme.IsDark;
+        root.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
         presenter.SetBorderAndTitleBar(accessibility.HighContrast, false);
         const uint dwmBorderColor = 34, noBorder = 0xFFFFFFFE, systemBorder = 0xFFFFFFFF;
         uint border = accessibility.HighContrast ? systemBorder : noBorder;
         DwmSetWindowAttribute(hwnd, dwmBorderColor, ref border, sizeof(uint));
-        root.Background = accessibility.HighContrast
-            ? new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Background))
-            : new SolidColorBrush(Colors.Transparent);
+        if (accessibility.HighContrast)
+        {
+            shell.BorderBrush = new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Highlight));
+            shell.Background = new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Background));
+            root.Background = new SolidColorBrush(Colors.Transparent);
+            return;
+        }
+        var rim = new LinearGradientBrush { StartPoint = new global::Windows.Foundation.Point(0, 0), EndPoint = new global::Windows.Foundation.Point(1, 1) };
+        rim.GradientStops.Add(new GradientStop { Offset = 0, Color = dark ? global::Windows.UI.Color.FromArgb(0x52, 0xFF, 0xFF, 0xFF) : global::Windows.UI.Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF) });
+        rim.GradientStops.Add(new GradientStop { Offset = 0.45, Color = dark ? global::Windows.UI.Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF) : global::Windows.UI.Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) });
+        rim.GradientStops.Add(new GradientStop { Offset = 1, Color = dark ? global::Windows.UI.Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF) : global::Windows.UI.Color.FromArgb(0x66, 0xFF, 0xFF, 0xFF) });
+        shell.BorderBrush = rim;
+        var sheen = new LinearGradientBrush { StartPoint = new global::Windows.Foundation.Point(0.5, 0), EndPoint = new global::Windows.Foundation.Point(0.5, 1) };
+        sheen.GradientStops.Add(new GradientStop { Offset = 0, Color = dark ? global::Windows.UI.Color.FromArgb(0x1C, 0xFF, 0xFF, 0xFF) : global::Windows.UI.Color.FromArgb(0x42, 0xFF, 0xFF, 0xFF) });
+        sheen.GradientStops.Add(new GradientStop { Offset = 0.34, Color = Colors.Transparent });
+        shell.Background = sheen;
+        root.Background = new SolidColorBrush(Colors.Transparent);
     }
 
     private static Button Tool(string name, string glyph, Action act)
@@ -100,11 +217,50 @@ internal sealed class FileShelfWindow : Window
         return button;
     }
 
-    internal void Reveal(ShelfSnapshot state)
+    internal static (double X, double Y) ComputeAnchor(PointInt32 cursor, DisplayArea display, bool isExpanded)
     {
+        var area = display.WorkArea;
+        uint dpi = MonitorDpiForPoint(new PointInt32(area.X + area.Width / 2, area.Y + area.Height / 2));
+        int inset = (int)(12 * dpi / 96);
+        int width = Math.Min(area.Width, (int)((isExpanded ? 480 : 240) * dpi / 96));
+        int height = Math.Min(area.Height, (int)((isExpanded ? 420 : 240) * dpi / 96));
+        int left = area.X + inset;
+        int top = area.Y + inset;
+        int availW = Math.Max(0, area.Width - 2 * inset - width);
+        int availH = Math.Max(0, area.Height - 2 * inset - height);
+        int x = Math.Clamp(cursor.X + inset, left, left + availW);
+        int y = Math.Clamp(cursor.Y - height / 2, top, top + availH);
+        double rx = availW > 0 ? (double)(x - left) / availW : 0.5;
+        double ry = availH > 0 ? (double)(y - top) / availH : 0.5;
+        return (Math.Clamp(rx, 0.0, 1.0), Math.Clamp(ry, 0.0, 1.0));
+    }
+
+    internal void ShowAt(ShelfSnapshot state, DisplayArea display, double rx, double ry, bool isExpanded)
+    {
+        pendingHide = false;
+        currentDisplay = display;
+        anchorX = Math.Clamp(rx, 0.0, 1.0);
+        anchorY = Math.Clamp(ry, 0.0, 1.0);
+        expanded = isExpanded;
         Update(state, force: true);
-        ShelfDragShakeMonitor.GetCursorPos(out anchor);
-        Position(); AppWindow.Show(false);
+        Position();
+        AppWindow.Show(false);
+    }
+
+    internal void ApplyLayout(DisplayArea display, double rx, double ry, bool isExpanded)
+    {
+        currentDisplay = display;
+        anchorX = Math.Clamp(rx, 0.0, 1.0);
+        anchorY = Math.Clamp(ry, 0.0, 1.0);
+        expanded = isExpanded;
+        Position();
+        Render();
+    }
+
+    internal void HideFromCluster()
+    {
+        if (Dragging) { pendingHide = true; return; }
+        AppWindow.Hide();
     }
 
     internal void Update(ShelfSnapshot state, bool force = false)
@@ -121,14 +277,26 @@ internal sealed class FileShelfWindow : Window
 
     private void Position()
     {
-        var area = DisplayArea.GetFromPoint(anchor, DisplayAreaFallback.Nearest).WorkArea;
-        uint dpi = 96;
-        if (GetDpiForMonitor(MonitorFromPoint(anchor, 2), 0, out uint monitorDpi, out _) == 0) dpi = monitorDpi;
+        var display = currentDisplay ?? DisplayArea.Primary;
+        var area = display.WorkArea;
+        uint dpi = MonitorDpiForPoint(new PointInt32(area.X + area.Width / 2, area.Y + area.Height / 2));
+        int inset = (int)(12 * dpi / 96);
         int width = Math.Min(area.Width, (int)((expanded ? 480 : 240) * dpi / 96));
         int height = Math.Min(area.Height, (int)((expanded ? 420 : 240) * dpi / 96));
-        int x = Math.Clamp(anchor.X + 12, area.X, area.X + area.Width - width);
-        int y = Math.Clamp(anchor.Y - height / 3, area.Y, area.Y + area.Height - height);
+        int left = area.X + inset;
+        int top = area.Y + inset;
+        int availW = Math.Max(0, area.Width - 2 * inset - width);
+        int availH = Math.Max(0, area.Height - 2 * inset - height);
+        int x = left + (int)Math.Round(Math.Clamp(anchorX, 0.0, 1.0) * availW);
+        int y = top + (int)Math.Round(Math.Clamp(anchorY, 0.0, 1.0) * availH);
         AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
+    }
+
+    private static uint MonitorDpiForPoint(PointInt32 point)
+    {
+        if (GetDpiForMonitor(MonitorFromPoint(point, 2), 0, out uint monitorDpi, out _) == 0 && monitorDpi > 0)
+            return monitorDpi;
+        return 96;
     }
 
     private bool Accepts(DragEventArgs args) => !closing && !Dragging && args.DataView.Contains(StandardDataFormats.StorageItems);
@@ -259,7 +427,15 @@ internal sealed class FileShelfWindow : Window
                     engine.ShelfRemove(selection.Select(item => item.Id).ToArray());
             }
             catch (Exception ex) { Notice($"拖出未完成，文件仍在抽屉里：{ex.Message}"); }
-            finally { Dragging = false; if (!closing) Update(engine.GetState().Shelf); }
+            finally
+            {
+                Dragging = false;
+                if (!closing)
+                {
+                    Update(engine.GetState().Shelf);
+                    if (pendingHide) { pendingHide = false; AppWindow.Hide(); }
+                }
+            }
         };
     }
 

@@ -85,7 +85,14 @@ Bytes encodeControlHello(const ControlHello& hello) {
     storeLE32(out, hello.capabilities);
     storeLE32(out, hello.required);
     storeLE32(out, hello.receiveMaximum);
-    if (out.size() != 82) throw WireError("hello encoding");
+    if (out.size() != ControlHello::fixedBodyBytes) throw WireError("hello encoding");
+    for (const auto& ext : hello.extensions) {
+        if (ext.value.size() > 0xFFFFu) throw WireError("hello extension too large");
+        storeLE16(out, ext.type);
+        storeLE16(out, static_cast<std::uint16_t>(ext.value.size()));
+        append(out, ext.value);
+    }
+    if (out.size() > ControlHello::maximumBodyBytes) throw WireError("hello too large");
     return out;
 }
 
@@ -173,7 +180,8 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
     ControlEnvelope envelope;
     envelope.tag = reader.byte();
     if (envelope.tag == 1) {
-        if (body.size() != 82) throw WireError("hello size");
+        if (body.size() < ControlHello::fixedBodyBytes || body.size() > ControlHello::maximumBodyBytes)
+            throw WireError("hello size");
         auto magic = reader.take(8);
         if (std::memcmp(magic.data(), controlMagic.data(), 8) != 0) throw WireError("hello magic");
         ControlHello hello;
@@ -189,6 +197,15 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
         if (hello.receiveMaximum < controlMinimumReceive || hello.receiveMaximum > controlMaximumBody)
             throw WireError("hello receive maximum");
         if (hello.required & ~hello.capabilities) throw WireError("hello required");
+        while (reader.remaining() > 0) {
+            if (reader.remaining() < 4) throw WireError("hello extension truncated");
+            ControlHelloExtension ext;
+            ext.type = reader.u16();
+            const auto length = reader.u16();
+            auto value = reader.take(length);
+            ext.value.assign(value.begin(), value.end());
+            hello.extensions.push_back(std::move(ext));
+        }
         reader.end();
         envelope.binding = hello.binding;
         envelope.hello = hello;
@@ -237,8 +254,15 @@ ControlEnvelope decodeControl(std::span<const std::uint8_t> body) {
                 throw WireError("clipboard collections too large");
             return envelope;
         }
-        default:
-            throw WireError("unknown control tag");
+        default: {
+            // 前向兼容：tag >= 5 均为带 25 字节固定 binding 头的可选业务帧。
+            // 未知顶层 tag 保留原始 payload 交给上层校验会话状态后忽略，绝不撕毁主连接。
+            if (envelope.tag < 5) throw WireError("unknown control tag");
+            if (body.size() > controlMaximumBody) throw WireError("control payload too large");
+            auto payload = reader.take(reader.remaining());
+            envelope.payload.assign(payload.begin(), payload.end());
+            return envelope;
+        }
     }
 }
 

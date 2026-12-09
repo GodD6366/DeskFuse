@@ -59,9 +59,10 @@ public sealed partial class MainWindow : Window, IAppShell
     private IntPtr _prevWndProc = IntPtr.Zero;
     private IntPtr _hIconBig = IntPtr.Zero;
     private IntPtr _hIconSmall = IntPtr.Zero;
-    private FileShelfWindow? _shelf;
+    private FileShelfCluster? _shelf;
     private ShelfDragShakeMonitor? _shake;
     private ulong _shelfRevealSerial;
+    private ulong _shelfHideSerial;
     private bool _shelfEnabled;
     private bool? _pendingShelfEnabled;
     private TrayIconController? _trayIcon;
@@ -509,8 +510,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private void RevealLocalShelf()
     {
         if (!_shelfEnabled || !_engine.GetState().FileShelfEnabled) return;
-        _engine.ShelfReveal();
-        (_shelf ??= new FileShelfWindow(_engine)).Reveal(_engine.GetState().Shelf);
+        (_shelf ??= new FileShelfCluster(_engine)).RevealLocal(_engine.GetState().Shelf);
     }
 
     private void PollEngine(bool force = false)
@@ -521,11 +521,20 @@ public sealed partial class MainWindow : Window, IAppShell
         _lastStateRevision = rev;
         if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
         ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);
-        if (!_shelfEnabled) _shelfRevealSerial = state.Shelf.RevealSerial;
+        if (!_shelfEnabled)
+        {
+            _shelfRevealSerial = state.Shelf.RevealSerial;
+            _shelfHideSerial = state.Shelf.HideSerial;
+        }
+        if (_shake != null && state.Shelf.HideSerial != _shelfHideSerial)
+        {
+            _shelfHideSerial = state.Shelf.HideSerial;
+            _shelf?.HideRemote();
+        }
         if (_shake != null && state.Shelf.RevealSerial != _shelfRevealSerial)
         {
             _shelfRevealSerial = state.Shelf.RevealSerial;
-            (_shelf ??= new FileShelfWindow(_engine)).Reveal(state.Shelf);
+            (_shelf ??= new FileShelfCluster(_engine)).RevealRemote(state.Shelf);
         }
         else _shelf?.Update(state.Shelf);
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));

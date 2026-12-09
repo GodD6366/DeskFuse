@@ -1,4 +1,5 @@
 import AppKit
+import DeskFuseCore
 import Testing
 @testable import DeskFuseApp
 
@@ -100,13 +101,17 @@ struct FileShelfGestureTests {
         let controller = runtime.fileShelf
         defer { controller.stop() }
         var reveals = 0
-        controller.onReveal = { reveals += 1 }
+        controller.onReveal = { _ in reveals += 1 }
         controller.show(runtime: runtime)
         let panel = try #require(NSApp.windows.first { $0.title == "文件暂存抽屉" && $0.isVisible })
-        #expect(panel.frame.size == DFMetrics.fileShelfSize)
+        let expectedCompact = NSSize(width: DFMetrics.fileShelfSize.width + DFMetrics.fileShelfShadowPad * 2,
+                                     height: DFMetrics.fileShelfSize.height + DFMetrics.fileShelfShadowPad * 2)
+        let expectedExpanded = NSSize(width: DFMetrics.fileShelfExpandedSize.width + DFMetrics.fileShelfShadowPad * 2,
+                                      height: DFMetrics.fileShelfExpandedSize.height + DFMetrics.fileShelfShadowPad * 2)
+        #expect(panel.frame.size == expectedCompact)
         controller.toggleExpanded()
         controller.show(runtime: runtime)
-        #expect(panel.isVisible && panel.frame.size == DFMetrics.fileShelfExpandedSize)
+        #expect(panel.isVisible && panel.frame.size == expectedExpanded)
         #expect(reveals == 0)
         controller.stop()
         #expect(!panel.isVisible)
@@ -114,7 +119,7 @@ struct FileShelfGestureTests {
         #expect(reveals == 1)
     }
 
-    @Test func glassShellHasNoWindowShadowOrOpaqueHostCorners() throws {
+    @Test func glassShellUsesCutoutOuterShadowAndPassThroughMargin() throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -123,21 +128,24 @@ struct FileShelfGestureTests {
         controller.show(runtime: runtime)
         defer { controller.stop() }
         let panel = try #require(NSApp.windows.first { $0.delegate === controller })
-        let surface = try #require(panel.contentView)
+        let stage = try #require(panel.contentView)
         #expect(!panel.hasShadow && !panel.isOpaque)
+        // Outer shadow margin must not intercept clicks/drags.
+        #expect(stage.hitTest(NSPoint(x: 4, y: 4)) == nil)
+        let trayView = try #require(stage.subviews.first)
         let host: NSView
         if #available(macOS 26.0, *) {
-            let glass = try #require(surface as? NSGlassEffectView)
+            let glass = try #require(trayView as? NSGlassEffectView)
             #expect(glass.style == .clear)
             host = try #require(glass.contentView)
         } else {
-            let material = try #require(surface as? NSVisualEffectView)
+            let material = try #require(trayView as? NSVisualEffectView)
             #expect(material.material == .popover && material.blendingMode == .behindWindow)
             host = try #require(material.subviews.first { $0.registeredDraggedTypes.contains(.fileURL) })
         }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             panel.appearance = NSAppearance(named: appearance)
-            surface.layoutSubtreeIfNeeded()
+            stage.layoutSubtreeIfNeeded()
             panel.displayIfNeeded()
             let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: image)
@@ -148,6 +156,47 @@ struct FileShelfGestureTests {
                 }
             }
         }
+    }
+
+    @Test func normalizedAnchorMapsConsistentlyAcrossDifferentScreens() {
+        let primary = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        let secondary = NSRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let tray = DFMetrics.fileShelfSize
+        // Top-left corner maps to (0, 0) on both displays (visual top-left = maxY - height in AppKit).
+        let topLeft = ShelfAnchor(x: 0, y: 0)
+        let r1 = FileShelfPlacement.trayRect(for: topLeft, traySize: tray, in: primary)
+        let r2 = FileShelfPlacement.trayRect(for: topLeft, traySize: tray, in: secondary)
+        #expect(r1.minX == primary.minX + DFSpace.m && r1.maxY == primary.maxY - DFSpace.m)
+        #expect(r2.minX == secondary.minX + DFSpace.m && r2.maxY == secondary.maxY - DFSpace.m)
+        // Bottom-right corner maps to (1, 1) on both displays.
+        let bottomRight = ShelfAnchor(x: 1, y: 1)
+        let b1 = FileShelfPlacement.trayRect(for: bottomRight, traySize: tray, in: primary)
+        let b2 = FileShelfPlacement.trayRect(for: bottomRight, traySize: tray, in: secondary)
+        #expect(b1.maxX == primary.maxX - DFSpace.m && b1.minY == primary.minY + DFSpace.m)
+        #expect(b2.maxX == secondary.maxX - DFSpace.m && b2.minY == secondary.minY + DFSpace.m)
+        // Window frame expands uniformly by shadow padding.
+        let winRect = FileShelfPlacement.windowRect(for: r1)
+        #expect(winRect.width == tray.width + DFMetrics.fileShelfShadowPad * 2)
+        #expect(winRect.height == tray.height + DFMetrics.fileShelfShadowPad * 2)
+    }
+
+    @Test func hideRemoteDoesNotEchoLocalClose() {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let runtime = AppRuntime(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), board: board, ephemeral: true)
+        _ = runtime.devicesModel()
+        let controller = runtime.fileShelf
+        defer { controller.stop() }
+        var localCloses = 0
+        controller.onLocalClose = { localCloses += 1 }
+        controller.show(runtime: runtime, anchor: ShelfAnchor(x: 0.3, y: 0.7))
+        #expect(controller.isVisible && controller.currentAnchor == ShelfAnchor(x: 0.3, y: 0.7))
+        controller.hideRemote()
+        #expect(!controller.isVisible && localCloses == 0)
+        controller.show(runtime: runtime)
+        controller.close()
+        #expect(!controller.isVisible && localCloses == 1)
     }
 
     @Test func disabledFileShelfRejectsEveryPresentationEntryPoint() async throws {
@@ -164,7 +213,7 @@ struct FileShelfGestureTests {
         let controller = runtime.fileShelf
         _ = runtime.devicesModel()
         var reveals = 0
-        controller.onReveal = { reveals += 1 }
+        controller.onReveal = { _ in reveals += 1 }
         controller.start(runtime: runtime)
         controller.revealFromShake(runtime: runtime)
         controller.toggle(runtime: runtime)

@@ -149,7 +149,7 @@ struct EngineCommand {
         openRemote,
         sendRemote,
         closeRemote,
-        setFileShelf, shelfReveal, shelfAdd, shelfRemove, shelfSend,
+        setFileShelf, shelfReveal, shelfHide, shelfAdd, shelfRemove, shelfSend,
         sendFile,
         acceptFile,
         acceptToDownloads,

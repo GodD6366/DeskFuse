@@ -26,6 +26,10 @@ public struct ControlEffects: Sendable {
     public var routeEndpoints: PeerRouteAdvertisement?
     public var networkMembership: NetworkMembershipMessage?
     public var clipboardCollections: ClipboardCollectionSyncMessage?
+    public var receivedPong = false
+    /// Non-nil when an optional business frame was safely ignored for forward compatibility
+    /// (unknown top-level tag, unrecognized sub-protocol payload, or unnegotiated optional capability).
+    public var ignoredBusinessTag: UInt8?
 }
 
 /// Single-owner exploratory main-connection state. The adapter must obtain the
@@ -126,7 +130,7 @@ public struct ControlSession: Sendable {
                 lastRoundTripMilliseconds = now - ping.sent
                 roundTripSamples += 1
                 pendingPing = nil
-                return ControlEffects()
+                return ControlEffects(receivedPong: true)
             case let .deliveryProbe(remote, bytes):
                 try requireActive(remote)
                 guard negotiated.contains(.deliveryProbe) else { throw ControlProtocolError.unsupportedCapability }
@@ -146,6 +150,7 @@ public struct ControlSession: Sendable {
                 try requireActive(remote)
                 guard negotiated.contains([.transfer, .bulk]), try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
+                if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
                 return ControlEffects(transfer: message)
             case let .mouseProfile(remote, message):
@@ -191,8 +196,54 @@ public struct ControlSession: Sendable {
             case let .bulk(remote, message):
                 try validateBulkBinding(remote)
                 return ControlEffects(bulk: message)
+            case let .unknown(tag, remote, _):
+                try requireActive(remote)
+                return ControlEffects(ignoredBusinessTag: tag)
             }
         } catch { close(); throw error }
+    }
+
+    /// Forward-compatible wire receive for live connections:
+    /// Core frames (Hello/Ready/Ping/Pong) and security boundaries (binding match, active state,
+    /// clock monotonicity, rate limit, frame size limit) remain strictly enforced and close the
+    /// session on violation. Unknown business tags, unrecognized sub-protocol payloads, and
+    /// unnegotiated optional business messages are dropped without tearing down the main link so
+    /// heartbeats and LAN update push always stay alive.
+    public mutating func receiveWire(_ body: Data, now: UInt64) throws -> ControlEffects {
+        guard let tag = body.first, body.count <= options.receiveMaximum else {
+            close()
+            throw ControlProtocolError.malformed
+        }
+        if tag <= 4 {
+            let message: ControlMessage
+            do { message = try ControlMessage.decode(body) }
+            catch { close(); throw error }
+            return try receive(message, now: now)
+        }
+        let message: ControlMessage
+        do {
+            message = try ControlMessage.decodeForwardCompatible(body)
+        } catch {
+            close()
+            throw error
+        }
+        if case let .unknown(unknownTag, remote, _) = message {
+            return try receive(.unknown(tag: unknownTag, binding: remote, payload: Data()), now: now)
+        }
+        // Snapshot before validating optional business capability so an unnegotiated optional
+        // business message never kills the live ControlSession (and LAN update channel).
+        let backup = self
+        do {
+            return try receive(message, now: now)
+        } catch ControlProtocolError.unsupportedCapability {
+            self = backup
+            // Still enforce time, rate limit, active state, and exact binding match via `.unknown`.
+            guard let remote = message.businessBinding else {
+                close()
+                throw ControlProtocolError.malformed
+            }
+            return try receive(.unknown(tag: tag, binding: remote, payload: Data()), now: now)
+        }
     }
 
     public func deliveryProbe(_ bytes: Data) throws -> ControlMessage {
@@ -238,6 +289,7 @@ public struct ControlSession: Sendable {
         guard isActive, let binding else { throw ControlProtocolError.notReady }
         guard negotiated.contains([.transfer, .bulk]) else { throw ControlProtocolError.unsupportedCapability }
         if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
+        if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .transfer(binding, message)

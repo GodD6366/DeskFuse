@@ -75,6 +75,8 @@ DFW_API void dfw_close_remote_desktop(DfwHandle* handle);
 DFW_API int dfw_pump_remote_desktop(DfwHandle* handle);
 
 DFW_API void dfw_shelf_reveal(DfwHandle* handle);
+DFW_API void dfw_shelf_reveal_at(DfwHandle* handle, double anchor_x, double anchor_y);
+DFW_API void dfw_shelf_hide(DfwHandle* handle);
 DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json);
 DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json);
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json);
