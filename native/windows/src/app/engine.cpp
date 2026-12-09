@@ -40,7 +40,8 @@ constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInp
                                             capScreenLayoutSync | capWallpaperPull |
                                             capInputEnvironment | capNetworkMembership |
                                             capClipboardCollections | capInputTrackpad |
-                                            transferLinkCapabilities | capSharedShelf;
+                                            transferLinkCapabilities | capSharedShelf |
+                                            capSharedShelfSync;
 
 std::string sanitizeWallpaperId(const std::string& id) {
     std::string out;
@@ -917,9 +918,21 @@ void Engine::handleCommand(const EngineCommand& command) {
                 shelfDirectIds_.clear(); shelfDirectOffer_.reset();
             }
             syncShelfParticipation(); saveConfig(); break;
-        case EngineCommand::Kind::shelfReveal:
+        case EngineCommand::Kind::shelfReveal: {
             if (!config_.fileShelfEnabled) break;
-            syncShelfParticipation(); shelf_.reveal(); break;
+            syncShelfParticipation();
+            std::optional<std::pair<double, double>> anchor;
+            if (command.enabled && std::isfinite(command.dx) && std::isfinite(command.dy)) {
+                anchor = std::make_pair(std::clamp(command.dx, 0.0, 1.0), std::clamp(command.dy, 0.0, 1.0));
+            }
+            shelf_.reveal(anchor);
+            break;
+        }
+        case EngineCommand::Kind::shelfHide:
+            if (!config_.fileShelfEnabled) break;
+            syncShelfParticipation();
+            shelf_.hide();
+            break;
         case EngineCommand::Kind::shelfAdd:
             if (!config_.fileShelfEnabled) break;
             syncShelfParticipation(); shelf_.add(command.itemIds); break;
@@ -2976,31 +2989,27 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             break;
         case 6: {
             if (!mainActive_ || (mainCapabilities_ & capClipboard) == 0) {
-                appendLog("对端在未协商剪贴板时发送了剪贴板消息");
+                appendLog("忽略未协商的剪贴板消息");
                 return;
             }
             try {
                 auto message = decodeClipboardMessage(envelope.payload);
                 receiveClipboard(message);
             } catch (const std::exception& e) {
-                appendLog(std::string("剪贴板消息无效: ") + e.what());
-                link.failed = true;
-                onLinkFailure(link);
+                appendLog(std::string("忽略无法解析的剪贴板消息（前向兼容）: ") + e.what());
             }
             break;
         }
         case 7: {
             if (!mainActive_ || (mainCapabilities_ & capInput) == 0) {
-                appendLog("对端在未协商输入时发送了租约消息");
+                appendLog("忽略未协商的输入租约消息");
                 return;
             }
             try {
                 auto message = decodeInputLease(envelope.payload);
                 handleLease(message);
             } catch (const std::exception& e) {
-                appendLog(std::string("租约消息无效: ") + e.what());
-                link.failed = true;
-                onLinkFailure(link);
+                appendLog(std::string("忽略无法解析的租约消息（前向兼容）: ") + e.what());
             }
             break;
         }
@@ -3015,9 +3024,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             break;
         case 16: {
             if (!mainActive_ || (mainCapabilities_ & capNetworkMembership) == 0) {
-                appendLog("对端在未协商网络成员同步时发送了成员消息");
-                link.failed = true;
-                onLinkFailure(link);
+                appendLog("忽略未协商的网络成员消息");
                 return;
             }
             handleNetworkMembershipMessage(
@@ -3035,6 +3042,12 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             break;
         }
         default:
+            if (!mainActive_) {
+                appendLog("未激活主会话收到业务帧，关闭连接");
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
             break;
     }
 }
@@ -4664,11 +4677,13 @@ void Engine::refreshLocalDisplays() {
 
 void Engine::syncShelfParticipation() {
     const bool supported = supportsTransfer() && (mainCapabilities_ & capSharedShelf);
+    const bool syncSupported = supported && (mainCapabilities_ & capSharedShelfSync);
     const auto role = roleMachine_.roleState(mainActive_, lease_.has_value());
     const bool controller = (mainCapabilities_ & capInput) && role == InputRoleState::activeController && config_.peerIncludedInLayout && !roleMachine_.peerReceiverPaused();
     const bool controlled = (mainCapabilities_ & capInput) && role == InputRoleState::controlled && roleMachine_.peerIsController() && !roleMachine_.receiverPausedByUser();
     shelf_.configure(supported ? std::optional(mainBinding_) : std::nullopt,
-        config_.fileShelfEnabled && supported && roleMachine_.peerIsSameDesk() && (controller || controlled));
+        config_.fileShelfEnabled && supported && roleMachine_.peerIsSameDesk() && (controller || controlled),
+        syncSupported);
 }
 
 void Engine::tickShelfDirect() {
@@ -5968,9 +5983,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
                 auto message = decodeClipboardMessage(envelope.payload);
                 receiveMeshClipboard(session, message);
             } catch (const std::exception& e) {
-                appendLog(std::string("网内设备剪贴板消息无效: ") + e.what());
-                link.failed = true;
-                onLinkFailure(link);
+                appendLog(std::string("忽略无法解析的网内剪贴板消息（前向兼容）: ") + e.what());
             }
             break;
         }
@@ -6002,9 +6015,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             break;
         case 16: {
             if (!session.active || (session.capabilities & capNetworkMembership) == 0) {
-                appendLog("网内设备在未协商网络成员同步时发送了成员消息");
-                link.failed = true;
-                onLinkFailure(link);
+                appendLog("忽略未协商的网内网络成员消息");
                 return;
             }
             const auto* rec = trustStore_.findTrusted(session.peerId);
@@ -6026,6 +6037,11 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             break;
         }
         default:
+            if (!session.active) {
+                link.failed = true;
+                onLinkFailure(link);
+                return;
+            }
             break;
     }
 }

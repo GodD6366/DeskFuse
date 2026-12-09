@@ -148,7 +148,14 @@ int main(int argc, char** argv) {
                 else if (command == "shelflayout" || command == "shelfenabled") {
                     action.kind = command == "shelfenabled" ? EngineCommand::Kind::setFileShelf : EngineCommand::Kind::setPeerInLayout;
                     action.enabled = value == "on";
-                } else if (command == "shelfshow") action.kind = EngineCommand::Kind::shelfReveal;
+                } else if (command == "shelfshow") {
+                    action.kind = EngineCommand::Kind::shelfReveal;
+                    if (!value.empty()) {
+                        std::istringstream coords(value);
+                        double x = 0, y = 0;
+                        if (coords >> x >> y) { action.enabled = true; action.dx = x; action.dy = y; }
+                    }
+                } else if (command == "shelfhide") action.kind = EngineCommand::Kind::shelfHide;
                 else if (command == "shelfadd") action.kind = EngineCommand::Kind::shelfAdd;
                 else if (command == "shelfremove") action.kind = EngineCommand::Kind::shelfRemove;
                 else if (command == "shelfsend") {

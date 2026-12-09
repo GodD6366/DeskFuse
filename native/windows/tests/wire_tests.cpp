@@ -3030,11 +3030,11 @@ static void testSharedShelf() {
     LinkSide left, right;
     FileShelf sender(linkCallbacks(left), directory / "cache-A"), receiver(linkCallbacks(right), directory / "cache-B");
     const Binding binding{randomUuid(), 1};
-    sender.configure(binding, true); receiver.configure(binding, false);
-    sender.add({source.string()}); sender.reveal(); sender.tick(nowMs());
+    sender.configure(binding, true, true); receiver.configure(binding, false, true);
+    sender.add({source.string()}); sender.reveal(std::make_pair(0.25, 0.75)); sender.tick(nowMs());
     CHECK(left.controlOut.size() == 1 && left.controlOut.front().size() == 10 && left.controlOut.front()[8] == 10);
     receiver.onControl(left.controlOut.front()); sender.onControl(right.controlOut.front());
-    receiver.configure(binding, true);
+    receiver.configure(binding, true, true);
     std::size_t leftOffset = 1, rightOffset = 1;
     bool sawReceiving = false;
     auto pump = [&] {
@@ -3066,12 +3066,53 @@ static void testSharedShelf() {
     std::string received; { std::ifstream input(*saved / "nested" / "payload"); input >> received; }
     CHECK(received == "shared" && std::filesystem::is_empty(directory / "Downloads"));
     CHECK(receiver.snapshot().find("revealSerial")->asInt() == 1);
+    CHECK(receiver.snapshot().find("hasAnchor")->asBool() == true);
+    CHECK(std::abs(receiver.snapshot().find("anchorX")->asDouble() - 0.25) < 1e-6);
+    CHECK(std::abs(receiver.snapshot().find("anchorY")->asDouble() - 0.75) < 1e-6);
+    sender.hide(); pump();
+    CHECK(receiver.snapshot().find("hideSerial")->asInt() == 1);
     receiver.remove({id}); pump();
     CHECK(!sender.path(id) && !receiver.path(id) && std::filesystem::exists(source / "nested" / "payload"));
-    sender.configure(binding, false); pump();
+    sender.configure(binding, false, true); pump();
     CHECK(!sender.path(otherId) && receiver.path(otherId) == other && !std::filesystem::exists(*savedOther));
-    sender.configure({}, false); receiver.configure({}, false);
+    // 对不支持 capSharedShelfSync 的旧端（如 build 613）降级为 9 字节 reveal，不发 hide（tag 11）。
+    sender.configure(binding, true, false); receiver.configure(binding, true, false); pump();
+    const auto beforeLegacy = left.controlOut.size();
+    sender.reveal(std::make_pair(0.2, 0.8));
+    sender.hide();
+    CHECK(left.controlOut.size() == beforeLegacy + 1);
+    CHECK(left.controlOut.back().size() == 9 && left.controlOut.back()[8] == 6);
+    sender.configure({}, false, false); receiver.configure({}, false, false);
+    CHECK(capReservedLegacyBit28 == (1u << 28));
     CHECK(capSharedShelf == (1u << 29));
+    CHECK(capSharedShelfSync == (1u << 30));
+
+    // 前向兼容：ControlHello 尾随 TLV 扩展 & 未知顶层控制 tag 必须成功解码不断连。
+    {
+        ControlHello hello;
+        hello.device.fill(0x55);
+        hello.initiator = true;
+        hello.binding = binding;
+        hello.capabilities = capHeartbeat | capSharedShelf | capSharedShelfSync;
+        hello.required = capHeartbeat;
+        hello.receiveMaximum = 4096;
+        const auto legacyWire = encodeControlHello(hello);
+        CHECK(legacyWire.size() == 82);
+        hello.extensions.push_back(ControlHelloExtension{0x0001, Bytes{1, 2, 3, 4}});
+        const auto extWire = encodeControlHello(hello);
+        CHECK(extWire.size() == 82 + 8);
+        const auto decodedHello = decodeControl(extWire);
+        CHECK(decodedHello.hello.has_value() && decodedHello.hello->extensions.size() == 1);
+        CHECK(decodedHello.hello->extensions[0].type == 0x0001);
+
+        Bytes unknownTag;
+        unknownTag.push_back(200);
+        append(unknownTag, binding.session);
+        storeLE64(unknownTag, binding.generation);
+        append(unknownTag, std::string_view("future-payload"));
+        const auto unknownEnv = decodeControl(unknownTag);
+        CHECK(unknownEnv.tag == 200 && unknownEnv.binding == binding && unknownEnv.payload.size() == 14);
+    }
 }
 
 static void testFileTransferOverTransferLink() {

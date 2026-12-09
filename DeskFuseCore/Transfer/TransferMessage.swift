@@ -1,5 +1,19 @@
 import Foundation
 
+public struct ShelfAnchor: Equatable, Sendable {
+    /// Normalized horizontal ratio in visual screen coordinates (0 = left, 1 = right).
+    public let x: Double
+    /// Normalized vertical ratio in visual screen coordinates (0 = top, 1 = bottom).
+    public let y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = min(1, max(0, x.isFinite ? x : 0.5))
+        self.y = min(1, max(0, y.isFinite ? y : 0.5))
+    }
+
+    public static let center = Self(x: 0.5, y: 0.5)
+}
+
 public enum TransferWireStatus: UInt8, Sendable { case accepted = 1, denied, unavailable, complete, cancelled, failed }
 public enum TransferControlMessage: Equatable, Sendable {
     public static let maximumBodyBytes = TransferManifest.maximumEncodedBytes + 64
@@ -9,13 +23,21 @@ public enum TransferControlMessage: Equatable, Sendable {
     case receipt(transferID: UUID, manifestHash: Data, status: TransferWireStatus)
     case withdraw(transferID: UUID, manifestHash: Data)
     case shelfParticipation(Bool)
-    case shelfShow
+    case shelfShow(ShelfAnchor?)
+    case shelfHide
     case shelfOffer(UUID, TransferManifest)
     case shelfConsumed(UUID)
     case shelfWithdraw(UUID)
     var requiresSharedShelf: Bool {
         switch self {
-        case .shelfParticipation, .shelfShow, .shelfOffer, .shelfConsumed, .shelfWithdraw: true
+        case .shelfParticipation, .shelfShow, .shelfHide, .shelfOffer, .shelfConsumed, .shelfWithdraw: true
+        default: false
+        }
+    }
+    var requiresSharedShelfSync: Bool {
+        switch self {
+        case .shelfHide: true
+        case let .shelfShow(anchor): anchor != nil
         default: false
         }
     }
@@ -29,7 +51,17 @@ public enum TransferControlMessage: Equatable, Sendable {
         var data = Data("DF2XFER1".utf8)
         switch self {
         case let .shelfParticipation(enabled): data.append(10); data.append(enabled ? 1 : 0)
-        case .shelfShow: data.append(6)
+        case let .shelfShow(anchor):
+            data.append(6)
+            if let anchor {
+                guard anchor.x.isFinite, anchor.y.isFinite,
+                      (0.0...1.0).contains(anchor.x), (0.0...1.0).contains(anchor.y) else {
+                    throw TransferError.invalidManifest
+                }
+                data.append(anchor.x.bitPattern.transferBytes)
+                data.append(anchor.y.bitPattern.transferBytes)
+            }
+        case .shelfHide: data.append(11)
         case let .shelfOffer(item, manifest):
             guard manifest.entries.lazy.filter({ !$0.path.contains("/") }).count == 1 else { throw TransferError.invalidManifest }
             data.append(7); data.append(item.transferBytes); data.append(try manifest.encoded())
@@ -52,7 +84,15 @@ public enum TransferControlMessage: Equatable, Sendable {
         guard (9...maximumBodyBytes).contains(data.count), data.prefix(8) == Data("DF2XFER1".utf8) else { throw TransferError.invalidManifest }
         switch data[8] {
         case 10 where data.count == 10 && data[9] <= 1: return .shelfParticipation(data[9] == 1)
-        case 6 where data.count == 9: return .shelfShow
+        case 6 where data.count == 9: return .shelfShow(nil)
+        case 6 where data.count == 25:
+            let x = Double(bitPattern: data.transferUInt64(9))
+            let y = Double(bitPattern: data.transferUInt64(17))
+            guard x.isFinite, y.isFinite, (0.0...1.0).contains(x), (0.0...1.0).contains(y) else {
+                throw TransferError.invalidManifest
+            }
+            return .shelfShow(ShelfAnchor(x: x, y: y))
+        case 11 where data.count == 9: return .shelfHide
         case 7 where data.count > 25:
             let manifest = try TransferManifest.decode(Data(data.dropFirst(25)))
             guard manifest.entries.lazy.filter({ !$0.path.contains("/") }).count == 1 else { throw TransferError.invalidManifest }

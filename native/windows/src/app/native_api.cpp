@@ -673,6 +673,16 @@ static void shelfCommand(DfwHandle* handle, EngineCommand::Kind kind, const char
     handle->engine->post(std::move(command));
 }
 DFW_API void dfw_shelf_reveal(DfwHandle* handle) { shelfCommand(handle, EngineCommand::Kind::shelfReveal, nullptr); }
+DFW_API void dfw_shelf_reveal_at(DfwHandle* handle, double anchor_x, double anchor_y) {
+    if (!handle || !handle->engine) return;
+    EngineCommand command;
+    command.kind = EngineCommand::Kind::shelfReveal;
+    command.enabled = true;
+    command.dx = anchor_x;
+    command.dy = anchor_y;
+    handle->engine->post(std::move(command));
+}
+DFW_API void dfw_shelf_hide(DfwHandle* handle) { shelfCommand(handle, EngineCommand::Kind::shelfHide, nullptr); }
 DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json) { shelfCommand(handle, EngineCommand::Kind::shelfAdd, paths_json); }
 DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json) { shelfCommand(handle, EngineCommand::Kind::shelfRemove, ids_json); }
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json) {

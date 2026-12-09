@@ -332,10 +332,17 @@ def run_shared_shelf(root):
             win.send("shelflayout on")
             mac.wait("SHELF local=true")
             mac.wait("SHELF peer=true")
-            win.send("shelfshow")
-            mac.wait("SHELF revealed")
-            mac.send("shelfshow")
-            shelf(r'"revealSerial":1')
+            win.send("shelfshow 0.25 0.75")
+            mac.wait(r"SHELF revealed x=0\.25 y=0\.75")
+            mac.send("shelfshow 0.30 0.60")
+            snap = shelf(r'"revealSerial":1')
+            assert snap.get("hasAnchor") is True and abs(snap.get("anchorX", -1) - 0.30) < 1e-3 and abs(snap.get("anchorY", -1) - 0.60) < 1e-3, snap
+            before_hide = win.mark()
+            mac.send("shelfhide")
+            shelf(r'"hideSerial":1', before_hide)
+            mac_hide_mark = mac.mark()
+            win.send("shelfhide")
+            mac.wait("SHELF hidden", after=mac_hide_mark)
 
             mac_source = root / "from mac.bin"
             mac_digest = random_file(mac_source, 2 * 1024 * 1024 + 31)

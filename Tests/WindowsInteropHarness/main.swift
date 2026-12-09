@@ -142,7 +142,7 @@ private final class Harness {
     func openMain(peer: TrustedPeer) async {
         do {
             var caps: ControlCapabilities = [.heartbeat, .clipboard, .input, .inputTrackpad]
-            if shelfEnvironment != nil { caps.formUnion([.sharedShelf, .inputEnvironment]) }
+            if shelfEnvironment != nil { caps.formUnion([.sharedShelf, .sharedShelfSync, .inputEnvironment]) }
             if syncCollections { caps.insert(.clipboardCollections) }
             if transferDirectory != nil { caps.formUnion([.transfer, .bulk]) }
             let options = ControlSessionOptions(
@@ -236,7 +236,13 @@ private final class Harness {
                 connection.onShelfEvent = { event in
                     switch event {
                     case let .participation(enabled): hlog("SHELF peer=\(enabled)")
-                    case .show: hlog("SHELF revealed")
+                    case let .show(anchor):
+                        if let anchor {
+                            hlog(String(format: "SHELF revealed x=%.2f y=%.2f", anchor.x, anchor.y))
+                        } else {
+                            hlog("SHELF revealed")
+                        }
+                    case .hide: hlog("SHELF hidden")
                     case let .offered(id, _): hlog("SHELF offered=\(id)")
                     case let .ready(id, url): hlog("SHELF ready=\(id) path=\(url.path)")
                     case let .consumed(id): hlog("SHELF consumed=\(id)")
@@ -280,12 +286,20 @@ private final class Harness {
             sendLeave()
         case "shelfstage" where shelfEnvironment != nil && parts.count == 2:
             directShelf.add([URL(fileURLWithPath: parts[1])])
-        case "shelfshow", "shelfadd", "shelfconsume", "shelfsend":
+        case "shelfshow", "shelfhide", "shelfadd", "shelfconsume", "shelfsend":
             guard shelfEnvironment != nil, let connection = transferConnection else { return }
             Task {
                 do {
                     switch command {
-                    case "shelfshow": try await connection.showSharedShelf()
+                    case "shelfshow":
+                        var anchor: ShelfAnchor? = nil
+                        if parts.count == 2 {
+                            let coords = parts[1].split(separator: " ").compactMap { Double($0) }
+                            if coords.count == 2 { anchor = ShelfAnchor(x: coords[0], y: coords[1]) }
+                        }
+                        try await connection.showSharedShelf(anchor: anchor)
+                    case "shelfhide":
+                        try await connection.hideSharedShelf()
                     case "shelfadd" where parts.count == 2:
                         let id = UUID()
                         try await connection.offerSharedShelf(itemID: id, url: URL(fileURLWithPath: parts[1]))

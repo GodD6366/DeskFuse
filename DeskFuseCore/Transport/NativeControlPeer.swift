@@ -72,6 +72,7 @@ public final class NativeControlPeer {
     }
     public var clipboardAvailable: Bool { isActive && session?.negotiated.contains(.clipboard) == true }
     public var sharedShelfAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk, .sharedShelf]) == true }
+    public var sharedShelfSyncAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk, .sharedShelf, .sharedShelfSync]) == true }
     public var clipboardFilesAvailable: Bool { isActive && session?.negotiated.contains([.clipboard, .clipboardFiles, .transfer, .bulk]) == true }
     public var inputReceiptsAvailable: Bool { isActive && session?.negotiated.contains(.inputReceipts) == true }
     public var inputAppleFnAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputAppleFn]) == true }
@@ -659,9 +660,11 @@ public final class NativeControlPeer {
             peakReassemblyBytes = max(peakReassemblyBytes, decoder.bufferedBytes, bodies.map(\.count).max() ?? 0)
             for body in bodies {
                 if isStopped { return }
-                let message = try ControlMessage.decode(body)
-                guard let effects = try session?.receive(message, now: Self.now) else { throw ControlProtocolError.notReady }
-                if case .pong = message { receivedPongs += 1 }
+                guard let effects = try session?.receiveWire(body, now: Self.now) else { throw ControlProtocolError.notReady }
+                if effects.receivedPong { receivedPongs += 1 }
+                if let ignoredTag = effects.ignoredBusinessTag {
+                    DFLog.warning("control", "ignored unsupported or unknown business control tag=\(ignoredTag)")
+                }
                 try apply(effects)
             }
         case .accepted, .writable: try pump()
@@ -696,11 +699,26 @@ public final class NativeControlPeer {
         try pump()
         if effects.activated { try onActive() }
         if let bytes = effects.delivered { deliveredMessages += 1; try onDeliveryProbe(bytes) }
-        if let message = effects.clipboard { try onClipboard(message) }
-        if let message = effects.transfer { try onTransfer(message) }
-        if let message = effects.mouseProfile { try onMouseProfile(message) }
-        if let message = effects.workflow { try onWorkflow(message) }
-        if let message = effects.workflowRemote { try onWorkflowRemote(message) }
+        if let message = effects.clipboard {
+            do { try onClipboard(message) }
+            catch { DFLog.warning("control", "isolated clipboard callback failure: \(error)") }
+        }
+        if let message = effects.transfer {
+            do { try onTransfer(message) }
+            catch { DFLog.warning("control", "isolated transfer callback failure: \(error)") }
+        }
+        if let message = effects.mouseProfile {
+            do { try onMouseProfile(message) }
+            catch { DFLog.warning("control", "isolated mouseProfile callback failure: \(error)") }
+        }
+        if let message = effects.workflow {
+            do { try onWorkflow(message) }
+            catch { DFLog.warning("control", "isolated workflow callback failure: \(error)") }
+        }
+        if let message = effects.workflowRemote {
+            do { try onWorkflowRemote(message) }
+            catch { DFLog.warning("control", "isolated workflowRemote callback failure: \(error)") }
+        }
         if let message = effects.update { onUpdate(message) }
         if let ad = effects.routeEndpoints { onRouteEndpoints(ad) }
         if let message = effects.networkMembership { onNetworkMembership(message) }
@@ -715,7 +733,10 @@ public final class NativeControlPeer {
                 audioStatus.droppedControlMessages += 1
             }
         }
-        if let message = effects.bulk { try onBulk(message) }
+        if let message = effects.bulk {
+            do { try onBulk(message) }
+            catch { DFLog.warning("control", "isolated bulk callback failure: \(error)") }
+        }
         if let message = effects.inputLease {
             // Receiving a lease Control record proves the peer has processed
             // this side's Ready (same ordered Control stream). Opening earlier

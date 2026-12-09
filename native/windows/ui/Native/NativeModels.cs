@@ -142,6 +142,10 @@ public sealed class ShelfSnapshot
 {
     public ulong Revision { get; set; }
     public ulong RevealSerial { get; set; }
+    public ulong HideSerial { get; set; }
+    public bool HasAnchor { get; set; }
+    public double AnchorX { get; set; } = 0.5;
+    public double AnchorY { get; set; } = 0.5;
     public int ReceivingCount { get; set; }
     public string Error { get; set; } = "";
     [JsonPropertyName("entries")] public List<ShelfEntry> Items { get; set; } = new();

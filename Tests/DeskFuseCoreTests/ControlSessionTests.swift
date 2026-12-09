@@ -50,11 +50,11 @@ struct ControlSessionTests {
     @Test(arguments: [false, true])
     func shelfControlRequiresNegotiationAndExactPayload(supported: Bool) throws {
         let standard: ControlCapabilities = [.heartbeat, .transfer, .bulk]
-        var (first, second) = try pair(firstOptions: .init(capabilities: standard.union(.sharedShelf)),
-                                       secondOptions: .init(capabilities: supported ? standard.union(.sharedShelf) : standard))
+        var (first, second) = try pair(firstOptions: .init(capabilities: standard.union([.sharedShelf, .sharedShelfSync])),
+                                       secondOptions: .init(capabilities: supported ? standard.union([.sharedShelf, .sharedShelfSync]) : standard))
         try handshake(&first, &second)
         let item = UUID(), manifest = try TransferManifest(entries: [TransferEntry(path: "folder", kind: .directory)])
-        let messages: [TransferControlMessage] = [.shelfShow, .shelfOffer(item, manifest), .shelfConsumed(item), .shelfWithdraw(item), .shelfParticipation(true)]
+        let messages: [TransferControlMessage] = [.shelfShow(nil), .shelfOffer(item, manifest), .shelfConsumed(item), .shelfWithdraw(item), .shelfParticipation(true)]
         for (index, message) in messages.enumerated() {
             let data = try message.encoded()
             #expect(data[8] == UInt8(index + 6))
@@ -65,9 +65,125 @@ struct ControlSessionTests {
                 #expect(throws: ControlProtocolError.unsupportedCapability) { try first.transfer(message) }
             }
         }
-        for tail in [[6, 0], [7], [8], [9], [10], [10, 2]] as [[UInt8]] {
+        let anchored = TransferControlMessage.shelfShow(ShelfAnchor(x: 0.25, y: 0.75))
+        let anchoredWire = try anchored.encoded()
+        #expect(anchoredWire.count == 25 && anchoredWire[8] == 6)
+        #expect(try TransferControlMessage.decode(anchoredWire) == anchored)
+        let hideWire = try TransferControlMessage.shelfHide.encoded()
+        #expect(hideWire.count == 9 && hideWire[8] == 11)
+        #expect(try TransferControlMessage.decode(hideWire) == .shelfHide)
+        if supported {
+            #expect(try second.receive(first.transfer(anchored), now: 106).transfer == anchored)
+            #expect(try second.receive(first.transfer(.shelfHide), now: 107).transfer == .shelfHide)
+        } else {
+            #expect(throws: ControlProtocolError.unsupportedCapability) { try first.transfer(anchored) }
+            #expect(throws: ControlProtocolError.unsupportedCapability) { try first.transfer(.shelfHide) }
+        }
+        for tail in [[6, 0], [7], [8], [9], [10], [10, 2], [11, 0]] as [[UInt8]] {
             #expect(throws: TransferError.invalidManifest) { try TransferControlMessage.decode(Data("DF2XFER1".utf8) + Data(tail)) }
         }
+        // Out-of-range anchor coordinates must be rejected.
+        var badAnchor = anchoredWire
+        var invalid = Double(1.5).bitPattern.littleEndian
+        withUnsafeBytes(of: &invalid) { badAnchor.replaceSubrange(9..<17, with: $0) }
+        #expect(throws: TransferError.invalidManifest) { try TransferControlMessage.decode(badAnchor) }
+    }
+
+    @Test func capabilityBitsReserveLegacyBit28AndNeverCollide() {
+        #expect(ControlCapabilities.reservedLegacyBit28RawValue == (1 << 28))
+        #expect(ControlCapabilities.sharedShelf.rawValue == (1 << 29))
+        #expect(ControlCapabilities.sharedShelfSync.rawValue == (1 << 30))
+        let allKnown: [ControlCapabilities] = [
+            .heartbeat, .deliveryProbe, .clipboard, .input, .bulk, .transfer,
+            .inputReceipts, .mouseProfiles, .workflows, .audio, .workflowRemote,
+            .dataStreams, .updates, .updateVersion, .clipboardFiles, .screenLayoutSync,
+            .updatePull, .wallpaperPull, .inputAppleFn, .inputEnvironment, .inputMacAux,
+            .routeProbe, .remoteView, .networkMembership, .clipboardCollections,
+            .inputTrackpad, .largeTransferChunks, .transferLink, .sharedShelf, .sharedShelfSync,
+        ]
+        var seen = Set<UInt32>()
+        for cap in allKnown {
+            #expect(cap.rawValue != ControlCapabilities.reservedLegacyBit28RawValue)
+            #expect(cap.rawValue.nonzeroBitCount == 1)
+            #expect(seen.insert(cap.rawValue).inserted)
+        }
+    }
+
+    @Test func helloTrailingTLVExtensionsAreForwardCompatible() throws {
+        // Legacy empty extensions must encode to exact 82 bytes.
+        let legacyHello = ControlHello(device: first, initiator: true, binding: binding,
+                                       capabilities: [.heartbeat, .updates], required: [.heartbeat], receiveMaximum: 4096)
+        let legacyFramed = try ControlMessage.hello(legacyHello).framed()
+        #expect(legacyFramed.count == 4 + 82)
+        #expect(try ControlMessage.decode(Data(legacyFramed.dropFirst(4))) == .hello(legacyHello))
+
+        // Future peer appending unknown trailing TLV extensions still handshakes cleanly.
+        let futureExt = [ControlHelloExtension(type: 0x0001, value: Data([1, 2, 3, 4, 5, 6, 7, 8])),
+                         ControlHelloExtension(type: 0x9999, value: Data("future".utf8))]
+        let futureHello = ControlHello(device: first, initiator: true, binding: binding,
+                                       capabilities: [.heartbeat, .updates], required: [.heartbeat],
+                                       receiveMaximum: 4096, extensions: futureExt)
+        let futureFramed = try ControlMessage.hello(futureHello).framed()
+        #expect(futureFramed.count > 4 + 82)
+        let decoded = try ControlMessage.decode(Data(futureFramed.dropFirst(4)))
+        #expect(decoded == .hello(futureHello))
+
+        var (client, server) = try pair(firstOptions: .init(capabilities: [.heartbeat, .updates]),
+                                        secondOptions: .init(capabilities: [.heartbeat, .updates]))
+        _ = try client.start(now: 10)
+        _ = try server.start(now: 10)
+        let reply = try server.receiveWire(Data(futureFramed.dropFirst(4)), now: 11).outbound
+        #expect(reply.count == 2)
+        _ = try client.receiveWire(Data(try reply[0].framed().dropFirst(4)), now: 12)
+        _ = try client.receiveWire(Data(try reply[1].framed().dropFirst(4)), now: 13)
+        #expect(client.isActive && server.negotiated.contains(.updates))
+
+        // Truncated TLV extension must still be rejected.
+        var truncated = Data(futureFramed.dropFirst(4))
+        truncated.removeLast()
+        #expect(throws: ControlProtocolError.malformed) { try ControlMessage.decode(truncated) }
+    }
+
+    @Test func wireReceiveIgnoresUnknownOrUnsupportedBusinessFramesAndPreservesUpdates() throws {
+        var (client, server) = try pair(
+            firstOptions: .init(capabilities: [.heartbeat, .updates, .updatePull, .transfer, .bulk, .sharedShelf, .sharedShelfSync]),
+            secondOptions: .init(capabilities: [.heartbeat, .updates, .updatePull])
+        )
+        try handshake(&client, &server)
+
+        // 1. Unknown future top-level business control tag (e.g. tag 200) is ignored without closing main link.
+        let futureTopLevel = try ControlMessage.unknown(tag: 200, binding: binding, payload: Data("future-feature".utf8)).framed()
+        let e1 = try server.receiveWire(Data(futureTopLevel.dropFirst(4)), now: 105)
+        #expect(e1.ignoredBusinessTag == 200 && server.isActive && !server.isClosed)
+
+        // 2. Unrecognized sub-protocol payload inside an existing business tag (DF2XFER1 unknown kind 99) is ignored.
+        var unknownTransferBody = Data([9]) + Data(try ControlMessage.ping(binding, 1).framed().dropFirst(5).prefix(24))
+        unknownTransferBody.append(contentsOf: "DF2XFER1".utf8)
+        unknownTransferBody.append(99)
+        let e2 = try server.receiveWire(unknownTransferBody, now: 106)
+        #expect(e2.ignoredBusinessTag == 9 && server.isActive && !server.isClosed)
+
+        // 3. Unnegotiated known optional business message (e.g. legacy peer accidentally sent shelfShow) is dropped safely.
+        let unnegotiatedShelf = try ControlMessage.transfer(binding, .shelfShow(nil)).framed()
+        let e3 = try server.receiveWire(Data(unnegotiatedShelf.dropFirst(4)), now: 107)
+        #expect(e3.ignoredBusinessTag == 9 && e3.transfer == nil && server.isActive && !server.isClosed)
+
+        // 4. Heartbeat and LAN update push channel remain 100% functional!
+        let ping = try #require(client.tick(now: 1200).outbound.first)
+        let pong = try #require(server.receiveWire(Data(try ping.framed().dropFirst(4)), now: 1200).outbound.first)
+        #expect(try client.receiveWire(Data(try pong.framed().dropFirst(4)), now: 1201).receivedPong)
+
+        let updateReq = try client.update(.offerRequest)
+        let updateEffects = try server.receiveWire(Data(try updateReq.framed().dropFirst(4)), now: 1202)
+        #expect(updateEffects.update == .offerRequest && server.isActive)
+
+        // 5. Security boundaries remain strict: mismatched binding on an unknown tag still closes the session.
+        let wrongBinding = ControlBinding(sessionID: UUID(), generation: 1)
+        let spoofed = try ControlMessage.unknown(tag: 200, binding: wrongBinding, payload: Data([1, 2, 3])).framed()
+        #expect(throws: ControlProtocolError.bindingMismatch) {
+            try server.receiveWire(Data(spoofed.dropFirst(4)), now: 1203)
+        }
+        #expect(server.isClosed && !server.isActive)
     }
 
     @Test func messagesSurviveEverySplitAndCoalescing() throws {

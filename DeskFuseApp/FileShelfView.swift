@@ -6,6 +6,7 @@ struct FileShelfView: View {
     let controller: FileShelfController
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var devices: DevicesModel
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var entries: [NativeFileShelf.Entry] = []
@@ -18,24 +19,30 @@ struct FileShelfView: View {
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         host.layer?.isOpaque = false
-        host.frame = rect
-        host.autoresizingMask = [.width, .height]
+        let trayView: NSView
+        let managesContentFrame: Bool
         if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: rect)
+            let glass = NSGlassEffectView(frame: .zero)
             glass.style = .clear
             glass.cornerRadius = DFRadius.glassShell
             glass.contentView = host
-            return glass
+            trayView = glass
+            managesContentFrame = false
+        } else {
+            let material = NSVisualEffectView(frame: .zero)
+            material.material = .popover
+            material.blendingMode = .behindWindow
+            material.state = .active
+            material.wantsLayer = true
+            material.layer?.cornerRadius = DFRadius.glassShell
+            material.layer?.cornerCurve = .continuous
+            material.layer?.masksToBounds = true
+            host.autoresizingMask = [.width, .height]
+            material.addSubview(host)
+            trayView = material
+            managesContentFrame = true
         }
-        let material = NSVisualEffectView(frame: rect)
-        material.material = .popover
-        material.blendingMode = .behindWindow
-        material.state = .active
-        material.wantsLayer = true
-        material.layer?.cornerRadius = DFRadius.glassShell
-        material.layer?.masksToBounds = true
-        material.addSubview(host)
-        return material
+        return FileShelfStageView(frame: rect, trayView: trayView, shadowPad: DFMetrics.fileShelfShadowPad, managesContentFrame: managesContentFrame)
     }
 
     private var currentEntries: [NativeFileShelf.Entry] {
@@ -93,7 +100,25 @@ struct FileShelfView: View {
         .padding(DFSpace.l)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { if reduceTransparency { Color(nsColor: .windowBackgroundColor) } }
-        .clipShape(RoundedRectangle(cornerRadius: DFRadius.glassShell))
+        .clipShape(RoundedRectangle(cornerRadius: DFRadius.glassShell, style: .continuous))
+        .overlay {
+            if reduceTransparency {
+                RoundedRectangle(cornerRadius: DFRadius.glassShell, style: .continuous)
+                    .strokeBorder(DFPalette.border, lineWidth: 1)
+                    .allowsHitTesting(false)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: DFRadius.glassShell, style: .continuous)
+                        .fill(DFPalette.shelfTopSheen(scheme))
+                    RoundedRectangle(cornerRadius: DFRadius.glassShell, style: .continuous)
+                        .strokeBorder(DFPalette.shelfInnerBevel(scheme), lineWidth: DFMetrics.hairline)
+                        .padding(1)
+                    RoundedRectangle(cornerRadius: DFRadius.glassShell, style: .continuous)
+                        .strokeBorder(DFPalette.shelfRimGradient(scheme), lineWidth: 1)
+                }
+                .allowsHitTesting(false)
+            }
+        }
         .task(id: controller.shelf.urls) {
             let snapshot = controller.shelf
             while !Task.isCancelled {
@@ -185,5 +210,97 @@ private final class FileShelfDropView: NSHostingView<FileShelfView> {
               !urls.isEmpty else { return false }
         onDrop(urls)
         return true
+    }
+}
+
+/// Hosts the translucent glass tray inside a transparent outer shadow margin.
+/// The shadow container uses an even-odd mask cutting out the tray's rounded rect so
+/// the floating drop shadow projects cleanly outside the glass without tinting or darkening
+/// the transparent glass interior, and pointer hit-testing passes through the shadow margin.
+private final class FileShelfStageView: NSView {
+    private let trayView: NSView
+    private let shadowPad: CGFloat
+    private let managesContentFrame: Bool
+    private let shadowContainer = CALayer()
+    private let shadowMask = CAShapeLayer()
+    private let ambientShadow = CALayer()
+    private let contactShadow = CALayer()
+
+    init(frame: NSRect, trayView: NSView, shadowPad: CGFloat, managesContentFrame: Bool) {
+        self.trayView = trayView
+        self.shadowPad = shadowPad
+        self.managesContentFrame = managesContentFrame
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+
+        shadowContainer.masksToBounds = false
+        shadowMask.fillRule = .evenOdd
+        shadowContainer.mask = shadowMask
+
+        for shadowLayer in [ambientShadow, contactShadow] {
+            shadowLayer.backgroundColor = NSColor.clear.cgColor
+            shadowLayer.shadowColor = NSColor.black.cgColor
+            shadowLayer.masksToBounds = false
+            shadowContainer.addSublayer(shadowLayer)
+        }
+        ambientShadow.shadowRadius = DFShadow.shelfAmbientRadius
+        ambientShadow.shadowOffset = CGSize(width: 0, height: DFShadow.shelfAmbientYOffset)
+        contactShadow.shadowRadius = DFShadow.shelfContactRadius
+        contactShadow.shadowOffset = CGSize(width: 0, height: DFShadow.shelfContactYOffset)
+
+        layer?.addSublayer(shadowContainer)
+        addSubview(trayView)
+        updateShadowAppearance()
+        layout()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    private var trayRect: NSRect {
+        bounds.insetBy(dx: shadowPad, dy: shadowPad)
+    }
+
+    override func layout() {
+        super.layout()
+        let tray = trayRect
+        trayView.frame = tray
+        if managesContentFrame, let sub = trayView.subviews.first {
+            sub.frame = trayView.bounds
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowContainer.frame = bounds
+        ambientShadow.frame = bounds
+        contactShadow.frame = bounds
+        let radius = min(DFRadius.glassShell, min(tray.width, tray.height) / 2)
+        let trayPath = CGPath(roundedRect: tray, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        ambientShadow.shadowPath = trayPath
+        contactShadow.shadowPath = trayPath
+        let cutout = CGMutablePath()
+        cutout.addRect(bounds)
+        cutout.addPath(trayPath)
+        shadowMask.frame = bounds
+        shadowMask.path = cutout
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateShadowAppearance()
+    }
+
+    private func updateShadowAppearance() {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ambientShadow.shadowOpacity = DFShadow.shelfAmbientOpacity(isDark: isDark)
+        contactShadow.shadowOpacity = DFShadow.shelfContactOpacity(isDark: isDark)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard trayRect.contains(local) else { return nil }
+        return super.hitTest(point)
     }
 }

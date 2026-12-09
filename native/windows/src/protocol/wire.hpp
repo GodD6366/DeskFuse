@@ -30,7 +30,11 @@ constexpr std::uint32_t capInputTrackpad = 1u << 25;
 // 文件清单 v2（1 MiB 分块）；与 transferLink 一起协商后文件 Pull/Chunk 走独立 Bulk 连接（TLS over TCP）。
 constexpr std::uint32_t capLargeTransferChunks = 1u << 26;
 constexpr std::uint32_t capTransferLink = 1u << 27;
+// bit 28 永久保留：旧版跨屏拖拽与早期抽屉使用过不兼容编码，严禁复用或声明。
+constexpr std::uint32_t capReservedLegacyBit28 = 1u << 28;
 constexpr std::uint32_t capSharedShelf = 1u << 29;
+// 暂存抽屉扩展同步：支持 shelfShow 携带归一化相对坐标 + shelfHide 跨端关闭抽屉。
+constexpr std::uint32_t capSharedShelfSync = 1u << 30;
 
 constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
 constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;
@@ -58,7 +62,15 @@ struct Binding {
     bool operator==(const Binding&) const = default;
 };
 
+struct ControlHelloExtension {
+    std::uint16_t type = 0;
+    Bytes value;
+    bool operator==(const ControlHelloExtension&) const = default;
+};
+
 struct ControlHello {
+    static constexpr std::size_t fixedBodyBytes = 82;
+    static constexpr std::size_t maximumBodyBytes = 4096;
     DeviceId device{};
     bool initiator = false;
     Binding binding;
@@ -66,6 +78,8 @@ struct ControlHello {
     std::uint32_t capabilities = 0;
     std::uint32_t required = 0;
     std::uint32_t receiveMaximum = 2 * 1024 * 1024;
+    // 可选尾随 TLV 扩展（空时保持精确 82 字节，向后兼容所有旧版本）。
+    std::vector<ControlHelloExtension> extensions;
 };
 
 struct ControlEnvelope {

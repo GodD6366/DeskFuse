@@ -3,7 +3,8 @@ import Foundation
 
 public enum PeerShelfEvent: Sendable {
     case participation(Bool)
-    case show
+    case show(ShelfAnchor?)
+    case hide
     case offered(UUID, TransferManifest)
     case ready(UUID, URL)
     case failed(UUID, String)

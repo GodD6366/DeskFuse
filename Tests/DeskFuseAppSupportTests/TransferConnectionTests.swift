@@ -256,7 +256,7 @@ struct TransferConnectionTests {
         let context = Data(repeating: 7, count: 32)
         try firstTrust.trust(.init(deviceID: remote.deviceID, pairingContextID: context, trustedAt: Date()))
         try secondTrust.trust(.init(deviceID: local.deviceID, pairingContextID: context, trustedAt: Date()))
-        let options = ControlSessionOptions(capabilities: [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles, .sharedShelf], receiveMaximum: 2 * 1024 * 1024)
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles, .sharedShelf, .sharedShelfSync], receiveMaximum: 2 * 1024 * 1024)
         let transport: NativeTransport = mode == .automatic ? .quic : .tcp
         let client = try await NativeMainNode.open(identity: local, peer: remote.deviceID, directory: first, options: options, transport: transport, tcpFallback: mode == .automatic)
         let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: options, transport: transport, tcpFallback: mode == .automatic)
@@ -280,7 +280,7 @@ struct TransferConnectionTests {
         let bytes = Data(repeating: 33, count: TransferManifest.largeChunkBytes + 133)
         try bytes.write(to: source.appendingPathComponent("data.bin"))
         let item = UUID()
-        var ready: URL?, consumed = false, lostMembership = false, remoteJoined = false, shown = false
+        var ready: URL?, consumed = false, lostMembership = false, remoteJoined = false, shownAnchor: ShelfAnchor?, shown = false, hidden = false
         sender.shelfAdmitted = { true }
         receiver.shelfAdmitted = { true }
         sender.onShelfEvent = { event in
@@ -291,7 +291,8 @@ struct TransferConnectionTests {
             switch event {
             case let .ready(_, url): ready = url
             case .participation(false): lostMembership = true
-            case .show: shown = true
+            case let .show(anchor): shown = true; shownAnchor = anchor
+            case .hide: hidden = true
             default: break
             }
         }
@@ -300,8 +301,16 @@ struct TransferConnectionTests {
         await #expect(throws: TransferError.paused) { try await sender.offerSharedShelf(itemID: item, url: source) }
         try await receiver.sendShelfParticipation(true)
         try await wait { remoteJoined }
-        try await sender.showSharedShelf()
+        let expectedAnchor = ShelfAnchor(x: 0.25, y: 0.75)
+        try await sender.showSharedShelf(anchor: expectedAnchor)
         try await wait { shown }
+        if client.sharedShelfSyncAvailable {
+            #expect(shownAnchor == expectedAnchor)
+            try await sender.hideSharedShelf()
+            try await wait { hidden }
+        } else {
+            #expect(shownAnchor == nil)
+        }
         try await sender.offerSharedShelf(itemID: item, url: source)
         try await wait { ready != nil }
         let cached = try #require(ready)
@@ -330,6 +339,54 @@ struct TransferConnectionTests {
         try await sender.share([source])
         try await wait { statuses.values.contains(.receipt(.complete)) }
         #expect(try Data(contentsOf: downloads.appendingPathComponent("folder/data.bin")) == bytes)
+        await receiver.close(); await sender.close()
+    }
+
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func shelfDegradesCleanlyForBuild613PeerWithoutSharedShelfSync(mode: MainTransportMode) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = try NativeIdentity.ephemeral(), remote = try NativeIdentity.ephemeral()
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        var firstTrust = try PeerTrustStore(directory: first), secondTrust = try PeerTrustStore(directory: second)
+        let context = Data(repeating: 9, count: 32)
+        try firstTrust.trust(.init(deviceID: remote.deviceID, pairingContextID: context, trustedAt: Date()))
+        try secondTrust.trust(.init(deviceID: local.deviceID, pairingContextID: context, trustedAt: Date()))
+        let base: ControlCapabilities = [.heartbeat, .clipboard, .bulk, .transfer, .sharedShelf]
+        let modernOptions = ControlSessionOptions(capabilities: base.union(.sharedShelfSync), receiveMaximum: 2 * 1024 * 1024)
+        let build613Options = ControlSessionOptions(capabilities: base, receiveMaximum: 2 * 1024 * 1024)
+        let transport: NativeTransport = mode == .automatic ? .quic : .tcp
+        let client = try await NativeMainNode.open(identity: local, peer: remote.deviceID, directory: first, options: modernOptions, transport: transport, tcpFallback: mode == .automatic)
+        let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: build613Options, transport: transport, tcpFallback: mode == .automatic)
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await wait { client.isActive && server.isActive }
+        #expect(client.sharedShelfAvailable && server.sharedShelfAvailable)
+        #expect(!client.sharedShelfSyncAvailable && !server.sharedShelfSyncAvailable)
+        let sendingBulk = ClipboardBulkTransport(main: client, bindHost: .ipv4(.loopback))
+        let receivingBulk = ClipboardBulkTransport(main: server, bindHost: .ipv4(.loopback))
+        defer { sendingBulk.stop(); receivingBulk.stop() }
+        let sender = TransferConnection(main: client, bulk: sendingBulk, library: try await .open(directory: first.appendingPathComponent("cache")))
+        let receiver = TransferConnection(main: server, bulk: receivingBulk, library: try await .open(directory: second.appendingPathComponent("cache")))
+        defer { sender.stop(); receiver.stop() }
+        try receiver.setReceiveAllowed(true)
+        var remoteJoined = false, shown = false, shownAnchor: ShelfAnchor? = .center
+        sender.shelfAdmitted = { true }
+        receiver.shelfAdmitted = { true }
+        sender.onShelfEvent = { if case .participation(true) = $0 { remoteJoined = true } }
+        receiver.onShelfEvent = {
+            if case let .show(anchor) = $0 { shown = true; shownAnchor = anchor }
+        }
+        try await sender.sendShelfParticipation(true)
+        try await receiver.sendShelfParticipation(true)
+        try await wait { remoteJoined }
+        // Modern side downgrades to 9-byte shelfShow(nil) and skips shelfHide so build 613 never disconnects.
+        try await sender.showSharedShelf(anchor: ShelfAnchor(x: 0.2, y: 0.8))
+        try await wait { shown }
+        #expect(shownAnchor == nil)
+        try await sender.hideSharedShelf()
+        #expect(client.isActive && server.isActive)
         await receiver.close(); await sender.close()
     }
 
@@ -616,6 +673,7 @@ private final class TestMainLink: TransferMainLink {
     func sendDataStream(_ bytes: Data, on id: UInt32) throws { throw TransferError.closed }
     var largeTransferChunksAvailable: Bool { false }
     var transferLinkAvailable: Bool { false }
+    var sharedShelfSyncAvailable: Bool { true }
     func consumeDataStream(_ id: UInt32, maximum: Int) throws -> Data { throw TransferError.closed }
     func closeDataStream(_ id: UInt32) { }
 }

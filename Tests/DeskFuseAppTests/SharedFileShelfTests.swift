@@ -51,10 +51,14 @@ struct SharedFileShelfTests {
             try await until("双方加入键鼠布局") { first.allowIncomingShelf(outgoing) && second.allowIncomingShelf(incoming) }
             _ = NSApplication.shared
             source.fileShelf.toggle(runtime: source)
-            try await until("两端先展示空抽屉") {
-                NSApp.windows.filter { $0.title == "文件暂存抽屉" && $0.isVisible }.count == 2
+            try await until("两端先展示空抽屉且相对位置一致") {
+                source.fileShelf.isVisible && target.fileShelf.isVisible
+                    && target.fileShelf.currentAnchor == source.fileShelf.currentAnchor
             }
-            source.fileShelf.close(); target.fileShelf.close()
+            source.fileShelf.close()
+            try await until("A 关掉抽屉后 B 同步关闭") {
+                !source.fileShelf.isVisible && !target.fileShelf.isVisible
+            }
             let document = root.appendingPathComponent("暂存样本.txt"), payload = Data("两端文件一致".utf8)
             try payload.write(to: document)
             let generation = target.board.changeCount

@@ -240,7 +240,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         return transfer
     }
     func sendShelfParticipation(_ enabled: Bool) async throws { try await shelfConnection().sendShelfParticipation(enabled) }
-    func showSharedShelf() async throws { try await shelfConnection().showSharedShelf() }
+    func showSharedShelf(anchor: ShelfAnchor? = nil) async throws { try await shelfConnection().showSharedShelf(anchor: anchor) }
+    func hideSharedShelf() async throws { try await shelfConnection().hideSharedShelf() }
     func offerSharedShelf(itemID: UUID, url: URL) async throws { try await shelfConnection().offerSharedShelf(itemID: itemID, url: url) }
     func consumeSharedShelf(itemID: UUID) async throws { try await shelfConnection().consumeSharedShelf(itemID: itemID) }
     func withdrawSharedShelf(itemID: UUID) async throws { try await shelfConnection().withdrawSharedShelf(itemID: itemID) }
@@ -509,7 +510,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
-            if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles, .sharedShelf]) }
+            if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles, .sharedShelf, .sharedShelfSync]) }
             if exchange != nil { capabilities.insert(.clipboardCollections) }
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)

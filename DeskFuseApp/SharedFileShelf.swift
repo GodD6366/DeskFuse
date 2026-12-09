@@ -11,6 +11,7 @@ final class SharedFileShelf {
         var peerParticipates = false
         var revision: UInt64 = 0
         var pendingReveal = false
+        var pendingAnchor: ShelfAnchor?
         var sent: Set<UUID> = []
         var preparing: Set<UUID> = []
         var queue: Task<Void, Never>?
@@ -36,7 +37,8 @@ final class SharedFileShelf {
     init(model: DevicesModel) { self.model = model }
 
     func bind(_ shelf: FileShelfController) {
-        shelf.onReveal = { [weak self] in self?.reveal() }
+        shelf.onReveal = { [weak self] anchor in self?.reveal(anchor: anchor) }
+        shelf.onLocalClose = { [weak self] in self?.hide() }
         shelf.onLocalAdd = { [weak self] urls in self?.add(urls) }
         shelf.onLocalRemove = { [weak self] urls in self?.remove(urls) }
         add(shelf.shelf.urls)
@@ -83,18 +85,35 @@ final class SharedFileShelf {
         }
     }
 
-    private func reveal(except origin: Link? = nil) {
+    private func reveal(anchor: ShelfAnchor? = nil, except origin: Link? = nil) {
         reconcile()
         for link in links.values where link !== origin && link.advertised == true {
-            guard permits(link) else { link.pendingReveal = true; continue }
-            sendReveal(link)
+            guard permits(link) else {
+                link.pendingReveal = true
+                link.pendingAnchor = anchor
+                continue
+            }
+            sendReveal(link, anchor: anchor)
         }
     }
 
-    private func sendReveal(_ link: Link) {
+    private func sendReveal(_ link: Link, anchor: ShelfAnchor?) {
         Task { [weak self] in
             guard self?.permits(link) == true else { return }
-            try? await link.session.showSharedShelf()
+            try? await link.session.showSharedShelf(anchor: anchor)
+        }
+    }
+
+    private func hide(except origin: Link? = nil) {
+        reconcile()
+        for link in links.values where link !== origin && link.advertised == true {
+            link.pendingReveal = false
+            link.pendingAnchor = nil
+            guard permits(link) else { continue }
+            Task { [weak self] in
+                guard self?.permits(link) == true else { return }
+                try? await link.session.hideSharedShelf()
+            }
         }
     }
 
@@ -107,7 +126,12 @@ final class SharedFileShelf {
     }
 
     private func populate(_ link: Link) {
-        if link.pendingReveal { link.pendingReveal = false; sendReveal(link) }
+        if link.pendingReveal {
+            let anchor = link.pendingAnchor
+            link.pendingReveal = false
+            link.pendingAnchor = nil
+            sendReveal(link, anchor: anchor)
+        }
         for item in items where item.source !== link { offer(item, to: link) }
     }
 
@@ -153,6 +177,7 @@ final class SharedFileShelf {
     private func clear(_ link: Link) {
         link.revision &+= 1
         link.pendingReveal = false
+        link.pendingAnchor = nil
         link.queue?.cancel(); link.queue = nil
         for item in items where item.source === link { discard(item, consume: false) }
         link.sent.removeAll()
@@ -181,9 +206,12 @@ final class SharedFileShelf {
         }
         guard permits(link), let runtime = model?.runtime else { return }
         switch event {
-        case .show:
-            shelf?.show(runtime: runtime)
-            reveal(except: link)
+        case let .show(anchor):
+            shelf?.show(runtime: runtime, anchor: anchor)
+            reveal(anchor: anchor, except: link)
+        case .hide:
+            shelf?.hideRemote()
+            hide(except: link)
         case let .offered(id, _):
             link.preparing.insert(id); updatePreparing()
         case let .ready(id, url):

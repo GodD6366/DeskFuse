@@ -265,11 +265,15 @@ public sealed class NativeBridge : IDisposable
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_set_file_shelf_enabled(IntPtr handle, int enabled);
 
     internal void ShelfReveal() { if (_handle != IntPtr.Zero) dfw_shelf_reveal(_handle); }
+    internal void ShelfReveal(double anchorX, double anchorY) { if (_handle != IntPtr.Zero) dfw_shelf_reveal_at(_handle, anchorX, anchorY); }
+    internal void ShelfHide() { if (_handle != IntPtr.Zero) dfw_shelf_hide(_handle); }
     internal void ShelfAdd(string[] paths) { if (_handle != IntPtr.Zero) dfw_shelf_add(_handle, JsonSerializer.Serialize(paths)); }
     internal void ShelfRemove(string[] ids) { if (_handle != IntPtr.Zero) dfw_shelf_remove(_handle, JsonSerializer.Serialize(ids)); }
     internal void ShelfSend(string peer, string[] ids) { if (_handle != IntPtr.Zero) dfw_shelf_send(_handle, peer, JsonSerializer.Serialize(ids)); }
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_reveal(IntPtr handle);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_reveal_at(IntPtr handle, double anchorX, double anchorY);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_hide(IntPtr handle);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_add(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_remove(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string ids);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_send(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, [MarshalAs(UnmanagedType.LPUTF8Str)] string ids);
