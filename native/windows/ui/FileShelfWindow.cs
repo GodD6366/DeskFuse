@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -91,6 +92,20 @@ internal sealed class FileShelfCluster
         }
     }
 
+    private void OnMoved(double rx, double ry)
+    {
+        anchorX = Math.Clamp(rx, 0.0, 1.0);
+        anchorY = Math.Clamp(ry, 0.0, 1.0);
+        engine.ShelfReveal(anchorX, anchorY);
+        var displays = DisplayArea.FindAll();
+        for (int i = 0; i < displays.Count; i++)
+        {
+            var display = displays[i];
+            if (windows.TryGetValue(display.DisplayId.Value, out var window))
+                window.ApplyLayout(display, anchorX, anchorY, expanded);
+        }
+    }
+
     private void ShowOnAllDisplays(ShelfSnapshot state, double rx, double ry)
     {
         var displays = DisplayArea.FindAll();
@@ -102,7 +117,7 @@ internal sealed class FileShelfCluster
             activeIds.Add(id);
             if (!windows.TryGetValue(id, out var window))
             {
-                window = new FileShelfWindow(engine, HideLocal, SetExpanded);
+                window = new FileShelfWindow(engine, HideLocal, SetExpanded, OnMoved);
                 windows[id] = window;
             }
             window.ShowAt(state, display, rx, ry, expanded);
@@ -120,6 +135,7 @@ internal sealed class FileShelfWindow : Window
     private readonly NativeBridge engine;
     private readonly Action onLocalClose;
     private readonly Action<bool> onExpandedChanged;
+    private readonly Action<double, double> onMoved;
     private readonly Border shell = new() { CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1) };
     private readonly Grid root = new() { AllowDrop = true, Padding = new Thickness(12), RowSpacing = 8 };
     private readonly Grid body = new();
@@ -127,23 +143,25 @@ internal sealed class FileShelfWindow : Window
     private readonly ProgressRing receivingSpinner = new() { Width = 16, Height = 16 };
     private readonly TextBlock receivingLabel = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12, MaxLines = 3, Visibility = Visibility.Collapsed };
-    private readonly Button send, expand;
+    private readonly Button send, expand, clear;
     private readonly nint hwnd;
     private readonly OverlappedPresenter presenter;
     private readonly global::Windows.UI.ViewManagement.AccessibilitySettings accessibility = new();
     private readonly SemaphoreSlim thumbnailSlots = new(4);
     private CancellationTokenSource visuals = new();
     private ShelfSnapshot snapshot = new();
-    private bool expanded, closing, pendingHide;
+    private bool expanded, closing, pendingHide, movingWindow, movedWindow;
+    private PointInt32 moveStartCursor, moveStartPos;
     private double anchorX = 0.5, anchorY = 0.5;
     private DisplayArea? currentDisplay;
     public bool Dragging { get; private set; }
 
-    public FileShelfWindow(NativeBridge engine, Action onLocalClose, Action<bool> onExpandedChanged)
+    public FileShelfWindow(NativeBridge engine, Action onLocalClose, Action<bool> onExpandedChanged, Action<double, double> onMoved)
     {
         this.engine = engine;
         this.onLocalClose = onLocalClose;
         this.onExpandedChanged = onExpandedChanged;
+        this.onMoved = onMoved;
         Title = "文件暂存抽屉";
         hwnd = WindowNative.GetWindowHandle(this);
         presenter = OverlappedPresenter.Create();
@@ -159,14 +177,16 @@ internal sealed class FileShelfWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition());
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        var header = new Grid();
+        var header = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
+        AttachWindowMove(header);
         var hide = Tool("收起暂存抽屉", "\uE711", () => onLocalClose());
         hide.HorizontalAlignment = HorizontalAlignment.Left;
         header.Children.Add(hide);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 4 };
         send = Tool("发送到设备", "\uE724", OpenSendMenu);
         expand = Tool("展开或收起文件列表", "\uE740", () => onExpandedChanged(!expanded));
-        actions.Children.Add(send); actions.Children.Add(expand); header.Children.Add(actions);
+        clear = Tool("清空暂存抽屉", "\uE74D", ClearShelf);
+        actions.Children.Add(send); actions.Children.Add(expand); actions.Children.Add(clear); header.Children.Add(actions);
         root.Children.Add(header); Grid.SetRow(body, 1); root.Children.Add(body);
         receiving.Children.Add(receivingSpinner); receiving.Children.Add(receivingLabel);
         var footer = new StackPanel { Spacing = 4 }; footer.Children.Add(receiving); footer.Children.Add(status);
@@ -211,10 +231,75 @@ internal sealed class FileShelfWindow : Window
 
     private static Button Tool(string name, string glyph, Action act)
     {
-        var button = new Button { Content = new FontIcon { Glyph = glyph, FontSize = 14 }, Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(0), Width = 32, Height = 32, MinWidth = 0, MinHeight = 0 };
+        var button = new Button { Content = new FontIcon { Glyph = glyph, FontSize = 14 }, Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(0), Width = 28, Height = 28, MinWidth = 0, MinHeight = 0 };
         ToolTipService.SetToolTip(button, name); AutomationProperties.SetName(button, name);
         button.Click += (_, _) => act();
         return button;
+    }
+
+    private void ClearShelf()
+    {
+        var ids = snapshot.Items.Select(item => item.Id).ToArray();
+        if (ids.Length == 0) return;
+        engine.ShelfRemove(ids);
+        Notice("");
+    }
+
+    private void AttachWindowMove(FrameworkElement handle)
+    {
+        handle.PointerPressed += (_, args) =>
+        {
+            if (Dragging) return;
+            var point = args.GetCurrentPoint(handle);
+            if (!point.Properties.IsLeftButtonPressed || !handle.CapturePointer(args.Pointer)) return;
+            ShelfDragShakeMonitor.GetCursorPos(out moveStartCursor);
+            moveStartPos = AppWindow.Position;
+            movingWindow = true;
+            movedWindow = false;
+            args.Handled = true;
+        };
+        handle.PointerMoved += (_, args) =>
+        {
+            if (!movingWindow) return;
+            ShelfDragShakeMonitor.GetCursorPos(out var now);
+            int dx = now.X - moveStartCursor.X;
+            int dy = now.Y - moveStartCursor.Y;
+            if (Math.Abs(dx) >= 1 || Math.Abs(dy) >= 1) movedWindow = true;
+            AppWindow.Move(new PointInt32(moveStartPos.X + dx, moveStartPos.Y + dy));
+            args.Handled = true;
+        };
+        void finishMove(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs args)
+        {
+            if (!movingWindow) return;
+            movingWindow = false;
+            handle.ReleasePointerCapture(args.Pointer);
+            if (!movedWindow) return;
+            movedWindow = false;
+            var pos = AppWindow.Position;
+            var size = AppWindow.Size;
+            var center = new PointInt32(pos.X + size.Width / 2, pos.Y + size.Height / 2);
+            var display = DisplayArea.GetFromPoint(center, DisplayAreaFallback.Nearest);
+            var (rx, ry) = ComputeAnchorForRect(pos, size, display);
+            onMoved(rx, ry);
+        }
+        handle.PointerReleased += (_, args) => finishMove(args);
+        handle.PointerCaptureLost += (_, args) => finishMove(args);
+    }
+
+    internal static (double X, double Y) ComputeAnchorForRect(PointInt32 pos, SizeInt32 size, DisplayArea display)
+    {
+        var area = display.WorkArea;
+        uint dpi = MonitorDpiForPoint(new PointInt32(area.X + area.Width / 2, area.Y + area.Height / 2));
+        int inset = (int)(12 * dpi / 96);
+        int left = area.X + inset;
+        int top = area.Y + inset;
+        int availW = Math.Max(0, area.Width - 2 * inset - size.Width);
+        int availH = Math.Max(0, area.Height - 2 * inset - size.Height);
+        int clampedX = Math.Clamp(pos.X, left, left + availW);
+        int clampedY = Math.Clamp(pos.Y, top, top + availH);
+        double rx = availW > 0 ? (double)(clampedX - left) / availW : 0.5;
+        double ry = availH > 0 ? (double)(clampedY - top) / availH : 0.5;
+        return (Math.Clamp(rx, 0.0, 1.0), Math.Clamp(ry, 0.0, 1.0));
     }
 
     internal static (double X, double Y) ComputeAnchor(PointInt32 cursor, DisplayArea display, bool isExpanded)
@@ -330,12 +415,17 @@ internal sealed class FileShelfWindow : Window
         receivingLabel.Text = pending ? $"正在接收 {snapshot.ReceivingCount} 项…" : "";
         send.IsEnabled = !pending && entries.Count > 0;
         expand.IsEnabled = expanded || entries.Count > 0;
+        clear.IsEnabled = entries.Count > 0;
         ((FontIcon)expand.Content).Glyph = expanded ? "\uE73F" : "\uE740";
         if (entries.Count == 0)
         {
-            var empty = new StackPanel { Spacing = 10, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            var empty = new StackPanel { Spacing = 10, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Background = new SolidColorBrush(Colors.Transparent) };
             empty.Children.Add(new FontIcon { Glyph = "\uE896", FontSize = 40, Opacity = .65 });
-            empty.Children.Add(Label(pending ? "接收完成后即可拖出" : "拖入文件或文件夹", 14)); body.Children.Add(empty); return;
+            empty.Children.Add(Label(pending ? "接收完成后即可拖出" : "拖入文件或文件夹", 14));
+            var emptyHost = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
+            emptyHost.Children.Add(empty);
+            AttachWindowMove(emptyHost);
+            body.Children.Add(emptyHost); return;
         }
         if (expanded)
         {
@@ -421,14 +511,30 @@ internal sealed class FileShelfWindow : Window
             var point = args.GetCurrentPoint(grip);
             if (!point.Properties.IsLeftButtonPressed || Math.Max(Math.Abs(point.Position.X - origin.X), Math.Abs(point.Position.Y - origin.Y)) < 5) return;
             start = null; Dragging = true; grip.ReleasePointerCapture(args.Pointer);
+            string? dropTempDir = null;
+            bool delivered = false;
             try
             {
-                if (ShelfShellDrag.Copy(selection.Select(item => item.Path).ToArray(), () => closing) && !closing)
+                var dragPaths = PrepareDropPaths(selection, out dropTempDir);
+                delivered = ShelfShellDrag.Copy(dragPaths, () => closing) && !closing;
+                if (delivered)
                     engine.ShelfRemove(selection.Select(item => item.Id).ToArray());
             }
             catch (Exception ex) { Notice($"拖出未完成，文件仍在抽屉里：{ex.Message}"); }
             finally
             {
+                if (dropTempDir != null)
+                {
+                    if (delivered)
+                    {
+                        var cleanupDir = dropTempDir;
+                        _ = Task.Run(async () => { await Task.Delay(TimeSpan.FromSeconds(120)); try { Directory.Delete(cleanupDir, true); } catch { } });
+                    }
+                    else
+                    {
+                        try { Directory.Delete(dropTempDir, true); } catch { }
+                    }
+                }
                 Dragging = false;
                 if (!closing)
                 {
@@ -437,6 +543,39 @@ internal sealed class FileShelfWindow : Window
                 }
             }
         };
+    }
+
+    private static string[] PrepareDropPaths(IReadOnlyList<ShelfEntry> selection, out string? tempDir)
+    {
+        tempDir = null;
+        var results = new string[selection.Count];
+        for (int i = 0; i < selection.Count; i++)
+        {
+            var entry = selection[i];
+            var normalized = entry.Path.Replace('/', '\\');
+            bool isRemoteCache = normalized.Contains("\\Shelf\\", StringComparison.OrdinalIgnoreCase);
+            if (!isRemoteCache) { results[i] = entry.Path; continue; }
+            try
+            {
+                tempDir ??= Path.Combine(Path.GetTempPath(), "DeskFuseShelfDrops", Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(tempDir);
+                var dest = Path.Combine(tempDir, Path.GetFileName(entry.Path));
+                if (entry.Folder) CopyDirectory(entry.Path, dest);
+                else File.Copy(entry.Path, dest, overwrite: true);
+                results[i] = dest;
+            }
+            catch { results[i] = entry.Path; }
+        }
+        return results;
+    }
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach (var file in Directory.GetFiles(source))
+            File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
+        foreach (var dir in Directory.GetDirectories(source))
+            CopyDirectory(dir, Path.Combine(destination, Path.GetFileName(dir)));
     }
 
     private void OpenSendMenu()

@@ -32,6 +32,20 @@ enum FileShelfPlacement {
         return NSRect(x: x.rounded(), y: y.rounded(), width: width, height: height)
     }
 
+    /// Converts an already-positioned visible tray rect in AppKit coordinates into a
+    /// platform-neutral normalized anchor (0...1, top-left origin) inside the screen's visible frame.
+    static func anchor(forTrayRect trayRect: NSRect, in visibleFrame: NSRect, inset: CGFloat = DFSpace.m) -> ShelfAnchor {
+        let bounds = placementBounds(visibleFrame: visibleFrame, traySize: trayRect.size, inset: inset)
+        let availW = max(0, bounds.width - trayRect.width)
+        let availH = max(0, bounds.height - trayRect.height)
+        let clampedX = max(bounds.minX, min(bounds.minX + availW, trayRect.minX))
+        let clampedY = max(bounds.minY, min(bounds.minY + availH, trayRect.minY))
+        let rx = availW > 0 ? Double((clampedX - bounds.minX) / availW) : 0.5
+        let topOffset = (bounds.maxY - trayRect.height) - clampedY
+        let ry = availH > 0 ? Double(topOffset / availH) : 0.5
+        return ShelfAnchor(x: rx, y: ry)
+    }
+
     /// Expands the visible tray frame by the transparent shadow margin on every side so the
     /// floating glass drop shadow never clips at the panel edges.
     static func windowRect(for trayRect: NSRect, shadowPad: CGFloat = DFMetrics.fileShelfShadowPad) -> NSRect {
@@ -193,6 +207,27 @@ final class FileShelfController: NSObject, NSWindowDelegate {
             let frame = FileShelfPlacement.windowRect(for: trayRect)
             panel.setFrame(frame, display: true, animate: animate)
         }
+    }
+
+    /// Commits a user-driven window reposition, aligning all local displays to the new
+    /// normalized relative position and syncing it to participating peers.
+    func didReposition(panel: NSPanel) {
+        let trayRect = panel.frame.insetBy(dx: DFMetrics.fileShelfShadowPad, dy: DFMetrics.fileShelfShadowPad)
+        let center = NSPoint(x: trayRect.midX, y: trayRect.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? panel.screen ?? NSScreen.main
+        guard let screen else { return }
+        let newAnchor = FileShelfPlacement.anchor(forTrayRect: trayRect, in: screen.visibleFrame)
+        currentAnchor = newAnchor
+        let traySize = expanded ? DFMetrics.fileShelfExpandedSize : DFMetrics.fileShelfSize
+        let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let screens = NSScreen.screens
+        for (index, candidate) in panels.enumerated() {
+            let targetScreen = (index < screens.count ? screens[index] : nil) ?? candidate.screen ?? screen
+            let alignedTray = FileShelfPlacement.trayRect(for: newAnchor, traySize: traySize, in: targetScreen.visibleFrame)
+            let targetFrame = FileShelfPlacement.windowRect(for: alignedTray)
+            candidate.setFrame(targetFrame, display: true, animate: candidate !== panel && animate)
+        }
+        onReveal?(newAnchor)
     }
 
     func stop() {
