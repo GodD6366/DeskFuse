@@ -181,16 +181,6 @@ struct DevicesPageView: View {
                 size: DevicesTopologyPlanner.hubSize
             )
             .frame(width: 96, height: 96)
-            .background {
-                if selected {
-                    Circle()
-                        .fill(DFPalette.glassSelectionWash(scheme))
-                        .overlay {
-                            Circle().strokeBorder(DFPalette.glassSelectionBorder(scheme), lineWidth: 1.75)
-                        }
-                        .padding(6)
-                }
-            }
             .contentShape(Circle())
         }
         .buttonStyle(.dfPressScale)
