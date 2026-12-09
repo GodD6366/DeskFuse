@@ -31,6 +31,7 @@ public interface IAppShell
     IntPtr WindowHandle { get; }
 
     void Navigate(NavPage page);
+    void SetFileShelfEnabled(bool enabled);
     void SetSettingsBreadcrumb(SettingsTab tab);
     void ShowToast(string message);
     void OpenQuickPreview(ClipboardItem item);

@@ -150,6 +150,7 @@ public sealed class ShelfSnapshot
 public sealed class EngineState
 {
     public ShelfSnapshot Shelf { get; set; } = new();
+    public bool FileShelfEnabled { get; set; } = true;
     [JsonPropertyName("phase")] public string Phase { get; set; } = "idle";
     [JsonPropertyName("status")] public string Status { get; set; } = "";
     [JsonPropertyName("localDeviceName")] public string LocalDeviceName { get; set; } = "Windows PC";

@@ -60,6 +60,24 @@ struct SharedFileShelfTests {
             let generation = target.board.changeCount
             source.fileShelf.add([document])
             try await until("B 可拖出暂存文件") { target.fileShelf.shelf.urls.count == 1 }
+            target.fileShelf.show(runtime: target)
+            target.updatePreferences { $0.fileShelfEnabled = false }
+            try await until("关闭抽屉立即退出共享") {
+                !first.allowIncomingShelf(outgoing) && !second.allowIncomingShelf(incoming) && target.fileShelf.shelf.urls.isEmpty
+            }
+            target.fileShelf.toggle(runtime: target)
+            target.fileShelf.show(runtime: target)
+            #expect(!NSApp.windows.contains { $0.title == "文件暂存抽屉" && $0.isVisible })
+            #expect(source.fileShelf.shelf.urls == [document.standardizedFileURL])
+            try FileManager.default.createDirectory(at: target.downloadsDirectory, withIntermediateDirectories: true)
+            let ordinary = root.appendingPathComponent("独立发送.txt")
+            try payload.write(to: ordinary)
+            try await outgoing.sendFiles([ordinary])
+            try await until("禁用抽屉不影响普通文件发送") {
+                FileManager.default.fileExists(atPath: target.downloadsDirectory.appendingPathComponent(ordinary.lastPathComponent).path)
+            }
+            target.updatePreferences { $0.fileShelfEnabled = true }
+            try await until("重新启用后恢复暂存项") { target.fileShelf.shelf.urls.count == 1 }
             let remote = try #require(target.fileShelf.shelf.urls.first)
             #expect(remote != document && remote.lastPathComponent == document.lastPathComponent)
             #expect(try Data(contentsOf: remote) == payload)

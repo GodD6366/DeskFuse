@@ -200,14 +200,21 @@ struct SettingsPageView: View {
         }
         .disabled(!runtime.preferencesLoaded)
 
-        DFSection("文件暂存抽屉快捷键", icon: .command) {
+        DFSection("文件暂存抽屉", icon: .tray) {
+            DFToggleRow("启用暂存抽屉", detail: runtime.preferences.isFeatureEnabled(.files)
+                        ? "拖着文件晃动鼠标，可在键鼠共享的电脑上同时打开抽屉。" : "局域网传输已关闭，暂存抽屉已暂停。", isOn: Binding(
+                get: { runtime.preferences.fileShelfEnabled },
+                set: { enabled in runtime.updatePreferences { $0.fileShelfEnabled = enabled } }
+            ))
+            DFDivider()
             DFToggleRow("使用全局快捷键打开抽屉", isOn: Binding(
                 get: { runtime.preferences.shelfHotKey != nil },
                 set: { enabled in
                     runtime.updatePreferences { $0.shelfHotKey = enabled ? NativeHistoryPanelHotKeyDefaults.shelfBinding : nil }
                 }
             ))
-            if let binding = runtime.preferences.shelfHotKey {
+            .disabled(!runtime.preferences.fileShelfAvailable)
+            if runtime.preferences.fileShelfAvailable, let binding = runtime.preferences.shelfHotKey {
                 DFDivider()
                 DFShortcutRecorder(binding: binding) { recorded in
                     runtime.updatePreferences { $0.shelfHotKey = recorded }

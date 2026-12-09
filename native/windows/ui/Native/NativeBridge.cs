@@ -261,6 +261,9 @@ public sealed class NativeBridge : IDisposable
         return dfw_pump_remote_desktop(_handle) != 0;
     }
 
+    public void SetFileShelfEnabled(bool enabled) { if (_handle != IntPtr.Zero) dfw_set_file_shelf_enabled(_handle, enabled ? 1 : 0); }
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_set_file_shelf_enabled(IntPtr handle, int enabled);
+
     internal void ShelfReveal() { if (_handle != IntPtr.Zero) dfw_shelf_reveal(_handle); }
     internal void ShelfAdd(string[] paths) { if (_handle != IntPtr.Zero) dfw_shelf_add(_handle, JsonSerializer.Serialize(paths)); }
     internal void ShelfRemove(string[] ids) { if (_handle != IntPtr.Zero) dfw_shelf_remove(_handle, JsonSerializer.Serialize(ids)); }

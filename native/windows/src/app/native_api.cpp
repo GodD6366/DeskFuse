@@ -229,6 +229,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
             }
             root["localAddresses"] = Json(std::move(addrs));
         }
+        root["fileShelfEnabled"] = Json(s.fileShelfEnabled);
         root["clipboardEnabled"] = Json(s.clipboardEnabled);
         root["inputAllowed"] = Json(s.inputAllowed);
         root["canControl"] = Json(s.canControl);
@@ -472,6 +473,11 @@ DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_
         .kind = EngineCommand::Kind::waitForPeerConnection,
         .itemId = device_key_utf8 ? std::string(device_key_utf8) : std::string(),
     });
+}
+
+DFW_API void dfw_set_file_shelf_enabled(DfwHandle* handle, int enabled) {
+    if (handle && handle->engine)
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = enabled != 0});
 }
 
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled) {

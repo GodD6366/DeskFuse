@@ -27,7 +27,10 @@ internal sealed class ShelfShellDrag : IShelfDropSource
         void SetAsyncMode([MarshalAs(UnmanagedType.Bool)] bool enabled);
     }
 
-    internal static bool Copy(IReadOnlyList<string> paths)
+    private readonly Func<bool> cancelled;
+    private ShelfShellDrag(Func<bool> cancelled) => this.cancelled = cancelled;
+
+    internal static bool Copy(IReadOnlyList<string> paths, Func<bool> cancelled)
     {
         var ids = new nint[paths.Count];
         IShellItemArray? items = null;
@@ -41,7 +44,7 @@ internal sealed class ShelfShellDrag : IShelfDropSource
             var iid = typeof(IDataObject).GUID;
             items.BindToHandler(0, ref handler, ref iid, out data);
             if (data is IDataObjectAsyncCapability operation) operation.SetAsyncMode(false);
-            int result = DoDragDrop(data, new ShelfShellDrag(), 1, out uint effect);
+            int result = DoDragDrop(data, new ShelfShellDrag(cancelled), 1, out uint effect);
             Marshal.ThrowExceptionForHR(result);
             return result == 0x40100 && effect == 1 && !ReportedFailure(data);
         }
@@ -72,7 +75,7 @@ internal sealed class ShelfShellDrag : IShelfDropSource
         return false;
     }
 
-    public int QueryContinueDrag(bool escape, uint keys) => escape ? 0x40101 : (keys & 1) == 0 ? 0x40100 : 0;
+    public int QueryContinueDrag(bool escape, uint keys) => (escape || cancelled()) ? 0x40101 : (keys & 1) == 0 ? 0x40100 : 0;
     public int GiveFeedback(uint effect) => 0x40102;
 
     [DllImport("ole32.dll")] private static extern int DoDragDrop(IDataObject data, IShelfDropSource source, uint allowed, out uint effect);

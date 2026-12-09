@@ -201,7 +201,7 @@ final class AppRuntime: ObservableObject {
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 await openWorkflows(deviceID: source.fingerprint)
                 if !stopping, !ephemeral {
-                    if loaded.isFeatureEnabled(.files) { fileShelf.start(runtime: self) }
+                    if loaded.fileShelfAvailable { fileShelf.start(runtime: self) }
                     devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
                     await devicesModel().start()
                 }
@@ -409,11 +409,13 @@ final class AppRuntime: ObservableObject {
             }
             devices?.clipboardSyncStateChanged()
         }
+        if previous.fileShelfAvailable != current.fileShelfAvailable {
+            if !current.fileShelfAvailable { fileShelf.stop() }
+            else if !ephemeral { fileShelf.start(runtime: self) }
+        }
         if previous.isFeatureEnabled(.files), !current.isFeatureEnabled(.files) {
-            fileShelf.stop()
             lanWeb.setEnabled(false, persist: false)
         } else if !previous.isFeatureEnabled(.files), current.isFeatureEnabled(.files), !ephemeral {
-            fileShelf.start(runtime: self)
             lanWeb.restoreIfEnabled(current.lanWebEnabled)
         }
         if previous.isFeatureEnabled(.input), !current.isFeatureEnabled(.input) {

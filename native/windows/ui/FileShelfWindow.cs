@@ -31,6 +31,8 @@ internal sealed class FileShelfWindow : Window
     private readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12, MaxLines = 3, Visibility = Visibility.Collapsed };
     private readonly Button send, expand;
     private readonly nint hwnd;
+    private readonly OverlappedPresenter presenter;
+    private readonly global::Windows.UI.ViewManagement.AccessibilitySettings accessibility = new();
     private readonly SemaphoreSlim thumbnailSlots = new(4);
     private CancellationTokenSource visuals = new();
     private ShelfSnapshot snapshot = new();
@@ -43,17 +45,16 @@ internal sealed class FileShelfWindow : Window
         this.engine = engine;
         Title = "文件暂存抽屉";
         hwnd = WindowNative.GetWindowHandle(this);
-        var presenter = OverlappedPresenter.Create();
+        presenter = OverlappedPresenter.Create();
         presenter.IsResizable = presenter.IsMinimizable = presenter.IsMaximizable = false;
         presenter.IsAlwaysOnTop = true;
-        presenter.SetBorderAndTitleBar(true, false);
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
         SetWindowLongPtrW(hwnd, -20, (GetWindowLongPtrW(hwnd, -20) | 0x08000080) & ~0x40000);
         uint rounded = 2;
         DwmSetWindowAttribute(hwnd, 33, ref rounded, sizeof(uint));
         SystemBackdrop = new DesktopAcrylicBackdrop();
-        root.Background = new SolidColorBrush(Colors.Transparent);
+        accessibility.HighContrastChanged += HighContrastChanged;
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition());
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -76,7 +77,20 @@ internal sealed class FileShelfWindow : Window
         AppWindow.Closing += (_, args) => { if (!closing) { args.Cancel = true; AppWindow.Hide(); } };
     }
 
-    internal void ApplyTheme() => root.RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light;
+    private void HighContrastChanged(global::Windows.UI.ViewManagement.AccessibilitySettings sender, object args)
+        => DispatcherQueue.TryEnqueue(() => { if (!closing) ApplyTheme(); });
+
+    internal void ApplyTheme()
+    {
+        root.RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light;
+        presenter.SetBorderAndTitleBar(accessibility.HighContrast, false);
+        const uint dwmBorderColor = 34, noBorder = 0xFFFFFFFE, systemBorder = 0xFFFFFFFF;
+        uint border = accessibility.HighContrast ? systemBorder : noBorder;
+        DwmSetWindowAttribute(hwnd, dwmBorderColor, ref border, sizeof(uint));
+        root.Background = accessibility.HighContrast
+            ? new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Background))
+            : new SolidColorBrush(Colors.Transparent);
+    }
 
     private static Button Tool(string name, string glyph, Action act)
     {
@@ -117,7 +131,7 @@ internal sealed class FileShelfWindow : Window
         AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
     }
 
-    private bool Accepts(DragEventArgs args) => !Dragging && args.DataView.Contains(StandardDataFormats.StorageItems);
+    private bool Accepts(DragEventArgs args) => !closing && !Dragging && args.DataView.Contains(StandardDataFormats.StorageItems);
 
     private async void Drop(object sender, DragEventArgs args)
     {
@@ -129,7 +143,7 @@ internal sealed class FileShelfWindow : Window
         {
             var items = await args.DataView.GetStorageItemsAsync();
             if (items.Count == 0 || items.Any(item => string.IsNullOrWhiteSpace(item.Path))) { Notice("请拖入有本地路径的文件或文件夹。"); return; }
-            if (closing) return;
+            if (closing || !engine.GetState().FileShelfEnabled) return;
             engine.ShelfAdd(items.Select(item => item.Path).ToArray());
             args.AcceptedOperation = DataPackageOperation.Copy; Notice("");
         }
@@ -241,7 +255,7 @@ internal sealed class FileShelfWindow : Window
             start = null; Dragging = true; grip.ReleasePointerCapture(args.Pointer);
             try
             {
-                if (ShelfShellDrag.Copy(selection.Select(item => item.Path).ToArray()) && !closing)
+                if (ShelfShellDrag.Copy(selection.Select(item => item.Path).ToArray(), () => closing) && !closing)
                     engine.ShelfRemove(selection.Select(item => item.Id).ToArray());
             }
             catch (Exception ex) { Notice($"拖出未完成，文件仍在抽屉里：{ex.Message}"); }
@@ -264,7 +278,7 @@ internal sealed class FileShelfWindow : Window
     }
 
     private void Notice(string message) { status.Text = message; status.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible; }
-    internal void Shutdown() { closing = true; visuals.Cancel(); visuals.Dispose(); Close(); }
+    internal void Shutdown() { closing = true; accessibility.HighContrastChanged -= HighContrastChanged; visuals.Cancel(); visuals.Dispose(); Close(); }
 
     [DllImport("user32.dll")] private static extern nint GetWindowLongPtrW(nint hwnd, int index);
     [DllImport("user32.dll")] private static extern nint SetWindowLongPtrW(nint hwnd, int index, nint value);

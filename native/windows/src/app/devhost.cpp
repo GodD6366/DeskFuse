@@ -145,8 +145,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (command == "shelfcontroller") action.kind = EngineCommand::Kind::enableLocalController;
-                else if (command == "shelflayout") {
-                    action.kind = EngineCommand::Kind::setPeerInLayout;
+                else if (command == "shelflayout" || command == "shelfenabled") {
+                    action.kind = command == "shelfenabled" ? EngineCommand::Kind::setFileShelf : EngineCommand::Kind::setPeerInLayout;
                     action.enabled = value == "on";
                 } else if (command == "shelfshow") action.kind = EngineCommand::Kind::shelfReveal;
                 else if (command == "shelfadd") action.kind = EngineCommand::Kind::shelfAdd;
@@ -177,6 +177,7 @@ int main(int argc, char** argv) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     std::uint64_t lastHistoryRev = 0;
     std::uint64_t lastShelfRevision = ~0ULL;
+    std::optional<bool> lastShelfEnabled;
     bool fileSent = false;
     Uuid acceptedOffer{};
     int lastTransferPhase = -1;
@@ -187,6 +188,10 @@ int main(int argc, char** argv) {
         std::printf("STATE phase=%d connected=%d trusted=%d input=%d clip=%d status=%s\n",
                     static_cast<int>(snapshot.phase), snapshot.connected, snapshot.trusted,
                     snapshot.inputAllowed, snapshot.clipboardEnabled, snapshot.status.c_str());
+        if (shelf && lastShelfEnabled != snapshot.fileShelfEnabled) {
+            lastShelfEnabled = snapshot.fileShelfEnabled;
+            std::printf("SHELF_ENABLED %d\n", snapshot.fileShelfEnabled);
+        }
         if (shelf && snapshot.shelfRevision != lastShelfRevision) {
             lastShelfRevision = snapshot.shelfRevision;
             std::printf("SHELF_JSON %s\n", snapshot.shelf.dump().c_str());

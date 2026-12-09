@@ -369,6 +369,45 @@ def run_shared_shelf(root):
             assert not any(mac_downloads.iterdir()) and not any(win_downloads.iterdir())
             assert not mac.has(r"TRANSFER item ") and not win.has(r"TRANSFER phase=4 ")
 
+            before = win.mark()
+            win.send(f"shelfadd {win_source}")
+            retained_entry, = shelf(re.escape(win_source.name), before)["entries"]
+            win.wait("SHELF_ENABLED 1")
+            mac_barrier = mac.mark()
+            win_barrier = win.mark()
+            win.send("shelfenabled off")
+            win.wait("SHELF_ENABLED 0", after=win_barrier)
+            mac.wait("SHELF peer=false", after=mac_barrier)
+            win.send("shelfshow")
+            win.send(f"shelfremove {retained_entry['id']}")
+            win.send(f"shelfsend {retained_entry['id']}")
+            mac.send("shelfshow")
+            mac.send(f"shelfadd {mac_source}")
+            mac.wait("SHELF shelfshow failed", after=mac_barrier)
+            mac.wait("SHELF shelfadd failed", after=mac_barrier)
+            win.send("shelfstatus")
+            disabled = json.loads(win.wait("SHELF_STATUS ", after=win_barrier).split("SHELF_STATUS ", 1)[1])
+            assert [item["id"] for item in disabled["entries"]] == [retained_entry["id"]]
+            assert not mac.has(r"SHELF revealed|TRANSFER item .*phase=verified", after=mac_barrier)
+            assert not win.has("SHELF_JSON .*" + re.escape(mac_source.name), after=win_barrier)
+            regular = root / "regular-while-disabled.bin"
+            regular_digest = random_file(regular, 61011)
+            mac.send(f"sendfile {regular}")
+            win.wait(r"TRANSFER phase=4 outgoing=0 bytes=0 ", after=win_barrier)
+            assert not any(win_downloads.iterdir())
+            win.send("accept-downloads")
+            mac.wait(r"TRANSFER outgoing .*receipt\(.*complete", after=mac_barrier)
+            win.wait(r"TRANSFER phase=7 outgoing=0 ", after=win_barrier)
+            assert sha256_of(win_downloads / regular.name) == regular_digest
+            (win_downloads / regular.name).unlink()
+            win_barrier = win.mark()
+            win.send("shelfenabled on")
+            win.wait("SHELF_ENABLED 1", after=win_barrier)
+            mac.wait("SHELF peer=true", after=mac_barrier)
+            before = win.mark()
+            win.send(f"shelfremove {retained_entry['id']}")
+            shelf(r'"entries":\[\]', before)
+
             mac_barrier = mac.mark()
             win.send("shelflayout off")
             mac.wait("SHELF peer=false", after=mac_barrier)
@@ -388,14 +427,15 @@ def run_shared_shelf(root):
             win.wait(r"TRANSFER phase=4 outgoing=0 bytes=0 ", after=win_barrier)
             assert not any(win_downloads.iterdir()), "regular offer wrote to Downloads before confirmation"
             win.send("accept-downloads")
-            mac.wait(r"TRANSFER outgoing .*receipt\(.*complete")
+            mac.wait(r"TRANSFER outgoing .*receipt\(.*complete", after=mac_barrier)
+            win.wait(r"TRANSFER phase=7 outgoing=0 ", after=win_barrier)
             assert sha256_of(win_downloads / mac_source.name) == mac_digest
             verify_received(extra, win_downloads / extra.name, extra_digest, folder=True)
             assert {item.name for item in win_downloads.iterdir()} == {mac_source.name, extra.name}
             assert not mac.has(r"SHELF (revealed|offered=|ready=)", after=mac_barrier)
             assert not win.has("SHELF_JSON .*" + re.escape(mac_source.name), after=win_barrier)
             win.send("shelfstatus")
-            retained = json.loads(win.wait("SHELF_STATUS ").split("SHELF_STATUS ", 1)[1])
+            retained = json.loads(win.wait("SHELF_STATUS ", after=win_barrier).split("SHELF_STATUS ", 1)[1])
             assert [item["id"] for item in retained["entries"]] == [entry["id"]], retained
         finally:
             win.stop()

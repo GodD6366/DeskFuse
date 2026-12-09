@@ -37,9 +37,9 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     {
         var refresh = _tab switch
         {
-            SettingsTab.General => (_state.ClipboardEnabled, _state.InputRoleState, _state.ScreenCrossingEnabled,
+            SettingsTab.General => (_state.FileShelfEnabled, _state.ClipboardEnabled, _state.InputRoleState, _state.ScreenCrossingEnabled,
                 _state.DisplayPeerName, _state.LocalDeviceName, _state.DataDirectory) !=
-                (state.ClipboardEnabled, state.InputRoleState, state.ScreenCrossingEnabled,
+                (state.FileShelfEnabled, state.ClipboardEnabled, state.InputRoleState, state.ScreenCrossingEnabled,
                 state.DisplayPeerName, state.LocalDeviceName, state.DataDirectory),
             SettingsTab.Clipboard => !ReferenceEquals(_history, history) || _state.ClipboardEnabled != state.ClipboardEnabled,
             SettingsTab.Logs => !_state.Log.SequenceEqual(state.Log),
@@ -210,8 +210,12 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         };
         openInputBtn.Click += (_, _) => _shell.Navigate(NavPage.Input);
 
+        var shelfToggle = MakeSwitch(_state.FileShelfEnabled, _shell.SetFileShelfEnabled);
+        AutomationProperties.SetName(shelfToggle, "文件暂存抽屉");
+        AutomationProperties.SetAutomationId(shelfToggle, "FileShelfEnabled");
         _contentStack.Children.Add(MakeSection("功能", new UIElement[]
         {
+            MakeSettingRow("文件暂存抽屉", "拖着文件晃动鼠标呼出，与键鼠共享设备一起暂存和取出。", shelfToggle),
             MakeSettingRow("剪贴板跨设备同步", "开启后，在 Windows 与已配对 Mac 间自动同步文本与图片。", clipToggle),
             MakeSettingRow("键鼠共享角色与屏幕排布", roleSummary, openInputBtn),
         }));
