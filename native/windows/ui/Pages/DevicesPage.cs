@@ -596,7 +596,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         }
 
         AddHubLabel(stage, layout.HubLabelCenter);
-        AddHub(stage, layout.HubCenter, focusedKey is null);
+        AddHub(stage, layout.HubCenter);
 
         if (peers.Count == 0)
         {
@@ -783,7 +783,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         stage.Children.Add(stack);
     }
 
-    private void AddHub(Canvas stage, TopologyPoint center, bool selected)
+    private void AddHub(Canvas stage, TopologyPoint center)
     {
         var size = 96.0;
         var host = new Grid
@@ -792,17 +792,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Height = size,
             Background = new SolidColorBrush(Colors.Transparent),
         };
-        if (selected)
-        {
-            host.Children.Add(new Ellipse
-            {
-                Width = DevicesTopologyPlanner.HubSize,
-                Height = DevicesTopologyPlanner.HubSize,
-                Fill = DFTheme.Brush("DFSelectionWashBrush"),
-                Stroke = DFTheme.Brush("DFAccentBrush"),
-                StrokeThickness = 1.75,
-            });
-        }
         host.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, DevicesTopologyPlanner.HubSize, preferWindows: true));
         host.PointerPressed += (_, _) =>
         {
