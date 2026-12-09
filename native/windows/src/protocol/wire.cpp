@@ -134,6 +134,14 @@ Bytes encodeControlInputLease(const Binding& binding, std::span<const std::uint8
     return out;
 }
 
+Bytes encodeControlBulk(const Binding& binding, std::span<const std::uint8_t> message) {
+    if (message.size() != 17 && message.size() != 19) throw WireError("bulk control size");
+    Bytes out{8};
+    appendBinding(out, binding);
+    append(out, message);
+    return out;
+}
+
 Bytes encodeControlTransfer(const Binding& binding, std::span<const std::uint8_t> message) {
     if (message.empty() || message.size() > transferMaximumBody) throw WireError("transfer size");
     Bytes out{9};

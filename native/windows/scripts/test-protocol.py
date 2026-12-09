@@ -82,7 +82,7 @@ class Running:
 
 
 def run_target_scenario(root):
-    print("[1/3] Mac controls Windows target + clipboard both ways")
+    print("[1/5] Mac controls Windows target + clipboard both ways")
     mac_dir = root / "mac-target"
     win_dir = root / "win-target"
     win_dir.mkdir(parents=True)
@@ -120,7 +120,7 @@ def run_target_scenario(root):
 
 
 def run_controller_scenario(root):
-    print("[2/3] Windows controls Mac target")
+    print("[2/5] Windows controls Mac target")
     mac_dir = root / "mac-target-out"
     win_dir = root / "win-controller"
     win_dir.mkdir(parents=True)
@@ -149,7 +149,7 @@ def run_controller_scenario(root):
 
 
 def run_collection_sync_scenario(root):
-    print("[3/3] Mac <-> Windows favorites & custom lists sync (with large chunked blob)")
+    print("[3/5] Mac <-> Windows favorites & custom lists sync (with large chunked blob)")
     mac_dir = root / "mac-collections"
     win_dir = root / "win-collections"
     win_dir.mkdir(parents=True)
@@ -204,6 +204,90 @@ def run_collection_sync_scenario(root):
         harness.stop()
 
 
+def random_file(path, size):
+    import hashlib
+    data = os.urandom(size)
+    path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_of(path):
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_transfer_mac_to_windows(root):
+    print("[4/5] Mac sends a 5.3 MiB file to Windows over transferLink (1 MiB chunks, Windows listens/dials Bulk)")
+    mac_dir = root / "mac-xfer-send"
+    win_dir = root / "win-xfer-recv"
+    receive_dir = win_dir / "received"
+    receive_dir.mkdir(parents=True)
+    source = root / "mac-to-win.bin"
+    digest = random_file(source, 5 * 1024 * 1024 + 317)
+    harness = Running([HARNESS, mac_dir, "MacHarness", "", "--transfer", mac_dir / "xfer"], "mac", stdin=True)
+    try:
+        line = harness.wait(r"PAIR listening port=(\d+)")
+        port = re.search(r"port=(\d+)", line).group(1)
+        devhost = Running(
+            [DEVHOST, "--dir", win_dir, "--pair", f"127.0.0.1:{port}",
+             "--receive-dir", receive_dir, "--seconds", "40"],
+            "windows",
+        )
+        try:
+            devhost.wait(r"主会话激活")
+            harness.wait(r"TRANSFER ready link=true largeChunks=true")
+            time.sleep(0.5)
+            harness.send(f"sendfile {source}")
+            harness.wait(r"TRANSFER shared mac-to-win\.bin")
+            devhost.wait(r"TRANSFER phase=\d+ outgoing=0 bytes=\d+ total=\d+ saved=\S*mac-to-win\.bin", 40)
+            devhost.wait(r"传输连接已建立")
+            saved = receive_dir / "mac-to-win.bin"
+            deadline = time.time() + TIMEOUT
+            while time.time() < deadline and not saved.is_file():
+                time.sleep(0.1)
+            assert saved.is_file(), "windows did not save the received file"
+            assert sha256_of(saved) == digest, "received file hash mismatch (Mac -> Windows)"
+            harness.wait(r"TRANSFER outgoing .*receipt\(.*complete")
+        finally:
+            devhost.stop()
+    finally:
+        harness.stop()
+
+
+def run_transfer_windows_to_mac(root):
+    print("[5/5] Windows sends a 4.2 MiB file to Mac over transferLink (1 MiB chunks, Mac listens/Windows dials Bulk)")
+    mac_dir = root / "mac-xfer-recv"
+    win_dir = root / "win-xfer-send"
+    win_dir.mkdir(parents=True)
+    source = root / "win-to-mac.bin"
+    digest = random_file(source, 4 * 1024 * 1024 + 4099)
+    harness = Running([HARNESS, mac_dir, "MacHarness", "", "--transfer", mac_dir / "xfer"], "mac", stdin=True)
+    try:
+        line = harness.wait(r"PAIR listening port=(\d+)")
+        port = re.search(r"port=(\d+)", line).group(1)
+        devhost = Running(
+            [DEVHOST, "--dir", win_dir, "--pair", f"127.0.0.1:{port}",
+             "--send-file", source, "--seconds", "40"],
+            "windows",
+        )
+        try:
+            devhost.wait(r"主会话激活")
+            harness.wait(r"TRANSFER ready link=true largeChunks=true")
+            harness.wait(r"TRANSFER item chunk=1048576 .*phase=verified", 40)
+            saved = mac_dir / "xfer" / "downloads" / "win-to-mac.bin"
+            deadline = time.time() + TIMEOUT
+            while time.time() < deadline and not saved.is_file():
+                time.sleep(0.1)
+            assert saved.is_file(), "mac did not save the received file"
+            assert sha256_of(saved) == digest, "received file hash mismatch (Windows -> Mac)"
+            devhost.wait(r"传输连接已建立")
+            devhost.wait(r"TRANSFER phase=\d+ outgoing=1 bytes=\d+ total=\d+ saved= error=$|TRANSFER phase=\d+ outgoing=0")
+        finally:
+            devhost.stop()
+    finally:
+        harness.stop()
+
+
 def main():
     if not HARNESS.is_file() or not DEVHOST.is_file():
         print(f"missing binaries: {HARNESS} {DEVHOST}", file=sys.stderr)
@@ -213,12 +297,14 @@ def main():
         run_target_scenario(root)
         run_controller_scenario(root)
         run_collection_sync_scenario(root)
+        run_transfer_mac_to_windows(root)
+        run_transfer_windows_to_mac(root)
     except AssertionError as error:
         print(f"FAILED: {error}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    print("PASS: Windows core interop (pairing, main, clipboard, input, favorites & lists sync)")
+    print("PASS: Windows core interop (pairing, main, clipboard, input, favorites & lists sync, file transfer over transferLink)")
     return 0
 
 

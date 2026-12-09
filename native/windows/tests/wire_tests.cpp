@@ -7,6 +7,7 @@
 #include <thread>
 #include <utility>
 
+#include "app/bulk_rate.hpp"
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
 #include "app/engine.hpp"
@@ -2835,6 +2836,247 @@ static void testTrackpadGestureWireAndWindowsActions() {
     CHECK(keyDowns(trackpadInjections({TrackpadKind::swipe, 1, 0}, held, zoom)) == (std::vector<std::uint16_t>{227, 79}));
 }
 
+static void testBulkRateAndBudget() {
+    using Rate = BulkRateController;
+    Rate controller;
+    CHECK(controller.rate(std::nullopt, false) == Rate::unlimited);
+    CHECK(controller.rate(std::nullopt, true) == Rate::initialRealtime);
+    CHECK(controller.rate(200, true) == Rate::slowLinkRate);
+    // RTT 不涨：每个新样本 ×1.5，直到 2 GiB/s 上限。
+    controller.observe(5, 1, true);
+    CHECK(controller.realtimeRate == Rate::initialRealtime + Rate::initialRealtime / 2);
+    controller.observe(5, 1, true);  // 同一样本重复读取不叠加
+    CHECK(controller.realtimeRate == Rate::initialRealtime + Rate::initialRealtime / 2);
+    for (std::uint64_t sample = 2; sample < 40; ++sample) controller.observe(5, sample, true);
+    CHECK(controller.realtimeRate == Rate::realtimeCeiling);
+    // RTT 比基线高 12 ms 以上：减半，直到下限。
+    std::uint64_t sample = 100;
+    controller.observe(40, ++sample, true);
+    CHECK(controller.realtimeRate == Rate::realtimeCeiling / 2);
+    for (int i = 0; i < 20; ++i) controller.observe(40, ++sample, true);
+    CHECK(controller.realtimeRate == Rate::minimumRealtime);
+    // 介于两者之间（基线 +3..+12 ms）保持不动；非实时流量只记基线不调速。
+    const auto held = controller.realtimeRate;
+    controller.observe(5 + 8, ++sample, true);
+    CHECK(controller.realtimeRate == held);
+    controller.observe(5 + 40, ++sample, false);
+    CHECK(controller.realtimeRate == held);
+
+    BulkSendBudget budget;
+    constexpr std::uint64_t rate = 64ULL * 1024 * 1024;
+    CHECK(budget.admit(1024 * 1024, 0, rate) == 0);  // 初始突发额度 2 MiB
+    CHECK(budget.admit(1024 * 1024, 0, rate) == 0);
+    const auto wait = budget.admit(1024 * 1024, 0, rate);
+    CHECK(wait >= 15 && wait <= 17);                 // 1 MiB / 64 MiB/s ≈ 16 ms
+    CHECK(budget.admit(1024 * 1024, wait, rate) == 0);
+    // 不限速时一个 1 MiB 分块始终能发（额度上限 ≥ 2 MiB）。
+    BulkSendBudget unlimited;
+    for (std::uint64_t now = 0; now < 50; ++now)
+        CHECK(unlimited.admit(1024 * 1024 + 38, now, Rate::unlimited) == 0);
+}
+
+namespace {
+struct LinkSide {
+    std::deque<Bytes> bulkOut;
+    std::vector<Bytes> controlOut;
+    bool ready = true;
+    bool large = true;
+    int ensureCalls = 0;
+};
+
+FileTransferCallbacks linkCallbacks(LinkSide& side) {
+    return FileTransferCallbacks{
+        .sendControl = [&](const Bytes& bytes) { side.controlOut.push_back(bytes); return true; },
+        .openData = [](const Bytes&) -> std::optional<std::uint32_t> { CHECK(false); return std::nullopt; },
+        .sendData = [](std::uint32_t, const Bytes&) { CHECK(false); return false; },
+        .finishData = [](std::uint32_t) { CHECK(false); },
+        .resetData = [](std::uint32_t) {},
+        .canWrite = [](std::uint32_t, std::size_t) { return true; },
+        .sendBulkSignal = [](const Bytes&) { return true; },
+        .linkNegotiated = [] { return true; },
+        .largeChunks = [&] { return side.large; },
+        .bulkReady = [&] { return side.ready; },
+        .ensureBulk = [&] { ++side.ensureCalls; },
+        .sendBulk = [&](const Bytes& payload) {
+            if (!side.ready) return false;
+            side.bulkOut.push_back(payload);
+            return true;
+        },
+        .reserveBulk = [&](std::size_t) { return side.ready; },
+    };
+}
+
+// 把双方排队的 Bulk 消息和主连接控制消息互相投递，直到都没有新消息。返回投递的 Bulk 消息数。
+int pumpLink(FileTransfer& a, LinkSide& sa, FileTransfer& b, LinkSide& sb, std::size_t& controlA, std::size_t& controlB,
+             std::size_t stopAfterChunks = 0, int* chunkCount = nullptr) {
+    int delivered = 0;
+    for (int round = 0; round < 10000; ++round) {
+        bool progress = false;
+        while (controlA < sa.controlOut.size()) { b.onControl(sa.controlOut[controlA++]); progress = true; }
+        while (controlB < sb.controlOut.size()) { a.onControl(sb.controlOut[controlB++]); progress = true; }
+        while (!sa.bulkOut.empty()) {
+            auto message = std::move(sa.bulkOut.front());
+            sa.bulkOut.pop_front();
+            if (message.size() > 8 && message[8] == 2 && chunkCount) {
+                ++*chunkCount;
+                if (stopAfterChunks && static_cast<std::size_t>(*chunkCount) > stopAfterChunks) return delivered;
+            }
+            b.onBulk(message); ++delivered; progress = true;
+        }
+        while (!sb.bulkOut.empty()) {
+            auto message = std::move(sb.bulkOut.front());
+            sb.bulkOut.pop_front();
+            a.onBulk(message); ++delivered; progress = true;
+        }
+        a.tick(nowMs()); b.tick(nowMs());
+        if (!progress) break;
+    }
+    return delivered;
+}
+}  // namespace
+
+static void testFileTransferOverTransferLink() {
+    const auto directory = std::filesystem::temp_directory_path() / ("dfw-link-" + uuidString(randomUuid()));
+    std::filesystem::create_directory(directory);
+    struct RemoveDirectory {
+        std::filesystem::path path;
+        ~RemoveDirectory() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    Bytes contents(4 * 1024 * 1024 + 7 + 512 * 1024);  // 5 个 1 MiB 分块（最后一块不满）
+    for (std::size_t i = 0; i < contents.size(); ++i) contents[i] = static_cast<std::uint8_t>((i * 31 + (i >> 11)) & 0xff);
+    const auto source = directory / "big.bin";
+    {
+        std::ofstream output(source, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(contents.data()), static_cast<std::streamsize>(contents.size()));
+    }
+    const Binding binding{randomUuid(), 1};
+    auto readBack = [](const std::filesystem::path& path) {
+        std::ifstream saved(path, std::ios::binary);
+        return Bytes(std::istreambuf_iterator<char>(saved), {});
+    };
+
+    // 1. 整条链路走 Bulk：清单 v2（1 MiB 分块）、接收端 4 块窗口、完成后发送端收到回执。
+    {
+        LinkSide sender, receiver;
+        FileTransfer a(linkCallbacks(sender)), b(linkCallbacks(receiver));
+        a.connect(binding); b.connect(binding);
+        CHECK(a.send(source));
+        for (int i = 0; i < 8 && a.snapshot().phase == FileTransferPhase::preparing; ++i) a.tick(nowMs());
+        CHECK(a.snapshot().phase == FileTransferPhase::waitingForPeer);
+        const auto offer = sender.controlOut.back();
+        const auto manifest = Json::parse(std::string(offer.begin() + 9, offer.end()));
+        CHECK(manifest.has_value());
+        if (!manifest) return;
+        CHECK(manifest->find("chunkBytes")->asInt() == 1024 * 1024);
+        CHECK(manifest->find("version")->asInt() == 2);  // 清单 v2 = 1 MiB 分块
+        b.onControl(offer);
+        CHECK(b.snapshot().phase == FileTransferPhase::offered);
+        const auto destination = directory / "received.bin";
+        CHECK(b.accept(destination));
+        CHECK(receiver.bulkOut.size() == 4);  // 窗口 4 块在途
+        for (const auto& pull : receiver.bulkOut) CHECK(pull.size() == 85 && pull[8] == 1);
+        std::size_t controlA = 0, controlB = 0;
+        pumpLink(a, sender, b, receiver, controlA, controlB);
+        CHECK(b.snapshot().phase == FileTransferPhase::completed);
+        CHECK(a.snapshot().phase == FileTransferPhase::completed);
+        CHECK(readBack(destination) == contents);
+    }
+
+    // 2. Bulk 在传输中途断开：接收端保留已落盘进度，换新请求 ID 从下一块续传。
+    {
+        LinkSide sender, receiver;
+        FileTransfer a(linkCallbacks(sender)), b(linkCallbacks(receiver));
+        a.connect(binding); b.connect(binding);
+        CHECK(a.send(source));
+        for (int i = 0; i < 8 && a.snapshot().phase == FileTransferPhase::preparing; ++i) a.tick(nowMs());
+        b.onControl(sender.controlOut.back());
+        const auto destination = directory / "resumed.bin";
+        CHECK(b.accept(destination));
+        const auto firstRequest = Bytes(receiver.bulkOut.front().begin() + 57, receiver.bulkOut.front().begin() + 73);
+        std::size_t controlA = 0, controlB = 0;
+        int chunks = 0;
+        pumpLink(a, sender, b, receiver, controlA, controlB, 2, &chunks);
+        // 此时恰好有 2 块已落盘（第 3 块在发送端出队时被拦下，视作随连接丢失）。
+        CHECK(b.snapshot().transferredBytes == 2 * 1024 * 1024);
+        sender.bulkOut.clear(); receiver.bulkOut.clear();
+        sender.ready = receiver.ready = false;
+        a.onBulkClosed(); b.onBulkClosed();
+        b.onBulkWritable();
+        CHECK(receiver.bulkOut.empty());          // 未就绪：不拉取
+        b.tick(nowMs());
+        CHECK(receiver.ensureCalls > 0);          // 请求重新建立 Bulk
+        sender.ready = receiver.ready = true;
+        b.onBulkWritable();
+        CHECK(!receiver.bulkOut.empty());
+        const auto& resumedPull = receiver.bulkOut.front();
+        CHECK(resumedPull.size() == 85 && resumedPull[8] == 1);
+        CHECK(Bytes(resumedPull.begin() + 57, resumedPull.begin() + 73) != firstRequest);  // 新请求 ID
+        std::uint64_t chunkIndex = 0;
+        for (int i = 7; i >= 0; --i) chunkIndex = (chunkIndex << 8) | resumedPull[77 + i];
+        CHECK(chunkIndex == 2);                   // 从已落盘进度之后继续
+        pumpLink(a, sender, b, receiver, controlA, controlB);
+        CHECK(b.snapshot().phase == FileTransferPhase::completed);
+        CHECK(a.snapshot().phase == FileTransferPhase::completed);
+        CHECK(readBack(destination) == contents);
+    }
+
+    // 3. 对不上号的 Pull 回复 Unavailable（不拖垮发送端）；Bulk 未就绪时接收端不拉取并请求建链。
+    {
+        LinkSide sender, receiver;
+        FileTransfer a(linkCallbacks(sender)), b(linkCallbacks(receiver));
+        a.connect(binding); b.connect(binding);
+        CHECK(a.send(source));
+        for (int i = 0; i < 8 && a.snapshot().phase == FileTransferPhase::preparing; ++i) a.tick(nowMs());
+        Bytes stray;
+        append(stray, std::string_view{"DF2FILE1"});
+        stray.push_back(1);
+        append(stray, randomUuid());                 // 未知 transferID
+        append(stray, Bytes(32, 0x42));
+        const auto strayRequest = randomUuid();
+        append(stray, strayRequest);
+        storeLE32(stray, 0); storeLE64(stray, 0);
+        a.onBulk(stray);
+        CHECK(sender.bulkOut.size() == 1 && sender.bulkOut.front().size() == 25 && sender.bulkOut.front()[8] == 5);
+        CHECK(a.snapshot().phase == FileTransferPhase::waitingForPeer);
+        receiver.ready = false;
+        b.onControl(sender.controlOut.back());
+        CHECK(b.accept(directory / "never.bin"));
+        CHECK(receiver.bulkOut.empty() && receiver.ensureCalls > 0);
+        CHECK(b.snapshot().phase == FileTransferPhase::receiving);
+    }
+
+    // 4. 未协商大分块时仍使用 v1 的 16 KiB 清单。
+    {
+        LinkSide sender;
+        sender.large = false;
+        FileTransfer a(linkCallbacks(sender));
+        a.connect(binding);
+        CHECK(a.send(source));
+        for (int i = 0; i < 8 && a.snapshot().phase == FileTransferPhase::preparing; ++i) a.tick(nowMs());
+        const auto offer = sender.controlOut.back();
+        const auto manifest = Json::parse(std::string(offer.begin() + 9, offer.end()));
+        CHECK(manifest.has_value() && manifest->find("chunkBytes")->asInt() == 16384 &&
+              manifest->find("version")->asInt() == 1);
+    }
+}
+
+static void testControlBulkEncoding() {
+    const Binding binding{randomUuid(), 7};
+    Bytes confirmed{2};
+    append(confirmed, randomUuid());
+    const auto decoded = decodeControl(encodeControlBulk(binding, confirmed));
+    CHECK(decoded.tag == 8 && decoded.binding == binding && decoded.payload == confirmed);
+    Bytes offer{1};
+    append(offer, randomUuid());
+    offer.push_back(0x34); offer.push_back(0x12);
+    CHECK(decodeControl(encodeControlBulk(binding, offer)).payload == offer);
+    bool rejected = false;
+    try { (void)encodeControlBulk(binding, Bytes(20, 1)); } catch (const WireError&) { rejected = true; }
+    CHECK(rejected);
+    CHECK(capLargeTransferChunks == (1u << 26) && capTransferLink == (1u << 27));
+}
+
+
 int main() {
     testTrackpadGestureWireAndWindowsActions();
     testSha();
@@ -2846,6 +3088,9 @@ int main() {
     testMux();
     testDataStreamsDoNotCloseControl();
     testFileTransfer();
+    testBulkRateAndBudget();
+    testFileTransferOverTransferLink();
+    testControlBulkEncoding();
     testClipboardHistory();
     testInputEnvironmentLeaseWire();
     testScreenLayoutAndCrossing();

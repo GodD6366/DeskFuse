@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <memory>
@@ -24,6 +25,8 @@ int main(int argc, char** argv) {
     bool control = false;
     bool seedCollection = false;
     int seconds = 60;
+    std::string sendFile;     // 主会话就绪且协商了文件传输后发送一次
+    std::string receiveDir;   // 收到文件请求后自动接收到该目录
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
@@ -34,6 +37,8 @@ int main(int argc, char** argv) {
         else if (arg == "--control") control = true;
         else if (arg == "--seed-collection") seedCollection = true;
         else if (arg == "--seconds") seconds = std::atoi(next().c_str());
+        else if (arg == "--send-file") sendFile = next();
+        else if (arg == "--receive-dir") receiveDir = next();
         else if (arg == "--connect") {
             auto value = next();
             auto colon = value.find(':');
@@ -143,6 +148,10 @@ int main(int argc, char** argv) {
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     std::uint64_t lastHistoryRev = 0;
+    bool fileSent = false;
+    Uuid acceptedOffer{};
+    int lastTransferPhase = -1;
+    std::uint64_t lastTransferBytes = ~0ULL;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         auto snapshot = engine.snapshot();
@@ -152,6 +161,32 @@ int main(int argc, char** argv) {
         if (seedCollection && snapshot.historyRevision != lastHistoryRev) {
             lastHistoryRev = snapshot.historyRevision;
             std::printf("HISTORY_JSON %s\n", engine.historyJson().c_str());
+        }
+        if (snapshot.transferAvailable && !sendFile.empty() && !fileSent) {
+            fileSent = true;
+            EngineCommand command;
+            command.kind = EngineCommand::Kind::sendFile;
+            command.path = sendFile;
+            engine.post(command);
+        }
+        if (!receiveDir.empty() && snapshot.transfer.phase == FileTransferPhase::offered &&
+            snapshot.transfer.offerId != acceptedOffer) {
+            acceptedOffer = snapshot.transfer.offerId;
+            EngineCommand command;
+            command.kind = EngineCommand::Kind::acceptFile;
+            command.offerId = snapshot.transfer.offerId;
+            command.path = std::filesystem::path(receiveDir) / snapshot.transfer.filename;
+            engine.post(command);
+        }
+        if (static_cast<int>(snapshot.transfer.phase) != lastTransferPhase ||
+            snapshot.transfer.transferredBytes != lastTransferBytes) {
+            lastTransferPhase = static_cast<int>(snapshot.transfer.phase);
+            lastTransferBytes = snapshot.transfer.transferredBytes;
+            std::printf("TRANSFER phase=%d outgoing=%d bytes=%llu total=%llu saved=%s error=%s\n",
+                        lastTransferPhase, snapshot.transfer.outgoing,
+                        static_cast<unsigned long long>(snapshot.transfer.transferredBytes),
+                        static_cast<unsigned long long>(snapshot.transfer.totalBytes),
+                        snapshot.transfer.savedPath.string().c_str(), snapshot.transfer.error.c_str());
         }
         std::fflush(stdout);
         if (snapshot.phase == EnginePhase::error) {
