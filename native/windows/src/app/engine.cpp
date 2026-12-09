@@ -329,6 +329,9 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .sendBulk = [this](const Bytes& payload) { return sendBulkBody(payload); },
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
       }), transfer_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
+    loadConfig();
+    snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
+    snapshot_.shelf = shelf_.snapshot();
     snapshot_.status = "未连接";
     snapshot_.phase = EnginePhase::idle;
     inputAllowed_ = false;
@@ -440,7 +443,6 @@ void Engine::run() {
         updateSnapshot();
         return;
     }
-    loadConfig();
     localDeviceName_ = sanitizeLocalDeviceName(platform_.deviceName());
     {
         std::lock_guard lock(historyMutex_);
@@ -908,13 +910,24 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::closeRemote:
             stopRemoteView(true);
             break;
+        case EngineCommand::Kind::setFileShelf:
+            config_.fileShelfEnabled = command.enabled;
+            if (!command.enabled) {
+                if (shelfDirectOffer_ && transfer_.snapshot().offerId == *shelfDirectOffer_) transfer_.cancel();
+                shelfDirectIds_.clear(); shelfDirectOffer_.reset();
+            }
+            syncShelfParticipation(); saveConfig(); break;
         case EngineCommand::Kind::shelfReveal:
+            if (!config_.fileShelfEnabled) break;
             syncShelfParticipation(); shelf_.reveal(); break;
         case EngineCommand::Kind::shelfAdd:
+            if (!config_.fileShelfEnabled) break;
             syncShelfParticipation(); shelf_.add(command.itemIds); break;
         case EngineCommand::Kind::shelfRemove:
+            if (!config_.fileShelfEnabled) break;
             syncShelfParticipation(); shelf_.remove(command.itemIds); break;
         case EngineCommand::Kind::shelfSend: {
+            if (!config_.fileShelfEnabled) break;
             const auto target = parsePeerKey(command.itemId);
             if (!target || !shelfDirectIds_.empty() || transfer_.isActiveTransfer() ||
                 transfer_.snapshot().phase == FileTransferPhase::offered || transfer_.snapshot().phase == FileTransferPhase::waitingForPeer) {
@@ -1685,6 +1698,8 @@ void Engine::loadConfig() {
         return result;
     };
 
+    if (auto enabled = root->find("fileShelfEnabled"); enabled && enabled->isBool())
+        config_.fileShelfEnabled = enabled->asBool();
     if (auto lc = root->find("localControllerEnabled"); lc && lc->isBool())
         config_.localControllerEnabled = lc->asBool();
     if (auto lcm = root->find("localClaimedAtMs"); lcm && lcm->isNumber() && lcm->asInt() >= 0)
@@ -1820,6 +1835,7 @@ void Engine::saveConfig() {
 
         Json::Object root;
         root["schema"] = Json(1);
+        root["fileShelfEnabled"] = Json(config_.fileShelfEnabled);
         root["trusted"] = Json(config_.trusted);
         root["device"] = encodeDeviceId(config_.peer);
         root["context"] = Json(base64Encode(config_.pairingContext));
@@ -4652,7 +4668,7 @@ void Engine::syncShelfParticipation() {
     const bool controller = (mainCapabilities_ & capInput) && role == InputRoleState::activeController && config_.peerIncludedInLayout && !roleMachine_.peerReceiverPaused();
     const bool controlled = (mainCapabilities_ & capInput) && role == InputRoleState::controlled && roleMachine_.peerIsController() && !roleMachine_.receiverPausedByUser();
     shelf_.configure(supported ? std::optional(mainBinding_) : std::nullopt,
-        supported && roleMachine_.peerIsSameDesk() && (controller || controlled));
+        config_.fileShelfEnabled && supported && roleMachine_.peerIsSameDesk() && (controller || controlled));
 }
 
 void Engine::tickShelfDirect() {
@@ -4712,6 +4728,7 @@ bool Engine::hasSnapshotChanges() {
     const std::int64_t currentPing = mainActive_ ? pingRttMs_ : -1;
     std::lock_guard lock(snapshotMutex_);
     if (snapshot_.phase != phase_ || snapshot_.connected != mainActive_ ||
+        snapshot_.fileShelfEnabled != config_.fileShelfEnabled ||
         snapshot_.shelfRevision != shelf_.revision() ||
         snapshot_.historyRevision != histRev || snapshot_.pingRttMs != currentPing ||
         snapshot_.wallpaperRevision != wallpaperRevision_ ||
@@ -4851,6 +4868,7 @@ void Engine::updateSnapshot() {
     snapshot_.historyRevision = histRev;
     snapshot_.localDisplays = localDisplays_;
     snapshot_.peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
+    snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
     snapshot_.shelf = shelf_.snapshot(); snapshot_.shelfRevision = shelf_.revision();
     snapshot_.transfer = transfer_.snapshot();
     snapshot_.transferHistory.assign(transferHistory_.begin(), transferHistory_.end());

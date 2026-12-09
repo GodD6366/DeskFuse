@@ -13,6 +13,15 @@ enum AppCLIRequestHandler {
             return .failure(.unavailable, message: "DeskFuse 正在退出。")
         }
 
+        if !runtime.preferencesLoaded || !runtime.preferences.fileShelfAvailable {
+            switch request.action {
+            case .shelfList, .shelfAdd, .shelfRemove, .shelfClear, .shelfSend:
+                let message = runtime.preferencesLoaded ? "文件暂存抽屉已关闭。请在设置中启用暂存抽屉和局域网传输。" : "正在读取暂存抽屉设置，请稍后再试。"
+                return .failure(.unavailable, message: message)
+            default: break
+            }
+        }
+
         switch request.action {
         case .status:
             return await handleStatus(runtime: runtime)

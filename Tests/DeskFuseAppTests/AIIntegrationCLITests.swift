@@ -147,6 +147,15 @@ struct AIIntegrationCLITests {
         #expect(addedShelf.entries.count == 1)
         #expect(addedShelf.entries[0].name == "sample.txt")
 
+        runtime.updatePreferences { $0.fileShelfEnabled = false }
+        let blockedActions: [CLIAction] = [.shelfList, .shelfClear, .shelfRemove(paths: [sampleFile.path]),
+                                          .shelfAdd(paths: [sampleFile.path]), .shelfSend(device: "B")]
+        for action in blockedActions {
+            let response = await AppCLIRequestHandler.handle(CLIRequest(action: action), runtime: runtime)
+            #expect(!response.ok && response.error?.code == .unavailable)
+        }
+        #expect(runtime.fileShelf.shelf.urls == [sampleFile.standardizedFileURL])
+        runtime.updatePreferences { $0.fileShelfEnabled = true }
         let shelfClear = await AppCLIRequestHandler.handle(CLIRequest(action: .shelfClear), runtime: runtime)
         #expect(shelfClear.ok)
         guard case .shelf(let clearedShelf) = shelfClear.result else {

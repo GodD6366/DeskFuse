@@ -96,6 +96,7 @@ struct EngineSnapshot {
     std::vector<DiscoveredDevice> nearbyDevices;
     std::vector<LocalIPv4Interface> localAddresses;
     bool clipboardEnabled = true;
+    bool fileShelfEnabled = true;
     bool inputAllowed = false;
     bool canControl = false;
     bool controlling = false;
@@ -148,7 +149,7 @@ struct EngineCommand {
         openRemote,
         sendRemote,
         closeRemote,
-        shelfReveal, shelfAdd, shelfRemove, shelfSend,
+        setFileShelf, shelfReveal, shelfAdd, shelfRemove, shelfSend,
         sendFile,
         acceptFile,
         acceptToDownloads,
@@ -212,6 +213,7 @@ struct StoredConfig {
     std::string host;
     std::uint16_t mainPort = 0;
     bool clipboardEnabled = true;
+    bool fileShelfEnabled = true;
     bool inputAllowed = false;
     bool localControllerEnabled = false;
     std::uint64_t localClaimedAtMs = 0;

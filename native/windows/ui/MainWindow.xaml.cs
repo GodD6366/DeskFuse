@@ -62,6 +62,8 @@ public sealed partial class MainWindow : Window, IAppShell
     private FileShelfWindow? _shelf;
     private ShelfDragShakeMonitor? _shake;
     private ulong _shelfRevealSerial;
+    private bool _shelfEnabled;
+    private bool? _pendingShelfEnabled;
     private TrayIconController? _trayIcon;
     private bool _allowRealClose;
 
@@ -121,7 +123,6 @@ public sealed partial class MainWindow : Window, IAppShell
         bool isCaptureMode = !string.IsNullOrWhiteSpace(_captureDir) || !string.IsNullOrWhiteSpace(_capturePanelDir);
         if (!isCaptureMode)
         {
-            _shake = new ShelfDragShakeMonitor(DispatcherQueue, RevealLocalShelf, () => _shelf?.Dragging == true);
             _trayIcon = new TrayIconController(
                 _hwnd,
                 onOpen: () => DispatcherQueue.TryEnqueue(BringToFront),
@@ -132,6 +133,7 @@ public sealed partial class MainWindow : Window, IAppShell
         }
 
         CurrentState = _engine.GetState();
+        ApplyFileShelfAvailability(CurrentState.FileShelfEnabled);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
@@ -484,8 +486,29 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public void RefreshNow() => PollEngine(force: true);
 
+    public void SetFileShelfEnabled(bool enabled)
+    {
+        _pendingShelfEnabled = enabled;
+        ApplyFileShelfAvailability(enabled);
+        _engine.SetFileShelfEnabled(enabled);
+    }
+
+    private void ApplyFileShelfAvailability(bool enabled)
+    {
+        _shelfEnabled = enabled;
+        if (_trayIcon != null) _trayIcon.FileShelfEnabled = enabled;
+        if (enabled && _trayIcon != null)
+            _shake ??= new ShelfDragShakeMonitor(DispatcherQueue, RevealLocalShelf, () => _shelf?.Dragging == true);
+        else
+        {
+            _shake?.Dispose(); _shake = null;
+            _shelf?.Shutdown(); _shelf = null;
+        }
+    }
+
     private void RevealLocalShelf()
     {
+        if (!_shelfEnabled || !_engine.GetState().FileShelfEnabled) return;
         _engine.ShelfReveal();
         (_shelf ??= new FileShelfWindow(_engine)).Reveal(_engine.GetState().Shelf);
     }
@@ -496,6 +519,9 @@ public sealed partial class MainWindow : Window, IAppShell
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
         _lastStateRevision = rev;
+        if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
+        ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);
+        if (!_shelfEnabled) _shelfRevealSerial = state.Shelf.RevealSerial;
         if (_shake != null && state.Shelf.RevealSerial != _shelfRevealSerial)
         {
             _shelfRevealSerial = state.Shelf.RevealSerial;
@@ -505,7 +531,7 @@ public sealed partial class MainWindow : Window, IAppShell
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));
         var localAddrSig = string.Join(",", state.LocalAddresses.Select(a => $"{a.Label}:{a.Address}"));
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";
-        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
+        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.FileShelfEnabled}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
 
         bool historyChanged = force || state.HistoryRevision != _lastHistoryRevision;
         if (historyChanged)

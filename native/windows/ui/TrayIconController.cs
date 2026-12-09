@@ -34,6 +34,7 @@ public sealed class TrayIconController : IDisposable
     private const int SmCxSmIcon = 49;
 
     private const uint MfString = 0x00000000;
+    private const uint MfGrayed = 0x0001;
     private const uint MfSeparator = 0x00000800;
     private const uint TpmRightButton = 0x0002;
     private const uint TpmNoNotify = 0x0080;
@@ -56,6 +57,7 @@ public sealed class TrayIconController : IDisposable
     private readonly Action<NavPage> _onNavigate;
     private readonly Action _onExit;
     private readonly Action _onShelf;
+    internal bool FileShelfEnabled { get; set; } = true;
     private readonly Action<IntPtr> _onClipboardHistory;
     private readonly uint _taskbarCreatedMsg;
 
@@ -202,7 +204,7 @@ public sealed class TrayIconController : IDisposable
             SetMenuDefaultItem(menu, CmdOpen, 0);
             AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
             AppendMenuW(menu, MfString, (UIntPtr)CmdClipboard, "剪贴板历史");
-            AppendMenuW(menu, MfString, (UIntPtr)CmdShelf, "文件暂存抽屉");
+            AppendMenuW(menu, FileShelfEnabled ? MfString : MfString | MfGrayed, (UIntPtr)CmdShelf, "文件暂存抽屉");
             AppendMenuW(menu, MfString, (UIntPtr)CmdInput, "键鼠共享");
             AppendMenuW(menu, MfString, (UIntPtr)CmdDevices, "设备");
             AppendMenuW(menu, MfString, (UIntPtr)CmdSettings, "设置…");
@@ -230,7 +232,7 @@ public sealed class TrayIconController : IDisposable
                     _onClipboardHistory(previous);
                     break;
                 case CmdShelf:
-                    _onShelf();
+                    if (FileShelfEnabled) _onShelf();
                     break;
                 case CmdInput:
                     _onOpen();

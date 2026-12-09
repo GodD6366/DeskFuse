@@ -18,23 +18,32 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     @ObservationIgnored private var monitor: FileShelfShakeMonitor?
 
     func start(runtime: AppRuntime) {
-        guard monitor == nil else { return }
+        guard runtime.preferences.fileShelfAvailable, monitor == nil else { return }
         monitor = FileShelfShakeMonitor(ignore: { [weak self] window in
             window != nil && window === self?.panel
         }, reveal: { [weak self, weak runtime] in
-            guard let self, let runtime else { return }
-            present(runtime: runtime, followPointer: true)
-            onReveal?()
+            guard let runtime else { return }
+            self?.revealFromShake(runtime: runtime)
         })
     }
 
-    func toggle(runtime: AppRuntime) {
-        if panel != nil { close(); return }
-        show(runtime: runtime)
+    func revealFromShake(runtime: AppRuntime) {
+        guard runtime.preferences.fileShelfAvailable else { return }
+        present(runtime: runtime, followPointer: true)
         onReveal?()
     }
 
-    func show(runtime: AppRuntime) { present(runtime: runtime, followPointer: false) }
+    func toggle(runtime: AppRuntime) {
+        guard runtime.preferences.fileShelfAvailable else { return }
+        if panel != nil { close(); return }
+        present(runtime: runtime, followPointer: false)
+        onReveal?()
+    }
+
+    func show(runtime: AppRuntime) {
+        guard runtime.preferences.fileShelfAvailable else { return }
+        present(runtime: runtime, followPointer: false)
+    }
 
     private func present(runtime: AppRuntime, followPointer: Bool) {
         let window: NSPanel
@@ -53,7 +62,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
             window.hidesOnDeactivate = false
             window.isOpaque = false
             window.backgroundColor = .clear
-            window.hasShadow = true
+            window.hasShadow = false
             window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
             window.contentView = FileShelfView.surface(controller: self, runtime: runtime, rect: rect)
             window.delegate = self

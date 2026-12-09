@@ -276,7 +276,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(toggleFileShelf) { return !maintenanceActive && !autoMigration.blocksMainInterface }
+        if item.action == #selector(toggleFileShelf) {
+            return !maintenanceActive && !autoMigration.blocksMainInterface && runtime?.preferencesLoaded == true
+                && runtime?.preferences.fileShelfAvailable == true
+        }
         if item.action == #selector(selectAppearance(_:)) {
             let raw = item.representedObject as? String
             let current = runtime?.preferences.appearance.rawValue ?? NativeAppearanceMode.system.rawValue
@@ -332,7 +335,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
     @objc private func showHistoryPanel() { presentHistoryPanel(atPointer: true, statusButton: nil) }
     @objc private func toggleFileShelf() {
-        guard !maintenanceActive, !autoMigration.blocksMainInterface, let runtime else { return }
+        guard !maintenanceActive, !autoMigration.blocksMainInterface, let runtime, runtime.preferencesLoaded else { return }
         runtime.fileShelf.toggle(runtime: runtime)
     }
     private func presentHistoryPanel(atPointer: Bool = true, statusButton: NSStatusBarButton? = nil) {
@@ -523,7 +526,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func applyShelfHotKey(_ preferences: NativePreferences) {
         guard !selfChecking, !maintenanceActive, preferences == runtime.preferences else { return }
         let registration = NativeHistoryPanelHotKey.shelf
-        guard let binding = preferences.shelfHotKey else { registration.unregister(); return }
+        guard preferences.fileShelfAvailable, let binding = preferences.shelfHotKey else { registration.unregister(); return }
         try? registration.register(binding) { [weak self] in self?.toggleFileShelf() }
     }
 

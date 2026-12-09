@@ -63,6 +63,20 @@ struct NativeFileShelfTests {
         #expect(try JSONDecoder().decode(NativePreferences.self, from: currentPreferences).shelfHotKey == preferences.shelfHotKey)
     }
 
+    @Test func shelfIsEnabledForNewAndExistingInstallsAndRemembersOptOut() throws {
+        var preferences = NativePreferences()
+        preferences.shelfHotKey = NativeHistoryPanelHotKeyDefaults.shelfBinding
+        #expect(preferences.fileShelfAvailable)
+        var old = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences)) as? [String: Any])
+        old.removeValue(forKey: "fileShelfEnabled")
+        let migrated = try JSONDecoder().decode(NativePreferences.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(migrated.fileShelfAvailable)
+        preferences.fileShelfEnabled = false
+        let restored = try JSONDecoder().decode(NativePreferences.self, from: JSONEncoder().encode(preferences))
+        #expect(!restored.fileShelfAvailable && restored.isFeatureEnabled(.files))
+        #expect(restored.shelfHotKey == preferences.shelfHotKey)
+    }
+
     private func fixture() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-file-shelf-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

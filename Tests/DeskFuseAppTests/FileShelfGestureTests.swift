@@ -113,4 +113,70 @@ struct FileShelfGestureTests {
         controller.toggle(runtime: runtime)
         #expect(reveals == 1)
     }
+
+    @Test func glassShellHasNoWindowShadowOrOpaqueHostCorners() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let runtime = AppRuntime(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), board: board, ephemeral: true)
+        let controller = runtime.fileShelf
+        controller.show(runtime: runtime)
+        defer { controller.stop() }
+        let panel = try #require(NSApp.windows.first { $0.delegate === controller })
+        let surface = try #require(panel.contentView)
+        #expect(!panel.hasShadow && !panel.isOpaque)
+        let host: NSView
+        if #available(macOS 26.0, *) {
+            let glass = try #require(surface as? NSGlassEffectView)
+            #expect(glass.style == .clear)
+            host = try #require(glass.contentView)
+        } else {
+            let material = try #require(surface as? NSVisualEffectView)
+            #expect(material.material == .popover && material.blendingMode == .behindWindow)
+            host = try #require(material.subviews.first { $0.registeredDraggedTypes.contains(.fileURL) })
+        }
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            panel.appearance = NSAppearance(named: appearance)
+            surface.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            for horizontal in [1, image.pixelsWide - 2] {
+                for vertical in [1, image.pixelsHigh - 2] {
+                    let pixel = try #require(image.colorAt(x: horizontal, y: vertical))
+                    #expect(pixel.alphaComponent == 0)
+                }
+            }
+        }
+    }
+
+    @Test func disabledFileShelfRejectsEveryPresentationEntryPoint() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        runtime.start()
+        for _ in 0..<200 where !runtime.isReady { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(runtime.isReady)
+        runtime.updatePreferences { $0.fileShelfEnabled = false }
+        let controller = runtime.fileShelf
+        _ = runtime.devicesModel()
+        var reveals = 0
+        controller.onReveal = { reveals += 1 }
+        controller.start(runtime: runtime)
+        controller.revealFromShake(runtime: runtime)
+        controller.toggle(runtime: runtime)
+        controller.show(runtime: runtime)
+        #expect(!NSApp.windows.contains { $0.delegate === controller && $0.isVisible })
+        #expect(reveals == 0)
+        runtime.updatePreferences { $0.fileShelfEnabled = true }
+        controller.toggle(runtime: runtime)
+        #expect(NSApp.windows.contains { $0.delegate === controller && $0.isVisible })
+        #expect(reveals == 1)
+        runtime.updatePreferences { $0.fileShelfEnabled = false }
+        #expect(!NSApp.windows.contains { $0.delegate === controller && $0.isVisible })
+        try await runtime.close()
+    }
 }

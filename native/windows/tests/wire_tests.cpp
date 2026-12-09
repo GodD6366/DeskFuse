@@ -2973,6 +2973,50 @@ static void testTransferBatchDownloads() {
     CHECK(read(dir / "b" / "file") == "second" && std::filesystem::is_empty(dir / "b" / "empty"));
 }
 
+static void testEngineFileShelfSetting() {
+    const auto directory = std::filesystem::temp_directory_path() / ("dfw-shelf-setting-" + uuidString(randomUuid()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code error; std::filesystem::remove_all(path, error); } } cleanup{directory};
+    std::filesystem::create_directories(directory);
+    std::ofstream(directory / "peer.json") << "{\"schema\":1}";
+    const auto source = directory / "local.txt";
+    std::ofstream(source) << "local";
+    MockClipboardPlatform platform(directory.string());
+    auto wait = [](auto condition) {
+        for (int attempt = 0; attempt < 300; ++attempt) {
+            if (condition()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    {
+        Engine engine(platform, directory.string());
+        CHECK(engine.snapshot().fileShelfEnabled);
+        engine.start();
+        CHECK(wait([&] { return !engine.snapshot().localFingerprint.empty(); }));
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::shelfAdd, .itemIds = {source.string()}});
+        CHECK(wait([&] { return engine.snapshot().shelf.find("entries")->asArray().size() == 1; }));
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = false});
+        CHECK(wait([&] { return !engine.snapshot().fileShelfEnabled; }));
+        auto saved = engine.snapshot().shelf;
+        const auto id = saved.find("entries")->asArray().front().find("id")->asString();
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::shelfRemove, .itemIds = {id}});
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::shelfAdd, .itemIds = {(directory / "missing").string()}});
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::shelfReveal});
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::shelfSend, .itemIds = {id}});
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = true});
+        CHECK(wait([&] { return engine.snapshot().fileShelfEnabled; }));
+        saved = engine.snapshot().shelf;
+        CHECK(saved.find("entries")->asArray().size() == 1);
+        CHECK(saved.find("error")->asString().empty());
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = false});
+        CHECK(wait([&] { return !engine.snapshot().fileShelfEnabled; }));
+        engine.stop();
+    }
+    Engine reloaded(platform, directory.string());
+    CHECK(!reloaded.snapshot().fileShelfEnabled);
+    CHECK(std::filesystem::exists(source));
+}
+
 static void testSharedShelf() {
     const auto directory = std::filesystem::temp_directory_path() / ("dfw-shelf-" + uuidString(randomUuid()));
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } cleanup{directory};
@@ -3172,7 +3216,12 @@ static void testControlBulkEncoding() {
 }
 
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--file-shelf-setting") {
+        testEngineFileShelfSetting();
+        if (!failures) std::puts("file shelf setting: passed");
+        return failures == 0 ? 0 : 1;
+    }
     testTrackpadGestureWireAndWindowsActions();
     testSha();
     testBase64();

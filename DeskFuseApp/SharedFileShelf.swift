@@ -212,7 +212,7 @@ extension DevicesModel {
     func receiveShelf(_ event: PeerShelfEvent, from session: DevicesPeerSession) { sharedShelf.receive(event, from: session) }
 
     func isShelfParticipant(_ session: DevicesPeerSession) -> Bool {
-        guard !stopping, let runtime, runtime.preferences.isFeatureEnabled(.input), runtime.preferences.isFeatureEnabled(.files),
+        guard !stopping, let runtime, runtime.preferences.isFeatureEnabled(.input), runtime.preferences.fileShelfAvailable,
               session.inputAvailable, let environment = inputEnvironment, !environment.pendingTransition,
               environment.sameDeskPeers.contains(session.id.fingerprint) else { return false }
         switch environment.roleState {

@@ -15,6 +15,9 @@ struct FileShelfView: View {
         host.onDrop = controller.add
         host.registerForDraggedTypes([.fileURL])
         host.sizingOptions = []
+        host.wantsLayer = true
+        host.layer?.backgroundColor = NSColor.clear.cgColor
+        host.layer?.isOpaque = false
         host.frame = rect
         host.autoresizingMask = [.width, .height]
         if #available(macOS 26.0, *) {
@@ -25,7 +28,7 @@ struct FileShelfView: View {
             return glass
         }
         let material = NSVisualEffectView(frame: rect)
-        material.material = .hudWindow
+        material.material = .popover
         material.blendingMode = .behindWindow
         material.state = .active
         material.wantsLayer = true
