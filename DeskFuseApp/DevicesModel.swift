@@ -120,6 +120,9 @@ final class DevicesModel: ObservableObject {
     var boundaryPoint: InputAnchor?
     /// Cross-screen file drag: the drag-pasteboard baseline and the source-side session.
     var fileDragBaseline = FileDragBaseline()
+    /// Throttles the file-drag diagnostics in the boundary monitor (ms clock).
+    var fileDragSampleLogAt: UInt64 = 0
+    var fileDragDecisionLogAt: UInt64 = 0
     let fileDragSource = FileDragSourceCoordinator()
     var activeBoundary: ScreenBoundary?
     var boundaryReturn: InputAnchor?
