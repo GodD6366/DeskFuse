@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import GlyphIcon from '../GlyphIcon.vue'
 import { useDownloads } from '../../composables/useDownloads'
 import { useInView, useReducedMotion } from '../../composables/useMotion'
 import { useTheme } from '../../composables/useTheme'
@@ -112,8 +113,6 @@ const bursts = ref<{ id: number; x: number; y: number }[]>([])
 const stopped = ref(false)
 const manual = ref(false)
 let burstId = 0
-
-const activeDevice = computed(() => DEVICES.find((d) => d.side === cursor.side) ?? DEVICES[0])
 
 const code = computed(() => {
   let budget = s.typed
@@ -410,18 +409,17 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="hero__stagewrap">
-        <div class="hero__shell glass-surface">
-          <div
-            ref="stage"
-            class="stage canvas-well"
-            :class="[`is-${cursor.side}`, { 'is-reduced': reduced, 'is-manual': manual, 'is-dark': isDark }]"
-            role="img"
-            aria-label="交互演示：三台电脑各自工作——Mac mini 写代码，MacBook Pro 看视频，Windows 电脑打纸牌。同一套键鼠在三台之间平滑移动，光标到哪台就操作哪台。"
-            @pointermove="onStageMove"
-            @pointerdown="onStageDown"
-            @pointerup="onStageUp"
-            @pointerleave="onStageLeave"
-          >
+        <div
+          ref="stage"
+          class="stage canvas-well"
+          :class="[`is-${cursor.side}`, { 'is-reduced': reduced, 'is-manual': manual, 'is-dark': isDark }]"
+          role="img"
+          aria-label="交互演示：三台电脑各自工作——Mac mini 写代码，MacBook Pro 看视频，Windows 电脑打纸牌。同一套键鼠在三台之间平滑移动，光标到哪台就操作哪台。"
+          @pointermove="onStageMove"
+          @pointerdown="onStageDown"
+          @pointerup="onStageUp"
+          @pointerleave="onStageLeave"
+        >
             <!-- Mac mini：写代码 -->
             <div class="scr scr--local" :style="screenStyle('local')">
               <div class="menubar">
@@ -542,23 +540,18 @@ onBeforeUnmount(() => {
                 <path d="M2 1.5v18.2l4.6-4.4 3 6.6 3.2-1.4-3-6.5h6.4z" />
               </svg>
             </span>
-          </div>
 
-          <div class="hero__hud">
-            <ul class="devs">
-              <li class="devs__kbd">一套键鼠 →</li>
-              <li v-for="d in DEVICES" :key="d.side" :class="{ 'is-on': cursor.side === d.side }">
-                <b>{{ d.name }}</b><span>{{ d.task }}</span>
-              </li>
-            </ul>
-            <div class="hud__right">
-              <span class="hud__link tnum">{{ manual ? '鼠标接管中' : activeDevice.link }}</span>
-              <button v-if="!reduced" type="button" class="hero__pause" @click="stopped = !stopped">
-                {{ stopped ? '继续播放' : '暂停' }}
-              </button>
-            </div>
+            <button
+              v-if="!reduced"
+              type="button"
+              class="stage__pause"
+              :aria-label="stopped ? '继续播放演示' : '暂停演示'"
+              @pointerdown.stop
+              @click.stop="stopped = !stopped"
+            >
+              <GlyphIcon :name="stopped ? 'play' : 'pause'" :size="12" />
+            </button>
           </div>
-        </div>
       </div>
     </div>
   </section>
@@ -613,11 +606,6 @@ onBeforeUnmount(() => {
   margin-top: clamp(32px, 5vw, 56px);
 }
 
-.hero__shell {
-  padding: 12px;
-  border-radius: var(--r-shell);
-}
-
 @media (min-width: 1080px) {
   .hero {
     padding-top: clamp(112px, 11vh, 146px);
@@ -625,13 +613,13 @@ onBeforeUnmount(() => {
 
   .hero__grid {
     display: grid;
-    grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr);
+    grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.22fr);
     gap: clamp(28px, 3.6vw, 52px);
     align-items: center;
   }
 
   .hero h1 {
-    font-size: clamp(2.6rem, 3.6vw, 3.9rem);
+    font-size: clamp(2.45rem, 3.25vw, 3.6rem);
   }
 
   .hero__stagewrap {
@@ -704,7 +692,8 @@ onBeforeUnmount(() => {
 
   position: relative;
   aspect-ratio: 1680 / 990;
-  border-radius: 18px;
+  border-radius: var(--r-stage);
+  box-shadow: var(--shadow-ambient);
   container-type: inline-size;
   user-select: none;
   -webkit-user-select: none;
@@ -1603,104 +1592,32 @@ onBeforeUnmount(() => {
   }
 }
 
-/* 舞台底栏 HUD */
-.hero__hud {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 14px;
-  padding: 12px 6px 2px;
-}
-
-.devs {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+.stage__pause {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 7;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  list-style: none;
-  font-size: 0.78rem;
-}
-
-.devs__kbd {
-  margin-right: 4px;
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-}
-
-.devs li:not(.devs__kbd) {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  color: var(--text-3);
-  transition:
-    color 0.22s var(--ease),
-    background-color 0.22s var(--ease),
-    border-color 0.22s var(--ease);
-}
-
-.devs li:not(.devs__kbd)::before {
-  width: 6px;
-  height: 6px;
+  border: 1px solid var(--line);
   border-radius: 50%;
-  background: var(--line-strong);
-  content: "";
-  transition: background-color 0.22s var(--ease), box-shadow 0.22s var(--ease);
-}
-
-.devs li.is-on {
-  border-color: var(--line);
   background: var(--porcelain);
-  color: var(--text);
-}
-
-.devs li.is-on::before {
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.devs b {
-  font-weight: 600;
-}
-
-.devs span {
   color: var(--text-3);
-}
-
-.devs li.is-on span {
-  color: var(--text-2);
-}
-
-.hud__right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.hud__link {
-  color: var(--text-3);
-  font-size: 0.72rem;
-}
-
-.hero__pause {
-  min-height: 30px;
-  padding: 0 12px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: var(--porcelain);
-  color: var(--text-2);
-  font-size: 0.75rem;
-  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.16s var(--ease), color 0.16s var(--ease);
+  opacity: 0.45;
+  transition: opacity 0.2s var(--ease), color 0.16s var(--ease), border-color 0.16s var(--ease);
 }
 
-.hero__pause:hover {
+.stage:hover .stage__pause,
+.stage__pause:hover,
+.stage__pause:focus-visible {
+  opacity: 1;
+}
+
+.stage__pause:hover {
   border-color: var(--accent-border);
   color: var(--text);
 }
