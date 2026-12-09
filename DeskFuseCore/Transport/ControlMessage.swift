@@ -57,6 +57,12 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     /// File bodies use the dedicated Bulk connection (ADR-002) instead of main `.data` streams,
     /// so bulk traffic never shares the main connection's congestion window or send queue.
     public static let transferLink = Self(rawValue: 134_217_728)
+    /// Cross-screen file drag: while the pointer is carried to this peer by key/mouse sharing with the
+    /// left button down, the dragged Finder files follow it (drag begin/offer/end over Transfer control).
+    /// Needs `.input`, `.transfer`, `.bulk` and `.transferLink`; an unnegotiated peer never sees any of it.
+    public static let fileDrag = Self(rawValue: 268_435_456)
+    /// Everything a peer must have negotiated before any file-drag message may travel.
+    public static let fileDragRequirements: Self = [.fileDrag, .input, .transfer, .bulk, .transferLink]
 }
 
 public struct ControlBinding: Equatable, Sendable {
