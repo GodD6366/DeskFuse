@@ -44,9 +44,9 @@ internal sealed class ShelfShellDrag : IShelfDropSource
             var iid = typeof(IDataObject).GUID;
             items.BindToHandler(0, ref handler, ref iid, out data);
             if (data is IDataObjectAsyncCapability operation) operation.SetAsyncMode(false);
-            int result = DoDragDrop(data, new ShelfShellDrag(cancelled), 1, out uint effect);
+            int result = DoDragDrop(data, new ShelfShellDrag(cancelled), 5, out uint effect);
             Marshal.ThrowExceptionForHR(result);
-            return result == 0x40100 && effect == 1 && !ReportedFailure(data);
+            return result == 0x40100 && (effect & 5) != 0 && !ReportedFailure(data);
         }
         finally
         {
@@ -67,7 +67,7 @@ internal sealed class ShelfShellDrag : IShelfDropSource
             {
                 nint pointer = GlobalLock(medium.unionmember);
                 if (pointer == 0) return true;
-                try { if (Marshal.ReadInt32(pointer) != 1) return true; }
+                try { if ((Marshal.ReadInt32(pointer) & 5) == 0) return true; }
                 finally { GlobalUnlock(medium.unionmember); }
             }
             finally { ReleaseStgMedium(ref medium); }

@@ -51,7 +51,9 @@ struct FileShelfPromiseTests {
         let provider = promise.provider()
         #expect(board.writeObjects([provider]))
         #expect(board.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil))
-        #expect(board.types?.contains(.fileURL) != true)
+        #expect(board.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]))
+        // Simulate an NSFilePromiseReceiver claiming the promise before `ended(_:)` fires (AppKit calls fileNameForType synchronously in performDragOperation).
+        #expect(promise.filePromiseProvider(provider, fileNameForType: provider.fileType) == "原文.txt")
         if receiptFirst { promise.ended(.copy) }
         #expect(shelf.shelf.urls == [source])
         #expect(try await write(promise, to: target, using: provider) == nil)
@@ -62,6 +64,61 @@ struct FileShelfPromiseTests {
         }
         try await waitFor { shelf.shelf.urls.isEmpty }
         #expect(try Data(contentsOf: source) == bytes)
+    }
+
+    @Test(arguments: [NSDragOperation.copy, .generic, .link])
+    func directFileURLDropIntoInputFieldConsumesAndPreservesRemoteDropCopy(operation: NSDragOperation) throws {
+        let directory = try sandbox()
+        defer { try? manager.removeItem(at: directory) }
+        let remoteDir = directory.appendingPathComponent("ShelfSessions/session-1/Received", isDirectory: true)
+        try manager.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+        let staged = remoteDir.appendingPathComponent("截图.png")
+        let bytes = Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4])
+        try bytes.write(to: staged)
+
+        let shelf = FileShelfController()
+        let promise = offer(staged, from: shelf)
+        let provider = promise.provider()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        #expect(board.writeObjects([provider]))
+        let urls = try #require(board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])
+        let delivered = try #require(urls.first)
+        #expect(delivered.lastPathComponent == "截图.png")
+        #expect(delivered != staged)
+        #expect(try Data(contentsOf: delivered) == bytes)
+
+        // Simulate destination input field accepting the file URL drop.
+        promise.ended(operation)
+        #expect(shelf.shelf.urls.isEmpty)
+
+        // Even after private ShelfSessions cache is removed, the input field's copy stays readable.
+        try manager.removeItem(at: staged)
+        #expect(try Data(contentsOf: delivered) == bytes)
+        try? manager.removeItem(at: delivered.deletingLastPathComponent())
+    }
+
+    @Test func cancelledDirectFileURLDropKeepsItemAndCleansTempClone() throws {
+        let directory = try sandbox()
+        defer { try? manager.removeItem(at: directory) }
+        let remoteDir = directory.appendingPathComponent("ShelfSessions/session-2/Received", isDirectory: true)
+        try manager.createDirectory(at: remoteDir, withIntermediateDirectories: true)
+        let staged = remoteDir.appendingPathComponent("文档.pdf")
+        try Data("pdf".utf8).write(to: staged)
+
+        let shelf = FileShelfController()
+        let promise = offer(staged, from: shelf)
+        let provider = promise.provider()
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        #expect(board.writeObjects([provider]))
+        let urls = try #require(board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL])
+        let delivered = try #require(urls.first)
+        #expect(manager.fileExists(atPath: delivered.path))
+
+        promise.ended([])
+        #expect(shelf.shelf.urls == [staged])
+        #expect(!manager.fileExists(atPath: delivered.path))
     }
 
     @Test func folderCopiesAsATreeWhileFailedSiblingsAndCollisionsStay() async throws {

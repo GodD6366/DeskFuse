@@ -178,6 +178,51 @@ struct FileShelfGestureTests {
         let winRect = FileShelfPlacement.windowRect(for: r1)
         #expect(winRect.width == tray.width + DFMetrics.fileShelfShadowPad * 2)
         #expect(winRect.height == tray.height + DFMetrics.fileShelfShadowPad * 2)
+        // Round-trip from positioned tray rect back to normalized anchor.
+        let mid = ShelfAnchor(x: 0.35, y: 0.65)
+        let midRect = FileShelfPlacement.trayRect(for: mid, traySize: tray, in: primary)
+        let roundTripped = FileShelfPlacement.anchor(forTrayRect: midRect, in: primary)
+        #expect(abs(roundTripped.x - mid.x) < 0.01 && abs(roundTripped.y - mid.y) < 0.01)
+    }
+
+    @Test func repositionBroadcastsNewAnchorAndClearEmptiesShelf() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileA = directory.appendingPathComponent("a.txt")
+        let fileB = directory.appendingPathComponent("b.txt")
+        try Data("a".utf8).write(to: fileA)
+        try Data("b".utf8).write(to: fileB)
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        _ = runtime.devicesModel()
+        let controller = runtime.fileShelf
+        defer { controller.stop() }
+
+        var revealedAnchors: [ShelfAnchor] = []
+        var removedBatches: [[URL]] = []
+        controller.onReveal = { revealedAnchors.append($0) }
+        controller.onLocalRemove = { removedBatches.append($0) }
+
+        controller.add([fileA, fileB])
+        controller.show(runtime: runtime, anchor: ShelfAnchor(x: 0.1, y: 0.1))
+        let panel = try #require(NSApp.windows.compactMap { $0 as? NSPanel }.first { $0.delegate === controller && $0.isVisible })
+        let screen = try #require(panel.screen ?? NSScreen.main)
+        let targetTray = FileShelfPlacement.trayRect(for: ShelfAnchor(x: 0.85, y: 0.75), traySize: DFMetrics.fileShelfSize, in: screen.visibleFrame)
+        panel.setFrame(FileShelfPlacement.windowRect(for: targetTray), display: false)
+        controller.didReposition(panel: panel)
+
+        #expect(revealedAnchors.count == 1)
+        #expect(abs(controller.currentAnchor.x - 0.85) < 0.02)
+        #expect(abs(controller.currentAnchor.y - 0.75) < 0.02)
+
+        controller.clear()
+        #expect(controller.shelf.urls.isEmpty)
+        #expect(removedBatches.flatMap { $0 } == [fileA, fileB])
+        #expect(FileManager.default.fileExists(atPath: fileA.path) && FileManager.default.fileExists(atPath: fileB.path))
     }
 
     @Test func hideRemoteDoesNotEchoLocalClose() {

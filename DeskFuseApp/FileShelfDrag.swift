@@ -40,7 +40,9 @@ final class FileShelfDragView: NSView, NSDraggingSource {
     }
 
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        context == .outsideApplication ? .copy : []
+        // Expose copy/generic/link (never `.move`) so chat inputs, browsers, terminals, editors,
+        // and Finder all accept drops without ever moving or deleting the source file.
+        [.copy, .generic, .link]
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {

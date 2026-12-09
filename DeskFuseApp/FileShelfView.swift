@@ -42,7 +42,13 @@ struct FileShelfView: View {
             trayView = material
             managesContentFrame = true
         }
-        return FileShelfStageView(frame: rect, trayView: trayView, shadowPad: DFMetrics.fileShelfShadowPad, managesContentFrame: managesContentFrame)
+        return FileShelfStageView(
+            frame: rect,
+            trayView: trayView,
+            shadowPad: DFMetrics.fileShelfShadowPad,
+            managesContentFrame: managesContentFrame,
+            onWindowRepositioned: { [weak controller] panel in controller?.didReposition(panel: panel) }
+        )
     }
 
     private var currentEntries: [NativeFileShelf.Entry] {
@@ -55,12 +61,20 @@ struct FileShelfView: View {
     var body: some View {
         VStack(spacing: DFSpace.s) {
             HStack(spacing: DFSpace.xs) {
-                Text("暂存抽屉").font(DFType.section)
-                Spacer()
+                HStack(spacing: DFSpace.xs) {
+                    Text("暂存抽屉").font(DFType.section)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: DFMetrics.iconButton, alignment: .leading)
+                .contentShape(Rectangle())
+                .overlay {
+                    FileShelfWindowDragHandle { panel in controller.didReposition(panel: panel) }
+                }
                 if !controller.shelf.urls.isEmpty {
                     sendMenu
                     iconButton(controller.expanded ? "arrow.down.right.and.arrow.up.left" : "square.grid.2x2",
                                label: controller.expanded ? "收起" : "展开全部", action: controller.toggleExpanded)
+                    iconButton("trash", label: "清空暂存抽屉", action: controller.clear)
                 }
                 iconButton("xmark", label: "关闭抽屉", action: controller.close)
             }
@@ -70,6 +84,9 @@ struct FileShelfView: View {
                     Text("将文件拖到这里").font(DFType.bodyMedium)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    FileShelfWindowDragHandle { panel in controller.didReposition(panel: panel) }
+                }
             } else if controller.expanded {
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: DFSpace.m) {
@@ -213,6 +230,61 @@ private final class FileShelfDropView: NSHostingView<FileShelfView> {
     }
 }
 
+private struct FileShelfWindowDragHandle: NSViewRepresentable {
+    let onRepositioned: @MainActor (NSPanel) -> Void
+
+    func makeNSView(context: Context) -> FileShelfWindowDragView {
+        let view = FileShelfWindowDragView()
+        view.onRepositioned = onRepositioned
+        return view
+    }
+
+    func updateNSView(_ view: FileShelfWindowDragView, context: Context) {
+        view.onRepositioned = onRepositioned
+    }
+}
+
+private final class FileShelfWindowDragView: NSView {
+    var onRepositioned: @MainActor (NSPanel) -> Void = { _ in }
+    private var dragStartMouse: NSPoint?
+    private var dragStartOrigin: NSPoint?
+    private var moved = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartOrigin = window.frame.origin
+        moved = false
+        NSCursor.closedHand.push()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - startMouse.x
+        let dy = current.y - startMouse.y
+        if abs(dx) >= 1 || abs(dy) >= 1 { moved = true }
+        window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if dragStartMouse != nil { NSCursor.pop() }
+        let didMove = moved
+        dragStartMouse = nil
+        dragStartOrigin = nil
+        moved = false
+        if didMove, let panel = window as? NSPanel {
+            onRepositioned(panel)
+        }
+    }
+}
+
 /// Hosts the translucent glass tray inside a transparent outer shadow margin.
 /// The shadow container uses an even-odd mask cutting out the tray's rounded rect so
 /// the floating drop shadow projects cleanly outside the glass without tinting or darkening
@@ -221,15 +293,21 @@ private final class FileShelfStageView: NSView {
     private let trayView: NSView
     private let shadowPad: CGFloat
     private let managesContentFrame: Bool
+    private let onWindowRepositioned: @MainActor (NSPanel) -> Void
     private let shadowContainer = CALayer()
     private let shadowMask = CAShapeLayer()
     private let ambientShadow = CALayer()
     private let contactShadow = CALayer()
+    private var dragStartMouse: NSPoint?
+    private var dragStartOrigin: NSPoint?
+    private var moved = false
 
-    init(frame: NSRect, trayView: NSView, shadowPad: CGFloat, managesContentFrame: Bool) {
+    init(frame: NSRect, trayView: NSView, shadowPad: CGFloat, managesContentFrame: Bool,
+         onWindowRepositioned: @escaping @MainActor (NSPanel) -> Void) {
         self.trayView = trayView
         self.shadowPad = shadowPad
         self.managesContentFrame = managesContentFrame
+        self.onWindowRepositioned = onWindowRepositioned
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -302,5 +380,33 @@ private final class FileShelfStageView: NSView {
         let local = convert(point, from: superview)
         guard trayRect.contains(local) else { return nil }
         return super.hitTest(point)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartOrigin = window.frame.origin
+        moved = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window, let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
+        let current = NSEvent.mouseLocation
+        let dx = current.x - startMouse.x
+        let dy = current.y - startMouse.y
+        if abs(dx) >= 1 || abs(dy) >= 1 { moved = true }
+        window.setFrameOrigin(NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let didMove = moved
+        dragStartMouse = nil
+        dragStartOrigin = nil
+        moved = false
+        if didMove, let panel = window as? NSPanel {
+            onWindowRepositioned(panel)
+        }
     }
 }
