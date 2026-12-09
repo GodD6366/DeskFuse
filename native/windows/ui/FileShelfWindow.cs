@@ -212,7 +212,7 @@ internal sealed class FileShelfWindow : Window
         DwmSetWindowAttribute(hwnd, dwmBorderColor, ref border, sizeof(uint));
         if (accessibility.HighContrast)
         {
-            shell.BorderBrush = new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Highlight));
+            shell.BorderBrush = new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Foreground));
             shell.Background = new SolidColorBrush(new global::Windows.UI.ViewManagement.UISettings().GetColorValue(global::Windows.UI.ViewManagement.UIColorType.Background));
             root.Background = new SolidColorBrush(Colors.Transparent);
             return;
