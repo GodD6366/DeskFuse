@@ -54,10 +54,10 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let inputTrackpad = Self(rawValue: 33_554_432)
     /// File bodies may use 256 KiB manifest chunks (manifest v2) on main data streams.
     public static let largeTransferChunks = Self(rawValue: 67_108_864)
-    public static let sharedShelf = Self(rawValue: 1 << 28)
     /// File bodies use the dedicated Bulk connection (ADR-002) instead of main `.data` streams,
     /// so bulk traffic never shares the main connection's congestion window or send queue.
     public static let transferLink = Self(rawValue: 134_217_728)
+    public static let sharedShelf = Self(rawValue: 1 << 29)
 }
 
 public struct ControlBinding: Equatable, Sendable {
