@@ -9,11 +9,6 @@ public struct IncomingTransfer: Sendable, Identifiable {
     public var active = false
     public var isOffered = false
     public var isClipboard = false
-    /// Offered by a cross-screen file drag: never auto-downloaded, pulled only when the drop is decided.
-    public fileprivate(set) var dragID: UUID?
-    public var isDrag: Bool { dragID != nil }
-    /// Where the finished files go instead of Downloads (drag staging/drop location).
-    fileprivate var destination: URL?
     public fileprivate(set) var clipboardHistoryProcessed = false
     fileprivate var awaitingAutomaticDownload = false
     public var failure: String?
@@ -74,19 +69,6 @@ public final class TransferConnection {
     public var onOutgoing: @MainActor ([TransferManifest]) -> Void = { _ in }
     public var onOutgoingStatus: @MainActor ([UUID: OutgoingTransferState]) -> Void = { _ in }
     public var onError: @MainActor (String) -> Void = { _ in }
-    // Cross-screen file drag (needs the `.fileDrag` capability; never reached on an unnegotiated peer).
-    public var onDragBegin: @MainActor (FileDragSummary) -> Void = { _ in }
-    /// Target: the snapshot offer for `dragID` arrived as transfer `transferID`.
-    public var onDragOffer: @MainActor (_ dragID: UUID, _ transferID: UUID) -> Void = { _, _ in }
-    public var onDragEnd: @MainActor (_ dragID: UUID, FileDragEndReason) -> Void = { _, _ in }
-    /// Source: the peer refused (or could not take) the snapshot offer for this drag.
-    public var onDragRejected: @MainActor (_ dragID: UUID) -> Void = { _ in }
-    /// Target: may the offer for this drag be accepted (a drag begin was admitted and is still live)?
-    public var dragAdmitted: @MainActor (_ dragID: UUID) -> Bool = { _ in false }
-    /// Source: may this drag's snapshot still be served (the drag session is alive)?
-    public var dragSourceAdmitted: @MainActor (_ dragID: UUID) -> Bool = { _ in false }
-    /// Source: the peer has an active reader on one of our drag snapshots (a large drop keeps pulling after the button went up).
-    public var isServingDrag: Bool { readers.values.contains { outgoingDrag[$0.transfer] != nil } }
     public var clipboardGeneration: @MainActor () -> Int? = { nil }
     public var onClipboardOffer: @MainActor (IncomingTransfer, Int) -> Void = { _, _ in }
     public var onVerifiedClipboardFiles: @MainActor (TransferManifest) async -> Void = { _ in }
@@ -104,10 +86,6 @@ public final class TransferConnection {
         case announce(UUID)
         case announceClipboard(TransferManifest, @MainActor () -> Bool)
         case clipboardAvailability(Bool)
-        case dragBegin(FileDragSummary)
-        case dragOffer(UUID, [URL])
-        case dragEnd(UUID, FileDragEndReason)
-        case dragRelease(UUID)
         case removeSource(UUID)
         case removeReceived(UUID)
         case start(UUID)
@@ -163,8 +141,6 @@ public final class TransferConnection {
         Task { await library.setClaims(ids, owner: owner, version: version) }
     }
     private var outgoingClipboard: [UUID] = []
-    /// Drag snapshots on the source: transfer ID → drag ID. Served from the clipboard store, never listed as ordinary sends.
-    private var outgoingDrag: [UUID: UUID] = [:]
     private var outgoingStatus: [UUID: OutgoingTransferState] = [:]
     private var readers: [UUID: Sending] = [:]
     /// Recent request IDs only. Eviction is safe: a replay still has to pass
@@ -246,19 +222,6 @@ public final class TransferConnection {
         try await submit(.announceClipboard(manifest, admitted))
     }
     public func setClipboardAvailability(_ allowed: Bool) async throws { try await submit(.clipboardAvailability(allowed)) }
-    // MARK: Cross-screen file drag
-    /// Source: tell the target a drag is arriving (names/sizes only, so its drag can start before the snapshot is ready).
-    public func beginDrag(_ summary: FileDragSummary) async throws { try await submit(.dragBegin(summary)) }
-    /// Source: snapshot the dragged files and offer them to the target. They are only pulled when the drop is decided.
-    public func offerDrag(dragID: UUID, urls: [URL]) async throws { try await submit(.dragOffer(dragID, urls)) }
-    public func endDrag(dragID: UUID, reason: FileDragEndReason) async throws { try await submit(.dragEnd(dragID, reason)) }
-    /// Source: drop the snapshot and any reader of a finished/aborted drag.
-    public func releaseDrag(dragID: UUID) async throws { try await submit(.dragRelease(dragID)) }
-    /// Target: send the finished files to `directory` instead of Downloads. Call before `download`.
-    public func setDragDestination(_ id: UUID, directory: URL) {
-        guard let index = items.firstIndex(where: { $0.id == id && $0.isDrag }) else { return }
-        items[index].destination = directory
-    }
     public func removeSource(_ id: UUID) async throws { try await submit(.removeSource(id)) }
     public func removeReceived(_ id: UUID) async throws { try await submit(.removeReceived(id)) }
     public func download(_ id: UUID) async throws { try await submit(.start(id)) }
@@ -505,8 +468,8 @@ public final class TransferConnection {
     private func perform(_ work: Work) async throws {
         switch work {
         case let .share(urls):
-            if ordinaryOutgoingCount >= 8 { _ = try await releaseDeliveredSources() }
-            guard ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
+            if outgoing.count - outgoingClipboard.count >= 8 { _ = try await releaseDeliveredSources() }
+            guard outgoing.count - outgoingClipboard.count < 8 else { throw TransferError.announcementLimit }
             let manifest: TransferManifest
             do { manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes) }
             catch TransferError.tooLarge {
@@ -541,30 +504,6 @@ public final class TransferConnection {
         case let .clipboardAvailability(allowed):
             if !allowed { try await cancelClipboardReception() }
             try await control(.clipboardAvailability(allowed))
-        case let .dragBegin(summary):
-            guard main.isActive else { throw TransferError.closed }
-            try await main.sendTransfer(.dragBegin(summary)) { !self.isStopped && self.dragSourceAdmitted(summary.dragID) }
-        case let .dragOffer(dragID, urls):
-            guard dragSourceAdmitted(dragID) else { return }
-            let manifest = try await library.clipboardSource.prepareClipboard(urls, chunkBytes: manifestChunkBytes)
-            guard !isStopped, dragSourceAdmitted(dragID) else { try? await library.clipboardSource.remove(manifest.transferID); return }
-            outgoing[manifest.transferID] = manifest; outgoingDrag[manifest.transferID] = dragID
-            do {
-                try await main.sendTransfer(.dragOffer(dragID: dragID, manifest: manifest)) { !self.isStopped && self.dragSourceAdmitted(dragID) }
-            } catch {
-                outgoing.removeValue(forKey: manifest.transferID); outgoingDrag.removeValue(forKey: manifest.transferID)
-                try? await library.clipboardSource.remove(manifest.transferID)
-                throw error
-            }
-        case let .dragEnd(dragID, reason):
-            guard main.isActive else { return }
-            try await main.sendTransfer(.dragEnd(dragID: dragID, reason: reason)) { !self.isStopped }
-        case let .dragRelease(dragID):
-            for (transfer, owner) in outgoingDrag where owner == dragID {
-                await releaseReaders(transfer)
-                outgoing.removeValue(forKey: transfer); outgoingDrag.removeValue(forKey: transfer)
-                try? await library.clipboardSource.remove(transfer)
-            }
         case let .removeSource(id):
             if let manifest = outgoing.removeValue(forKey: id) {
                 await releaseReaders(id); try await control(.withdraw(transferID: id, manifestHash: manifest.sha256))
@@ -635,10 +574,9 @@ public final class TransferConnection {
             if receiving?.timedOut(at: time) == true { try await cancelReceiving(reason: "下载超时，已保存进度，可继续") }
         }
     }
-    private var ordinaryOutgoingCount: Int { outgoing.count - outgoingClipboard.count - outgoingDrag.count }
     private func sendOffer(_ manifest: TransferManifest) async throws {
         let id = manifest.transferID
-        guard outgoing[id] != nil || ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
+        guard outgoing[id] != nil || outgoing.count - outgoingClipboard.count < 8 else { throw TransferError.announcementLimit }
         try live()
         outgoing[id] = manifest
         updateOutgoingStatus(.awaitingReceipt, for: id)
@@ -650,7 +588,7 @@ public final class TransferConnection {
         }
     }
     private func updateOutgoingStatus(_ status: OutgoingTransferState, for id: UUID) {
-        guard !outgoingClipboard.contains(id), outgoingDrag[id] == nil, outgoingStatus[id] != status else { return }
+        guard !outgoingClipboard.contains(id), outgoingStatus[id] != status else { return }
         outgoingStatus[id] = status; onOutgoingStatus(outgoingStatus)
     }
     private func controlReceived(_ message: TransferControlMessage, clipboardGeneration generation: Int?) async throws {
@@ -684,21 +622,6 @@ public final class TransferConnection {
                let item = items.first(where: { $0.id == id }) { onClipboardOffer(item, generation) }
         case let .clipboardAvailability(allowed):
             if !allowed { try await cancelClipboardReception() }
-        case let .dragBegin(summary):
-            onDragBegin(summary)
-        case let .dragOffer(dragID, manifest):
-            let id = manifest.transferID
-            guard items.first(where: { $0.id == id }) == nil else { throw TransferError.bindingMismatch }
-            let status: TransferWireStatus = receiveAllowed && dragAdmitted(dragID) ? .accepted : .denied
-            if status == .accepted {
-                var item = IncomingTransfer(manifest: manifest, isOffered: true)
-                item.dragID = dragID
-                items.append(item)
-            }
-            try await control(.receipt(transferID: id, manifestHash: manifest.sha256, status: status))
-            if status == .accepted { onDragOffer(dragID, id) }
-        case let .dragEnd(dragID, reason):
-            onDragEnd(dragID, reason)
         case let .receipt(id, hash, status):
             guard let manifest = outgoing[id] else { return }
             guard manifest.sha256 == hash else { throw TransferError.bindingMismatch }
@@ -707,12 +630,8 @@ public final class TransferConnection {
                 if outgoingClipboard.contains(id) {
                     await releaseReaders(id); outgoingClipboard.removeAll { $0 == id }; return
                 }
-                if let dragID = outgoingDrag[id] {
-                    await releaseReaders(id); outgoingDrag.removeValue(forKey: id); onDragRejected(dragID); return
-                }
                 await releaseReaders(id)
             }
-            if outgoingDrag[id] != nil { return }
             updateOutgoingStatus(.receipt(status), for: id)
         case let .withdraw(id, hash):
             guard let index = items.firstIndex(where: { $0.id == id }) else { return }
@@ -727,7 +646,7 @@ public final class TransferConnection {
     }
     /// 新发送放不下时释放：本连接对方已确认收完的快照（仍占配额与任务名额），以及不属于任何连接的快照（重启前的发送记录）。
     private func releaseDeliveredSources() async throws -> Bool {
-        let delivered = outgoing.keys.filter { outgoingStatus[$0] == .receipt(.complete) && !outgoingClipboard.contains($0) && outgoingDrag[$0] == nil }
+        let delivered = outgoing.keys.filter { outgoingStatus[$0] == .receipt(.complete) && !outgoingClipboard.contains($0) }
         let orphaned = try await library.unclaimedSources()
         for id in Set(delivered).union(orphaned) { try await perform(.removeSource(id)) }
         return !delivered.isEmpty || !orphaned.isEmpty
@@ -896,7 +815,7 @@ public final class TransferConnection {
             items[index].clipboardHistoryProcessed = true
         } else {
             do {
-                items[index].progress = try await library.receiver.saveToDownloads(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256, directory: items[index].destination ?? downloadsDirectory)
+                items[index].progress = try await library.receiver.saveToDownloads(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256, directory: downloadsDirectory)
             } catch {
                 items[index].failure = "未能保存到下载文件夹。请检查文件夹权限和可用空间后重试。"
                 try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .failed))
@@ -974,11 +893,10 @@ public final class TransferConnection {
             try await reply(.unavailable(requestID: request)); return
         }
         let fromClipboard = outgoingClipboard.contains(transferID)
-        let dragID = outgoingDrag[transferID]
-        guard (!fromClipboard || clipboardFilesAdmitted), dragID.map(dragSourceAdmitted) ?? true else {
+        guard !fromClipboard || clipboardFilesAdmitted else {
             try await reply(.unavailable(requestID: request)); await releaseReader(request); return
         }
-        let source = fromClipboard || dragID != nil ? library.clipboardSource : library.source
+        let source = fromClipboard ? library.clipboardSource : library.source
         let index = Int(fileIndex)
         do { _ = try manifest.chunkLength(fileIndex: index, chunkIndex: chunk) }
         catch { try await reply(.unavailable(requestID: request)); return }
@@ -1015,7 +933,7 @@ public final class TransferConnection {
             return
         }
         try live(); reader.lastActivity = now(); readers[request] = reader
-        guard (!fromClipboard || clipboardFilesAdmitted), dragID.map(dragSourceAdmitted) ?? true else {
+        guard !fromClipboard || clipboardFilesAdmitted else {
             try await reply(.unavailable(requestID: request)); await releaseReader(request); return
         }
         try await reply(.chunk(requestID: request, chunkIndex: chunk, bytes: bytes))
