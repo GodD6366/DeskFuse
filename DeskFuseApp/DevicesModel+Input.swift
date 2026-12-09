@@ -845,6 +845,7 @@ extension DevicesModel {
               receiveOwner == nil, session.mainActive, session.inputAvailable else { return }
         // A carried Finder drag: tell the peer first (so it is armed before the pressed button arrives) and start the snapshot.
         if let fileDrag {
+            DFLog.info("filedrag", "\(session.logTag) carrying \(fileDrag.summary.items.count) item(s) across")
             guard await fileDragSource.start(fileDrag, session: session) else { return }
             guard operation == inputGeneration, !stopping, controlSession == nil else { fileDragSource.aborted(); return }
         }
@@ -1206,7 +1207,16 @@ extension DevicesModel {
         let modifiers = MacInputCapture.hasBlockingHeldControls(
             modifierFlags: CGEventSource.flagsState(.hidSystemState), forwardsFn: session.inputAppleFnAvailable, buttonIsDown: { _ in false })
         let probe = FileDragPasteboard.probe(heldButtons: Self.heldMouseButtons(), modifierHeld: modifiers, baseline: fileDragBaseline)
-        return FileDragGate.decide(probe, peerSupportsFileDrag: session.fileDragAvailable && !fileDragSource.isActive)
+        let decision = FileDragGate.decide(probe, peerSupportsFileDrag: session.fileDragAvailable && !fileDragSource.isActive)
+        let now = NativePairingClock.milliseconds
+        if decision != .free, now >= fileDragDecisionLogAt {
+            fileDragDecisionLogAt = now + 500
+            DFLog.info("filedrag", "\(session.logTag) edge decision=\(decision) buttons=\(probe.heldButtons.sorted()) modifier=\(probe.modifierHeld) "
+                + "baseline=\(probe.baselineChangeCount.map(String.init) ?? "nil") count=\(probe.changeCount) fileURLs=\(probe.hasFileURLs) "
+                + "types=\(FileDragPasteboard.board.types?.map(\.rawValue).prefix(6).joined(separator: ",") ?? "nil") "
+                + "peerFileDrag=\(session.fileDragAvailable) sourceActive=\(fileDragSource.isActive)")
+        }
+        return decision
     }
 
     func startBoundaryMonitor() {
@@ -1219,6 +1229,11 @@ extension DevicesModel {
                 guard let self else { return }
                 guard self.screenCrossing, !Task.isCancelled else { return }
                 self.updateFileDragBaseline()
+                if !Self.heldMouseButtons().isEmpty, NativePairingClock.milliseconds >= self.fileDragSampleLogAt {
+                    self.fileDragSampleLogAt = NativePairingClock.milliseconds + 1_000
+                    DFLog.info("filedrag", "held sample at=\(Int(sample.location.x)),\(Int(sample.location.y)) inputAvailable=\(self.screenInputAvailable) "
+                        + "receiving=\(self.receiveOwner != nil) controlling=\(self.inputControlling) starting=\(self.startingInput) layout=\(self.routingLayout != nil)")
+                }
                 let permissions = MacInputEnvironment.cached()
                 guard permissions.accessibilityTrusted, permissions.listenAccess else {
                     self.setScreenCrossing(false)
@@ -1248,7 +1263,7 @@ extension DevicesModel {
                     let held = self.fileDragDecision(for: target)
                     guard held != .blocked else { continue }
                     let carry = held == .fileDrag ? FileDragSourceCoordinator.carryFromPasteboard() : nil
-                    if held == .fileDrag, carry == nil { continue }
+                    if held == .fileDrag, carry == nil { DFLog.info("filedrag", "carry unavailable (pasteboard unreadable or selection cannot travel)"); continue }
                     self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
                     await self.beginInputControl(session: target, entry: crossing.entry, crossing: crossing, fileDrag: carry)
                     if !self.inputControlling { self.activeLayoutDisplay = nil }
@@ -1265,7 +1280,7 @@ extension DevicesModel {
                 let held = self.fileDragDecision(for: session)
                 guard held != .blocked else { continue }
                 let carry = held == .fileDrag ? FileDragSourceCoordinator.carryFromPasteboard() : nil
-                if held == .fileDrag, carry == nil { continue }
+                if held == .fileDrag, carry == nil { DFLog.info("filedrag", "carry unavailable (pasteboard unreadable or selection cannot travel)"); continue }
                 self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
                 await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id, fileDrag: carry)
             }

@@ -2379,6 +2379,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard let target else { throw InputTargetError.unavailable }
             try target.receive($0)
         }
+        target.onLeftDragEntry = { [weak self, weak target] anchor, display in
+            guard let self, self.inputTarget === target else { return }
+            self.fileDragTarget?.enter(at: anchor, displayID: display)
+        }
         target.onChanged = { [weak self, weak target] in
             guard let self, let target, self.inputTarget === target else { return }
             self.inputReceiving = target.allowed
