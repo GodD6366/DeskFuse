@@ -208,14 +208,17 @@ struct TransferConnectionTests {
         let context = Data(repeating: 7, count: 32)
         try firstTrust.trust(.init(deviceID: remote.deviceID, pairingContextID: context, trustedAt: Date()))
         try secondTrust.trust(.init(deviceID: local.deviceID, pairingContextID: context, trustedAt: Date()))
-        let options = ControlSessionOptions(capabilities: [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles], receiveMaximum: 2 * 1024 * 1024)
+        let common: ControlCapabilities = [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles, .input, .transferLink]
+        let options = ControlSessionOptions(capabilities: common.union(.sharedShelf), receiveMaximum: 2 * 1024 * 1024)
+        let legacy = ControlSessionOptions(capabilities: common.union(.init(rawValue: 1 << 28)), receiveMaximum: 2 * 1024 * 1024)
         let transport: NativeTransport = mode == .automatic ? .quic : .tcp
         let client = try await NativeMainNode.open(identity: local, peer: remote.deviceID, directory: first, options: options, transport: transport, tcpFallback: mode == .automatic)
-        let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: options, transport: transport, tcpFallback: mode == .automatic)
+        let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: legacy, transport: transport, tcpFallback: mode == .automatic)
         defer { client.close(); server.close() }
         let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
         try client.connect(host: .ipv4(.loopback), port: port)
         try await wait { client.isActive && server.isActive }
+        #expect(!client.sharedShelfAvailable && !server.sharedShelfAvailable)
         #expect(client.snapshot.transport == transport && server.snapshot.transport == transport)
         let sendingBulk = ClipboardBulkTransport(main: client, bindHost: .ipv4(.loopback)), receivingBulk = ClipboardBulkTransport(main: server, bindHost: .ipv4(.loopback))
         defer { sendingBulk.stop(); receivingBulk.stop() }

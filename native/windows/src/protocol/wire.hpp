@@ -29,8 +29,8 @@ constexpr std::uint32_t capClipboardCollections = 1u << 24;
 constexpr std::uint32_t capInputTrackpad = 1u << 25;
 // 文件清单 v2（1 MiB 分块）；与 transferLink 一起协商后文件 Pull/Chunk 走独立 Bulk 连接（TLS over TCP）。
 constexpr std::uint32_t capLargeTransferChunks = 1u << 26;
-constexpr std::uint32_t capSharedShelf = 1u << 28;
 constexpr std::uint32_t capTransferLink = 1u << 27;
+constexpr std::uint32_t capSharedShelf = 1u << 29;
 
 constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
 constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;

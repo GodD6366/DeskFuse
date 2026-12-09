@@ -3027,7 +3027,7 @@ static void testSharedShelf() {
     sender.configure(binding, false); pump();
     CHECK(!sender.path(otherId) && receiver.path(otherId) == other && !std::filesystem::exists(*savedOther));
     sender.configure({}, false); receiver.configure({}, false);
-    CHECK(capSharedShelf == (1u << 28));
+    CHECK(capSharedShelf == (1u << 29));
 }
 
 static void testFileTransferOverTransferLink() {
