@@ -27,6 +27,9 @@ constexpr std::uint32_t capRemoteView = 1u << 22;
 constexpr std::uint32_t capNetworkMembership = 1u << 23;
 constexpr std::uint32_t capClipboardCollections = 1u << 24;
 constexpr std::uint32_t capInputTrackpad = 1u << 25;
+// 文件清单 v2（1 MiB 分块）；与 transferLink 一起协商后文件 Pull/Chunk 走独立 Bulk 连接（TLS over TCP）。
+constexpr std::uint32_t capLargeTransferChunks = 1u << 26;
+constexpr std::uint32_t capTransferLink = 1u << 27;
 
 constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
 constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;
@@ -42,6 +45,10 @@ constexpr std::uint32_t clipboardMaximumBody = 64 * 1024;
 constexpr std::uint32_t clipboardChunkMaximum = 16 * 1024;
 constexpr std::uint32_t clipboardMainBlobMaximum = 1024 * 1024;
 constexpr std::uint32_t transferMaximumBody = 1024 * 1024 + 64;
+constexpr std::uint32_t transferChunkSmall = 16 * 1024;
+constexpr std::uint32_t transferChunkLarge = 1024 * 1024;
+// 一条 Bulk 文件消息：8 字节魔数 + 1 标签 + 16 请求 + 8 序号 = 33 字节头 + 最大分块。
+constexpr std::uint32_t bulkTransferMessageMaximum = 33 + transferChunkLarge;
 constexpr std::uint64_t inputMaximumTTL = 2000;
 
 struct Binding {
@@ -75,6 +82,7 @@ Bytes encodeControlPing(const Binding& binding, std::uint64_t nonce);
 Bytes encodeControlPong(const Binding& binding, std::uint64_t nonce);
 Bytes encodeControlClipboard(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlInputLease(const Binding& binding, std::span<const std::uint8_t> message);
+Bytes encodeControlBulk(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlTransfer(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlNetworkMembership(const Binding& binding, std::span<const std::uint8_t> message);
 Bytes encodeControlClipboardCollections(const Binding& binding, std::span<const std::uint8_t> message);

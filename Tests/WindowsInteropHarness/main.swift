@@ -30,6 +30,11 @@ private final class Harness {
     let autoInput: Bool
     let targetOnly: Bool
     let syncCollections: Bool
+    /// 开启后协商文件传输（含独立传输链路），自动接收对端发来的文件并落到 `<dir>/downloads`。
+    let transferDirectory: URL?
+    var transferConnection: TransferConnection?
+    var transferBulk: ClipboardBulkTransport?
+    var lastTransferLog = ""
     var pairing: NativePairingNode?
     var main: NativeMainNode?
     var historySession: HistorySession?
@@ -51,7 +56,8 @@ private final class Harness {
     var targetLease: InputLease?
     var targetDisplayID = "mac-harness-display"
 
-    init(identity: NativeIdentity, directory: URL, localName: String, initialText: String?, autoInput: Bool, targetOnly: Bool, syncCollections: Bool = false) {
+    init(identity: NativeIdentity, directory: URL, localName: String, initialText: String?, autoInput: Bool, targetOnly: Bool, syncCollections: Bool = false, transferDirectory: URL? = nil) {
+        self.transferDirectory = transferDirectory
         self.identity = identity
         peerDirectory = directory
         self.localName = localName
@@ -134,6 +140,7 @@ private final class Harness {
         do {
             var caps: ControlCapabilities = [.heartbeat, .clipboard, .input, .inputTrackpad]
             if syncCollections { caps.insert(.clipboardCollections) }
+            if transferDirectory != nil { caps.formUnion([.transfer, .bulk]) }
             let options = ControlSessionOptions(
                 capabilities: caps,
                 required: [.heartbeat],
@@ -147,6 +154,9 @@ private final class Harness {
             node.onSnapshot = { [weak self, weak node] snapshot in
                 guard let self, let node, self.main === node else { return }
                 hlog("MAIN phase=\(snapshot.phase.rawValue) transport=\(snapshot.transport.rawValue) port=\(snapshot.listeningPort.map(String.init) ?? "-")")
+                if snapshot.phase == .active, self.transferDirectory != nil, self.transferConnection == nil {
+                    Task { await self.setupTransfer(node: node) }
+                }
                 if snapshot.phase == .active, !self.initialOfferSent {
                     self.initialOfferSent = true
                     if self.syncCollections, let session = self.historySession, node.clipboardCollectionsAvailable {
@@ -196,6 +206,33 @@ private final class Harness {
         }
     }
 
+    func setupTransfer(node: NativeMainNode) async {
+        guard transferConnection == nil, let directory = transferDirectory else { return }
+        do {
+            let library = try await TransferLibrary.open(directory: directory.appendingPathComponent("Transfers"))
+            guard transferConnection == nil else { return }
+            try FileManager.default.createDirectory(at: directory.appendingPathComponent("downloads"), withIntermediateDirectories: true)
+            let bulk = ClipboardBulkTransport(main: node)
+            let connection = TransferConnection(main: node, bulk: bulk, library: library, downloadsDirectory: directory.appendingPathComponent("downloads"))
+            try connection.setReceiveAllowed(true)
+            connection.onUpdate = { [weak self] items in
+                guard let self else { return }
+                for item in items {
+                    let line = "item chunk=\(item.manifest.chunkBytes) bytes=\(item.manifest.totalBytes) offered=\(item.isOffered) active=\(item.active) phase=\(item.progress?.phase.rawValue ?? "-") failure=\(item.failure ?? "-")"
+                    if line != self.lastTransferLog { self.lastTransferLog = line; hlog("TRANSFER \(line)") }
+                }
+            }
+            connection.onOutgoingStatus = { statuses in hlog("TRANSFER outgoing \(statuses.values.map { "\($0)" }.joined(separator: ","))") }
+            connection.onError = { hlog("TRANSFER error \($0)") }
+            bulk.onClosed = { [weak connection] in hlog("TRANSFER bulk closed"); try? connection?.bulkClosed() }
+            transferBulk = bulk
+            transferConnection = connection
+            hlog("TRANSFER ready link=\(node.transferLinkAvailable) largeChunks=\(node.largeTransferChunksAvailable) dataStreams=\(node.dataStreamsAvailable)")
+        } catch {
+            hlog("TRANSFER setup failed \(error)")
+        }
+    }
+
     func startStdin() {
         Task.detached { [weak self] in
             while let line = readLine() {
@@ -221,6 +258,13 @@ private final class Harness {
             sendSemantic(usage: UInt16(parts.count > 1 ? parts[1] : "4") ?? 4, down: false)
         case "leave":
             sendLeave()
+        case "sendfile":
+            guard let connection = transferConnection, parts.count > 1 else { hlog("TRANSFER sendfile not ready"); return }
+            let url = URL(fileURLWithPath: parts[1])
+            Task {
+                do { try await connection.share([url]); hlog("TRANSFER shared \(url.lastPathComponent)") }
+                catch { hlog("TRANSFER share failed \(error)") }
+            }
         case "quit":
             hlog("QUIT")
             exit(0)
@@ -546,10 +590,13 @@ struct HarnessMain {
         let autoInput = arguments.contains("--auto-input")
         let targetOnly = arguments.contains("--target-only")
         let syncCollections = arguments.contains("--sync-collections")
+        let transferDirectory = arguments.firstIndex(of: "--transfer").flatMap { index in
+            arguments.indices.contains(index + 1) ? URL(fileURLWithPath: arguments[index + 1], isDirectory: true) : nil
+        }
         do {
             let identity = try NativeIdentity.loadOrCreate(fileURL: directory.appendingPathComponent("identity.key"))
             hlog("IDENTITY device=\(DeviceID.description(identity.deviceID))")
-            let harness = Harness(identity: identity, directory: directory, localName: name, initialText: initialText, autoInput: autoInput, targetOnly: targetOnly, syncCollections: syncCollections)
+            let harness = Harness(identity: identity, directory: directory, localName: name, initialText: initialText, autoInput: autoInput, targetOnly: targetOnly, syncCollections: syncCollections, transferDirectory: transferDirectory)
             try await harness.start()
             while true { try await Task.sleep(for: .seconds(3600)) }
         } catch {

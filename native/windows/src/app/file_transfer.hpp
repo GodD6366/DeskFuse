@@ -17,6 +17,13 @@ struct FileTransferCallbacks {
     std::function<void(std::uint32_t)> resetData;
     std::function<bool(std::uint32_t, std::size_t)> canWrite;
     std::function<bool(const Bytes&)> sendBulkSignal;
+    // 协商 transferLink 后文件 Pull/Chunk/Done 走独立 Bulk 连接（TLS over TCP），不再占用主连接数据流。
+    std::function<bool()> linkNegotiated;    // 双方已协商 transferLink
+    std::function<bool()> largeChunks;       // 双方已协商 largeTransferChunks（清单 v2，1 MiB 分块）
+    std::function<bool()> bulkReady;         // Bulk 连接已建立并通过握手
+    std::function<void()> ensureBulk;        // 请求建立 Bulk 连接（本机监听并通知对端，或拨向对端）
+    std::function<bool(const Bytes&)> sendBulk;       // 入队一条 Bulk 文件消息；队列满返回 false
+    std::function<bool(std::size_t)> reserveBulk;     // 为一条分块消息预留队列空间与限速额度（成功即扣费）
 };
 
 enum class FileTransferPhase {
@@ -46,6 +53,10 @@ class FileTransfer {
     bool decline();
     void onControl(Bytes payload);
     void onBulk(const Bytes& payload);
+    // Bulk 连接已断开：接收端按已落盘进度自动续传，发送端等待对端重新拉取。
+    void onBulkClosed();
+    // Bulk 发送队列腾出空间：继续泵出等待中的分块。
+    void onBulkWritable();
     void onData(std::uint32_t stream, Bytes bytes);
     void onWritable(std::uint32_t stream);
     void onClosed(std::uint32_t stream);

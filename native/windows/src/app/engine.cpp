@@ -29,13 +29,18 @@ constexpr std::size_t maximumControlBuffer = 4 * 1024 * 1024 + 4;
 constexpr std::size_t maximumInputBuffer = 4096 + 4;
 constexpr std::size_t maximumPairingBuffer = 512 + 4;
 constexpr std::size_t remoteQueueLimit = 8 * 1024 * 1024;
-constexpr std::size_t bulkBodyLimit = 32 * 1024 + 49;
+// 与 macOS BulkMessage.maximumBodyBytes 一致：协商 transferLink 后单条 Bulk 消息最大为一个 1 MiB 分块消息（含 33 字节头）。
+constexpr std::size_t bulkBodyLimit = bulkTransferMessageMaximum + 49;
+constexpr std::size_t bulkLegacyPayloadLimit = 32 * 1024;
+constexpr std::size_t bulkQueueLimit = 4 * 1024 * 1024;
 constexpr std::uint32_t transferCapabilities = capTransfer | capBulk | capDataStreams;
+constexpr std::uint32_t transferLinkCapabilities = capLargeTransferChunks | capTransferLink;
 constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInput |
                                             transferCapabilities | capRemoteView |
                                             capScreenLayoutSync | capWallpaperPull |
                                             capInputEnvironment | capNetworkMembership |
-                                            capClipboardCollections | capInputTrackpad;
+                                            capClipboardCollections | capInputTrackpad |
+                                            transferLinkCapabilities;
 
 std::string sanitizeWallpaperId(const std::string& id) {
     std::string out;
@@ -276,6 +281,9 @@ struct Engine::BulkLink {
     bool confirmed = false;
     bool readySent = false;
     bool active = false;
+    // 本机监听、对端拨入（本机先通知对端 offer）；hello 通过后才在主连接确认 ticket。
+    bool accepting = false;
+    bool helloSeen = false;
     std::unique_ptr<TlsLink> tls;
     Bytes incoming;
     std::deque<Bytes> outgoing;
@@ -314,6 +322,12 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
               return supportsTransfer() && mainLink_->mux.canEnqueue(stream, size);
           },
           .sendBulkSignal = [this](const Bytes& payload) { return sendBulkSignal(payload); },
+          .linkNegotiated = [this] { return transferLinkNegotiated(); },
+          .largeChunks = [this] { return largeTransferChunksNegotiated(); },
+          .bulkReady = [this] { return bulkReady(); },
+          .ensureBulk = [this] { ensureBulk(); },
+          .sendBulk = [this](const Bytes& payload) { return sendBulkBody(payload); },
+          .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
       }) {
     snapshot_.status = "未连接";
     snapshot_.phase = EnginePhase::idle;
@@ -660,6 +674,7 @@ void Engine::run() {
     pairingListener_.close();
     pinnedListener_.close();
     mainListener_.close();
+    bulkListener_.close();
     for (auto& [_, s] : meshSessions_) {
         s.listener.close();
         closeMeshLink(s, "shutdown");
@@ -2229,7 +2244,7 @@ void Engine::stopRemoteView(bool flush) {
 void Engine::closeMainFeatures() {
     stopRemoteView();
     closingRemoteStream_ = 0;
-    bulk_.reset();
+    resetBulk(false);
     transfer_.disconnect();
     primaryCollectionSync_.reset();
     stopControlMac(false);
@@ -2238,17 +2253,74 @@ void Engine::closeMainFeatures() {
     rebuildScreenLayout();
 }
 
+bool Engine::transferLinkNegotiated() const {
+    return supportsTransfer() && (mainCapabilities_ & capTransferLink) != 0;
+}
+
+bool Engine::largeTransferChunksNegotiated() const {
+    return transferLinkNegotiated() && (mainCapabilities_ & capLargeTransferChunks) != 0;
+}
+
+bool Engine::bulkReady() const {
+    return bulk_ && bulk_->active && bulk_->tls && supportsTransfer();
+}
+
+void Engine::resetBulk(bool notifyTransfer) {
+    const bool had = bulk_ != nullptr;
+    bulk_.reset();
+    bulkListener_.close();
+    if (had && notifyTransfer) transfer_.onBulkClosed();
+}
+
+// 本机监听并向对端发出 offer，对端拨入后完成 hello/confirmed/ready 握手（与 macOS ClipboardBulkTransport.ensureActive 对称）。
+void Engine::ensureBulk() {
+    if (!transferLinkNegotiated() || bulk_ || bulkDial_.valid()) return;
+    const auto now = nowMs();
+    if (bulkEnsureAt_ != 0 && now - bulkEnsureAt_ < 1000) return;
+    bulkEnsureAt_ = now;
+    std::string error;
+    if (!bulkListener_.isOpen() && !bulkListener_.listen(0, &error)) {
+        appendLog("无法开启传输连接监听: " + error);
+        return;
+    }
+    bulk_ = std::make_unique<BulkLink>();
+    bulk_->ticket = randomUuid();
+    bulk_->accepting = true;
+    bulk_->lastActivity = now;
+    Bytes offer{1};
+    append(offer, bulk_->ticket);
+    const auto port = bulkListener_.port();
+    offer.push_back(static_cast<std::uint8_t>(port & 0xff));
+    offer.push_back(static_cast<std::uint8_t>(port >> 8));
+    try {
+        sendControl(encodeControlBulk(mainBinding_, offer));
+    } catch (const std::exception& e) {
+        appendLog(e.what());
+        resetBulk(false);
+    }
+}
+
 void Engine::handleBulkControl(Link& link, const Bytes& bytes) {
     const auto kind = bytes.front();
     Uuid ticket{};
     std::copy_n(bytes.begin() + 1, ticket.size(), ticket.begin());
-    if (kind == 2 && bytes.size() == 17 && bulk_ && bulk_->ticket == ticket) {
-        bulk_->confirmed = true;
+    if (kind == 2 && bytes.size() == 17) {
+        if (bulk_ && !bulk_->accepting && bulk_->ticket == ticket) bulk_->confirmed = true;
         return;
     }
     if (kind != 1 || bytes.size() != 19 || bulkDial_.valid()) return;
     const auto port = static_cast<std::uint16_t>(bytes[17] | (bytes[18] << 8));
     if (!port) return;
+    if (bulk_) {
+        if (bulk_->accepting && !bulk_->tls) {
+            // 双方同时发 offer：两端都保留 DeviceID 较小一方的监听，只会剩一条连接。
+            if (identity_->deviceId < config_.peer) return;
+            resetBulk(false);
+        } else {
+            // 对端已关掉旧连接并开了新监听：干净替换旧连接。
+            resetBulk(true);
+        }
+    }
     bulk_ = std::make_unique<BulkLink>();
     bulk_->ticket = ticket;
     bulk_->lastActivity = nowMs();
@@ -2266,8 +2338,8 @@ void Engine::handleBulkControl(Link& link, const Bytes& bytes) {
 }
 
 void Engine::queueBulk(Bytes body) {
-    constexpr auto queueLimit = 128 * 1024;
-    if (!bulk_ || body.size() + 4 > queueLimit - bulk_->queuedBytes) throw WireError("bulk queue full");
+    if (!bulk_ || bulk_->queuedBytes > bulkQueueLimit || body.size() + 4 > bulkQueueLimit - bulk_->queuedBytes)
+        throw WireError("bulk queue full");
     Bytes framed;
     storeLE32(framed, static_cast<std::uint32_t>(body.size()));
     append(framed, body);
@@ -2276,15 +2348,40 @@ void Engine::queueBulk(Bytes body) {
 }
 
 bool Engine::sendBulkSignal(const Bytes& payload) {
-    if (!bulk_ || !bulk_->active || payload.empty() || payload.size() > 32 * 1024) return false;
+    if (!bulk_ || !bulk_->active || payload.empty() || payload.size() > bulkLegacyPayloadLimit) return false;
     Bytes body{3};
     append(body, payload);
     queueBulk(std::move(body));
     return true;
 }
 
+// 文件消息（Pull/Chunk/Done/Cancel/Unavailable）入队；协商 transferLink 后单条上限为一个 1 MiB 分块消息。
+bool Engine::sendBulkBody(const Bytes& payload) {
+    if (!bulkReady() || payload.empty() || payload.size() > bulkTransferMessageMaximum) return false;
+    if (bulk_->queuedBytes + payload.size() + 5 > bulkQueueLimit) return false;
+    Bytes body{3};
+    append(body, payload);
+    queueBulk(std::move(body));
+    return true;
+}
+
+void Engine::noteRealtime() { lastRealtimeMs_ = nowMs(); }
+
+// 预留一条分块消息的队列空间与限速额度（成功即扣费）。键鼠活跃时按主连接 ping RTT 自适应限速，空闲不限速。
+bool Engine::reserveBulk(std::size_t payloadBytes) {
+    if (!bulkReady() || bulk_->queuedBytes + payloadBytes + 5 > bulkQueueLimit) return false;
+    const auto now = nowMs();
+    const bool realtime = lastRealtimeMs_ != 0 && now - lastRealtimeMs_ < 500;
+    if (realtime) fastProbeUntil_ = now + 1000;
+    std::optional<std::uint64_t> rtt;
+    if (pingRttMs_ >= 0) rtt = static_cast<std::uint64_t>(pingRttMs_);
+    bulkRate_.observe(rtt, pingSamples_, realtime);
+    return bulkBudget_.admit(payloadBytes + 5, now, bulkRate_.rate(rtt, realtime)) == 0;
+}
+
 bool Engine::pollBulk(std::uint64_t now) {
     bool progress = false;
+    bool becameActive = false;
     try {
         if (bulkDial_.valid() && bulkDial_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             auto tls = bulkDial_.get();
@@ -2297,15 +2394,25 @@ bool Engine::pollBulk(std::uint64_t now) {
         }
         if (!bulk_) return progress;
         if (now - bulk_->lastActivity > (bulk_->active ? 30000u : 8000u)) {
-            bulk_.reset();
+            resetBulk(true);
             return progress;
+        }
+        if (bulk_->accepting && !bulk_->tls) {
+            std::string error;
+            auto tls = bulkListener_.pollAccept(*identity_, std::string(mainAlpn), config_.peer, &error);
+            if (!tls) return progress;
+            bulkListener_.close();
+            bulk_->tls = std::move(tls);
+            bulk_->lastActivity = now;
+            progress = true;
         }
         if (!bulk_->tls) return progress;
         auto& bulk = *bulk_;
-        if (bulk.confirmed && !bulk.readySent) {
+        if (bulk.confirmed && !bulk.readySent && !bulk.accepting) {
             queueBulk(bulkHandshake(2, mainBinding_, bulk.ticket));
             bulk.readySent = true;
         }
+        bool wrote = false;
         while (!bulk.outgoing.empty()) {
             const auto& frame = bulk.outgoing.front();
             std::size_t sent = 0;
@@ -2314,7 +2421,8 @@ bool Engine::pollBulk(std::uint64_t now) {
             if (status == IoStatus::closed || status == IoStatus::failed) throw WireError("bulk write failed");
             if (status == IoStatus::ok && sent > 0) {
                 bulk.written += sent;
-                progress = true;
+                bulk.lastActivity = now;
+                progress = wrote = true;
             } else {
                 break;
             }
@@ -2324,38 +2432,65 @@ bool Engine::pollBulk(std::uint64_t now) {
                 bulk.outgoing.pop_front();
             }
         }
-        if (!bulk.tls->hasBufferedInput() && !bulk.tls->wait(false, 0)) return progress;
-        std::uint8_t buffer[16 * 1024];
-        std::size_t read = 0;
-        const auto status = bulk.tls->readSome(buffer, sizeof(buffer), &read);
-        if (status == IoStatus::closed) { bulk_.reset(); return progress; }
-        if (status == IoStatus::failed) throw WireError("bulk read failed");
-        if (status != IoStatus::ok) return progress;
-        progress = true;
-        bulk.incoming.insert(bulk.incoming.end(), buffer, buffer + read);
-        std::size_t offset = 0;
-        while (bulk.incoming.size() - offset >= 4) {
-            const auto length = loadLE32(bulk.incoming.data() + offset);
-            if (length == 0 || length > bulkBodyLimit) throw WireError("invalid bulk frame length");
-            if (bulk.incoming.size() - offset < 4 + length) break;
-            const auto start = bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset + 4);
-            if (!bulk.active && bulk.readySent && *start == 2) {
-                const auto ready = bulkHandshake(2, mainBinding_, bulk.ticket);
-                if (length != ready.size() || !std::equal(ready.begin(), ready.end(), start))
-                    throw WireError("bulk binding mismatch");
-                bulk.active = true;
-            } else if (bulk.active && *start == 3 && length >= 2 && length <= 1 + 32 * 1024) {
-                if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0)
-                    transfer_.onBulk(Bytes(start + 1, start + length));
-            } else {
-                throw WireError("unexpected bulk message");
+        // 每次循环一轮最多读 64 × 256 KiB：1 MiB 分块消息不再被 16 KiB 一读的节奏限制吞吐。
+        static thread_local std::vector<std::uint8_t> buffer(256 * 1024);
+        for (int round = 0; round < 64; ++round) {
+            if (!bulk.tls->hasBufferedInput() && !bulk.tls->wait(false, 0)) break;
+            std::size_t read = 0;
+            const auto status = bulk.tls->readSome(buffer.data(), buffer.size(), &read);
+            if (status == IoStatus::closed) { resetBulk(true); return progress; }
+            if (status == IoStatus::failed) throw WireError("bulk read failed");
+            if (status != IoStatus::ok) break;
+            progress = true;
+            bulk.incoming.insert(bulk.incoming.end(), buffer.data(), buffer.data() + read);
+            std::size_t offset = 0;
+            while (bulk.incoming.size() - offset >= 4) {
+                const auto length = loadLE32(bulk.incoming.data() + offset);
+                if (length == 0 || length > bulkBodyLimit) throw WireError("invalid bulk frame length");
+                if (bulk.incoming.size() - offset < 4 + length) break;
+                const auto start = bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset + 4);
+                const auto payloadLimit = 1 + (transferLinkNegotiated() ? bulkTransferMessageMaximum : bulkLegacyPayloadLimit);
+                if (bulk.accepting && !bulk.helloSeen && !bulk.active && *start == 1) {
+                    const auto hello = bulkHandshake(1, mainBinding_, bulk.ticket);
+                    if (length != hello.size() || !std::equal(hello.begin(), hello.end(), start))
+                        throw WireError("bulk binding mismatch");
+                    bulk.helloSeen = true;
+                    Bytes confirmed{2};
+                    append(confirmed, bulk.ticket);
+                    sendControl(encodeControlBulk(mainBinding_, confirmed));
+                    bulk.confirmed = true;
+                } else if (bulk.accepting && bulk.helloSeen && bulk.confirmed && !bulk.readySent && *start == 2) {
+                    const auto ready = bulkHandshake(2, mainBinding_, bulk.ticket);
+                    if (length != ready.size() || !std::equal(ready.begin(), ready.end(), start))
+                        throw WireError("bulk binding mismatch");
+                    queueBulk(ready);
+                    bulk.readySent = true;
+                    bulk.active = true;
+                    becameActive = true;
+                } else if (!bulk.accepting && !bulk.active && bulk.readySent && *start == 2) {
+                    const auto ready = bulkHandshake(2, mainBinding_, bulk.ticket);
+                    if (length != ready.size() || !std::equal(ready.begin(), ready.end(), start))
+                        throw WireError("bulk binding mismatch");
+                    bulk.active = true;
+                    becameActive = true;
+                } else if (bulk.active && *start == 3 && length >= 2 && length <= payloadLimit) {
+                    if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0)
+                        transfer_.onBulk(Bytes(start + 1, start + length));
+                } else {
+                    throw WireError("unexpected bulk message");
+                }
+                bulk.lastActivity = now;
+                offset += 4 + length;
             }
-            bulk.lastActivity = now;
-            offset += 4 + length;
+            bulk.incoming.erase(bulk.incoming.begin(), bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset));
         }
-        bulk.incoming.erase(bulk.incoming.begin(), bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset));
+        if (becameActive) appendLog(std::string("传输连接已建立（") + (bulk.accepting ? "本机监听" : "本机拨出") + "，TLS over TCP）");
+        if (becameActive || wrote) {
+            // 握手完成立即拉取，发送队列腾出空间继续泵出分块，不必等 20 ms 的 tick。
+            transfer_.onBulkWritable();
+        }
     } catch (const std::exception& error) {
-        bulk_.reset();
+        resetBulk(true);
         appendLog(error.what());
     }
     return progress;
@@ -2784,6 +2919,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         case 4:
             if (pendingHeartbeat_ != 0 && envelope.nonce == pendingHeartbeat_) {
                 pingRttMs_ = static_cast<std::int64_t>(nowMs() - pendingHeartbeatAt_);
+                ++pingSamples_;
                 pendingHeartbeat_ = 0;
             }
             break;
@@ -3146,6 +3282,7 @@ void Engine::handleLease(const InputLeaseMessage& message) {
 
 void Engine::handleInputBody(Link& link, Channel channel, const Bytes& body) {
     if (!mainActive_ || !lease_) return;
+    noteRealtime();
     auto packet = decodeInputPacket(body, channel == Channel::motion, mainBinding_, lease_->leaseId);
     if (!packet) return;  // late packet for a retired lease
     if (nowMs() >= lease_->expiresAt) {
@@ -3882,7 +4019,8 @@ void Engine::tick(std::uint64_t now) {
             if (pendingHeartbeat_ != 0 && now - pendingHeartbeatAt_ > 3000) {
                 closeLink(mainLink_, "心跳超时");
                 setPhase(EnginePhase::error, "与 Mac 的心跳中断");
-            } else if (pendingHeartbeat_ == 0 && now - lastHeartbeat_ >= 1000) {
+            } else if (pendingHeartbeat_ == 0 &&
+                       now - lastHeartbeat_ >= (now < fastProbeUntil_ ? BulkRateController::probeMs : 1000)) {
                 lastHeartbeat_ = now;
                 pendingHeartbeat_ = ++heartbeatNonce_;
                 pendingHeartbeatAt_ = now;
@@ -4087,6 +4225,7 @@ void Engine::sendControllerMotion() {
                          controllerScrollX_ != controllerLastSentScrollX_ ||
                          controllerScrollY_ != controllerLastSentScrollY_;
     if (!changed) return;
+    noteRealtime();
     controllerMotionSeq_ += 1;
     InputPacket packet;
     packet.binding = mainBinding_;
@@ -4108,6 +4247,7 @@ void Engine::sendControllerMotion() {
 
 void Engine::sendControllerTransition(std::optional<SemanticInput> semantic, bool leave) {
     if (!controllerCapturing_ || !mainLink_) return;
+    noteRealtime();
     const bool changed = controllerDx_ != controllerLastSentDx_ ||
                          controllerDy_ != controllerLastSentDy_ ||
                          controllerScrollX_ != controllerLastSentScrollX_ ||

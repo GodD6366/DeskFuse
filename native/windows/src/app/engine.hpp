@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "app/bulk_rate.hpp"
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
 #include "app/file_transfer.hpp"
@@ -393,6 +394,15 @@ class Engine {
     bool pollBulk(std::uint64_t now);
     void queueBulk(Bytes body);
     bool sendBulkSignal(const Bytes& payload);
+    // transferLink：文件 Pull/Chunk/Done 走独立 Bulk 连接。
+    bool transferLinkNegotiated() const;
+    bool largeTransferChunksNegotiated() const;
+    bool bulkReady() const;
+    void ensureBulk();
+    void resetBulk(bool notifyTransfer);
+    bool sendBulkBody(const Bytes& payload);
+    bool reserveBulk(std::size_t payloadBytes);
+    void noteRealtime();
     void tick(std::uint64_t now);
     void announceTargets(bool force = false);
     void handleLease(const InputLeaseMessage& message);
@@ -522,6 +532,13 @@ class Engine {
     std::int64_t pingRttMs_ = -1;
     std::unique_ptr<BulkLink> bulk_;
     std::future<std::unique_ptr<TlsLink>> bulkDial_;
+    TlsListener bulkListener_;
+    std::uint64_t bulkEnsureAt_ = 0;
+    BulkRateController bulkRate_;
+    BulkSendBudget bulkBudget_;
+    std::uint64_t lastRealtimeMs_ = 0;
+    std::uint64_t fastProbeUntil_ = 0;
+    std::uint64_t pingSamples_ = 0;
 
     std::unique_ptr<Link> initialLink_;
     std::unique_ptr<Link> pinnedLink_;
