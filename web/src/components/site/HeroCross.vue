@@ -20,18 +20,24 @@ const reduced = useReducedMotion()
 const stage = ref<HTMLElement | null>(null)
 const inView = useInView(stage)
 
-const VB = { w: 1680, h: 1052 }
+const VB = { w: 1680, h: 990 }
 const SCREEN: Record<Side, Box> = {
-  local: { x: 24, y: 24, w: 800, h: 492 },
-  remote: { x: 866, y: 88, w: 790, h: 486 },
-  win: { x: 186, y: 564, w: 638, h: 392 },
+  local: { x: 24, y: 24, w: 806, h: 500 },
+  remote: { x: 854, y: 86, w: 802, h: 496 },
+  win: { x: 186, y: 548, w: 644, h: 400 },
 }
 
-const DEVICES: { side: Side; name: string; task: string; link: string }[] = [
-  { side: 'local', name: 'Mac mini', task: '写代码', link: '本机' },
-  { side: 'remote', name: 'MacBook Pro', task: '看视频', link: '0.8 ms · 雷电' },
-  { side: 'win', name: 'Windows', task: '打牌', link: '1.4 ms · 局域网' },
+const DEVICES: { side: Side; name: string; task: string; link: string; size: string; icon: 'monitor' | 'laptop' }[] = [
+  { side: 'local', name: 'Mac mini', task: '写代码', link: '本机', size: '2560 × 1440', icon: 'monitor' },
+  { side: 'remote', name: 'MacBook Pro', task: '看视频', link: '0.8 ms · 雷电', size: '1728 × 1117', icon: 'laptop' },
+  { side: 'win', name: 'Windows', task: '打牌', link: '1.4 ms · 局域网', size: '1920 × 1080', icon: 'monitor' },
 ]
+
+const deviceMap: Record<Side, (typeof DEVICES)[number]> = {
+  local: DEVICES[0],
+  remote: DEVICES[1],
+  win: DEVICES[2],
+}
 
 const screenStyle = (side: Side) => {
   const r = SCREEN[side]
@@ -41,11 +47,6 @@ const screenStyle = (side: Side) => {
     width: `${(r.w / VB.w) * 100}%`,
     height: `${(r.h / VB.h) * 100}%`,
   }
-}
-
-const labelAt = (side: Side) => {
-  const r = SCREEN[side]
-  return { left: `${((r.x + 6) / VB.w) * 100}%`, top: `${((r.y + r.h + 14) / VB.h) * 100}%` }
 }
 
 function pt(side: Side, x: number, y: number): Pt {
@@ -501,9 +502,27 @@ onBeforeUnmount(() => {
             <div class="glare" :style="screenStyle('remote')" aria-hidden="true"></div>
             <div class="glare glare--matte" :style="screenStyle('win')" aria-hidden="true"></div>
 
-            <!-- 快捷键与通知 -->
+            <!-- 屏幕内设备名称胶囊（参考应用内键鼠共享：左下角磨砂胶囊 + 右上角「控制中」徽标）与快捷键/通知 -->
             <template v-for="side in (['local', 'remote', 'win'] as const)" :key="side">
               <div class="overlay" :style="screenStyle(side)" aria-hidden="true">
+                <span class="tile-pill" :class="{ 'is-local': side === 'local', 'is-on': cursor.side === side }">
+                  <svg v-if="deviceMap[side].icon === 'monitor'" class="tile-pill__ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="2.5" width="12" height="8.5" rx="1.5" />
+                    <path d="M5.5 13.5h5M8 11v2.5" />
+                  </svg>
+                  <svg v-else class="tile-pill__ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="10" height="7.5" rx="1.3" />
+                    <path d="M1.5 12.5h13" />
+                  </svg>
+                  <i class="tile-pill__dot"></i>
+                  <span class="tile-pill__text">
+                    <b>{{ deviceMap[side].name }}</b>
+                    <em class="tnum">{{ deviceMap[side].size }}</em>
+                  </span>
+                </span>
+                <Transition name="badge">
+                  <span v-if="cursor.side === side && side !== 'local'" class="tile-ctrl">控制中</span>
+                </Transition>
                 <Transition name="key">
                   <span v-if="s.key?.side === side" class="keycap">{{ s.key.label }}</span>
                 </Transition>
@@ -523,10 +542,6 @@ onBeforeUnmount(() => {
                 <path d="M2 1.5v18.2l4.6-4.4 3 6.6 3.2-1.4-3-6.5h6.4z" />
               </svg>
             </span>
-
-            <span class="dlabel" :class="{ 'is-on': cursor.side === 'local' }" :style="labelAt('local')">Mac mini</span>
-            <span class="dlabel" :class="{ 'is-on': cursor.side === 'remote' }" :style="labelAt('remote')">MacBook Pro</span>
-            <span class="dlabel" :class="{ 'is-on': cursor.side === 'win' }" :style="labelAt('win')">Windows</span>
           </div>
 
           <div class="hero__hud">
@@ -688,7 +703,7 @@ onBeforeUnmount(() => {
   --s-cursor-stroke: #ffffff;
 
   position: relative;
-  aspect-ratio: 1680 / 1052;
+  aspect-ratio: 1680 / 990;
   border-radius: 18px;
   container-type: inline-size;
   user-select: none;
@@ -1495,23 +1510,97 @@ onBeforeUnmount(() => {
   filter: drop-shadow(0 2px 4px rgb(15 23 42 / 24%));
 }
 
-.dlabel {
+/* 屏幕内左下角设备名称胶囊 + 右上角「控制中」徽标（对齐客户端 InputPage.swift screenTile） */
+.tile-pill {
   position: absolute;
-  z-index: 4;
-  padding: 2px 8px;
-  border: 1px solid transparent;
+  left: 2.2%;
+  bottom: 3%;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45cqw;
+  padding: 0.42cqw 0.78cqw;
+  border: 1px solid rgb(255 255 255 / 24%);
   border-radius: 999px;
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: clamp(10px, 1.05cqw, 12px);
-  transition: color 0.22s var(--ease), background-color 0.22s var(--ease), border-color 0.22s var(--ease);
+  background: rgb(15 20 30 / 62%);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  color: #ffffff;
+  box-shadow: 0 2px 10px rgb(15 23 42 / 22%);
+  transition: border-color 0.24s var(--ease), background-color 0.24s var(--ease);
 }
 
-.dlabel.is-on {
-  border-color: var(--line);
-  background: var(--porcelain);
-  color: var(--accent);
+.tile-pill.is-on {
+  border-color: rgb(255 255 255 / 42%);
+  background: rgb(15 20 30 / 74%);
+}
+
+.tile-pill__ico {
+  flex: none;
+  width: clamp(9px, 1.15cqw, 13px);
+  height: clamp(9px, 1.15cqw, 13px);
+  opacity: 0.9;
+}
+
+.tile-pill__dot {
+  flex: none;
+  width: clamp(4px, 0.52cqw, 6px);
+  height: clamp(4px, 0.52cqw, 6px);
+  border-radius: 50%;
+  background: #34c759;
+}
+
+.tile-pill.is-local .tile-pill__dot {
+  background: #5c96ff;
+}
+
+.tile-pill__text {
+  display: grid;
+  gap: 0.08cqw;
+  line-height: 1.15;
+}
+
+.tile-pill__text b {
+  font-size: clamp(8.5px, 1cqw, 11.5px);
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.tile-pill__text em {
+  font-size: clamp(7px, 0.76cqw, 9.5px);
+  font-style: normal;
+  opacity: 0.8;
+  white-space: nowrap;
+}
+
+.tile-ctrl {
+  position: absolute;
+  right: 2.2%;
+  top: 7.5%;
+  padding: 0.28cqw 0.72cqw;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: clamp(8px, 0.88cqw, 10.5px);
+  font-weight: 600;
+  line-height: 1.3;
+  box-shadow: 0 2px 8px var(--accent-glow);
+}
+
+.badge-enter-active,
+.badge-leave-active {
+  transition: opacity 0.18s var(--ease), transform 0.2s var(--ease-out);
+}
+
+.badge-enter-from,
+.badge-leave-to {
+  opacity: 0;
+  transform: translateY(-3px) scale(0.94);
+}
+
+@container (width < 460px) {
+  .tile-pill__text em {
+    display: none;
+  }
 }
 
 /* 舞台底栏 HUD */
