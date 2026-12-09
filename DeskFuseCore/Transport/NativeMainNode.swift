@@ -135,12 +135,25 @@ public final class NativeMainNode {
         guard let lastInputActivity else { return false }
         return NativePairingClock.milliseconds - lastInputActivity < 500
     }
-    public var bulkBytesPerSecond: UInt64 {
-        if let rtt = controlRoundTripMilliseconds, rtt >= 150 { return 16 * 1024 * 1024 }
-        // 独立传输链路空闲时不应成为瓶颈（雷电直连可达 GB/s）；键鼠或音频活跃时让路给实时流。
+    private var bulkRate = BulkRateController()
+    private var realtimeActive: Bool {
         let audio = audioMediaStatus
-        let realtime = inputRecentlyActive || audio.sendArmed || audio.receiveArmed
-        return realtime ? 64 * 1024 * 1024 : 4 * 1024 * 1024 * 1024
+        return inputRecentlyActive || audio.sendArmed || audio.receiveArmed
+    }
+    /// Bulk 发送限速：空闲时不设限；键鼠/音频活跃时按主连接 RTT 抬升自适应——
+    /// 雷电等有余量的链路 RTT 不涨，约 1 秒内回到不设限；Wi-Fi 排队时乘性减让路给实时流。
+    public func bulkSendRate() -> UInt64 {
+        let realtime = realtimeActive
+        if realtime, transferLinkAvailable {
+            socket?.requestFastProbing(interval: BulkRateController.probeMilliseconds, forMilliseconds: 1_000)
+        }
+        observeRoundTrip(realtime: realtime)
+        return bulkRate.rate(rtt: controlRoundTripMilliseconds, realtime: realtime)
+    }
+    public var bulkRealtimeRate: UInt64 { bulkRate.realtimeRate }
+    private func observeRoundTrip(realtime: Bool) {
+        guard let socket else { return }
+        bulkRate.observe(rtt: socket.roundTripMilliseconds, sample: socket.roundTripSamples, realtime: realtime)
     }
     /// Bulk connects only to the already authenticated main endpoint's host.
     /// The peer supplies a port, never a redirect hostname or URL.
@@ -779,6 +792,7 @@ public final class NativeMainNode {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !self.isStopped else { return }
+                self.observeRoundTrip(realtime: self.realtimeActive) // keep the RTT baseline fresh between sends
                 await self.refreshTrust()
             }
         }

@@ -165,6 +165,24 @@ struct ControlSessionTests {
         #expect(throws: ControlProtocolError.clockRegression) { try second.tick(now: 99) }
         #expect(first.isClosed && second.isClosed)
     }
+    @Test func fastProbingShortensPingCadenceOnlyUntilItExpires() throws {
+        var (first, second) = try pair()
+        try handshake(&first, &second)
+        first.requestFastProbing(interval: 100, until: 104 + 1_000)
+        var pings: [UInt64] = []
+        for step in 1...40 { // 2 s at 50 ms ticks
+            let now = 104 + UInt64(step) * 50
+            for ping in try first.tick(now: now).outbound {
+                pings.append(now)
+                let pong = try #require(second.receive(ping, now: now).outbound.first)
+                _ = try first.receive(pong, now: now)
+            }
+        }
+        // 100 ms cadence inside the 1 s window, then back to the 1 s heartbeat.
+        #expect(pings.filter { $0 <= 1_104 }.count == 9) // 204, 304 … 1004
+        #expect(pings.filter { $0 > 1_104 }.count == 1)
+        #expect(first.roundTripSamples == UInt64(pings.count))
+    }
     @Test func heartbeatRequiresMatchingPongEvenWhilePeerSendsTraffic() throws {
         var (first, second) = try pair()
         try handshake(&first, &second)

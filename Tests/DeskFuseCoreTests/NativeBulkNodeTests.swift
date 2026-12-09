@@ -76,6 +76,28 @@ struct NativeBulkNodeTests {
         var single = BulkSendBudget()
         #expect(try single.admit(bytes: BulkMessage.maximumBodyBytes + 4, now: 10, rate: 64 * 1024 * 1024) == 0)
     }
+    @Test func realtimePacingAdaptsToRoundTripInsteadOfFixedCap() {
+        var c = BulkRateController()
+        // 空闲：不设限，只积累基线（1 ms）。
+        for s in 1...5 { c.observe(rtt: 1, sample: UInt64(s), realtime: false) }
+        #expect(c.rate(rtt: 1, realtime: false) == BulkRateController.unlimited)
+        #expect(c.rate(rtt: 1, realtime: true) == BulkRateController.initialRealtime)
+        // 雷电：键鼠活跃但 RTT 不涨，约 9 个采样（~1 s）爆发回到上限，远高于雷电实测吞吐。
+        var sample: UInt64 = 5
+        for _ in 0..<9 { sample += 1; c.observe(rtt: 1, sample: sample, realtime: true) }
+        #expect(c.realtimeRate == BulkRateController.realtimeCeiling)
+        // 同一采样重复读取（每个分块都会读）不得重复调整。
+        c.observe(rtt: 40, sample: sample, realtime: true)
+        #expect(c.realtimeRate == BulkRateController.realtimeCeiling)
+        // Wi-Fi 排队：RTT 抬升超过基线+12 ms 就乘性减，直到下限。
+        for _ in 0..<20 { sample += 1; c.observe(rtt: 40, sample: sample, realtime: true) }
+        #expect(c.realtimeRate == BulkRateController.minimumRealtime)
+        // 中间地带（轻微抖动）保持不变。
+        sample += 1; c.observe(rtt: 8, sample: sample, realtime: true)
+        #expect(c.realtimeRate == BulkRateController.minimumRealtime)
+        // 高延迟远程链路仍保持硬上限。
+        #expect(c.rate(rtt: 200, realtime: false) == BulkRateController.slowLinkRate)
+    }
     @Test func wrongTicketAndUnnegotiatedCapabilityCannotAuthorizeBulk() async throws {
         let f = BulkFixture(); defer { f.remove() }
         let (plainClient, plainServer) = try await f.pair(capabilities: [.heartbeat]); defer { plainClient.close(); plainServer.close() }

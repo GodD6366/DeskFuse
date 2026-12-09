@@ -41,6 +41,11 @@ public struct ControlSession: Sendable {
     var receiveMaximum: Int { options.receiveMaximum }
     public private(set) var isClosed = false
     public private(set) var lastRoundTripMilliseconds: UInt64?
+    /// Completed ping count, so consumers can tell a fresh RTT from a re-read.
+    public private(set) var roundTripSamples: UInt64 = 0
+    /// Shorter ping cadence until this time (adaptive Bulk pacing needs fresh RTT).
+    private var fastProbeUntil: UInt64 = 0
+    private var fastProbeMilliseconds: UInt64 = heartbeatMilliseconds
     public var isActive: Bool { !isClosed && readiness?.isActive == true }
     private let local: DeviceID
     private let peer: DeviceID
@@ -119,6 +124,7 @@ public struct ControlSession: Sendable {
                 try requireActive(remote)
                 guard let ping = pendingPing, ping.nonce == nonce else { throw ControlProtocolError.unexpectedMessage }
                 lastRoundTripMilliseconds = now - ping.sent
+                roundTripSamples += 1
                 pendingPing = nil
                 return ControlEffects()
             case let .deliveryProbe(remote, bytes):
@@ -327,7 +333,8 @@ public struct ControlSession: Sendable {
     public mutating func tick(now: UInt64) throws -> ControlEffects {
         do {
             try checkTime(now)
-            if isActive, pendingPing == nil, now - lastHeartbeat >= Self.heartbeatMilliseconds, let binding {
+            let interval = now < fastProbeUntil ? fastProbeMilliseconds : Self.heartbeatMilliseconds
+            if isActive, pendingPing == nil, now - lastHeartbeat >= interval, let binding {
                 guard nextNonce < .max else { throw ControlProtocolError.unexpectedMessage }
                 let nonce = nextNonce
                 nextNonce += 1
@@ -337,6 +344,12 @@ public struct ControlSession: Sendable {
             }
             return ControlEffects()
         } catch { close(); throw error }
+    }
+
+    /// Self-expiring: callers keep renewing it only while they need fresh RTT.
+    public mutating func requestFastProbing(interval: UInt64, until: UInt64) {
+        fastProbeMilliseconds = min(Self.heartbeatMilliseconds, max(50, interval))
+        fastProbeUntil = max(fastProbeUntil, until)
     }
 
     public mutating func close() { isClosed = true; readiness?.close(); pendingPing = nil }
