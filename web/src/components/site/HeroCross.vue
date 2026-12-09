@@ -4,9 +4,10 @@ import { useDownloads } from '../../composables/useDownloads'
 import { useInView, useReducedMotion } from '../../composables/useMotion'
 
 /**
- * 首屏：三台电脑各干各的——Mac mini 写代码、MacBook Pro 放视频、Windows 打牌，
- * 同一套键鼠推过屏幕边缘就到了那一台。屏幕按应用图标排布（左上大屏、右侧略低、左下小屏）。
- * 离屏、暂停时停止；减弱动态效果时只显示静态画面。
+ * 首屏液态玻璃跨屏舞台：
+ * - 三台电脑各干各的：Mac mini 写代码、MacBook Pro 看视频、Windows 打纸牌；
+ * - 无人操作时自动无缝演示；鼠标移入舞台后平滑切换为指数阻尼亲自控制，滑过屏边触发折射涟漪，
+ *   移出后自动平滑回到演示循环；支持暂停与减弱动态效果。
  */
 type Side = 'local' | 'remote' | 'win'
 interface Pt { x: number; y: number }
@@ -17,18 +18,19 @@ const reduced = useReducedMotion()
 const stage = ref<HTMLElement | null>(null)
 const inView = useInView(stage)
 
-// 屏幕区域（舞台单位）：与应用图标同一排布
-const VB = { w: 1680, h: 1010 }
+const VB = { w: 1680, h: 1052 }
 const SCREEN: Record<Side, Box> = {
-  local: { x: 12, y: 12, w: 816, h: 510 },
-  remote: { x: 868, y: 84, w: 800, h: 500 },
-  win: { x: 188, y: 578, w: 640, h: 400 },
+  local: { x: 24, y: 24, w: 800, h: 492 },
+  remote: { x: 866, y: 88, w: 790, h: 486 },
+  win: { x: 186, y: 564, w: 638, h: 392 },
 }
-const DEVICES: { side: Side; name: string; task: string }[] = [
-  { side: 'local', name: 'Mac mini', task: '写代码' },
-  { side: 'remote', name: 'MacBook Pro', task: '看视频' },
-  { side: 'win', name: 'Windows', task: '打牌' },
+
+const DEVICES: { side: Side; name: string; task: string; link: string }[] = [
+  { side: 'local', name: 'Mac mini', task: '写代码', link: '本机' },
+  { side: 'remote', name: 'MacBook Pro', task: '看视频', link: '0.8 ms · 雷电' },
+  { side: 'win', name: 'Windows', task: '打牌', link: '1.4 ms · 局域网' },
 ]
+
 const screenStyle = (side: Side) => {
   const r = SCREEN[side]
   return {
@@ -38,28 +40,40 @@ const screenStyle = (side: Side) => {
     height: `${(r.h / VB.h) * 100}%`,
   }
 }
+
 const labelAt = (side: Side) => {
   const r = SCREEN[side]
-  return { left: `${((r.x + 4) / VB.w) * 100}%`, top: `${((r.y + r.h + 16) / VB.h) * 100}%` }
+  return { left: `${((r.x + 6) / VB.w) * 100}%`, top: `${((r.y + r.h + 14) / VB.h) * 100}%` }
 }
-/** 屏幕内比例坐标 → 舞台比例坐标 */
+
 function pt(side: Side, x: number, y: number): Pt {
   const r = SCREEN[side]
   return { x: (r.x + x * r.w) / VB.w, y: (r.y + y * r.h) / VB.h }
 }
-/** 舞台比例坐标 → 某块屏幕内的比例坐标（夹在屏幕内） */
+
 function local(side: Side, p: Pt): Pt {
   const r = SCREEN[side]
-  const c = (v: number) => Math.min(0.995, Math.max(0.005, v))
+  const c = (v: number) => Math.min(0.992, Math.max(0.008, v))
   return { x: c((p.x * VB.w - r.x) / r.w), y: c((p.y * VB.h - r.y) / r.h) }
 }
+
+function hitSide(p: Pt): Side | null {
+  const vx = p.x * VB.w
+  const vy = p.y * VB.h
+  for (const side of ['local', 'remote', 'win'] as const) {
+    const r = SCREEN[side]
+    if (vx >= r.x && vx <= r.x + r.w && vy >= r.y && vy <= r.y + r.h) return side
+  }
+  return null
+}
+
 const pctBox = (b: Box) => ({ left: `${b.x * 100}%`, top: `${b.y * 100}%`, width: `${b.w * 100}%`, height: `${b.h * 100}%` })
 const pctAt = (p: Pt) => ({ left: `${p.x * 100}%`, top: `${p.y * 100}%` })
 
 // ---------- Mac mini：代码编辑器 ----------
 type Tok = [cls: string, text: string]
 const CODE: Tok[][] = [
-  [['cm', '// 光标到哪台，键盘就到哪台']],
+  [['cm', '// 鼠标滑到哪台，键盘就跟到哪台']],
   [['kw', 'func '], ['fn', 'handoff'], ['p', '(to peer: '], ['ty', 'Device'], ['p', ') {']],
   [['p', '  cursor.'], ['fn', 'move'], ['p', '(to: peer)']],
   [['p', '  keyboard.'], ['fn', 'follow'], ['p', '(cursor)']],
@@ -67,14 +81,9 @@ const CODE: Tok[][] = [
   [['p', '}']],
 ]
 const lineLen = CODE.map((l) => l.reduce((n, [, t]) => n + t.length, 0))
-/** 打完前 n 行时的字符数（含换行） */
 const upTo = (n: number) => lineLen.slice(0, n).reduce((a, b) => a + b + 1, 0)
 const EDITOR: Box = { x: 0.05, y: 0.1, w: 0.62, h: 0.7 }
-
-// ---------- MacBook Pro：视频 ----------
 const PLAYER: Box = { x: 0.05, y: 0.1, w: 0.9, h: 0.76 }
-
-// ---------- Windows：纸牌 ----------
 const GAME: Box = { x: 0.03, y: 0.05, w: 0.94, h: 0.8 }
 const inGame = (p: Pt) => ({ x: GAME.x + GAME.w * p.x, y: GAME.y + GAME.h * p.y })
 const HAND = [
@@ -96,9 +105,12 @@ const s = reactive({
   key: null as null | { side: Side; label: string },
   toast: null as null | { side: Side; text: string },
 })
-const bursts = ref<{ id: number; x: number; y: number; side: Side }[]>([])
+const bursts = ref<{ id: number; x: number; y: number }[]>([])
 const stopped = ref(false)
+const manual = ref(false)
 let burstId = 0
+
+const activeDevice = computed(() => DEVICES.find((d) => d.side === cursor.side) ?? DEVICES[0])
 
 const code = computed(() => {
   let budget = s.typed
@@ -133,25 +145,118 @@ function reset() {
 }
 reset()
 
-function burst(p: Pt, side: Side) {
+function burst(p: Pt) {
   const id = ++burstId
-  bursts.value.push({ id, ...p, side })
-  setTimeout(() => (bursts.value = bursts.value.filter((b) => b.id !== id)), 900)
+  bursts.value.push({ id, ...p })
+  setTimeout(() => (bursts.value = bursts.value.filter((b) => b.id !== id)), 850)
 }
 
-// ---------- 播放控制 ----------
+// ---------- 自动演示控制 ----------
 const STOP = Symbol('stop')
 let token = 0
 let running = false
 let frame = 0
 let glideDone: (() => void) | undefined
 
-function stop() {
+// 手动接管时的指数阻尼目标与恢复定时器
+const targetPt = { x: cursor.x, y: cursor.y }
+let manualRaf = 0
+let manualLast = 0
+let resumeTimer = 0
+
+function stopAuto() {
   token++
   running = false
   cancelAnimationFrame(frame)
   glideDone?.()
   glideDone = undefined
+}
+
+function stopManualLoop() {
+  cancelAnimationFrame(manualRaf)
+  manualRaf = 0
+}
+
+function runManualLoop(now: number) {
+  const dt = Math.min(0.04, Math.max(0.001, (now - manualLast) / 1000))
+  manualLast = now
+  // 指数阻尼：跟手但不生硬跳动
+  const k = 1 - Math.exp(-16 * dt)
+  cursor.x += (targetPt.x - cursor.x) * k
+  cursor.y += (targetPt.y - cursor.y) * k
+
+  const over = hitSide(cursor)
+  if (over && over !== cursor.side) {
+    burst({ x: cursor.x, y: cursor.y })
+    cursor.side = over
+  }
+
+  if (manual.value || Math.hypot(targetPt.x - cursor.x, targetPt.y - cursor.y) > 0.0006) {
+    manualRaf = requestAnimationFrame(runManualLoop)
+  } else {
+    manualRaf = 0
+  }
+}
+
+function onStageMove(e: PointerEvent) {
+  if (reduced.value || e.pointerType !== 'mouse' || !stage.value) return
+  const rect = stage.value.getBoundingClientRect()
+  const nx = Math.min(0.99, Math.max(0.01, (e.clientX - rect.left) / rect.width))
+  const ny = Math.min(0.99, Math.max(0.01, (e.clientY - rect.top) / rect.height))
+  targetPt.x = nx
+  targetPt.y = ny
+  clearTimeout(resumeTimer)
+  if (!manual.value) {
+    manual.value = true
+    stopAuto()
+    s.typed = upTo(6)
+    manualLast = performance.now()
+    if (!manualRaf) manualRaf = requestAnimationFrame(runManualLoop)
+  }
+}
+
+function onStageDown(e: PointerEvent) {
+  if (reduced.value || e.pointerType !== 'mouse') return
+  onStageMove(e)
+  cursor.down = true
+  const over = hitSide(targetPt)
+  if (over === 'remote') {
+    s.paused = !s.paused
+    s.key = { side: 'remote', label: '空格' }
+    setTimeout(() => {
+      if (s.key?.side === 'remote') s.key = null
+    }, 520)
+  } else if (over === 'win') {
+    s.played = !s.played
+    s.sel = s.played ? [...PICK] : []
+    s.score = s.played ? 1540 : 1240
+    if (s.played) {
+      s.toast = { side: 'win', text: '三条 K · +300' }
+      setTimeout(() => {
+        if (s.toast?.side === 'win') s.toast = null
+      }, 1100)
+    }
+  } else if (over === 'local') {
+    s.key = { side: 'local', label: '⌘ S' }
+    setTimeout(() => {
+      if (s.key?.side === 'local') s.key = null
+    }, 520)
+  }
+}
+
+function onStageUp() {
+  cursor.down = false
+}
+
+function onStageLeave() {
+  cursor.down = false
+  if (!manual.value) return
+  clearTimeout(resumeTimer)
+  resumeTimer = window.setTimeout(() => {
+    manual.value = false
+    stopManualLoop()
+    if (!reduced.value && !stopped.value && inView.value) void play()
+  }, 1600)
 }
 
 function glide(to: Pt, ms: number) {
@@ -176,7 +281,7 @@ function glide(to: Pt, ms: number) {
 }
 
 async function play() {
-  if (running || reduced.value || stopped.value || !inView.value) return
+  if (running || reduced.value || stopped.value || manual.value || !inView.value) return
   const t = ++token
   running = true
   const ck = () => {
@@ -186,16 +291,16 @@ async function play() {
     await new Promise((r) => setTimeout(r, ms))
     ck()
   }
-  const go = async (p: Pt, ms = 700) => {
+  const go = async (p: Pt, ms = 680) => {
     await glide(p, ms)
     ck()
   }
   const click = async () => {
     cursor.down = true
-    await wait(130)
+    await wait(120)
     cursor.down = false
   }
-  const press = async (side: Side, label: string, ms = 650) => {
+  const press = async (side: Side, label: string, ms = 620) => {
     s.key = { side, label }
     await wait(ms)
     s.key = null
@@ -203,66 +308,61 @@ async function play() {
   const typeTo = async (n: number) => {
     while (s.typed < n) {
       s.typed++
-      await wait(40 + Math.random() * 50)
+      await wait(38 + Math.random() * 44)
     }
   }
-  /** 光标推过 from 屏幕上的边缘点，出现在相邻屏幕的同一位置 */
   const cross = async (from: Side, edge: Pt, to: Side) => {
-    await go(pt(from, edge.x, edge.y), 650)
+    await go(pt(from, edge.x, edge.y), 620)
     const p = { x: cursor.x, y: cursor.y }
     const q = local(to, p)
-    burst(p, to)
+    burst(p)
     Object.assign(cursor, { ...pt(to, q.x, q.y), side: to })
   }
 
   try {
     for (;;) {
       reset()
-      await wait(600)
+      await wait(520)
 
-      // Mac mini：写代码
-      await go(pt('local', EDITOR.x + EDITOR.w * 0.5, EDITOR.y + EDITOR.h * 0.55), 700)
+      await go(pt('local', EDITOR.x + EDITOR.w * 0.5, EDITOR.y + EDITOR.h * 0.55), 650)
       await click()
       await typeTo(upTo(4))
-      await wait(500)
+      await wait(440)
 
-      // → MacBook Pro：暂停视频，再继续
-      await cross('local', { x: 0.997, y: 0.45 }, 'remote')
-      await go(pt('remote', PLAYER.x + PLAYER.w * 0.5, PLAYER.y + PLAYER.h * 0.45), 600)
+      await cross('local', { x: 0.995, y: 0.45 }, 'remote')
+      await go(pt('remote', PLAYER.x + PLAYER.w * 0.5, PLAYER.y + PLAYER.h * 0.45), 560)
       await press('remote', '空格')
       s.paused = true
-      await wait(1100)
+      await wait(1000)
       await press('remote', '空格')
       s.paused = false
-      await wait(500)
+      await wait(450)
 
-      // → 回到 Mac mini，再从底边下到 Windows：打一手牌
-      await cross('remote', { x: 0.003, y: 0.6 }, 'local')
-      await cross('local', { x: 0.5, y: 0.997 }, 'win')
+      await cross('remote', { x: 0.005, y: 0.6 }, 'local')
+      await cross('local', { x: 0.5, y: 0.995 }, 'win')
       for (const i of PICK) {
         const c = inGame(handAt(i))
-        await go(pt('win', c.x, c.y), 380)
+        await go(pt('win', c.x, c.y), 350)
         await click()
         s.sel = [...s.sel, i]
       }
-      await go(pt('win', inGame(PLAY_BTN).x, inGame(PLAY_BTN).y), 500)
+      await go(pt('win', inGame(PLAY_BTN).x, inGame(PLAY_BTN).y), 460)
       await click()
       s.played = true
-      await wait(500)
+      await wait(440)
       s.toast = { side: 'win', text: '三条 K · +300' }
       for (let v = 1240; v <= 1540; v += 20) {
         s.score = v
-        await wait(30)
+        await wait(26)
       }
-      await wait(900)
+      await wait(820)
       s.toast = null
 
-      // → 回到 Mac mini 接着写
-      await cross('win', { x: 0.7, y: 0.003 }, 'local')
-      await go(pt('local', EDITOR.x + EDITOR.w * 0.6, EDITOR.y + EDITOR.h * 0.7), 600)
+      await cross('win', { x: 0.7, y: 0.005 }, 'local')
+      await go(pt('local', EDITOR.x + EDITOR.w * 0.6, EDITOR.y + EDITOR.h * 0.7), 560)
       await typeTo(upTo(6))
       await press('local', '⌘ S')
-      await wait(2200)
+      await wait(2000)
     }
   } catch (e) {
     if (e !== STOP) throw e
@@ -271,155 +371,176 @@ async function play() {
 
 watch([inView, stopped, reduced], () => {
   if (reduced.value) {
-    stop()
+    stopAuto()
+    stopManualLoop()
+    manual.value = false
     reset()
     s.typed = upTo(6)
-  } else if (!inView.value || stopped.value) stop()
-  else play()
+  } else if (!inView.value || stopped.value) {
+    stopAuto()
+  } else if (!manual.value) {
+    void play()
+  }
 })
 
-onBeforeUnmount(stop)
+onBeforeUnmount(() => {
+  clearTimeout(resumeTimer)
+  stopAuto()
+  stopManualLoop()
+})
 </script>
 
 <template>
   <section id="top" class="hero">
     <div class="page hero__grid">
       <div class="hero__copy">
-        <p class="tag">DeskFuse {{ tag }}{{ prerelease ? ' · 预发行' : '' }}</p>
-        <h1>一套键鼠，<br />连接<span class="hero__hl">每台电脑</span>。</h1>
-        <p class="hero__lead">几台电脑各干各的：这台写代码，那台放视频，另一台打一局牌。光标推过屏幕边缘，同一套键鼠就到了那一台。局域网加密直连，不经过云端。</p>
+        <p class="tag">DeskFuse {{ tag }}{{ prerelease ? ' · 预览版' : '' }}</p>
+        <h1>一套键鼠，<br />管桌上<span class="hero__hl">所有电脑</span>。</h1>
+        <p class="hero__lead">
+          几台电脑各干各的：这台写代码，那台看视频，另一台打局牌。鼠标滑过屏幕边缘就能切过去，剪贴板和文件也跟着走。不用注册，局域网直连。
+        </p>
         <div class="hero__actions">
-          <a class="btn btn--signal" href="#download">下载 macOS 版</a>
-          <a class="btn btn--ghost" href="#lab">上手试一试 ↓</a>
+          <a class="btn btn--primary" href="#download">免费下载</a>
+          <a class="btn btn--glass" href="#lab">往下试试看 ↓</a>
         </div>
+        <p class="hero__meta">macOS 14+ · Windows 11 · 局域网端到端加密</p>
       </div>
 
       <div class="hero__stagewrap">
-        <div
-          ref="stage"
-          class="stage"
-          :class="[`is-${cursor.side}`, { 'is-reduced': reduced }]"
-          role="img"
-          aria-label="演示：三台电脑各自工作——Mac mini 写代码，MacBook Pro 播放视频，Windows 电脑打纸牌。同一套键鼠在三台之间移动，光标到哪台就操作哪台。"
-        >
-          <!-- Mac mini：写代码 -->
-          <div class="scr scr--local" :style="screenStyle('local')">
-            <div class="menubar">
-              <span class="menubar__logo" aria-hidden="true"></span><b>代码</b><span>文件</span><span>编辑</span><span>运行</span>
-              <em>周六 10:24</em>
-            </div>
-            <div class="win ide" :style="pctBox(EDITOR)">
-              <div class="win__bar"><i></i><i></i><i></i><span>Handoff.swift</span></div>
-              <div class="ide__body">
-                <ul class="ide__files" aria-hidden="true">
-                  <li>Sources</li><li class="is-on">Handoff.swift</li><li>Cursor.swift</li><li>Keyboard.swift</li>
-                </ul>
-                <ol class="ide__code">
-                  <template v-for="(l, i) in code" :key="l.n">
-                    <li v-if="l.shown"><span v-for="(tk, j) in l.toks" :key="j" :class="`tk-${tk[0]}`">{{ tk[1] }}</span><i v-if="i === caretLine && cursor.side === 'local'" class="caret"></i></li>
-                  </template>
-                </ol>
+        <div class="hero__shell glass-surface">
+          <div
+            ref="stage"
+            class="stage canvas-well"
+            :class="[`is-${cursor.side}`, { 'is-reduced': reduced, 'is-manual': manual }]"
+            role="img"
+            aria-label="交互演示：三台电脑各自工作——Mac mini 写代码，MacBook Pro 看视频，Windows 电脑打纸牌。同一套键鼠在三台之间平滑移动，光标到哪台就操作哪台。"
+            @pointermove="onStageMove"
+            @pointerdown="onStageDown"
+            @pointerup="onStageUp"
+            @pointerleave="onStageLeave"
+          >
+            <!-- Mac mini：写代码 -->
+            <div class="scr scr--local" :style="screenStyle('local')">
+              <div class="menubar">
+                <span class="menubar__logo" aria-hidden="true"></span><b>代码</b><span>文件</span><span>编辑</span><span>运行</span>
+                <em class="tnum">周六 10:24</em>
               </div>
-            </div>
-            <div class="win term" aria-hidden="true">
-              <div class="win__bar"><i></i><i></i><i></i><span>zsh</span></div>
-              <pre><b>$</b> swift build
+              <div class="win ide" :style="pctBox(EDITOR)">
+                <div class="win__bar"><i></i><i></i><i></i><span>Handoff.swift</span></div>
+                <div class="ide__body">
+                  <ul class="ide__files" aria-hidden="true">
+                    <li>Sources</li><li class="is-on">Handoff.swift</li><li>Cursor.swift</li><li>Keyboard.swift</li>
+                  </ul>
+                  <ol class="ide__code">
+                    <template v-for="(l, i) in code" :key="l.n">
+                      <li v-if="l.shown"><span v-for="(tk, j) in l.toks" :key="j" :class="`tk-${tk[0]}`">{{ tk[1] }}</span><i v-if="i === caretLine && cursor.side === 'local'" class="caret"></i></li>
+                    </template>
+                  </ol>
+                </div>
+              </div>
+              <div class="win term" aria-hidden="true">
+                <div class="win__bar"><i></i><i></i><i></i><span>zsh</span></div>
+                <pre><b>$</b> swift build
 <em>Build complete!</em> (2.31s)</pre>
+              </div>
+              <div class="dock" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
             </div>
-            <div class="dock" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
-          </div>
 
-          <!-- MacBook Pro：看视频 -->
-          <div class="scr scr--remote" :style="screenStyle('remote')">
-            <div class="menubar">
-              <span class="menubar__logo" aria-hidden="true"></span><b>播放器</b><span>文件</span><span>显示</span>
-              <em>10:24</em>
-            </div>
-            <div class="win player" :class="{ 'is-paused': s.paused }" :style="pctBox(PLAYER)">
-              <div class="win__bar"><i></i><i></i><i></i><span>海岸线 · 第 3 集</span></div>
-              <div class="video">
-                <div class="scene" aria-hidden="true">
-                  <span class="scene__sky"></span>
-                  <span class="scene__sun"></span>
-                  <span class="scene__far"></span>
-                  <span class="scene__near"></span>
-                  <span class="scene__sea"></span>
-                </div>
-                <span class="video__big" aria-hidden="true"></span>
-                <div class="video__bar">
-                  <span class="video__btn" aria-hidden="true"></span>
-                  <span class="video__track"><i></i></span>
-                  <span class="video__time">12:48 / 42:10</span>
+            <!-- MacBook Pro：看视频 -->
+            <div class="scr scr--remote" :style="screenStyle('remote')">
+              <div class="menubar">
+                <span class="menubar__logo" aria-hidden="true"></span><b>播放器</b><span>文件</span><span>显示</span>
+                <em class="tnum">10:24</em>
+              </div>
+              <div class="win player" :class="{ 'is-paused': s.paused }" :style="pctBox(PLAYER)">
+                <div class="win__bar"><i></i><i></i><i></i><span>海岸线 · 第 3 集</span></div>
+                <div class="video">
+                  <div class="scene" aria-hidden="true">
+                    <span class="scene__sky"></span>
+                    <span class="scene__sun"></span>
+                    <span class="scene__far"></span>
+                    <span class="scene__near"></span>
+                    <span class="scene__sea"></span>
+                  </div>
+                  <span class="video__big" aria-hidden="true"></span>
+                  <div class="video__bar">
+                    <span class="video__btn" aria-hidden="true"></span>
+                    <span class="video__track"><i></i></span>
+                    <span class="video__time tnum">12:48 / 42:10</span>
+                  </div>
                 </div>
               </div>
             </div>
+
+            <!-- Windows：打牌 -->
+            <div class="scr scr--win" :style="screenStyle('win')">
+              <div class="wwin game" :style="pctBox(GAME)">
+                <div class="wwin__bar"><span>纸牌 · 第 3 局</span><em>—</em><em>▢</em><em>✕</em></div>
+                <div class="felt"></div>
+              </div>
+              <span class="score" :style="pctAt(inGame({ x: 0.06, y: 0.16 }))">得分 <b class="tnum">{{ s.score.toLocaleString() }}</b></span>
+              <span
+                v-for="(c, i) in HAND"
+                :key="i"
+                class="card"
+                :class="{ 'is-red': c.s === '♥' || c.s === '♦', 'is-sel': s.sel.includes(i) && !s.played, 'is-played': s.played && PICK.includes(i) }"
+                :style="pctAt(cardAt(i))"
+                aria-hidden="true"
+              ><b>{{ c.r }}</b><i>{{ c.s }}</i></span>
+              <span class="playbtn" :class="{ 'is-ready': s.sel.length === PICK.length && !s.played }" :style="pctAt(inGame(PLAY_BTN))">出牌</span>
+              <div class="taskbar" aria-hidden="true">
+                <i class="tb__start"></i><i class="tb__folder"></i><i class="tb__web"></i><i class="tb__cards is-on"></i><i class="tb__df"></i>
+                <em class="tnum">10:24</em>
+              </div>
+            </div>
+
+            <!-- 屏幕镜面微反光 -->
+            <div class="glare" :style="screenStyle('local')" aria-hidden="true"></div>
+            <div class="glare" :style="screenStyle('remote')" aria-hidden="true"></div>
+            <div class="glare glare--matte" :style="screenStyle('win')" aria-hidden="true"></div>
+
+            <!-- 快捷键与通知 -->
+            <template v-for="side in (['local', 'remote', 'win'] as const)" :key="side">
+              <div class="overlay" :style="screenStyle(side)" aria-hidden="true">
+                <Transition name="key">
+                  <span v-if="s.key?.side === side" class="keycap">{{ s.key.label }}</span>
+                </Transition>
+                <Transition name="toast">
+                  <span v-if="s.toast?.side === side" :key="s.toast.text" class="toast"><i></i>{{ s.toast.text }}</span>
+                </Transition>
+              </div>
+            </template>
+
+            <!-- 跨屏光学折射涟漪 -->
+            <span v-for="b in bursts" :key="b.id" class="burst" :style="pctAt(b)" aria-hidden="true"><i></i><i></i></span>
+
+            <!-- 光标与光学透镜光晕 -->
+            <span v-if="!reduced" class="cursor" :class="{ 'is-down': cursor.down }" :style="pctAt(cursor)" aria-hidden="true">
+              <span class="cursor__lens"></span>
+              <svg viewBox="0 0 20 24" width="18" height="22">
+                <path d="M2 1.5v18.2l4.6-4.4 3 6.6 3.2-1.4-3-6.5h6.4z" />
+              </svg>
+            </span>
+
+            <span class="dlabel" :class="{ 'is-on': cursor.side === 'local' }" :style="labelAt('local')">Mac mini</span>
+            <span class="dlabel" :class="{ 'is-on': cursor.side === 'remote' }" :style="labelAt('remote')">MacBook Pro</span>
+            <span class="dlabel" :class="{ 'is-on': cursor.side === 'win' }" :style="labelAt('win')">Windows</span>
           </div>
 
-          <!-- Windows：打牌 -->
-          <div class="scr scr--win" :style="screenStyle('win')">
-            <div class="wwin game" :style="pctBox(GAME)">
-              <div class="wwin__bar"><span>纸牌 · 第 3 局</span><em>—</em><em>▢</em><em>✕</em></div>
-              <div class="felt"></div>
-            </div>
-            <span class="score" :style="pctAt(inGame({ x: 0.06, y: 0.16 }))">得分 <b>{{ s.score.toLocaleString() }}</b></span>
-            <span
-              v-for="(c, i) in HAND"
-              :key="i"
-              class="card"
-              :class="{ 'is-red': c.s === '♥' || c.s === '♦', 'is-sel': s.sel.includes(i) && !s.played, 'is-played': s.played && PICK.includes(i) }"
-              :style="pctAt(cardAt(i))"
-              aria-hidden="true"
-            ><b>{{ c.r }}</b><i>{{ c.s }}</i></span>
-            <span class="playbtn" :class="{ 'is-ready': s.sel.length === PICK.length && !s.played }" :style="pctAt(inGame(PLAY_BTN))">出牌</span>
-            <div class="taskbar" aria-hidden="true">
-              <i class="tb__start"></i><i class="tb__folder"></i><i class="tb__web"></i><i class="tb__cards is-on"></i><i class="tb__df"></i>
-              <em>10:24</em>
+          <div class="hero__hud">
+            <ul class="devs">
+              <li class="devs__kbd">一套键鼠 →</li>
+              <li v-for="d in DEVICES" :key="d.side" :class="{ 'is-on': cursor.side === d.side }">
+                <b>{{ d.name }}</b><span>{{ d.task }}</span>
+              </li>
+            </ul>
+            <div class="hud__right">
+              <span class="hud__link tnum">{{ manual ? '鼠标接管中' : activeDevice.link }}</span>
+              <button v-if="!reduced" type="button" class="hero__pause" @click="stopped = !stopped">
+                {{ stopped ? '继续播放' : '暂停' }}
+              </button>
             </div>
           </div>
-
-          <!-- 屏幕玻璃反光 -->
-          <div class="glare" :style="screenStyle('local')" aria-hidden="true"></div>
-          <div class="glare" :style="screenStyle('remote')" aria-hidden="true"></div>
-          <div class="glare glare--matte" :style="screenStyle('win')" aria-hidden="true"></div>
-
-          <!-- 快捷键与通知 -->
-          <template v-for="side in (['local', 'remote', 'win'] as const)" :key="side">
-            <div class="overlay" :style="screenStyle(side)" aria-hidden="true">
-              <Transition name="key">
-                <span v-if="s.key?.side === side" class="keycap">{{ s.key.label }}</span>
-              </Transition>
-              <Transition name="toast">
-                <span v-if="s.toast?.side === side" :key="s.toast.text" class="toast"><i></i>{{ s.toast.text }}</span>
-              </Transition>
-            </div>
-          </template>
-
-          <!-- 跨屏涟漪 -->
-          <span v-for="b in bursts" :key="b.id" class="burst" :class="`burst--${b.side}`" :style="pctAt(b)" aria-hidden="true"><i></i><i></i><i></i></span>
-
-          <!-- 光标 -->
-          <span v-if="!reduced" class="cursor" :class="{ 'is-down': cursor.down }" :style="pctAt(cursor)" aria-hidden="true">
-            <span class="cursor__halo"></span>
-            <svg viewBox="0 0 20 24" width="18" height="22">
-              <path d="M2 1.5v18.2l4.6-4.4 3 6.6 3.2-1.4-3-6.5h6.4z" />
-            </svg>
-          </span>
-
-          <span class="dlabel" :class="{ 'is-on': cursor.side === 'local' }" :style="labelAt('local')">Mac mini</span>
-          <span class="dlabel dlabel--remote" :class="{ 'is-on': cursor.side === 'remote' }" :style="labelAt('remote')">MacBook Pro</span>
-          <span class="dlabel dlabel--win" :class="{ 'is-on': cursor.side === 'win' }" :style="labelAt('win')">Windows</span>
-        </div>
-
-        <div class="hero__hud">
-          <ul class="devs">
-            <li class="devs__kbd">一套键鼠 →</li>
-            <li v-for="d in DEVICES" :key="d.side" :class="[`is-${d.side}`, { 'is-on': cursor.side === d.side }]">
-              <b>{{ d.name }}</b>{{ d.task }}
-            </li>
-          </ul>
-          <button v-if="!reduced" type="button" class="hero__pause" @click="stopped = !stopped">
-            {{ stopped ? '继续播放' : '暂停' }}
-          </button>
         </div>
       </div>
     </div>
@@ -429,61 +550,71 @@ onBeforeUnmount(stop)
 <style scoped>
 .hero {
   position: relative;
-  padding: clamp(120px, 16vw, 176px) 0 clamp(64px, 8vw, 112px);
+  padding: clamp(104px, 12vw, 148px) 0 clamp(56px, 7vw, 96px);
 }
 
 .hero__copy {
   display: grid;
-  gap: 22px;
+  gap: 20px;
   justify-items: start;
 }
 
 .hero h1 {
   font-size: var(--t-h1);
-  line-height: 1.04;
-  letter-spacing: -0.02em;
+  line-height: 1.05;
+  letter-spacing: -0.028em;
 }
 
 .hero__hl {
-  position: relative;
-  color: var(--signal);
+  color: var(--accent);
   white-space: nowrap;
 }
 
 .hero__lead {
-  max-width: 560px;
+  max-width: 500px;
   color: var(--text-2);
   font-size: var(--t-lead);
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 .hero__actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 6px;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.hero__meta {
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.01em;
 }
 
 .hero__stagewrap {
   min-width: 0;
-  margin-top: clamp(40px, 6vw, 72px);
+  margin-top: clamp(32px, 5vw, 56px);
 }
 
-/* 宽屏：文案左、三块屏幕右 */
-@media (min-width: 1100px) {
+.hero__shell {
+  padding: 12px;
+  border-radius: var(--r-shell);
+}
+
+@media (min-width: 1080px) {
   .hero {
-    padding-top: clamp(112px, 12vh, 150px);
+    padding-top: clamp(112px, 11vh, 146px);
   }
 
   .hero__grid {
     display: grid;
-    grid-template-columns: minmax(0, 0.66fr) minmax(0, 1.34fr);
-    gap: clamp(28px, 3.5vw, 56px);
+    grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr);
+    gap: clamp(28px, 3.6vw, 52px);
     align-items: center;
   }
 
   .hero h1 {
-    font-size: clamp(2.75rem, 3.9vw, 4.25rem);
+    font-size: clamp(2.6rem, 3.6vw, 3.9rem);
   }
 
   .hero__stagewrap {
@@ -494,75 +625,76 @@ onBeforeUnmount(stop)
 /* ---------- 舞台 ---------- */
 
 .stage {
-  --win: #5ac8ff;
   position: relative;
-  aspect-ratio: 1680 / 1010;
+  aspect-ratio: 1680 / 1052;
+  border-radius: 18px;
   container-type: inline-size;
   user-select: none;
   -webkit-user-select: none;
+  overflow: hidden;
 }
 
-/* 屏幕：字号随舞台宽度缩放，内部尺寸都用 em */
+.stage.is-manual {
+  cursor: none;
+}
+
 .scr,
 .glare,
 .overlay {
   position: absolute;
   overflow: hidden;
-  border-radius: 0.5cqw;
+  border-radius: 0.7cqw;
 }
 
-/* 只有屏幕：黑色边框 + 细描边，光标所在的那块亮起设备色 */
 .scr {
-  --dev: var(--signal);
-  color: #f2f2f2;
+  color: #f3f5f9;
   font-family: var(--font-sans);
   line-height: 1.35;
   box-shadow:
-    0 0 0 0.45cqw #0b0b0d,
-    0 0 0 calc(0.45cqw + 1px) rgb(255 255 255 / 16%),
-    0 2cqw 4cqw -1.5cqw rgb(0 0 0 / 70%);
-  transition: box-shadow 0.35s var(--ease);
+    0 0 0 0.42cqw #0d1016,
+    0 0 0 calc(0.42cqw + 1px) rgb(255 255 255 / 16%),
+    0 1.8cqw 3.4cqw -1.2cqw rgb(15 23 42 / 34%);
+  transition: box-shadow 0.3s var(--ease);
 }
 
+/* 唯一焦点：冰蓝到钴蓝光学描边，不再多色混杂 */
 .stage.is-local .scr--local,
 .stage.is-remote .scr--remote,
 .stage.is-win .scr--win {
   box-shadow:
-    0 0 0 0.45cqw #0b0b0d,
-    0 0 0 calc(0.45cqw + 1.5px) color-mix(in srgb, var(--dev) 75%, transparent),
-    0 0 3cqw -0.5cqw color-mix(in srgb, var(--dev) 40%, transparent),
-    0 2cqw 4cqw -1.5cqw rgb(0 0 0 / 70%);
+    0 0 0 0.42cqw #0d1016,
+    0 0 0 calc(0.42cqw + 2px) var(--accent),
+    0 0 0 calc(0.42cqw + 5px) var(--accent-soft),
+    0 2cqw 4cqw -1.2cqw var(--accent-glow);
 }
 
 .scr--local {
   font-size: 0.92cqw;
   background:
-    radial-gradient(70% 90% at 12% 112%, #4f7419 0%, transparent 62%),
-    radial-gradient(60% 80% at 100% -10%, #1d4a5a 0%, transparent 60%),
-    linear-gradient(160deg, #101619, #090c0a);
+    radial-gradient(75% 85% at 15% 108%, #1d4e89 0%, transparent 62%),
+    radial-gradient(60% 80% at 96% -8%, #155c78 0%, transparent 60%),
+    linear-gradient(160deg, #10151e, #0a0d13);
 }
 
 .scr--remote {
-  --dev: var(--remote);
   font-size: 0.92cqw;
   background:
-    radial-gradient(80% 100% at 92% 112%, #a2600f 0%, transparent 62%),
-    radial-gradient(60% 80% at 0% -10%, #24384a 0%, transparent 62%),
-    linear-gradient(200deg, #14161b, #0b0a09);
+    radial-gradient(75% 95% at 88% 108%, #2a5f9e 0%, transparent 62%),
+    radial-gradient(60% 80% at 4% -10%, #173a5e 0%, transparent 62%),
+    linear-gradient(200deg, #121722, #0a0c12);
 }
 
 .scr--win {
-  --dev: var(--win);
   font-size: 0.76cqw;
   font-family: "Segoe UI Variable", "Segoe UI", var(--font-sans);
   background:
-    radial-gradient(55% 75% at 50% 62%, #2f7fe0 0%, transparent 62%),
-    linear-gradient(180deg, #0b1a33, #050a14);
+    radial-gradient(58% 78% at 50% 60%, #266dd3 0%, transparent 62%),
+    linear-gradient(180deg, #0d1d38, #060b16);
 }
 
 .glare {
   z-index: 2;
-  background: linear-gradient(118deg, rgb(255 255 255 / 8%) 0%, rgb(255 255 255 / 2%) 34%, transparent 35%);
+  background: linear-gradient(118deg, rgb(255 255 255 / 11%) 0%, rgb(255 255 255 / 2%) 34%, transparent 35%);
   pointer-events: none;
 }
 
@@ -582,7 +714,7 @@ onBeforeUnmount(stop)
   gap: 1.1em;
   height: 1.9em;
   padding: 0 1em;
-  background: rgb(0 0 0 / 30%);
+  background: rgb(0 0 0 / 34%);
   backdrop-filter: blur(10px);
   font-size: 0.78em;
   white-space: nowrap;
@@ -614,8 +746,8 @@ onBeforeUnmount(stop)
   grid-template-rows: auto 1fr;
   border: 1px solid rgb(255 255 255 / 14%);
   border-radius: 0.75em;
-  background: #1d1e21;
-  box-shadow: 0 1.4em 3em rgb(0 0 0 / 55%);
+  background: #1a1d24;
+  box-shadow: 0 1.4em 3em rgb(0 0 0 / 50%);
   overflow: hidden;
 }
 
@@ -626,14 +758,14 @@ onBeforeUnmount(stop)
   gap: 0.45em;
   height: 2.2em;
   padding: 0 0.8em;
-  border-bottom: 1px solid rgb(0 0 0 / 50%);
-  background: #2a2b2f;
+  border-bottom: 1px solid rgb(0 0 0 / 45%);
+  background: #242832;
   font-size: 0.82em;
 }
 
 .win__bar i {
-  width: 0.9em;
-  height: 0.9em;
+  width: 0.85em;
+  height: 0.85em;
   border-radius: 50%;
   background: #ff5f57;
 }
@@ -649,7 +781,7 @@ onBeforeUnmount(stop)
 .win__bar span {
   position: absolute;
   left: 50%;
-  color: rgb(255 255 255 / 85%);
+  color: rgb(255 255 255 / 86%);
   white-space: nowrap;
   transform: translateX(-50%);
 }
@@ -661,9 +793,9 @@ onBeforeUnmount(stop)
   display: flex;
   gap: 0.45em;
   padding: 0.4em 0.5em;
-  border: 1px solid rgb(255 255 255 / 14%);
+  border: 1px solid rgb(255 255 255 / 18%);
   border-radius: 1em;
-  background: rgb(255 255 255 / 12%);
+  background: rgb(255 255 255 / 14%);
   backdrop-filter: blur(14px);
   transform: translateX(-50%);
 }
@@ -678,9 +810,9 @@ onBeforeUnmount(stop)
 
 .dock i:nth-child(2) { background: linear-gradient(160deg, #f6f6f6, #b9bcc2); }
 .dock i:nth-child(3) { background: linear-gradient(160deg, #3a3d42, #16181b); }
-.dock i:nth-child(4) { background: linear-gradient(160deg, #ffcf5c, #ff8a2a); }
+.dock i:nth-child(4) { background: linear-gradient(160deg, #42d4f0, #2374e1); }
 .dock i:nth-child(5) { background: linear-gradient(160deg, #5be38b, #1f9d55); }
-.dock i:nth-child(6) { background: linear-gradient(160deg, #dbff6e, #8ab51a); }
+.dock i:nth-child(6) { background: linear-gradient(160deg, #9ec5ff, #3276f3); }
 
 /* 代码编辑器 */
 .ide__body {
@@ -695,7 +827,7 @@ onBeforeUnmount(stop)
   gap: 0.15em;
   padding: 0.7em 0.5em;
   margin: 0;
-  background: #232428;
+  background: #20232c;
   color: rgb(255 255 255 / 60%);
   font-size: 0.75em;
   list-style: none;
@@ -712,7 +844,7 @@ onBeforeUnmount(stop)
 }
 
 .ide__files li.is-on {
-  background: rgb(255 255 255 / 10%);
+  background: rgb(92 150 255 / 18%);
   color: #fff;
 }
 
@@ -720,7 +852,7 @@ onBeforeUnmount(stop)
   margin: 0;
   padding: 0.8em 0.8em 0.8em 3em;
   overflow: hidden;
-  color: #e6e6e3;
+  color: #e6ecf5;
   font-family: var(--font-mono);
   font-size: 0.92em;
   line-height: 1.75;
@@ -732,17 +864,17 @@ onBeforeUnmount(stop)
   font-size: 0.85em;
 }
 
-.tk-cm { color: #7f8c79; }
-.tk-kw { color: #ff7ab2; }
-.tk-fn { color: #67d4c4; }
-.tk-ty { color: #d0a8ff; }
+.tk-cm { color: #7e8da3; }
+.tk-kw { color: #7db4ff; }
+.tk-fn { color: #46d8f0; }
+.tk-ty { color: #b7d2ff; }
 
 .caret {
   display: inline-block;
-  width: 0.1em;
+  width: 0.11em;
   height: 1.15em;
   margin-left: 0.05em;
-  background: var(--signal);
+  background: #5c96ff;
   vertical-align: -0.2em;
 
   @media (prefers-reduced-motion: no-preference) {
@@ -761,25 +893,25 @@ onBeforeUnmount(stop)
   top: 56%;
   width: 38%;
   height: 26%;
-  background: rgb(12 12 14 / 94%);
+  background: rgb(12 14 20 / 94%);
 }
 
 .term pre {
   margin: 0;
   padding: 0.7em 0.9em;
-  color: #cfcfcc;
+  color: #cfd6e3;
   font-family: var(--font-mono);
   font-size: 0.78em;
   line-height: 1.7;
 }
 
 .term b {
-  color: var(--signal);
-  font-weight: 400;
+  color: #5c96ff;
+  font-weight: 500;
 }
 
 .term em {
-  color: #5be38b;
+  color: #34c759;
   font-style: normal;
 }
 
@@ -787,13 +919,16 @@ onBeforeUnmount(stop)
 .video {
   position: relative;
   overflow: hidden;
-  background: #000;
+  background: #0a101d;
 }
 
 .scene {
   position: absolute;
   inset: 0 -20% 0 0;
-  animation: pan 26s ease-in-out infinite alternate;
+
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pan 26s ease-in-out infinite alternate;
+  }
 }
 
 .scene span {
@@ -802,65 +937,73 @@ onBeforeUnmount(stop)
 
 .scene__sky {
   inset: 0;
-  background: linear-gradient(180deg, #2b3d66 0%, #c76a4a 52%, #f2b06a 66%);
+  background: linear-gradient(180deg, #102447 0%, #1e4b7a 42%, #5ea0c9 70%, #b9d9eb 100%);
 }
 
 .scene__sun {
-  left: 52%;
-  top: 46%;
-  width: 14%;
+  left: 62%;
+  top: 24%;
+  width: 12%;
   aspect-ratio: 1;
   border-radius: 50%;
-  background: radial-gradient(circle, #fff1c9 0 40%, #ffc46b 60%, transparent 72%);
+  background: radial-gradient(circle, #fff 0%, #d8f2ff 45%, transparent 72%);
+  opacity: 0.9;
 }
 
 .scene__far {
-  inset: 42% 0 30%;
-  background: #6a4a5e;
-  clip-path: polygon(0 70%, 12% 30%, 24% 55%, 38% 10%, 52% 60%, 66% 25%, 80% 58%, 92% 35%, 100% 50%, 100% 100%, 0 100%);
+  inset: 42% 0 28%;
+  background: #173459;
+  clip-path: polygon(0 65%, 16% 24%, 34% 48%, 54% 12%, 72% 44%, 88% 20%, 100% 42%, 100% 100%, 0 100%);
 }
 
 .scene__near {
-  inset: 52% 0 24%;
-  background: #2c2233;
-  clip-path: polygon(0 40%, 18% 0, 34% 55%, 48% 30%, 70% 70%, 86% 20%, 100% 60%, 100% 100%, 0 100%);
+  inset: 52% 0 22%;
+  background: #0f2440;
+  clip-path: polygon(0 58%, 22% 30%, 42% 55%, 64% 28%, 82% 52%, 100% 34%, 100% 100%, 0 100%);
 }
 
 .scene__sea {
-  inset: 74% 0 0;
-  background: repeating-linear-gradient(180deg, #1c2a4a 0 0.5em, #26375c 0.5em 0.7em);
+  inset: 72% 0 0;
+  background: linear-gradient(180deg, #1b4b75, #0a1d33);
+}
+
+.player.is-paused .scene {
+  animation-play-state: paused;
 }
 
 @keyframes pan {
-  to {
-    transform: translateX(-16%);
-  }
+  from { transform: translateX(0); }
+  to { transform: translateX(-14%); }
 }
 
 .video__big {
   position: absolute;
   left: 50%;
-  top: 42%;
-  width: 4.5em;
-  aspect-ratio: 1;
+  top: 46%;
+  width: 3.4em;
+  height: 3.4em;
   border-radius: 50%;
-  background:
-    linear-gradient(#fff, #fff) 38% 50% / 14% 42% no-repeat,
-    linear-gradient(#fff, #fff) 62% 50% / 14% 42% no-repeat,
-    rgb(0 0 0 / 45%);
+  background: rgb(10 14 22 / 56%);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgb(255 255 255 / 24%);
   opacity: 0;
   transform: translate(-50%, -50%) scale(0.8);
-  transition: opacity 0.2s var(--ease), transform 0.3s var(--ease-out);
+  transition: opacity 0.22s var(--ease), transform 0.22s var(--ease);
+}
+
+.video__big::before {
+  position: absolute;
+  left: 53%;
+  top: 50%;
+  border: 0.65em solid transparent;
+  border-left: 1.05em solid #fff;
+  transform: translate(-45%, -50%);
+  content: "";
 }
 
 .player.is-paused .video__big {
   opacity: 1;
-  transform: translate(-50%, -50%);
-}
-
-.player.is-paused .scene,
-.player.is-paused .video__track i {
-  animation-play-state: paused;
+  transform: translate(-50%, -50%) scale(1);
 }
 
 .video__bar {
@@ -869,170 +1012,154 @@ onBeforeUnmount(stop)
   display: flex;
   align-items: center;
   gap: 0.8em;
-  padding: 1.6em 1em 0.7em;
-  background: linear-gradient(transparent, rgb(0 0 0 / 70%));
-  font-size: 0.8em;
+  padding: 0.7em 1em;
+  background: linear-gradient(180deg, transparent, rgb(0 0 0 / 70%));
+  font-size: 0.78em;
 }
 
 .video__btn {
-  width: 0;
-  height: 0;
-  border-top: 0.55em solid transparent;
-  border-bottom: 0.55em solid transparent;
-  border-left: 0.85em solid #fff;
+  width: 0.9em;
+  height: 0.9em;
+  border-left: 0.25em solid #fff;
+  border-right: 0.25em solid #fff;
 }
 
 .player.is-paused .video__btn {
-  width: 0.8em;
-  height: 1em;
-  border: 0;
-  background:
-    linear-gradient(#fff, #fff) 0 0 / 35% 100% no-repeat,
-    linear-gradient(#fff, #fff) 100% 0 / 35% 100% no-repeat;
+  width: 0;
+  height: 0;
+  border: 0.45em solid transparent;
+  border-left: 0.75em solid #fff;
+  border-right: 0;
 }
 
 .video__track {
   flex: 1;
-  height: 0.3em;
-  border-radius: 1em;
-  background: rgb(255 255 255 / 25%);
+  height: 0.28em;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 28%);
   overflow: hidden;
 }
 
 .video__track i {
   display: block;
+  width: 38%;
   height: 100%;
-  background: var(--remote);
-  transform: scaleX(0.3);
-  transform-origin: left;
-  animation: progress 60s linear infinite;
-}
-
-@keyframes progress {
-  to {
-    transform: scaleX(1);
-  }
+  background: #5c96ff;
 }
 
 .video__time {
-  color: rgb(255 255 255 / 80%);
-  font-family: var(--font-mono);
+  color: rgb(255 255 255 / 86%);
+  font-size: 0.85em;
 }
 
-.stage.is-reduced .scene,
-.stage.is-reduced .video__track i {
-  animation: none;
-}
-
-/* Windows 窗口与纸牌 */
+/* Windows 纸牌 */
 .wwin {
   position: absolute;
   display: grid;
   grid-template-rows: auto 1fr;
-  border: 1px solid rgb(255 255 255 / 12%);
-  border-radius: 0.6em;
-  background: #202022;
-  box-shadow: 0 1.4em 3em rgb(0 0 0 / 55%);
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 0.65em;
+  background: #0f2b22;
   overflow: hidden;
+  box-shadow: 0 1.2em 2.8em rgb(0 0 0 / 48%);
 }
 
 .wwin__bar {
   display: flex;
   align-items: center;
-  gap: 1.6em;
-  height: 2.4em;
-  padding: 0 0 0 1em;
-  background: #2b2b2e;
-  font-size: 0.82em;
+  gap: 0.8em;
+  height: 2.2em;
+  padding: 0 0.8em;
+  background: #141923;
+  font-size: 0.85em;
 }
 
 .wwin__bar span {
   margin-right: auto;
+  color: rgb(255 255 255 / 88%);
 }
 
 .wwin__bar em {
-  width: 1.2em;
-  color: rgb(255 255 255 / 70%);
+  color: rgb(255 255 255 / 60%);
   font-style: normal;
-  text-align: center;
-}
-
-.wwin__bar em:last-child {
-  margin-right: 1em;
+  font-size: 0.9em;
 }
 
 .felt {
-  background:
-    radial-gradient(70% 60% at 50% 40%, #1f7a4a 0%, transparent 70%),
-    #13502f;
-  box-shadow: inset 0 0 3em rgb(0 0 0 / 45%);
+  background: radial-gradient(75% 75% at 50% 44%, #18513c, #0b2a20);
 }
 
 .score {
   position: absolute;
-  color: rgb(255 255 255 / 80%);
+  padding: 0.3em 0.7em;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 999px;
+  background: rgb(0 0 0 / 35%);
   font-size: 0.95em;
 }
 
 .score b {
-  margin-left: 0.3em;
-  color: #fff;
-  font-family: var(--font-mono);
-  font-size: 1.2em;
+  margin-left: 0.35em;
+  color: #7cc4ff;
 }
 
 .card {
   position: absolute;
   display: grid;
-  place-items: center;
-  width: 3.4em;
+  align-content: space-between;
+  width: 10.5%;
   aspect-ratio: 0.7;
-  border-radius: 0.35em;
-  background: linear-gradient(180deg, #fff, #ececea);
-  box-shadow: 0 0.3em 0.7em rgb(0 0 0 / 40%);
-  color: #1b1b1d;
+  padding: 0.35em 0.45em;
+  border: 1px solid rgb(15 23 42 / 14%);
+  border-radius: 0.5em;
+  background: #fbfcfe;
+  color: #16181f;
+  font-size: 1.05em;
+  box-shadow: 0 0.5em 1.2em rgb(0 0 0 / 35%);
   transform: translate(-50%, -50%);
-  transition: left 0.5s var(--ease-out), top 0.35s var(--ease-out), box-shadow 0.2s var(--ease);
-}
-
-.card b {
-  position: absolute;
-  left: 0.3em;
-  top: 0.15em;
-  font-size: 1em;
-}
-
-.card i {
-  font-size: 1.5em;
-  font-style: normal;
+  transition: left 0.38s var(--ease-out), top 0.38s var(--ease-out), box-shadow 0.2s var(--ease);
 }
 
 .card.is-red {
-  color: #d22f3a;
+  color: #d93636;
 }
 
 .card.is-sel {
-  box-shadow: 0 0 0 0.15em var(--win), 0 0.5em 1em rgb(0 0 0 / 45%);
+  box-shadow: 0 0 0 0.18em #5c96ff, 0 0.8em 1.6em rgb(0 0 0 / 45%);
 }
 
 .card.is-played {
-  box-shadow: 0 0 0 0.15em #ffd65c, 0 0.6em 1.2em rgb(0 0 0 / 50%);
+  box-shadow: 0 0.8em 1.8em rgb(0 0 0 / 42%);
+}
+
+.card b {
+  font-weight: 700;
+  line-height: 1;
+}
+
+.card i {
+  justify-self: end;
+  font-style: normal;
+  font-size: 1.15em;
+  line-height: 1;
 }
 
 .playbtn {
   position: absolute;
-  padding: 0.45em 1.1em;
-  border-radius: 0.4em;
-  background: rgb(255 255 255 / 14%);
-  color: rgb(255 255 255 / 60%);
-  font-size: 0.9em;
-  white-space: nowrap;
+  padding: 0.4em 1.1em;
+  border: 1px solid rgb(255 255 255 / 20%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 12%);
+  color: rgb(255 255 255 / 75%);
+  font-size: 0.95em;
+  font-weight: 600;
   transform: translate(-50%, -50%);
   transition: background-color 0.2s var(--ease), color 0.2s var(--ease);
 }
 
 .playbtn.is-ready {
-  background: #2f7fe0;
+  border-color: transparent;
+  background: #3276f3;
   color: #fff;
 }
 
@@ -1040,343 +1167,288 @@ onBeforeUnmount(stop)
   position: absolute;
   inset: auto 0 0;
   display: flex;
-  justify-content: center;
   align-items: center;
-  gap: 0.6em;
-  height: 2.6em;
-  background: rgb(28 30 36 / 88%);
-  backdrop-filter: blur(14px);
+  justify-content: center;
+  gap: 0.8em;
+  height: 2.3em;
+  padding: 0 1em;
+  background: rgb(12 16 24 / 78%);
+  backdrop-filter: blur(12px);
 }
 
 .taskbar i {
-  width: 1.6em;
-  height: 1.6em;
-  border-radius: 0.35em;
+  width: 1.25em;
+  height: 1.25em;
+  border-radius: 0.25em;
+  background: rgb(255 255 255 / 24%);
 }
 
-.taskbar i.is-on {
-  box-shadow: 0 0 0 0.15em rgb(255 255 255 / 14%), 0 0.3em 0 -0.1em var(--win);
+.taskbar .tb__start {
+  background: linear-gradient(135deg, #5cc8ff, #3276f3);
 }
 
-.tb__start {
-  background:
-    linear-gradient(#4cc2ff, #4cc2ff) 0 0 / 46% 46% no-repeat,
-    linear-gradient(#4cc2ff, #4cc2ff) 100% 0 / 46% 46% no-repeat,
-    linear-gradient(#4cc2ff, #4cc2ff) 0 100% / 46% 46% no-repeat,
-    linear-gradient(#4cc2ff, #4cc2ff) 100% 100% / 46% 46% no-repeat;
+.taskbar .tb__cards.is-on {
+  background: #34c759;
+  box-shadow: 0 0.35em 0 -0.15em #5c96ff;
 }
 
-.tb__folder { background: linear-gradient(160deg, #ffd65c, #e6a21a); }
-.tb__web { border-radius: 50% !important; background: conic-gradient(#2bd0a0, #1a7fe0, #2bd0a0); }
-.tb__cards { background: linear-gradient(160deg, #2fa866, #13502f); }
-.tb__df { background: linear-gradient(135deg, var(--signal), var(--remote)); }
+.taskbar .tb__df {
+  background: #5c96ff;
+}
 
 .taskbar em {
   position: absolute;
   right: 1em;
-  font-size: 0.8em;
+  color: rgb(255 255 255 / 80%);
   font-style: normal;
+  font-size: 0.78em;
 }
 
-/* 快捷键与通知 */
+/* 快捷键、浮窗提示与跨屏光学涟漪 */
 .keycap {
   position: absolute;
   left: 50%;
-  bottom: 16%;
-  padding: 0.3em 0.75em;
-  border: 1px solid rgb(255 255 255 / 25%);
-  border-radius: 0.4em;
-  background: rgb(20 21 24 / 85%);
-  backdrop-filter: blur(8px);
-  box-shadow: 0 0.3em 1em rgb(0 0 0 / 50%), inset 0 -0.12em 0 rgb(255 255 255 / 10%);
+  bottom: 12%;
+  padding: 0.35em 0.85em;
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 0.55em;
+  background: rgb(10 13 20 / 78%);
+  backdrop-filter: blur(12px);
   color: #fff;
-  font-family: var(--font-sans);
-  font-size: max(14px, 1.8cqw);
+  font-family: var(--font-mono);
+  font-size: 1.25em;
   font-weight: 600;
+  box-shadow: 0 0.8em 2em rgb(0 0 0 / 45%);
   transform: translateX(-50%);
 }
 
 .toast {
   position: absolute;
-  right: 4%;
-  top: 9%;
-  display: flex;
+  left: 50%;
+  top: 22%;
+  display: inline-flex;
   align-items: center;
-  gap: 0.6em;
-  padding: 0.55em 0.9em;
-  border: 1px solid rgb(255 255 255 / 14%);
-  border-radius: 0.8em;
-  background: rgb(38 39 43 / 88%);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 0.5em 1.4em rgb(0 0 0 / 45%);
+  gap: 0.45em;
+  padding: 0.35em 0.9em;
+  border: 1px solid rgb(255 255 255 / 26%);
+  border-radius: 999px;
+  background: rgb(10 14 24 / 82%);
+  backdrop-filter: blur(12px);
   color: #fff;
-  font-family: var(--font-sans);
-  font-size: max(10px, 1cqw);
-  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 1.05em;
+  box-shadow: 0 0.8em 1.8em rgb(0 0 0 / 45%);
+  transform: translateX(-50%);
 }
 
 .toast i {
-  flex: none;
-  width: 1.1em;
-  height: 1.1em;
-  border-radius: 0.3em;
-  background: #ffd65c;
+  width: 0.5em;
+  height: 0.5em;
+  border-radius: 50%;
+  background: #22c9ea;
 }
 
 .key-enter-active,
-.toast-enter-active {
-  transition: opacity 0.2s var(--ease), transform 0.3s var(--ease-out);
-}
-
 .key-leave-active,
+.toast-enter-active,
 .toast-leave-active {
-  transition: opacity 0.2s var(--ease);
+  transition: opacity 0.2s var(--ease), transform 0.22s var(--ease-out);
 }
 
-.key-enter-from {
-  opacity: 0;
-  transform: translateX(-50%) scale(0.8);
-}
-
-.toast-enter-from {
-  opacity: 0;
-  transform: translateY(-30%);
-}
-
+.key-enter-from,
 .key-leave-to,
+.toast-enter-from,
 .toast-leave-to {
   opacity: 0;
+  transform: translate(-50%, 6px) scale(0.94);
 }
 
-/* 跨屏涟漪 */
 .burst {
   position: absolute;
   z-index: 4;
-  width: 0;
-  height: 0;
   pointer-events: none;
 }
 
 .burst i {
   position: absolute;
-  left: -3cqw;
-  top: -3cqw;
-  width: 6cqw;
-  height: 6cqw;
-  border: 1.5px solid var(--signal);
+  left: 0;
+  top: 0;
+  width: 5.5cqw;
+  height: 5.5cqw;
+  border: 1.5px solid var(--accent);
   border-radius: 50%;
+  transform: translate(-50%, -50%) scale(0.15);
   opacity: 0;
+  animation: ripple 0.78s var(--ease-out) forwards;
 }
 
-.burst--remote i {
-  border-color: var(--remote);
-}
-
-.burst--win i {
-  border-color: var(--win);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .burst i {
-    animation: ripple 0.85s var(--ease-out) forwards;
-  }
-
-  .burst i:nth-child(2) {
-    animation-delay: 0.08s;
-  }
-
-  .burst i:nth-child(3) {
-    animation-delay: 0.16s;
-  }
+.burst i:nth-child(2) {
+  border-color: var(--accent-ice);
+  animation-delay: 0.08s;
 }
 
 @keyframes ripple {
-  from {
+  0% {
     opacity: 0.9;
-    transform: scale(0.1);
+    transform: translate(-50%, -50%) scale(0.15);
   }
-  to {
+  100% {
     opacity: 0;
-    transform: scale(1.4);
+    transform: translate(-50%, -50%) scale(1.7);
   }
 }
 
-/* 光标 */
+/* 光标 + 光学透镜圆环 */
 .cursor {
   position: absolute;
-  z-index: 5;
-  width: 0;
-  height: 0;
+  z-index: 6;
   pointer-events: none;
+  transform: translate(-2px, -2px);
+  transition: transform 0.08s var(--ease);
+}
+
+.cursor.is-down {
+  transform: translate(-2px, -2px) scale(0.86);
+}
+
+.cursor__lens {
+  position: absolute;
+  left: -13px;
+  top: -13px;
+  width: 32px;
+  height: 32px;
+  border: 1px solid rgb(92 150 255 / 45%);
+  border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, rgb(255 255 255 / 38%), rgb(50 118 243 / 12%) 60%, transparent 100%);
+  box-shadow: 0 2px 10px rgb(50 118 243 / 24%);
 }
 
 .cursor svg {
-  position: absolute;
-  left: -2px;
-  top: -2px;
-  max-width: none;
-  fill: #111;
-  stroke: #fff;
-  stroke-width: 1.5;
-  stroke-linejoin: round;
-  filter: drop-shadow(0 2px 3px rgb(0 0 0 / 60%));
-  transform-origin: 2px 2px;
-  transition: transform 0.12s var(--ease);
+  position: relative;
+  fill: #fff;
+  stroke: #0d1016;
+  stroke-width: 1.3;
+  filter: drop-shadow(0 2px 4px rgb(0 0 0 / 32%));
 }
 
-.cursor.is-down svg {
-  transform: scale(0.82);
-}
-
-.cursor__halo {
-  position: absolute;
-  left: -14px;
-  top: -14px;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  background: radial-gradient(circle, rgb(200 255 46 / 45%), transparent 70%);
-  transition: background 0.25s var(--ease);
-}
-
-.stage.is-remote .cursor__halo {
-  background: radial-gradient(circle, rgb(255 174 61 / 50%), transparent 70%);
-}
-
-.stage.is-win .cursor__halo {
-  background: radial-gradient(circle, rgb(90 200 255 / 50%), transparent 70%);
-}
-
-/* 设备名 */
 .dlabel {
   position: absolute;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: max(8px, 0.72cqw);
-  line-height: 1;
-  white-space: nowrap;
-  transition: color 0.25s var(--ease);
-}
-
-.dlabel::before {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--signal);
-  content: "";
-}
-
-.dlabel--remote::before {
-  background: var(--remote);
-}
-
-.dlabel--win::before {
-  background: var(--win);
-}
-
-.dlabel small {
-  padding: 1px 6px;
-  border: 1px solid var(--line-2);
+  z-index: 4;
+  padding: 2px 8px;
+  border: 1px solid transparent;
   border-radius: 999px;
   color: var(--text-3);
-  font-size: 0.85em;
+  font-family: var(--font-mono);
+  font-size: clamp(10px, 1.05cqw, 12px);
+  transition: color 0.22s var(--ease), background-color 0.22s var(--ease), border-color 0.22s var(--ease);
 }
 
 .dlabel.is-on {
-  color: var(--text);
+  border-color: var(--line);
+  background: var(--porcelain);
+  color: var(--accent);
+  font-weight: 600;
 }
 
-@media (max-width: 720px) {
-  .dlabel small {
-    display: none;
-  }
-
-  .dlabel::before {
-    width: 4px;
-    height: 4px;
-  }
-}
-
-/* HUD：键鼠此刻在哪台 */
+/* 舞台底栏 HUD */
 .hero__hud {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px 24px;
-  margin-top: 26px;
+  gap: 10px 14px;
+  padding: 12px 6px 2px;
 }
 
 .devs {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 0;
-  margin: 0;
-  color: var(--text-3);
-  font-size: 0.8125rem;
   list-style: none;
+  font-size: 0.78rem;
 }
 
 .devs__kbd {
   margin-right: 4px;
+  color: var(--text-3);
   font-family: var(--font-mono);
-  font-size: 0.75rem;
+  font-size: 0.72rem;
 }
 
 .devs li:not(.devs__kbd) {
-  --dev: var(--signal);
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
-  border: 1px solid var(--line-2);
+  padding: 4px 10px;
+  border: 1px solid transparent;
   border-radius: 999px;
-  transition: color 0.25s var(--ease), border-color 0.25s var(--ease), background-color 0.25s var(--ease);
+  color: var(--text-3);
+  transition:
+    color 0.22s var(--ease),
+    background-color 0.22s var(--ease),
+    border-color 0.22s var(--ease);
 }
 
-.devs li.is-remote {
-  --dev: var(--remote);
-}
-
-.devs li.is-win {
-  --dev: #5ac8ff;
-}
-
-.devs b {
-  color: var(--text-2);
-  font-weight: 500;
+.devs li:not(.devs__kbd)::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
+  content: "";
+  transition: background-color 0.22s var(--ease), box-shadow 0.22s var(--ease);
 }
 
 .devs li.is-on {
-  border-color: var(--dev);
-  background: color-mix(in srgb, var(--dev) 12%, transparent);
+  border-color: var(--line);
+  background: var(--porcelain);
   color: var(--text);
 }
 
-.devs li.is-on b {
-  color: var(--dev);
+.devs li.is-on::before {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.devs b {
+  font-weight: 600;
+}
+
+.devs span {
+  color: var(--text-3);
+}
+
+.devs li.is-on span {
+  color: var(--text-2);
+}
+
+.hud__right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hud__link {
+  color: var(--text-3);
+  font-size: 0.72rem;
 }
 
 .hero__pause {
-  min-height: 36px;
-  padding: 0 14px;
-  border: 1px solid var(--line-2);
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
   border-radius: 999px;
-  background: transparent;
+  background: var(--porcelain);
   color: var(--text-2);
-  font-family: var(--font-sans);
   font-size: 0.75rem;
+  font-weight: 500;
   cursor: pointer;
-  transition: color 0.18s var(--ease), border-color 0.18s var(--ease);
+  transition: border-color 0.16s var(--ease), color 0.16s var(--ease);
 }
 
 .hero__pause:hover {
-  border-color: var(--text-2);
+  border-color: var(--accent-border);
   color: var(--text);
 }
 </style>

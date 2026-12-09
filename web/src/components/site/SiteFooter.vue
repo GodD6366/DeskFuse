@@ -6,7 +6,7 @@ const groups = [
   {
     title: '产品',
     links: [
-      { label: '上手试', href: '#lab' },
+      { label: '直接试试', href: '#lab' },
       { label: '隐私', href: '#privacy' },
       { label: '对比', href: '#compare' },
       { label: '下载', href: '#download' },
@@ -26,7 +26,7 @@ const groups = [
     links: [
       { label: 'GitHub', href: REPOSITORY_URL },
       { label: '反馈问题', href: `${REPOSITORY_URL}/issues/new` },
-      { label: '已报告的问题', href: `${REPOSITORY_URL}/issues` },
+      { label: '问题列表', href: `${REPOSITORY_URL}/issues` },
       { label: '安全说明', href: `${REPOSITORY_URL}/blob/main/SECURITY.md` },
     ],
   },
@@ -42,7 +42,7 @@ const groups = [
             <img :src="asset('assets/icon.png')" alt="" width="28" height="28" />
             <span>DeskFuse</span>
           </a>
-          <p>一套键鼠，连接每台电脑。</p>
+          <p>一套键鼠，管桌上所有电脑。</p>
         </div>
         <nav v-for="group in groups" :key="group.title" class="footer__group" :aria-label="group.title">
           <h2>{{ group.title }}</h2>
@@ -55,11 +55,13 @@ const groups = [
           >{{ link.label }}</a>
         </nav>
       </div>
+
       <p class="footer__word" aria-hidden="true">DeskFuse</p>
+
       <div class="footer__bottom">
         <span>© 2026 DeskFuse</span>
         <span>本地直连 · 不经过云端</span>
-        <span>源代码与许可见 <a class="link" :href="`${REPOSITORY_URL}/blob/main/LICENSE`" target="_blank" rel="noopener">LICENSE</a></span>
+        <span>开源代码与协议见 <a class="link" :href="`${REPOSITORY_URL}/blob/main/LICENSE`" target="_blank" rel="noopener">LICENSE</a></span>
       </div>
     </div>
   </footer>
@@ -69,9 +71,9 @@ const groups = [
 .footer {
   position: relative;
   z-index: 1;
-  padding: 72px 0 28px;
+  padding: 68px 0 28px;
   border-top: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--stage);
   overflow: hidden;
 }
 
@@ -91,6 +93,7 @@ const groups = [
 
 .footer__brand img {
   border-radius: 7px;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 14%);
 }
 
 .footer__brand p {
@@ -109,9 +112,9 @@ const groups = [
   margin-bottom: 6px;
   color: var(--text-3);
   font-family: var(--font-mono);
-  font-size: 0.6875rem;
-  font-weight: 400;
-  letter-spacing: 0.08em;
+  font-size: 0.7rem;
+  font-weight: 500;
+  letter-spacing: 0.06em;
 }
 
 .footer__group a {
@@ -122,21 +125,21 @@ const groups = [
   color: var(--text-2);
   font-size: 0.875rem;
   text-decoration: none;
-  transition: color 0.18s var(--ease);
+  transition: color 0.16s var(--ease);
 }
 
 .footer__group a:hover {
-  color: var(--signal);
+  color: var(--accent);
 }
 
 .footer__word {
-  margin: 48px 0 12px;
+  margin: 40px 0 12px;
   color: transparent;
-  font-size: clamp(4rem, 17vw, 15rem);
+  font-size: clamp(3.8rem, 15vw, 13rem);
   font-weight: 700;
-  letter-spacing: -0.05em;
-  line-height: 0.85;
-  -webkit-text-stroke: 1px rgb(255 255 255 / 10%);
+  letter-spacing: -0.045em;
+  line-height: 0.86;
+  -webkit-text-stroke: 1px var(--line-strong);
   user-select: none;
 }
 

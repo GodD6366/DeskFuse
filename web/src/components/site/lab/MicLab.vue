@@ -1,26 +1,41 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import Wire from '../Wire.vue'
 import { useReducedMotion } from '../../../composables/useMotion'
 
 /**
- * 按住说话：MacBook Pro 的麦克风变成 Mac mini 上的虚拟输入设备。
- * 可选使用访客自己的麦克风，音量只在浏览器内本地分析，不上传、不录音。
+ * 麦克风共享演示：
+ * - MacBook Pro 的麦克风成为 Mac mini 上的虚拟麦克风；
+ * - 精密游标刻度条：31 根刻度逢 5 加长加亮、两端渐隐，声压采用指数阻尼，dB 读数等宽对齐不晃。
  */
 const BARS = 28
+const TICKS = 31
 const levels = ref<number[]>(Array(BARS).fill(0.04))
+const smoothLevel = ref(0)
 const talking = ref(false)
 const real = ref<'off' | 'starting' | 'on' | 'denied' | 'unsupported'>('off')
 const pulse = ref(0)
 const reduced = useReducedMotion()
+
 let frame = 0
 let stream: MediaStream | undefined
 let audio: AudioContext | undefined
 let analyser: AnalyserNode | undefined
 let data: Uint8Array<ArrayBuffer> | undefined
 let t = 0
+let lastTime = performance.now()
 
-function loop() {
+const dbReadout = computed(() => {
+  if (smoothLevel.value < 0.02) return '-∞ dB'
+  const db = Math.round(20 * Math.log10(Math.max(0.01, smoothLevel.value)))
+  return `${db > -1 ? '0' : db} dB`
+})
+
+const activeTickIndex = computed(() => Math.round(smoothLevel.value * (TICKS - 1)))
+
+function loop(now: number) {
+  const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000))
+  lastTime = now
   t += 1
   let source = 0
   if (analyser && data) {
@@ -29,23 +44,38 @@ function loop() {
     for (const v of data) sum += ((v - 128) / 128) ** 2
     source = Math.min(1, Math.sqrt(sum / data.length) * 5)
   } else if (talking.value) {
-    source = 0.35 + 0.45 * Math.abs(Math.sin(t / 7)) * (0.6 + Math.random() * 0.4)
+    source = 0.34 + 0.48 * Math.abs(Math.sin(t / 7)) * (0.62 + Math.random() * 0.38)
   }
+
+  // 快起慢落指数阻尼，像真实调音台音量表
+  const rate = source > smoothLevel.value ? 18 : 7.5
+  smoothLevel.value += (source - smoothLevel.value) * (1 - Math.exp(-rate * dt))
+
   const next = levels.value.slice(1)
   next.push(Math.max(0.04, source))
   levels.value = next
   if (source > 0.15 && t % 6 === 0) pulse.value++
-  frame = requestAnimationFrame(loop)
+
+  if (talking.value || real.value === 'on' || smoothLevel.value > 0.012) {
+    frame = requestAnimationFrame(loop)
+  } else {
+    smoothLevel.value = 0
+    frame = 0
+  }
 }
 
 function ensureLoop() {
-  if (!frame) frame = requestAnimationFrame(loop)
+  if (!frame) {
+    lastTime = performance.now()
+    frame = requestAnimationFrame(loop)
+  }
 }
 
 function press() {
   talking.value = true
   ensureLoop()
 }
+
 function release() {
   talking.value = false
 }
@@ -105,11 +135,29 @@ const live = () => talking.value || real.value === 'on'
           </li>
           <li><span>AirPods Pro</span><small>未连接</small></li>
         </ul>
-        <p class="snd__label">输入电平</p>
-        <div class="meter" aria-hidden="true">
-          <i v-for="n in 16" :key="n" :class="{ 'is-on': levels[BARS - 1] * 16 >= n }"></i>
+
+        <div class="snd__head">
+          <p class="snd__label">输入音量</p>
+          <span class="snd__db tnum" :class="{ 'is-live': live() }">{{ dbReadout }}</span>
         </div>
-        <p class="snd__app"><span :class="{ 'is-live': live() }"></span>{{ live() ? '会议软件正在收到声音' : '会议软件：等待声音输入' }}</p>
+
+        <!-- 精密游标音量刻度：逢 5 加长加亮，两端渐隐 -->
+        <div class="vernier" aria-hidden="true">
+          <i
+            v-for="idx in TICKS"
+            :key="idx"
+            :class="{
+              'is-major': (idx - 1) % 5 === 0,
+              'is-on': smoothLevel > 0.015 && idx - 1 <= activeTickIndex,
+              'is-tip': smoothLevel > 0.015 && idx - 1 === activeTickIndex,
+            }"
+          ></i>
+        </div>
+
+        <p class="snd__app">
+          <span :class="{ 'is-live': live() }"></span>
+          {{ live() ? '会议软件正在收到声音' : '会议软件：等待声音输入' }}
+        </p>
       </div>
     </div>
 
@@ -135,17 +183,19 @@ const live = () => talking.value || real.value === 'on'
           @keydown.enter.prevent="press"
           @keyup.enter="release"
         >
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" /></svg>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21" />
+          </svg>
           {{ talking ? '正在说话…' : '按住说话' }}
         </button>
         <button type="button" class="real" :disabled="real === 'starting'" @click="toggleReal">
           {{ real === 'on' ? '关闭我的麦克风' : real === 'starting' ? '正在请求权限…' : '用我自己的麦克风试试' }}
         </button>
         <p class="mic__note" role="status">
-          <template v-if="real === 'denied'">没有拿到麦克风权限。可以在浏览器地址栏的权限设置里允许后再试，或者直接用「按住说话」。</template>
-          <template v-else-if="real === 'unsupported'">这个浏览器不支持麦克风访问，用「按住说话」体验即可。</template>
-          <template v-else-if="real === 'on'">正在用你的麦克风驱动波形。声音只在本页面里计算音量，不录音、不上传。</template>
-          <template v-else>在 DeskFuse 里，这一端的声音会实时出现在 Mac mini 的输入设备里。</template>
+          <template v-if="real === 'denied'">没拿到麦克风权限。点一下浏览器地址栏的权限图标允许后再试，或者直接用「按住说话」。</template>
+          <template v-else-if="real === 'unsupported'">这个浏览器不支持调用麦克风，直接用「按住说话」试试就行。</template>
+          <template v-else-if="real === 'on'">已经接上你的麦克风，试着说句话。声音只在本机浏览器里测音量，不录音也不上传。</template>
+          <template v-else>在 DeskFuse 里，这边说的话会实时传到 Mac mini 的麦克风里。</template>
         </p>
       </div>
     </div>
@@ -154,26 +204,44 @@ const live = () => talking.value || real.value === 'on'
 
 <style scoped>
 .device__body {
-  min-height: 340px;
+  min-height: 344px;
 }
 
 .snd {
   display: grid;
   align-content: start;
-  gap: 10px;
+  gap: 12px;
+}
+
+.snd__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
 }
 
 .snd__label {
   color: var(--text-3);
   font-family: var(--font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.7rem;
+}
+
+.snd__db {
+  color: var(--text-3);
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition: color 0.18s var(--ease);
+}
+
+.snd__db.is-live {
+  color: var(--accent);
 }
 
 .snd__list {
   display: grid;
   padding: 0;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
+  background: var(--stage);
   list-style: none;
   overflow: hidden;
 }
@@ -201,45 +269,64 @@ const live = () => talking.value || real.value === 'on'
 }
 
 .snd__list .is-selected {
-  background: var(--signal-dim);
+  background: var(--accent-wash);
+  font-weight: 500;
 }
 
 .snd__list .is-selected span::before {
-  margin-right: 8px;
-  color: var(--signal);
+  margin-right: 7px;
+  color: var(--accent);
   content: "✓";
 }
 
 .snd__list .is-selected small {
-  color: var(--remote);
+  color: var(--accent);
 }
 
-.meter {
+/* 精密游标刻度尺：逢 5 加长加亮，两端渐隐 */
+.vernier {
   display: grid;
-  grid-template-columns: repeat(16, 1fr);
+  grid-template-columns: repeat(31, 1fr);
+  align-items: end;
   gap: 3px;
+  height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--stage);
+  mask-image: linear-gradient(90deg, rgb(0 0 0 / 30%), #000 12%, #000 88%, rgb(0 0 0 / 30%));
+  -webkit-mask-image: linear-gradient(90deg, rgb(0 0 0 / 30%), #000 12%, #000 88%, rgb(0 0 0 / 30%));
 }
 
-.meter i {
-  height: 10px;
-  border-radius: 2px;
-  background: rgb(255 255 255 / 8%);
-  transition: background-color 0.08s linear;
+.vernier i {
+  justify-self: center;
+  width: 2px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  transition: background-color 0.08s linear, height 0.1s var(--ease);
 }
 
-.meter i.is-on {
-  background: var(--signal);
+.vernier i.is-major {
+  height: 15px;
+  background: var(--text-3);
 }
 
-.meter i.is-on:nth-child(n + 13) {
-  background: var(--remote);
+.vernier i.is-on {
+  background: var(--accent);
+}
+
+.vernier i.is-tip {
+  height: 19px;
+  background: var(--accent-ice);
+  box-shadow: 0 0 8px var(--accent-glow);
 }
 
 .snd__app {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 4px;
   color: var(--text-2);
   font-size: 0.8125rem;
 }
@@ -248,19 +335,19 @@ const live = () => talking.value || real.value === 'on'
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--text-3);
+  background: var(--line-strong);
 }
 
 .snd__app span.is-live {
-  background: var(--signal);
-  box-shadow: 0 0 0 4px var(--signal-dim);
+  background: var(--success);
+  box-shadow: 0 0 0 4px var(--success-soft);
 }
 
 .mic {
   display: grid;
   align-content: start;
   justify-items: center;
-  gap: 16px;
+  gap: 15px;
 }
 
 .wave {
@@ -268,14 +355,20 @@ const live = () => talking.value || real.value === 'on'
   align-items: center;
   gap: 4px;
   width: 100%;
-  height: 120px;
+  height: 112px;
+  padding: 8px 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--stage);
+  mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
 }
 
 .wave i {
   flex: 1;
   height: 100%;
-  border-radius: 3px;
-  background: linear-gradient(180deg, var(--remote), rgb(255 174 61 / 30%));
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--accent-ice), var(--accent));
   transform-origin: center;
 }
 
@@ -283,47 +376,49 @@ const live = () => talking.value || real.value === 'on'
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  width: min(100%, 280px);
-  min-height: 64px;
-  border: 1px solid var(--remote);
+  gap: 9px;
+  width: min(100%, 260px);
+  min-height: 54px;
+  border: 1px solid var(--accent-border);
   border-radius: 999px;
-  background: transparent;
-  color: var(--remote);
-  font-size: 1rem;
-  font-weight: 500;
+  background: var(--stage);
+  color: var(--accent);
+  font-size: 0.95rem;
+  font-weight: 600;
   cursor: pointer;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  box-shadow: var(--shadow-card);
   transition:
-    background-color 0.15s var(--ease),
-    color 0.15s var(--ease),
-    transform 0.15s var(--ease),
-    box-shadow 0.15s var(--ease);
+    background-color 0.14s var(--ease),
+    color 0.14s var(--ease),
+    transform 0.12s var(--ease-out),
+    box-shadow 0.14s var(--ease);
 }
 
 .talk.is-on {
-  background: var(--remote);
-  color: #1a1000;
-  box-shadow: 0 0 0 8px var(--remote-dim);
-  transform: scale(0.98);
+  background: var(--accent);
+  color: #ffffff;
+  box-shadow: 0 0 0 6px var(--accent-soft);
+  transform: scale(0.97);
 }
 
 .real {
-  min-height: 38px;
-  padding: 0 16px;
-  border: 1px solid var(--line-2);
+  min-height: 36px;
+  padding: 0 15px;
+  border: 1px solid var(--line-strong);
   border-radius: 999px;
-  background: transparent;
+  background: var(--porcelain);
   color: var(--text-2);
-  font-size: 0.8125rem;
+  font-size: 0.8rem;
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.18s var(--ease), color 0.18s var(--ease);
+  transition: border-color 0.16s var(--ease), color 0.16s var(--ease);
 }
 
 .real:hover:not(:disabled) {
-  border-color: var(--text-2);
+  border-color: var(--accent-border);
   color: var(--text);
 }
 

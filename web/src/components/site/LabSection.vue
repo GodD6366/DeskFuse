@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import GlyphIcon from '../GlyphIcon.vue'
+import LiquidGlassDock from './LiquidGlassDock.vue'
 import ClipboardLab from './lab/ClipboardLab.vue'
 import FilesLab from './lab/FilesLab.vue'
 import MicLab from './lab/MicLab.vue'
@@ -19,32 +19,41 @@ interface Experiment {
 
 const experiments: Experiment[] = [
   {
-    id: 'clipboard', name: '剪贴板', icon: 'clipboard',
+    id: 'clipboard',
+    name: '剪贴板',
+    icon: 'clipboard',
     title: '这台复制，那台粘贴。',
-    body: '文字、图片和原生剪贴板格式在电脑之间同步。历史按类型分组，图片里的文字也能搜。',
-    try: '在 Mac mini 上点任意一条「复制」，再到 MacBook Pro 的历史里搜「发票」——截图里的字也能搜到。',
-    note: '剪贴板内容不会写进诊断文件',
+    body: '文字、图片、代码、文件，在这台复制、那台就能直接粘，原来的格式也不会丢。历史自动分类，鼠标悬停就能看大预览，收藏和自定义列表也会跨设备同步，连截图里的字都能搜出来。',
+    try: '在左边的 Mac mini 点一下「复制」，再到右边搜「发票」——截图里的字也能找到。',
+    note: '历史只存在你自己的电脑里，不上传云端',
   },
   {
-    id: 'files', name: '文件', icon: 'folder',
+    id: 'files',
+    name: '文件',
+    icon: 'folder',
     title: '整个文件夹，拖过去就行。',
-    body: '文件和整个文件夹直接发到另一台。暂时用不上的，先放进暂存抽屉，需要时再拖出来。',
-    try: '把 Mac mini 里的文件拖到 MacBook Pro，或者拖进暂存抽屉；也可以直接点「发送」「暂存」。',
-    note: '收到的文件默认放进「下载」，位置可改',
+    body: '单个文件或整个文件夹，拖过去就能发。一时用不上的先丢进暂存抽屉，回头再拖出来用。',
+    try: '把左边的文件拖到右边，或丢进底下的暂存抽屉；直接点「发送」「暂存」也行。',
+    note: '收到的文件默认放进「下载」文件夹，随时可以换目录',
   },
   {
-    id: 'mic', name: '麦克风', icon: 'mic',
+    id: 'mic',
+    name: '麦克风',
+    icon: 'mic',
     title: '借另一台的麦克风来用。',
-    body: '开会、录音或语音输入时，另一台 Mac 的麦克风会变成这台电脑上的虚拟输入设备，不用把耳机搬来搬去。',
-    try: '按住 MacBook Pro 上的「按住说话」，或者打开你自己的麦克风试试。',
-    note: '默认关闭，每台设备可单独开关',
+    body: '开会、录音、语音输入时，直接把另一台 Mac 的麦克风借过来用，不用把耳机摘来戴去，也不用反复切蓝牙。',
+    try: '按住右边的「按住说话」，或者直接打开你自己的麦克风试一下。',
+    note: '仅支持 Mac 之间 · 默认关闭，按需开启',
   },
   {
-    id: 'remote', name: '远程应用', icon: 'window', badge: 'Beta',
+    id: 'remote',
+    name: '远程应用',
+    icon: 'window',
+    badge: '测试中',
     title: '重活交给另一台，窗口留在手边。',
-    body: '把 Xcode、Final Cut 这类吃内存和显卡的应用放在另一台 Mac 运行，这台只负责窗口、输入和显示。每个应用一个独立窗口，不是整块屏幕投屏。',
-    try: '点 MacBook Pro 上的应用，看它的窗口出现在 Mac mini 上。',
-    note: '默认使用独立虚拟屏；虚拟屏仍属实验性功能',
+    body: '把 Xcode、Final Cut 这些吃配置的重软件留在主力 Mac 上跑，只把它的窗口拉到眼前来用——像本地软件一样独立成窗，不用把一整块屏幕投过来。',
+    try: '点右边 MacBook Pro 上的应用图标，它的窗口就会直接出现在左边。',
+    note: '仅支持 Mac 之间 · 后台独立运行，不挡对方桌面',
   },
 ]
 
@@ -66,22 +75,6 @@ function select(id: string) {
   window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
 }
 
-function onKey(event: KeyboardEvent, index: number) {
-  const map: Record<string, number> = {
-    ArrowRight: index + 1,
-    ArrowDown: index + 1,
-    ArrowLeft: index - 1,
-    ArrowUp: index - 1,
-    Home: 0,
-    End: experiments.length - 1,
-  }
-  if (!(event.key in map)) return
-  event.preventDefault()
-  const next = (map[event.key] + experiments.length) % experiments.length
-  select(experiments[next].id)
-  requestAnimationFrame(() => document.querySelectorAll<HTMLButtonElement>('.lab__tab')[next]?.focus())
-}
-
 onMounted(() => {
   const id = new URLSearchParams(window.location.search).get('lab')
   if (id && experiments.some((e) => e.id === id)) active.value = id
@@ -92,45 +85,37 @@ onMounted(() => {
   <section id="lab" class="section lab">
     <div class="page">
       <header class="section-head reveal">
-        <p class="tag">上手试 · 全部可交互</p>
-        <h2>别只看介绍，<br />在这里直接试。</h2>
-        <p>下面每一块都是能操作的演示。数据都是演示用的，交互方式和 DeskFuse 里一致。</p>
+        <p class="tag">直接试试</p>
+        <h2>别光看介绍，<br />动手点点看。</h2>
+        <p>下面都是可以点的模拟演示，手感跟装到电脑上差不多。</p>
       </header>
 
-      <div class="lab__tabs" role="tablist" aria-label="DeskFuse 功能演示">
-        <button
-          v-for="(item, i) in experiments"
-          :key="item.id"
-          class="lab__tab"
-          :class="{ 'is-active': active === item.id }"
-          type="button"
-          role="tab"
-          :aria-selected="active === item.id"
-          :aria-controls="`lab-panel-${item.id}`"
-          :tabindex="active === item.id ? 0 : -1"
-          @click="select(item.id)"
-          @keydown="onKey($event, i)"
-        >
-          <GlyphIcon :name="item.icon" :size="18" />
-          <span>{{ item.name }}</span>
-        </button>
+      <div class="lab__dockwrap reveal">
+        <LiquidGlassDock
+          :items="experiments"
+          :model-value="active"
+          aria-label="DeskFuse 功能演示"
+          @update:model-value="select"
+        />
       </div>
 
       <Transition name="lab-swap" mode="out-in">
         <article
           :id="`lab-panel-${current.id}`"
           :key="current.id"
-          class="lab__panel"
+          class="lab__panel stage-sheet"
           role="tabpanel"
-          :aria-label="current.name"
+          :aria-labelledby="`lab-tab-${current.id}`"
         >
           <div class="lab__copy">
-            <h3>{{ current.title }}<span v-if="current.badge" class="badge">{{ current.badge }}</span></h3>
+            <h3>
+              {{ current.title }}<span v-if="current.badge" class="badge">{{ current.badge }}</span>
+            </h3>
             <p class="lab__body">{{ current.body }}</p>
             <p class="lab__try"><span>试试看</span>{{ current.try }}</p>
             <p class="lab__note">{{ current.note }}</p>
           </div>
-          <div class="lab__demo">
+          <div class="lab__demo canvas-well">
             <component :is="components[current.id]" />
           </div>
         </article>
@@ -140,90 +125,52 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.lab__tabs {
-  display: flex;
-  gap: 6px;
-  margin-bottom: 28px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: rgb(255 255 255 / 2%);
-  width: fit-content;
-  max-width: 100%;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.lab__tab {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  min-height: 42px;
-  padding: 0 18px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 0.9375rem;
-  cursor: pointer;
-  transition:
-    background-color 0.2s var(--ease),
-    color 0.2s var(--ease);
-}
-
-.lab__tab:hover {
-  color: var(--text);
-}
-
-.lab__tab.is-active {
-  background: var(--signal);
-  color: var(--signal-ink);
-  font-weight: 500;
+.lab__dockwrap {
+  margin-bottom: 24px;
 }
 
 .lab__panel {
   display: grid;
-  grid-template-columns: minmax(240px, 0.36fr) minmax(0, 1fr);
-  gap: clamp(28px, 4vw, 56px);
+  grid-template-columns: minmax(250px, 0.36fr) minmax(0, 1fr);
+  gap: clamp(24px, 3.6vw, 44px);
   align-items: start;
-  padding: clamp(20px, 3vw, 36px);
-  border: 1px solid var(--line);
-  border-radius: 22px;
-  background: rgb(12 14 17 / 88%);
+  padding: clamp(20px, 2.8vw, 32px);
 }
 
 .lab__copy {
   display: grid;
   gap: 16px;
-  padding-top: 8px;
+  padding-top: 6px;
 }
 
 .lab__copy h3 {
-  font-size: var(--t-h3);
+  font-size: clamp(1.28rem, 1.12rem + 0.55vw, 1.62rem);
+  line-height: 1.25;
 }
 
 .lab__body {
   color: var(--text-2);
-  line-height: 1.75;
+  line-height: 1.72;
 }
 
 .lab__try {
   display: grid;
   gap: 6px;
-  padding: 14px 16px;
-  border-left: 2px solid var(--signal);
-  background: var(--signal-dim);
-  border-radius: 0 8px 8px 0;
-  font-size: 0.9375rem;
+  padding: 13px 15px;
+  border: 1px solid var(--line);
+  border-inline-start: 2.5px solid var(--accent);
+  border-radius: 12px;
+  background: var(--accent-wash);
+  font-size: 0.9rem;
   line-height: 1.6;
 }
 
 .lab__try span {
-  color: var(--signal);
+  color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 0.6875rem;
-  letter-spacing: 0.08em;
+  font-size: 0.7rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
 }
 
 .lab__note {
@@ -233,16 +180,18 @@ onMounted(() => {
 
 .lab__demo {
   min-width: 0;
+  padding: 16px;
+  border-radius: 18px;
 }
 
 .lab-swap-enter-active,
 .lab-swap-leave-active {
-  transition: opacity 0.2s var(--ease), transform 0.2s var(--ease);
+  transition: opacity 0.2s var(--ease), transform 0.22s var(--ease-out);
 }
 
 .lab-swap-enter-from {
   opacity: 0;
-  transform: translateY(10px);
+  transform: translateY(8px);
 }
 
 .lab-swap-leave-to {
@@ -264,11 +213,10 @@ onMounted(() => {
 @media (max-width: 640px) {
   .lab__panel {
     padding: 16px;
-    border-radius: 16px;
   }
 
-  .lab__tab {
-    padding: 0 14px;
+  .lab__demo {
+    padding: 12px;
   }
 }
 </style>
