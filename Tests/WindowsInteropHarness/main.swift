@@ -32,6 +32,9 @@ private final class Harness {
     let syncCollections: Bool
     /// 开启后协商文件传输（含独立传输链路），自动接收对端发来的文件并落到 `<dir>/downloads`。
     let transferDirectory: URL?
+    var shelfEnvironment: InputEnvironmentEngine?
+    var shelfParticipant = false
+    var directShelf = NativeFileShelf()
     var transferConnection: TransferConnection?
     var transferBulk: ClipboardBulkTransport?
     var lastTransferLog = ""
@@ -139,6 +142,7 @@ private final class Harness {
     func openMain(peer: TrustedPeer) async {
         do {
             var caps: ControlCapabilities = [.heartbeat, .clipboard, .input, .inputTrackpad]
+            if shelfEnvironment != nil { caps.formUnion([.sharedShelf, .inputEnvironment]) }
             if syncCollections { caps.insert(.clipboardCollections) }
             if transferDirectory != nil { caps.formUnion([.transfer, .bulk]) }
             let options = ControlSessionOptions(
@@ -227,6 +231,22 @@ private final class Harness {
             bulk.onClosed = { [weak connection] in hlog("TRANSFER bulk closed"); try? connection?.bulkClosed() }
             transferBulk = bulk
             transferConnection = connection
+            if shelfEnvironment != nil {
+                connection.shelfAdmitted = { [weak self] in self?.shelfParticipant == true }
+                connection.onShelfEvent = { event in
+                    switch event {
+                    case let .participation(enabled): hlog("SHELF peer=\(enabled)")
+                    case .show: hlog("SHELF revealed")
+                    case let .offered(id, _): hlog("SHELF offered=\(id)")
+                    case let .ready(id, url): hlog("SHELF ready=\(id) path=\(url.path)")
+                    case let .consumed(id): hlog("SHELF consumed=\(id)")
+                    case let .withdrawn(id): hlog("SHELF withdrawn=\(id)")
+                    case let .failed(id, reason): hlog("SHELF failed=\(id) reason=\(reason)")
+                    case .closed: hlog("SHELF closed")
+                    }
+                }
+                try await connection.sendShelfParticipation(shelfParticipant)
+            }
             hlog("TRANSFER ready link=\(node.transferLinkAvailable) largeChunks=\(node.largeTransferChunksAvailable) dataStreams=\(node.dataStreamsAvailable)")
         } catch {
             hlog("TRANSFER setup failed \(error)")
@@ -258,6 +278,29 @@ private final class Harness {
             sendSemantic(usage: UInt16(parts.count > 1 ? parts[1] : "4") ?? 4, down: false)
         case "leave":
             sendLeave()
+        case "shelfstage" where shelfEnvironment != nil && parts.count == 2:
+            directShelf.add([URL(fileURLWithPath: parts[1])])
+        case "shelfshow", "shelfadd", "shelfconsume", "shelfsend":
+            guard shelfEnvironment != nil, let connection = transferConnection else { return }
+            Task {
+                do {
+                    switch command {
+                    case "shelfshow": try await connection.showSharedShelf()
+                    case "shelfadd" where parts.count == 2:
+                        let id = UUID()
+                        try await connection.offerSharedShelf(itemID: id, url: URL(fileURLWithPath: parts[1]))
+                        hlog("SHELF shared=\(id)")
+                    case "shelfsend":
+                        try await directShelf.send { try await connection.share($0) }
+                        hlog("SHELF direct retained=\(directShelf.urls.count)")
+                    case "shelfconsume" where parts.count == 2:
+                        guard let id = UUID(uuidString: parts[1]) else { return }
+                        try await connection.consumeSharedShelf(itemID: id)
+                        hlog("SHELF removed=\(id)")
+                    default: break
+                    }
+                } catch { hlog("SHELF \(command) failed: \(error)") }
+            }
         case "sendfile":
             guard let connection = transferConnection, parts.count > 1 else { hlog("TRANSFER sendfile not ready"); return }
             let url = URL(fileURLWithPath: parts[1])
@@ -355,6 +398,27 @@ private final class Harness {
     }
 
     func receiveLease(_ message: InputLeaseWireMessage) {
+        if var environment = shelfEnvironment, let main, main.inputEnvironmentAvailable,
+           case let .controllerPresence(controller, ssid, preferred, claim, paused) = message {
+            let peer = main.snapshot.peer.fingerprint
+            let now = DispatchTime.now().uptimeNanoseconds / 1_000_000
+            environment.receivePresence(from: peer, isController: controller, ssid: ssid, preferred: preferred,
+                                        claimedAtMs: claim, receiverPaused: paused, nowMs: now,
+                                        trustedPeers: [peer], locality: .sameLan, includedInCurrentScene: true)
+            environment.tick(nowMs: now, trustedPeers: [peer], connectedPeers: [peer], activeIncomingPeer: nil, isActivelyControlling: false)
+            let snapshot = environment.snapshot(activeIncomingPeer: nil, connectedPeers: [peer])
+            let participates = main.sharedShelfAvailable && !snapshot.pendingTransition && snapshot.sameDeskPeers.contains(peer)
+                && snapshot.roleState == .controlled(controller: peer)
+            shelfEnvironment = environment
+            if participates != shelfParticipant {
+                shelfParticipant = participates
+                Task {
+                    do { try await transferConnection?.sendShelfParticipation(participates); hlog("SHELF local=\(participates)") }
+                    catch { hlog("SHELF participation failed: \(error)") }
+                }
+            }
+            return
+        }
         if targetOnly {
             receiveTargetLease(message)
             return
@@ -597,6 +661,7 @@ struct HarnessMain {
             let identity = try NativeIdentity.loadOrCreate(fileURL: directory.appendingPathComponent("identity.key"))
             hlog("IDENTITY device=\(DeviceID.description(identity.deviceID))")
             let harness = Harness(identity: identity, directory: directory, localName: name, initialText: initialText, autoInput: autoInput, targetOnly: targetOnly, syncCollections: syncCollections, transferDirectory: transferDirectory)
+            if arguments.contains("--shelf") { harness.shelfEnvironment = InputEnvironmentEngine(localDevice: identity.deviceID.fingerprint) }
             try await harness.start()
             while true { try await Task.sleep(for: .seconds(3600)) }
         } catch {

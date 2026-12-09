@@ -147,16 +147,12 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             _shell.ShowToast("已拒绝接收文件");
             _shell.RefreshNow();
         };
-        var acceptBtn = new Button { Style = DFTheme.Style("DFAccentButton"), Content = "接收并保存…" };
-        acceptBtn.Click += async (_, _) =>
+        var acceptBtn = new Button { Style = DFTheme.Style("DFAccentButton"), Content = "接收到下载" };
+        acceptBtn.Click += (_, _) =>
         {
-            var dest = await _shell.PickSaveFileAsync(t.Filename);
-            if (!string.IsNullOrWhiteSpace(dest))
-            {
-                _shell.Engine.AcceptFile(dest);
-                _shell.ShowToast($"开始接收 {t.Filename}");
-                _shell.RefreshNow();
-            }
+            acceptBtn.IsEnabled = declineBtn.IsEnabled = false;
+            _shell.Engine.AcceptFileToDownloads(t.OfferId);
+            _shell.RefreshNow();
         };
         btns.Children.Add(declineBtn);
         btns.Children.Add(acceptBtn);
@@ -301,7 +297,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         });
         dropStack.Children.Add(new TextBlock
         {
-            Text = "局域网直连 · 端到端 TLS 1.3 校验 · 接收方显式选择保存位置不覆盖原文件",
+            Text = "确认接收后保存到下载目录，同名文件或文件夹会保留两份。",
             FontSize = 12,
             Foreground = DFTheme.Brush("DFTertiaryTextBrush"),
             HorizontalAlignment = HorizontalAlignment.Center,

@@ -136,6 +136,7 @@ final class DevicesModel: ObservableObject {
     var switchingInput = false
     @Published var controlSession: DevicesPeerSession? { didSet { publishInputActivity() } }
     @Published var receiveOwner: DevicesPeerSession? { didSet { publishInputActivity() } }
+    lazy var sharedShelf = SharedFileShelf(model: self)
     var onInputActivityChanged: (@MainActor (Bool, Bool) -> Void)?
     enum InputStackOwner: Equatable {
         case armed

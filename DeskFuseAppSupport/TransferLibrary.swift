@@ -8,6 +8,9 @@ public actor TransferLibrary {
     public let source: TransferSourceStore
     public let clipboardSource: TransferSourceStore
     public let receiver: TransferReceiveStore
+    private let shelfDirectory: URL
+    let quotaBytes: UInt64
+    func openShelfCache() throws -> PeerShelfCache { try PeerShelfCache(parent: shelfDirectory, quotaBytes: quotaBytes) }
     private var lease: TransferLibraryLease?
     private var claims: [ObjectIdentifier: (version: UInt64, ids: Set<UUID>)] = [:]
     /// 启动时已存在的发送快照：重启后不再挂在任何连接上，只剩「重新发送」记录。
@@ -23,6 +26,9 @@ public actor TransferLibrary {
     }
     private init(directory: URL, quotaBytes: UInt64) throws {
         let lease = try TransferLibraryLease(directory: directory)
+        self.quotaBytes = quotaBytes
+        shelfDirectory = directory.appendingPathComponent("ShelfSessions", isDirectory: true)
+        if FileManager.default.fileExists(atPath: shelfDirectory.path) { try FileManager.default.removeItem(at: shelfDirectory) }
         source = try TransferSourceStore(directory: directory.appendingPathComponent("Source"), quotaBytes: quotaBytes)
         clipboardSource = try TransferSourceStore(directory: directory.appendingPathComponent("ClipboardSource"), quotaBytes: quotaBytes, discardPreviousSnapshots: true)
         receiver = try TransferReceiveStore(directory: directory.appendingPathComponent("Received"), quotaBytes: quotaBytes)

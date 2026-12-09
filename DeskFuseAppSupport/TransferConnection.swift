@@ -8,6 +8,8 @@ public struct IncomingTransfer: Sendable, Identifiable {
     public var progress: TransferReceiveStatus?
     public var active = false
     public var isOffered = false
+    var shelfItem: UUID?
+    var shelfProtection: UUID?
     public var isClipboard = false
     public fileprivate(set) var clipboardHistoryProcessed = false
     fileprivate var awaitingAutomaticDownload = false
@@ -71,6 +73,16 @@ public final class TransferConnection {
     public var onError: @MainActor (String) -> Void = { _ in }
     public var clipboardGeneration: @MainActor () -> Int? = { nil }
     public var onClipboardOffer: @MainActor (IncomingTransfer, Int) -> Void = { _, _ in }
+    public var shelfAdmitted: @MainActor () -> Bool = { false }
+    public var onShelfEvent: @MainActor (PeerShelfEvent) -> Void = { _ in }
+    private var localShelf = false
+    private var remoteShelf = false
+    private var localShelfRevocations: UInt64 = 0
+    private var remoteShelfRevocations: UInt64 = 0
+    private var shelfEpoch: UInt64 = 0
+    private var shelfCache: PeerShelfCache?
+    private var shelfOffers: [UUID: TransferManifest] = [:]
+    private var shelfActive: Bool { !isStopped && main.isActive && localShelf && remoteShelf && shelfAdmitted() }
     public var onVerifiedClipboardFiles: @MainActor (TransferManifest) async -> Void = { _ in }
     public private(set) var peerAllowsClipboardFiles = false
     public private(set) var isStopped = false
@@ -82,6 +94,9 @@ public final class TransferConnection {
         case dataStream(TransferBulkMessage, UInt32)
         case streamReady(UInt32)
         case streamClosed(UInt32, String)
+        case shelfParticipation(Bool, remote: Bool, version: UInt64)
+        case shelfAction(TransferControlMessage, UInt64)
+        case shelfShare(UUID, URL, UInt64)
         case share([URL])
         case announce(UUID)
         case announceClipboard(TransferManifest, @MainActor () -> Bool)
@@ -216,6 +231,14 @@ public final class TransferConnection {
         receiveAllowed = allowed
         if !allowed { epoch += 1; try enqueue(.revoke, cost: 1) }
     }
+    public func sendShelfParticipation(_ enabled: Bool) async throws {
+        if !enabled { localShelf = false; shelfEpoch &+= 1; localShelfRevocations &+= 1 }
+        try await submit(.shelfParticipation(enabled, remote: false, version: localShelfRevocations))
+    }
+    public func showSharedShelf() async throws { try await submit(.shelfAction(.shelfShow, shelfEpoch)) }
+    public func offerSharedShelf(itemID: UUID, url: URL) async throws { try await submit(.shelfShare(itemID, url, shelfEpoch)) }
+    public func consumeSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfConsumed(itemID), shelfEpoch)) }
+    public func withdrawSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfWithdraw(itemID), shelfEpoch)) }
     public func share(_ urls: [URL]) async throws { try await submit(.share(urls)) }
     public func announce(_ id: UUID) async throws { try await submit(.announce(id)) }
     public func announceClipboard(_ manifest: TransferManifest, admitted: @escaping @MainActor () -> Bool) async throws {
@@ -237,6 +260,11 @@ public final class TransferConnection {
         try enqueue(.bulkClosed, cost: 1)
     }
     public func receive(_ message: TransferControlMessage) throws {
+        if case let .shelfParticipation(enabled) = message {
+            if !enabled { remoteShelf = false; shelfEpoch &+= 1; remoteShelfRevocations &+= 1 }
+            try enqueue(.shelfParticipation(enabled, remote: true, version: remoteShelfRevocations), cost: 10)
+            return
+        }
         if case let .clipboardAvailability(allowed) = message { peerAllowsClipboardFiles = allowed }
         let generation: Int? = if case .clipboardOffer = message { clipboardGeneration() } else { nil }
         try enqueue(.control(message, clipboardGeneration: generation), cost: message.encoded().count)
@@ -257,7 +285,7 @@ public final class TransferConnection {
     }
     public func stop() {
         guard !isStopped else { return }; isStopped = true; receiveAllowed = false; epoch += 1
-        publishClaims()
+        publishClaims(); onShelfEvent(.closed)
         timer?.cancel(); timer = nil; worker?.cancel()
         for pending in reliableQueue { pending.completion?.resume(throwing: TransferError.closed) }
         for pending in bulkQueue { pending.completion?.resume(throwing: TransferError.closed) }
@@ -269,6 +297,7 @@ public final class TransferConnection {
         stop(); await worker?.value; worker = nil
         let active = Array(readers.values); readers.removeAll(); receiving = nil
         for reader in active { await reader.source.endRead(reader.token) }
+        await resetShelf()
     }
     private func closeAllDataStreams() {
         for id in dataStreams.keys { main.closeDataStream(id) }
@@ -338,7 +367,7 @@ public final class TransferConnection {
             receiving = updated
         case .receive:
             // The peer is the receiver; this side serves this file.
-            guard let manifest = outgoing[header.transferID],
+            guard let manifest = authorizedOffer(header.transferID),
                   manifest.sha256 == header.manifestHash,
                   manifest.entries.indices.contains(file), manifest.entries[file].kind == .file else {
                 throw TransferError.bindingMismatch
@@ -452,8 +481,10 @@ public final class TransferConnection {
                     let reason = Self.recovery(error)
                     DFLog.warning("transfer", "work failed: \(String(describing: error))")
                     onError(reason)
-                    if case .start = pending.work { publish(); continue }
-                    await pauseDownloads(reason: reason)
+                    switch pending.work {
+                    case .start, .control(.shelfOffer, _): break
+                    default: await pauseDownloads(reason: reason)
+                    }
                 }
                 // A malformed/unauthorized object request is a protocol fault;
                 // isolate it to TransferConnection without tearing down main or input.
@@ -463,10 +494,55 @@ public final class TransferConnection {
                 }
                 publish()
             }
+            if shelfCache != nil, items.contains(where: { $0.shelfItem != nil && $0.failure != nil }) { await finishFailedShelfEntries() }
         }
+    }
+    private func finishFailedShelfEntries() async {
+        for entry in items {
+            guard entry.shelfItem != nil, let failure = entry.failure, !entry.active,
+                  !reliableQueue.contains(where: { if case .start(entry.id) = $0.work { true } else { false } }) else { continue }
+            await failShelfEntry(entry, reason: failure)
+        }
+    }
+    private func failShelfEntry(_ entry: IncomingTransfer, reason: String) async {
+        guard let item = entry.shelfItem else { return }
+        if shelfActive { onShelfEvent(.failed(item, reason)) }
+        try? await removeShelfEntry(entry)
+        try? await control(.receipt(transferID: entry.id, manifestHash: entry.manifest.sha256, status: .failed))
     }
     private func perform(_ work: Work) async throws {
         switch work {
+        case let .shelfParticipation(enabled, remote, version):
+            if enabled, version != (remote ? remoteShelfRevocations : localShelfRevocations) { return }
+            if remote { remoteShelf = enabled } else { localShelf = enabled }
+            if !enabled { await resetShelf() }
+            if remote { onShelfEvent(.participation(enabled)) }
+            else {
+                do { try await control(.shelfParticipation(enabled)) }
+                catch { localShelf = false; await resetShelf(); throw error }
+            }
+        case let .shelfShare(item, url, version):
+            try requireShelf(version)
+            guard shelfOffers[item] == nil, !items.contains(where: { $0.shelfItem == item }) else { throw TransferError.inUse }
+            let cache = try await openShelf()
+            try requireShelf(version)
+            let manifest = try await cache.source.prepare([url], chunkBytes: manifestChunkBytes)
+            do {
+                try await sendShelf(.shelfOffer(item, manifest), version: version)
+                shelfOffers[item] = manifest
+            } catch { try? await cache.source.remove(manifest.transferID); throw error }
+        case let .shelfAction(message, version):
+            switch message {
+            case let .shelfConsumed(item):
+                guard let entry = items.first(where: { $0.shelfItem == item }), entry.shelfProtection != nil else { throw TransferError.missingTransfer }
+                try await sendShelf(message, version: version)
+                try await removeShelfEntry(entry)
+            case let .shelfWithdraw(item):
+                guard shelfOffers[item] != nil else { return }
+                try await removeShelfOffer(item)
+                try await sendShelf(message, version: version)
+            default: try await sendShelf(message, version: version)
+            }
         case let .share(urls):
             if outgoing.count - outgoingClipboard.count >= 8 { _ = try await releaseDeliveredSources() }
             guard outgoing.count - outgoingClipboard.count < 8 else { throw TransferError.announcementLimit }
@@ -511,7 +587,7 @@ public final class TransferConnection {
             try await library.source.remove(id); try live(); onOutgoing(try await library.source.list())
             outgoingStatus.removeValue(forKey: id); onOutgoingStatus(outgoingStatus)
         case let .removeReceived(id):
-            guard let item = items.first(where: { $0.id == id }) else { return }
+            guard let item = items.first(where: { $0.id == id && $0.shelfItem == nil }) else { return }
             if receiving?.transfer == id { try await cancelReceiving(reason: "已取消") }
             do { try await library.receiver.remove(id, binding: (main.peer, item.manifest.sha256), allowMaterialized: true) }
             catch TransferError.missingTransfer { }
@@ -526,7 +602,13 @@ public final class TransferConnection {
         case let .streamClosed(id, reason): try await streamClosed(id, reason: reason)
         case let .start(id):
             do { try await beginDownload(id) }
-            catch is StaleGeneration { throw StaleGeneration() }
+            catch is StaleGeneration {
+                if let index = items.firstIndex(where: { $0.id == id && $0.shelfItem != nil }), !items[index].active {
+                    items[index].failure = Self.bulkInterrupted
+                    if main.transferLinkAvailable && shelfActive && receiveAllowed { try enqueue(.start(id), cost: 0) }
+                }
+                throw StaleGeneration()
+            }
             catch {
                 if receiving?.transfer == id { try await cancelReceiving(reason: Self.recovery(error)) }
                 try await recordDownloadFailure(id, error: error)
@@ -542,6 +624,9 @@ public final class TransferConnection {
         case .revoke:
             for index in items.indices { items[index].awaitingAutomaticDownload = false }
             try await cancelReceiving(reason: "本机已关闭文件接收")
+            for index in items.indices where items[index].shelfItem != nil && items[index].shelfProtection == nil {
+                items[index].failure = "本机已关闭文件接收"
+            }
         case .bulkClosed:
             // 数据流的文件块与 Bulk 消息共用这条正文队列；只丢弃 Bulk 自己的消息，数据流照常处理。
             let (lost, kept) = bulkQueue.reduce(into: ([Pending](), [Pending]())) { split, pending in
@@ -593,10 +678,38 @@ public final class TransferConnection {
     }
     private func controlReceived(_ message: TransferControlMessage, clipboardGeneration generation: Int?) async throws {
         switch message {
+        case .shelfParticipation: break
+        case .shelfShow: if shelfActive { onShelfEvent(.show) }
+        case let .shelfOffer(item, manifest):
+            let version = shelfEpoch
+            guard shelfActive, receiveAllowed,
+                  shelfOffers[item] == nil, !items.contains(where: { $0.id == manifest.transferID || $0.shelfItem == item }),
+                  items.lazy.filter({ $0.shelfItem != nil }).count < TransferSourceStore.maximumJobs,
+                  manifest.totalBytes + items.lazy.filter({ $0.shelfItem != nil }).reduce(0, { $0 + $1.manifest.totalBytes }) <= library.quotaBytes else {
+                try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .denied)); return
+            }
+            do { _ = try await openShelf(); try requireShelf(version) }
+            catch {
+                if shelfActive { onShelfEvent(.failed(item, Self.recovery(error))) }
+                try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .failed)); return
+            }
+            var entry = IncomingTransfer(manifest: manifest, isOffered: true, shelfItem: item)
+            entry.awaitingAutomaticDownload = true; items.append(entry)
+            onShelfEvent(.offered(item, manifest))
+            try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .accepted))
+        case let .shelfConsumed(item):
+            guard shelfActive, shelfOffers[item] != nil else { return }
+            try await removeShelfOffer(item)
+            if shelfActive { onShelfEvent(.consumed(item)) }
+        case let .shelfWithdraw(item):
+            guard shelfActive, let entry = items.first(where: { $0.shelfItem == item }) else { return }
+            try await removeShelfEntry(entry)
+            if shelfActive { onShelfEvent(.withdrawn(item)) }
         case let .offer(manifest), let .clipboardOffer(manifest):
             let fromClipboard = if case .clipboardOffer = message { true } else { false }
             let id = manifest.transferID
             let index = items.firstIndex(where: { $0.id == id })
+            if let index, items[index].shelfItem != nil { return }
             if let index, items[index].manifest != manifest { throw TransferError.bindingMismatch }
             let status: TransferWireStatus
             if !receiveAllowed || (fromClipboard && (generation == nil || !clipboardFilesAdmitted)) { status = .denied }
@@ -623,6 +736,14 @@ public final class TransferConnection {
         case let .clipboardAvailability(allowed):
             if !allowed { try await cancelClipboardReception() }
         case let .receipt(id, hash, status):
+            if let offer = shelfOffers.first(where: { $0.value.transferID == id }) {
+                guard offer.value.sha256 == hash else { return }
+                if [.denied, .unavailable, .cancelled, .failed].contains(status) {
+                    try await removeShelfOffer(offer.key)
+                    if shelfActive { onShelfEvent(.failed(offer.key, "对端未能接收暂存文件，请重新放入。")) }
+                }
+                return
+            }
             guard let manifest = outgoing[id] else { return }
             guard manifest.sha256 == hash else { throw TransferError.bindingMismatch }
             if [.denied, .unavailable, .cancelled].contains(status) {
@@ -635,6 +756,7 @@ public final class TransferConnection {
             updateOutgoingStatus(.receipt(status), for: id)
         case let .withdraw(id, hash):
             guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+            guard items[index].shelfItem == nil else { return }
             guard items[index].manifest.sha256 == hash else { throw TransferError.bindingMismatch }
             guard items[index].isOffered else { return }
             if receiving?.transfer == id { try await cancelReceiving(reason: "发送方取消了任务") }
@@ -662,19 +784,22 @@ public final class TransferConnection {
         try live(); guard receiveAllowed, receiving == nil, let index = items.firstIndex(where: { $0.id == id && $0.isOffered }) else { throw TransferError.inUse }
         guard !items[index].isClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
         let generation = epoch, manifest = items[index].manifest
+        let shelfVersion = shelfEpoch
         let fromClipboard = items[index].isClipboard
         items[index].awaitingAutomaticDownload = false
-        let progress = try await library.receiver.admit(manifest, source: main.peer)
+        let receiver = try receiveStore(for: id)
+        let progress = try await receiver.admit(manifest, source: main.peer)
         try receiveLive(generation)
         guard !fromClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
         items[index].progress = progress; items[index].failure = nil
         if progress.phase == .verified {
             try await finishDownload(index, generation: generation); return
         }
-        let restored = try await library.receiver.retry(transferID: id, source: main.peer, manifestHash: manifest.sha256)
+        let restored = try await receiver.retry(transferID: id, source: main.peer, manifestHash: manifest.sha256)
         try receiveLive(generation); items[index].progress = restored
         try await bulk.ensureActive(); try receiveLive(generation)
         guard !fromClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
+        if items[index].shelfItem != nil { try requireShelf(shelfVersion) }
         receiving = Receiving(transfer: id, lastActivity: now())
         items[index].active = true
         try await pumpReceiving(generation: generation)
@@ -781,6 +906,7 @@ public final class TransferConnection {
     /// fallback and keeps working unchanged.
     private func sendPull(transferID: UUID, manifest: TransferManifest, file: Int,
                           request: UUID, chunk: UInt64, generation: UInt64) async throws {
+        _ = try receiveStore(for: transferID)
         let pull = TransferBulkMessage.pull(transferID: transferID, manifestHash: manifest.sha256,
                                             requestID: request, fileIndex: UInt32(file), chunkIndex: chunk)
         if let stream = receiving?.files[file]?.stream {
@@ -802,7 +928,7 @@ public final class TransferConnection {
     private func finishIfComplete(generation: UInt64) async throws {
         guard let job = receiving, job.files.isEmpty,
               let index = items.firstIndex(where: { $0.id == job.transfer }) else { return }
-        let progress = try await library.receiver.status(job.transfer)
+        let progress = try await receiveStore(for: job.transfer).status(job.transfer)
         try receiveLive(generation)
         guard progress.phase == .verified else { throw TransferError.integrityFailure }
         items[index].progress = progress; items[index].active = false; receiving = nil
@@ -810,7 +936,21 @@ public final class TransferConnection {
     }
     private func finishDownload(_ index: Int, generation: UInt64) async throws {
         let manifest = items[index].manifest
-        if items[index].isClipboard {
+        if let item = items[index].shelfItem {
+            let version = shelfEpoch
+            do {
+                try requireShelf(version)
+                guard let shelfCache else { throw TransferError.paused }
+                let result = try await shelfCache.receiver.materialize(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256)
+                items[index].shelfProtection = result.protection
+                try requireShelf(version)
+                guard result.roots.count == 1, let root = result.roots.first else { throw TransferError.invalidManifest }
+                onShelfEvent(.ready(item, root))
+            } catch {
+                await failShelfEntry(items[index], reason: Self.recovery(error))
+                return
+            }
+        } else if items[index].isClipboard {
             await onVerifiedClipboardFiles(manifest)
             items[index].clipboardHistoryProcessed = true
         } else {
@@ -829,7 +969,7 @@ public final class TransferConnection {
                              limit: Int, generation: UInt64) async throws -> [UInt64] {
         let count = Self.chunkCount(manifest: manifest, file: file)
         guard start < count else { return [] }
-        let page = try await library.receiver.missingChunks(
+        let page = try await receiveStore(for: job.transfer).missingChunks(
             transferID: job.transfer, source: main.peer, manifestHash: manifest.sha256,
             fileIndex: file, startingAt: start, limit: limit
         )
@@ -855,7 +995,7 @@ public final class TransferConnection {
                 if let existing = readers[request]?.stream ?? dataStreamByRequest[request] {
                     stream = existing
                 } else {
-                    guard outgoing[id]?.sha256 == hash else {
+                    guard authorizedOffer(id)?.sha256 == hash else {
                         try await send(.unavailable(requestID: request)); return
                     }
                     do {
@@ -889,14 +1029,18 @@ public final class TransferConnection {
     }
     private func servePull(transferID: UUID, manifestHash: Data, request: UUID, fileIndex: UInt32,
                            chunk: UInt64, reply: (TransferBulkMessage) async throws -> Void) async throws {
-        guard let manifest = outgoing[transferID], manifest.sha256 == manifestHash else {
+        let shelf = shelfOffers.values.first { $0.transferID == transferID }
+        let version = shelfEpoch
+        guard let manifest = outgoing[transferID] ?? shelf, shelf == nil || shelfActive, manifest.sha256 == manifestHash else {
             try await reply(.unavailable(requestID: request)); return
         }
         let fromClipboard = outgoingClipboard.contains(transferID)
         guard !fromClipboard || clipboardFilesAdmitted else {
             try await reply(.unavailable(requestID: request)); await releaseReader(request); return
         }
-        let source = fromClipboard ? library.clipboardSource : library.source
+        let source: TransferSourceStore
+        if shelf != nil { guard let shelfCache else { throw TransferError.closed }; source = shelfCache.source }
+        else { source = fromClipboard ? library.clipboardSource : library.source }
         let index = Int(fileIndex)
         do { _ = try manifest.chunkLength(fileIndex: index, chunkIndex: chunk) }
         catch { try await reply(.unavailable(requestID: request)); return }
@@ -912,7 +1056,7 @@ public final class TransferConnection {
             let token: UUID
             do { token = try await source.beginRead(transferID: transferID, manifestHash: manifestHash, fileIndex: index) }
             catch { try live(); try await reply(.unavailable(requestID: request)); return }
-            guard !isStopped, outgoing[transferID]?.sha256 == manifestHash else {
+            guard !isStopped, shelf != nil ? shelfActive && version == shelfEpoch : outgoing[transferID]?.sha256 == manifestHash else {
                 await source.endRead(token); throw TransferError.closed
             }
             markUsed(request)
@@ -933,11 +1077,12 @@ public final class TransferConnection {
             return
         }
         try live(); reader.lastActivity = now(); readers[request] = reader
+        if shelf != nil, !shelfActive || shelfEpoch != version { await releaseReader(request); try await reply(.unavailable(requestID: request)); return }
         guard !fromClipboard || clipboardFilesAdmitted else {
             try await reply(.unavailable(requestID: request)); await releaseReader(request); return
         }
         try await reply(.chunk(requestID: request, chunkIndex: chunk, bytes: bytes))
-        if outgoingStatus[transferID] != .receipt(.complete) {
+        if shelf == nil, outgoingStatus[transferID] != .receipt(.complete) {
             updateOutgoingStatus(.transferring, for: transferID)
         }
     }
@@ -953,7 +1098,7 @@ public final class TransferConnection {
         let manifest = items[index].manifest
         let status: TransferReceiveStatus
         do {
-            status = try await library.receiver.appendChunk(
+            status = try await receiveStore(for: job.transfer).appendChunk(
                 transferID: job.transfer, source: main.peer, manifestHash: manifest.sha256,
                 fileIndex: file, chunkIndex: chunk, bytes: bytes
             )
@@ -1069,6 +1214,49 @@ public final class TransferConnection {
             usedRequests.remove(usedRequestOrder.removeFirst())
         }
     }
+    private func authorizedOffer(_ id: UUID) -> TransferManifest? {
+        outgoing[id] ?? (shelfActive ? shelfOffers.values.first(where: { $0.transferID == id }) : nil)
+    }
+    private func requireShelf(_ version: UInt64) throws {
+        guard shelfActive, version == shelfEpoch else { throw TransferError.paused }
+    }
+    private func sendShelf(_ message: TransferControlMessage, version: UInt64) async throws {
+        try requireShelf(version)
+        try await main.sendTransfer(message) { self.shelfActive && self.shelfEpoch == version }
+        try requireShelf(version)
+    }
+    private func openShelf() async throws -> PeerShelfCache {
+        if let shelfCache { return shelfCache }
+        let cache = try await library.openShelfCache()
+        shelfCache = cache
+        return cache
+    }
+    private func receiveStore(for id: UUID) throws -> TransferReceiveStore {
+        guard shelfCache != nil, items.contains(where: { $0.id == id && $0.shelfItem != nil }) else { return library.receiver }
+        guard shelfActive, let shelfCache else { throw TransferError.paused }
+        return shelfCache.receiver
+    }
+    private func removeShelfEntry(_ entry: IncomingTransfer) async throws {
+        if receiving?.transfer == entry.id { try await cancelReceiving(reason: "暂存已撤回") }
+        items.removeAll { $0.id == entry.id }
+        guard let receiver = shelfCache?.receiver else { return }
+        if let token = entry.shelfProtection { try await receiver.releaseMaterialization(transferID: entry.id, protection: token) }
+        do { try await receiver.remove(entry.id, binding: (main.peer, entry.manifest.sha256), allowMaterialized: true) }
+        catch TransferError.missingTransfer { }
+    }
+    private func removeShelfOffer(_ item: UUID) async throws {
+        guard let manifest = shelfOffers.removeValue(forKey: item) else { return }
+        await releaseReaders(manifest.transferID)
+        try await shelfCache?.source.remove(manifest.transferID)
+    }
+    private func resetShelf() async {
+        if let id = receiving?.transfer, items.contains(where: { $0.id == id && $0.shelfItem != nil }) {
+            try? await cancelReceiving(reason: "已退出共享暂存")
+        }
+        for manifest in shelfOffers.values { await releaseReaders(manifest.transferID) }
+        shelfOffers.removeAll(); items.removeAll { $0.shelfItem != nil }
+        await shelfCache?.close(); shelfCache = nil
+    }
     private func control(_ message: TransferControlMessage) async throws {
         try live(); try await main.sendTransfer(message) { !self.isStopped }; try live()
     }
@@ -1082,7 +1270,7 @@ public final class TransferConnection {
         try live(); guard receiveAllowed else { throw TransferError.paused }
         guard generation == epoch else { throw StaleGeneration() }
     }
-    private func publish() { guard !isStopped else { return }; onUpdate(items) }
+    private func publish() { guard !isStopped else { return }; onUpdate(items.filter { $0.shelfItem == nil }) }
     private static func isDiskFull(_ error: any Error) -> Bool {
         if error as? TransferError == .insufficientDiskSpace { return true }
         let systemError = error as NSError

@@ -158,6 +158,12 @@ TrackpadEvent（语义 tag 6，需双方协商 `inputTrackpad` 能力，未协�
 - 文件清单不可变，固定每文件分块大小：清单 v1（JSON `version` = 1）为 16 KiB（所有版本支持）；双方协商 `largeTransferChunks`（`1 << 26`）后新清单用 v2（`version` = 2）= 1 MiB，大于传输帧的分块消息在数据流上按帧切片续写。双方再协商 `transferLink`（`1 << 27`）时，文件 Pull/Chunk 改走独立 Bulk 连接（固定 TLS over TCP；单条 Bulk payload 上限放宽到一个 1 MiB 分块消息），主连接只承载控制、键鼠与音频；Bulk 断开时接收端按已落盘进度自动续传，键鼠或音频活跃时 Bulk 发送按主连接 Control ping RTT 自适应限速（发送端本地行为，不改线协议）：RTT 不高于近期基线 +3 ms 时上限 ×1.5 直至 2 GiB/s，高于基线 +12 ms 时减半（下限 8 MiB/s），期间 ping 间隔临时缩短到 100 ms；空闲时不限速，RTT ≥ 150 ms 固定 16 MiB/s。Windows 客户端与 macOS 一致：同样声明 `largeTransferChunks`/`transferLink`，Bulk 握手双方都可作监听方（本机监听并经主连接 Bulk 控制消息发 offer，对端拨入后依次 hello → 主连接 confirmed → ready）；双方同时发 offer 时两端都保留 DeviceID 较小一方的监听；接收端 Bulk 断开后换新 request ID 从已落盘进度重新 Pull，发送端接受新 request ID 取代旧请求。分块大小计入 manifest_hash；续传绑定 manifest_hash 并确认源文件未变。最终 SHA-256 验证后原子落盘。AEAD 不替代持久化完整性校验。
 - 校验目录路径穿越、符号链接、跨平台文件名冲突、配额和块边界；失败保留可诊断任务状态，不报告完成。取消中断流和临时写入，临时文件按任务策略清理。
 
+### 5.3 键鼠共享暂存抽屉
+
+双方协商 `sharedShelf`（`1 << 28`）、`transfer` 与 `bulk` 后才发送抽屉控制帧。仅配对或已连接不表示参加抽屉：主控按当前键鼠布局声明参与，被控仅向当前主控声明参与；两端均同意才展示、交换清单或读取文件。离开布局或断连时废止该会话的暂存授权。
+
+控制消息沿用 `DF2XFER1`：类型 10 + 单字节 0/1 声明参与；6 呼出；7 + 16 字节条目 UUID + 单根文件或目录清单追加；8 + 条目 UUID 确认取走；9 + 条目 UUID 撤回。条目 ID 在发送会话内解释，不是文件路径或跨会话读取凭据。正文沿用已协商的文件传输链路和清单哈希，写入私有暂存目录，不发布到剪贴板或「下载」。显式直发仍是普通类型 1 文件任务，和暂存取走互不替代。
+
 ## 6. TCP 降级逻辑流
 
 `deskfuse/2-tcp` 使用与 QUIC 相同的身份、会话和输入状态机；`deskfuse/2-pair-tcp` 仅允许配对控制。TCP 监听端口通过 TCP DNS-SD 或手动配置取得。

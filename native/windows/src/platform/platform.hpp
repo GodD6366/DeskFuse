@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -112,6 +113,7 @@ class Platform {
     virtual void stopCapture() {}
     virtual std::string deviceName() { return "Windows PC"; }
     virtual std::optional<std::string> currentWifiSsid() { return std::nullopt; }
+    virtual std::filesystem::path downloadsDirectory() { return {}; }
     virtual std::string dataDirectory() = 0;
     virtual void log(const std::string& line) = 0;
 };

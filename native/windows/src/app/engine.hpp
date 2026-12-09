@@ -18,7 +18,7 @@
 #include "app/bulk_rate.hpp"
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
-#include "app/file_transfer.hpp"
+#include "app/file_shelf.hpp"
 #include "app/screen_layout.hpp"
 #include "common/json.hpp"
 #include "common/tls.hpp"
@@ -118,6 +118,8 @@ struct EngineSnapshot {
     std::uint64_t historyRevision = 0;
     std::vector<DisplayDescriptor> localDisplays;
     std::vector<DisplayDescriptor> peerDisplays;
+    Json shelf;
+    std::uint64_t shelfRevision = 0;
     FileTransferSnapshot transfer;
     std::vector<TransferRecord> transferHistory;
     std::string host;
@@ -146,8 +148,10 @@ struct EngineCommand {
         openRemote,
         sendRemote,
         closeRemote,
+        shelfReveal, shelfAdd, shelfRemove, shelfSend,
         sendFile,
         acceptFile,
+        acceptToDownloads,
         declineFile,
         copyHistoryItem,
         toggleFavorite,
@@ -307,6 +311,7 @@ class Engine {
         }
     };
     struct MeshPeerSession {
+        bool peerShelfParticipant = false;
         DeviceId peerId{};
         std::unique_ptr<Link> link;
         TlsListener listener;
@@ -523,7 +528,13 @@ class Engine {
     std::uint32_t remoteStream_ = 0;
     std::uint32_t closingRemoteStream_ = 0;
     std::uint64_t remoteCloseAt_ = 0;
+    void syncShelfParticipation();
+    void tickShelfDirect();
+    FileTransferCallbacks transferCallbacks_;
     FileTransfer transfer_;
+    FileShelf shelf_;
+    std::deque<std::string> shelfDirectIds_;
+    std::optional<Uuid> shelfDirectOffer_;
     FileTransferPhase lastTransferPhase_ = FileTransferPhase::disconnected;
     Uuid lastTransferOfferId_{};
     std::deque<TransferRecord> transferHistory_;

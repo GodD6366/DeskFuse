@@ -48,10 +48,14 @@ class FileTransfer {
     ~FileTransfer();
     void connect(Binding binding);
     void disconnect();
-    bool send(std::filesystem::path source);
+    bool send(std::filesystem::path source, std::optional<Uuid> shelfItem = {});
+    bool ownsBulk(const Bytes& payload) const;
+    bool ownsStream(std::uint32_t stream) const;
+    void cancel();
     bool accept(std::filesystem::path destination);
+    bool acceptToDownloads(std::filesystem::path directory);
     bool decline();
-    void onControl(Bytes payload);
+    void onControl(Bytes payload, bool singleRootOnly = false);
     void onBulk(const Bytes& payload);
     // Bulk 连接已断开：接收端按已落盘进度自动续传，发送端等待对端重新拉取。
     void onBulkClosed();
@@ -65,6 +69,7 @@ class FileTransfer {
     FileTransferSnapshot snapshot() const;
 
   private:
+    bool receive(std::filesystem::path destination, bool downloads);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -8,54 +8,105 @@ import SwiftUI
 final class FileShelfController: NSObject, NSWindowDelegate {
     private(set) var shelf = NativeFileShelf()
     private(set) var sending = false
+    private(set) var preparingCount = 0
+    private(set) var expanded = false
     private(set) var message: String?
+    @ObservationIgnored var onReveal: (() -> Void)?
+    @ObservationIgnored var onLocalAdd: (([URL]) -> Void)?
+    @ObservationIgnored var onLocalRemove: (([URL]) -> Void)?
     @ObservationIgnored private var panel: NSPanel?
+    @ObservationIgnored private var monitor: FileShelfShakeMonitor?
+
+    func start(runtime: AppRuntime) {
+        guard monitor == nil else { return }
+        monitor = FileShelfShakeMonitor(ignore: { [weak self] window in
+            window != nil && window === self?.panel
+        }, reveal: { [weak self, weak runtime] in
+            guard let self, let runtime else { return }
+            present(runtime: runtime, followPointer: true)
+            onReveal?()
+        })
+    }
 
     func toggle(runtime: AppRuntime) {
         if panel != nil { close(); return }
-        let size = DFMetrics.fileShelfSize
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
-                            styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.title = "文件暂存抽屉"
-        panel.isReleasedWhenClosed = false
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        let content = ShelfDropView(rootView: FileShelfView(controller: self, runtime: runtime, devices: runtime.devicesModel()))
-        content.onDrop = { [weak self] urls in self?.add(urls) }
-        content.registerForDraggedTypes([.fileURL])
-        panel.contentView = content
-        panel.delegate = self
-        let pointer = NSEvent.mouseLocation
-        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) {
-            let visible = screen.visibleFrame.insetBy(dx: DFSpace.m, dy: DFSpace.m)
-            let frame = panel.frame
-            panel.setFrameOrigin(NSPoint(x: max(visible.minX, min(visible.maxX - frame.width, pointer.x + DFSpace.m)),
-                                         y: max(visible.minY, min(visible.maxY - frame.height, pointer.y - frame.height))))
-        } else {
-            panel.center()
-        }
-        self.panel = panel
-        panel.orderFrontRegardless()
+        show(runtime: runtime)
+        onReveal?()
     }
 
+    func show(runtime: AppRuntime) { present(runtime: runtime, followPointer: false) }
+
+    private func present(runtime: AppRuntime, followPointer: Bool) {
+        let window: NSPanel
+        if let panel {
+            guard followPointer else { panel.orderFrontRegardless(); return }
+            window = panel
+        } else {
+            expanded = false
+            let rect = NSRect(origin: .zero, size: DFMetrics.fileShelfSize)
+            window = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            window.title = "文件暂存抽屉"
+            window.isReleasedWhenClosed = false
+            window.level = .floating
+            window.becomesKeyOnlyIfNeeded = true
+            window.isFloatingPanel = true
+            window.hidesOnDeactivate = false
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = true
+            window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            window.contentView = FileShelfView.surface(controller: self, runtime: runtime, rect: rect)
+            window.delegate = self
+            panel = window
+        }
+        let pointer = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main {
+            let size = window.frame.size
+            let origin = NSPoint(x: pointer.x + DFSpace.m, y: pointer.y - size.height / 2)
+            window.setFrame(Self.constrained(origin: origin, size: size, screen: screen), display: true)
+        } else { window.center() }
+        window.orderFrontRegardless()
+    }
+
+    private static func constrained(origin: NSPoint, size: NSSize, screen: NSScreen) -> NSRect {
+        let visible = screen.visibleFrame.insetBy(dx: DFSpace.m, dy: DFSpace.m)
+        return NSRect(x: max(visible.minX, min(visible.maxX - size.width, origin.x)),
+                      y: max(visible.minY, min(visible.maxY - size.height, origin.y)), width: size.width, height: size.height)
+    }
+
+    func toggleExpanded() {
+        guard let panel, let screen = panel.screen ?? NSScreen.main else { return }
+        expanded.toggle()
+        let size = expanded ? DFMetrics.fileShelfExpandedSize : DFMetrics.fileShelfSize
+        let origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - size.height)
+        panel.setFrame(Self.constrained(origin: origin, size: size, screen: screen), display: true,
+                       animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    func stop() { monitor = nil; close() }
+    func setPreparing(_ count: Int) { preparingCount = max(0, count) }
+    func report(_ message: String) { self.message = message }
     func close() { panel?.close() }
     func windowWillClose(_ notification: Notification) { panel = nil }
 
     func add(_ urls: [URL]) {
-        shelf.add(urls)
-        message = nil
+        let count = shelf.urls.count
+        addRemote(urls)
+        if shelf.urls.count > count { onLocalAdd?(Array(shelf.urls.dropFirst(count))) }
     }
+
+    func addRemote(_ urls: [URL]) { shelf.add(urls); message = nil }
 
     func remove(_ urls: [URL]) {
-        shelf.remove(urls)
-        message = nil
+        let old = shelf.urls
+        removeRemote(urls)
+        let remaining = Set(shelf.urls)
+        let removed = old.filter { !remaining.contains($0) }
+        if !removed.isEmpty { onLocalRemove?(removed) }
     }
 
-    func clear() {
-        shelf.remove(shelf.urls)
-        message = nil
-    }
+    func removeRemote(_ urls: [URL]) { shelf.remove(urls) }
+    func clear() { remove(shelf.urls) }
 
     func send(to session: DevicesPeerSession) async {
         guard !sending else { return }
@@ -72,172 +123,5 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         } catch {
             message = TransferConnection.recovery(error)
         }
-    }
-}
-
-private struct FileShelfView: View {
-    let controller: FileShelfController
-    @ObservedObject var runtime: AppRuntime
-    @ObservedObject var devices: DevicesModel
-    @Environment(\.colorScheme) private var scheme
-    @State private var entries: [NativeFileShelf.Entry] = []
-
-    private var currentEntries: [NativeFileShelf.Entry] {
-        let current = Set(controller.shelf.urls)
-        return entries.filter { current.contains($0.url) }
-    }
-
-    private var available: [URL] { currentEntries.filter(\.isAvailable).map(\.url) }
-    private var online: [DevicesPeerSession] {
-        runtime.preferences.isFeatureEnabled(.files) ? devices.sessions.filter(\.filesAvailable) : []
-    }
-
-    var body: some View {
-        VStack(spacing: DFSpace.s) {
-            if controller.shelf.urls.isEmpty {
-                VStack(spacing: DFSpace.s) {
-                    DFIcon(.tray, size: 32).dfSecondaryText()
-                    Text("将文件拖到这里").font(DFType.bodyMedium)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(spacing: DFSpace.xs) {
-                        ForEach(currentEntries) { entry in fileRow(entry) }
-                    }
-                }
-                .frame(maxHeight: .infinity)
-                if let message = controller.message {
-                    HStack(alignment: .firstTextBaseline, spacing: DFSpace.xs) {
-                        Text(message).foregroundStyle(DFPalette.danger)
-                        Button("反馈") { DeskFuseSupport.feedback(error: message) }
-                            .buttonStyle(.link)
-                    }
-                    .font(DFType.caption)
-                }
-                HStack(spacing: DFSpace.s) {
-                    ZStack {
-                        Label("拖出全部", systemImage: "arrow.up.forward")
-                            .font(DFType.caption)
-                            .frame(maxWidth: .infinity, minHeight: DFMetrics.compactControlHeight)
-                            .background(DFPalette.control(scheme),
-                                        in: RoundedRectangle(cornerRadius: DFRadius.control))
-                        ShelfBatchDrag(urls: available, onSuccess: controller.remove)
-                            .accessibilityHidden(true)
-                    }
-                    .opacity(available.isEmpty ? 0.5 : 1)
-                    Menu(controller.sending ? "准备中…" : "发送到…") {
-                        if !runtime.preferences.isFeatureEnabled(.files) {
-                            Text("请在设置中打开局域网传输")
-                        } else if online.isEmpty {
-                            Text("没有在线设备")
-                        } else {
-                            ForEach(online) { session in
-                                Button(session.peer.name) { Task { await controller.send(to: session) } }
-                                    .disabled(session.transferBusy)
-                            }
-                        }
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .disabled(controller.sending || available.isEmpty)
-                }
-            }
-        }
-        .padding(DFSpace.m)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(DFPalette.surface(scheme))
-        .task(id: controller.shelf.urls) {
-            let snapshot = controller.shelf
-            while !Task.isCancelled {
-                let latest = await snapshot.refreshEntries()
-                guard !Task.isCancelled else { return }
-                if entries != latest { entries = latest }
-                if snapshot.urls.isEmpty { return }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
-    }
-
-    private func fileRow(_ entry: NativeFileShelf.Entry) -> some View {
-        HStack(spacing: DFSpace.s) {
-            DFIcon(entry.isAvailable ? .doc : .alert, size: 15)
-                .foregroundStyle(entry.isAvailable ? DFPalette.secondaryText(scheme) : DFPalette.warning)
-            VStack(alignment: .leading, spacing: DFSpace.xxs) {
-                Text(entry.url.lastPathComponent).font(DFType.body).lineLimit(1).truncationMode(.middle)
-                if !entry.isAvailable {
-                    Text("原文件不可用").font(DFType.caption).dfSecondaryText()
-                }
-            }
-            Spacer(minLength: DFSpace.xs)
-            Button { controller.remove([entry.url]) } label: { DFIcon(.x, size: 12) }
-                .buttonStyle(.dfIcon(size: DFMetrics.compactControlHeight))
-                .accessibilityLabel("移除 \(entry.url.lastPathComponent)")
-        }
-    }
-}
-
-private final class ShelfDropView: NSHostingView<FileShelfView> {
-    var onDrop: ([URL]) -> Void = { _ in }
-
-    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard !(sender.draggingSource is ShelfBatchDragView), sender.draggingSourceOperationMask.contains(.copy),
-              sender.draggingPasteboard.types?.contains(.fileURL) == true else { return [] }
-        return .copy
-    }
-
-    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation { draggingEntered(sender) }
-
-    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        guard draggingEntered(sender) == .copy,
-              let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty else { return false }
-        onDrop(urls)
-        return true
-    }
-}
-
-private struct ShelfBatchDrag: NSViewRepresentable {
-    let urls: [URL]
-    let onSuccess: ([URL]) -> Void
-
-    func makeNSView(context: Context) -> ShelfBatchDragView { ShelfBatchDragView() }
-    func updateNSView(_ view: ShelfBatchDragView, context: Context) {
-        view.urls = urls
-        view.onSuccess = onSuccess
-    }
-}
-
-private final class ShelfBatchDragView: NSView, NSDraggingSource {
-    var urls: [URL] = []
-    var onSuccess: ([URL]) -> Void = { _ in }
-    private var dragged: [URL] = []
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseDragged(with event: NSEvent) {
-        guard dragged.isEmpty, !urls.isEmpty else { return }
-        dragged = urls
-        let point = convert(event.locationInWindow, from: nil)
-        let size = DFMetrics.cardRowHeight
-        let items = dragged.map { url in
-            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-            item.setDraggingFrame(NSRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size),
-                                  contents: NSWorkspace.shared.icon(forFile: url.path))
-            return item
-        }
-        let session = beginDraggingSession(with: items, event: event, source: self)
-        session.animatesToStartingPositionsOnCancelOrFail = true
-        session.draggingFormation = .stack
-    }
-
-    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
-        [.copy, .link, .generic]
-    }
-
-    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        if !operation.isEmpty, window?.frame.contains(screenPoint) != true { onSuccess(dragged) }
-        dragged = []
     }
 }

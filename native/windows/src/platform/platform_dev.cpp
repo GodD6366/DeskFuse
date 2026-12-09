@@ -21,8 +21,8 @@ std::string envOr(const char* key, const std::string& fallback) {
 
 class DevPlatform final : public Platform {
   public:
-    DevPlatform(std::string directory, std::string clipboardPath)
-        : directory_(std::move(directory)), clipboardPath_(std::move(clipboardPath)) {
+    DevPlatform(std::string directory, std::string clipboardPath, std::string downloads)
+        : directory_(std::move(directory)), clipboardPath_(std::move(clipboardPath)), downloads_(std::move(downloads)) {
         std::error_code ec;
         std::filesystem::create_directories(directory_, ec);
         logPath_ = directory_ + "/input.log";
@@ -135,6 +135,7 @@ class DevPlatform final : public Platform {
         if (captureActive_ && captureCallback_) captureCallback_(event);
     }
 
+    std::filesystem::path downloadsDirectory() override { return downloads_; }
     std::string dataDirectory() override { return directory_; }
 
     void log(const std::string& line) override {
@@ -150,7 +151,7 @@ class DevPlatform final : public Platform {
             std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
     }
 
-    std::string directory_;
+    std::string directory_, downloads_;
     std::string clipboardPath_;
     std::string logPath_;
     std::string remoteClipboardPath_;
@@ -159,8 +160,8 @@ class DevPlatform final : public Platform {
     std::function<void(const CaptureEvent&)> captureCallback_;
 };
 
-std::unique_ptr<Platform> makeDevPlatform(const std::string& directory, const std::string& clipboardPath) {
-    return std::make_unique<DevPlatform>(directory, clipboardPath);
+std::unique_ptr<Platform> makeDevPlatform(const std::string& directory, const std::string& clipboardPath, const std::string& downloads) {
+    return std::make_unique<DevPlatform>(directory, clipboardPath, downloads);
 }
 
 void devSimulateCapture(Platform& platform, const CaptureEvent& event) {

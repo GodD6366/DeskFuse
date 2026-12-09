@@ -59,6 +59,9 @@ public sealed partial class MainWindow : Window, IAppShell
     private IntPtr _prevWndProc = IntPtr.Zero;
     private IntPtr _hIconBig = IntPtr.Zero;
     private IntPtr _hIconSmall = IntPtr.Zero;
+    private FileShelfWindow? _shelf;
+    private ShelfDragShakeMonitor? _shake;
+    private ulong _shelfRevealSerial;
     private TrayIconController? _trayIcon;
     private bool _allowRealClose;
 
@@ -118,11 +121,13 @@ public sealed partial class MainWindow : Window, IAppShell
         bool isCaptureMode = !string.IsNullOrWhiteSpace(_captureDir) || !string.IsNullOrWhiteSpace(_capturePanelDir);
         if (!isCaptureMode)
         {
+            _shake = new ShelfDragShakeMonitor(DispatcherQueue, RevealLocalShelf, () => _shelf?.Dragging == true);
             _trayIcon = new TrayIconController(
                 _hwnd,
                 onOpen: () => DispatcherQueue.TryEnqueue(BringToFront),
                 onNavigate: page => DispatcherQueue.TryEnqueue(() => Navigate(page)),
                 onClipboardHistory: previous => DispatcherQueue.TryEnqueue(() => ToggleClipboardHistory(previous)),
+                onShelf: () => DispatcherQueue.TryEnqueue(RevealLocalShelf),
                 onExit: () => DispatcherQueue.TryEnqueue(RequestExit));
         }
 
@@ -398,6 +403,8 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot.Changed -= OnXamlRootChanged;
             _trackedXamlRoot = null;
         }
+        _shake?.Dispose();
+        _shelf?.Shutdown();
         _historyWindow?.Close();
         UnregisterHistoryHotkey();
         _pollTimer.Stop();
@@ -477,16 +484,28 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public void RefreshNow() => PollEngine(force: true);
 
+    private void RevealLocalShelf()
+    {
+        _engine.ShelfReveal();
+        (_shelf ??= new FileShelfWindow(_engine)).Reveal(_engine.GetState().Shelf);
+    }
+
     private void PollEngine(bool force = false)
     {
         var rev = _engine.GetStateRevision();
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
         _lastStateRevision = rev;
+        if (_shake != null && state.Shelf.RevealSerial != _shelfRevealSerial)
+        {
+            _shelfRevealSerial = state.Shelf.RevealSerial;
+            (_shelf ??= new FileShelfWindow(_engine)).Reveal(state.Shelf);
+        }
+        else _shelf?.Update(state.Shelf);
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));
         var localAddrSig = string.Join(",", state.LocalAddresses.Select(a => $"{a.Label}:{a.Address}"));
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";
-        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
+        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
 
         bool historyChanged = force || state.HistoryRevision != _lastHistoryRevision;
         if (historyChanged)
@@ -766,6 +785,7 @@ public sealed partial class MainWindow : Window, IAppShell
         };
         DFTheme.IsDark = useDark;
         RootGrid.RequestedTheme = useDark ? ElementTheme.Dark : ElementTheme.Light;
+        _shelf?.ApplyTheme();
         _historyWindow?.ApplyTheme(_themePreference);
         BrandMarkImage.Source = new BitmapImage(
             new Uri(useDark ? "ms-appx:///Assets/DeskFuse-icon-dark.png" : "ms-appx:///Assets/DeskFuse-icon-light.png"));

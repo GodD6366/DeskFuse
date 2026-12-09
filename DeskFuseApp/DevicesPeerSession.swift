@@ -234,6 +234,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         if canChangeClipboardSync, clipboardSyncPaused { return "已暂停" }
         return "不可用"
     }
+    var sharedShelfAvailable: Bool { main?.sharedShelfAvailable == true && filesAvailable }
+    private func shelfConnection() throws -> TransferConnection {
+        guard sharedShelfAvailable, let transfer else { throw TransferError.closed }
+        return transfer
+    }
+    func sendShelfParticipation(_ enabled: Bool) async throws { try await shelfConnection().sendShelfParticipation(enabled) }
+    func showSharedShelf() async throws { try await shelfConnection().showSharedShelf() }
+    func offerSharedShelf(itemID: UUID, url: URL) async throws { try await shelfConnection().offerSharedShelf(itemID: itemID, url: url) }
+    func consumeSharedShelf(itemID: UUID) async throws { try await shelfConnection().consumeSharedShelf(itemID: itemID) }
+    func withdrawSharedShelf(itemID: UUID) async throws { try await shelfConnection().withdrawSharedShelf(itemID: itemID) }
     var filesAvailable: Bool { mainActive && transfer?.isStopped == false }
     var audioAvailable: Bool { mainActive && main?.audioAvailable == true }
     var audioReady: Bool { audioAvailable && audio != nil }
@@ -499,7 +509,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
-            if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles]) }
+            if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles, .sharedShelf]) }
             if exchange != nil { capabilities.insert(.clipboardCollections) }
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)
@@ -1165,6 +1175,18 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         if let runtime, let library = runtime.transfers {
             let files = TransferConnection(main: opened, bulk: bulk, library: library, downloadsDirectory: runtime.downloadsDirectory)
             transfer = files; transferItems = []; transferError = nil; transferStatus = ""
+            files.shelfAdmitted = { [weak self, weak files] in
+                guard let self, self.transfer === files, self.sharedShelfAvailable else { return false }
+                return self.coordinator?.allowIncomingShelf(self) == true
+            }
+            files.onShelfEvent = { [weak self, weak files] event in
+                guard let self, self.transfer === files else { return }
+                switch event {
+                case .participation, .closed: break
+                default: guard self.coordinator?.allowIncomingShelf(self) == true else { return }
+                }
+                self.coordinator?.receiveShelf(event, from: self)
+            }
             try? files.setReceiveAllowed(true)
             receiveFiles = files.receiveAllowed
             files.onUpdate = { [weak self, weak files] items in
@@ -1327,7 +1349,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             runtime?.remoteClipboardPaste.clearIfOwned(offerID: activeOfferID)
         }
         if let files = transfer {
-            transfer = nil; files.stop(); receiveFiles = false; transferItems = []; outgoingFiles = []
+            files.stop(); transfer = nil; receiveFiles = false; transferItems = []; outgoingFiles = []
             outgoingFileStatus = [:]
             let previous = transferCleanup
             transferCleanup = Task { await previous?.value; await files.close() }
