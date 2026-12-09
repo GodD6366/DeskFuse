@@ -807,7 +807,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private void AddPeerNode(Canvas stage, PeerStateInfo peer, TopologyNode node, bool selected)
     {
         var tile = selected ? DevicesTopologyPlanner.SelectedTileSize : DevicesTopologyPlanner.TileSize;
-        var radius = selected ? 16 : 12;
         var name = new TextBlock
         {
             Text = peer.DisplayName,
@@ -826,34 +825,10 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Height = tile + 6,
             HorizontalAlignment = HorizontalAlignment.Center,
         };
-        if (selected)
-        {
-            tileGrid.Children.Add(new Border
-            {
-                Width = tile + 6,
-                Height = tile + 6,
-                CornerRadius = new CornerRadius(radius + 3),
-                Background = DFTheme.Brush("DFSelectionWashBrush"),
-            });
-        }
-
-        var border = new Border
-        {
-            Width = tile,
-            Height = tile,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(radius),
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(selected ? 1.75 : 0.75),
-            Child = DFDeviceIcons.Create(
-                peer.DisplayName,
-                tile - 16,
-                preferWindows: false,
-                statusDotBrush: peer.Connected ? DFTheme.Brush("DFSuccessBrush") : null),
-        };
-        tileGrid.Children.Add(border);
+        tileGrid.Children.Add(DFDeviceIcons.Create(
+            peer.DisplayName,
+            tile,
+            statusDotBrush: peer.Connected ? DFTheme.Brush("DFSuccessBrush") : null));
 
         var stack = new StackPanel
         {
@@ -865,14 +840,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         stack.Children.Add(tileGrid);
         if (!node.LabelAbove) stack.Children.Add(name);
 
-        border.PointerEntered += (_, _) =>
-        {
-            if (!selected) border.BorderBrush = WithOpacity(DFTheme.Brush("DFSecondaryTextBrush"), 0.45);
-        };
-        border.PointerExited += (_, _) =>
-        {
-            if (!selected) border.BorderBrush = DFTheme.Brush("DFBorderBrush");
-        };
         stack.PointerPressed += (_, _) => SelectPeer(peer);
         const double nameHeight = 18;
         var topOffset = (tile + 6) / 2 + (node.LabelAbove ? nameHeight + 6 : 0);

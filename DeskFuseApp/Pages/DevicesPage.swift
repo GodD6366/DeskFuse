@@ -10,7 +10,6 @@ struct DevicesPageView: View {
     @Binding var selection: String
     @State private var showingAdd = false
     @State private var forgetting: TrustedPeer?
-    @State private var hoveredDeviceID: String?
     @State private var topologyPage = 0
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -191,9 +190,7 @@ struct DevicesPageView: View {
     private func peerNode(_ peer: TrustedPeer, node: DevicesTopologyNode, focused: String?) -> some View {
         let active = model.session(for: peer)?.mainActive == true
         let selected = focused == node.id
-        let hovering = hoveredDeviceID == node.id
         let tile = selected ? DevicesTopologyPlanner.selectedTileSize : DevicesTopologyPlanner.tileSize
-        let shape = RoundedRectangle(cornerRadius: selected ? DFRadius.panel : DFRadius.card, style: .continuous)
         let name = Text(peer.name)
             .font(DFType.caption.weight(.semibold))
             .foregroundStyle(active ? Color.primary : DFPalette.secondaryText(scheme))
@@ -205,31 +202,10 @@ struct DevicesPageView: View {
         } label: {
             VStack(spacing: 6) {
                 if node.labelAbove { name }
-                ZStack {
-                    shape.fill(DFPalette.glassStagePillFill(scheme))
-                    shape.strokeBorder(
-                        selected ? DFPalette.glassSelectionBorder(scheme)
-                            : (hovering ? DFPalette.line(scheme) : DFPalette.glassBlockBorder(scheme)),
-                        lineWidth: selected ? 1.75 : 0.75
-                    )
-                    DeviceProductIconView(
-                        displayName: peer.name,
-                        size: tile - 16,
-                        statusTint: active ? DFPalette.success : nil
-                    )
-                }
-                .frame(width: tile, height: tile)
-                .overlay {
-                    if selected {
-                        RoundedRectangle(cornerRadius: (selected ? DFRadius.panel : DFRadius.card) + 6, style: .continuous)
-                            .strokeBorder(DFPalette.glassSelectionWash(scheme), lineWidth: 6)
-                            .padding(-6)
-                    }
-                }
-                .shadow(
-                    color: selected ? DFPalette.glassSelectionShadow(scheme) : DFPalette.glassAmbientShadow(scheme),
-                    radius: selected ? 10 : 4,
-                    y: selected ? 3 : 1.5
+                DeviceProductIconView(
+                    displayName: peer.name,
+                    size: tile,
+                    statusTint: active ? DFPalette.success : nil
                 )
                 if !node.labelAbove { name }
             }
@@ -238,7 +214,6 @@ struct DevicesPageView: View {
         }
         .buttonStyle(.dfPressScale)
         .focusEffectDisabled()
-        .onHover { hoveredDeviceID = $0 ? node.id : (hoveredDeviceID == node.id ? nil : hoveredDeviceID) }
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
