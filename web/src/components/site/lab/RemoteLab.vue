@@ -2,9 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 import { useReducedMotion } from '../../../composables/useMotion'
 
-/**
- * 远程应用：应用在 MacBook Pro 的虚拟屏上运行，窗口单独出现在 Mac mini 上。
- */
 interface App {
   id: string
   name: string
@@ -13,9 +10,9 @@ interface App {
   mem: string
 }
 const apps: App[] = [
-  { id: 'xcode', name: 'Xcode', color: '#3e8bff', load: 86, mem: '14.2 GB' },
-  { id: 'fcp', name: 'Final Cut Pro', color: '#b06cff', load: 92, mem: '18.6 GB' },
-  { id: 'blender', name: 'Blender', color: '#ff8a2a', load: 78, mem: '11.4 GB' },
+  { id: 'xcode', name: 'Xcode', color: '#3276f3', load: 86, mem: '14.2 GB' },
+  { id: 'fcp', name: 'Final Cut Pro', color: '#22a6e0', load: 92, mem: '18.6 GB' },
+  { id: 'blender', name: 'Blender', color: '#ed8b23', load: 78, mem: '11.4 GB' },
 ]
 
 const reduced = useReducedMotion()
@@ -30,7 +27,7 @@ const localLoad = computed(() => (open.value ? 9 : 6))
 async function launch(app: App, event: MouseEvent) {
   if (open.value?.id === app.id) return
   open.value = app
-  announce.value = `${app.name} 在 MacBook Pro 上运行，窗口显示在 Mac mini`
+  announce.value = `${app.name} 在 MacBook Pro 上运行，窗口直接显示在 Mac mini 上`
   await nextTick()
   if (reduced.value || !win.value || !stage.value) return
   const from = (event.currentTarget as HTMLElement).getBoundingClientRect()
@@ -39,11 +36,11 @@ async function launch(app: App, event: MouseEvent) {
   const dy = from.top + from.height / 2 - (to.top + to.height / 2)
   win.value.animate(
     [
-      { transform: `translate(${dx}px, ${dy}px) scale(0.08)`, opacity: 0.2 },
+      { transform: `translate(${dx}px, ${dy}px) scale(0.1)`, opacity: 0.2 },
       { opacity: 1, offset: 0.4 },
       { transform: 'none', opacity: 1 },
     ],
-    { duration: 720, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
+    { duration: 640, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' },
   )
 }
 
@@ -58,11 +55,10 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
 
 <template>
   <div ref="stage" class="rstage">
-    <!-- 本机 -->
     <div class="device rscr">
       <div class="device__bar">
         <span class="device__name">Mac mini</span>
-        <span>CPU {{ localLoad }}%</span>
+        <span class="tnum">CPU {{ localLoad }}%</span>
       </div>
       <div class="device__body rscr__body">
         <div v-if="open" ref="win" class="rwin" :style="{ '--app': open.color }">
@@ -70,7 +66,7 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
             <button type="button" class="rwin__close" :aria-label="`关闭 ${open.name}`" @click="close"></button>
             <i></i><i></i>
             <span>{{ open.name }}</span>
-            <em>运行于 MacBook Pro</em>
+            <em>在 MacBook Pro 上运行</em>
           </div>
           <div class="rwin__body" aria-hidden="true">
             <div class="rwin__side"><i></i><i></i><i></i><i></i></div>
@@ -79,27 +75,27 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
             </div>
           </div>
         </div>
-        <p v-else class="rscr__hint">这里会出现远程应用的独立窗口</p>
+        <p v-else class="rscr__hint">点右边的应用，独立窗口就会拉到这里</p>
       </div>
       <div class="loadbar" aria-hidden="true"><i :style="{ transform: `scaleX(${localLoad / 100})` }"></i></div>
     </div>
 
-    <!-- 另一台 -->
     <div class="device device--remote rscr">
       <div class="device__bar">
         <span class="device__name">MacBook Pro</span>
-        <span>CPU {{ remoteLoad }}%</span>
+        <span class="tnum">CPU {{ remoteLoad }}%</span>
       </div>
       <div class="device__body rscr__body">
         <p class="vscreen">
-          <span>虚拟屏幕</span>{{ open ? `${open.name} 在这里运行 · 内存 ${open.mem}` : '应用在独立虚拟屏上运行，不挡住这台的桌面' }}
+          <span>后台独立画面</span>
+          {{ open ? `${open.name} 正在这里运行 · 内存 ${open.mem}` : '软件在后台自己跑，不会挡住这台电脑正在看的东西' }}
         </p>
         <ul class="apps">
           <li v-for="app in apps" :key="app.id">
             <button type="button" class="app" :class="{ 'is-open': open?.id === app.id }" @click="launch(app, $event)">
               <span class="app__icon" :style="{ background: app.color }" aria-hidden="true">{{ app.name[0] }}</span>
               <span class="app__name">{{ app.name }}</span>
-              <span class="sr-only">，在 Mac mini 上打开窗口</span>
+              <span class="sr-only">，在 Mac mini 上打开独立窗口</span>
             </button>
           </li>
         </ul>
@@ -113,8 +109,8 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
 <style scoped>
 .rstage {
   display: grid;
-  grid-template-columns: 1.35fr 1fr;
-  gap: 18px;
+  grid-template-columns: 1.32fr 1fr;
+  gap: 16px;
 }
 
 .rscr {
@@ -123,40 +119,30 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
 
 .rscr__body {
   position: relative;
-  min-height: 340px;
+  min-height: 332px;
 }
 
 .rscr__hint {
   position: absolute;
-  inset: auto 16px 20px;
-  color: var(--text-3);
-  font-size: 0.8125rem;
-  text-align: center;
-}
-
-.desk {
+  inset: 0;
   display: grid;
-  gap: 14px;
-  justify-items: end;
-}
-
-.desk__icon {
-  width: 32px;
-  height: 26px;
-  border-radius: 4px;
-  background: rgb(255 255 255 / 7%);
+  place-items: center;
+  padding: 20px;
+  color: var(--text-3);
+  font-size: 0.85rem;
+  text-align: center;
 }
 
 .rwin {
   position: absolute;
-  inset: 22px 22px 26px;
+  inset: 20px 20px 24px;
   z-index: 3;
   display: grid;
   grid-template-rows: auto 1fr;
-  border: 1px solid var(--remote);
-  border-radius: 10px;
-  background: #15181d;
-  box-shadow: 0 30px 70px -20px rgb(0 0 0 / 70%), 0 0 0 4px var(--remote-dim);
+  border: 1.5px solid var(--accent-border);
+  border-radius: 12px;
+  background: var(--stage);
+  box-shadow: 0 22px 44px -18px rgb(15 23 42 / 34%), 0 0 0 3px var(--accent-wash);
   overflow: hidden;
 }
 
@@ -164,8 +150,9 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-bottom: 1px solid var(--line);
+  background: var(--stage-subtle);
   font-size: 0.75rem;
 }
 
@@ -176,7 +163,7 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: #3a3d42;
+  background: var(--line-strong);
 }
 
 .rwin__close {
@@ -193,14 +180,14 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
 
 .rwin__bar span {
   margin-left: 8px;
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .rwin__bar em {
   margin-left: auto;
-  color: var(--remote);
+  color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.68rem;
   font-style: normal;
 }
 
@@ -222,11 +209,12 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
   display: block;
   height: 8px;
   border-radius: 4px;
-  background: rgb(255 255 255 / 8%);
+  background: var(--line);
 }
 
 .rwin__side i:first-child {
-  background: color-mix(in srgb, var(--app) 55%, transparent);
+  background: var(--accent);
+  opacity: 0.65;
 }
 
 .rwin__main {
@@ -238,16 +226,22 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
 
 .vscreen {
   display: grid;
-  gap: 4px;
+  gap: 5px;
   margin-bottom: 18px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--stage);
   color: var(--text-2);
-  font-size: 0.8125rem;
+  font-size: 0.8rem;
+  line-height: 1.55;
 }
 
 .vscreen span {
-  color: var(--remote);
+  color: var(--accent);
   font-family: var(--font-mono);
   font-size: 0.6875rem;
+  font-weight: 600;
 }
 
 .apps {
@@ -263,42 +257,46 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
   justify-items: center;
   gap: 8px;
   width: 100%;
-  padding: 14px 6px;
-  border: 1px solid transparent;
-  border-radius: 12px;
-  background: transparent;
+  padding: 12px 6px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--stage);
   cursor: pointer;
-  transition: border-color 0.18s var(--ease), background-color 0.18s var(--ease);
+  transition: border-color 0.18s var(--ease), background-color 0.18s var(--ease), transform 0.14s var(--ease-out);
 }
 
 .app:hover {
-  background: rgb(255 255 255 / 4%);
+  border-color: var(--line-strong);
+  transform: translateY(-2px);
 }
 
 .app.is-open {
-  border-color: var(--remote);
-  background: var(--remote-dim);
+  border-color: var(--accent-border);
+  background: var(--accent-wash);
+  box-shadow: 0 0 0 3px var(--accent-wash);
 }
 
 .app__icon {
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
+  width: 46px;
+  height: 46px;
   border-radius: 12px;
   color: #fff;
-  font-size: 1.25rem;
+  font-size: 1.2rem;
   font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 35%), 0 4px 10px rgb(15 23 42 / 14%);
 }
 
 .app__name {
   font-size: 0.75rem;
+  font-weight: 500;
 }
 
 .loadbar {
   height: 3px;
   margin: 0 14px 12px;
-  border-radius: 3px;
+  border-radius: 999px;
   background: var(--line);
   overflow: hidden;
 }
@@ -306,13 +304,13 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
 .loadbar i {
   display: block;
   height: 100%;
-  background: var(--signal);
+  background: var(--accent);
   transform-origin: left;
   transition: transform 0.6s var(--ease-out);
 }
 
 .loadbar--remote i {
-  background: var(--remote);
+  background: linear-gradient(90deg, var(--accent), var(--accent-ice));
 }
 
 @media (max-width: 760px) {
@@ -325,7 +323,7 @@ onBeforeUnmount(() => win.value?.getAnimations().forEach((a) => a.cancel()))
   }
 
   .rscr__body {
-    min-height: 260px;
+    min-height: 250px;
   }
 }
 </style>

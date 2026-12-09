@@ -10,13 +10,12 @@ const { tag, prerelease, releaseUrl, arm64, intel, windows, arm64Size, intelSize
 const { copied, copy } = useCopy()
 const releasesUrl = `${REPOSITORY_URL}/releases`
 const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
-/** 每条命令在 cask 名前换行，手机上也不用横向滚动；仍是可直接粘贴执行的 shell。 */
 const BREW = HOMEBREW_SCRIPT.replace(/ --cask (\S+)/g, ' --cask \\\n  $1')
 
 const steps = [
-  { title: '下载并打开', body: '按电脑选择安装包，打开后按安装窗口的提示操作。' },
-  { title: '允许所需权限', body: '按实际使用的功能逐项允许，不需要的权限可以不开启。' },
-  { title: '在两端确认配对', body: '在附近设备里点「添加」，并在两台电脑上分别确认。' },
+  { title: '下载并打开', body: '按自己的电脑选好安装包，装完打开就行。' },
+  { title: '按需给权限', body: '用到哪项功能再给哪项权限，用不上的先跳过就行。' },
+  { title: '两边点允许', body: '同一局域网下打开就能看到对方，点「添加」，两边都点允许就连通了。' },
 ]
 </script>
 
@@ -26,50 +25,60 @@ const steps = [
       <div class="dl__head reveal">
         <p class="tag">下载</p>
         <h2>现在，把你的电脑<br /><span>连起来</span>。</h2>
-        <p class="dl__ver">
-          <a :href="releaseUrl" target="_blank" rel="noopener">{{ tag }}{{ prerelease ? ' 预发行' : '' }} ↗</a>
+        <p class="dl__ver tnum">
+          <a :href="releaseUrl" target="_blank" rel="noopener">{{ tag }}{{ prerelease ? ' · 预览版' : '' }} ↗</a>
           <span v-if="date">{{ date }}</span>
-          <span>macOS 14 及更新</span>
+          <span>支持 macOS 14+ 与 Windows 11</span>
         </p>
       </div>
 
-      <div class="dl__choices">
-        <a class="dl__card reveal" :href="arm64.url">
-          <span class="dl__chip">推荐</span>
-          <strong>Apple 芯片</strong>
-          <small>M 系列 · {{ kindLabel(arm64.kind) }}<template v-if="arm64Size"> · {{ arm64Size }}</template></small>
-          <span class="dl__go"><GlyphIcon name="download" :size="20" />下载</span>
-        </a>
-        <a class="dl__card reveal" :href="intel.url">
-          <strong>Intel 芯片</strong>
-          <small>{{ kindLabel(intel.kind) }}<template v-if="intelSize"> · {{ intelSize }}</template></small>
-          <span class="dl__go"><GlyphIcon name="download" :size="20" />下载</span>
-        </a>
-        <a class="dl__card reveal" :href="windows.url">
-          <strong>Windows x64</strong>
-          <small>Windows 11 · 安装包<template v-if="windowsSize"> · {{ windowsSize }}</template></small>
-          <span class="dl__go"><GlyphIcon name="download" :size="20" />下载</span>
-        </a>
-      </div>
-
-      <div class="dl__brew reveal">
-        <div class="dl__term">
-          <pre><code><template v-for="(line, i) in BREW.split('\n')" :key="i"><span v-if="!line.startsWith(' ')" class="dl__prompt" aria-hidden="true">$ </span>{{ line }}
-</template></code></pre>
+      <div class="dl__panel stage-sheet reveal">
+        <div class="dl__choices">
+          <a class="dl__card porcelain is-selected" :href="arm64.url">
+            <span class="dl__chip">推荐</span>
+            <span class="dl__os"><GlyphIcon name="apple" :size="18" />macOS</span>
+            <strong>Apple 芯片</strong>
+            <small class="tnum">M1 / M2 / M3 / M4 系列 · {{ kindLabel(arm64.kind) }}<template v-if="arm64Size"> · {{ arm64Size }}</template></small>
+            <span class="dl__go"><GlyphIcon name="download" :size="18" />下载</span>
+          </a>
+          <a class="dl__card porcelain" :href="intel.url">
+            <span class="dl__os"><GlyphIcon name="apple" :size="18" />macOS</span>
+            <strong>Intel 芯片</strong>
+            <small class="tnum">旧款 Intel Mac · {{ kindLabel(intel.kind) }}<template v-if="intelSize"> · {{ intelSize }}</template></small>
+            <span class="dl__go"><GlyphIcon name="download" :size="18" />下载</span>
+          </a>
+          <a class="dl__card porcelain" :href="windows.url">
+            <span class="dl__os"><GlyphIcon name="windows" :size="17" />Windows</span>
+            <strong>Windows x64</strong>
+            <small class="tnum">Windows 11（64 位）· 安装包<template v-if="windowsSize"> · {{ windowsSize }}</template></small>
+            <span class="dl__go"><GlyphIcon name="download" :size="18" />下载</span>
+          </a>
         </div>
-        <button type="button" class="btn btn--ghost btn--small" @click="copy(BREW)">
-          <GlyphIcon :name="copied ? 'check' : 'copy'" :size="16" />{{ copied ? '已复制' : '复制 Homebrew 命令' }}
-        </button>
+
+        <div class="dl__brew">
+          <div class="dl__term">
+            <pre><code><template v-for="(line, i) in BREW.split('\n')" :key="i"><span v-if="!line.startsWith(' ')" class="dl__prompt" aria-hidden="true">$ </span>{{ line }}
+</template></code></pre>
+          </div>
+          <button type="button" class="btn btn--glass btn--small dl__copy" @click="copy(BREW)">
+            <GlyphIcon :name="copied ? 'check' : 'copy'" :size="15" />{{ copied ? '已复制' : '复制 Homebrew 命令' }}
+          </button>
+        </div>
+
+        <ul class="dl__notes">
+          <li>
+            Windows 版目前还没买商业代码证书，第一次打开系统可能会拦一下，点「更多信息 → 仍要运行」即可。安装包校验码（SHA-256）见
+            <a class="link" :href="releasesUrl" target="_blank" rel="noopener">Release 页面</a>。
+          </li>
+          <li>
+            Homebrew 目前仅支持 Apple 芯片（早先装过旧版 tap 的用户，先跑一下 <code>brew untap godd6366/deskfuse</code>）。
+          </li>
+        </ul>
       </div>
-      <p class="dl__fine">
-        Homebrew 仅支持 Apple 芯片。旧 tap 用户先执行 <code>brew untap godd6366/deskfuse</code>。Windows 安装包暂未做代码签名，
-        首次运行会看到 SmartScreen「未知发布者」，选「更多信息 › 仍要运行」即可；SHA-256 与签名状态以
-        <a class="link" :href="releasesUrl" target="_blank" rel="noopener">Release 说明</a>为准。
-      </p>
 
       <ol class="dl__steps">
-        <li v-for="(s, i) in steps" :key="s.title" class="reveal">
-          <span>0{{ i + 1 }}</span>
+        <li v-for="(s, i) in steps" :key="s.title" class="porcelain reveal">
+          <span class="tnum">0{{ i + 1 }}</span>
           <h3>{{ s.title }}</h3>
           <p>{{ s.body }}</p>
         </li>
@@ -79,25 +88,20 @@ const steps = [
 </template>
 
 <style scoped>
-.dl {
-  border-top: 1px solid var(--line);
-  background: radial-gradient(80% 60% at 50% 0%, rgb(200 255 46 / 7%), transparent 70%);
-}
-
 .dl__head {
   display: grid;
   justify-items: center;
-  gap: 18px;
+  gap: 16px;
   text-align: center;
 }
 
 .dl__head h2 {
   font-size: var(--t-h1);
-  line-height: 1.04;
+  line-height: 1.06;
 }
 
 .dl__head h2 span {
-  color: var(--signal);
+  color: var(--accent);
 }
 
 .dl__ver {
@@ -106,74 +110,82 @@ const steps = [
   justify-content: center;
   gap: 6px 18px;
   color: var(--text-3);
-  font-family: var(--font-mono);
   font-size: 0.8125rem;
 }
 
 .dl__ver a {
   color: var(--text);
+  font-weight: 500;
   text-decoration: none;
 }
 
 .dl__ver a:hover {
-  color: var(--signal);
+  color: var(--accent);
+}
+
+.dl__panel {
+  margin-top: clamp(32px, 4.5vw, 52px);
+  padding: clamp(18px, 2.6vw, 28px);
 }
 
 .dl__choices {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
-  margin-top: clamp(40px, 6vw, 72px);
 }
 
 .dl__card {
   position: relative;
   display: grid;
+  align-content: start;
   gap: 6px;
-  min-height: 168px;
-  padding: 24px;
-  border: 1px solid var(--line-2);
-  border-radius: 18px;
-  background: var(--panel);
+  min-height: 178px;
+  padding: 22px;
   text-decoration: none;
-  transition:
-    border-color 0.2s var(--ease),
-    transform 0.2s var(--ease),
-    background-color 0.2s var(--ease);
+}
+
+.dl__os {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
 }
 
 .dl__card strong {
-  font-size: 1.375rem;
+  font-size: 1.3rem;
   font-weight: 600;
+  letter-spacing: -0.015em;
 }
 
 .dl__card small {
-  color: var(--text-3);
-  font-family: var(--font-mono);
+  color: var(--text-2);
   font-size: 0.75rem;
+  line-height: 1.5;
 }
 
 .dl__chip {
   position: absolute;
-  top: 20px;
-  right: 20px;
+  top: 18px;
+  right: 18px;
   padding: 2px 10px;
   border-radius: 999px;
-  background: var(--signal);
-  color: var(--signal-ink);
-  font-size: 0.6875rem;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 0.7rem;
   font-weight: 600;
 }
 
 .dl__go {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   align-self: end;
-  margin-top: 18px;
-  color: var(--signal);
-  font-size: 0.9375rem;
-  font-weight: 500;
+  margin-top: 22px;
+  color: var(--accent);
+  font-size: 0.9rem;
+  font-weight: 600;
 }
 
 .dl__card:active {
@@ -182,23 +194,23 @@ const steps = [
 
 @media (hover: hover) and (pointer: fine) {
   .dl__card:hover {
-    border-color: var(--signal);
-    background: #12160f;
-    transform: translateY(-3px);
+    border-color: var(--accent-border);
+    box-shadow: var(--shadow-card-hover);
+    transform: translateY(-2px);
   }
 }
 
 .dl__brew {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 18px;
-  padding: 16px 16px 16px 20px;
+  margin-top: 16px;
+  padding: 15px 16px 15px 20px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background: #050607;
+  background: var(--well);
 }
 
 .dl__term {
@@ -209,26 +221,35 @@ const steps = [
 
 .dl__term pre {
   margin: 0;
-  color: var(--text-2);
+  color: var(--text);
   font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  line-height: 1.8;
+  font-size: 0.8rem;
+  line-height: 1.75;
   white-space: pre;
 }
 
 .dl__prompt {
-  color: var(--signal);
+  color: var(--accent);
   user-select: none;
 }
 
-.dl__fine {
-  margin-top: 12px;
+.dl__notes {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  padding: 0 4px;
+  list-style: none;
   color: var(--text-3);
-  font-size: 0.75rem;
-  line-height: 1.7;
+  font-size: 0.78rem;
+  line-height: 1.65;
 }
 
-.dl__fine code {
+.dl__notes code {
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--stage-subtle);
+  color: var(--text-2);
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
@@ -236,36 +257,38 @@ const steps = [
 .dl__steps {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: clamp(20px, 3vw, 40px);
-  margin-top: clamp(56px, 7vw, 88px);
+  gap: 16px;
+  margin-top: 24px;
   padding: 0;
   list-style: none;
 }
 
 .dl__steps li {
   display: grid;
+  align-content: start;
   gap: 8px;
+  padding: 22px;
 }
 
 .dl__steps span {
-  color: var(--signal);
-  font-family: var(--font-mono);
-  font-size: 0.875rem;
+  color: var(--accent);
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 
 .dl__steps h3 {
-  font-size: 1.125rem;
+  font-size: 1.0625rem;
 }
 
 .dl__steps p {
   color: var(--text-2);
-  font-size: 0.9375rem;
-  line-height: 1.7;
+  font-size: 0.9rem;
+  line-height: 1.65;
 }
 
 @media (max-width: 760px) {
   .dl__term pre {
-    font-size: 0.75rem;
+    font-size: 0.74rem;
   }
 
   .dl__choices,

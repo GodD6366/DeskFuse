@@ -3,22 +3,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DeskFuse — 一套键鼠，连接每台电脑</title>
+  <title>DeskFuse — 一套键鼠，管桌上所有电脑</title>
   <meta
     name="description"
-    content="DeskFuse 让桌上的电脑共用一套键鼠和剪贴板，文件与文件夹直接互传。设备在局域网内加密直连，不经过云端中转。"
+    content="一套键鼠控制桌上的 Mac 和 Windows，剪贴板同步、文件直接互传，还能跨机借麦克风和开远程应用。不用注册，局域网加密直连。"
   />
-  <meta name="theme-color" content="#07080a" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f8f9fb" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#050608" media="(prefers-color-scheme: dark)" />
   <meta name="robots" content="index,follow" />
   <link rel="canonical" href="https://deskfuse.godd.cc/" />
   <link rel="icon" type="image/png" href="assets/icon.png" />
   <link rel="apple-touch-icon" href="assets/icon.png" />
 
-  <meta property="og:title" content="DeskFuse — 一套键鼠，连接每台电脑" />
+  <meta property="og:title" content="DeskFuse — 一套键鼠，管桌上所有电脑" />
   <meta
     property="og:description"
-    content="光标穿过屏幕，剪贴板和文件跟着走。局域网加密直连，不必上云。"
+    content="鼠标滑过屏幕就能换台电脑，剪贴板和文件跟着走。不用注册，全在局域网里直连。"
   />
   <meta property="og:type" content="website" />
   <meta property="og:locale" content="zh_CN" />
@@ -27,20 +28,30 @@
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="DeskFuse — 一套键鼠，连接每台电脑" />
+  <meta name="twitter:title" content="DeskFuse — 一套键鼠，管桌上所有电脑" />
   <meta
     name="twitter:description"
-    content="光标穿过屏幕，剪贴板和文件跟着走。局域网直连，不必上云。"
+    content="鼠标滑过屏幕就能换台电脑，剪贴板和文件跟着走。不用注册，全在局域网里直连。"
   />
   <meta name="twitter:image" content="https://deskfuse.godd.cc/og.png" />
+  <script>
+    ;(() => {
+      try {
+        const saved = localStorage.getItem('df-theme')
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.dataset.theme = saved
+        }
+      } catch {}
+    })()
+  </script>
 </head>
 <body>
   <div id="app"></div>
   <noscript>
-    <div style="max-width:640px;margin:0 auto;padding:80px 24px;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:#f1f0ea;background:#07080a;line-height:1.7">
-      <h1 style="font-size:48px;font-weight:600;margin:0 0 12px">DeskFuse</h1>
-      <p style="color:#a8aaa4">一套键鼠，连接每台电脑。安装包在 GitHub Releases。</p>
-      <p><a style="color:#c8ff2e" href="https://github.com/GodD6366/DeskFuse/releases">前往 GitHub Releases 下载</a></p>
+    <div style="max-width:640px;margin:0 auto;padding:80px 24px;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;line-height:1.7">
+      <h1 style="font-size:44px;font-weight:600;margin:0 0 12px">DeskFuse</h1>
+      <p>一套键鼠，管桌上所有电脑。支持 macOS 与 Windows，局域网加密直连。</p>
+      <p><a style="color:#3276f3" href="https://github.com/GodD6366/DeskFuse/releases">前往 GitHub Releases 下载</a></p>
     </div>
   </noscript>
   <script type="module" src="/src/main.ts"></script>

@@ -2,12 +2,11 @@
 import { ref, watch } from 'vue'
 
 /**
- * 两台设备之间的「局域网直连」连线。每次 pulse 变化发出一个数据包。
- * 桌面横向，窄屏纵向；减弱动态效果时数据包不移动，只在连线上短暂亮起。
+ * 两台设备之间的局域网加密连线。每次 pulse 变化发出一个光学冰蓝数据包；
+ * 桌面横向、窄屏纵向；减弱动态效果时仅在连线中段轻柔亮起。
  */
 const props = defineProps<{
   pulse: number
-  /** 数据包方向：从左（上）到右（下）为 forward */
   direction?: 'forward' | 'back'
   tone?: 'signal' | 'remote'
   label?: string
@@ -24,7 +23,7 @@ watch(
     packets.value.push({ id: pid, dir: props.direction ?? 'forward', tone: props.tone ?? 'signal' })
     setTimeout(() => {
       packets.value = packets.value.filter((p) => p.id !== pid)
-    }, 900)
+    }, 850)
   },
 )
 </script>
@@ -33,13 +32,13 @@ watch(
   <div class="wire" :class="[`wire--${tone ?? 'signal'}`, { 'is-streaming': streaming }]" aria-hidden="true">
     <span class="wire__line"></span>
     <span v-for="p in packets" :key="p.id" class="wire__run" :class="[`is-${p.dir}`, `tone-${p.tone}`]"><i></i></span>
-    <span class="wire__label">{{ label ?? 'LAN · E2E' }}</span>
+    <span class="wire__label">{{ label ?? '局域网直连' }}</span>
   </div>
 </template>
 
 <style scoped>
 .wire {
-  --c: var(--signal);
+  --c: var(--accent);
   position: relative;
   display: grid;
   place-items: center;
@@ -48,22 +47,22 @@ watch(
 }
 
 .wire--remote {
-  --c: var(--remote);
+  --c: var(--accent-ice);
 }
 
 .wire__line {
   position: absolute;
   inset: 50% 0 auto;
-  height: 1px;
-  background: repeating-linear-gradient(90deg, var(--line-2) 0 4px, transparent 4px 8px);
+  height: 1.5px;
+  background: repeating-linear-gradient(90deg, var(--line-strong) 0 4px, transparent 4px 8px);
 }
 
 .wire.is-streaming .wire__line {
   background: repeating-linear-gradient(90deg, var(--c) 0 4px, transparent 4px 8px);
-  background-size: 16px 1px;
+  background-size: 16px 1.5px;
 
   @media (prefers-reduced-motion: no-preference) {
-    animation: march 0.5s linear infinite;
+    animation: march 0.52s linear infinite;
   }
 }
 
@@ -75,15 +74,17 @@ watch(
 
 .wire__label {
   position: relative;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: var(--bg);
+  max-width: 68px;
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--stage);
   color: var(--text-3);
   font-family: var(--font-mono);
-  max-width: 68px;
   font-size: 0.625rem;
-  line-height: 1.4;
+  line-height: 1.3;
   text-align: center;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 5%);
 }
 
 .wire__run {
@@ -95,23 +96,22 @@ watch(
 .wire__run i {
   position: absolute;
   left: 0;
-  top: -4px;
+  top: -3.5px;
   width: 22px;
-  height: 8px;
+  height: 7px;
   margin-left: -11px;
-  border-radius: 8px;
-  background: var(--signal);
-  box-shadow: 0 0 14px 3px rgb(200 255 46 / 60%);
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent-ice), var(--accent));
+  box-shadow: 0 0 10px 1px var(--accent-glow);
 }
 
 .wire__run.tone-remote i {
-  background: var(--remote);
-  box-shadow: 0 0 14px 3px rgb(255 174 61 / 60%);
+  background: linear-gradient(90deg, var(--accent), var(--accent-ice));
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .wire__run {
-    animation: run-x 0.75s var(--ease-out) forwards;
+    animation: run-x 0.72s var(--ease-out) forwards;
   }
 
   .wire__run.is-back {
@@ -128,7 +128,7 @@ watch(
 
 @keyframes run-x {
   from {
-    opacity: 0.2;
+    opacity: 0.15;
     translate: 0 0;
   }
   20% {
@@ -140,18 +140,17 @@ watch(
   }
 }
 
-/* 窄屏：设备上下排列，连线纵向 */
 @media (max-width: 860px) {
   .wire__line {
     inset: 0 auto 0 50%;
-    width: 1px;
+    width: 1.5px;
     height: auto;
-    background: repeating-linear-gradient(180deg, var(--line-2) 0 4px, transparent 4px 8px);
+    background: repeating-linear-gradient(180deg, var(--line-strong) 0 4px, transparent 4px 8px);
   }
 
   .wire.is-streaming .wire__line {
     background: repeating-linear-gradient(180deg, var(--c) 0 4px, transparent 4px 8px);
-    background-size: 1px 16px;
+    background-size: 1.5px 16px;
   }
 
   .wire__label {
@@ -165,9 +164,9 @@ watch(
   }
 
   .wire__run i {
-    left: -4px;
+    left: -3.5px;
     top: 0;
-    width: 8px;
+    width: 7px;
     height: 22px;
     margin: -11px 0 0;
   }
@@ -181,7 +180,7 @@ watch(
 
 @keyframes run-y {
   from {
-    opacity: 0.2;
+    opacity: 0.15;
     translate: 0 0;
   }
   20% {

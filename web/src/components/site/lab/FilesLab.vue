@@ -40,7 +40,7 @@ function sendToRemote(item: Item) {
   progress[item.id] = 0
   pulse.value++
   announce.value = `正在发送 ${item.name}`
-  const duration = 900 + item.bytes * 1500
+  const duration = 850 + item.bytes * 1400
   const start = performance.now()
   const tick = () => {
     const t = Math.min(1, (performance.now() - start) / duration)
@@ -50,7 +50,7 @@ function sendToRemote(item: Item) {
       timers.push(requestAnimationFrame(tick))
     } else {
       place[item.id] = 'remote'
-      announce.value = `${item.name} 已发送到 MacBook Pro 的「下载」`
+      announce.value = `${item.name} 已发到 MacBook Pro 的「下载」文件夹`
     }
   }
   timers.push(requestAnimationFrame(tick))
@@ -66,7 +66,6 @@ function reset() {
   announce.value = '已重置演示'
 }
 
-// ---------- 拖拽 ----------
 function hit(el: HTMLElement | null, x: number, y: number) {
   const r = el?.getBoundingClientRect()
   return Boolean(r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
@@ -125,7 +124,7 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
             <span class="file__icon" :class="{ 'is-folder': item.folder }" aria-hidden="true"></span>
             <span class="file__meta">
               <strong>{{ item.name }}</strong>
-              <small>{{ item.folder ? `${item.count} 个文件 · ` : '' }}{{ item.size }}</small>
+              <small class="tnum">{{ item.folder ? `${item.count} 个文件 · ` : '' }}{{ item.size }}</small>
             </span>
             <span class="file__actions">
               <button type="button" @click="sendToRemote(item)">发送<span class="sr-only"> {{ item.name }} 到 MacBook Pro</span></button>
@@ -133,11 +132,14 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
             </span>
           </li>
         </ul>
-        <p v-if="!inSource.length" class="empty">文件都发出去了。<button type="button" class="link-btn" @click="reset">重新演示</button></p>
+        <p v-if="!inSource.length" class="empty">
+          {{ onShelf.length ? '剩下的在底下暂存抽屉里。' : '文件都发出去了。' }}
+          <button type="button" class="link-btn" @click="reset">重新演示</button>
+        </p>
 
         <div ref="shelfZone" class="shelf" :class="{ 'is-hover': hover === 'shelf' }">
           <span class="shelf__label">暂存抽屉</span>
-          <span v-if="!onShelf.length" class="shelf__hint">拖到这里，先放着</span>
+          <span v-if="!onShelf.length" class="shelf__hint">暂时不急用的，拖到这里先放着</span>
           <span v-for="item in onShelf" :key="item.id" class="shelf__chip">
             {{ item.name }}
             <button type="button" @click="sendToRemote(item)">发送<span class="sr-only"> {{ item.name }}</span></button>
@@ -152,14 +154,14 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
       <div class="device__bar"><span class="device__name">MacBook Pro</span><span>下载</span></div>
       <div ref="remoteZone" class="device__body dst" :class="{ 'is-hover': hover === 'remote' }">
         <p v-if="!sending.length && !received.length" class="dst__hint">
-          <span aria-hidden="true">⤓</span>拖到这里，发送到 MacBook Pro
+          <span aria-hidden="true">⤓</span>拖到这里，直接发到 MacBook Pro
         </p>
         <ul class="files">
           <li v-for="item in sending" :key="item.id" class="file file--in">
             <span class="file__icon" :class="{ 'is-folder': item.folder }" aria-hidden="true"></span>
             <span class="file__meta">
               <strong>{{ item.name }}</strong>
-              <small>
+              <small class="tnum">
                 接收中 · {{ item.folder ? `${Math.round(progress[item.id] * item.count)}/${item.count} 个文件` : `${Math.round(progress[item.id] * 100)}%` }}
               </small>
               <span class="bar"><i :style="{ transform: `scaleX(${progress[item.id]})` }"></i></span>
@@ -169,7 +171,7 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
             <span class="file__icon" :class="{ 'is-folder': item.folder }" aria-hidden="true"></span>
             <span class="file__meta">
               <strong>{{ item.name }}</strong>
-              <small>已收到 · {{ item.size }} · 下载/{{ item.name }}</small>
+              <small class="tnum">已收到 · {{ item.size }} · 下载/{{ item.name }}</small>
             </span>
             <span class="tick" aria-hidden="true">✓</span>
           </li>
@@ -181,7 +183,6 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
 </template>
 
 <style scoped>
-/* 拖动中的文件要能越过设备边框，飞到另一台上 */
 .device {
   overflow: visible;
 }
@@ -191,7 +192,7 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
 }
 
 .device__body {
-  min-height: 340px;
+  min-height: 344px;
 }
 
 .src {
@@ -217,8 +218,8 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
   gap: 12px;
   padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel-2);
+  border-radius: 12px;
+  background: var(--stage);
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -226,10 +227,14 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
   transition: border-color 0.18s var(--ease), box-shadow 0.18s var(--ease);
 }
 
+.file:hover {
+  border-color: var(--line-strong);
+}
+
 .file.is-dragging {
   z-index: 10;
-  border-color: var(--signal);
-  box-shadow: 0 18px 40px rgb(0 0 0 / 50%), 0 0 0 4px var(--signal-dim);
+  border-color: var(--accent-border);
+  box-shadow: 0 18px 36px -12px rgb(15 23 42 / 26%), 0 0 0 3px var(--accent-wash);
   cursor: grabbing;
 }
 
@@ -240,21 +245,24 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
 }
 
 .file--done {
-  border-color: rgb(255 174 61 / 35%);
+  border-color: var(--accent-border);
+  background: var(--accent-wash);
 }
 
 .file__icon {
-  width: 30px;
-  height: 36px;
-  border-radius: 4px;
-  background: linear-gradient(160deg, #e9e7df, #bdbab0);
+  width: 28px;
+  height: 34px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: linear-gradient(160deg, #ffffff, #dde3ef);
   clip-path: polygon(0 0, 70% 0, 100% 22%, 100% 100%, 0 100%);
 }
 
 .file__icon.is-folder {
-  height: 26px;
-  border-radius: 4px;
-  background: linear-gradient(180deg, #7fb3ff, #4a86e8);
+  height: 25px;
+  border: 0;
+  border-radius: 5px;
+  background: linear-gradient(180deg, #69a7ff, #3276f3);
   clip-path: polygon(0 0, 40% 0, 50% 16%, 100% 16%, 100% 100%, 0 100%);
 }
 
@@ -277,8 +285,7 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.7rem;
 }
 
 .file__actions {
@@ -288,26 +295,28 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
 
 .file__actions button,
 .shelf__chip button {
-  min-height: 30px;
+  min-height: 29px;
   padding: 0 10px;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line-strong);
   border-radius: 999px;
-  background: transparent;
+  background: var(--porcelain);
+  color: var(--text);
   font-size: 0.75rem;
+  font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.18s var(--ease), color 0.18s var(--ease);
+  transition: border-color 0.16s var(--ease), color 0.16s var(--ease);
 }
 
 .file__actions button:hover,
 .shelf__chip button:hover {
-  border-color: var(--signal);
-  color: var(--signal);
+  border-color: var(--accent-border);
+  color: var(--accent);
 }
 
 .bar {
   height: 3px;
-  margin-top: 4px;
-  border-radius: 3px;
+  margin-top: 5px;
+  border-radius: 999px;
   background: var(--line);
   overflow: hidden;
 }
@@ -315,12 +324,13 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
 .bar i {
   display: block;
   height: 100%;
-  background: var(--remote);
+  background: linear-gradient(90deg, var(--accent-ice), var(--accent));
   transform-origin: left;
 }
 
 .tick {
-  color: var(--remote);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .shelf {
@@ -328,27 +338,29 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  min-height: 64px;
+  min-height: 62px;
   padding: 10px 12px;
-  border: 1px dashed var(--line-2);
-  border-radius: 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 12px;
+  background: var(--stage-subtle);
   transition: border-color 0.18s var(--ease), background-color 0.18s var(--ease);
 }
 
 .shelf.is-hover {
-  border-color: var(--signal);
-  background: var(--signal-dim);
+  border-color: var(--accent-border);
+  background: var(--accent-wash);
 }
 
 .shelf__label {
-  color: var(--signal);
+  color: var(--accent);
   font-family: var(--font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.7rem;
+  font-weight: 600;
 }
 
 .shelf__hint {
   color: var(--text-3);
-  font-size: 0.8125rem;
+  font-size: 0.8rem;
 }
 
 .shelf__chip {
@@ -356,41 +368,53 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
   align-items: center;
   gap: 8px;
   padding: 4px 4px 4px 12px;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line);
   border-radius: 999px;
-  font-size: 0.8125rem;
+  background: var(--stage);
+  font-size: 0.8rem;
 }
 
 .dst {
   border: 1px dashed transparent;
-  border-radius: 0 0 var(--r) var(--r);
+  border-radius: 0 0 var(--r-block) var(--r-block);
   transition: border-color 0.18s var(--ease), background-color 0.18s var(--ease);
 }
 
 .dst.is-hover {
-  border-color: var(--remote);
-  background: var(--remote-dim);
+  border-color: var(--accent-border);
+  background: var(--accent-wash);
 }
 
 .dst__hint {
   display: grid;
   place-items: center;
-  gap: 8px;
+  gap: 6px;
   height: 100%;
-  min-height: 300px;
+  min-height: 304px;
   color: var(--text-3);
   font-size: 0.875rem;
   text-align: center;
 }
 
 .dst__hint span {
-  color: var(--remote);
-  font-size: 2rem;
+  color: var(--accent);
+  font-size: 1.85rem;
 }
 
 .empty {
   color: var(--text-3);
   font-size: 0.875rem;
+}
+
+.link-btn {
+  min-height: 30px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  cursor: pointer;
 }
 
 @media (max-width: 520px) {
@@ -405,16 +429,5 @@ onBeforeUnmount(() => timers.forEach((t) => cancelAnimationFrame(t)))
   .dst__hint {
     min-height: 140px;
   }
-}
-
-.link-btn {
-  min-height: 32px;
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  color: var(--signal);
-  text-decoration: underline;
-  text-underline-offset: 4px;
-  cursor: pointer;
 }
 </style>

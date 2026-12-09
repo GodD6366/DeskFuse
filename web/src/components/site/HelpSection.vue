@@ -6,12 +6,30 @@ const issuesUrl = `${REPOSITORY_URL}/issues`
 const securityUrl = `${REPOSITORY_URL}/blob/main/SECURITY.md`
 
 const questions = [
-  { q: '需要登录同一个 Apple 账号吗？', a: '不需要。不同电脑通过设备密钥配对，第一次连接时两台电脑上都要确认。配对过的设备可以随时移除。' },
-  { q: '数据会经过云端吗？', a: '不会。设备在同一个局域网里直接连接，键鼠、剪贴板、文件和音频都走加密连接；没有账号，也没有云端中转。' },
-  { q: '光标移到屏幕边缘，为什么过不去？', a: '先确认两台都打开了键鼠共享，并在「系统设置 › 隐私与安全性 › 辅助功能」里允许 DeskFuse。再看一眼屏幕排布：光标只能从两块屏幕相接的那段边过去。' },
-  { q: '列表里看不到另一台电脑怎么办？', a: '确认两台连在同一个网络，并允许 DeskFuse 访问本地网络。公司或酒店网络常常不让设备互相发现，这时点「+」输入对方的 IP 地址。' },
-  { q: '支持 Windows 吗？', a: '支持。Windows 11 x64 有随版本发布的原生客户端，和 Mac 直接配对、互传剪贴板与文件；首次安装会在 Windows 里看到「未知发布者」提示，选「仍要运行」即可。macOS 端需要 macOS 14 及更新系统。' },
-  { q: '怎么反馈问题？', a: '在应用菜单栏点「帮助 › 反馈问题…」，会打开一个填好版本、系统和运行状态的 GitHub Issue，诊断文件已经脱敏。' },
+  {
+    q: '需要登录同一个 Apple 账号吗？',
+    a: '不需要，根本没有账号这一步。两台电脑当面配对，第一次连的时候两边都点一下「允许」就行，随时可以删掉。',
+  },
+  {
+    q: '数据会经过云端吗？',
+    a: '不会。所有东西都在你自己的局域网里加密直传，不经过任何外部服务器。',
+  },
+  {
+    q: '鼠标移到屏幕边缘，为什么过不去？',
+    a: '先确认两边都开了键鼠共享；Mac 需要在「系统设置 › 隐私与安全性 › 辅助功能」里勾选 DeskFuse。另外检查一下屏幕排布：鼠标只能从两块屏幕紧挨着的那段边滑过去。',
+  },
+  {
+    q: '列表里看不到另一台电脑怎么办？',
+    a: '先确认两台连着同一个局域网，并且允许了 DeskFuse 访问本地网络。公司或酒店 Wi-Fi 经常会屏蔽设备互相发现，这时点「+」直接填对方的 IP 地址就能连。',
+  },
+  {
+    q: '支持 Windows 吗？',
+    a: '支持。Windows 11（64 位）已经有随版本发布的原生客户端，可以直接和 Mac 配对、共用键鼠、同步剪贴板、互传文件，还能在 Windows 上看 Mac 桌面。首次打开如果被系统拦截，点「更多信息 → 仍要运行」就行。Mac 端需要 macOS 14 及以上。',
+  },
+  {
+    q: '怎么反馈问题？',
+    a: '在顶部菜单栏点「帮助 › 反馈问题…」，会自动帮你填好版本和系统信息，打好日志包并打开 GitHub 页面。日志已经去掉了隐私内容，不会带上你的剪贴板。',
+  },
 ]
 </script>
 
@@ -23,14 +41,17 @@ const questions = [
         <h2>常见问题。</h2>
         <p>安装、连接和权限相关的问题，先看这里。</p>
         <div class="faq__contact">
-          <a class="btn btn--signal btn--small" :href="newIssueUrl" target="_blank" rel="noopener">反馈问题</a>
-          <a class="btn btn--ghost btn--small" :href="issuesUrl" target="_blank" rel="noopener">已报告的问题</a>
+          <a class="btn btn--primary btn--small" :href="newIssueUrl" target="_blank" rel="noopener">反馈问题</a>
+          <a class="btn btn--glass btn--small" :href="issuesUrl" target="_blank" rel="noopener">问题列表</a>
         </div>
         <p class="faq__sec">
-          发现安全漏洞请按 <a class="link" :href="securityUrl" target="_blank" rel="noopener">安全说明</a> 私下报告，不要公开提交。
+          如果发现安全漏洞，请按
+          <a class="link" :href="securityUrl" target="_blank" rel="noopener">安全说明</a>
+          私下联系我们，不要发公开 Issue。
         </p>
       </header>
-      <div class="faq__list">
+
+      <div class="faq__list stage-sheet">
         <details v-for="item in questions" :key="item.q" name="faq">
           <summary>{{ item.q }}<span aria-hidden="true"></span></summary>
           <p>{{ item.a }}</p>
@@ -43,14 +64,14 @@ const questions = [
 <style scoped>
 .faq__grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
-  gap: clamp(32px, 6vw, 96px);
+  grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.22fr);
+  gap: clamp(28px, 5vw, 72px);
   align-items: start;
 }
 
 .faq__head {
   position: sticky;
-  top: 96px;
+  top: 92px;
   margin-bottom: 0;
 }
 
@@ -58,7 +79,7 @@ const questions = [
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 8px;
+  margin-top: 6px;
 }
 
 .faq__sec {
@@ -67,11 +88,11 @@ const questions = [
 }
 
 .faq__list {
-  border-top: 1px solid var(--line-2);
+  padding: 6px 24px;
 }
 
-details {
-  border-bottom: 1px solid var(--line-2);
+details:not(:last-child) {
+  border-bottom: 1px solid var(--line);
 }
 
 summary {
@@ -80,13 +101,13 @@ summary {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  min-height: 72px;
-  padding: 18px 0;
-  font-size: 1.0625rem;
+  min-height: 66px;
+  padding: 16px 0;
+  font-size: 1.02rem;
   font-weight: 500;
   list-style: none;
   cursor: pointer;
-  transition: color 0.18s var(--ease);
+  transition: color 0.16s var(--ease);
 }
 
 summary::-webkit-details-marker {
@@ -94,7 +115,7 @@ summary::-webkit-details-marker {
 }
 
 summary:hover {
-  color: var(--signal);
+  color: var(--accent);
 }
 
 summary span {
@@ -102,6 +123,7 @@ summary span {
   flex: none;
   width: 14px;
   height: 14px;
+  color: var(--text-3);
 }
 
 summary span::before,
@@ -109,13 +131,18 @@ summary span::after {
   position: absolute;
   inset: 6px 0 auto;
   height: 1.5px;
+  border-radius: 2px;
   background: currentColor;
   content: "";
-  transition: transform 0.25s var(--ease);
+  transition: transform 0.24s var(--ease);
 }
 
 summary span::after {
   transform: rotate(90deg);
+}
+
+details[open] summary span {
+  color: var(--accent);
 }
 
 details[open] summary span::after {
@@ -124,9 +151,10 @@ details[open] summary span::after {
 
 details p {
   max-width: 620px;
-  padding: 0 0 22px;
+  padding: 0 0 20px;
   color: var(--text-2);
-  line-height: 1.75;
+  font-size: 0.9375rem;
+  line-height: 1.72;
 }
 
 @media (max-width: 860px) {
@@ -136,6 +164,10 @@ details p {
 
   .faq__head {
     position: static;
+  }
+
+  .faq__list {
+    padding: 4px 18px;
   }
 }
 </style>
