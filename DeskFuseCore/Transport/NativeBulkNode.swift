@@ -437,7 +437,7 @@ public final class NativeBulkNode {
         guard socket != nil || quicSocket != nil else { return }
         if first.1 {
             do {
-                let delay = try budget.admit(bytes: first.0.count, now: Self.now, rate: main.bulkBytesPerSecond)
+                let delay = try budget.admit(bytes: first.0.count, now: Self.now, rate: main.bulkSendRate())
                 if delay > 0 {
                     pacing = Task { [weak self] in
                         do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
