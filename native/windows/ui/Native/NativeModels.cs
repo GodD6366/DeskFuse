@@ -61,6 +61,7 @@ public sealed class SnapPreviewResult
 
 public sealed class TransferInfo
 {
+    public string OfferId { get; set; } = "";
     [JsonPropertyName("phase")] public string Phase { get; set; } = "disconnected";
     [JsonPropertyName("outgoing")] public bool Outgoing { get; set; }
     [JsonPropertyName("filename")] public string Filename { get; set; } = "";
@@ -129,8 +130,26 @@ public sealed class LocalAddressInfo
     [JsonPropertyName("address")] public string Address { get; set; } = "";
 }
 
+public sealed class ShelfEntry
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Path { get; set; } = "";
+    [JsonPropertyName("isDirectory")] public bool Folder { get; set; }
+}
+
+public sealed class ShelfSnapshot
+{
+    public ulong Revision { get; set; }
+    public ulong RevealSerial { get; set; }
+    public int ReceivingCount { get; set; }
+    public string Error { get; set; } = "";
+    [JsonPropertyName("entries")] public List<ShelfEntry> Items { get; set; } = new();
+}
+
 public sealed class EngineState
 {
+    public ShelfSnapshot Shelf { get; set; } = new();
     [JsonPropertyName("phase")] public string Phase { get; set; } = "idle";
     [JsonPropertyName("status")] public string Status { get; set; } = "";
     [JsonPropertyName("localDeviceName")] public string LocalDeviceName { get; set; } = "Windows PC";

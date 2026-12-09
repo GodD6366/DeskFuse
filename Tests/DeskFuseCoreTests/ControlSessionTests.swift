@@ -47,6 +47,29 @@ struct ControlSessionTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func shelfControlRequiresNegotiationAndExactPayload(supported: Bool) throws {
+        let standard: ControlCapabilities = [.heartbeat, .transfer, .bulk]
+        var (first, second) = try pair(firstOptions: .init(capabilities: standard.union(.sharedShelf)),
+                                       secondOptions: .init(capabilities: supported ? standard.union(.sharedShelf) : standard))
+        try handshake(&first, &second)
+        let item = UUID(), manifest = try TransferManifest(entries: [TransferEntry(path: "folder", kind: .directory)])
+        let messages: [TransferControlMessage] = [.shelfShow, .shelfOffer(item, manifest), .shelfConsumed(item), .shelfWithdraw(item), .shelfParticipation(true)]
+        for (index, message) in messages.enumerated() {
+            let data = try message.encoded()
+            #expect(data[8] == UInt8(index + 6))
+            #expect(try TransferControlMessage.decode(data) == message)
+            if supported {
+                #expect(try second.receive(first.transfer(message), now: 105).transfer == message)
+            } else {
+                #expect(throws: ControlProtocolError.unsupportedCapability) { try first.transfer(message) }
+            }
+        }
+        for tail in [[6, 0], [7], [8], [9], [10], [10, 2]] as [[UInt8]] {
+            #expect(throws: TransferError.invalidManifest) { try TransferControlMessage.decode(Data("DF2XFER1".utf8) + Data(tail)) }
+        }
+    }
+
     @Test func messagesSurviveEverySplitAndCoalescing() throws {
         let hello = ControlHello(device: first, initiator: true, binding: binding, capabilities: [.heartbeat, .deliveryProbe], required: [.heartbeat], receiveMaximum: 4096)
         let messages: [ControlMessage] = [.hello(hello), .ready(binding, trusted: true), .ping(binding, 7), .pong(binding, 7), .deliveryProbe(binding, Data([1, 2, 3]))]

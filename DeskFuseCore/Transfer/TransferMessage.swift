@@ -8,6 +8,17 @@ public enum TransferControlMessage: Equatable, Sendable {
     case clipboardAvailability(Bool)
     case receipt(transferID: UUID, manifestHash: Data, status: TransferWireStatus)
     case withdraw(transferID: UUID, manifestHash: Data)
+    case shelfParticipation(Bool)
+    case shelfShow
+    case shelfOffer(UUID, TransferManifest)
+    case shelfConsumed(UUID)
+    case shelfWithdraw(UUID)
+    var requiresSharedShelf: Bool {
+        switch self {
+        case .shelfParticipation, .shelfShow, .shelfOffer, .shelfConsumed, .shelfWithdraw: true
+        default: false
+        }
+    }
     var requiresClipboardFiles: Bool {
         switch self {
         case .clipboardOffer, .clipboardAvailability: true
@@ -17,6 +28,13 @@ public enum TransferControlMessage: Equatable, Sendable {
     public func encoded() throws -> Data {
         var data = Data("DF2XFER1".utf8)
         switch self {
+        case let .shelfParticipation(enabled): data.append(10); data.append(enabled ? 1 : 0)
+        case .shelfShow: data.append(6)
+        case let .shelfOffer(item, manifest):
+            guard manifest.entries.lazy.filter({ !$0.path.contains("/") }).count == 1 else { throw TransferError.invalidManifest }
+            data.append(7); data.append(item.transferBytes); data.append(try manifest.encoded())
+        case let .shelfConsumed(item): data.append(8); data.append(item.transferBytes)
+        case let .shelfWithdraw(item): data.append(9); data.append(item.transferBytes)
         case let .offer(manifest): data.append(1); data.append(try manifest.encoded())
         case let .clipboardOffer(manifest): data.append(4); data.append(try manifest.encoded())
         case let .clipboardAvailability(enabled): data.append(5); data.append(enabled ? 1 : 0)
@@ -33,6 +51,14 @@ public enum TransferControlMessage: Equatable, Sendable {
         let data = Data(input)
         guard (9...maximumBodyBytes).contains(data.count), data.prefix(8) == Data("DF2XFER1".utf8) else { throw TransferError.invalidManifest }
         switch data[8] {
+        case 10 where data.count == 10 && data[9] <= 1: return .shelfParticipation(data[9] == 1)
+        case 6 where data.count == 9: return .shelfShow
+        case 7 where data.count > 25:
+            let manifest = try TransferManifest.decode(Data(data.dropFirst(25)))
+            guard manifest.entries.lazy.filter({ !$0.path.contains("/") }).count == 1 else { throw TransferError.invalidManifest }
+            return .shelfOffer(data.transferUUID(9), manifest)
+        case 8 where data.count == 25: return .shelfConsumed(data.transferUUID(9))
+        case 9 where data.count == 25: return .shelfWithdraw(data.transferUUID(9))
         case 1: return .offer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 4: return .clipboardOffer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 5:

@@ -364,6 +364,8 @@ extension DevicesModel {
             inputEnvironment = next
         }
 
+        sharedShelf.reconcile()
+
         // Enforce strict controller vs controlled separation.
         if next.canConfigureLayout {
             for session in sessions where session.inputReceiving {

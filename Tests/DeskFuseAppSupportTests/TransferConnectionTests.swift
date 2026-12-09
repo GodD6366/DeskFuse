@@ -243,6 +243,179 @@ struct TransferConnectionTests {
         #expect(receiver.items.first?.progress?.savedToDownloads == true)
     }
 
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func shelfRequiresMutualParticipationAndKeepsExplicitSendSeparate(mode: MainTransportMode) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let local = try NativeIdentity.ephemeral(), remote = try NativeIdentity.ephemeral()
+        let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+        var firstTrust = try PeerTrustStore(directory: first), secondTrust = try PeerTrustStore(directory: second)
+        let context = Data(repeating: 7, count: 32)
+        try firstTrust.trust(.init(deviceID: remote.deviceID, pairingContextID: context, trustedAt: Date()))
+        try secondTrust.trust(.init(deviceID: local.deviceID, pairingContextID: context, trustedAt: Date()))
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .clipboard, .bulk, .transfer, .clipboardFiles, .sharedShelf], receiveMaximum: 2 * 1024 * 1024)
+        let transport: NativeTransport = mode == .automatic ? .quic : .tcp
+        let client = try await NativeMainNode.open(identity: local, peer: remote.deviceID, directory: first, options: options, transport: transport, tcpFallback: mode == .automatic)
+        let server = try await NativeMainNode.open(identity: remote, peer: local.deviceID, directory: second, options: options, transport: transport, tcpFallback: mode == .automatic)
+        defer { client.close(); server.close() }
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await wait { client.isActive && server.isActive }
+        #expect(client.snapshot.transport == transport && server.snapshot.transport == transport)
+        let sendingBulk = ClipboardBulkTransport(main: client, bindHost: .ipv4(.loopback)), receivingBulk = ClipboardBulkTransport(main: server, bindHost: .ipv4(.loopback))
+        defer { sendingBulk.stop(); receivingBulk.stop() }
+        let sender = TransferConnection(main: client, bulk: sendingBulk, library: try await .open(directory: first.appendingPathComponent("cache")))
+        let downloads = second.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        let receiver = TransferConnection(main: server, bulk: receivingBulk, library: try await .open(directory: second.appendingPathComponent("cache")), downloadsDirectory: downloads)
+        defer { sender.stop(); receiver.stop() }
+        receiver.clipboardGeneration = { Issue.record("显式发送不应读取剪贴板"); return nil }
+        receiver.onClipboardOffer = { _, _ in Issue.record("显式发送不应发布剪贴板引用") }
+        try receiver.setReceiveAllowed(true)
+        let source = root.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let bytes = Data(repeating: 33, count: TransferManifest.largeChunkBytes + 133)
+        try bytes.write(to: source.appendingPathComponent("data.bin"))
+        let item = UUID()
+        var ready: URL?, consumed = false, lostMembership = false, remoteJoined = false, shown = false
+        sender.shelfAdmitted = { true }
+        receiver.shelfAdmitted = { true }
+        sender.onShelfEvent = { event in
+            if case let .consumed(id) = event { consumed = id == item }
+            if case .participation(true) = event { remoteJoined = true }
+        }
+        receiver.onShelfEvent = { event in
+            switch event {
+            case let .ready(_, url): ready = url
+            case .participation(false): lostMembership = true
+            case .show: shown = true
+            default: break
+            }
+        }
+        #expect(client.sharedShelfAvailable && server.sharedShelfAvailable)
+        try await sender.sendShelfParticipation(true)
+        await #expect(throws: TransferError.paused) { try await sender.offerSharedShelf(itemID: item, url: source) }
+        try await receiver.sendShelfParticipation(true)
+        try await wait { remoteJoined }
+        try await sender.showSharedShelf()
+        try await wait { shown }
+        try await sender.offerSharedShelf(itemID: item, url: source)
+        try await wait { ready != nil }
+        let cached = try #require(ready)
+        #expect(cached.lastPathComponent == "folder")
+        #expect(!cached.path.hasPrefix(downloads.path))
+        #expect(cached.path.contains("/ShelfSessions/"))
+        #expect(try Data(contentsOf: cached.appendingPathComponent("data.bin")) == bytes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: downloads.path).isEmpty)
+        #expect(!consumed)
+        try await client.sendTransfer(.shelfConsumed(item)) { true }
+        try await receiver.consumeSharedShelf(itemID: item)
+        try await wait { consumed }
+        #expect(!FileManager.default.fileExists(atPath: cached.path))
+        ready = nil
+        try await sender.offerSharedShelf(itemID: UUID(), url: source)
+        try await wait { ready != nil }
+        let secondCache = try #require(ready)
+        receiver.shelfAdmitted = { false }
+        try await sender.sendShelfParticipation(false)
+        try await wait { lostMembership }
+        #expect(!FileManager.default.fileExists(atPath: secondCache.path))
+        await #expect(throws: TransferError.paused) { try await sender.showSharedShelf() }
+        #expect(client.isActive && server.isActive)
+        var statuses: [UUID: OutgoingTransferState] = [:]
+        sender.onOutgoingStatus = { statuses = $0 }
+        try await sender.share([source])
+        try await wait { statuses.values.contains(.receipt(.complete)) }
+        #expect(try Data(contentsOf: downloads.appendingPathComponent("folder/data.bin")) == bytes)
+        await receiver.close(); await sender.close()
+    }
+
+    @Test func shelfFailureClearsPreparingAndOldConnectionCannotSupplyBytes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (remote, local) = try TestMainLink.pair()
+        let (remoteBulk, localBulk) = TestBulkLink.pair()
+        let library = try await TransferLibrary.open(directory: root)
+        let files = TransferConnection(main: local, bulk: localBulk, library: library)
+        defer { files.stop() }
+        files.shelfAdmitted = { true }
+        var pending: Set<UUID> = [], failures: Set<UUID> = [], unavailable = false
+        var advertised: TransferManifest?
+        files.onShelfEvent = { event in
+            switch event {
+            case let .offered(id, _): pending.insert(id)
+            case let .failed(id, _): pending.remove(id); failures.insert(id)
+            case .ready: Issue.record("中断的文件不能显示为可拖出")
+            default: break
+            }
+        }
+        remote.onTransfer = { if case let .shelfOffer(_, manifest) = $0 { advertised = manifest } }
+        try files.setReceiveAllowed(true)
+        try await files.sendShelfParticipation(true)
+        try await remote.sendTransfer(.shelfParticipation(true))
+        let document = root.appendingPathComponent("source.txt")
+        try Data([1, 2]).write(to: document)
+        let outgoing = UUID()
+        try await files.offerSharedShelf(itemID: outgoing, url: document)
+        let offer = try #require(advertised)
+        try await remote.sendTransfer(.receipt(transferID: offer.transferID, manifestHash: offer.sha256, status: .denied))
+        try await wait { failures.contains(outgoing) }
+        let incoming = UUID()
+        try await remote.sendTransfer(.shelfOffer(incoming, manifest(bytes: Data([2]))))
+        try await wait { pending.contains(incoming) && localBulk.pullCount > 0 }
+        try files.bulkClosed()
+        try await wait { failures.contains(incoming) && pending.isEmpty }
+        try await files.offerSharedShelf(itemID: UUID(), url: document)
+        let retired = try #require(advertised)
+        await files.close()
+        let next = TransferConnection(main: local, bulk: localBulk, library: library)
+        defer { next.stop() }
+        next.shelfAdmitted = { true }
+        try await next.sendShelfParticipation(true)
+        try await remote.sendTransfer(.shelfParticipation(true))
+        remoteBulk.onTransfer = { if case .unavailable = $0 { unavailable = true } }
+        try await remoteBulk.sendTransfer(.pull(transferID: retired.transferID, manifestHash: retired.sha256, requestID: UUID(), fileIndex: 0, chunkIndex: 0))
+        try await wait { unavailable }
+        #expect(local.isActive && remote.isActive)
+        await next.close(); await library.close()
+    }
+
+    @Test func shelfMaterializationFailureNotifiesBothPeersWithoutPublishingURL() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (remote, local) = try TestMainLink.pair()
+        let (remoteBulk, localBulk) = TestBulkLink.pair()
+        let library = try await TransferLibrary.open(directory: root)
+        let files = TransferConnection(main: local, bulk: localBulk, library: library)
+        defer { files.stop() }
+        let item = UUID(), payload = Data([7]), offer = try manifest(bytes: payload)
+        var failed = false, rejected = false, corrupted = false
+        files.shelfAdmitted = { true }
+        files.onShelfEvent = { event in
+            if case let .failed(id, _) = event { failed = id == item }
+            if case .ready = event { Issue.record("校验未通过，不能发布拖出 URL") }
+        }
+        remote.onTransfer = { if case let .receipt(id, hash, .failed) = $0 { rejected = id == offer.transferID && hash == offer.sha256 } }
+        remoteBulk.onTransfer = { message in
+            switch message {
+            case let .pull(_, _, request, _, chunk): try localBulk.onTransfer(.chunk(requestID: request, chunkIndex: chunk, bytes: payload))
+            case .done:
+                let caches = try FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("ShelfSessions"), includingPropertiesForKeys: nil)
+                let cache = try #require(caches.first)
+                try Data([8]).write(to: cache.appendingPathComponent("Received").appendingPathComponent(offer.transferID.uuidString).appendingPathComponent("0.part"))
+                corrupted = true
+            default: break
+            }
+        }
+        try files.setReceiveAllowed(true)
+        try await files.sendShelfParticipation(true)
+        try await remote.sendTransfer(.shelfParticipation(true))
+        try await remote.sendTransfer(.shelfOffer(item, offer))
+        try await wait { failed && rejected }
+        #expect(corrupted && files.items.isEmpty && local.isActive && remote.isActive)
+        await files.close(); await library.close()
+    }
+
     /// 正文走 main 数据流时 Bulk 会因空闲被关闭；这不能暂停接收或撤掉发送端读流（实机：>30s 的文件最后报「文件操作未完成」）。
     @Test(arguments: [MainTransportMode.automatic, .tcp])
     func transferLinkCloseMidTransferResumesAutomatically(mode: MainTransportMode) async throws {

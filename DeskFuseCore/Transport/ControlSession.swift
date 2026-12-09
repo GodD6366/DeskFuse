@@ -145,6 +145,7 @@ public struct ControlSession: Sendable {
             case let .transfer(remote, message):
                 try requireActive(remote)
                 guard negotiated.contains([.transfer, .bulk]), try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.unsupportedCapability }
+                if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
                 return ControlEffects(transfer: message)
             case let .mouseProfile(remote, message):
@@ -236,6 +237,7 @@ public struct ControlSession: Sendable {
     public func transfer(_ message: TransferControlMessage) throws -> ControlMessage {
         guard isActive, let binding else { throw ControlProtocolError.notReady }
         guard negotiated.contains([.transfer, .bulk]) else { throw ControlProtocolError.unsupportedCapability }
+        if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .transfer(binding, message)

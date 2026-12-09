@@ -201,6 +201,7 @@ final class AppRuntime: ObservableObject {
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 await openWorkflows(deviceID: source.fingerprint)
                 if !stopping, !ephemeral {
+                    if loaded.isFeatureEnabled(.files) { fileShelf.start(runtime: self) }
                     devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
                     await devicesModel().start()
                 }
@@ -268,6 +269,7 @@ final class AppRuntime: ObservableObject {
         model.onPairingRequestPresented = { [weak self] in
             self?.onPairingRequest?()
         }
+        model.sharedShelf.bind(fileShelf)
         devices = model
         DeskFuseSupport.devices = model
         return model
@@ -408,8 +410,10 @@ final class AppRuntime: ObservableObject {
             devices?.clipboardSyncStateChanged()
         }
         if previous.isFeatureEnabled(.files), !current.isFeatureEnabled(.files) {
+            fileShelf.stop()
             lanWeb.setEnabled(false, persist: false)
         } else if !previous.isFeatureEnabled(.files), current.isFeatureEnabled(.files), !ephemeral {
+            fileShelf.start(runtime: self)
             lanWeb.restoreIfEnabled(current.lanWebEnabled)
         }
         if previous.isFeatureEnabled(.input), !current.isFeatureEnabled(.input) {
@@ -417,6 +421,7 @@ final class AppRuntime: ObservableObject {
             devices?.endInputControl()
             devices?.stopInput()
         }
+        devices?.sharedShelf.reconcile()
         if previous.isFeatureEnabled(.microphone) != current.isFeatureEnabled(.microphone) {
             // Policy turns consent off (stopping both directions) or back on.
             devices?.microphoneDemandChanged()
@@ -964,6 +969,7 @@ final class AppRuntime: ObservableObject {
     }
     func close() async throws {
         stopping = true
+        fileShelf.stop()
         // Restore hardware mouse button diversion first so an update timeout or
         // slow network/OCR teardown never leaves physical buttons diverted.
         await devices?.mouseHardware.stopAndWait()

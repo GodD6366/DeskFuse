@@ -18,6 +18,7 @@ set(DFW_CORE_SOURCES
     src/app/clipboard_format.cpp
     src/app/clipboard_history.cpp
     src/app/engine.cpp
+    src/app/file_shelf.cpp
     src/app/file_transfer.cpp
     src/app/screen_layout.cpp
     src/app/trackpad_actions.cpp

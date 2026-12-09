@@ -3,7 +3,7 @@
 
 Runs the portable C++ engine against the real Swift DeskFuseCore peer on this
 Mac. It does not exercise Win32 clipboard/input or Windows TLS; those are
-covered by the native Windows build. Both scenarios use isolated data
+covered by the native Windows build. All scenarios use isolated data
 directories and loopback only.
 """
 import json
@@ -47,12 +47,16 @@ class Running:
             self.proc.stdin.write(line + "\n")
             self.proc.stdin.flush()
 
-    def wait(self, pattern, timeout=TIMEOUT):
+    def mark(self):
+        with self.lock:
+            return len(self.lines)
+
+    def wait(self, pattern, timeout=TIMEOUT, *, after=0):
         deadline = time.time() + timeout
         expression = re.compile(pattern)
         while time.time() < deadline:
             with self.lock:
-                for line in self.lines:
+                for line in self.lines[after:]:
                     if expression.search(line):
                         return line
             if self.proc.poll() is not None:
@@ -62,10 +66,10 @@ class Running:
             tail = "\n".join(self.lines[-30:])
         raise AssertionError(f"{self.name}: timed out waiting for /{pattern}/\n{tail}")
 
-    def has(self, pattern):
+    def has(self, pattern, *, after=0):
         expression = re.compile(pattern)
         with self.lock:
-            return any(expression.search(line) for line in self.lines)
+            return any(expression.search(line) for line in self.lines[after:])
 
     def write_stdin(self, lines):
         for line in lines:
@@ -82,7 +86,7 @@ class Running:
 
 
 def run_target_scenario(root):
-    print("[1/5] Mac controls Windows target + clipboard both ways")
+    print("[1/8] Mac controls Windows target + clipboard both ways")
     mac_dir = root / "mac-target"
     win_dir = root / "win-target"
     win_dir.mkdir(parents=True)
@@ -120,7 +124,7 @@ def run_target_scenario(root):
 
 
 def run_controller_scenario(root):
-    print("[2/5] Windows controls Mac target")
+    print("[2/8] Windows controls Mac target")
     mac_dir = root / "mac-target-out"
     win_dir = root / "win-controller"
     win_dir.mkdir(parents=True)
@@ -149,7 +153,7 @@ def run_controller_scenario(root):
 
 
 def run_collection_sync_scenario(root):
-    print("[3/5] Mac <-> Windows favorites & custom lists sync (with large chunked blob)")
+    print("[3/8] Mac <-> Windows favorites & custom lists sync (with large chunked blob)")
     mac_dir = root / "mac-collections"
     win_dir = root / "win-collections"
     win_dir.mkdir(parents=True)
@@ -216,14 +220,35 @@ def sha256_of(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run_transfer_mac_to_windows(root):
-    print("[4/5] Mac sends a 5.3 MiB file to Windows over transferLink (1 MiB chunks, Windows listens/dials Bulk)")
+def transfer_source(root, name, size, folder):
+    source = root / name
+    if not folder:
+        return source, random_file(source, size)
+    (source / "nested" / "empty-dir").mkdir(parents=True)
+    (source / "empty.txt").touch()
+    random_file(source / "second.bin", 2 * 1024 * 1024 + 13)
+    return source, random_file(source / "nested" / "payload.bin", size)
+
+
+def verify_received(source, saved, digest, folder):
+    deadline = time.time() + TIMEOUT
+    while time.time() < deadline and not saved.exists():
+        time.sleep(0.1)
+    if folder:
+        assert (saved / "nested" / "empty-dir").is_dir()
+        assert (saved / "empty.txt").read_bytes() == b""
+        assert sha256_of(saved / "second.bin") == sha256_of(source / "second.bin")
+        saved = saved / "nested" / "payload.bin"
+    assert sha256_of(saved) == digest, "received file hash mismatch"
+
+
+def run_transfer_mac_to_windows(root, folder=False):
+    print(f"[{7 if folder else 4}/8] Mac sends a {'folder' if folder else 'file'} to Windows over transferLink")
     mac_dir = root / "mac-xfer-send"
     win_dir = root / "win-xfer-recv"
     receive_dir = win_dir / "received"
     receive_dir.mkdir(parents=True)
-    source = root / "mac-to-win.bin"
-    digest = random_file(source, 5 * 1024 * 1024 + 317)
+    source, digest = transfer_source(root, "mac-to-win.bin", 5 * 1024 * 1024 + 317, folder)
     harness = Running([HARNESS, mac_dir, "MacHarness", "", "--transfer", mac_dir / "xfer"], "mac", stdin=True)
     try:
         line = harness.wait(r"PAIR listening port=(\d+)")
@@ -242,11 +267,7 @@ def run_transfer_mac_to_windows(root):
             devhost.wait(r"TRANSFER phase=\d+ outgoing=0 bytes=\d+ total=\d+ saved=\S*mac-to-win\.bin", 40)
             devhost.wait(r"传输连接已建立")
             saved = receive_dir / "mac-to-win.bin"
-            deadline = time.time() + TIMEOUT
-            while time.time() < deadline and not saved.is_file():
-                time.sleep(0.1)
-            assert saved.is_file(), "windows did not save the received file"
-            assert sha256_of(saved) == digest, "received file hash mismatch (Mac -> Windows)"
+            verify_received(source, saved, digest, folder)
             harness.wait(r"TRANSFER outgoing .*receipt\(.*complete")
         finally:
             devhost.stop()
@@ -254,13 +275,12 @@ def run_transfer_mac_to_windows(root):
         harness.stop()
 
 
-def run_transfer_windows_to_mac(root):
-    print("[5/5] Windows sends a 4.2 MiB file to Mac over transferLink (1 MiB chunks, Mac listens/Windows dials Bulk)")
+def run_transfer_windows_to_mac(root, folder=False):
+    print(f"[{8 if folder else 5}/8] Windows sends a {'folder' if folder else 'file'} to Mac over transferLink")
     mac_dir = root / "mac-xfer-recv"
     win_dir = root / "win-xfer-send"
     win_dir.mkdir(parents=True)
-    source = root / "win-to-mac.bin"
-    digest = random_file(source, 4 * 1024 * 1024 + 4099)
+    source, digest = transfer_source(root, "win-to-mac.bin", 4 * 1024 * 1024 + 4099, folder)
     harness = Running([HARNESS, mac_dir, "MacHarness", "", "--transfer", mac_dir / "xfer"], "mac", stdin=True)
     try:
         line = harness.wait(r"PAIR listening port=(\d+)")
@@ -275,17 +295,112 @@ def run_transfer_windows_to_mac(root):
             harness.wait(r"TRANSFER ready link=true largeChunks=true")
             harness.wait(r"TRANSFER item chunk=1048576 .*phase=verified", 40)
             saved = mac_dir / "xfer" / "downloads" / "win-to-mac.bin"
-            deadline = time.time() + TIMEOUT
-            while time.time() < deadline and not saved.is_file():
-                time.sleep(0.1)
-            assert saved.is_file(), "mac did not save the received file"
-            assert sha256_of(saved) == digest, "received file hash mismatch (Windows -> Mac)"
+            verify_received(source, saved, digest, folder)
             devhost.wait(r"传输连接已建立")
             devhost.wait(r"TRANSFER phase=\d+ outgoing=1 bytes=\d+ total=\d+ saved= error=$|TRANSFER phase=\d+ outgoing=0")
         finally:
             devhost.stop()
     finally:
         harness.stop()
+
+
+def run_shared_shelf(root):
+    print("[6/8] Shared shelf: reveal, private copy and consumption both ways; direct send outside layout")
+    mac_dir, win_dir = root / "mac-shelf", root / "win-shelf"
+    mac_downloads, win_downloads = mac_dir / "xfer" / "downloads", win_dir / "Downloads"
+    win_downloads.mkdir(parents=True)
+    mac = Running([HARNESS, mac_dir, "ShelfMac", "", "--transfer", mac_dir / "xfer", "--shelf"], "mac", stdin=True)
+    try:
+        port = re.search(r"port=(\d+)", mac.wait(r"PAIR listening port=")).group(1)
+        win = Running([DEVHOST, "--dir", win_dir, "--clipboard", win_dir / "clipboard.txt",
+                       "--pair", f"127.0.0.1:{port}", "--allow-input", "--shelf",
+                       "--seconds", "120"], "windows", stdin=True)
+        try:
+            def shelf(pattern, after=0):
+                line = win.wait("SHELF_JSON .*" + pattern, after=after)
+                return json.loads(line.split("SHELF_JSON ", 1)[1])
+
+            def take_copy(staging, name, digest):
+                assert staging.is_file() and sha256_of(staging) == digest, staging
+                destination = root / "drop-target" / name
+                destination.parent.mkdir(exist_ok=True)
+                shutil.copyfile(staging, destination)
+                assert sha256_of(destination) == digest, destination
+
+            mac.wait(r"TRANSFER ready link=true largeChunks=true")
+            win.send("shelfcontroller")
+            win.send("shelflayout on")
+            mac.wait("SHELF local=true")
+            mac.wait("SHELF peer=true")
+            win.send("shelfshow")
+            mac.wait("SHELF revealed")
+            mac.send("shelfshow")
+            shelf(r'"revealSerial":1')
+
+            mac_source = root / "from mac.bin"
+            mac_digest = random_file(mac_source, 2 * 1024 * 1024 + 31)
+            mac.send(f"shelfadd {mac_source}")
+            mac_id = mac.wait("SHELF shared=").split("shared=")[1]
+            entry, = shelf(re.escape(mac_source.name))["entries"]
+            assert entry["id"].lower() == mac_id.lower(), entry
+            staging = Path(entry["path"])
+            assert staging.resolve().is_relative_to((win_dir / "Shelf").resolve()), staging
+            take_copy(staging, mac_source.name, mac_digest)
+            before = win.mark()
+            win.send(f"shelfremove {mac_id}")
+            mac.wait(f"SHELF consumed={mac_id}")
+            shelf(r'"entries":\[\]', before)
+            assert not staging.exists() and sha256_of(mac_source) == mac_digest
+
+            win_source = root / "from windows.bin"
+            win_digest = random_file(win_source, 2 * 1024 * 1024 + 47)
+            win.send(f"shelfadd {win_source}")
+            entry, = shelf(re.escape(win_source.name))["entries"]
+            win_id = entry["id"].upper()
+            staging = Path(mac.wait(f"SHELF ready={win_id} path=").split(" path=", 1)[1])
+            assert staging.resolve() != win_source.resolve() and not staging.resolve().is_relative_to(mac_downloads.resolve()), staging
+            assert staging.parent.stat().st_mode & 0o077 == 0, staging.parent
+            take_copy(staging, win_source.name, win_digest)
+            before = win.mark()
+            mac.send(f"shelfconsume {win_id}")
+            mac.wait(f"SHELF removed={win_id}")
+            shelf(r'"entries":\[\]', before)
+            assert not staging.exists() and sha256_of(win_source) == win_digest
+            assert not any(mac_downloads.iterdir()) and not any(win_downloads.iterdir())
+            assert not mac.has(r"TRANSFER item ") and not win.has(r"TRANSFER phase=4 ")
+
+            mac_barrier = mac.mark()
+            win.send("shelflayout off")
+            mac.wait("SHELF peer=false", after=mac_barrier)
+            before = win.mark()
+            win.send("shelfshow")
+            win.send(f"shelfadd {win_source}")
+            entry, = shelf(re.escape(win_source.name), before)["entries"]
+            win.send(f"shelfsend {entry['id']}")
+            mac.wait(r"TRANSFER item .*phase=verified")
+            verify_received(win_source, mac_downloads / win_source.name, win_digest, folder=False)
+            win_barrier = win.mark()
+            extra, extra_digest = transfer_source(root, "second root", 1029, folder=True)
+            mac.send(f"shelfstage {mac_source}")
+            mac.send(f"shelfstage {extra}")
+            mac.send("shelfsend")
+            mac.wait("SHELF direct retained=2")
+            win.wait(r"TRANSFER phase=4 outgoing=0 bytes=0 ", after=win_barrier)
+            assert not any(win_downloads.iterdir()), "regular offer wrote to Downloads before confirmation"
+            win.send("accept-downloads")
+            mac.wait(r"TRANSFER outgoing .*receipt\(.*complete")
+            assert sha256_of(win_downloads / mac_source.name) == mac_digest
+            verify_received(extra, win_downloads / extra.name, extra_digest, folder=True)
+            assert {item.name for item in win_downloads.iterdir()} == {mac_source.name, extra.name}
+            assert not mac.has(r"SHELF (revealed|offered=|ready=)", after=mac_barrier)
+            assert not win.has("SHELF_JSON .*" + re.escape(mac_source.name), after=win_barrier)
+            win.send("shelfstatus")
+            retained = json.loads(win.wait("SHELF_STATUS ").split("SHELF_STATUS ", 1)[1])
+            assert [item["id"] for item in retained["entries"]] == [entry["id"]], retained
+        finally:
+            win.stop()
+    finally:
+        mac.stop()
 
 
 def main():
@@ -299,12 +414,15 @@ def main():
         run_collection_sync_scenario(root)
         run_transfer_mac_to_windows(root)
         run_transfer_windows_to_mac(root)
+        run_shared_shelf(root)
+        run_transfer_mac_to_windows(root / "trees", folder=True)
+        run_transfer_windows_to_mac(root / "trees", folder=True)
     except AssertionError as error:
         print(f"FAILED: {error}", file=sys.stderr)
         return 1
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    print("PASS: Windows core interop (pairing, main, clipboard, input, favorites & lists sync, file transfer over transferLink)")
+    print("PASS: Windows core interop (pairing, main, clipboard, input, favorites & lists sync, file transfer over transferLink, shared shelf)")
     return 0
 
 

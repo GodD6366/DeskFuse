@@ -2935,6 +2935,101 @@ int pumpLink(FileTransfer& a, LinkSide& sa, FileTransfer& b, LinkSide& sb, std::
 }
 }  // namespace
 
+static void testTransferBatchDownloads() {
+    const auto dir = std::filesystem::temp_directory_path() / ("dfw-batch-" + uuidString(randomUuid()));
+    std::filesystem::create_directory(dir);
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } cleanup{dir};
+    std::ofstream(dir / "a.txt") << "existing";
+    const Binding binding{randomUuid(), 1};
+    const Uuid id = randomUuid();
+    Bytes canonical; append(canonical, std::string_view{"DF2FILES1\0", 10}); append(canonical, id);
+    storeLE64(canonical, transferChunkLarge); storeLE64(canonical, 4);
+    Json::Array entries;
+    auto entry = [&](std::string name, bool folder, std::string text) {
+        canonical.push_back(folder ? 1 : 2); storeLE64(canonical, name.size()); append(canonical, name); storeLE64(canonical, text.size());
+        Json::Object item{{"kind", folder ? 1 : 2}, {"path", name}, {"byteCount", static_cast<int>(text.size())}};
+        if (!folder) { auto hash = sha256(Bytes(text.begin(), text.end())); append(canonical, hash); item["sha256"] = base64Encode(hash); }
+        entries.emplace_back(std::move(item));
+    };
+    entry("a.txt", false, "first"); entry("b", true, ""); entry("b/empty", true, ""); entry("b/file", false, "second");
+    Bytes offer; append(offer, std::string_view("DF2XFER1")); offer.push_back(1);
+    append(offer, Json(Json::Object{{"version",2}, {"transferID", uuidString(id)}, {"chunkBytes", static_cast<int>(transferChunkLarge)},
+        {"sha256",base64Encode(sha256(canonical))}, {"entries", std::move(entries)}}).dump());
+    LinkSide side; FileTransfer transfer(linkCallbacks(side)); transfer.connect(binding);
+    transfer.onControl(offer, true);
+    CHECK(transfer.snapshot().phase == FileTransferPhase::idle && side.controlOut.back().back() == 2);
+    transfer.onControl(offer);
+    CHECK(transfer.snapshot().phase == FileTransferPhase::offered && transfer.acceptToDownloads(dir));
+    for (auto [index, text] : {std::pair{0u, "first"}, std::pair{3u, "second"}}) {
+        CHECK(!side.bulkOut.empty()); if (side.bulkOut.empty()) return;
+        auto pull = side.bulkOut.back(); side.bulkOut.clear(); CHECK(pull.size() == 85); if (pull.size() != 85) return;
+        CHECK(loadLE32(pull.data() + 73) == index);
+        Bytes chunk(pull.begin(), pull.begin()+9); chunk[8] = 2;
+        append(chunk, std::span(pull).subspan(57,16)); storeLE64(chunk, 0); append(chunk, std::string_view(text)); transfer.onBulk(chunk);
+    }
+    auto read = [](const auto& path) { std::ifstream input(path); return std::string(std::istreambuf_iterator<char>(input), {}); };
+    CHECK(transfer.snapshot().phase == FileTransferPhase::completed && side.controlOut.back().back() == 4);
+    CHECK(read(dir / "a.txt") == "existing" && read(dir / "a (2).txt") == "first");
+    CHECK(read(dir / "b" / "file") == "second" && std::filesystem::is_empty(dir / "b" / "empty"));
+}
+
+static void testSharedShelf() {
+    const auto directory = std::filesystem::temp_directory_path() / ("dfw-shelf-" + uuidString(randomUuid()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } cleanup{directory};
+    const auto source = directory / "source";
+    std::filesystem::create_directories(source / "nested" / "empty");
+    std::ofstream(source / "nested" / "payload") << "shared";
+    std::ofstream(source / "empty-file");
+    const auto other = directory / "empty-tree";
+    std::filesystem::create_directories(other);
+    std::filesystem::create_directories(directory / "Downloads");
+    LinkSide left, right;
+    FileShelf sender(linkCallbacks(left), directory / "cache-A"), receiver(linkCallbacks(right), directory / "cache-B");
+    const Binding binding{randomUuid(), 1};
+    sender.configure(binding, true); receiver.configure(binding, false);
+    sender.add({source.string()}); sender.reveal(); sender.tick(nowMs());
+    CHECK(left.controlOut.size() == 1 && left.controlOut.front().size() == 10 && left.controlOut.front()[8] == 10);
+    receiver.onControl(left.controlOut.front()); sender.onControl(right.controlOut.front());
+    receiver.configure(binding, true);
+    std::size_t leftOffset = 1, rightOffset = 1;
+    bool sawReceiving = false;
+    auto pump = [&] {
+        for (int turn = 0; turn < 64; ++turn) {
+            sender.tick(nowMs()); receiver.tick(nowMs());
+            while (leftOffset < left.controlOut.size()) CHECK(receiver.onControl(left.controlOut[leftOffset++]));
+            while (rightOffset < right.controlOut.size()) CHECK(sender.onControl(right.controlOut[rightOffset++]));
+            if (receiver.snapshot().find("receivingCount")->asInt() > 0) sawReceiving = true;
+            while (!left.bulkOut.empty()) { CHECK(receiver.onBulk(left.bulkOut.front())); left.bulkOut.pop_front(); }
+            while (!right.bulkOut.empty()) { CHECK(sender.onBulk(right.bulkOut.front())); right.bulkOut.pop_front(); }
+        }
+    };
+    receiver.add({other.string()}); pump();
+    CHECK(sawReceiving && receiver.snapshot().find("receivingCount")->asInt() == 0);
+    auto idFor = [](FileShelf& shelf, const std::string& name) {
+        const auto snapshot = shelf.snapshot();
+        for (const auto& entry : snapshot.find("entries")->asArray())
+            if (entry.find("name")->asString() == name) return entry.find("id")->asString();
+        return std::string();
+    };
+    const auto id = idFor(sender, "source"), otherId = idFor(receiver, "empty-tree");
+    const auto saved = receiver.path(id), savedOther = sender.path(otherId);
+    CHECK(saved.has_value() && savedOther.has_value());
+    if (!saved || !savedOther) return;
+    CHECK(std::filesystem::is_directory(*savedOther) && std::filesystem::is_empty(*savedOther));
+    CHECK(!saved->lexically_relative(directory / "cache-B").string().starts_with(".."));
+    CHECK(std::filesystem::is_directory(*saved / "nested" / "empty"));
+    CHECK(std::filesystem::file_size(*saved / "empty-file") == 0);
+    std::string received; { std::ifstream input(*saved / "nested" / "payload"); input >> received; }
+    CHECK(received == "shared" && std::filesystem::is_empty(directory / "Downloads"));
+    CHECK(receiver.snapshot().find("revealSerial")->asInt() == 1);
+    receiver.remove({id}); pump();
+    CHECK(!sender.path(id) && !receiver.path(id) && std::filesystem::exists(source / "nested" / "payload"));
+    sender.configure(binding, false); pump();
+    CHECK(!sender.path(otherId) && receiver.path(otherId) == other && !std::filesystem::exists(*savedOther));
+    sender.configure({}, false); receiver.configure({}, false);
+    CHECK(capSharedShelf == (1u << 28));
+}
+
 static void testFileTransferOverTransferLink() {
     const auto directory = std::filesystem::temp_directory_path() / ("dfw-link-" + uuidString(randomUuid()));
     std::filesystem::create_directory(directory);
@@ -3090,6 +3185,8 @@ int main() {
     testFileTransfer();
     testBulkRateAndBudget();
     testFileTransferOverTransferLink();
+    testSharedShelf();
+    testTransferBatchDownloads();
     testControlBulkEncoding();
     testClipboardHistory();
     testInputEnvironmentLeaseWire();

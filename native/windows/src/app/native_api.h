@@ -73,7 +73,12 @@ DFW_API void dfw_close_remote_desktop(DfwHandle* handle);
 // Pump incoming remote video frames on the UI thread (~16ms timer). Returns 1 if window is open.
 DFW_API int dfw_pump_remote_desktop(DfwHandle* handle);
 
+DFW_API void dfw_shelf_reveal(DfwHandle* handle);
+DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json);
+DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json);
+DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json);
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
+DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle);
 DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8);
 DFW_API void dfw_decline_file(DfwHandle* handle);
 

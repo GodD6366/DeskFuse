@@ -93,6 +93,8 @@ enum DFMetrics {
     static let windowDefault = NSSize(width: 1180, height: 820)
     static let windowMinimum = NSSize(width: 1000, height: 660)
     static let fileShelfSize = NSSize(width: 240, height: 240)
+    static let fileShelfExpandedSize = NSSize(width: 480, height: 420)
+    static let fileShelfStackIcon: CGFloat = 82
     static let clipboardRail: CGFloat = 196
     static let clipboardList: CGFloat = 330
     static let clipboardGridList: CGFloat = 360

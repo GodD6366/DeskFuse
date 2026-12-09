@@ -23,6 +23,7 @@ int main(int argc, char** argv) {
     std::uint16_t connectPort = 0;
     bool allowInput = false;
     bool control = false;
+    bool shelf = false;
     bool seedCollection = false;
     int seconds = 60;
     std::string sendFile;     // 主会话就绪且协商了文件传输后发送一次
@@ -34,6 +35,7 @@ int main(int argc, char** argv) {
         else if (arg == "--clipboard") clipboardPath = next();
         else if (arg == "--pair") pairTarget = next();
         else if (arg == "--allow-input") allowInput = true;
+        else if (arg == "--shelf") shelf = true;
         else if (arg == "--control") control = true;
         else if (arg == "--seed-collection") seedCollection = true;
         else if (arg == "--seconds") seconds = std::atoi(next().c_str());
@@ -64,7 +66,7 @@ int main(int argc, char** argv) {
             seed.createListWithItem("Win列表", *listItemId, nowEpoch - 900);
         }
     }
-    auto platform = makeDevPlatform(directory, clipboardPath);
+    auto platform = makeDevPlatform(directory, clipboardPath, receiveDir.empty() ? (std::filesystem::path(directory) / "Downloads").string() : receiveDir);
     Engine engine(*platform, directory);
     engine.start();
     if (allowInput) {
@@ -129,6 +131,32 @@ int main(int argc, char** argv) {
                 CaptureEvent event;
                 event.kind = CaptureEvent::Kind::emergency;
                 devSimulateCapture(*platform, event);
+            } else if (command == "accept-downloads") {
+                const auto transfer = engine.snapshot().transfer;
+                if (transfer.phase == FileTransferPhase::offered)
+                    engine.post(EngineCommand{.kind = EngineCommand::Kind::acceptToDownloads, .offerId = transfer.offerId});
+            } else if (shelf && command.starts_with("shelf")) {
+                EngineCommand action;
+                std::string value;
+                std::getline(stream >> std::ws, value);
+                if (command == "shelfstatus") {
+                    std::printf("SHELF_STATUS %s\n", engine.snapshot().shelf.dump().c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (command == "shelfcontroller") action.kind = EngineCommand::Kind::enableLocalController;
+                else if (command == "shelflayout") {
+                    action.kind = EngineCommand::Kind::setPeerInLayout;
+                    action.enabled = value == "on";
+                } else if (command == "shelfshow") action.kind = EngineCommand::Kind::shelfReveal;
+                else if (command == "shelfadd") action.kind = EngineCommand::Kind::shelfAdd;
+                else if (command == "shelfremove") action.kind = EngineCommand::Kind::shelfRemove;
+                else if (command == "shelfsend") {
+                    action.kind = EngineCommand::Kind::shelfSend;
+                    action.itemId = engine.snapshot().peerFingerprint;
+                } else continue;
+                if (!value.empty()) action.itemIds = {value};
+                engine.post(action);
             } else if (command == "control") {
                 EngineCommand commandMessage;
                 commandMessage.kind = EngineCommand::Kind::controlMac;
@@ -148,6 +176,7 @@ int main(int argc, char** argv) {
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     std::uint64_t lastHistoryRev = 0;
+    std::uint64_t lastShelfRevision = ~0ULL;
     bool fileSent = false;
     Uuid acceptedOffer{};
     int lastTransferPhase = -1;
@@ -158,6 +187,10 @@ int main(int argc, char** argv) {
         std::printf("STATE phase=%d connected=%d trusted=%d input=%d clip=%d status=%s\n",
                     static_cast<int>(snapshot.phase), snapshot.connected, snapshot.trusted,
                     snapshot.inputAllowed, snapshot.clipboardEnabled, snapshot.status.c_str());
+        if (shelf && snapshot.shelfRevision != lastShelfRevision) {
+            lastShelfRevision = snapshot.shelfRevision;
+            std::printf("SHELF_JSON %s\n", snapshot.shelf.dump().c_str());
+        }
         if (seedCollection && snapshot.historyRevision != lastHistoryRev) {
             lastHistoryRev = snapshot.historyRevision;
             std::printf("HISTORY_JSON %s\n", engine.historyJson().c_str());
@@ -169,14 +202,9 @@ int main(int argc, char** argv) {
             command.path = sendFile;
             engine.post(command);
         }
-        if (!receiveDir.empty() && snapshot.transfer.phase == FileTransferPhase::offered &&
-            snapshot.transfer.offerId != acceptedOffer) {
+        if (!receiveDir.empty() && snapshot.transfer.phase == FileTransferPhase::offered && snapshot.transfer.offerId != acceptedOffer) {
             acceptedOffer = snapshot.transfer.offerId;
-            EngineCommand command;
-            command.kind = EngineCommand::Kind::acceptFile;
-            command.offerId = snapshot.transfer.offerId;
-            command.path = std::filesystem::path(receiveDir) / snapshot.transfer.filename;
-            engine.post(command);
+            engine.post(EngineCommand{.kind = EngineCommand::Kind::acceptToDownloads, .offerId = acceptedOffer});
         }
         if (static_cast<int>(snapshot.transfer.phase) != lastTransferPhase ||
             snapshot.transfer.transferredBytes != lastTransferBytes) {

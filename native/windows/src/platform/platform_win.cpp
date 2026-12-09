@@ -1310,6 +1310,11 @@ class Win32Platform final : public Platform {
 #endif
     }
 
+    std::filesystem::path downloadsDirectory() override {
+        PWSTR value = nullptr;
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_CREATE, nullptr, &value))) return {};
+        std::filesystem::path directory(value); CoTaskMemFree(value); return directory;
+    }
     std::string dataDirectory() override { return dataDirectory_; }
 
     void log(const std::string& line) override {

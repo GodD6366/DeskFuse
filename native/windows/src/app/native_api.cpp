@@ -132,6 +132,8 @@ struct DfwHandle {
     std::unique_ptr<RemoteViewWindow> remoteView;
     bool remoteOpen = false;
     std::uint64_t remoteDisconnects = 0;
+    std::mutex offerMutex;
+    Uuid displayedOffer{};
 };
 
 extern "C" {
@@ -175,6 +177,10 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
     if (!handle || !handle->engine) return dupString("{}");
     try {
         const auto s = handle->engine->snapshot();
+        {
+            std::lock_guard lock(handle->offerMutex);
+            handle->displayedOffer = s.transfer.phase == FileTransferPhase::offered ? s.transfer.offerId : Uuid{};
+        }
         Json::Object root;
         root["phase"] = Json(phaseName(s.phase));
         root["status"] = Json(s.status);
@@ -245,6 +251,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["screenLayout"] = s.screenLayout;
         root["remoteViewAvailable"] = Json(s.remoteViewAvailable);
         root["remoteViewOpen"] = Json(handle->remoteOpen);
+        root["shelf"] = s.shelf;
         root["transferAvailable"] = Json(s.transferAvailable);
         root["pingRttMs"] = Json(s.pingRttMs);
         root["mainCapabilities"] = Json(static_cast<std::int64_t>(s.mainCapabilities));
@@ -258,6 +265,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
 
         Json::Object transfer;
         transfer["phase"] = Json(transferPhaseName(s.transfer.phase));
+        transfer["offerId"] = Json(uuidString(s.transfer.offerId));
         transfer["outgoing"] = Json(s.transfer.outgoing);
         transfer["filename"] = Json(s.transfer.filename);
         transfer["totalBytes"] = Json(static_cast<std::int64_t>(s.transfer.totalBytes));
@@ -644,6 +652,26 @@ DFW_API int dfw_pump_remote_desktop(DfwHandle* handle) {
     }
 }
 
+static void shelfCommand(DfwHandle* handle, EngineCommand::Kind kind, const char* array, const char* peer = nullptr) {
+    if (!handle || !handle->engine) return;
+    EngineCommand command{.kind = kind};
+    if (peer) command.itemId = peer;
+    if (array) {
+        auto json = Json::parse(array);
+        if (!json || !json->isArray() || json->asArray().size() > 128) return;
+        for (const auto& value : json->asArray()) {
+            if (!value.isString() || value.asString().empty()) return;
+            command.itemIds.push_back(value.asString());
+        }
+    }
+    handle->engine->post(std::move(command));
+}
+DFW_API void dfw_shelf_reveal(DfwHandle* handle) { shelfCommand(handle, EngineCommand::Kind::shelfReveal, nullptr); }
+DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json) { shelfCommand(handle, EngineCommand::Kind::shelfAdd, paths_json); }
+DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json) { shelfCommand(handle, EngineCommand::Kind::shelfRemove, ids_json); }
+DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json) {
+    if (peer_key && *peer_key) shelfCommand(handle, EngineCommand::Kind::shelfSend, ids_json, peer_key);
+}
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8) {
     if (!handle || !handle->engine || !source_path_utf8 || !*source_path_utf8) return;
     handle->engine->post(EngineCommand{
@@ -652,6 +680,12 @@ DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8) {
     });
 }
 
+DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    std::lock_guard lock(handle->offerMutex);
+    if (handle->displayedOffer == Uuid{}) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::acceptToDownloads, .offerId = handle->displayedOffer});
+}
 DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8) {
     if (!handle || !handle->engine || !dest_path_utf8 || !*dest_path_utf8) return;
     const auto offerId = handle->engine->snapshot().transfer.offerId;

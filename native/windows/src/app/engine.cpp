@@ -40,7 +40,7 @@ constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInp
                                             capScreenLayoutSync | capWallpaperPull |
                                             capInputEnvironment | capNetworkMembership |
                                             capClipboardCollections | capInputTrackpad |
-                                            transferLinkCapabilities;
+                                            transferLinkCapabilities | capSharedShelf;
 
 std::string sanitizeWallpaperId(const std::string& id) {
     std::string out;
@@ -292,7 +292,7 @@ struct Engine::BulkLink {
 };
 
 Engine::Engine(Platform& platform, std::string dataDirectory)
-    : platform_(platform), directory_(std::move(dataDirectory)), history_(directory_), transfer_({
+    : platform_(platform), directory_(std::move(dataDirectory)), history_(directory_), transferCallbacks_({
           .sendControl = [this](const Bytes& payload) {
               if (!supportsTransfer() || payload.size() + 25 > mainPeerReceiveMaximum_) return false;
               auto body = encodeControlTransfer(mainBinding_, payload);
@@ -328,7 +328,7 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .ensureBulk = [this] { ensureBulk(); },
           .sendBulk = [this](const Bytes& payload) { return sendBulkBody(payload); },
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
-      }) {
+      }), transfer_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
     snapshot_.status = "未连接";
     snapshot_.phase = EnginePhase::idle;
     inputAllowed_ = false;
@@ -908,9 +908,37 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::closeRemote:
             stopRemoteView(true);
             break;
+        case EngineCommand::Kind::shelfReveal:
+            syncShelfParticipation(); shelf_.reveal(); break;
+        case EngineCommand::Kind::shelfAdd:
+            syncShelfParticipation(); shelf_.add(command.itemIds); break;
+        case EngineCommand::Kind::shelfRemove:
+            syncShelfParticipation(); shelf_.remove(command.itemIds); break;
+        case EngineCommand::Kind::shelfSend: {
+            const auto target = parsePeerKey(command.itemId);
+            if (!target || !shelfDirectIds_.empty() || transfer_.isActiveTransfer() ||
+                transfer_.snapshot().phase == FileTransferPhase::offered || transfer_.snapshot().phase == FileTransferPhase::waitingForPeer) {
+                shelf_.error("无法发送，请确认目标设备在线且当前传输已结束"); break;
+            }
+            if (*target != config_.peer) {
+                auto it = meshSessions_.find(*target);
+                if (it == meshSessions_.end() || !it->second.active || controllerCapturing_ || lease_ || !switchPrimaryPeer(*target)) {
+                    shelf_.error("无法切换发送目标，请检查设备连接和当前控制状态"); break;
+                }
+            }
+            if (!supportsTransfer()) { shelf_.error("对方未连接或不支持文件传输"); break; }
+            shelfDirectIds_.assign(command.itemIds.begin(), command.itemIds.end());
+            tickShelfDirect(); break;
+        }
         case EngineCommand::Kind::sendFile:
             if (supportsTransfer()) {
                 transfer_.send(command.path);
+                if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            }
+            break;
+        case EngineCommand::Kind::acceptToDownloads:
+            if (supportsTransfer() && transfer_.snapshot().offerId == command.offerId) {
+                transfer_.acceptToDownloads(platform_.downloadsDirectory());
                 if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
             }
             break;
@@ -2194,14 +2222,14 @@ void Engine::handleDataFrame(Link& link, const MuxEvent& event) {
                     break;
                 }
             } else if (event.streamId != closingRemoteStream_ && supportsTransfer()) {
-                transfer_.onData(event.streamId, std::move(bytes));
+                if (!shelf_.onData(event.streamId, bytes)) transfer_.onData(event.streamId, std::move(bytes));
             }
         }
         return;
     }
     if (event.kind == MuxEvent::Kind::writable) {
         if (event.streamId != remoteStream_ && event.streamId != closingRemoteStream_ && supportsTransfer()) {
-            transfer_.onWritable(event.streamId);
+            shelf_.onWritable(event.streamId); transfer_.onWritable(event.streamId);
         }
         return;
     }
@@ -2209,7 +2237,7 @@ void Engine::handleDataFrame(Link& link, const MuxEvent& event) {
         event.kind == MuxEvent::Kind::rejected || event.kind == MuxEvent::Kind::closed) {
         if (event.streamId == remoteStream_) stopRemoteView();
         else if (event.streamId == closingRemoteStream_) closingRemoteStream_ = 0;
-        else if (supportsTransfer()) transfer_.onClosed(event.streamId);
+        else if (supportsTransfer()) { shelf_.onClosed(event.streamId); transfer_.onClosed(event.streamId); }
         if (event.kind == MuxEvent::Kind::remoteFinished) link.mux.cancelData(event.streamId);
     }
 }
@@ -2245,6 +2273,9 @@ void Engine::closeMainFeatures() {
     stopRemoteView();
     closingRemoteStream_ = 0;
     resetBulk(false);
+    shelf_.configure({}, false);
+    if (!shelfDirectIds_.empty()) shelf_.error("连接已断开，未发送的文件仍在暂存区");
+    shelfDirectIds_.clear(); shelfDirectOffer_.reset();
     transfer_.disconnect();
     primaryCollectionSync_.reset();
     stopControlMac(false);
@@ -2269,7 +2300,7 @@ void Engine::resetBulk(bool notifyTransfer) {
     const bool had = bulk_ != nullptr;
     bulk_.reset();
     bulkListener_.close();
-    if (had && notifyTransfer) transfer_.onBulkClosed();
+    if (had && notifyTransfer) { shelf_.onBulkClosed(); transfer_.onBulkClosed(); }
 }
 
 // 本机监听并向对端发出 offer，对端拨入后完成 hello/confirmed/ready 握手（与 macOS ClipboardBulkTransport.ensureActive 对称）。
@@ -2474,8 +2505,10 @@ bool Engine::pollBulk(std::uint64_t now) {
                     bulk.active = true;
                     becameActive = true;
                 } else if (bulk.active && *start == 3 && length >= 2 && length <= payloadLimit) {
-                    if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0)
-                        transfer_.onBulk(Bytes(start + 1, start + length));
+                    if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0) {
+                        Bytes payload(start + 1, start + length);
+                        if (!shelf_.onBulk(payload)) transfer_.onBulk(payload);
+                    }
                 } else {
                     throw WireError("unexpected bulk message");
                 }
@@ -2487,7 +2520,7 @@ bool Engine::pollBulk(std::uint64_t now) {
         if (becameActive) appendLog(std::string("传输连接已建立（") + (bulk.accepting ? "本机监听" : "本机拨出") + "，TLS over TCP）");
         if (becameActive || wrote) {
             // 握手完成立即拉取，发送队列腾出空间继续泵出分块，不必等 20 ms 的 tick。
-            transfer_.onBulkWritable();
+            transfer_.onBulkWritable(); shelf_.onBulkWritable();
         }
     } catch (const std::exception& error) {
         resetBulk(true);
@@ -2744,6 +2777,7 @@ void Engine::commitPairing() {
     if (config_.trusted && config_.peer != DeviceId{} && config_.peer != pairingPeer_) {
         syncPrimaryToTrustStore();
         const DeviceId oldPrimary = config_.peer;
+        const bool shelfParticipant = shelf_.peerParticipates();
         closeMainFeatures();
         stopControlMac(false);
         if (lease_) {
@@ -2754,6 +2788,7 @@ void Engine::commitPairing() {
         }
         auto& demoted = meshSessions_[oldPrimary];
         demoted.peerId = oldPrimary;
+        demoted.peerShelfParticipant = shelfParticipant;
         if (mainLink_) {
             demoted.link = std::move(mainLink_);
             demoted.link->label = "mesh";
@@ -2957,7 +2992,10 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             if (supportsTransfer()) handleBulkControl(link, envelope.payload);
             break;
         case 9:
-            if (supportsTransfer()) transfer_.onControl(std::move(envelope.payload));
+            if (supportsTransfer()) {
+                syncShelfParticipation();
+                if (!shelf_.onControl(envelope.payload)) transfer_.onControl(std::move(envelope.payload));
+            }
             break;
         case 16: {
             if (!mainActive_ || (mainCapabilities_ & capNetworkMembership) == 0) {
@@ -3966,6 +4004,7 @@ void Engine::tick(std::uint64_t now) {
     }
     if (supportsTransfer()) transfer_.tick(now);
     observeTransferHistory();
+    syncShelfParticipation(); shelf_.tick(now); tickShelfDirect();
     clipboardTick(now);
     pollAllCollectionSync(now);
     if (now - lastDisplayPoll_ >= 10000) {
@@ -4607,6 +4646,32 @@ void Engine::refreshLocalDisplays() {
     }
 }
 
+void Engine::syncShelfParticipation() {
+    const bool supported = supportsTransfer() && (mainCapabilities_ & capSharedShelf);
+    const auto role = roleMachine_.roleState(mainActive_, lease_.has_value());
+    const bool controller = (mainCapabilities_ & capInput) && role == InputRoleState::activeController && config_.peerIncludedInLayout && !roleMachine_.peerReceiverPaused();
+    const bool controlled = (mainCapabilities_ & capInput) && role == InputRoleState::controlled && roleMachine_.peerIsController() && !roleMachine_.receiverPausedByUser();
+    shelf_.configure(supported ? std::optional(mainBinding_) : std::nullopt,
+        supported && roleMachine_.peerIsSameDesk() && (controller || controlled));
+}
+
+void Engine::tickShelfDirect() {
+    if (shelfDirectIds_.empty()) return;
+    if (shelfDirectOffer_) {
+        const auto state = transfer_.snapshot();
+        if (state.offerId != *shelfDirectOffer_ || state.phase == FileTransferPhase::failed || state.phase == FileTransferPhase::declined) {
+            shelf_.error(state.error.empty() ? "发送未完成，文件仍在暂存区" : state.error);
+            shelfDirectIds_.clear(); shelfDirectOffer_.reset(); return;
+        }
+        if (state.phase != FileTransferPhase::completed) return;
+        shelfDirectIds_.pop_front(); shelfDirectOffer_.reset(); shelf_.error({});
+    }
+    if (shelfDirectIds_.empty()) return;
+    const auto path = shelf_.path(shelfDirectIds_.front());
+    if (path && supportsTransfer() && transfer_.send(*path)) { shelfDirectOffer_ = transfer_.snapshot().offerId; return; }
+    shelf_.error("无法发送此项目，请检查源文件和设备连接"); shelfDirectIds_.clear();
+}
+
 void Engine::observeTransferHistory() {
     const auto snap = transfer_.snapshot();
     const bool terminal = snap.phase == FileTransferPhase::completed ||
@@ -4647,6 +4712,7 @@ bool Engine::hasSnapshotChanges() {
     const std::int64_t currentPing = mainActive_ ? pingRttMs_ : -1;
     std::lock_guard lock(snapshotMutex_);
     if (snapshot_.phase != phase_ || snapshot_.connected != mainActive_ ||
+        snapshot_.shelfRevision != shelf_.revision() ||
         snapshot_.historyRevision != histRev || snapshot_.pingRttMs != currentPing ||
         snapshot_.wallpaperRevision != wallpaperRevision_ ||
         snapshot_.layoutRevision != layoutRevision_ ||
@@ -4785,6 +4851,7 @@ void Engine::updateSnapshot() {
     snapshot_.historyRevision = histRev;
     snapshot_.localDisplays = localDisplays_;
     snapshot_.peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
+    snapshot_.shelf = shelf_.snapshot(); snapshot_.shelfRevision = shelf_.revision();
     snapshot_.transfer = transfer_.snapshot();
     snapshot_.transferHistory.assign(transferHistory_.begin(), transferHistory_.end());
     snapshot_.peerName = config_.peerName;
@@ -5718,6 +5785,7 @@ void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
     session.readySent = false;
     session.active = false;
     session.capabilities = 0;
+    session.peerShelfParticipant = false;
     session.pendingHeartbeat = 0;
     session.lastError.clear();
     session.startedAt = nowMs();
@@ -5778,6 +5846,7 @@ void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) 
     session.readyReceived = false;
     session.readySent = false;
     session.capabilities = 0;
+    session.peerShelfParticipant = false;
     session.pendingHeartbeat = 0;
     session.pingRttMs = -1;
     session.lastSentNetworkMembershipPayload.clear();
@@ -5908,6 +5977,11 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             }
             break;
         }
+        case 9:
+            if (session.active && (session.capabilities & capSharedShelf) && envelope.payload.size() == 10 &&
+                std::memcmp(envelope.payload.data(), "DF2XFER1", 8) == 0 && envelope.payload[8] == 10 && envelope.payload[9] <= 1)
+                session.peerShelfParticipant = envelope.payload[9] != 0;
+            break;
         case 16: {
             if (!session.active || (session.capabilities & capNetworkMembership) == 0) {
                 appendLog("网内设备在未协商网络成员同步时发送了成员消息");
@@ -5943,6 +6017,10 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
         return;
     }
     session.active = true;
+    if ((session.capabilities & (transferCapabilities | capSharedShelf)) == (transferCapabilities | capSharedShelf) && session.link) {
+        Bytes participation; append(participation, std::string_view("DF2XFER1")); participation.push_back(10); participation.push_back(0);
+        sendControlOnLink(*session.link, encodeControlTransfer(session.binding, participation));
+    }
     session.lastError.clear();
     session.lastSentNetworkMembershipPayload.clear();
     session.startedAt = nowMs();
@@ -5989,6 +6067,7 @@ bool Engine::pollMeshSessions(std::uint64_t now) {
                 session.readySent = false;
                 session.active = false;
                 session.capabilities = 0;
+                session.peerShelfParticipant = false;
                 session.pendingHeartbeat = 0;
                 session.lastError.clear();
                 session.startedAt = now;
@@ -6130,6 +6209,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
     syncPrimaryToTrustStore();
     if (config_.trusted && config_.peer != DeviceId{}) {
         const DeviceId oldPrimary = config_.peer;
+        const bool shelfParticipant = shelf_.peerParticipates();
         closeMainFeatures();
         stopControlMac(false);
         if (lease_) {
@@ -6140,6 +6220,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         }
         auto& demoted = meshSessions_[oldPrimary];
         demoted.peerId = oldPrimary;
+        demoted.peerShelfParticipant = shelfParticipant;
         if (mainLink_) {
             demoted.link = std::move(mainLink_);
             demoted.link->label = "mesh";
@@ -6184,9 +6265,11 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
     remoteWallpapers_.clear();
     ++wallpaperRevision_;
 
+    bool peerShelfParticipant = false;
     loadPrimaryFromTrustStore(targetPeer);
     if (auto it = meshSessions_.find(targetPeer); it != meshSessions_.end()) {
         auto& promoted = it->second;
+        peerShelfParticipant = promoted.peerShelfParticipant;
         promoted.listener.close();
         if (promoted.link) {
             mainLink_ = std::move(promoted.link);
@@ -6241,6 +6324,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs)
                                      : std::nullopt);
     syncPeerLinkContext();
+    syncShelfParticipation(); shelf_.setPeerParticipation(peerShelfParticipant);
     saveConfig();
     syncDiscoveryAdvertisements();
     rebuildScreenLayout();

@@ -46,6 +46,7 @@ public sealed class TrayIconController : IDisposable
     private const uint CmdDevices = 1004;
     private const uint CmdSettings = 1005;
     private const uint CmdExit = 1006;
+    private const uint CmdShelf = 1007;
 
     private const uint HkeyCurrentUser = 0x80000001;
     private const uint RrfRtRegDword = 0x00000010;
@@ -54,6 +55,7 @@ public sealed class TrayIconController : IDisposable
     private readonly Action _onOpen;
     private readonly Action<NavPage> _onNavigate;
     private readonly Action _onExit;
+    private readonly Action _onShelf;
     private readonly Action<IntPtr> _onClipboardHistory;
     private readonly uint _taskbarCreatedMsg;
 
@@ -63,12 +65,13 @@ public sealed class TrayIconController : IDisposable
     private string _tooltip = "DeskFuse";
     private bool _lastLightTaskbar;
 
-    public TrayIconController(IntPtr hwnd, Action onOpen, Action<NavPage> onNavigate, Action<IntPtr> onClipboardHistory, Action onExit)
+    public TrayIconController(IntPtr hwnd, Action onOpen, Action<NavPage> onNavigate, Action<IntPtr> onClipboardHistory, Action onShelf, Action onExit)
     {
         _hwnd = hwnd;
         _onOpen = onOpen;
         _onNavigate = onNavigate;
         _onExit = onExit;
+        _onShelf = onShelf;
         _onClipboardHistory = onClipboardHistory;
         _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
         _lastLightTaskbar = IsSystemTaskbarLight();
@@ -199,6 +202,7 @@ public sealed class TrayIconController : IDisposable
             SetMenuDefaultItem(menu, CmdOpen, 0);
             AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
             AppendMenuW(menu, MfString, (UIntPtr)CmdClipboard, "剪贴板历史");
+            AppendMenuW(menu, MfString, (UIntPtr)CmdShelf, "文件暂存抽屉");
             AppendMenuW(menu, MfString, (UIntPtr)CmdInput, "键鼠共享");
             AppendMenuW(menu, MfString, (UIntPtr)CmdDevices, "设备");
             AppendMenuW(menu, MfString, (UIntPtr)CmdSettings, "设置…");
@@ -224,6 +228,9 @@ public sealed class TrayIconController : IDisposable
                     break;
                 case CmdClipboard:
                     _onClipboardHistory(previous);
+                    break;
+                case CmdShelf:
+                    _onShelf();
                     break;
                 case CmdInput:
                     _onOpen();
