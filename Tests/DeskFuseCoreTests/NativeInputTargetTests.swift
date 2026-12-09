@@ -435,30 +435,6 @@ struct NativeInputTargetTests {
         #expect(client.isActive && source.failure == nil)
         await target.close(); source.stop()
     }
-    @Test(arguments: [NativeTransport.tcp, .quic])
-    func carriedLeftButtonReportsAppliedEntry(_ transport: NativeTransport) async throws {
-        let f = TargetFixture(); defer { f.remove() }
-        let (client, server) = try await f.connect(transport: transport); defer { client.close(); server.close() }
-        let log = TargetSinkLog(), target = try f.target(server, log: log)
-        let source = try NativeInputController(main: client)
-        client.onInputLease = { try source.receive($0) }
-        let anchor = InputAnchor(x: 7, y: 42)
-        var entries = 0
-        target.onLeftDragEntry = { point, display in
-            #expect(point == anchor && display == "test-display")
-            #expect(log.value.withLock { $0.held == [.button(0)] })
-            entries += 1
-        }
-        try target.setAllowed(true); try await source.request(displayID: "test-display", topologyGeneration: 1)
-        try await f.wait { source.phase == .granted && client.inputChannelsReady && server.inputChannelsReady }
-        try source.begin(anchor: anchor, held: [.button(0)])
-        try await f.wait { entries == 1 }
-        try source.send(.release(.button(0)))
-        try await f.wait { log.value.withLock { $0.held.isEmpty } }
-        #expect(entries == 1)
-        source.release(); await target.close(); source.stop()
-    }
-
     @Test func sourceDenialIsRecoverableAndForgedGrantClosesInsteadOfCapturing() async throws {
         let f = TargetFixture(); defer { f.remove() }
         let (client, server) = try await f.connect(); defer { client.close(); server.close() }

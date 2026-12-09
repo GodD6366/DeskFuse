@@ -10,7 +10,6 @@ public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
 @MainActor
 public final class NativeInputTarget {
     public var onChanged: @MainActor () -> Void = {}
-    public var onLeftDragEntry: @MainActor (InputAnchor, String) -> Void = { _, _ in }
     public var onMouseIntent: @MainActor (MouseIntentEvent) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public private(set) var allowed = false
     /// Local input-stack arbiter, asked right before a Grant. False denies as busy.
@@ -295,12 +294,6 @@ public final class NativeInputTarget {
             }
             if observation.leaseID == lease?.id, let sequence = observation.reliableSequence {
                 appliedSequence = max(appliedSequence, sequence)
-                if sequence == 1, observation.result.disposition == .accepted,
-                   let lease, executor.activeLeaseSnapshot?.lease == lease,
-                   case let .anchor(anchor)? = observation.result.injections.first,
-                   observation.result.injections.dropFirst().first == .semantic(.press(.button(0))) {
-                    onLeftDragEntry(anchor, lease.displayID)
-                }
             }
         }
         if let lease, executor.activeLeaseSnapshot?.lease != lease { revokeLocally(.expired) }

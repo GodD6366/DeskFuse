@@ -38,10 +38,7 @@ public final class MacPointerMonitor: Sendable {
         }
     }
 
-    /// `includeLeftDrag`: also report motion while the left button is down. A Finder file drag moves the pointer as
-    /// `leftMouseDragged` events, so edge crossing for a carried drag can only be seen with this on. Callers still
-    /// gate the crossing itself (`FileDragGate`), so ordinary window drags and selections never cross.
-    public init(includeLeftDrag: Bool = false) {
+    public init() {
         let (stream, continuation) = AsyncStream.makeStream(of: CGPoint.self, bufferingPolicy: .bufferingNewest(1))
         let (sampleStream, sampleContinuation) = AsyncStream.makeStream(of: PointerSample.self, bufferingPolicy: .bufferingNewest(1))
         locations = stream
@@ -54,8 +51,7 @@ public final class MacPointerMonitor: Sendable {
             }
             let context = Context(continuation, sampleContinuation)
             guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
-                                              eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue
-                                                | (includeLeftDrag ? CGEventMask(1) << CGEventType.leftMouseDragged.rawValue : 0),
+                                              eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue,
                                               callback: { _, type, event, info in
                 guard let info else { return Unmanaged.passUnretained(event) }
                 let context = Unmanaged<Context>.fromOpaque(info).takeUnretainedValue()
