@@ -294,7 +294,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         coordinator?.objectWillChange.send()
     }
 
-    private var transfer: TransferConnection?
+    private(set) var transfer: TransferConnection?
+    /// Target side of cross-screen file drags from this peer (created with the transfer connection).
+    private var fileDragTarget: FileDragTargetCoordinator?
+    /// Source side: the drag whose snapshot this peer may pull (set while a carried drag is alive).
+    private(set) var fileDragSourceID: UUID?
     private var transferCleanup: Task<Void, Never>?
     private var clipboard: ClipboardConnection?
     private var clipboardBulk: ClipboardBulkTransport?
@@ -1178,6 +1182,18 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 guard let self, let files, self.transfer === files, self.canShareClipboardFiles else { return }
                 self.receiveClipboardFile(item, using: files, expectedGeneration: generation)
             }
+            let dragTarget = FileDragTargetCoordinator(downloadsDirectory: runtime.downloadsDirectory)
+            dragTarget.attach(files)
+            dragTarget.isAllowed = { [weak self] in self?.inputReceiving == true }
+            // `dragEnd` means "the other side is done" in both directions: route by which role this drag has here.
+            files.onDragEnd = { [weak self] dragID, reason in
+                guard let self else { return }
+                if self.fileDragSourceID == dragID { self.onFileDragEnd?(dragID, reason) }
+                else { self.fileDragTarget?.remoteEnded(dragID: dragID, reason: reason) }
+            }
+            fileDragTarget = dragTarget
+            files.dragSourceAdmitted = { [weak self] dragID in self?.fileDragSourceID == dragID }
+            files.onDragRejected = { [weak self] dragID in self?.onFileDragRejected?(dragID) }
             files.onVerifiedClipboardFiles = { [weak runtime, id] manifest in
                 guard let runtime, let session = runtime.session, let transfers = runtime.transfers else { return }
                 do {
@@ -1326,6 +1342,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
            clipboardItems.contains(where: { $0.offerID == activeOfferID }) {
             runtime?.remoteClipboardPaste.clearIfOwned(offerID: activeOfferID)
         }
+        fileDragTarget?.disconnected(); fileDragTarget = nil; fileDragSourceID = nil
         if let files = transfer {
             transfer = nil; files.stop(); receiveFiles = false; transferItems = []; outgoingFiles = []
             outgoingFileStatus = [:]
@@ -1338,6 +1355,36 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         let previous = clipboardCleanup
         clipboardCleanup = Task { await previous?.value; await bridge.close() }
     }
+
+    // MARK: Cross-screen file drag (source side)
+
+    /// Both ends negotiated the file-drag capability and the transfer connection is up.
+    var fileDragAvailable: Bool { main?.fileDragAvailable == true && transfer != nil && mainActive }
+
+    /// Tells the peer a drag is arriving. Must complete before the input lease is requested so the peer is armed
+    /// before the pressed button reaches it.
+    func announceFileDrag(_ summary: FileDragSummary) async throws {
+        guard fileDragAvailable, let transfer else { throw ControlProtocolError.unsupportedCapability }
+        fileDragSourceID = summary.dragID
+        do { try await transfer.beginDrag(summary) }
+        catch { fileDragSourceID = nil; throw error }
+    }
+    func offerFileDragSnapshot(dragID: UUID, urls: [URL]) async throws {
+        guard let transfer, fileDragSourceID == dragID else { throw TransferError.closed }
+        try await transfer.offerDrag(dragID: dragID, urls: urls)
+    }
+    func endFileDrag(dragID: UUID, reason: FileDragEndReason?, release: Bool) async {
+        guard let transfer else { fileDragSourceID = nil; return }
+        if let reason { try? await transfer.endDrag(dragID: dragID, reason: reason) }
+        if release {
+            try? await transfer.releaseDrag(dragID: dragID)
+            if fileDragSourceID == dragID { fileDragSourceID = nil }
+        }
+    }
+    var isServingFileDrag: Bool { transfer?.isServingDrag == true }
+    /// Source side: the peer reported how the drop went (dropped/failed/cancelled/saved to Downloads).
+    var onFileDragEnd: (@MainActor (UUID, FileDragEndReason) -> Void)?
+    var onFileDragRejected: (@MainActor (UUID) -> Void)?
 
     func setFileReceiving(_ allowed: Bool) {
         do { try transfer?.setReceiveAllowed(allowed); receiveFiles = transfer?.receiveAllowed ?? false }

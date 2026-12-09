@@ -126,6 +126,7 @@ public final class NativeMainNode {
     public var dataStreamsAvailable: Bool { isActive && socket?.dataStreamsAvailable == true }
     public var largeTransferChunksAvailable: Bool { isActive && socket?.largeTransferChunksAvailable == true }
     public var transferLinkAvailable: Bool { isActive && socket?.transferLinkAvailable == true }
+    public var fileDragAvailable: Bool { isActive && socket?.fileDragAvailable == true }
     public var isMainInitiator: Bool { socket?.isMainInitiator == true }
     public var audioAvailable: Bool { isActive && socket?.audioAvailable == true }
     public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
@@ -208,7 +209,7 @@ public final class NativeMainNode {
         // bit still falls back to the Bulk socket.
         var normalized = options
         if normalized.capabilities.contains([.transfer, .bulk]) {
-            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink]),
+            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink, .fileDrag]),
                                                required: normalized.required,
                                                receiveMaximum: normalized.receiveMaximum)
         }

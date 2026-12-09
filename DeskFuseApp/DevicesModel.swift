@@ -118,6 +118,9 @@ final class DevicesModel: ObservableObject {
     var boundaryMonitor: Task<Void, Never>?
     var inputEnvironmentMonitor: AnyCancellable?
     var boundaryPoint: InputAnchor?
+    /// Cross-screen file drag: the drag-pasteboard baseline and the source-side session.
+    var fileDragBaseline = FileDragBaseline()
+    let fileDragSource = FileDragSourceCoordinator()
     var activeBoundary: ScreenBoundary?
     var boundaryReturn: InputAnchor?
     var boundaryCooldown: UInt64 = 0

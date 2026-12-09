@@ -178,10 +178,13 @@ public struct MacCaptureReducer {
     private let forwardsFn: Bool
     private let forwardsAux: Bool
     private let forwardsTrackpad: Bool
-    public init(forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false) {
+    /// `initiallyHeld`: buttons already physically down when capture starts (a file drag carried across the edge).
+    /// They are announced to the peer in the Enter record, so their later release is a normal release, not a protocol fault.
+    public init(forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false, initiallyHeld: Set<InputControl> = []) {
         self.forwardsFn = forwardsFn
         self.forwardsAux = forwardsAux
         self.forwardsTrackpad = forwardsTrackpad
+        held = initiallyHeld
     }
     /// A tap disable can swallow the matching Caps up edge. Re-arm the edge
     /// tracker so the next physical press is still forwarded.
@@ -385,10 +388,10 @@ private final class MacTapContext {
     private var currentLocalCaps: (() -> Bool?)?
     private var tap: CFMachPort?
     private let forwardsTrackpad: Bool
-    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool, forwardsTrackpad: Bool) {
+    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool, forwardsTrackpad: Bool, initiallyHeld: Set<InputControl>) {
         self.buffer = buffer
         self.forwardsTrackpad = forwardsTrackpad
-        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
+        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad, initiallyHeld: initiallyHeld)
     }
     func attach(tap: CFMachPort, gestureTap: CFMachPort?) {
         self.tap = tap
@@ -554,14 +557,18 @@ public final class MacInputCapture: Sendable {
     private let forwardsFn: Bool
     private let forwardsAux: Bool
     private let forwardsTrackpad: Bool
+    /// Buttons allowed to be down when capture starts (see `FileDragGate`). Empty for every ordinary capture.
+    public let initiallyHeldButtons: Set<UInt8>
     private final class Lifetime: Sendable {
         struct State { var started = false; var finished = false; var returnPoint: CGPoint?; var restored = false }
         let state = Mutex(State())
     }
     private let lifetime = Lifetime()
     public init(deadline: UInt64, forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false,
+                initiallyHeldButtons: Set<UInt8> = [],
                 onReady: @escaping @Sendable () -> Void) {
         buffer = MacCaptureBuffer(deadline: deadline, onReady: onReady)
+        self.initiallyHeldButtons = initiallyHeldButtons
         self.forwardsFn = forwardsFn
         self.forwardsAux = forwardsAux
         self.forwardsTrackpad = forwardsTrackpad
@@ -576,6 +583,7 @@ public final class MacInputCapture: Sendable {
     public static func hasBlockingHeldControls(
         modifierFlags: CGEventFlags,
         forwardsFn: Bool = true,
+        allowingButtons: Set<UInt32> = [],
         buttonIsDown: (UInt32) -> Bool
     ) -> Bool {
         var blockingModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
@@ -585,13 +593,14 @@ public final class MacInputCapture: Sendable {
         if !modifierFlags.intersection(blockingModifiers).isEmpty {
             return true
         }
-        return (0..<32).contains(where: buttonIsDown)
+        return (0..<32).contains { !allowingButtons.contains($0) && buttonIsDown($0) }
     }
 
-    public static func hasBlockingHeldControls(forwardsFn: Bool = true) -> Bool {
+    public static func hasBlockingHeldControls(forwardsFn: Bool = true, allowingButtons: Set<UInt32> = []) -> Bool {
         hasBlockingHeldControls(
             modifierFlags: CGEventSource.flagsState(.hidSystemState),
             forwardsFn: forwardsFn,
+            allowingButtons: allowingButtons,
             buttonIsDown: { index in
                 guard let button = CGMouseButton(rawValue: index) else { return false }
                 return CGEventSource.buttonState(.hidSystemState, button: button)
@@ -604,6 +613,7 @@ public final class MacInputCapture: Sendable {
         let first = lifetime.state.withLock { value in if value.started { return false }; value.started = true; return true }
         guard first else { throw MacCaptureError.tapUnavailable }
         let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn, forwardsAux = forwardsAux, forwardsTrackpad = forwardsTrackpad
+        let heldButtons = initiallyHeldButtons
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             let thread = Thread {
                 defer {
@@ -619,11 +629,12 @@ public final class MacInputCapture: Sendable {
                     completion.resume(throwing: blocker); return
                 }
                 guard buffer.check(now: MacTapContext.now) else { completion.resume(throwing: MacCaptureError.expired); return }
-                guard !Self.hasBlockingHeldControls(forwardsFn: forwardsFn) else {
+                guard !Self.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: Set(heldButtons.map(UInt32.init))) else {
                     completion.resume(throwing: MacCaptureError.keysHeld)
                     return
                 }
-                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
+                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad,
+                                            initiallyHeld: Set(heldButtons.map { InputControl.button($0) }))
                 let types: [CGEventType] = [MacAuxiliaryKey.type, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
                                            .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]
                 let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }

@@ -104,6 +104,9 @@ public final class NativeControlPeer {
     public var largeTransferChunksAvailable: Bool {
         dataStreamsAvailable && session?.negotiated.contains(.largeTransferChunks) == true
     }
+    public var fileDragAvailable: Bool {
+        isActive && session?.negotiated.contains(ControlCapabilities.fileDragRequirements) == true
+    }
     /// QUIC/TCP stream creation is pinned to the connection initiator. The
     /// file layer uses this to choose which role opens a per-file stream.
     public var isMainInitiator: Bool { initiator }
