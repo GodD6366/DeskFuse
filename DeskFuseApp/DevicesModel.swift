@@ -1678,6 +1678,17 @@ final class DevicesModel: ObservableObject {
         observer.start()
     }
 
+    func remoteControlFeatureChanged() {
+        let enabled = runtime?.preferences.isFeatureEnabled(.remoteControl) ?? true
+        if !enabled {
+            RemoteWindowManager.shared.closeAll()
+            RemoteHostParkedStreams.shared.destroyAll()
+        }
+        for session in sessions {
+            session.applyRemoteControlPolicy()
+        }
+    }
+
     /// Receives remote audio exactly while an app reads the virtual microphone;
     /// the source is the selected online Mac, falling back to the most recent
     /// or first ready online peer.

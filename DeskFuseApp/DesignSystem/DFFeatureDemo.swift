@@ -25,6 +25,8 @@ struct DFFeatureDemo: View {
             (4.2, 0.72, "演示：鼠标移到此 Mac 屏幕右侧边缘后，进入另一台电脑的屏幕")
         case .clipboard:
             (4.6, 0.80, "演示：在此 Mac 复制的内容出现在另一台电脑的剪贴板历史中，并可直接粘贴")
+        case .remoteControl:
+            (4.6, 0.68, "演示：把另一台电脑的桌面或应用窗口串流到此 Mac，并直接用键鼠同步操作")
         case .files:
             (5.4, 0.85, "演示：手机和电脑浏览器把图片与数据经局域网直接发送到这台电脑")
         case .microphone:
@@ -105,6 +107,7 @@ struct DFFeatureDemo: View {
         switch feature {
         case .input: drawInput(in: &ctx, p: p)
         case .clipboard: drawClipboard(in: &ctx, p: p)
+        case .remoteControl: drawRemoteControl(in: &ctx, p: p)
         case .files: drawFiles(in: &ctx, p: p)
         case .microphone: drawMicrophone(in: &ctx, p: p)
         case .mouse: drawMouse(in: &ctx, p: p)
@@ -208,6 +211,214 @@ struct DFFeatureDemo: View {
         cursorCtx.stroke(pointer, with: .color(surfaceColor), style: StrokeStyle(lineWidth: 0.8, lineJoin: .round))
 
         drawCaptions(in: &ctx, left: "此 Mac", leftActive: !onRemote, right: "另一台电脑", rightActive: onRemote)
+    }
+
+    private func drawPointer(in ctx: inout GraphicsContext, at point: CGPoint, opacity: Double, scale: Double = 1.0) {
+        guard opacity > 0.01 else { return }
+        var cursorCtx = ctx
+        cursorCtx.opacity = opacity
+        cursorCtx.translateBy(x: point.x, y: point.y)
+        if scale != 1.0 {
+            cursorCtx.scaleBy(x: scale, y: scale)
+        }
+        var pointer = Path()
+        pointer.move(to: .zero)
+        pointer.addLine(to: CGPoint(x: 0, y: 13))
+        pointer.addLine(to: CGPoint(x: 4, y: 9.4))
+        pointer.addLine(to: CGPoint(x: 7, y: 16.2))
+        pointer.addLine(to: CGPoint(x: 9.8, y: 14.9))
+        pointer.addLine(to: CGPoint(x: 6.8, y: 8.3))
+        pointer.addLine(to: CGPoint(x: 12.2, y: 8.3))
+        pointer.closeSubpath()
+        cursorCtx.fill(pointer, with: .color(primaryColor))
+        cursorCtx.stroke(pointer, with: .color(surfaceColor), style: StrokeStyle(lineWidth: 0.8, lineJoin: .round))
+    }
+
+    // MARK: - 1.5. Remote Control (远程控制)
+
+    private func drawRemoteControl(in ctx: inout GraphicsContext, p: Double) {
+        let launch = smooth(segment(p, 0.08, 0.34))
+        let landed = p >= 0.34
+        let windowFade = fade(p)
+        let pointerMove = smooth(segment(p, 0.36, 0.56))
+        let clickPulse = pulse(p, 0.56, 0.70)
+        let clickRing = segment(p, 0.57, 0.74)
+        let acted = easeOut(segment(p, 0.60, 0.70)) * windowFade
+        let returnPulse = segment(p, 0.58, 0.72)
+        let streamWaves = [0, 1].map { (p * 1.8 + Double($0) * 0.5).truncatingRemainder(dividingBy: 1) }
+
+        let leftActive = p < 0.36 || acted > 0.1
+        let rightActive = p >= 0.24
+
+        // Left screen: remote computer running the app/desktop
+        drawScreen(in: &ctx, x: 0, active: leftActive, tint: remoteTint) { s in
+            drawRemoteWindowMockup(
+                in: &s,
+                rect: CGRect(x: 16, y: 18, width: 100, height: 56),
+                borderColor: acted > 0.1 ? remoteTint.opacity(0.65) : lineColor,
+                barTint: remoteTint,
+                acted: acted,
+                showLiveDot: false
+            )
+        }
+
+        // Right screen: local Mac displaying the streamed remote window above local desktop
+        drawScreen(in: &ctx, x: Self.rightX, active: rightActive, tint: DFPalette.accent) { s in
+            // Subtle local desktop background lines to show floating window depth
+            for (index, width) in [84.0, 62.0, 48.0].enumerated() {
+                fillPill(&s, x: 16, y: 20 + CGFloat(index) * 12, w: width, h: 4, r: 2, color: controlColor.opacity(0.65))
+            }
+            if landed {
+                var winCtx = s
+                winCtx.opacity = windowFade
+                drawRemoteWindowMockup(
+                    in: &winCtx,
+                    rect: CGRect(x: 18, y: 17, width: 96, height: 56),
+                    borderColor: DFPalette.accent.opacity(0.85),
+                    barTint: DFPalette.accent,
+                    acted: acted,
+                    showLiveDot: true
+                )
+            }
+        }
+
+        // Streaming dashed guide + flowing stream dots (left -> right)
+        var dash = Path()
+        dash.move(to: CGPoint(x: 136, y: 42))
+        dash.addLine(to: CGPoint(x: 168, y: 42))
+        ctx.stroke(
+            dash,
+            with: .color(DFPalette.accent.opacity(0.42)),
+            style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [2, 4])
+        )
+        for wave in streamWaves {
+            let cx = mix(137, 167, wave)
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: cx - 2, y: 40, width: 4, height: 4)),
+                with: .color(remoteTint.opacity(0.75 * sin(.pi * wave) * windowFade))
+            )
+        }
+        // Reverse input pulse (right -> left) on click
+        if returnPulse > 0, returnPulse < 1 {
+            let rx = mix(167, 137, smooth(returnPulse))
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: rx - 2.4, y: 39.6, width: 4.8, height: 4.8)),
+                with: .color(DFPalette.accent.opacity(sin(.pi * returnPulse)))
+            )
+        }
+
+        // Flying remote window from left screen to right screen
+        if !landed {
+            let flyOpacity = windowFade * segment(p, 0.06, 0.14)
+            if flyOpacity > 0.01 {
+                let cx = mix(66, Double(Self.rightX) + 66, launch)
+                let cy = 45 - 11 * sin(.pi * launch)
+                let scale = mix(0.46, 0.96, launch)
+                var flyCtx = ctx
+                flyCtx.opacity = flyOpacity
+                flyCtx.translateBy(x: cx, y: cy)
+                flyCtx.scaleBy(x: scale, y: scale)
+                drawRemoteWindowMockup(
+                    in: &flyCtx,
+                    rect: CGRect(x: -48, y: -28, width: 96, height: 56),
+                    borderColor: DFPalette.accent.opacity(0.85),
+                    barTint: DFPalette.accent,
+                    acted: 0,
+                    showLiveDot: true
+                )
+            }
+        }
+
+        // Click ripple & local cursor operating inside the streamed remote window
+        let buttonCenter = CGPoint(x: Self.rightX + 76, y: 58.5)
+        if clickRing > 0, clickRing < 1 {
+            let r = mix(2.5, 10.5, easeOut(clickRing))
+            ctx.stroke(
+                Path(ellipseIn: CGRect(x: buttonCenter.x - r, y: buttonCenter.y - r, width: r * 2, height: r * 2)),
+                with: .color(DFPalette.accent.opacity(0.75 * (1 - clickRing) * windowFade)),
+                lineWidth: 1.2
+            )
+        }
+        if landed {
+            let cursorOpacity = windowFade * segment(p, 0.34, 0.40)
+            let cursorPoint = CGPoint(
+                x: mix(Double(Self.rightX) + 106, Double(buttonCenter.x) + 1, pointerMove),
+                y: mix(71, Double(buttonCenter.y) + 1, pointerMove)
+            )
+            drawPointer(in: &ctx, at: cursorPoint, opacity: cursorOpacity, scale: 1 - 0.12 * clickPulse)
+        }
+
+        drawCaptions(in: &ctx, left: "另一台电脑", leftActive: leftActive, right: "此 Mac", rightActive: rightActive)
+    }
+
+    private func drawRemoteWindowMockup(
+        in ctx: inout GraphicsContext,
+        rect: CGRect,
+        borderColor: Color,
+        barTint: Color,
+        acted: Double,
+        showLiveDot: Bool
+    ) {
+        let shape = Path(roundedRect: rect, cornerRadius: 4)
+        ctx.fill(shape, with: .color(surfaceColor))
+        ctx.stroke(shape, with: .color(borderColor), lineWidth: 1)
+
+        var inner = ctx
+        inner.clip(to: shape)
+        inner.translateBy(x: rect.minX, y: rect.minY)
+        let w = rect.width
+        let h = rect.height
+
+        // Mini title bar
+        inner.fill(Path(CGRect(x: 0, y: 0, width: w, height: 11)), with: .color(barTint.opacity(0.14)))
+        for (idx, dx) in [6.5, 11.5, 16.5].enumerated() {
+            let dotAlpha = idx == 0 ? 0.72 : 0.35
+            inner.fill(
+                Path(ellipseIn: CGRect(x: dx - 1.3, y: 5.5 - 1.3, width: 2.6, height: 2.6)),
+                with: .color(barTint.opacity(dotAlpha))
+            )
+        }
+        fillPill(&inner, x: 23, y: 4.2, w: 22, h: 2.6, r: 1.3, color: barTint.opacity(0.35))
+        if showLiveDot {
+            inner.fill(
+                Path(ellipseIn: CGRect(x: w - 9.5, y: 3.3, width: 4.4, height: 4.4)),
+                with: .color(DFPalette.success)
+            )
+        }
+
+        // Mini sidebar
+        for (idx, width) in [15.0, 12.0, 14.0].enumerated() {
+            fillPill(&inner, x: 6, y: 16 + CGFloat(idx) * 8, w: width, h: 3.2, r: 1.6, color: controlColor)
+        }
+        var split = Path()
+        split.move(to: CGPoint(x: 26, y: 11))
+        split.addLine(to: CGPoint(x: 26, y: h))
+        inner.stroke(split, with: .color(lineColor.opacity(0.75)), lineWidth: 0.75)
+
+        // Content rows
+        fillPill(&inner, x: 32, y: 16, w: w - 44, h: 3.8, r: 1.9, color: controlColor)
+        fillPill(&inner, x: 32, y: 23.5, w: w - 56, h: 3.8, r: 1.9, color: controlColor)
+
+        // Interactive action tile synchronized across both screens
+        let tileRect = CGRect(x: 32, y: 33, width: w - 39, height: 15.5)
+        let tilePath = Path(roundedRect: tileRect, cornerRadius: 3)
+        let activeColor = acted > 0.05 ? DFPalette.accent : barTint
+        inner.fill(tilePath, with: .color(activeColor.opacity(0.08 + 0.14 * acted)))
+        inner.stroke(tilePath, with: .color(activeColor.opacity(0.32 + 0.56 * acted)), lineWidth: 0.9)
+        fillPill(&inner, x: 37, y: 38.8, w: 22, h: 3.6, r: 1.8, color: activeColor.opacity(0.45 + 0.45 * acted))
+
+        if acted > 0.05 {
+            var badge = inner
+            badge.opacity = acted
+            let cx = tileRect.maxX - 8
+            let cy = tileRect.midY
+            badge.fill(Path(ellipseIn: CGRect(x: cx - 4.2, y: cy - 4.2, width: 8.4, height: 8.4)), with: .color(DFPalette.success))
+            var check = Path()
+            check.move(to: CGPoint(x: cx - 2.1, y: cy))
+            check.addLine(to: CGPoint(x: cx - 0.5, y: cy + 1.6))
+            check.addLine(to: CGPoint(x: cx + 2.2, y: cy - 1.6))
+            badge.stroke(check, with: .color(.white), style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round))
+        }
     }
 
     // MARK: - 2. Clipboard (剪贴板)

@@ -11,6 +11,7 @@ public struct PeerScreenLayout: Codable, Equatable, Sendable {
 public enum NativeFeature: String, CaseIterable, Codable, Identifiable, Hashable, Sendable {
     case clipboard
     case input
+    case remoteControl
     case files
     case microphone
     case mouse

@@ -1,14 +1,30 @@
+import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
+import Network
 import Testing
 @testable import DeskFuseApp
 
+@MainActor
 struct RemoteViewAppTests {
+    private func wait(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(condition())
+    }
+
     @Test func sidebarPagesIncludeUnifiedRemoteControlAndMigrateLegacyKeys() {
         #expect(NativePage.primary == [.clipboard, .input, .remoteControl, .files])
         #expect(NativePage.extended == [.mouse, .microphone, .workflows, .ai])
         #expect(NativePage.remoteControl.title == "远程控制")
         #expect(NativePage.remoteControl.needsDevices)
+        #expect(NativePage.remoteControl.feature == .remoteControl)
+        #expect(NativeFeature.remoteControl.title == "远程控制")
+        #expect(NativeFeature.remoteControl.icon == .monitor)
+        #expect(!NativeFeature.remoteControl.summary.isEmpty)
+        #expect(!NativeFeature.remoteControl.bullets.isEmpty)
         #expect(NativePage.fromStoredRawValue("remoteDesktop") == .remoteControl)
         #expect(NativePage.fromStoredRawValue("remoteApplications") == .remoteControl)
         #expect(NativePage.fromStoredRawValue("remoteControl") == .remoteControl)
@@ -16,6 +32,103 @@ struct RemoteViewAppTests {
         #expect(!NativePage.mouse.isBeta)
         #expect(!NativeFeature.mouse.isBeta)
         #expect(NativeFeature.mouse.title == "鼠标")
+    }
+
+    @Test func remoteControlFeatureTogglePersistsInPreferences() throws {
+        var prefs = NativePreferences()
+        #expect(prefs.isFeatureEnabled(.remoteControl))
+
+        prefs.setFeature(.remoteControl, enabled: false)
+        #expect(!prefs.isFeatureEnabled(.remoteControl))
+        #expect(prefs.disabledFeatures.contains(.remoteControl))
+
+        let decoded = try JSONDecoder().decode(NativePreferences.self, from: JSONEncoder().encode(prefs))
+        #expect(!decoded.isFeatureEnabled(.remoteControl))
+
+        prefs.setFeature(.remoteControl, enabled: true)
+        #expect(prefs.isFeatureEnabled(.remoteControl))
+    }
+
+    @Test(arguments: [NativeTransport.quic, .tcp])
+    func disabledRemoteControlRejectsHostAndViewerRequestsWithoutDroppingMain(transport: NativeTransport) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let first = try NativeIdentity.ephemeral()
+        let second = try NativeIdentity.ephemeral()
+        let firstDir = directory.appendingPathComponent("first")
+        let secondDir = directory.appendingPathComponent("second")
+        for (folder, identity) in [(firstDir, second), (secondDir, first)] {
+            var trust = try PeerTrustStore(directory: folder)
+            try trust.trust(TrustedPeer(deviceID: identity.deviceID, pairingContextID: Data(repeating: 9, count: 32), trustedAt: Date()))
+        }
+
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .remoteView])
+        let client = try await NativeMainNode.open(identity: first, peer: second.deviceID, directory: firstDir, options: options, transport: transport)
+        let server = try await NativeMainNode.open(identity: second, peer: first.deviceID, directory: secondDir, options: options, transport: transport)
+        defer { client.close(); server.close() }
+
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        try await wait { client.isActive && server.isActive }
+
+        let clientRemote = RemoteComputerSession(peerID: second.deviceID, peerName: "Mac B", main: client, featureEnabled: true)
+        let serverRemote = RemoteComputerSession(peerID: first.deviceID, peerName: "Mac A", main: server, featureEnabled: false)
+        defer {
+            clientRemote.disconnect(parkVirtualDisplaysForReconnect: false)
+            serverRemote.disconnect(parkVirtualDisplaysForReconnect: false)
+        }
+        try client.prepareView()
+        try server.prepareView()
+        try await wait { client.isViewOpen && server.isViewOpen }
+
+        // Host disabled: listDisplays & listApplications return a clear disabled failure without dropping main.
+        clientRemote.refreshDisplays()
+        clientRemote.refreshApplications()
+        try await wait { clientRemote.displaysNotice == "对方已关闭远程控制功能。" && clientRemote.applicationsNotice == "对方已关闭远程控制功能。" }
+        #expect(client.isActive && server.isActive)
+
+        // Host disabled: startDesktop fails cleanly with the disabled reason.
+        var hostRejectedMessage: String?
+        clientRemote.startDesktopSession(
+            sessionID: UUID(),
+            displayID: 1,
+            quality: .balanced,
+            callbacks: RemoteViewerCallbacks(
+                onSurface: { _ in },
+                onVideoFrame: { _ in },
+                onCursor: { _ in },
+                onCrossAppActivated: { _ in },
+                onFailure: { message, _ in hostRejectedMessage = message },
+                onStopped: {}
+            )
+        )
+        try await wait { hostRejectedMessage == "对方已关闭远程控制功能。" }
+        #expect(client.isActive && server.isActive)
+
+        // Local viewer disabled: blocks local launch immediately and notifies any active viewer callbacks.
+        clientRemote.setFeatureEnabled(false)
+        var localRejectedMessage: String?
+        clientRemote.startDesktopSession(
+            sessionID: UUID(),
+            displayID: 1,
+            quality: .balanced,
+            callbacks: RemoteViewerCallbacks(
+                onSurface: { _ in },
+                onVideoFrame: { _ in },
+                onCursor: { _ in },
+                onCrossAppActivated: { _ in },
+                onFailure: { message, _ in localRejectedMessage = message },
+                onStopped: {}
+            )
+        )
+        #expect(localRejectedMessage == "远程控制功能已关闭，请在设置中开启。")
+
+        // Re-enabling keeps main healthy and restores feature state.
+        serverRemote.setFeatureEnabled(true)
+        clientRemote.setFeatureEnabled(true)
+        #expect(serverRemote.featureEnabled && clientRemote.featureEnabled)
+        #expect(client.isActive && server.isActive)
     }
 
     @Test func remoteAppKeyNormalizesBundleIdentifierAndQualityPresetsAreOrdered() {

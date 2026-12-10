@@ -423,6 +423,13 @@ final class AppRuntime: ObservableObject {
             devices?.endInputControl()
             devices?.stopInput()
         }
+        if previous.isFeatureEnabled(.remoteControl) != current.isFeatureEnabled(.remoteControl) {
+            if !current.isFeatureEnabled(.remoteControl) {
+                RemoteWindowManager.shared.closeAll()
+                RemoteHostParkedStreams.shared.destroyAll()
+            }
+            devices?.remoteControlFeatureChanged()
+        }
         devices?.sharedShelf.reconcile()
         if previous.isFeatureEnabled(.microphone) != current.isFeatureEnabled(.microphone) {
             // Policy turns consent off (stopping both directions) or back on.

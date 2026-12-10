@@ -594,7 +594,13 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.coordinator?.remoteTopologyChanged(self)
                     self.attachRouteProbing(to: opened)
                     if opened.supportsRemoteView {
-                        self.remoteComputer = RemoteComputerSession(peerID: self.peer.deviceID, peerName: self.peer.name, main: opened)
+                        let remoteEnabled = self.runtime?.preferences.isFeatureEnabled(.remoteControl) ?? true
+                        self.remoteComputer = RemoteComputerSession(
+                            peerID: self.peer.deviceID,
+                            peerName: self.peer.name,
+                            main: opened,
+                            featureEnabled: remoteEnabled
+                        )
                         do { try opened.prepareView() } catch { self.remoteComputer?.disconnect(); self.remoteComputer = nil }
                     }
                     self.confirmAutoUpgradeLanding()
@@ -2102,6 +2108,14 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     /// No manual start on either side: a trusted peer's request is accepted
     /// whenever the feature is on, and the
     /// receiver requests only while an app reads the virtual microphone.
+    func applyRemoteControlPolicy() {
+        let enabled = runtime?.preferences.isFeatureEnabled(.remoteControl) ?? true
+        if !enabled {
+            RemoteWindowManager.shared.closeWindows(for: id)
+        }
+        remoteComputer?.setFeatureEnabled(enabled)
+    }
+
     func applyAudioPolicy(to target: NativeAudioConnection? = nil) {
         guard let connection = target ?? audio else { return }
         // Mic permission is checked live per request (rejected as endpointNotPermitted).
