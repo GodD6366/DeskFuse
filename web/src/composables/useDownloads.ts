@@ -29,7 +29,7 @@ export function useDownloads() {
   const intel = computed(() =>
     macAppDownload(release.value?.assets, tag.value, INTEL_DISK_IMAGE, 'x86_64'),
   )
-  const windows = computed(() => windowsDownload(release.value?.assets))
+  const windows = computed(() => windowsDownload(release.value?.assets, tag.value))
   const arm64Size = computed(() => formatSize(arm64.value.size))
   const intelSize = computed(() => formatSize(intel.value.size))
   const windowsSize = computed(() => formatSize(windows.value.size))

@@ -60,8 +60,14 @@ identity.key
 /docs/archive/
 /docs/history/
 
-# Website dependencies and Pages build output (web/ → /site).
+# Website dependencies and Cloudflare / Vite build outputs.
 /web/node_modules/
+/web/.cloudflare/
+/web/.generated-public/
+/web/.wrangler/
+/web/.dev.vars
+/web/.dev.vars.*
+/web/dist/
 /site/
 .alma-snapshots
 

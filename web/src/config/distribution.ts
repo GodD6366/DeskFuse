@@ -15,6 +15,12 @@ export function fallbackAssetUrl(name: string): string {
   return `https://github.com/${config.fallback_release_repository}/releases/download/${FALLBACK_RELEASE_TAG}/${name}`
 }
 
+/** 官网下载统一走同源 Worker + R2 边缘下载网关（未命中 R2 时 Worker 自动 302 回退到 GitHub Releases）。 */
+export function edgeDownloadUrl(tag: string, name: string): string {
+  const base = typeof document !== 'undefined' ? document.baseURI : 'https://deskfuse.godd.cc/'
+  return new URL(`dl/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`, base).toString()
+}
+
 export interface DownloadAsset {
   name: string
   url: string
@@ -45,10 +51,14 @@ export function legacyAppPackageName(arch: 'arm64' | 'x86_64'): string {
 /** Windows 安装包固定文件名，未签名，首次运行需在 SmartScreen 里选「仍要运行」。 */
 export function windowsDownload(
   assets: readonly DownloadAsset[] | null | undefined,
+  tag: string = FALLBACK_RELEASE_TAG,
 ): DownloadAsset {
   const installer = assets?.find((asset) => asset.name === WINDOWS_INSTALLER && asset.url)
-  if (installer) return installer
-  return { name: WINDOWS_INSTALLER, url: fallbackAssetUrl(WINDOWS_INSTALLER) }
+  return {
+    name: WINDOWS_INSTALLER,
+    url: edgeDownloadUrl(tag, WINDOWS_INSTALLER),
+    size: installer?.size,
+  }
 }
 
 /**
@@ -64,16 +74,16 @@ export function macAppDownload(
   const appZip = appPackageName(tag, arch)
   const legacyZip = legacyAppPackageName(arch)
   const zip = assets?.find((asset) => asset.name === appZip && asset.url)
-  if (zip) return { url: zip.url, kind: 'zip', size: zip.size }
+  if (zip) return { url: edgeDownloadUrl(tag, appZip), kind: 'zip', size: zip.size }
   const legacy = assets?.find((asset) => asset.name === legacyZip && asset.url)
-  if (legacy) return { url: legacy.url, kind: 'zip', size: legacy.size }
+  if (legacy) return { url: edgeDownloadUrl(tag, legacyZip), kind: 'zip', size: legacy.size }
   const image = assets?.find((asset) => asset.name === diskImage && asset.url)
-  if (image) return { url: image.url, kind: 'dmg', size: image.size }
+  if (image) return { url: edgeDownloadUrl(tag, diskImage), kind: 'dmg', size: image.size }
   // The static fallback must not send new installs back to the DMG. The
   // release list is empty on first paint and when GitHub/feed requests fail;
   // current releases always publish the app zip alongside the disk image.
   if (FALLBACK_APP_PACKAGE) {
-    return { url: fallbackAssetUrl(appZip), kind: 'zip' }
+    return { url: edgeDownloadUrl(FALLBACK_RELEASE_TAG, appPackageName(FALLBACK_RELEASE_TAG, arch)), kind: 'zip' }
   }
-  return { url: fallbackAssetUrl(legacyZip), kind: 'zip' }
+  return { url: edgeDownloadUrl(FALLBACK_RELEASE_TAG, legacyZip), kind: 'zip' }
 }

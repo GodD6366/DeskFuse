@@ -426,11 +426,7 @@
 
   .section {
     position: relative;
-    padding-block: clamp(56px, 7.5svh, 96px);
-  }
-
-  .hero + .section {
-    padding-block-start: clamp(24px, 3.5svh, 48px);
+    padding-block: clamp(64px, 8svh, 104px);
   }
 
   .section-head {

@@ -84,7 +84,7 @@ onMounted(() => {
 <template>
   <section id="lab" class="section lab">
     <div class="page">
-      <header class="section-head">
+      <header class="section-head reveal">
         <p class="tag">直接试试</p>
         <h2>别光看介绍，<br />动手点点看。</h2>
         <p>下面都是可以点的模拟演示，手感跟装到电脑上差不多。</p>

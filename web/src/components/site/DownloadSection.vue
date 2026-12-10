@@ -12,6 +12,26 @@ const releasesUrl = `${REPOSITORY_URL}/releases`
 const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
 const BREW = HOMEBREW_SCRIPT.replace(/ --cask (\S+)/g, ' --cask \\\n  $1')
 
+function copyBrewCommand() {
+  void copy(BREW)
+  try {
+    const endpoint = new URL('api/event', document.baseURI).toString()
+    const body = JSON.stringify({ event: 'brew_copy', tag: tag.value })
+    if (typeof navigator.sendBeacon === 'function') {
+      navigator.sendBeacon(endpoint, new Blob([body], { type: 'application/json' }))
+    } else {
+      void fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true,
+      })
+    }
+  } catch {
+    // 后台遥测失败不影响用户复制命令
+  }
+}
+
 const steps = [
   { title: '下载并打开', body: '按自己的电脑选好安装包，装完打开就行。' },
   { title: '按需给权限', body: '用到哪项功能再给哪项权限，用不上的先跳过就行。' },
@@ -60,7 +80,7 @@ const steps = [
             <pre><code><template v-for="(line, i) in BREW.split('\n')" :key="i"><span v-if="!line.startsWith(' ')" class="dl__prompt" aria-hidden="true">$ </span>{{ line }}
 </template></code></pre>
           </div>
-          <button type="button" class="btn btn--glass btn--small dl__copy" @click="copy(BREW)">
+          <button type="button" class="btn btn--glass btn--small dl__copy" @click="copyBrewCommand">
             <GlyphIcon :name="copied ? 'check' : 'copy'" :size="15" />{{ copied ? '已复制' : '复制 Homebrew 命令' }}
           </button>
         </div>
