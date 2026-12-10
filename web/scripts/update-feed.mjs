@@ -11,36 +11,38 @@
  *   https://deskfuse.godd.cc/api/releases/<tag>/release.json
  *   https://deskfuse.godd.cc/api/releases/<tag>/build-info.json
  *
- * The list keeps the GitHub Releases API shape so a client can swap the URL
- * without touching its parser, and the metadata files stay byte for byte
- * identical so the client's SHA-256 checks and code-signing checks still hold.
+ * The list keeps the GitHub Releases API shape (including `download_count`) so a
+ * client can swap the URL without touching its parser, and the metadata files
+ * stay byte for byte identical so the client's SHA-256 checks and code-signing
+ * checks still hold.
  *
- * Vite copies the committed baselines from web/public first; this script
- * overwrites a file only after a successful fetch, so a rate limit or a GitHub
- * outage can never take an endpoint offline, empty, or corrupt.
+ * During builds, `stagePublicWithFeed` copies the committed baselines from
+ * `web/public` into an untracked staging publicDir (`.generated-public`) first,
+ * and overwrites a file only after a successful fetch, so a rate limit or a
+ * GitHub outage can never take an endpoint offline, empty, or corrupt, nor
+ * dirty tracked files in the working tree.
  */
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
-const feedOutput = resolve(scriptDirectory, '../../site/api/releases.json')
-const mirrorOutput = resolve(scriptDirectory, '../../site/api/releases')
-// 仓库来自 scripts/distribution-config.py 生成的站点配置，与客户端编译进去的地址同源。
+const webRoot = resolve(scriptDirectory, '..')
+const defaultPublicSource = resolve(webRoot, 'public')
+const defaultStagedPublic = resolve(webRoot, '.generated-public')
+
 const distribution = JSON.parse(
-  await readFile(resolve(scriptDirectory, '../src/config/distribution.json'), 'utf8'),
+  await readFile(resolve(webRoot, 'src/config/distribution.json'), 'utf8'),
 )
 const repository = distribution.release_repository
-// 过渡期：旧客户端仍从旧发行仓库升级，站点清单合并两边，同一 tag 以新仓库为准。
 const legacyRepository = distribution.legacy_release_repository || null
 const releaseLimit = Number.parseInt(process.env.DESKFUSE_FEED_LIMIT ?? '30', 10)
-// Overridable so the feed can be pointed at a mirror, and so the script can be
-// exercised against a stub without touching the public API.
 const apiBase = (process.env.DESKFUSE_FEED_API ?? 'https://api.github.com').replace(/\/+$/, '')
 const sumsName = 'SHA256SUMS'
-/** 更新检查会在 GitHub 资产 CDN 抖动时改读站点镜像，这三个文件都要有 */
 const metadataNames = [sumsName, 'release.json', 'build-info.json']
 const metadataLimit = 256 * 1024
+const fetchTimeoutMs = Number.parseInt(process.env.DESKFUSE_FEED_TIMEOUT_MS ?? '12000', 10)
+const mirrorConcurrency = 6
 const tagPattern = /^v[0-9A-Za-z][0-9A-Za-z.\-]*$/
 
 function headers(extra = {}) {
@@ -57,7 +59,10 @@ function headers(extra = {}) {
 }
 
 async function fetchText(url) {
-  const response = await fetch(url, { headers: headers() })
+  const response = await fetch(url, {
+    headers: headers(),
+    signal: AbortSignal.timeout(fetchTimeoutMs),
+  })
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText} for ${url}`)
   }
@@ -68,6 +73,7 @@ async function fetchBytes(url) {
   const response = await fetch(url, {
     headers: headers({ Accept: 'application/octet-stream' }),
     redirect: 'follow',
+    signal: AbortSignal.timeout(fetchTimeoutMs),
   })
   if (!response.ok) {
     throw new Error(`${response.status} ${response.statusText} for ${url}`)
@@ -88,7 +94,6 @@ async function isReadable(path) {
   }
 }
 
-/** `sha256  file` lines, as written by scripts/release.py. */
 function parseSums(text) {
   const sums = new Map()
   for (const line of text.split('\n')) {
@@ -114,11 +119,10 @@ function normalize(release, sums) {
       const normalized = {
         name: asset.name,
         size: asset.size ?? 0,
+        download_count: typeof asset.download_count === 'number' ? asset.download_count : 0,
         state: asset.state ?? '',
         browser_download_url: asset.browser_download_url ?? '',
       }
-      // GitHub's own payload carries no checksum; the newest release gets one
-      // so a client can verify a DMG without a second request.
       if (sums?.has(asset.name)) {
         normalized.sha256 = sums.get(asset.name)
       }
@@ -127,7 +131,6 @@ function normalize(release, sums) {
   }
 }
 
-/** The newest release that is public and actually installable. */
 function newestInstallable(releases) {
   return releases.find(
     (release) =>
@@ -150,7 +153,6 @@ function semver(tag) {
   return match ? match.slice(1).map(Number) : null
 }
 
-/** 新版本在前；无法解析版本号的 tag 排在最后，保持原有相对顺序。 */
 function byVersionDescending(left, right) {
   const a = semver(left.tag_name)
   const b = semver(right.tag_name)
@@ -175,7 +177,6 @@ async function mergedReleases() {
 
 async function buildFeed() {
   const releases = await mergedReleases()
-  // An authenticated call also returns drafts; they must never reach the feed.
   const published = releases.filter((release) => !release?.draft)
   if (published.length === 0) {
     throw new Error('release list is empty')
@@ -199,13 +200,8 @@ async function buildFeed() {
   }
 }
 
-/**
- * Mirror the metadata an update check reads, byte for byte. A single failure
- * only warns: the committed snapshot under web/public is copied into site/ by
- * vite and keeps serving, so the endpoint never 404s or goes stale silently.
- */
-async function mirrorMetadata(releases) {
-  let written = 0
+async function mirrorMetadata(releases, mirrorOutput) {
+  const tasks = []
   for (const release of releases) {
     const tag = release.tag_name ?? ''
     if (!tagPattern.test(tag)) {
@@ -216,12 +212,24 @@ async function mirrorMetadata(releases) {
       const asset = (release.assets ?? []).find(
         (entry) => entry.name === name && entry.state === 'uploaded' && entry.size > 0,
       )
-      if (!asset?.browser_download_url) {
-        continue
-      }
+      if (!asset?.browser_download_url) continue
+      tasks.push({ tag, name, url: asset.browser_download_url })
+    }
+  }
+
+  let written = 0
+  let cursor = 0
+  async function worker() {
+    while (cursor < tasks.length) {
+      const { tag, name, url } = tasks[cursor++]
       const target = join(mirrorOutput, tag, name)
       try {
-        const bytes = await fetchBytes(asset.browser_download_url)
+        let bytes
+        try {
+          bytes = await fetchBytes(url)
+        } catch {
+          bytes = await fetchBytes(url)
+        }
         await mkdir(dirname(target), { recursive: true })
         await writeFile(target, bytes)
         written += 1
@@ -233,10 +241,16 @@ async function mirrorMetadata(releases) {
       }
     }
   }
+
+  await Promise.all(
+    Array.from({ length: Math.min(mirrorConcurrency, tasks.length) }, () => worker()),
+  )
   return written
 }
 
-async function main() {
+export async function refreshFeedInRoot(publicRoot = defaultStagedPublic) {
+  const feedOutput = resolve(publicRoot, 'api/releases.json')
+  const mirrorOutput = resolve(publicRoot, 'api/releases')
   let feed
   try {
     feed = await buildFeed()
@@ -253,11 +267,36 @@ async function main() {
     )
     return
   }
+  await mkdir(dirname(feedOutput), { recursive: true })
   await writeFile(feedOutput, `${JSON.stringify(feed.feed, null, 2)}\n`)
-  const mirrored = await mirrorMetadata(feed.feed)
+  const mirrored = await mirrorMetadata(feed.feed, mirrorOutput)
   console.log(
     `release feed: ${feed.feed.length} releases, newest ${feed.newest}, ${mirrored} mirrored metadata files -> ${feedOutput}`,
   )
 }
 
-await main()
+export async function stagePublicWithFeed({
+  publicSourceDir = defaultPublicSource,
+  stagedPublicDir = defaultStagedPublic,
+  skipRemote = process.env.DESKFUSE_SKIP_FEED_FETCH === '1',
+} = {}) {
+  await rm(stagedPublicDir, { recursive: true, force: true })
+  await cp(publicSourceDir, stagedPublicDir, { recursive: true })
+  if (!skipRemote) {
+    await refreshFeedInRoot(stagedPublicDir)
+  }
+  return stagedPublicDir
+}
+
+const isMain =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+
+if (isMain) {
+  const outIndex = process.argv.indexOf('--out-dir')
+  const targetDir =
+    outIndex >= 0 && process.argv[outIndex + 1]
+      ? resolve(process.cwd(), process.argv[outIndex + 1])
+      : defaultStagedPublic
+  await stagePublicWithFeed({ stagedPublicDir: targetDir, skipRemote: false })
+}

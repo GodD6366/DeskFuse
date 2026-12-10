@@ -1,6 +1,8 @@
 name: Deploy Pages
 
-# 站点 deskfuse.godd.cc：产品页 + 更新检查的独立域名镜像（api/releases.json 与各版本元数据）。
+# 站点 deskfuse.godd.cc：
+# 1. 首选部署至 Cloudflare Workers Static Assets + R2 安装包边缘镜像（0 回源延迟 + 服务端下载计数）；
+# 2. 同时保留 GitHub Pages 产物更新作为底层备份，即使尚未配置 Cloudflare 凭据也不会中断站点发布。
 on:
   push:
     branches: [main]
@@ -8,7 +10,7 @@ on:
       - "web/**"
       - "Casks/**"
       - ".github/workflows/pages.yml"
-  # 每天重跑一次，让 api/releases.json 在没有任何提交时也能跟上新版本
+  # 每天重跑一次，让 api/releases.json 与 R2 最新安装包镜像跟上新版本
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:
@@ -24,9 +26,11 @@ jobs:
   deploy:
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: https://deskfuse.godd.cc/
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      CF_SEND_TELEMETRY: "false"
     permissions:
       contents: read
       actions: read
@@ -54,20 +58,71 @@ jobs:
         working-directory: web
         run: npm ci
 
-      - name: Typecheck
+      - name: Resolve Cloudflare Web Analytics token
+        id: rum
         working-directory: web
-        run: npm run typecheck
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EXPLICIT_BEACON_TOKEN: ${{ secrets.CLOUDFLARE_WEB_ANALYTICS_TOKEN || vars.CLOUDFLARE_WEB_ANALYTICS_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "$EXPLICIT_BEACON_TOKEN" ]; then
+            echo "token=$EXPLICIT_BEACON_TOKEN" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "token=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          token=$(node -e '
+            import("node:child_process").then(({ execFileSync }) => {
+              const run = (args) => JSON.parse(execFileSync("./node_modules/.bin/cf", args, { encoding: "utf8" }));
+              const unwrap = (p) => Array.isArray(p) ? p : (Array.isArray(p?.result) ? p.result : (p?.result ? [p.result] : []));
+              let sites = unwrap(run(["rum", "site-info", "list"]));
+              let hit = sites.find((s) => s?.host === "deskfuse.godd.cc" || s?.ruleset?.zone_name === "godd.cc");
+              if (!hit) {
+                const created = run(["rum", "site-info", "create", "--host", "deskfuse.godd.cc", "--no-auto-install"]);
+                hit = created?.result ?? created;
+              }
+              if (hit?.site_token) process.stdout.write(String(hit.site_token));
+            }).catch(() => {});
+          ' 2>/dev/null || true)
+          echo "token=$token" >> "$GITHUB_OUTPUT"
 
-      - name: Build
+      - name: Build Worker and Static Assets
         working-directory: web
         env:
           # 已认证的读取配额（5000/小时），避免共享 runner IP 撞上匿名限流
           GITHUB_TOKEN: ${{ github.token }}
-        run: npm run build
+          CF_WEB_ANALYTICS_TOKEN: ${{ steps.rum.outputs.token }}
+        run: npx cf build
+
+      - name: Typecheck and test Worker
+        working-directory: web
+        run: |
+          npm run typecheck
+          npm test
+          npx cf deploy --prebuilt --dry-run
+
+      - name: Sync latest release installers to Cloudflare R2 and deploy Worker
+        working-directory: web
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID 未配置，跳过 Cloudflare Worker 与 R2 部署，先回退发布到 GitHub Pages。"
+            exit 0
+          fi
+          node scripts/sync-r2-release.mjs
+          npx cf deploy --prebuilt --force
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: site
+          path: web/.cloudflare/output/v1/workers/default/assets
 
       # upload-pages-artifact 的最终化回执与 artifacts 列表接口存在可见性延迟：
       # deploy-pages 在回执后立即查询曾连续返回 0 个 artifact（run 47153753036/47154416547）。
