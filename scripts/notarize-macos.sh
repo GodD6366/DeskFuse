@@ -62,11 +62,38 @@ else
 fi
 
 echo "notarization: submitting $DMG_PATH"
-if ! xcrun notarytool submit "$DMG_PATH" "${submit_args[@]}" --wait --timeout 30m; then
-  echo "error: notarytool submit failed" >&2
-  xcrun notarytool history "${submit_args[@]}" --limit 3 >&2 || true
-  exit 1
-fi
+# Apple's notary endpoint occasionally drops the connection (HTTPClientError.connectTimeout)
+# after the submission is accepted. Retrying transient transport failures keeps a release from
+# dying on a network blip; a rejected binary is not retried.
+submit_log="$STAGING_DIR/submit.log"
+run_submit() {
+  if xcrun notarytool submit "$DMG_PATH" "${submit_args[@]}" --wait --timeout 30m >"$submit_log" 2>&1; then
+    cat "$submit_log"
+    return 0
+  fi
+  cat "$submit_log" >&2
+  if grep -qiE 'connectTimeout|HTTPClientError|timed? out|ServiceUnavailable|Could not connect|Connection reset| 50[0234] ' "$submit_log"; then
+    return 2
+  fi
+  return 1
+}
+
+attempt=1
+while :; do
+  submit_status=0
+  run_submit || submit_status=$?
+  if [[ $submit_status -eq 0 ]]; then
+    break
+  fi
+  if [[ $submit_status -ne 2 || $attempt -ge 3 ]]; then
+    echo "error: notarytool submit failed" >&2
+    xcrun notarytool history "${submit_args[@]}" 2>&1 | head -40 >&2 || true
+    exit 1
+  fi
+  echo "notarization: transient submit failure (attempt $attempt/3), retrying" >&2
+  sleep $((attempt * 30))
+  attempt=$((attempt + 1))
+done
 
 xcrun stapler staple "$DMG_PATH"
 xcrun stapler validate "$DMG_PATH"
