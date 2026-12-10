@@ -99,7 +99,8 @@ native/windows/scripts/test-windows-protocol.sh
 - Windows 端是普通用户会话进程，不是 Session 0 服务 + Agent；锁屏、UAC 安全桌面、
   管理员窗口（UIPI）和跨用户/RDP 隔离未实现。远程控制只适用于同一用户会话的普通桌面。
 - 剪贴板为主动快照，不使用 `WM_RENDERFORMAT` 延迟渲染；超过 1 MiB 的内容不会发送。
-- 远程桌面仅支持 Windows 查看和控制 Mac，不支持把 Windows 桌面画面传给 Mac、虚拟显示器或远程应用。
+- Windows 查看 Mac 仍使用 DeskFuse 的桌面串流。反方向在 Mac 的「远程控制」选择已连接的 Windows 设备，点「打开远程桌面」，使用本机 RDP 客户端登录。Windows 需支持并启用系统远程桌面，Mac 需能直连其 IPv4 地址与 RDP 端口。修改 Windows 系统设置后重新连接 DeskFuse。此入口不提供虚拟显示器或 RemoteApp。
+- 反馈问题时在 Windows「设置 → 诊断日志」导出压缩包；包含引擎日志，不包含剪贴板数据库或设备密钥。
 - 文件传输不包含文件夹、剪贴板文件或断点续传。
 - 控制器只把本地捕获发送到 Mac；不支持边角切换、拖放、HID++ 或鼠标配置同步。
 - 未签名、未公证。Windows SmartScreen 可能提示；当前不提供安装器或自动启动。

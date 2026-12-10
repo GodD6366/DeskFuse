@@ -40,6 +40,7 @@ public struct ControlSession: Sendable {
     public static let heartbeatMilliseconds: UInt64 = 1_000
     public static let pongMilliseconds: UInt64 = 3_000
     public private(set) var binding: ControlBinding?
+    public private(set) var windowsRdpPort: UInt16?
     public private(set) var negotiated: ControlCapabilities = []
     public private(set) var sendMaximum = ControlMessage.minimumReceiveMaximum
     var receiveMaximum: Int { options.receiveMaximum }
@@ -104,6 +105,7 @@ public struct ControlSession: Sendable {
                 }
                 guard remote.binding.generation > 0, remote.binding.generation < .max,
                       binding == nil || remote.binding == binding else { throw ControlProtocolError.bindingMismatch }
+                windowsRdpPort = remote.windowsRdpPort
                 binding = remote.binding
                 negotiated = options.capabilities.intersection(remote.capabilities)
                 sendMaximum = remote.receiveMaximum

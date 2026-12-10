@@ -82,6 +82,7 @@ class Platform {
   public:
     virtual ~Platform() = default;
     virtual std::vector<DisplayDescriptor> displays() = 0;
+    virtual std::optional<std::uint16_t> windowsRdpPort() { return std::nullopt; }
     virtual double displayScale() { return 1.0; }
     virtual Bytes localWallpaperJpeg() { return {}; }
     virtual bool startClipboardNotifications() { return false; }

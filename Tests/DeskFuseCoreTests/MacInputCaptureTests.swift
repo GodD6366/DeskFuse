@@ -24,6 +24,24 @@ struct MacInputCaptureTests {
         #expect(calls == (backgroundAllowed ? ["background", "hide"] : ["background"]))
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func cursorIsHiddenOnlyAfterSuccessfulParking(disassociated: Bool, parked: Bool) {
+        var calls: [String] = []
+        let acquire = {
+            try MacBackgroundCursor.parkAndHide(
+                disassociate: { calls.append("disconnect"); return disassociated },
+                park: { calls.append("park"); return parked }, hide: { calls.append("hide") }
+            )
+        }
+        if disassociated && parked {
+            #expect(throws: Never.self) { try acquire() }
+            #expect(calls == ["disconnect", "park", "hide"])
+        } else {
+            #expect(throws: MacCaptureError.cursorUnavailable) { try acquire() }
+            #expect(calls == (disassociated ? ["disconnect", "park"] : ["disconnect"]))
+        }
+    }
+
     @Test func leaseClockSharesTheUptimeEpochUsedByTapsAndTransports() {
         // Leases, the tap thread and transports must compare one epoch; a process-relative clock expired every capture.
         let uptime = DispatchTime.now().uptimeNanoseconds / 1_000_000

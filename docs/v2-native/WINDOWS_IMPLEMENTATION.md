@@ -15,7 +15,7 @@
 | 键鼠目标 | 显示器声明、租约/续约/释放、累计 Motion、可靠 Transition、按键释放、SendInput | Swift 控制器真实远端注入到 Windows target 状态机；Win32 注入仅交叉编译 |
 | 键鼠控制 | 低级键盘/鼠标 Hook、本地抑制、累计位移、租约请求、Windows→Mac 输入包、`Ctrl+Alt+Esc` 紧急退出 | 真实 Swift target 校验线格式；Win32 Hook 仅交叉编译 |
 
-| 远程控制 | Windows 查看并控制已配对 Mac 的物理显示器，不提供 Windows 桌面串流 | Windows 构建；双设备验收待补 |
+| 远程控制 | Windows 查看 Mac 使用原生串流；Mac 查看 Windows 使用系统 RDP 主机和本机 RDP 客户端 | Windows 构建；双设备验收待补 |
 | 局域网传输 | 单个普通文件双向收发，复用 TCP Data Stream，Windows 接收时显式选择保存位置 | 文件协议测试；双设备验收待补 |
 
 Windows 端采用 C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面界面（`native/windows/ui/`，无 WebView），
@@ -41,7 +41,7 @@ Windows 端采用 C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面界面
   锁屏、RDP/多用户、防病毒/防火墙与签名安装验收（仓库提供 `DeskFuseSelfTest.exe`
   和人工清单，但尚未取得实机结果）；
 - macOS 真实 App UI 的端到端（当前使用同核心的 headless Swift peer）；
-- QUIC、mDNS 发现、多个 peer、Windows desktop host、文件夹、音频、工作流、自动更新；
+- QUIC、mDNS 发现、多个 peer、自研 Windows 画面串流、文件夹、音频、工作流、自动更新；
 - Windows 服务 + 用户 Session Agent 的 ADR-006 进程模型；当前是普通用户会话进程；
 - Windows ARM64、自动启动、安装器和代码签名。
 

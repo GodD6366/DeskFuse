@@ -3257,12 +3257,22 @@ static void testControlBulkEncoding() {
 }
 
 
+static void testClickMatchesMotionOnScaledSecondaryMonitor() {
+    RemotePointerAxis motion{-1240};
+    for (int index = 0; index < 71; ++index) motion.position += 0.25;
+    RemotePointerAxis click{-1222.25};
+    const auto absolute = motion.absolute(-1280, 1.5, -1920, 0, -1920, 4480);
+    CHECK(absolute == click.absolute(-1280, 1.5, -1920, 0, -1920, 4480));
+    CHECK(absolute * 4480 / 65536 == 87);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--file-shelf-setting") {
         testEngineFileShelfSetting();
         if (!failures) std::puts("file shelf setting: passed");
         return failures == 0 ? 0 : 1;
     }
+    testClickMatchesMotionOnScaledSecondaryMonitor();
     testTrackpadGestureWireAndWindowsActions();
     testSha();
     testBase64();

@@ -570,7 +570,7 @@ class Win32Platform final : public Platform {
         std::filesystem::create_directories(std::filesystem::path(utf8ToWide(dataDirectory_)), ec);
         logPath_ = dataDirectory_ + "/deskfuse.log";
         logFilePath_ = std::filesystem::path(utf8ToWide(logPath_));
-        logRotatedPath_ = std::filesystem::path(utf8ToWide(logPath_ + ".1"));
+        pruneExpiredLogs();
         const auto existingSize = std::filesystem::file_size(logFilePath_, ec);
         if (!ec) logBytes_ = static_cast<std::uint64_t>(existingSize);
     }
@@ -1111,31 +1111,22 @@ class Win32Platform final : public Platform {
         inputs.reserve(batch.events.size() * 2);
         auto flush = [&]() {
             if (inputs.empty()) return;
-            SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+            if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) != inputs.size())
+                throw std::runtime_error("SendInput incomplete, Win32=" + std::to_string(GetLastError()));
             inputs.clear();
         };
         for (const auto& event : batch.events) {
             switch (event.kind) {
                 case InjectionEvent::Kind::anchor: {
-                    flush();
-                    // Incoming anchor coordinates are in the advertised logical pt space.
-                    const double physOffsetX = (event.x - logicalOriginX) * scale;
-                    const double physOffsetY = (event.y - logicalOriginY) * scale;
-                    moveAbsolute(bounds, physOffsetX, physOffsetY);
+                    pointerX_.position = event.x;
+                    pointerY_.position = event.y;
+                    inputs.push_back(absoluteInput(bounds, logicalOriginX, logicalOriginY, scale));
                     break;
                 }
                 case InjectionEvent::Kind::move: {
-                    // Incoming motion deltas are in logical pt; scale to physical pixels.
-                    const double scaledDx = event.x * scale;
-                    const double scaledDy = event.y * scale;
-                    INPUT input{};
-                    input.type = INPUT_MOUSE;
-                    input.mi.dx = static_cast<LONG>(std::lround(scaledDx + moveRemainderX_));
-                    input.mi.dy = static_cast<LONG>(std::lround(scaledDy + moveRemainderY_));
-                    moveRemainderX_ += scaledDx - input.mi.dx;
-                    moveRemainderY_ += scaledDy - input.mi.dy;
-                    input.mi.dwFlags = MOUSEEVENTF_MOVE;
-                    inputs.push_back(input);
+                    pointerX_.position += event.x;
+                    pointerY_.position += event.y;
+                    inputs.push_back(absoluteInput(bounds, logicalOriginX, logicalOriginY, scale));
                     break;
                 }
                 case InjectionEvent::Kind::scrollContinuous: {
@@ -1253,7 +1244,7 @@ class Win32Platform final : public Platform {
         if (!inputs.empty()) SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
         pressedKeys_.clear();
         pressedButtons_.clear();
-        moveRemainderX_ = moveRemainderY_ = 0;
+        pointerX_ = {}; pointerY_ = {};
         scrollRemainderX_ = scrollRemainderY_ = 0;
     }
 
@@ -1315,21 +1306,38 @@ class Win32Platform final : public Platform {
         if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_CREATE, nullptr, &value))) return {};
         std::filesystem::path directory(value); CoTaskMemFree(value); return directory;
     }
+    std::optional<std::uint16_t> windowsRdpPort() override {
+        auto read = [](const wchar_t* key, const wchar_t* field) -> std::optional<DWORD> {
+            DWORD value = 0, size = sizeof(value);
+            if (RegGetValueW(HKEY_LOCAL_MACHINE, key, field, RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS)
+                return std::nullopt;
+            return value;
+        };
+        auto denied = read(L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services", L"fDenyTSConnections");
+        if (!denied) denied = read(L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server", L"fDenyTSConnections");
+        auto port = read(L"SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp", L"PortNumber");
+        if (denied.value_or(1) || !port || !*port || *port > 65535) return 0;
+        return static_cast<std::uint16_t>(*port);
+    }
     std::string dataDirectory() override { return dataDirectory_; }
 
     void log(const std::string& line) override {
         OutputDebugStringW((L"[DeskFuse] " + utf8ToWide(line) + L"\n").c_str());
         if (logFilePath_.empty()) return;
         std::lock_guard lock(logMutex_);
-        if (logBytes_ > 2 * 1024 * 1024) {
+        if (logBytes_ + line.size() + 1 > 4 * 1024 * 1024) {
             if (logStream_.is_open()) {
                 logStream_.flush();
                 logStream_.close();
             }
             std::error_code ec;
-            std::filesystem::remove(logRotatedPath_, ec);
-            std::filesystem::rename(logFilePath_, logRotatedPath_, ec);
-            logBytes_ = 0;
+            pruneExpiredLogs();
+            std::filesystem::remove(logPath(11), ec);
+            for (int index = 10; index >= 0; --index) {
+                if (std::filesystem::exists(logPath(index), ec))
+                    std::filesystem::rename(logPath(index), logPath(index + 1), ec);
+            }
+            if (!std::filesystem::exists(logFilePath_, ec)) logBytes_ = 0;
         }
         if (!logStream_.is_open()) {
             logStream_.open(logFilePath_, std::ios::binary | std::ios::app);
@@ -1376,25 +1384,13 @@ class Win32Platform final : public Platform {
         return search.displays;
     }
 
-    void moveAbsolute(const RECT& bounds, double x, double y) {
-        const int virtualWidth = std::max(1, cachedVirtualWidth_);
-        const int virtualHeight = std::max(1, cachedVirtualHeight_);
-        const int virtualX = cachedVirtualLeft_;
-        const int virtualY = cachedVirtualTop_;
-        const double targetX = std::clamp(bounds.left + x, static_cast<double>(bounds.left),
-                                          static_cast<double>(bounds.right - 1));
-        const double targetY = std::clamp(bounds.top + y, static_cast<double>(bounds.top),
-                                          static_cast<double>(bounds.bottom - 1));
-        const LONG absoluteX = static_cast<LONG>(
-            std::lround((targetX - virtualX) * 65535.0 / (virtualWidth - 1)));
-        const LONG absoluteY = static_cast<LONG>(
-            std::lround((targetY - virtualY) * 65535.0 / (virtualHeight - 1)));
+    INPUT absoluteInput(const RECT& bounds, double originX, double originY, double scale) const {
         INPUT input{};
         input.type = INPUT_MOUSE;
-        input.mi.dx = absoluteX;
-        input.mi.dy = absoluteY;
+        input.mi.dx = pointerX_.absolute(originX, scale, bounds.left, bounds.right, cachedVirtualLeft_, cachedVirtualWidth_);
+        input.mi.dy = pointerY_.absolute(originY, scale, bounds.top, bounds.bottom, cachedVirtualTop_, cachedVirtualHeight_);
         input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        SendInput(1, &input, sizeof(INPUT));
+        return input;
     }
 
     static Win32Platform* captureOwner_;
@@ -1436,7 +1432,20 @@ class Win32Platform final : public Platform {
     std::string logPath_;
     std::mutex logMutex_;
     std::filesystem::path logFilePath_;
-    std::filesystem::path logRotatedPath_;
+    std::filesystem::path logPath(int index) const {
+        auto path = logFilePath_;
+        if (index) path += "." + std::to_string(index);
+        return path;
+    }
+    void pruneExpiredLogs() const {
+        const auto oldest = std::filesystem::file_time_type::clock::now() - std::chrono::days(7);
+        for (int index = 0; index <= 11; ++index) {
+            std::error_code error;
+            const auto path = logPath(index);
+            const auto modified = std::filesystem::last_write_time(path, error);
+            if (!error && modified < oldest) std::filesystem::remove(path, error);
+        }
+    }
     std::ofstream logStream_;
     std::uint64_t logBytes_ = 0;
     std::vector<DisplayDescriptor> cachedDisplays_;
@@ -1455,8 +1464,8 @@ class Win32Platform final : public Platform {
     UINT excludeMonitorFormat_ = 0;
     std::set<std::uint16_t> pressedKeys_;
     std::set<std::uint8_t> pressedButtons_;
-    double moveRemainderX_ = 0;
-    double moveRemainderY_ = 0;
+    RemotePointerAxis pointerX_;
+    RemotePointerAxis pointerY_;
     double scrollRemainderX_ = 0;
     double scrollRemainderY_ = 0;
     double scrollScale = 12.0;

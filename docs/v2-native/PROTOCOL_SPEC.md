@@ -48,6 +48,7 @@ Closed → PairingWindow → PeerObserved → LocalVerified
 - **基础连接前向兼容铁律**：`Hello` 固定 82 字节之后允许追加可选 TLV 扩展（`[type:u16 LE][len:u16 LE][value]`，空扩展时保持 82 字节向后兼容，旧端安全跳过未知 TLV）。核心会话控制帧（tag 1–4：`Hello` / `Ready` / `Ping` / `Pong`）与安全边界（mTLS pin、`ControlBinding` 匹配、帧长上限、接收速率限制、心跳超时）保持严格校验；所有可选业务帧（tag ≥ 5）遇到未知顶层 tag、未知子协议消息类型/扩展字段、或未协商的可选能力时，校验 `ControlBinding` 与速率后**安全忽略并记日志，严禁撕毁主连接**，确保心跳与局域网更新推送（`updates`）通道始终可用。能力位永不复用已废弃的历史位（如 bit 28）。
 - `PeerSession` 带随机 128 位 `session_id` 和 `connection_generation`。由双方确定的主连接发起者创建（同时建连时按完整 DeviceId 字典序选发起者），另一方 Ack 后激活；重启必须新建 session。
 - Bulk 与替代连接必须经同一完整 DeviceId 的 mTLS 验证，并绑定当前 session/generation，经主会话确认后才能访问数据。身份认证不等于任意会话、租约或 Blob 的访问授权。
+- Windows 在 Hello 可选扩展 0x5244 中声明系统 RDP 端口（恰好 2 字节，小端；0 表示未启用）。旧端忽略；Mac 仅在已配对的活动连接上读取，用直连地址启动本机 RDP 客户端；RDP 自行验证证书、认证 Windows 用户，不继承 DeskFuse 信任。
 - 每代只有一个活跃主连接、一个 Control 双向流和一个 InputControl 双向流，由主连接发起者创建；重复流拒绝。主流丢失则结束该代并撤回输入，不静默重开后续接未知状态。
 
 ### 2.2 QUIC 角色路由

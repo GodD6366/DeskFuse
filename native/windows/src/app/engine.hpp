@@ -493,7 +493,7 @@ class Engine {
     void forgetAllTrustedPeers();
     std::optional<DeviceId> parsePeerKey(const std::string& key) const;
     std::vector<std::string> knownHintsForPeer(const DeviceId& peerId) const;
-    void appendLog(const std::string& line);
+    void appendLog(const std::string& line, const char* level = "INFO", const char* category = "engine");
     void updateSnapshot();
     bool hasSnapshotChanges();
     void observeTransferHistory();

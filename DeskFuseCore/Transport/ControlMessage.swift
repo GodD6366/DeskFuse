@@ -93,6 +93,9 @@ public struct ControlHello: Equatable, Sendable {
     public let receiveMaximum: Int
     /// Optional trailing TLV extensions (`[type:u16 LE][len:u16 LE][value]`).
     /// When empty, Hello encodes to the exact legacy 82 bytes for full backwards compatibility.
+    var windowsRdpPort: UInt16? {
+        extensions.first { $0.type == 0x5244 && $0.value.count == 2 }?.value.littleEndianUInt16(at: 0)
+    }
     public let extensions: [ControlHelloExtension]
 
     public init(device: DeviceID, initiator: Bool, binding: ControlBinding, version: UInt32 = 2,
