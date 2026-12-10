@@ -811,7 +811,7 @@ final class DevicesModel: ObservableObject {
             guard let peer = peers.first(where: { $0.deviceID == current.advertisedIdentity }) else {
                 discoveryError = "这台设备尚未配对，请先在对端开启配对。"; return
             }
-            await openSession(peer, accepting: false, bindHost: nil, endpoint: current.endpoint, mode: .tcp)
+            await openSession(peer, accepting: false, bindHost: nil, endpoint: current.endpoint, mode: mainTransport)
         }
     }
 

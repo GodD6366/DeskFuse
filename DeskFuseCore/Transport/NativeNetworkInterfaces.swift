@@ -285,6 +285,7 @@ public final class NativeNetworkInterfaces {
     private struct SupplementalCandidate: Equatable {
         let name: String
         let index: UInt32
+        let localAddress: String
         let probeHost: String
     }
 
@@ -294,8 +295,8 @@ public final class NativeNetworkInterfaces {
         defer { freeifaddrs(interfaces) }
 
         struct Entry {
-            var nonLinkLocalV4Probe: String?
-            var anyV4Probe: String?
+            var nonLinkLocalV4: (localAddress: String, probeHost: String)?
+            var anyV4: (localAddress: String, probeHost: String)?
         }
         var active: [String: Entry] = [:]
         var cursor = interfaces
@@ -313,9 +314,9 @@ public final class NativeNetworkInterfaces {
             guard ip != "0.0.0.0" else { continue }
             let probe = ipv4SubnetPeer(address: addr, netmask: value.ifa_netmask) ?? ip
             var entry = active[name] ?? Entry()
-            entry.anyV4Probe = entry.anyV4Probe ?? probe
+            entry.anyV4 = entry.anyV4 ?? (ip, probe)
             if !ip.hasPrefix("169.254.") {
-                entry.nonLinkLocalV4Probe = entry.nonLinkLocalV4Probe ?? probe
+                entry.nonLinkLocalV4 = entry.nonLinkLocalV4 ?? (ip, probe)
             }
             active[name] = entry
         }
@@ -328,9 +329,14 @@ public final class NativeNetworkInterfaces {
             // have a default gateway and use IPv4 link-local (169.254.x.x) or static IPv4.
             // Also include direct wired interfaces with a non-APIPA static IPv4.
             let isBridge = name.hasPrefix("bridge")
-            let probeHost = isBridge ? entry.anyV4Probe : entry.nonLinkLocalV4Probe
-            if let probeHost {
-                result.append(SupplementalCandidate(name: name, index: index, probeHost: probeHost))
+            let selected = isBridge ? entry.anyV4 : entry.nonLinkLocalV4
+            if let selected {
+                result.append(SupplementalCandidate(
+                    name: name,
+                    index: index,
+                    localAddress: selected.localAddress,
+                    probeHost: selected.probeHost
+                ))
             }
         }
         return result
@@ -378,6 +384,9 @@ public final class NativeNetworkInterfaces {
             if needSwift {
                 let udpParameters = NWParameters.udp
                 NativeTLS.enforceIPv4(udpParameters)
+                // Pin the local IPv4 address so macOS does not route unscoped 169.254/16
+                // probes through en0/utun when Thunderbolt bridge0 shares the link-local range.
+                udpParameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(candidate.localAddress), port: .any)
                 let conn = NWConnection(host: NWEndpoint.Host(candidate.probeHost), port: 9, using: udpParameters)
                 activeProbes.append(conn)
                 conn.pathUpdateHandler = { [weak self, weak conn] path in
@@ -405,6 +414,7 @@ public final class NativeNetworkInterfaces {
                 let endpoint = nw_endpoint_create_host(candidate.probeHost, "9")
                 let rawParameters = nw_parameters_create()
                 NativeTLS.enforceIPv4(rawParameters)
+                nw_parameters_set_local_endpoint(rawParameters, nw_endpoint_create_host(candidate.localAddress, "0"))
                 let rawConn = nw_connection_create(endpoint, rawParameters)
                 activeRawProbes.append(rawConn)
                 nw_connection_set_path_changed_handler(rawConn) { @Sendable [weak self] path in

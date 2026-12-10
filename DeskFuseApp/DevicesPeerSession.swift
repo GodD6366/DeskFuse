@@ -747,7 +747,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func rediscoverAddress() async {
         guard !mainActive, !busy else { return }
         if hasMainAttempt { disconnect() }
-        await begin(accepting: false, bindHost: nil, endpoint: nil, mode: .tcp, discoverOnly: true)
+        let mode = reconnectPlan?.mode ?? coordinator?.mainTransport ?? .automatic
+        await begin(accepting: false, bindHost: nil, endpoint: nil, mode: mode, discoverOnly: true)
     }
 
     func suspend() {
