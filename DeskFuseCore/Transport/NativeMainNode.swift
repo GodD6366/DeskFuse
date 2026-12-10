@@ -12,6 +12,10 @@ public struct MainConnectionSnapshot: Equatable, Sendable {
     public let reason: String?
 }
 
+private struct QUICListenFallbackError: Error, CustomStringConvertible {
+    let description: String
+}
+
 private final class MainAdmission: @unchecked Sendable {
     private let lock = NSLock()
     private var active = false
@@ -230,7 +234,7 @@ public final class NativeMainNode {
             do { _ = try await acceptQUIC(bindHost: bindHost, port: port, optional: true) }
             catch {
                 guard !isStopped else { throw error }
-                if socket == nil { transport = .tcp; publish(.waiting, port: port) }
+                if socket == nil { transport = .tcp; publish(.waiting, port: port, reason: "quic-listen-fallback:\(error)") }
             }
         }
         guard !isStopped else { throw ControlProtocolError.closed }
@@ -720,7 +724,7 @@ public final class NativeMainNode {
         if let port = acceptingPort, listener != nil {
             admission.release(); publish(.waiting, port: port)
         } else if let endpoint = fallbackEndpoint, !attemptedTCPFallback, transport == .quic {
-            attemptedTCPFallback = true; transport = .tcp; publish(.connecting)
+            attemptedTCPFallback = true; transport = .tcp; publish(.connecting, reason: "quic-fallback:\(reason)")
             do {
                 let parameters = try NativeTLS.parameters(transport: .tcp, purpose: .main, identity: identity, peer: .pinned(trust.deviceID))
                 try interfaceBinding?.apply(to: parameters)
@@ -772,7 +776,8 @@ public final class NativeMainNode {
                         } else if state == nw_listener_state_failed {
                             if optional {
                                 if let listener = self.quicListener { nw_listener_cancel(listener); self.quicListener = nil }
-                                let waiter = self.listening; self.listening = nil; waiter?.resume(throwing: ControlProtocolError.closed)
+                                let waiter = self.listening; self.listening = nil
+                                waiter?.resume(throwing: QUICListenFallbackError(description: failure ?? "unknown"))
                             } else { self.close(reason: "quic-listen:\(failure ?? "unknown")") }
                         }
                     }

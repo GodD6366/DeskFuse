@@ -702,4 +702,45 @@ struct NativeMainNodeTests {
         #expect(client.isActive && server.isActive)
     }
 
+    @Test func automaticModeFallbackToTCPPreservesQUICFailureReason() async throws {
+        let fixture = try MainNodeFixture()
+        defer { fixture.remove() }
+        try fixture.trust(); try fixture.trust(firstSide: false)
+
+        // Server listens on TCP only (no QUIC listener on the port), simulating a peer
+        // or network path that rejects UDP/QUIC while accepting TCP.
+        let server = try await NativeMainNode.open(
+            identity: fixture.second, peer: fixture.first.deviceID,
+            directory: fixture.secondDirectory,
+            options: .init(capabilities: [.heartbeat]),
+            transport: .tcp, tcpFallback: false
+        )
+        let client = try await NativeMainNode.open(
+            identity: fixture.first, peer: fixture.second.deviceID,
+            directory: fixture.firstDirectory,
+            options: .init(capabilities: [.heartbeat]),
+            transport: .quic, tcpFallback: true
+        )
+        defer { client.close(); server.close() }
+
+        var fallbackReasons: [String] = []
+        client.onSnapshot = { snapshot in
+            if snapshot.phase == .connecting, snapshot.transport == .tcp, let reason = snapshot.reason {
+                fallbackReasons.append(reason)
+            }
+        }
+
+        let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
+        try client.connect(host: .ipv4(.loopback), port: port)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !(client.isActive && server.isActive), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(client.isActive && server.isActive)
+
+        #expect(client.snapshot.transport == .tcp)
+        #expect(server.snapshot.transport == .tcp)
+        #expect(fallbackReasons.contains(where: { $0.hasPrefix("quic-fallback:") && $0.count > "quic-fallback:".count }))
+    }
+
 }
