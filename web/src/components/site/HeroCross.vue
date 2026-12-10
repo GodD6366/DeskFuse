@@ -560,7 +560,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .hero {
   position: relative;
-  padding: clamp(104px, 12vw, 148px) 0 clamp(56px, 7vw, 96px);
+  padding: clamp(96px, 12vw, 132px) 0 clamp(36px, 5vw, 56px);
 }
 
 .hero__copy {
@@ -608,7 +608,7 @@ onBeforeUnmount(() => {
 
 @media (min-width: 1080px) {
   .hero {
-    padding-top: clamp(112px, 11vh, 146px);
+    padding-block: clamp(104px, 12svh, 142px) clamp(28px, 4svh, 52px);
   }
 
   .hero__grid {

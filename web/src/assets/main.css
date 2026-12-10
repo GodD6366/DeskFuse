@@ -426,7 +426,11 @@
 
   .section {
     position: relative;
-    padding-block: clamp(76px, 9.5vw, 136px);
+    padding-block: clamp(56px, 7.5svh, 96px);
+  }
+
+  .hero + .section {
+    padding-block-start: clamp(24px, 3.5svh, 48px);
   }
 
   .section-head {
@@ -676,14 +680,14 @@
       @keyframes df-rise {
         from {
           opacity: 0;
-          translate: 0 28px;
+          translate: 0 18px;
         }
       }
 
       .reveal {
         animation: df-rise linear both;
         animation-timeline: view();
-        animation-range: entry 0% entry 48%;
+        animation-range: entry 0% entry 34%;
       }
     }
   }
