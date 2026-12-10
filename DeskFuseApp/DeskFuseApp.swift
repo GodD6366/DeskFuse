@@ -1387,6 +1387,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             let featureGatePages: [(String, NativePage, NativeFeature)] = [
                 ("feature-gate-clipboard", .clipboard, .clipboard),
                 ("feature-gate-input", .input, .input),
+                ("feature-gate-remote-control", .remoteControl, .remoteControl),
                 ("feature-gate-files", .files, .files),
                 ("feature-gate-microphone", .microphone, .microphone),
                 ("feature-gate-mouse", .mouse, .mouse),
@@ -1401,7 +1402,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
             images += try await galleryAuxiliaryShots(controller: controller, devices: devices, evidence: evidence)
             report["images"] = images
-            report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 31
+            report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 32
         } catch {
             report["passed"] = false
             report["error"] = String(describing: error)

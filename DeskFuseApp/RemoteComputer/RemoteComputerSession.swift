@@ -119,8 +119,20 @@ final class RemoteComputerSession: ObservableObject {
     @Published private(set) var sharing = false
     @Published private(set) var sharingCount = 0
     @Published private(set) var sharingPaused = false
+    @Published private(set) var featureEnabled: Bool
 
     var notice: String? { displaysNotice ?? applicationsNotice }
+
+    private var allowsHostSharing: Bool { featureEnabled && !sharingPaused }
+    private var hostRequestsBlockedReason: String? {
+        if !featureEnabled {
+            return "对方已关闭远程控制功能。"
+        }
+        if sharingPaused {
+            return "对方已暂停远程共享。"
+        }
+        return nil
+    }
 
     private weak var main: NativeMainNode?
     private let catalog = RemoteApplicationCatalog()
@@ -161,10 +173,11 @@ final class RemoteComputerSession: ObservableObject {
     var isConnected: Bool { main?.supportsRemoteView == true }
     var roundTripMilliseconds: UInt64? { main?.controlRoundTripMilliseconds }
 
-    init(peerID: DeviceID, peerName: String, main: NativeMainNode) {
+    init(peerID: DeviceID, peerName: String, main: NativeMainNode, featureEnabled: Bool = true) {
         self.peerID = peerID
         self.peerName = peerName
         self.main = main
+        self.featureEnabled = featureEnabled
         main.onViewReady = { [weak self] in self?.handleViewReady() }
         main.onViewReadable = { [weak self] in try self?.readAvailable() }
         main.onViewClosed = { [weak self] in self?.handleStreamClosed() }
@@ -226,6 +239,10 @@ final class RemoteComputerSession: ObservableObject {
         quality: RemoteQualityPreset,
         callbacks: RemoteViewerCallbacks
     ) {
+        guard featureEnabled else {
+            callbacks.onFailure("远程控制功能已关闭，请在设置中开启。", .generic)
+            return
+        }
         viewerCallbacks[sessionID] = callbacks
         guard ensureStreamPrepared() else {
             callbacks.onFailure("远程画面通道尚未就绪，请检查设备连接。", .generic)
@@ -242,6 +259,10 @@ final class RemoteComputerSession: ObservableObject {
         quality: RemoteQualityPreset,
         callbacks: RemoteViewerCallbacks
     ) {
+        guard featureEnabled else {
+            callbacks.onFailure("远程控制功能已关闭，请在设置中开启。", .generic)
+            return
+        }
         viewerCallbacks[sessionID] = callbacks
         guard ensureStreamPrepared() else {
             callbacks.onFailure("远程画面通道尚未就绪，请检查设备连接。", .generic)
@@ -267,6 +288,10 @@ final class RemoteComputerSession: ObservableObject {
         quality: RemoteQualityPreset,
         callbacks: RemoteViewerCallbacks
     ) {
+        guard featureEnabled else {
+            callbacks.onFailure("远程控制功能已关闭，请在设置中开启。", .generic)
+            return
+        }
         viewerCallbacks[sessionID] = callbacks
         guard ensureStreamPrepared() else {
             callbacks.onFailure("远程画面通道尚未就绪，请检查设备连接。", .generic)
@@ -375,6 +400,30 @@ final class RemoteComputerSession: ObservableObject {
         sharingPaused = false
     }
 
+    func setFeatureEnabled(_ enabled: Bool) {
+        guard featureEnabled != enabled else { return }
+        featureEnabled = enabled
+        if !enabled {
+            cancelListTimeouts()
+            loadingDisplays = false
+            loadingApplications = false
+            let pendingViewerSessions = Array(viewerCallbacks)
+            viewerCallbacks.removeAll()
+            for (sessionID, cb) in pendingViewerSessions {
+                enqueueControl(.releaseInput(sessionID: sessionID))
+                enqueueControl(.stop(sessionID: sessionID))
+                cb.onStopped()
+            }
+            let activeIDs = Array(hostStreams.keys)
+            for id in activeIDs {
+                enqueueControl(.failure(sessionID: id, message: "对方已关闭远程控制功能。", code: .generic))
+            }
+            RemoteHostParkedStreams.shared.destroy(for: peerID)
+            stopAllHostStreams()
+            injector.releaseAll()
+        }
+    }
+
     func disconnect(parkVirtualDisplaysForReconnect: Bool = true) {
         reopenTask?.cancel()
         reopenTask = nil
@@ -407,6 +456,17 @@ final class RemoteComputerSession: ObservableObject {
     // MARK: - Stream Lifecycle
 
     private func ensureStreamPrepared(forDisplays: Bool? = nil) -> Bool {
+        guard featureEnabled else {
+            let message = "远程控制功能已关闭，请在设置中开启。"
+            switch forDisplays {
+            case true: displaysNotice = message
+            case false: applicationsNotice = message
+            case nil:
+                displaysNotice = message
+                applicationsNotice = message
+            }
+            return false
+        }
         guard let main, main.supportsRemoteView else {
             let message = "设备尚未建立远程通道，请重新连接设备。"
             switch forDisplays {
@@ -568,14 +628,20 @@ final class RemoteComputerSession: ObservableObject {
         switch packet {
         // MARK: Host Requests
         case let .listDisplays(requestID):
-            guard !sharingPaused else {
-                enqueueControl(.failure(sessionID: requestID, message: "对方已暂停远程共享。", code: .generic))
+            if let blockedReason = hostRequestsBlockedReason {
+                enqueueControl(.failure(sessionID: requestID, message: blockedReason, code: .generic))
                 return
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 do {
                     let items = try await RemoteCaptureStreamSession.listDisplays()
+                    guard self.allowsHostSharing else {
+                        if let blockedReason = self.hostRequestsBlockedReason {
+                            self.enqueueControl(.failure(sessionID: requestID, message: blockedReason, code: .generic))
+                        }
+                        return
+                    }
                     self.enqueueControl(.displays(requestID: requestID, items: items))
                 } catch let err as RemoteHostCaptureError {
                     self.enqueueControl(.failure(sessionID: requestID, message: err.localizedDescription, code: err.failureCode))
@@ -585,27 +651,32 @@ final class RemoteComputerSession: ObservableObject {
             }
 
         case let .listApplications(requestID):
-            guard !sharingPaused else {
-                enqueueControl(.failure(sessionID: requestID, message: "对方已暂停远程共享。", code: .generic))
+            if let blockedReason = hostRequestsBlockedReason {
+                enqueueControl(.failure(sessionID: requestID, message: blockedReason, code: .generic))
                 return
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let items = await self.catalog.listApplicationsAsync()
-                guard !self.sharingPaused else { return }
+                guard self.allowsHostSharing else {
+                    if let blockedReason = self.hostRequestsBlockedReason {
+                        self.enqueueControl(.failure(sessionID: requestID, message: blockedReason, code: .generic))
+                    }
+                    return
+                }
                 self.enqueueControl(.applications(requestID: requestID, items: items))
             }
 
         case let .startDesktop(sessionID, displayID, quality):
-            guard !sharingPaused else {
-                enqueueControl(.failure(sessionID: sessionID, message: "对方已暂停远程共享。", code: .generic))
+            if let blockedReason = hostRequestsBlockedReason {
+                enqueueControl(.failure(sessionID: sessionID, message: blockedReason, code: .generic))
                 return
             }
             startHostDesktop(sessionID: sessionID, displayID: displayID, quality: quality)
 
         case let .startVirtualDesktop(sessionID, width, height, scaleFactor, quality):
-            guard !sharingPaused else {
-                enqueueControl(.failure(sessionID: sessionID, message: "对方已暂停远程共享。", code: .generic))
+            if let blockedReason = hostRequestsBlockedReason {
+                enqueueControl(.failure(sessionID: sessionID, message: blockedReason, code: .generic))
                 return
             }
             startHostVirtualDesktop(
@@ -617,8 +688,8 @@ final class RemoteComputerSession: ObservableObject {
             )
 
         case let .startApplication(sessionID, appID, bundleIdentifier, clientMaxWidth, clientMaxHeight, scaleFactor, showsMenuBar, quality):
-            guard !sharingPaused else {
-                enqueueControl(.failure(sessionID: sessionID, message: "对方已暂停远程共享。", code: .generic))
+            if let blockedReason = hostRequestsBlockedReason {
+                enqueueControl(.failure(sessionID: sessionID, message: blockedReason, code: .generic))
                 return
             }
             startHostApplication(
@@ -633,7 +704,7 @@ final class RemoteComputerSession: ObservableObject {
             )
 
         case let .switchDisplay(sessionID, displayID):
-            guard let stream = hostStreams[sessionID] else { return }
+            guard allowsHostSharing, let stream = hostStreams[sessionID] else { return }
             Task { @MainActor [weak self] in
                 do {
                     try await stream.switchDisplay(displayID)
@@ -645,19 +716,19 @@ final class RemoteComputerSession: ObservableObject {
             }
 
         case let .focusAppWindow(sessionID, windowID):
-            guard !sharingPaused, let stream = hostStreams[sessionID] else { return }
+            guard allowsHostSharing, let stream = hostStreams[sessionID] else { return }
             Task { await stream.focusAppWindow(windowID) }
 
         case let .activateOrNewWindow(sessionID):
-            guard !sharingPaused, let stream = hostStreams[sessionID] else { return }
+            guard allowsHostSharing, let stream = hostStreams[sessionID] else { return }
             Task { await stream.activateOrNewWindow() }
 
         case let .resizeVirtualDisplay(sessionID, width, height, scaleFactor):
-            guard !sharingPaused, let stream = hostStreams[sessionID] else { return }
+            guard allowsHostSharing, let stream = hostStreams[sessionID] else { return }
             Task { await stream.resizeVirtualDisplay(width: width, height: height, scaleFactor: scaleFactor) }
 
         case let .setMenuBarVisible(sessionID, visible):
-            guard !sharingPaused, let stream = hostStreams[sessionID] else { return }
+            guard allowsHostSharing, let stream = hostStreams[sessionID] else { return }
             Task { await stream.setMenuBarVisible(visible) }
 
         case let .setStreamPaused(sessionID, paused):
@@ -672,11 +743,11 @@ final class RemoteComputerSession: ObservableObject {
             hostStreams[sessionID]?.requestKeyFrame()
 
         case let .focusWindow(sessionID):
-            guard !sharingPaused, hostStreams[sessionID] != nil else { return }
+            guard allowsHostSharing, hostStreams[sessionID] != nil else { return }
             injector.focusWindow(sessionID: sessionID)
 
         case let .mouse(sessionID, event):
-            guard !sharingPaused, hostStreams[sessionID] != nil else { return }
+            guard allowsHostSharing, hostStreams[sessionID] != nil else { return }
             injector.injectMouse(sessionID: sessionID, event: event)
             if event.action == .drag, event.button == 0, let stream = hostStreams[sessionID] {
                 Task { @MainActor [weak self] in
@@ -687,19 +758,19 @@ final class RemoteComputerSession: ObservableObject {
             }
 
         case let .scroll(sessionID, event):
-            guard !sharingPaused, hostStreams[sessionID] != nil else { return }
+            guard allowsHostSharing, hostStreams[sessionID] != nil else { return }
             injector.injectScroll(sessionID: sessionID, event: event)
 
         case let .key(sessionID, event):
-            guard !sharingPaused, hostStreams[sessionID] != nil else { return }
+            guard allowsHostSharing, hostStreams[sessionID] != nil else { return }
             injector.injectKey(sessionID: sessionID, event: event)
 
         case let .textCommit(sessionID, text):
-            guard !sharingPaused, hostStreams[sessionID] != nil else { return }
+            guard allowsHostSharing, hostStreams[sessionID] != nil else { return }
             injector.injectText(sessionID: sessionID, text: text)
 
         case let .systemShortcut(sessionID, shortcut):
-            guard !sharingPaused, hostStreams[sessionID] != nil else { return }
+            guard allowsHostSharing, hostStreams[sessionID] != nil else { return }
             injector.injectSystemShortcut(sessionID: sessionID, shortcut: shortcut)
 
         case let .releaseInput(sessionID):
@@ -938,7 +1009,7 @@ final class RemoteComputerSession: ObservableObject {
             quality: quality,
             onFrame: { [weak self] frame in
                 Task { @MainActor [weak self] in
-                    guard let self, self.hostStreams[sessionID] != nil, !self.sharingPaused else { return }
+                    guard let self, self.hostStreams[sessionID] != nil, self.allowsHostSharing else { return }
                     self.enqueueVideoFrame(frame)
                 }
             },
@@ -1083,7 +1154,7 @@ final class RemoteComputerSession: ObservableObject {
     }
 
     private func handleWorkspaceApplicationActivated(_ app: NSRunningApplication) {
-        guard !sharingPaused,
+        guard allowsHostSharing,
               app.activationPolicy == .regular,
               !app.isTerminated,
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {

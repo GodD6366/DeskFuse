@@ -8,6 +8,7 @@ extension NativeFeature {
         switch self {
         case .clipboard: "剪贴板"
         case .input: "键鼠共享"
+        case .remoteControl: "远程控制"
         case .files: "局域网传输"
         case .microphone: "麦克风共享"
         case .mouse: "鼠标"
@@ -19,6 +20,7 @@ extension NativeFeature {
         switch self {
         case .clipboard: .clipboard
         case .input: .keyboard
+        case .remoteControl: .monitor
         case .files: .arrowUpDown
         case .microphone: .mic
         case .mouse: .mouse
@@ -34,6 +36,8 @@ extension NativeFeature {
             "用一套键鼠控制多台电脑：把鼠标移出屏幕边缘，就进入相邻的设备。"
         case .clipboard:
             "复制过的内容都会留下，并在已配对的电脑之间同步。"
+        case .remoteControl:
+            "把另一台电脑的桌面或单个应用直接拉到当前屏幕查看和操作。"
         case .files:
             "用手机或电脑的浏览器，把图片和数据直接发到这台电脑，不经过云端。"
         case .microphone:
@@ -56,6 +60,11 @@ extension NativeFeature {
             [
                 "在一台电脑复制，另一台直接粘贴",
                 "历史记录随时搜索、再次使用",
+            ]
+        case .remoteControl:
+            [
+                "可打开整块远程桌面，也能在 Mac 间单独拉出某个应用窗口",
+                "支持原生键鼠、滚轮与系统快捷键直接作用于远端电脑",
             ]
         case .files:
             [
@@ -94,7 +103,6 @@ struct FeatureDisabledGateView: View {
     let feature: NativeFeature
     let openSettings: () -> Void
     @ObservedObject private var permissions = PermissionCoordinator.shared
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         GeometryReader { proxy in
@@ -159,13 +167,9 @@ struct FeatureDisabledGateView: View {
                     DFGlassPrimaryActionPill("打开设置开启\(feature.title)", keycap: nil, action: openSettings)
                         .padding(.top, DFSpace.xs)
                 }
-                .padding(.horizontal, DFSpace.xxl)
-                .padding(.vertical, DFSpace.xl)
-                .frame(maxWidth: 540)
-                .dfGlassBlock(cornerRadius: DFRadius.glassShell)
+                .frame(maxWidth: 480)
                 .padding(.horizontal, DFMetrics.pageInset)
-                .padding(.top, DFSpace.l)
-                .padding(.bottom, DFSpace.xxl)
+                .padding(.vertical, DFSpace.xxl)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
             }
             .scrollIndicators(.never)

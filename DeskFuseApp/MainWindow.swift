@@ -86,11 +86,12 @@ enum NativePage: String, CaseIterable, Identifiable {
         switch self {
         case .clipboard: .clipboard
         case .input: .input
+        case .remoteControl: .remoteControl
         case .files: .files
         case .microphone: .microphone
         case .mouse: .mouse
         case .workflows: .workflows
-        case .ai, .devices, .settings, .remoteControl: nil
+        case .ai, .devices, .settings: nil
         }
     }
 
