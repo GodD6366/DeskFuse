@@ -505,7 +505,11 @@ public enum GitHubReleaseParser {
         }
 
         public var parsedReleaseNotes: ParsedReleaseNotes {
-            UpdateReleaseNotesParser.parse(rawBody: releaseNotes, publishedAt: publishedAt)
+            UpdateReleaseNotesParser.parse(
+                rawBody: releaseNotes,
+                publishedAt: publishedAt,
+                targetPlatform: .macOS
+            )
         }
     }
 
@@ -660,13 +664,24 @@ public struct ParsedReleaseNotes: Equatable, Sendable {
     }
 }
 
+/// Target client platform for filtering multi-platform release notes.
+public enum ReleaseNotesPlatform: String, Equatable, Sendable {
+    case all
+    case macOS
+    case windows
+}
+
 /// Strips automated release packaging boilerplate emitted by `scripts/release.py`
 /// and splits user-facing changelog content into renderable blocks.
 public enum UpdateReleaseNotesParser {
     private static let releaseScriptPreambleEnd = "The app zip is not a LAN-signed manifest."
     private static let fallbackPreambleMarker = "Build/package checks do not establish"
 
-    public static func parse(rawBody: String, publishedAt: String? = nil) -> ParsedReleaseNotes {
+    public static func parse(
+        rawBody: String,
+        publishedAt: String? = nil,
+        targetPlatform: ReleaseNotesPlatform = .macOS
+    ) -> ParsedReleaseNotes {
         let normalized = rawBody
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -682,12 +697,12 @@ public enum UpdateReleaseNotesParser {
         }
         if let first = lines.first, let header = parseChangelogMetaLine(first) {
             parsedDate = header.date
-            headline = header.headline
+            headline = filterHeadline(header.headline, for: targetPlatform)
             lines.removeFirst()
         }
 
         let effectiveDate = parsedDate ?? extractISODate(publishedAt)
-        let blocks = parseBlocks(lines)
+        let blocks = parseBlocks(lines, targetPlatform: targetPlatform)
         return ParsedReleaseNotes(headline: headline, publishedDate: effectiveDate, blocks: blocks)
     }
 
@@ -753,16 +768,21 @@ public enum UpdateReleaseNotesParser {
         return true
     }
 
-    private static func parseBlocks(_ lines: [String]) -> [ParsedReleaseNotes.Block] {
+    private static func parseBlocks(
+        _ lines: [String],
+        targetPlatform: ReleaseNotesPlatform
+    ) -> [ParsedReleaseNotes.Block] {
         var blocks: [ParsedReleaseNotes.Block] = []
         var paragraphBuffer: [String] = []
         var quoteBuffer: [String] = []
+        var skippedHeadingLevel: Int?
+        var skippedBulletIndent: Int?
 
         func flushParagraph() {
             guard !paragraphBuffer.isEmpty else { return }
             let joined = paragraphBuffer.joined(separator: "\n")
             paragraphBuffer.removeAll(keepingCapacity: true)
-            if !joined.isEmpty {
+            if !joined.isEmpty, !shouldExcludeContent(joined, for: targetPlatform) {
                 blocks.append(.paragraph(joined))
             }
         }
@@ -771,32 +791,63 @@ public enum UpdateReleaseNotesParser {
             guard !quoteBuffer.isEmpty else { return }
             let joined = quoteBuffer.joined(separator: "\n")
             quoteBuffer.removeAll(keepingCapacity: true)
-            if !joined.isEmpty {
+            if !joined.isEmpty, !shouldExcludeContent(joined, for: targetPlatform) {
                 blocks.append(.quote(joined))
             }
         }
 
         for rawLine in lines {
+            let indent = leadingIndentation(rawLine)
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty {
                 flushParagraph()
                 flushQuote()
                 continue
             }
+
+            if let parsedHeading = parseHeadingWithLevel(trimmed) {
+                flushParagraph()
+                flushQuote()
+                skippedBulletIndent = nil
+                if let activeSkipLevel = skippedHeadingLevel {
+                    if parsedHeading.level > activeSkipLevel {
+                        continue
+                    }
+                    skippedHeadingLevel = nil
+                }
+                if shouldExcludeHeading(parsedHeading.title, for: targetPlatform) {
+                    skippedHeadingLevel = parsedHeading.level
+                    continue
+                }
+                blocks.append(.heading(parsedHeading.title))
+                continue
+            }
+
+            if skippedHeadingLevel != nil {
+                continue
+            }
+
             if trimmed == "---" || trimmed == "***" || trimmed == "___" {
                 flushParagraph()
                 flushQuote()
+                skippedBulletIndent = nil
                 continue
             }
-            if let heading = parseHeading(trimmed) {
-                flushParagraph()
-                flushQuote()
-                blocks.append(.heading(heading))
-                continue
+
+            if let activeBulletIndent = skippedBulletIndent {
+                if indent > activeBulletIndent {
+                    continue
+                }
+                skippedBulletIndent = nil
             }
+
             if let bullet = parseBullet(trimmed) {
                 flushParagraph()
                 flushQuote()
+                if shouldExcludeContent(bullet, for: targetPlatform) {
+                    skippedBulletIndent = indent
+                    continue
+                }
                 blocks.append(.bullet(bullet))
                 continue
             }
@@ -813,10 +864,277 @@ public enum UpdateReleaseNotesParser {
         }
         flushParagraph()
         flushQuote()
-        return blocks
+        return pruneEmptyHeadings(blocks)
     }
 
-    private static func parseHeading(_ line: String) -> String? {
+    private static func leadingIndentation(_ line: String) -> Int {
+        var count = 0
+        for ch in line {
+            if ch == " " {
+                count += 1
+            } else if ch == "\t" {
+                count += 4
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    private static func pruneEmptyHeadings(_ blocks: [ParsedReleaseNotes.Block]) -> [ParsedReleaseNotes.Block] {
+        var result: [ParsedReleaseNotes.Block] = []
+        result.reserveCapacity(blocks.count)
+        for index in blocks.indices {
+            if case .heading = blocks[index] {
+                let nextIndex = blocks.index(after: index)
+                if nextIndex == blocks.endIndex {
+                    continue
+                }
+                if case .heading = blocks[nextIndex] {
+                    continue
+                }
+            }
+            result.append(blocks[index])
+        }
+        return result
+    }
+
+    private static func filterHeadline(_ headline: String?, for targetPlatform: ReleaseNotesPlatform) -> String? {
+        guard let headline else { return nil }
+        let trimmed = headline.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard targetPlatform != .all else { return trimmed }
+
+        // Split multi-topic headlines (e.g. "Windows 原生客户端、远程应用 Dock 图标与全栈性能优化")
+        // first so only platform-irrelevant topics are dropped while keeping the rest intact.
+        let separators: [Character] = ["、", "，", "；", "·"]
+        guard trimmed.contains(where: { separators.contains($0) }) else {
+            return shouldExcludeHeadlineSegment(trimmed, for: targetPlatform) ? nil : trimmed
+        }
+
+        var keptSegments: [String] = []
+        var droppedAny = false
+        var current = ""
+        for ch in trimmed {
+            if separators.contains(ch) {
+                let seg = current.trimmingCharacters(in: .whitespaces)
+                if !seg.isEmpty {
+                    if shouldExcludeHeadlineSegment(seg, for: targetPlatform) {
+                        droppedAny = true
+                    } else {
+                        keptSegments.append(seg)
+                    }
+                }
+                current.removeAll(keepingCapacity: true)
+            } else {
+                current.append(ch)
+            }
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty {
+            if shouldExcludeHeadlineSegment(tail, for: targetPlatform) {
+                droppedAny = true
+            } else {
+                keptSegments.append(tail)
+            }
+        }
+
+        guard droppedAny else { return trimmed }
+        let cleaned = keptSegments
+            .map { seg -> String in
+                var value = seg
+                for prefix in ["与", "和", "及"] where value.hasPrefix(prefix) && value.count > 1 {
+                    value = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                }
+                for suffix in ["与", "和", "及"] where value.hasSuffix(suffix) && value.count > 1 {
+                    value = String(value.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                }
+                return value
+            }
+            .filter { !$0.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned.joined(separator: "、")
+    }
+
+    private static func shouldExcludeHeadlineSegment(_ segment: String, for targetPlatform: ReleaseNotesPlatform) -> Bool {
+        shouldExcludeContent(segment, for: targetPlatform)
+    }
+
+    private static func shouldExcludeHeading(_ heading: String, for targetPlatform: ReleaseNotesPlatform) -> Bool {
+        guard targetPlatform != .all else { return false }
+        let lower = stripLeadingMarkdownMarkers(heading).lowercased()
+        switch targetPlatform {
+        case .all:
+            return false
+        case .macOS:
+            if mentionsMacOS(lower) || mentionsSharedPlatforms(lower) {
+                return false
+            }
+            return lower == "windows"
+                || lower.hasPrefix("windows ")
+                || lower.hasPrefix("windows版")
+                || lower.hasPrefix("windows端")
+                || lower.hasPrefix("windows客户端")
+                || lower.hasPrefix("windows原生")
+                || lower.hasPrefix("windows更新")
+                || lower.hasPrefix("windows平台")
+                || lower.hasPrefix("winui")
+        case .windows:
+            if mentionsWindows(lower) || mentionsSharedPlatforms(lower) {
+                return false
+            }
+            return lower == "macos"
+                || lower == "mac"
+                || lower.hasPrefix("macos ")
+                || lower.hasPrefix("macos版")
+                || lower.hasPrefix("macos端")
+                || lower.hasPrefix("mac ")
+                || lower.hasPrefix("mac版")
+                || lower.hasPrefix("mac端")
+                || lower.hasPrefix("mac客户端")
+        }
+    }
+
+    private static func shouldExcludeContent(_ text: String, for targetPlatform: ReleaseNotesPlatform) -> Bool {
+        guard targetPlatform != .all else { return false }
+        let stripped = stripLeadingMarkdownMarkers(text)
+        let lower = stripped.lowercased()
+        let subject = stripLeadingActionVerb(lower)
+
+        switch targetPlatform {
+        case .all:
+            return false
+        case .macOS:
+            if isMacOSHostedWindowsFeature(lower) {
+                return false
+            }
+            if hasExplicitWindowsSubjectPrefix(subject) {
+                return true
+            }
+            if mentionsMacOS(lower) || mentionsSharedPlatforms(lower) {
+                return false
+            }
+            return hasWindowsOnlyKeyword(lower)
+        case .windows:
+            if hasExplicitMacOSSubjectPrefix(subject) {
+                return true
+            }
+            if mentionsWindows(lower) || mentionsSharedPlatforms(lower) {
+                return false
+            }
+            return hasMacOSOnlyKeyword(lower)
+        }
+    }
+
+    private static func stripLeadingMarkdownMarkers(_ text: String) -> String {
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while result.hasPrefix("**") || result.hasPrefix("__") || result.hasPrefix("`") {
+            if result.hasPrefix("**") || result.hasPrefix("__") {
+                result = String(result.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if result.hasPrefix("`") {
+                result = String(result.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return result
+    }
+
+    private static func stripLeadingActionVerb(_ lower: String) -> String {
+        let verbs = [
+            "修复", "修正", "解决", "优化", "改进", "新增", "支持", "完善",
+            "调整", "同步", "重构", "更新", "改用", "补齐", "文档明确未签名的",
+        ]
+        for verb in verbs where lower.hasPrefix(verb) {
+            return String(lower.dropFirst(verb.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return lower
+    }
+
+    private static func isMacOSHostedWindowsFeature(_ lower: String) -> Bool {
+        // Items describing macOS viewing/connecting to Windows RemoteApp/desktop remain relevant on macOS.
+        let remotePatterns = ["windows remoteapp", "windows 远程应用", "windows 远程桌面"]
+        guard remotePatterns.contains(where: { lower.contains($0) }) else { return false }
+        return lower.contains("mac") || lower.contains("macos") || lower.hasPrefix("windows 远程应用")
+    }
+
+    private static func hasExplicitWindowsSubjectPrefix(_ subject: String) -> Bool {
+        if subject.hasPrefix("winui") || subject.hasPrefix("win32") || subject.hasPrefix("nsis") {
+            return true
+        }
+        guard subject.hasPrefix("windows") else { return false }
+        let after = String(subject.dropFirst("windows".count))
+        let trimmedAfter = after.trimmingCharacters(in: .whitespaces)
+        if trimmedAfter.hasPrefix("remoteapp") || trimmedAfter.hasPrefix("远程应用") || trimmedAfter.hasPrefix("远程桌面") {
+            return false
+        }
+        let markers = [
+            "：", ":", "版", "端", "客户端", "原生客户端", "安装包", "安装器",
+            "界面", "窗口", "服务", "托盘", "驱动", "平台", "x64", "arm64",
+            "构建", "发布", "更新", "键鼠", "剪贴板", "应用", "的",
+        ]
+        return trimmedAfter.isEmpty || markers.contains(where: { trimmedAfter.hasPrefix($0) })
+    }
+
+    private static func hasExplicitMacOSSubjectPrefix(_ subject: String) -> Bool {
+        for prefix in ["macos", "mac"] where subject.hasPrefix(prefix) {
+            let after = String(subject.dropFirst(prefix.count))
+            if prefix == "mac", let first = after.first, first.isASCII && first.isLetter {
+                continue
+            }
+            let trimmedAfter = after.trimmingCharacters(in: .whitespaces)
+            let markers = [
+                "：", ":", "版", "端", "客户端", "原生", "安装包", "界面",
+                "窗口", "应用", "驱动", "平台", "arm64", "x86_64", "的",
+            ]
+            if trimmedAfter.isEmpty || markers.contains(where: { trimmedAfter.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func mentionsMacOS(_ lower: String) -> Bool {
+        if lower.contains("macos") || lower.contains("访达") || lower.contains("finder") || lower.contains("dock") {
+            return true
+        }
+        // Match standalone "mac" token (not "machine" / "macro").
+        var idx = lower.startIndex
+        while let range = lower.range(of: "mac", range: idx..<lower.endIndex) {
+            let beforeOK = range.lowerBound == lower.startIndex || !lower[lower.index(before: range.lowerBound)].isASCII || !lower[lower.index(before: range.lowerBound)].isLetter
+            let afterOK = range.upperBound == lower.endIndex || !lower[range.upperBound].isASCII || !lower[range.upperBound].isLetter
+            if beforeOK && afterOK {
+                return true
+            }
+            idx = range.upperBound
+        }
+        return false
+    }
+
+    private static func mentionsWindows(_ lower: String) -> Bool {
+        lower.contains("windows") || lower.contains("winui") || lower.contains("win32")
+    }
+
+    private static func mentionsSharedPlatforms(_ lower: String) -> Bool {
+        ["双端", "两端", "跨平台", "通用"].contains(where: { lower.contains($0) })
+    }
+
+    private static func hasWindowsOnlyKeyword(_ lower: String) -> Bool {
+        let keywords = [
+            "windows", "winui", "win32", "nsis", "msix",
+            "smartscreen", "authenticode", "uiaccess",
+            "%localappdata%", "%appdata%", "setup.exe",
+        ]
+        return keywords.contains(where: { lower.contains($0) })
+    }
+
+    private static func hasMacOSOnlyKeyword(_ lower: String) -> Bool {
+        let keywords = [
+            "homebrew", "dmg", "gatekeeper", "finder", "访达",
+            "cgvirtualdisplay", "screencapturekit", "appkit", "swiftui",
+            "nsglasseffectview", "corewlan", "hid++",
+        ]
+        return keywords.contains(where: { lower.contains($0) })
+    }
+
+    private static func parseHeadingWithLevel(_ line: String) -> (level: Int, title: String)? {
         var idx = line.startIndex
         var hashes = 0
         while idx < line.endIndex, line[idx] == "#", hashes < 6 {
@@ -825,7 +1143,7 @@ public enum UpdateReleaseNotesParser {
         }
         guard hashes > 0, idx < line.endIndex, line[idx] == " " else { return nil }
         let title = String(line[idx...]).trimmingCharacters(in: .whitespaces)
-        return title.isEmpty ? nil : title
+        return title.isEmpty ? nil : (hashes, title)
     }
 
     private static func parseBullet(_ line: String) -> String? {

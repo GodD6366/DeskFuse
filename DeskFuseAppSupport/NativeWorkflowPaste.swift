@@ -96,7 +96,7 @@ public enum NativeWorkflowPasteController {
               frontmost.processIdentifier == target.processIdentifier else {
             return .targetNotFrontmost
         }
-        guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else {
+        guard MacInputEnvironment.current().canPost else {
             return .accessibilityDenied
         }
         return nil

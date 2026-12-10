@@ -2,6 +2,8 @@ import AppKit
 @preconcurrency import ApplicationServices
 import Combine
 import CoreGraphics
+import DeskFuseAppSupport
+import DeskFuseCore
 import QuartzCore
 import SwiftUI
 
@@ -20,6 +22,7 @@ final class PermissionFlowGuideController: ObservableObject {
     @Published private(set) var isDraggingApp = false
     @Published private(set) var isAwaitingSettingsWindow = false
     @Published private(set) var isGrantedCelebration = false
+    @Published private(set) var grantedRequiresRelaunch = false
     @Published private(set) var appBundleURL: URL?
 
     var onPermissionGranted: ((DeskFusePermission) -> Void)?
@@ -55,6 +58,7 @@ final class PermissionFlowGuideController: ObservableObject {
         rememberPreviousFrontmostApplication()
         currentPermission = permission
         isGrantedCelebration = false
+        grantedRequiresRelaunch = false
         appBundleURL = Self.resolveHostAppBundleURL()
         pendingLaunchSourceFrame = sourceFrameInScreen
 
@@ -74,6 +78,7 @@ final class PermissionFlowGuideController: ObservableObject {
         isAwaitingSettingsWindow = false
         isDraggingApp = false
         isGrantedCelebration = false
+        grantedRequiresRelaunch = false
         panel?.close()
         panel = nil
         pendingLaunchSourceFrame = nil
@@ -158,24 +163,68 @@ final class PermissionFlowGuideController: ObservableObject {
             let initiallyGranted = DeskFusePermissionSnapshot.isGrantedNow(permission)
             guard !initiallyGranted else { return }
 
+            var tick = 0
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(600))
+                try? await Task.sleep(for: .milliseconds(650))
                 guard !Task.isCancelled, let self, self.currentPermission == permission else { return }
+                tick += 1
+
                 let offMain = await Task.detached(priority: .utility) {
                     DeskFusePermissionSnapshot.isPreflightGrantedOffMain(permission)
                 }.value
                 guard !Task.isCancelled, self.currentPermission == permission else { return }
-                let granted = offMain ?? DeskFusePermissionSnapshot.isGrantedNow(permission)
-                if granted {
-                    self.handlePermissionGranted(permission)
+                if offMain ?? DeskFusePermissionSnapshot.isGrantedNow(permission) {
+                    self.handlePermissionGranted(permission, requiresRelaunch: false)
                     return
+                }
+
+                // Every second tick (~1.3s), probe fresh TCC state via a short-lived child process
+                // so grants that macOS caches negatively in-process (Input Monitoring / Screen Recording)
+                // are detected immediately as soon as the user flips the switch or drops the app.
+                if tick % 2 == 0, permission.supportsFloatingGuide {
+                    let freshProbe = await Task.detached(priority: .utility) {
+                        DeskFusePermissionProbe.probeViaFreshProcess()
+                    }.value
+                    guard !Task.isCancelled, self.currentPermission == permission, let freshProbe else { continue }
+                    switch permission {
+                    case .accessibility:
+                        if freshProbe.accessibility {
+                            let liveNow = DeskFusePermissionSnapshot.isGrantedNow(.accessibility)
+                            self.handlePermissionGranted(permission, requiresRelaunch: !liveNow)
+                            return
+                        }
+                    case .inputMonitoring:
+                        if freshProbe.listen {
+                            let liveNow = await Task.detached(priority: .utility) {
+                                MacInputEnvironment.probeLiveListenAccessAfterTCCGrant()
+                            }.value
+                            guard !Task.isCancelled, self.currentPermission == permission else { return }
+                            self.handlePermissionGranted(permission, requiresRelaunch: !liveNow)
+                            return
+                        }
+                    case .screenRecording:
+                        if freshProbe.screenRecording {
+                            let liveNow = await ScreenCaptureAccessState.probeLive()
+                            guard !Task.isCancelled, self.currentPermission == permission else { return }
+                            if liveNow {
+                                Task { @MainActor in
+                                    await ScreenWallpaper.shared.refresh()
+                                }
+                            }
+                            self.handlePermissionGranted(permission, requiresRelaunch: !liveNow)
+                            return
+                        }
+                    case .location, .microphone:
+                        break
+                    }
                 }
             }
         }
     }
 
-    private func handlePermissionGranted(_ permission: DeskFusePermission) {
+    private func handlePermissionGranted(_ permission: DeskFusePermission, requiresRelaunch: Bool) {
         isGrantedCelebration = true
+        grantedRequiresRelaunch = requiresRelaunch
         isAwaitingSettingsWindow = false
         panel?.rebuildContent()
         if let frame = tracker.currentFrame {
@@ -184,7 +233,7 @@ final class PermissionFlowGuideController: ObservableObject {
         onPermissionGranted?(permission)
 
         grantWatchTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(850))
+            try? await Task.sleep(for: .milliseconds(requiresRelaunch ? 1100 : 850))
             guard !Task.isCancelled, let self, self.currentPermission == permission else { return }
             self.closePanel(returnToPreviousApp: true)
         }
@@ -1123,13 +1172,17 @@ private struct PermissionGuidePanelView: View {
 
     private var grantedContent: some View {
         HStack(spacing: DFSpace.s + 2) {
-            DFIcon(.checkCircle, size: 18, lineWidth: 2.0)
-                .foregroundStyle(DFPalette.success)
+            DFIcon(controller.grantedRequiresRelaunch ? .refreshCw : .checkCircle, size: 18, lineWidth: 2.0)
+                .foregroundStyle(controller.grantedRequiresRelaunch ? DFPalette.accent : DFPalette.success)
             VStack(alignment: .leading, spacing: 2) {
-                Text("已获得「\(controller.currentPermission?.title ?? "所需")」权限")
+                Text(controller.grantedRequiresRelaunch
+                    ? "已检测到「\(controller.currentPermission?.title ?? "所需")」已授权"
+                    : "已获得「\(controller.currentPermission?.title ?? "所需")」权限")
                     .font(DFType.bodyMedium.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text("正在返回 DeskFuse…")
+                Text(controller.grantedRequiresRelaunch
+                    ? "正在返回 DeskFuse，重新打开应用即可生效…"
+                    : "正在返回 DeskFuse…")
                     .font(DFType.caption)
                     .dfSecondaryText()
             }

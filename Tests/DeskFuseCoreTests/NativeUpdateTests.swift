@@ -310,7 +310,8 @@ struct NativeUpdateTests {
         let parsed = UpdateReleaseNotesParser.parse(rawBody: rawBody, publishedAt: "2026-12-06T19:50:18Z")
         #expect(!parsed.isEmpty)
         #expect(parsed.publishedDate == "2026-12-06")
-        #expect(parsed.headline == "Windows 原生客户端随版本发布、配对即组网")
+        // Default macOS target strips the Windows-only segment from a multi-topic headline.
+        #expect(parsed.headline == "配对即组网")
         #expect(parsed.blocks == [
             .quote("过渡提示：已配对设备会自动更新信任关系。"),
             .heading("新功能"),
@@ -319,6 +320,14 @@ struct NativeUpdateTests {
             .heading("修复"),
             .paragraph("修复跨设备粘贴弹窗被新复制打断的问题。"),
         ])
+
+        // Explicit `.all` preserves the full unfiltered multi-platform headline.
+        let unfiltered = UpdateReleaseNotesParser.parse(
+            rawBody: rawBody,
+            publishedAt: "2026-12-06T19:50:18Z",
+            targetPlatform: .all
+        )
+        #expect(unfiltered.headline == "Windows 原生客户端随版本发布、配对即组网")
 
         // Hand-written notes without boilerplate stay intact and fall back to ISO published_at date.
         let custom = UpdateReleaseNotesParser.parse(
@@ -335,5 +344,63 @@ struct NativeUpdateTests {
         let empty = UpdateReleaseNotesParser.parse(rawBody: "   \n  ", publishedAt: "2026-12-07T08:00:00Z")
         #expect(empty.isEmpty)
         #expect(empty.publishedDate == "2026-12-07")
+    }
+
+    @Test func releaseNotesParserFiltersWindowsContentForMacOSAndPreservesSharedItems() {
+        let v0134Body = """
+        macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)
+
+        The app zip is not a LAN-signed manifest.
+
+        — 2026-12-09 · Windows 安装包启动失败修复
+
+        - 修复 Windows 版装好后启动失败：安装包里的核心库缺少运行库依赖，现已改为静态链接。
+        - 设备页去掉多余装饰：本机图标不再带选中圆圈，设备拓扑里的对方电脑不再有底板和选中边框。
+        - 官网：首屏三台电脑演示改成浅色液态玻璃版。
+        """
+
+        let parsed0134 = UpdateReleaseNotesParser.parse(rawBody: v0134Body, publishedAt: "2026-12-09T15:41:11Z")
+        #expect(parsed0134.publishedDate == "2026-12-09")
+        #expect(parsed0134.headline == nil)
+        #expect(parsed0134.blocks == [
+            .bullet("设备页去掉多余装饰：本机图标不再带选中圆圈，设备拓扑里的对方电脑不再有底板和选中边框。"),
+            .bullet("官网：首屏三台电脑演示改成浅色液态玻璃版。"),
+        ])
+
+        let mixedBody = """
+        — 2026-12-07 · Windows 原生客户端、远程应用 Dock 图标与全栈性能优化
+
+        - Windows 原生客户端（x64）首次随版本发布：C++23 协议核心 + WinUI 3 界面，与 macOS 端直接互通。
+        - Windows 安装包未做 Authenticode 签名：首次运行会出现 SmartScreen 提示。
+        - Windows：设备页按 macOS 环形网络图重做，同步桌面场景排布与显示块圆角。
+        - Windows 界面与 macOS 对齐：统一 48 px 原生标题栏。
+        - 远程应用独立图标与窗口拖动：每个远程应用在 Dock 中拥有独立图标。
+        - 全栈性能优化（macOS + Windows）：
+          - macOS 界面与后台：消除空转轮询。
+          - Windows 端：修复句柄泄漏。
+        - 修复 Mac 的 Windows RemoteApp 目录丢失真实应用图标的问题。
+
+        ### Windows
+
+        - 同步文件暂存抽屉与 1 MiB 分块传输。
+
+        ### 修复
+
+        - 修复 Windows 端 Wi-Fi 探针导入失败。
+        """
+
+        let macParsed = UpdateReleaseNotesParser.parse(rawBody: mixedBody, targetPlatform: .macOS)
+        #expect(macParsed.headline == "远程应用 Dock 图标与全栈性能优化")
+        #expect(macParsed.blocks == [
+            .bullet("远程应用独立图标与窗口拖动：每个远程应用在 Dock 中拥有独立图标。"),
+            .bullet("全栈性能优化（macOS + Windows）："),
+            .bullet("macOS 界面与后台：消除空转轮询。"),
+            .bullet("修复 Mac 的 Windows RemoteApp 目录丢失真实应用图标的问题。"),
+        ])
+
+        // Windows client view keeps Windows items and drops macOS-only items.
+        let winParsed = UpdateReleaseNotesParser.parse(rawBody: mixedBody, targetPlatform: .windows)
+        #expect(winParsed.blocks.contains(.bullet("同步文件暂存抽屉与 1 MiB 分块传输。")))
+        #expect(!winParsed.blocks.contains(.bullet("macOS 界面与后台：消除空转轮询。")))
     }
 }
