@@ -184,6 +184,13 @@ public sealed record ParsedReleaseNotes(
     public bool IsEmpty => string.IsNullOrWhiteSpace(Headline) && Blocks.Count == 0;
 }
 
+public enum ReleaseNotesPlatform
+{
+    All,
+    MacOS,
+    Windows,
+}
+
 /// <summary>
 /// Strips automated release packaging boilerplate emitted by scripts/release.py
 /// and parses user-facing changelog content into renderable blocks.
@@ -193,7 +200,10 @@ public static class ReleaseNotesParser
     private const string ReleaseScriptPreambleEnd = "The app zip is not a LAN-signed manifest.";
     private const string FallbackPreambleMarker = "Build/package checks do not establish";
 
-    public static ParsedReleaseNotes Parse(string? rawBody, string? publishedAt = null)
+    public static ParsedReleaseNotes Parse(
+        string? rawBody,
+        string? publishedAt = null,
+        ReleaseNotesPlatform targetPlatform = ReleaseNotesPlatform.Windows)
     {
         var normalized = (rawBody ?? "")
             .Replace("\r\n", "\n", StringComparison.Ordinal)
@@ -215,12 +225,12 @@ public static class ReleaseNotesParser
         if (lines.Count > 0 && TryParseChangelogMetaLine(lines[0], out var date, out var title))
         {
             parsedDate = date;
-            headline = title;
+            headline = FilterHeadline(title, targetPlatform);
             lines.RemoveAt(0);
         }
 
         var effectiveDate = parsedDate ?? ExtractIsoDate(publishedAt);
-        var blocks = ParseBlocks(lines);
+        var blocks = ParseBlocks(lines, targetPlatform);
         return new ParsedReleaseNotes(headline, effectiveDate, blocks);
     }
 
@@ -298,18 +308,20 @@ public static class ReleaseNotesParser
         return true;
     }
 
-    private static List<ReleaseNoteBlock> ParseBlocks(List<string> lines)
+    private static List<ReleaseNoteBlock> ParseBlocks(List<string> lines, ReleaseNotesPlatform targetPlatform)
     {
         var blocks = new List<ReleaseNoteBlock>();
         var paragraph = new List<string>();
         var quote = new List<string>();
+        int? skippedHeadingLevel = null;
+        int? skippedBulletIndent = null;
 
         void FlushParagraph()
         {
             if (paragraph.Count == 0) return;
             var joined = string.Join("\n", paragraph);
             paragraph.Clear();
-            if (!string.IsNullOrWhiteSpace(joined))
+            if (!string.IsNullOrWhiteSpace(joined) && !ShouldExcludeContent(joined, targetPlatform))
             {
                 blocks.Add(new ReleaseNoteBlock(ReleaseNoteBlockKind.Paragraph, joined));
             }
@@ -320,7 +332,7 @@ public static class ReleaseNotesParser
             if (quote.Count == 0) return;
             var joined = string.Join("\n", quote);
             quote.Clear();
-            if (!string.IsNullOrWhiteSpace(joined))
+            if (!string.IsNullOrWhiteSpace(joined) && !ShouldExcludeContent(joined, targetPlatform))
             {
                 blocks.Add(new ReleaseNoteBlock(ReleaseNoteBlockKind.Quote, joined));
             }
@@ -328,24 +340,57 @@ public static class ReleaseNotesParser
 
         foreach (var raw in lines)
         {
+            var indent = LeadingIndentation(raw);
             var trimmed = raw.Trim();
-            if (trimmed.Length == 0 || trimmed is "---" or "***" or "___")
+            if (trimmed.Length == 0)
             {
                 FlushParagraph();
                 FlushQuote();
                 continue;
             }
-            if (TryParseHeading(trimmed, out var heading))
+            if (TryParseHeading(trimmed, out var headingLevel, out var heading))
             {
                 FlushParagraph();
                 FlushQuote();
+                skippedBulletIndent = null;
+                if (skippedHeadingLevel.HasValue)
+                {
+                    if (headingLevel > skippedHeadingLevel.Value) continue;
+                    skippedHeadingLevel = null;
+                }
+                if (ShouldExcludeHeading(heading, targetPlatform))
+                {
+                    skippedHeadingLevel = headingLevel;
+                    continue;
+                }
                 blocks.Add(new ReleaseNoteBlock(ReleaseNoteBlockKind.Heading, heading));
                 continue;
+            }
+            if (skippedHeadingLevel.HasValue)
+            {
+                continue;
+            }
+            if (trimmed is "---" or "***" or "___")
+            {
+                FlushParagraph();
+                FlushQuote();
+                skippedBulletIndent = null;
+                continue;
+            }
+            if (skippedBulletIndent.HasValue)
+            {
+                if (indent > skippedBulletIndent.Value) continue;
+                skippedBulletIndent = null;
             }
             if (TryParseBullet(trimmed, out var bullet))
             {
                 FlushParagraph();
                 FlushQuote();
+                if (ShouldExcludeContent(bullet, targetPlatform))
+                {
+                    skippedBulletIndent = indent;
+                    continue;
+                }
                 blocks.Add(new ReleaseNoteBlock(ReleaseNoteBlockKind.Bullet, bullet));
                 continue;
             }
@@ -362,16 +407,239 @@ public static class ReleaseNotesParser
 
         FlushParagraph();
         FlushQuote();
-        return blocks;
+        return PruneEmptyHeadings(blocks);
     }
 
-    private static bool TryParseHeading(string line, out string heading)
+    private static int LeadingIndentation(string line)
     {
+        int count = 0;
+        foreach (var ch in line)
+        {
+            if (ch == ' ') count += 1;
+            else if (ch == '\t') count += 4;
+            else break;
+        }
+        return count;
+    }
+
+    private static List<ReleaseNoteBlock> PruneEmptyHeadings(List<ReleaseNoteBlock> blocks)
+    {
+        var result = new List<ReleaseNoteBlock>(blocks.Count);
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            if (blocks[i].Kind == ReleaseNoteBlockKind.Heading)
+            {
+                if (i + 1 >= blocks.Count || blocks[i + 1].Kind == ReleaseNoteBlockKind.Heading)
+                {
+                    continue;
+                }
+            }
+            result.Add(blocks[i]);
+        }
+        return result;
+    }
+
+    private static string? FilterHeadline(string? headline, ReleaseNotesPlatform targetPlatform)
+    {
+        if (string.IsNullOrWhiteSpace(headline)) return null;
+        var trimmed = headline.Trim();
+        if (targetPlatform == ReleaseNotesPlatform.All) return trimmed;
+
+        char[] seps = { '、', '，', '；', '·' };
+        if (trimmed.IndexOfAny(seps) < 0)
+        {
+            return ShouldExcludeContent(trimmed, targetPlatform) ? null : trimmed;
+        }
+
+        var kept = new List<string>();
+        bool droppedAny = false;
+        foreach (var part in trimmed.Split(seps, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (ShouldExcludeContent(part, targetPlatform))
+            {
+                droppedAny = true;
+            }
+            else
+            {
+                kept.Add(part);
+            }
+        }
+        if (!droppedAny) return trimmed;
+        var cleaned = kept
+            .Select(s => s.TrimStart('与', '和', '及').TrimEnd('与', '和', '及').Trim())
+            .Where(s => s.Length > 0)
+            .ToList();
+        return cleaned.Count == 0 ? null : string.Join("、", cleaned);
+    }
+
+    private static bool ShouldExcludeHeading(string heading, ReleaseNotesPlatform targetPlatform)
+    {
+        if (targetPlatform == ReleaseNotesPlatform.All) return false;
+        var lower = StripLeadingMarkdownMarkers(heading).ToLowerInvariant();
+        if (targetPlatform == ReleaseNotesPlatform.MacOS)
+        {
+            if (MentionsMacOS(lower) || MentionsSharedPlatforms(lower)) return false;
+            return lower is "windows" || lower.StartsWith("windows ", StringComparison.Ordinal) ||
+                   lower.StartsWith("windows版", StringComparison.Ordinal) ||
+                   lower.StartsWith("windows端", StringComparison.Ordinal) ||
+                   lower.StartsWith("windows客户端", StringComparison.Ordinal) ||
+                   lower.StartsWith("windows原生", StringComparison.Ordinal) ||
+                   lower.StartsWith("windows更新", StringComparison.Ordinal) ||
+                   lower.StartsWith("windows平台", StringComparison.Ordinal) ||
+                   lower.StartsWith("winui", StringComparison.Ordinal);
+        }
+        if (MentionsWindows(lower) || MentionsSharedPlatforms(lower)) return false;
+        return lower is "macos" or "mac" ||
+               lower.StartsWith("macos ", StringComparison.Ordinal) ||
+               lower.StartsWith("macos版", StringComparison.Ordinal) ||
+               lower.StartsWith("macos端", StringComparison.Ordinal) ||
+               lower.StartsWith("mac ", StringComparison.Ordinal) ||
+               lower.StartsWith("mac版", StringComparison.Ordinal) ||
+               lower.StartsWith("mac端", StringComparison.Ordinal) ||
+               lower.StartsWith("mac客户端", StringComparison.Ordinal);
+    }
+
+    private static bool ShouldExcludeContent(string text, ReleaseNotesPlatform targetPlatform)
+    {
+        if (targetPlatform == ReleaseNotesPlatform.All) return false;
+        var lower = StripLeadingMarkdownMarkers(text).ToLowerInvariant();
+        var subject = StripLeadingActionVerb(lower);
+        if (targetPlatform == ReleaseNotesPlatform.MacOS)
+        {
+            if (IsMacOSHostedWindowsFeature(lower)) return false;
+            if (HasExplicitWindowsSubjectPrefix(subject)) return true;
+            if (MentionsMacOS(lower) || MentionsSharedPlatforms(lower)) return false;
+            return HasWindowsOnlyKeyword(lower);
+        }
+        if (HasExplicitMacOSSubjectPrefix(subject)) return true;
+        if (MentionsWindows(lower) || MentionsSharedPlatforms(lower)) return false;
+        return HasMacOSOnlyKeyword(lower);
+    }
+
+    private static string StripLeadingMarkdownMarkers(string text)
+    {
+        var result = text.Trim();
+        while (result.StartsWith("**", StringComparison.Ordinal) ||
+               result.StartsWith("__", StringComparison.Ordinal) ||
+               result.StartsWith("`", StringComparison.Ordinal))
+        {
+            result = result.StartsWith("**", StringComparison.Ordinal) || result.StartsWith("__", StringComparison.Ordinal)
+                ? result[2..].TrimStart()
+                : result[1..].TrimStart();
+        }
+        return result;
+    }
+
+    private static string StripLeadingActionVerb(string lower)
+    {
+        string[] verbs = { "修复", "修正", "解决", "优化", "改进", "新增", "支持", "完善", "调整", "同步", "重构", "更新", "改用", "补齐", "文档明确未签名的" };
+        foreach (var verb in verbs)
+        {
+            if (lower.StartsWith(verb, StringComparison.Ordinal))
+            {
+                return lower[verb.Length..].TrimStart();
+            }
+        }
+        return lower;
+    }
+
+    private static bool IsMacOSHostedWindowsFeature(string lower)
+    {
+        bool hasRemote = lower.Contains("windows remoteapp", StringComparison.Ordinal) ||
+                         lower.Contains("windows 远程应用", StringComparison.Ordinal) ||
+                         lower.Contains("windows 远程桌面", StringComparison.Ordinal);
+        return hasRemote && (lower.Contains("mac", StringComparison.Ordinal) || lower.StartsWith("windows 远程应用", StringComparison.Ordinal));
+    }
+
+    private static bool HasExplicitWindowsSubjectPrefix(string subject)
+    {
+        if (subject.StartsWith("winui", StringComparison.Ordinal) ||
+            subject.StartsWith("win32", StringComparison.Ordinal) ||
+            subject.StartsWith("nsis", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (!subject.StartsWith("windows", StringComparison.Ordinal)) return false;
+        var trimmedAfter = subject["windows".Length..].TrimStart();
+        if (trimmedAfter.StartsWith("remoteapp", StringComparison.Ordinal) ||
+            trimmedAfter.StartsWith("远程应用", StringComparison.Ordinal) ||
+            trimmedAfter.StartsWith("远程桌面", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        string[] markers = { "：", ":", "版", "端", "客户端", "原生客户端", "安装包", "安装器", "界面", "窗口", "服务", "托盘", "驱动", "平台", "x64", "arm64", "构建", "发布", "更新", "键鼠", "剪贴板", "应用", "的" };
+        return trimmedAfter.Length == 0 || markers.Any(m => trimmedAfter.StartsWith(m, StringComparison.Ordinal));
+    }
+
+    private static bool HasExplicitMacOSSubjectPrefix(string subject)
+    {
+        foreach (var prefix in new[] { "macos", "mac" })
+        {
+            if (!subject.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var after = subject[prefix.Length..];
+            if (prefix == "mac" && after.Length > 0 && char.IsAsciiLetter(after[0])) continue;
+            var trimmedAfter = after.TrimStart();
+            string[] markers = { "：", ":", "版", "端", "客户端", "原生", "安装包", "界面", "窗口", "应用", "驱动", "平台", "arm64", "x86_64", "的" };
+            if (trimmedAfter.Length == 0 || markers.Any(m => trimmedAfter.StartsWith(m, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool MentionsMacOS(string lower)
+    {
+        if (lower.Contains("macos", StringComparison.Ordinal) ||
+            lower.Contains("访达", StringComparison.Ordinal) ||
+            lower.Contains("finder", StringComparison.Ordinal) ||
+            lower.Contains("dock", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        int idx = 0;
+        while ((idx = lower.IndexOf("mac", idx, StringComparison.Ordinal)) >= 0)
+        {
+            bool beforeOk = idx == 0 || !char.IsAsciiLetter(lower[idx - 1]);
+            bool afterOk = idx + 3 >= lower.Length || !char.IsAsciiLetter(lower[idx + 3]);
+            if (beforeOk && afterOk) return true;
+            idx += 3;
+        }
+        return false;
+    }
+
+    private static bool MentionsWindows(string lower) =>
+        lower.Contains("windows", StringComparison.Ordinal) ||
+        lower.Contains("winui", StringComparison.Ordinal) ||
+        lower.Contains("win32", StringComparison.Ordinal);
+
+    private static bool MentionsSharedPlatforms(string lower) =>
+        lower.Contains("双端", StringComparison.Ordinal) ||
+        lower.Contains("两端", StringComparison.Ordinal) ||
+        lower.Contains("跨平台", StringComparison.Ordinal) ||
+        lower.Contains("通用", StringComparison.Ordinal);
+
+    private static bool HasWindowsOnlyKeyword(string lower)
+    {
+        string[] keywords = { "windows", "winui", "win32", "nsis", "msix", "smartscreen", "authenticode", "uiaccess", "%localappdata%", "%appdata%", "setup.exe" };
+        return keywords.Any(k => lower.Contains(k, StringComparison.Ordinal));
+    }
+
+    private static bool HasMacOSOnlyKeyword(string lower)
+    {
+        string[] keywords = { "homebrew", "dmg", "gatekeeper", "finder", "访达", "cgvirtualdisplay", "screencapturekit", "appkit", "swiftui", "nsglasseffectview", "corewlan", "hid++" };
+        return keywords.Any(k => lower.Contains(k, StringComparison.Ordinal));
+    }
+
+    private static bool TryParseHeading(string line, out int level, out string heading)
+    {
+        level = 0;
         heading = "";
         int hashes = 0;
         while (hashes < line.Length && hashes < 6 && line[hashes] == '#') hashes++;
         if (hashes == 0 || hashes >= line.Length || line[hashes] != ' ') return false;
         heading = line[(hashes + 1)..].Trim();
+        level = hashes;
         return heading.Length > 0;
     }
 
@@ -403,13 +671,23 @@ public sealed record VerifiedWindowsOffer(
     string Sha256,
     bool AuthenticodeSigned)
 {
-    public ParsedReleaseNotes ParsedNotes => ReleaseNotesParser.Parse(ReleaseNotes, PublishedAt);
+    public ParsedReleaseNotes ParsedNotes => ReleaseNotesParser.Parse(ReleaseNotes, PublishedAt, ReleaseNotesPlatform.Windows);
     public string VersionText => $"v{Release.Version}";
 
-    public string CardHeadline =>
-        !string.IsNullOrWhiteSpace(ParsedNotes.Headline)
-            ? ParsedNotes.Headline!
-            : "点击查看更新内容";
+    public string CardHeadline
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(ParsedNotes.Headline))
+            {
+                return ParsedNotes.Headline!;
+            }
+            var first = ParsedNotes.Blocks.FirstOrDefault(b => b.Kind != ReleaseNoteBlockKind.Heading);
+            return first is not null && !string.IsNullOrWhiteSpace(first.Text)
+                ? first.Text
+                : "点击查看更新内容";
+        }
+    }
 }
 
 public enum WindowsUpdatePhase

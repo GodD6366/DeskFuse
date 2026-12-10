@@ -29,7 +29,16 @@ struct PermissionFlowTests {
 
     // MARK: - Snapshot & Permission Metadata
 
-    @Test("Accessibility requires both AX trust and post event access")
+    @Test("Core onboarding includes accessibility, input monitoring, and screen recording while Wi-Fi and microphone stay on demand")
+    func coreAndOptionalPermissionPartitionMatchesProductPolicy() {
+        #expect(DeskFusePermission.onboardingCore == [.accessibility, .inputMonitoring, .screenRecording])
+        #expect(DeskFusePermission.onboardingOptional == [.location, .microphone])
+        #expect(DeskFusePermission.screenRecording.isCoreOnboarding == true)
+        #expect(DeskFusePermission.location.isCoreOnboarding == false)
+        #expect(DeskFusePermission.microphone.isCoreOnboarding == false)
+    }
+
+    @Test("Accessibility requires both AX trust and post event access, and fresh TCC probe surfaces pending relaunch")
     func accessibilityRequiresTrustAndPostAccess() {
         let missingPost = DeskFusePermissionSnapshot.make(
             inputEnvironment: MacInputEnvironment(
@@ -46,7 +55,7 @@ struct PermissionFlowTests {
         #expect(!missingPost.isGranted(.accessibility))
         #expect(missingPost.missingCorePermissions == [.accessibility])
 
-        let grantedBoth = DeskFusePermissionSnapshot.make(
+        let grantedAllCore = DeskFusePermissionSnapshot.make(
             inputEnvironment: MacInputEnvironment(
                 accessibilityTrusted: true,
                 listenAccess: true,
@@ -56,11 +65,37 @@ struct PermissionFlowTests {
             ),
             wifiPermission: .notDetermined,
             microphonePermission: .notDetermined,
-            screenCaptureAllowed: false
+            screenCaptureAllowed: true
         )
-        #expect(grantedBoth.isGranted(.accessibility))
-        #expect(grantedBoth.corePermissionsReady)
-        #expect(grantedBoth.missingCorePermissions.isEmpty)
+        #expect(grantedAllCore.isGranted(.accessibility))
+        #expect(grantedAllCore.isGranted(.screenRecording))
+        #expect(grantedAllCore.corePermissionsReady)
+        #expect(grantedAllCore.missingCorePermissions.isEmpty)
+
+        // Fresh TCC probe detects newly granted Input Monitoring & Screen Recording even when
+        // in-process CoreGraphics preflight still returns negatively cached false.
+        let pendingRelaunch = DeskFusePermissionSnapshot.make(
+            inputEnvironment: MacInputEnvironment(
+                accessibilityTrusted: true,
+                listenAccess: false,
+                postAccess: true,
+                secureInput: false,
+                capsLock: false
+            ),
+            wifiPermission: .notDetermined,
+            microphonePermission: .notDetermined,
+            screenCaptureAllowed: false,
+            freshTCCProbe: FreshTCCProbeResult(
+                accessibility: true,
+                post: true,
+                listen: true,
+                screenRecording: true
+            )
+        )
+        #expect(pendingRelaunch[.accessibility] == .granted)
+        #expect(pendingRelaunch[.inputMonitoring] == .grantedPendingRelaunch)
+        #expect(pendingRelaunch[.screenRecording] == .grantedPendingRelaunch)
+        #expect(pendingRelaunch.permissionsPendingRelaunch == [.inputMonitoring, .screenRecording])
     }
 
     @Test("Floating drag guide applies only to drag-capable privacy panes")
@@ -93,8 +128,23 @@ struct PermissionFlowTests {
             inputMonitoring: .granted,
             location: .notDetermined,
             microphone: .notDetermined,
+            screenRecording: .granted
+        )
+        let missingScreenRecordingOnly = DeskFusePermissionSnapshot(
+            accessibility: .granted,
+            inputMonitoring: .granted,
+            location: .notDetermined,
+            microphone: .notDetermined,
             screenRecording: .notDetermined
         )
+
+        #expect(PermissionOnboardingPolicy.shouldPresentOnboarding(
+            completed: false,
+            snapshot: missingScreenRecordingOnly,
+            isHeadlessCheck: false,
+            migrationBlocking: false,
+            hasStartupError: false
+        ))
 
         #expect(PermissionOnboardingPolicy.shouldPresentOnboarding(
             completed: false,
@@ -196,7 +246,7 @@ struct PermissionFlowTests {
             inputMonitoring: .granted,
             location: .notDetermined,
             microphone: .notDetermined,
-            screenRecording: .notDetermined
+            screenRecording: .granted
         )
         coordinator.evaluateOnboardingIfNeeded(
             completed: false,
@@ -298,7 +348,7 @@ struct PermissionFlowTests {
         _ = NSApplication.shared
         let missing = DeskFusePermissionSnapshot(
             accessibility: .notDetermined,
-            inputMonitoring: .granted,
+            inputMonitoring: .grantedPendingRelaunch,
             location: .notDetermined,
             microphone: .denied,
             screenRecording: .notDetermined
@@ -307,13 +357,14 @@ struct PermissionFlowTests {
             snapshotProvider: { missing },
             authorizeHandler: { _, _ in }
         )
+        coordinator.canRelaunchApp = { true }
         let request = PermissionPromptRequest(kind: .onboarding(manual: false))
         let hosting = NSHostingView(rootView: PermissionPromptView(coordinator: coordinator, request: request))
         hosting.appearance = NSAppearance(named: appearance)
-        hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 492)
+        hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 564)
         hosting.layoutSubtreeIfNeeded()
         #expect(hosting.fittingSize.width >= 500)
-        #expect(hosting.fittingSize.height >= 400)
+        #expect(hosting.fittingSize.height >= 450)
         coordinator.teardown()
     }
 }

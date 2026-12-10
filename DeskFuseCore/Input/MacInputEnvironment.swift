@@ -11,6 +11,46 @@ import Foundation
 /// the real gate on every post/tap; the snapshot only decides when we stop.
 public struct MacInputEnvironment: Equatable, Sendable {
     private static let cache = Mutex<(value: MacInputEnvironment, expiresAt: ContinuousClock.Instant, refreshing: Bool)?>(nil)
+    private static let liveListenAccess = Mutex<Bool>(false)
+
+    /// Clears the short-lived snapshot cache so subsequent callers sample fresh TCC state.
+    public static func invalidateCache() {
+        cache.withLock { $0 = nil }
+    }
+
+    /// Records whether a live listen-only `CGEventTap` succeeded in this process despite
+    /// `CGPreflightListenEventAccess()` returning a stale cached `false`.
+    public static func setLiveListenAccessVerified(_ verified: Bool) {
+        liveListenAccess.withLock { $0 = verified }
+        invalidateCache()
+    }
+
+    /// Verifies whether this running process can already open a passive listen-only event tap.
+    /// Only invoke after a fresh TCC probe confirmed `kTCCServiceListenEvent` is granted so
+    /// this check never triggers an unexpected macOS permission prompt.
+    @discardableResult
+    public static func probeLiveListenAccessAfterTCCGrant() -> Bool {
+        if CGPreflightListenEventAccess() {
+            setLiveListenAccessVerified(true)
+            return true
+        }
+        let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .listenOnly,
+            eventsOfInterest: mask,
+            callback: { _, _, event, _ in Unmanaged.passUnretained(event) },
+            userInfo: nil
+        )
+        if let tap {
+            CFMachPortInvalidate(tap)
+            setLiveListenAccessVerified(true)
+            return true
+        }
+        setLiveListenAccessVerified(false)
+        return false
+    }
 
     /// At most 250 ms stale; refreshed off the calling thread so a hot path never blocks.
     public static func cached() -> Self {
@@ -54,10 +94,16 @@ public struct MacInputEnvironment: Equatable, Sendable {
     }
 
     public static func current() -> Self {
-        Self(
-            accessibilityTrusted: AXIsProcessTrusted(),
-            listenAccess: CGPreflightListenEventAccess(),
-            postAccess: CGPreflightPostEventAccess(),
+        let trusted = AXIsProcessTrusted()
+        // `CGPreflightPostEventAccess()` caches `false` for the lifetime of the running process on
+        // macOS even after Accessibility is granted live in System Settings; `AXIsProcessTrusted()`
+        // updates immediately and grants CGEvent posting under `kTCCServiceAccessibility`.
+        let post = CGPreflightPostEventAccess() || trusted
+        let listen = CGPreflightListenEventAccess() || liveListenAccess.withLock { $0 }
+        return Self(
+            accessibilityTrusted: trusted,
+            listenAccess: listen,
+            postAccess: post,
             secureInput: IsSecureEventInputEnabled(),
             capsLock: CGEventSource.flagsState(.combinedSessionState).contains(.maskAlphaShift)
         )

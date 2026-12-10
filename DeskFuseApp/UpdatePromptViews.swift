@@ -644,7 +644,7 @@ struct UpdateReleaseSheet: View {
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         case .github:
-            Text("该版本暂未附带详细更新说明，可点击左下角「完整发行说明」在浏览器中查看本次发布的全部变更。")
+            Text("该版本暂无 macOS 专项更新说明，可点击左下角「完整发行说明」在浏览器中查看本次发布的全部变更。")
                 .font(DFType.detail)
                 .dfSecondaryText()
                 .lineSpacing(3)

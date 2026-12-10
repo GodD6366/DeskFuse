@@ -1317,16 +1317,22 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
               state["CGSSessionScreenIsLocked"] as? Bool != true else {
             throw RemoteHostCaptureError.screenLocked
         }
-        guard CGPreflightScreenCaptureAccess() else {
+        guard ScreenCaptureAccessState.isGranted else {
             throw RemoteHostCaptureError.permissionDenied
         }
     }
 
     private static func fetchShareableContent() async throws -> SCShareableContent {
         do {
-            return try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            ScreenCaptureAccessState.markLiveVerified(true)
+            return content
         } catch {
-            throw mapError(error)
+            let mapped = mapError(error)
+            if case .permissionDenied = mapped {
+                ScreenCaptureAccessState.markLiveVerified(false)
+            }
+            throw mapped
         }
     }
 

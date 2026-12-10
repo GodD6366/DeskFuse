@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import DeskFuseAppSupport
 @preconcurrency import ScreenCaptureKit
 
 /// Per-display wallpaper previews for the screen layout canvas and the peer.
@@ -16,7 +17,7 @@ final class ScreenWallpaper: ObservableObject {
     }
 
     @Published private(set) var previews: [String: Preview] = [:]
-    @Published private(set) var captureAllowed = CGPreflightScreenCaptureAccess()
+    @Published private(set) var captureAllowed = ScreenCaptureAccessState.isGranted
     private var refreshing: Task<Void, Never>?
     private var refreshAgain = false
     private var storeMonitor: DispatchSourceFileSystemObject?
@@ -111,12 +112,12 @@ final class ScreenWallpaper: ObservableObject {
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
-        captureAllowed = CGPreflightScreenCaptureAccess()
+        captureAllowed = ScreenCaptureAccessState.isGranted
     }
 
     private func capture() async {
         // Never trigger the system screen-recording prompt just to draw a preview.
-        captureAllowed = CGPreflightScreenCaptureAccess()
+        captureAllowed = ScreenCaptureAccessState.isGranted
         let content = captureAllowed
             ? try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) : nil
         let wallpaperWindows = (content?.windows ?? []).filter { window in

@@ -75,6 +75,21 @@ final class NativeUpdateModel: ObservableObject {
             if let headline = releaseNotes.headline, !headline.isEmpty {
                 return headline
             }
+            for block in releaseNotes.blocks {
+                let candidate: String? = switch block {
+                case let .bullet(text), let .paragraph(text): text
+                case .heading, .quote: nil
+                }
+                if let candidate {
+                    let cleaned = candidate
+                        .replacingOccurrences(of: "**", with: "")
+                        .replacingOccurrences(of: "`", with: "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty {
+                        return cleaned
+                    }
+                }
+            }
             switch source {
             case .github:
                 return "点击查看更新内容"
@@ -122,6 +137,7 @@ final class NativeUpdateModel: ObservableObject {
     private var autoPushedPairs: [String: String] = [:]
 
     var installationBlocked: @MainActor () -> Bool = { false }
+    var onWillHandoffToHelper: (@MainActor () -> Void)?
 
     private(set) var handoffToHelper = false
 
@@ -129,6 +145,8 @@ final class NativeUpdateModel: ObservableObject {
     private var started = false
     private var isEphemeral = false
     private var activeTask: Task<Void, Never>?
+    private var activeGitHubCheckTask: Task<Void, Never>?
+    private var activeGitHubCheckUserInitiated = false
     private var activePeerDownloadSession: DevicesPeerSession?
     private var localPackageTask: Task<NativeUpdateConnection.LocalPackage, any Error>?
     private var periodicCheckTask: Task<Void, Never>?
@@ -369,6 +387,10 @@ final class NativeUpdateModel: ObservableObject {
         periodicCheckTask = nil
         wakeCheckTask?.cancel()
         wakeCheckTask = nil
+        activeGitHubCheckTask?.cancel()
+        activeGitHubCheckTask = nil
+        activeGitHubCheckUserInitiated = false
+        isBackgroundChecking = false
         if let wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
@@ -602,8 +624,23 @@ final class NativeUpdateModel: ObservableObject {
     }
 
     func checkGitHubUpdates(userInitiated: Bool = true) async {
-        guard !isBusy, !isBackgroundChecking else { return }
+        // If a background check is already running and the user clicks "检查更新",
+        // promote the in-flight check to user-initiated and await its real result instead of
+        // silently returning and falsely reporting "已是最新版本".
+        if let existing = activeGitHubCheckTask {
+            if userInitiated, !activeGitHubCheckUserInitiated {
+                activeGitHubCheckUserInitiated = true
+                clearDismissedUpdateCard()
+                lastFailureWasInstall = false
+                phase = .checking
+                statusNote = nil
+            }
+            await existing.value
+            return
+        }
+        guard !isBusy else { return }
         lastCheckAttemptAt = now()
+        activeGitHubCheckUserInitiated = userInitiated
         if userInitiated {
             clearDismissedUpdateCard()
             lastFailureWasInstall = false
@@ -612,45 +649,53 @@ final class NativeUpdateModel: ObservableObject {
         } else {
             isBackgroundChecking = true
         }
-        defer {
-            if !userInitiated {
-                isBackgroundChecking = false
+        let checkTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isBackgroundChecking = false
+                self.activeGitHubCheckTask = nil
+                self.activeGitHubCheckUserInitiated = false
             }
-        }
-        let previousOfferID = githubOffer?.release.releaseID
-        do {
-            let latest = try await githubClient.checkLatest(architecture: architecture)
-            lastCheckedAt = now()
-            githubOffer = latest
-            if userInitiated {
-                phase = .idle
-            } else if case .failed = phase {
-                if !lastFailureWasInstall || latest?.release.releaseID != previousOfferID {
-                    phase = .idle
-                    lastFailureWasInstall = false
+            let previousOfferID = self.githubOffer?.release.releaseID
+            do {
+                let latest = try await self.githubClient.checkLatest(architecture: self.architecture)
+                let effectiveUserInitiated = userInitiated || self.activeGitHubCheckUserInitiated
+                self.lastCheckedAt = self.now()
+                self.githubOffer = latest
+                if effectiveUserInitiated {
+                    self.phase = .idle
+                } else if case .failed = self.phase {
+                    if !self.lastFailureWasInstall || latest?.release.releaseID != previousOfferID {
+                        self.phase = .idle
+                        self.lastFailureWasInstall = false
+                    }
+                }
+                if let latest {
+                    if NativeUpdateInstaller.isQuarantined(latest.release.releaseID) {
+                        if effectiveUserInitiated {
+                            self.statusNote = "版本 \(latest.release.displayLabel) 上次验证失败，已跳过"
+                        }
+                    } else if let currentRelease = self.currentRelease, !latest.release.isNewer(than: currentRelease) {
+                        if effectiveUserInitiated {
+                            self.statusNote = "已是最新版本"
+                        }
+                    } else {
+                        self.statusNote = "发现新版本 \(latest.release.displayLabel)"
+                    }
+                } else if effectiveUserInitiated {
+                    self.statusNote = "暂未找到适用于当前架构的发行版"
+                }
+            } catch {
+                let effectiveUserInitiated = userInitiated || self.activeGitHubCheckUserInitiated
+                DFLog.warning("update", "检查 GitHub 更新失败：\(error.localizedDescription)")
+                if effectiveUserInitiated {
+                    self.lastFailureWasInstall = false
+                    self.phase = .failed(error.localizedDescription)
                 }
             }
-            if let latest {
-                if NativeUpdateInstaller.isQuarantined(latest.release.releaseID) {
-                    if userInitiated {
-                        statusNote = "版本 \(latest.release.displayLabel) 上次验证失败，已跳过"
-                    }
-                } else if let currentRelease, !latest.release.isNewer(than: currentRelease) {
-                    if userInitiated {
-                        statusNote = "已是最新版本"
-                    }
-                } else {
-                    statusNote = "发现新版本 \(latest.release.displayLabel)"
-                }
-            } else if userInitiated {
-                statusNote = "暂未找到适用于当前架构的发行版"
-            }
-        } catch {
-            if userInitiated {
-                lastFailureWasInstall = false
-                phase = .failed(error.localizedDescription)
-            }
         }
+        activeGitHubCheckTask = checkTask
+        await checkTask.value
     }
 
     func installGitHubUpdate() {
@@ -675,6 +720,7 @@ final class NativeUpdateModel: ObservableObject {
             phase = .failed("当前已安装不低于该版本的 DeskFuse")
             return
         }
+        DFLog.info("update", "开始从 GitHub 下载更新：\(offer.release.displayLabel)（\(offer.size) 字节）")
         lastFailureWasInstall = false
         statusNote = nil
         phase = .downloading(source: "GitHub", received: 0, total: offer.size)
@@ -1076,6 +1122,7 @@ final class NativeUpdateModel: ObservableObject {
     }
 
     private func reportInstallFailure(_ error: any Error, release: ReleaseVersion) {
+        DFLog.error("update", "安装更新 \(release.displayLabel) 失败", error: error)
         lastFailureWasInstall = true
         phase = .failed(error.localizedDescription)
         guard let error = error as? NativeUpdateError, error.invalidatesRelease else { return }
@@ -1092,6 +1139,7 @@ final class NativeUpdateModel: ObservableObject {
         sha256: String,
         architecture: UpdateArchitecture
     ) async throws {
+        DFLog.info("update", "开始校验并暂存安装包：\(release.displayLabel)")
         phase = .staging
         let artifact = UpdateArtifactDescriptor(
             target: architecture.artifactTarget,
@@ -1136,6 +1184,7 @@ final class NativeUpdateModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let notice = NativeUpdateInstaller.recover()?.failureNotice ?? "更新助手未能完成安装，请重试"
+                DFLog.error("update", "外部更新助手异常退出（code=\(process.terminationStatus)）：\(notice)")
                 self.lastFailureWasInstall = true
                 self.phase = .failed(notice)
                 self.handoffToHelper = false
@@ -1144,6 +1193,11 @@ final class NativeUpdateModel: ObservableObject {
         launched = true
         handoffToHelper = true
         phase = .launchingHelper
+        DFLog.info("update", "外部更新助手已启动，准备退出主程序以替换安装 \(release.displayLabel)")
+        // Close open modal sheets (such as UpdateReleaseSheet) before requesting NSApp.terminate:
+        // AppKit silently cancels `terminate(nil)` whenever any window has an attached sheet,
+        // which otherwise strands DeskFuseUpdateHelper until its 60s parent-exit timeout.
+        onWillHandoffToHelper?()
         // Never call terminate from inside this MainActor job: its nested shouldTerminate run loop cannot
         // drain the serial main queue, so the terminateLater reply Task never runs (deadlock seen on 381).
         MainRunLoopTerminationScheduler.scheduleDefaultTerminate()

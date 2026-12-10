@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import Combine
 import CoreGraphics
 import DeskFuseAppSupport
@@ -27,14 +28,20 @@ final class PermissionCoordinator: ObservableObject {
     var onRelaunchRequested: () -> Void = {}
     var isHeadlessMode = false
 
+    private final class FreshProbeBox {
+        var value: FreshTCCProbeResult?
+    }
+
     private let snapshotProvider: @MainActor () -> DeskFusePermissionSnapshot
-    private let asyncSnapshotProvider: (@MainActor () async -> DeskFusePermissionSnapshot)?
+    private let asyncSnapshotProvider: (@MainActor (Bool) async -> DeskFusePermissionSnapshot)?
     private let customAuthorizeHandler: ((DeskFusePermission, CGRect?) -> Void)?
     private let wifiObserver = NativeWifiEnvironmentObserver()
     private var standaloneController: PermissionPromptWindowController?
     private var pendingGrantedAction: (() -> Void)?
     private var autoDismissTask: Task<Void, Never>?
     private var livePollTask: Task<Void, Never>?
+    private var liveProbeTask: Task<Void, Never>?
+    private let lastFreshTCCProbe: FreshProbeBox
     private var liveObserverCount = 0
     private var cancellables = Set<AnyCancellable>()
     private var currentAppearance: NSAppearance?
@@ -48,23 +55,84 @@ final class PermissionCoordinator: ObservableObject {
         guideController: PermissionFlowGuideController? = nil,
         authorizeHandler: ((DeskFusePermission, CGRect?) -> Void)? = nil
     ) {
-        let resolvedProvider: @MainActor () -> DeskFusePermissionSnapshot = snapshotProvider ?? { .current() }
+        let wifi = wifiObserver
+        let probeBox = FreshProbeBox()
+        self.lastFreshTCCProbe = probeBox
+        let resolvedProvider: @MainActor () -> DeskFusePermissionSnapshot = snapshotProvider ?? {
+            wifi.refreshNow()
+            return DeskFusePermissionSnapshot.current(
+                wifiPermission: wifi.permissionState,
+                freshTCCProbe: probeBox.value
+            )
+        }
         self.snapshotProvider = resolvedProvider
         if snapshotProvider == nil {
-            self.asyncSnapshotProvider = {
-                let wifi = NativeWifiEnvironmentObserver.currentPermissionState()
+            self.asyncSnapshotProvider = { probeFreshTCC in
+                wifi.refreshNow()
+                let wifiState = wifi.permissionState
+                let previousInput = MacInputEnvironment.current()
+                let needsTCCProbe = probeFreshTCC
+                    || !previousInput.accessibilityTrusted
+                    || !previousInput.postAccess
+                    || !previousInput.listenAccess
+                    || !ScreenCaptureAccessState.isGranted
+
+                let freshProbe: FreshTCCProbeResult?
+                if needsTCCProbe {
+                    let probed = await Task.detached(priority: .utility) {
+                        DeskFusePermissionProbe.probeViaFreshProcess()
+                    }.value
+                    if let probed {
+                        probeBox.value = probed
+                    }
+                    freshProbe = probed ?? probeBox.value
+                } else {
+                    probeBox.value = nil
+                    freshProbe = nil
+                }
+
+                // Reconcile live capabilities whenever the fresh out-of-process TCC probe
+                // confirms a newly granted (or revoked) permission, avoiding unnecessary prompts
+                // while overcoming CoreGraphics's process-lifetime negative preflight cache.
+                if let freshProbe {
+                    if freshProbe.listen {
+                        if !CGPreflightListenEventAccess() {
+                            _ = await Task.detached(priority: .utility) {
+                                MacInputEnvironment.probeLiveListenAccessAfterTCCGrant()
+                            }.value
+                        }
+                    } else {
+                        MacInputEnvironment.setLiveListenAccessVerified(false)
+                    }
+
+                    if freshProbe.screenRecording {
+                        if !ScreenCaptureAccessState.isGranted {
+                            let becameLive = await ScreenCaptureAccessState.probeLive()
+                            if becameLive {
+                                Task { @MainActor in
+                                    await ScreenWallpaper.shared.refresh()
+                                }
+                            }
+                        }
+                    } else {
+                        ScreenCaptureAccessState.markLiveVerified(false)
+                    }
+                }
+
                 let sampled = await Task.detached(priority: .utility) {
                     (
                         MacInputEnvironment.current(),
                         NativeAudioCapture.microphonePermission,
-                        CGPreflightScreenCaptureAccess()
+                        ScreenCaptureAccessState.isGranted
                     )
                 }.value
+
                 return DeskFusePermissionSnapshot.make(
                     inputEnvironment: sampled.0,
-                    wifiPermission: wifi,
+                    wifiPermission: wifiState,
                     microphonePermission: sampled.1,
-                    screenCaptureAllowed: sampled.2
+                    screenCaptureAllowed: sampled.2,
+                    freshTCCProbe: freshProbe
                 )
             }
         } else {
@@ -86,17 +154,22 @@ final class PermissionCoordinator: ObservableObject {
             .store(in: &cancellables)
 
         self.guideController.onPermissionGranted = { [weak self] _ in
-            self?.refresh()
+            self?.refreshLive(probeFreshTCC: true)
         }
 
         self.guideController.onGuideClosed = { [weak self] in
-            self?.refresh()
+            self?.refreshLive(probeFreshTCC: true)
         }
 
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
-                self?.refresh()
+                guard let self else { return }
+                let shouldProbe = self.liveObserverCount > 0
+                    || self.activeRequest != nil
+                    || !self.attemptedRelaunchSensitive.isEmpty
+                    || !self.snapshot.permissionsPendingRelaunch.isEmpty
+                self.refreshLive(probeFreshTCC: shouldProbe)
             }
             .store(in: &cancellables)
     }
@@ -105,25 +178,39 @@ final class PermissionCoordinator: ObservableObject {
 
     @discardableResult
     func refresh() -> DeskFusePermissionSnapshot {
+        MacInputEnvironment.invalidateCache()
         let next = snapshotProvider()
         applySnapshot(next)
         return next
     }
 
-    func refreshAsync() {
+    func refreshAsync(probeFreshTCC: Bool = false) {
         guard let asyncSnapshotProvider else {
             refresh()
             return
         }
-        Task { @MainActor [weak self] in
-            let next = await asyncSnapshotProvider()
-            self?.applySnapshot(next)
+        if liveProbeTask != nil, !probeFreshTCC {
+            return
         }
+        liveProbeTask?.cancel()
+        liveProbeTask = Task { @MainActor [weak self] in
+            defer { self?.liveProbeTask = nil }
+            let next = await asyncSnapshotProvider(probeFreshTCC)
+            guard !Task.isCancelled, let self else { return }
+            self.applySnapshot(next)
+        }
+    }
+
+    /// Triggers an immediate synchronous refresh followed by an off-main fresh TCC probe
+    /// (breaking through macOS's cached `CGPreflight*` state when permissions were toggled).
+    func refreshLive(probeFreshTCC: Bool = true) {
+        _ = refresh()
+        refreshAsync(probeFreshTCC: probeFreshTCC)
     }
 
     func beginLiveObservation() {
         liveObserverCount += 1
-        refresh()
+        refreshLive(probeFreshTCC: true)
         reconcileLivePolling()
     }
 
@@ -137,9 +224,12 @@ final class PermissionCoordinator: ObservableObject {
         if shouldPoll, livePollTask == nil {
             livePollTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(1200))
+                    try? await Task.sleep(for: .milliseconds(1400))
                     guard !Task.isCancelled, let self else { return }
-                    self.refreshAsync()
+                    let missingTCC = !self.snapshot.isGranted(.accessibility)
+                        || !self.snapshot.isGranted(.inputMonitoring)
+                        || !self.snapshot.isGranted(.screenRecording)
+                    self.refreshAsync(probeFreshTCC: missingTCC)
                 }
             }
         } else if !shouldPoll {
@@ -275,9 +365,32 @@ final class PermissionCoordinator: ObservableObject {
 
         let currentStatus = refresh()[permission]
         switch permission {
-        case .accessibility, .inputMonitoring, .screenRecording:
-            attemptedRelaunchSensitive.insert(permission)
-            guideController.authorize(permission, sourceFrameInScreen: sourceFrameInScreen)
+        case .accessibility:
+            // Register DeskFuse in System Settings' Accessibility list so users can toggle it directly.
+            let promptOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            if AXIsProcessTrustedWithOptions(promptOptions) {
+                refreshLive(probeFreshTCC: true)
+                return
+            }
+            attemptedRelaunchSensitive.insert(.accessibility)
+            guideController.authorize(.accessibility, sourceFrameInScreen: sourceFrameInScreen)
+
+        case .inputMonitoring:
+            if CGRequestListenEventAccess() {
+                refreshLive(probeFreshTCC: true)
+                return
+            }
+            attemptedRelaunchSensitive.insert(.inputMonitoring)
+            guideController.authorize(.inputMonitoring, sourceFrameInScreen: sourceFrameInScreen)
+
+        case .screenRecording:
+            if CGRequestScreenCaptureAccess() {
+                ScreenCaptureAccessState.markLiveVerified(true)
+                refreshLive(probeFreshTCC: true)
+                return
+            }
+            attemptedRelaunchSensitive.insert(.screenRecording)
+            guideController.authorize(.screenRecording, sourceFrameInScreen: sourceFrameInScreen)
 
         case .microphone:
             if currentStatus == .notDetermined {
@@ -325,6 +438,8 @@ final class PermissionCoordinator: ObservableObject {
         autoDismissTask = nil
         livePollTask?.cancel()
         livePollTask = nil
+        liveProbeTask?.cancel()
+        liveProbeTask = nil
         pendingGrantedAction = nil
         inWindowRequest = nil
         standaloneRequest = nil

@@ -299,4 +299,95 @@ struct NativeUpdateSchedulerTests {
         #expect(model.shouldShowSidebarUpdateCard)
         #expect(model.activeUpdatePrompt?.versionText == "v0.14.0")
     }
+
+    @Test func manualCheckPromotesInFlightBackgroundCheckAndFiltersWindowsCardHeadline() async throws {
+        let bundle = try Self.makeMockGitHubBundle(version: "0.13.3", buildNumber: 617)
+        defer { try? FileManager.default.removeItem(at: bundle.deletingLastPathComponent()) }
+        let (runtime, cleanupRuntime) = Self.makeRuntime()
+        defer { cleanupRuntime() }
+
+        let defaultsSuite = "com.deskfuse.test.updates.promote.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: defaultsSuite))
+        defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+
+        let feed = StubReleaseFeed(fixture: .init(
+            version: "0.13.4",
+            buildNumber: 620,
+            releaseID: UUID().uuidString.lowercased(),
+            body: "— 2026-12-09 · Windows 安装包启动失败修复\n\n- 修复 Windows 版装好后启动失败。\n- 设备页去掉多余装饰：本机图标不再带选中圆圈。",
+            publishedAt: "2026-12-09T15:41:11Z"
+        ))
+        let client = NativeGitHubUpdateClient { url, _ in
+            try await Task.sleep(for: .milliseconds(80))
+            return try await feed.fetch(url)
+        }
+
+        let model = NativeUpdateModel(
+            runtime: runtime,
+            bundleURL: bundle,
+            githubClient: client,
+            automaticCheckInterval: 12 * 60 * 60,
+            initialCheckDelay: .seconds(3600),
+            userDefaults: defaults
+        )
+        model.start(ephemeral: false)
+        defer { model.stop() }
+
+        // Start a slow background check, then trigger a manual check while it is still running.
+        let bgTask = Task { await model.checkGitHubUpdates(userInitiated: false) }
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(model.isBackgroundChecking)
+
+        await model.checkForUpdates()
+        await bgTask.value
+
+        #expect(model.phase == .idle)
+        #expect(model.hasNewerGitHubOffer)
+        #expect(model.statusNote == "发现新版本 0.13.4 (620)")
+        let prompt = try #require(model.activeUpdatePrompt)
+        #expect(!prompt.cardHeadline.contains("Windows"))
+        #expect(prompt.cardHeadline.contains("设备页去掉多余装饰"))
+    }
+
+    @Test func terminationSchedulerDismissesAttachedSheetBeforeTerminating() async throws {
+        _ = NSApplication.shared
+        let host = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 220),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        host.isReleasedWhenClosed = false
+        let sheet = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        sheet.isReleasedWhenClosed = false
+        host.orderFront(nil)
+        defer {
+            if let attached = host.attachedSheet {
+                host.endSheet(attached)
+            }
+            sheet.orderOut(nil)
+            host.orderOut(nil)
+        }
+        host.beginSheet(sheet) { _ in }
+        #expect(host.attachedSheet != nil)
+
+        var terminated = false
+        let scheduler = MainRunLoopTerminationScheduler(performTerminate: {
+            #expect(host.attachedSheet == nil)
+            terminated = true
+        })
+        scheduler.schedule()
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !terminated, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(terminated)
+        #expect(host.attachedSheet == nil)
+    }
 }

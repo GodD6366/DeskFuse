@@ -29,6 +29,20 @@ final class MainRunLoopTerminationScheduler {
         self.performTerminate = performTerminate
     }
 
+    /// Ends all window-attached sheets and active modal sessions so AppKit does not silently
+    /// cancel `NSApp.terminate(nil)` (for example when `UpdateReleaseSheet` or `PermissionPromptView` is open).
+    static func dismissAttachedSheetsAndModals() {
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet, returnCode: .cancel)
+                sheet.orderOut(nil)
+            }
+        }
+        if NSApp.modalWindow != nil {
+            NSApp.abortModal()
+        }
+    }
+
     func schedule() {
         guard !scheduled else { return }
         scheduled = true
@@ -36,6 +50,7 @@ final class MainRunLoopTerminationScheduler {
         CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
             MainActor.assumeIsolated {
                 self?.scheduled = false
+                Self.dismissAttachedSheetsAndModals()
                 action()
             }
         }
@@ -45,6 +60,7 @@ final class MainRunLoopTerminationScheduler {
     static func scheduleDefaultTerminate() {
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
             MainActor.assumeIsolated {
+                Self.dismissAttachedSheetsAndModals()
                 NSApp.terminate(nil)
             }
         }
@@ -576,14 +592,38 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func relaunchInstalledApplication() {
         let appURL = Bundle.main.bundleURL.standardizedFileURL
         guard appURL.pathExtension.lowercased() == "app" else { return }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, error in
-            Task { @MainActor in
-                if let error {
-                    DFLog.error("permissions", "重新打开 DeskFuse 失败", error: error)
-                } else {
-                    MainRunLoopTerminationScheduler.scheduleDefaultTerminate()
+        permissionCoordinator.dismissActivePrompt(markOnboardingCompleted: false)
+        controller?.state.updateSheetPresented = false
+        MainRunLoopTerminationScheduler.dismissAttachedSheetsAndModals()
+
+        // Wait for this process to exit completely before opening a fresh instance so macOS
+        // reloads TCC permissions cleanly and the new instance never collides with our locks/ports.
+        let watcher = Process()
+        watcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        watcher.arguments = [
+            "-c",
+            #"pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ]; do sleep 0.1; i=$((i+1)); done; /usr/bin/open -n "$app""#,
+            "_",
+            String(getpid()),
+            appURL.path,
+        ]
+        watcher.standardInput = FileHandle.nullDevice
+        watcher.standardOutput = FileHandle.nullDevice
+        watcher.standardError = FileHandle.nullDevice
+        do {
+            try watcher.run()
+            MainRunLoopTerminationScheduler.scheduleDefaultTerminate()
+        } catch {
+            DFLog.error("permissions", "启动重启守护脚本失败，回退直接打开", error: error)
+            let configuration = NSWorkspace.OpenConfiguration()
+            configuration.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, openError in
+                Task { @MainActor in
+                    if let openError {
+                        DFLog.error("permissions", "重新打开 DeskFuse 失败", error: openError)
+                    } else {
+                        MainRunLoopTerminationScheduler.scheduleDefaultTerminate()
+                    }
                 }
             }
         }
@@ -754,6 +794,32 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return self.maintenanceActive || self.startupMigrationCheckInProgress || self.autoMigrationRunning ||
                 self.autoMigration.phase == .migrating || self.migrationController?.model.busy == true ||
                 self.audioComponents.busy || self.legacyCleanup.removing != nil
+        }
+        runtime.updates.onWillHandoffToHelper = { [weak self] in
+            guard let self else { return }
+            self.controller?.state.updateSheetPresented = false
+            self.permissionCoordinator.dismissActivePrompt(markOnboardingCompleted: false)
+            MainRunLoopTerminationScheduler.dismissAttachedSheetsAndModals()
+            // Watchdog: if AppKit still blocks `NSApp.terminate(nil)` (e.g. active menu tracking
+            // or system modal), shut down cleanly and exit so DeskFuseUpdateHelper never times out.
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, self.runtime?.updates.handoffToHelper == true, !self.terminationInProgress else { return }
+                self.terminationInProgress = true
+                DFLog.warning("update", "AppKit 延迟响应更新退出，执行更新专用清理退出")
+                MainRunLoopTerminationScheduler.dismissAttachedSheetsAndModals()
+                let runtimeToClose = self.runtime
+                let closeDone = UpdateQuitReply()
+                let finish: @MainActor () -> Void = { [weak self] in
+                    guard !closeDone.done else { return }
+                    closeDone.done = true
+                    self?.teardownHistoryPanel()
+                    DiagnosticLog.shared.markCleanExit()
+                    exit(0)
+                }
+                Task { try? await runtimeToClose?.close(); finish() }
+                Task { try? await Task.sleep(for: .seconds(8)); finish() }
+            }
         }
     }
 
@@ -1780,6 +1846,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 @main
 struct DeskFuseNativeApp {
     @MainActor static func main() {
+        if CommandLine.arguments.contains("--probe-permissions") {
+            exit(DeskFusePermissionProbe.runAndPrintJSON())
+        }
         #if DEBUG
         let skipCodesign = CommandLine.arguments.contains("--skip-codesign-for-testing")
         #else

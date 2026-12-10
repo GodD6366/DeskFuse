@@ -128,10 +128,17 @@ private func runUpdateHelper() -> Int32 {
         }
         #endif
         selfTest.arguments = testArgs
+        let errPipe = Pipe()
         selfTest.standardInput = FileHandle.nullDevice
         selfTest.standardOutput = FileHandle.nullDevice
-        selfTest.standardError = FileHandle.nullDevice
+        selfTest.standardError = errPipe
         try selfTest.run()
+        let errOutput = Mutex(Data())
+        let errGroup = DispatchGroup()
+        DispatchQueue.global(qos: .utility).async(group: errGroup) {
+            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            errOutput.withLock { $0 = data }
+        }
 
         let selfTestDeadline = ContinuousClock.now + .seconds(UpdateLimits.selfTestTimeoutSeconds)
         while selfTest.isRunning {
@@ -142,12 +149,18 @@ private func runUpdateHelper() -> Int32 {
                     kill(selfTest.processIdentifier, SIGKILL)
                 }
                 selfTest.waitUntilExit()
+                _ = errGroup.wait(timeout: .now() + .seconds(2))
                 throw NativeUpdateError.invalidPackage("新版启动自检超时")
             }
             Thread.sleep(forTimeInterval: 0.1)
         }
+        _ = errGroup.wait(timeout: .now() + .seconds(2))
         guard selfTest.terminationStatus == 0 else {
-            throw NativeUpdateError.invalidPackage("新版启动自检失败")
+            let rawDetail = errOutput.withLock { String(decoding: $0, as: UTF8.self) }
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleaned = rawDetail.replacingOccurrences(of: "DeskFuse update self-test failed: ", with: "")
+            let detail = String(cleaned.prefix(240))
+            throw NativeUpdateError.invalidPackage(detail.isEmpty ? "新版启动自检失败" : "新版启动自检失败：\(detail)")
         }
         let confirmed: UpdateTransactionStatus
         do {
@@ -179,16 +192,34 @@ private func runUpdateHelper() -> Int32 {
     close(lockFD)
     lockReleased = true
 
-    if !skipRelaunch, let exeName = try? NativeUpdateInstaller.executableName(inBundle: target) {
-        let exeURL = target.appendingPathComponent("Contents/MacOS").appendingPathComponent(exeName)
-        let relaunch = Process()
-        relaunch.executableURL = exeURL
-        relaunch.arguments = failureMessage == nil ? ["--updated-launch"] : []
-        relaunch.standardInput = FileHandle.nullDevice
-        relaunch.standardOutput = FileHandle.nullDevice
-        relaunch.standardError = FileHandle.nullDevice
-        do { try relaunch.run() }
-        catch { recordFailure("无法重新打开 DeskFuse：\(error.localizedDescription)", transactionID: journal.status.transactionID) }
+    if !skipRelaunch {
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = failureMessage == nil
+            ? ["-n", target.path, "--args", "--updated-launch"]
+            : ["-n", target.path]
+        open.standardInput = FileHandle.nullDevice
+        open.standardOutput = FileHandle.nullDevice
+        open.standardError = FileHandle.nullDevice
+        var launchedViaOpen = false
+        do {
+            try open.run()
+            open.waitUntilExit()
+            launchedViaOpen = open.terminationStatus == 0
+        } catch {
+            launchedViaOpen = false
+        }
+        if !launchedViaOpen, let exeName = try? NativeUpdateInstaller.executableName(inBundle: target) {
+            let exeURL = target.appendingPathComponent("Contents/MacOS").appendingPathComponent(exeName)
+            let relaunch = Process()
+            relaunch.executableURL = exeURL
+            relaunch.arguments = failureMessage == nil ? ["--updated-launch"] : []
+            relaunch.standardInput = FileHandle.nullDevice
+            relaunch.standardOutput = FileHandle.nullDevice
+            relaunch.standardError = FileHandle.nullDevice
+            do { try relaunch.run() }
+            catch { recordFailure("无法重新打开 DeskFuse：\(error.localizedDescription)", transactionID: journal.status.transactionID) }
+        }
     }
 
     return failureMessage == nil ? 0 : 1

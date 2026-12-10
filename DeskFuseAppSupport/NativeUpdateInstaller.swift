@@ -513,14 +513,25 @@ public enum NativeUpdateInstaller {
                 to: stage.appendingPathComponent(installSourceFileName)
             )
             let extractedApp = try extractAppZip(stagedZip, to: stage)
+            // Validate bundle metadata before touching `/Applications`, then run full deep
+            // codesign verification on the final staged `candidate` right after copying.
             try verifyBundle(
                 extractedApp,
                 release: release,
                 expectedChannel: expectedChannel,
                 requirement: requirement,
-                skipCodesign: skipCodesignForTesting
+                skipCodesign: true
             )
-            _ = try runCommand("/usr/bin/ditto", [extractedApp.path, candidate.path])
+            do {
+                _ = try runCommand("/usr/bin/ditto", [extractedApp.path, candidate.path])
+            } catch let NativeUpdateError.commandFailed(_, detail) {
+                let lower = detail.lowercased()
+                if lower.contains("operation not permitted") || lower.contains("permission denied") {
+                    throw NativeUpdateError.message("没有权限写入「应用程序」目录，请在“系统设置 → 隐私与安全性 → App 管理”中允许 DeskFuse，或手动安装一次")
+                }
+                throw NativeUpdateError.commandFailed(status: 1, detail: detail)
+            }
+            _ = try? runCommand("/usr/bin/xattr", ["-dr", "com.apple.quarantine", candidate.path])
             try verifyBundle(
                 candidate,
                 release: release,
@@ -528,7 +539,6 @@ public enum NativeUpdateInstaller {
                 requirement: requirement,
                 skipCodesign: skipCodesignForTesting
             )
-            _ = try? runCommand("/usr/bin/xattr", ["-dr", "com.apple.quarantine", candidate.path])
             try writeDataAtomically(Data(requirement.utf8), to: stage.appendingPathComponent("requirement.txt"))
             let helperSource = helperSourceOverride ?? target.appendingPathComponent("Contents/Helpers/DeskFuseUpdateHelper")
             guard FileManager.default.isExecutableFile(atPath: helperSource.path) else {

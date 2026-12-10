@@ -1,24 +1,101 @@
 import AppKit
+@preconcurrency import ApplicationServices
 import CoreGraphics
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
 
+/// Fresh TCC preflight status read from a short-lived child process of `DeskFuse.app`.
+/// macOS caches `CGPreflightPostEventAccess`, `CGPreflightListenEventAccess`, and
+/// `CGPreflightScreenCaptureAccess` negatively for the lifetime of a running process;
+/// probing from a fresh process reveals the real system TCC database without prompting.
+struct FreshTCCProbeResult: Codable, Equatable, Sendable {
+    let accessibility: Bool
+    let post: Bool
+    let listen: Bool
+    let screenRecording: Bool
+}
+
+enum DeskFusePermissionProbe {
+    /// Entry point for `deskfuse-app --probe-permissions` before AppKit initializes.
+    static func runAndPrintJSON() -> Int32 {
+        let result = FreshTCCProbeResult(
+            accessibility: AXIsProcessTrusted(),
+            post: CGPreflightPostEventAccess(),
+            listen: CGPreflightListenEventAccess(),
+            screenRecording: CGPreflightScreenCaptureAccess()
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(result) else { return 1 }
+        FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(Data([0x0A]))
+        return 0
+    }
+
+    /// Spawns a fresh instance of the current `.app` bundle executable with `--probe-permissions`
+    /// to read uncached TCC state off the main thread. Returns `nil` outside an `.app` bundle.
+    static func probeViaFreshProcess() -> FreshTCCProbeResult? {
+        let bundleURL = Bundle.main.bundleURL.standardizedFileURL
+        guard bundleURL.pathExtension.lowercased() == "app",
+              let executableURL = Bundle.main.executableURL,
+              FileManager.default.isExecutableFile(atPath: executableURL.path) else {
+            return nil
+        }
+
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = ["--probe-permissions"]
+        let outPipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outPipe
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let outData = Mutex(Data())
+        let group = DispatchGroup()
+        DispatchQueue.global(qos: .utility).async(group: group) {
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            outData.withLock { $0 = data }
+        }
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while process.isRunning {
+            if ContinuousClock.now >= deadline {
+                process.terminate()
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+        process.waitUntilExit()
+        _ = group.wait(timeout: .now() + .milliseconds(300))
+
+        guard process.terminationStatus == 0 else { return nil }
+        let bytes = outData.withLock { $0 }
+        return try? JSONDecoder().decode(FreshTCCProbeResult.self, from: bytes)
+    }
+}
+
 /// All macOS system privacy permissions used by DeskFuse.
 enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable {
     case accessibility
     case inputMonitoring
+    case screenRecording
     case location
     case microphone
-    case screenRecording
 
     var id: Self { self }
 
     /// Core permissions presented prominently in the fresh-install initialization flow.
-    static let onboardingCore: [DeskFusePermission] = [.accessibility, .inputMonitoring]
+    static let onboardingCore: [DeskFusePermission] = [.accessibility, .inputMonitoring, .screenRecording]
 
-    /// Optional permissions that can be granted during onboarding or on demand when features are used.
-    static let onboardingOptional: [DeskFusePermission] = [.location, .microphone, .screenRecording]
+    /// Optional permissions requested on demand when their features are used (Wi-Fi scene, Microphone).
+    static let onboardingOptional: [DeskFusePermission] = [.location, .microphone]
 
     var title: String {
         switch self {
@@ -59,7 +136,7 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .microphone:
             "仅在另一台 Mac 使用你的麦克风时采集声音，音频不会保存在本地。"
         case .screenRecording:
-            "用于在键鼠共享画布中显示各显示器的真实桌面壁纸缩略图。"
+            "用于远程桌面与远程应用的屏幕共享，以及在键鼠共享画布中显示各显示器的真实桌面壁纸。"
         }
     }
 
@@ -69,7 +146,7 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .inputMonitoring: ["键鼠主控", "鼠标改键"]
         case .location: ["Wi-Fi 场景记忆"]
         case .microphone: ["麦克风共享"]
-        case .screenRecording: ["屏幕壁纸预览"]
+        case .screenRecording: ["屏幕共享", "远程控制", "壁纸预览"]
         }
     }
 
@@ -126,16 +203,22 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
 /// Unified, non-prompting status for every DeskFuse permission.
 enum DeskFusePermissionStatus: Equatable, Sendable {
     case granted
+    /// Granted in macOS System Settings (verified via fresh TCC probe), but the current
+    /// process still holds macOS's process-lifetime negative token until DeskFuse relaunches.
+    case grantedPendingRelaunch
     case notDetermined
     case denied
     case restricted
     case servicesDisabled
 
     var isGranted: Bool { self == .granted }
+    var isGrantedInSystemSettings: Bool { self == .granted || self == .grantedPendingRelaunch }
+    var needsRelaunchToActivate: Bool { self == .grantedPendingRelaunch }
 
     var pillTitle: String {
         switch self {
         case .granted: "已允许"
+        case .grantedPendingRelaunch: "已授权，需重启"
         case .notDetermined: "未授权"
         case .denied: "已拒绝"
         case .restricted: "受系统限制"
@@ -144,7 +227,11 @@ enum DeskFusePermissionStatus: Equatable, Sendable {
     }
 
     var tone: DFTone {
-        isGranted ? .success : .warning
+        switch self {
+        case .granted: .success
+        case .grantedPendingRelaunch: .accent
+        case .notDetermined, .denied, .restricted, .servicesDisabled: .warning
+        }
     }
 }
 
@@ -207,17 +294,36 @@ struct DeskFusePermissionSnapshot: Equatable, Sendable {
         DeskFusePermission.allCases.filter { isGranted($0) }.count
     }
 
+    var permissionsPendingRelaunch: [DeskFusePermission] {
+        DeskFusePermission.allCases.filter { self[$0] == .grantedPendingRelaunch }
+    }
+
     /// Pure constructor from already-sampled system permission states.
     static func make(
         inputEnvironment: MacInputEnvironment,
         wifiPermission: NativeWifiPermissionState,
         microphonePermission: NativeAudioPermission,
-        screenCaptureAllowed: Bool
+        screenCaptureAllowed: Bool,
+        freshTCCProbe: FreshTCCProbeResult? = nil
     ) -> Self {
-        let accessibility: DeskFusePermissionStatus =
-            (inputEnvironment.accessibilityTrusted && inputEnvironment.postAccess) ? .granted : .notDetermined
-        let monitoring: DeskFusePermissionStatus =
-            inputEnvironment.listenAccess ? .granted : .notDetermined
+        let accessibility: DeskFusePermissionStatus
+        if inputEnvironment.accessibilityTrusted && inputEnvironment.postAccess {
+            accessibility = .granted
+        } else if freshTCCProbe?.accessibility == true {
+            accessibility = .grantedPendingRelaunch
+        } else {
+            accessibility = .notDetermined
+        }
+
+        let monitoring: DeskFusePermissionStatus
+        if inputEnvironment.listenAccess {
+            monitoring = .granted
+        } else if freshTCCProbe?.listen == true {
+            monitoring = .grantedPendingRelaunch
+        } else {
+            monitoring = .notDetermined
+        }
+
         let location: DeskFusePermissionStatus = switch wifiPermission {
         case .granted: .granted
         case .notDetermined: .notDetermined
@@ -231,8 +337,15 @@ struct DeskFusePermissionSnapshot: Equatable, Sendable {
         case .denied: .denied
         case .restricted: .restricted
         }
-        let screenRecording: DeskFusePermissionStatus =
-            screenCaptureAllowed ? .granted : .notDetermined
+
+        let screenRecording: DeskFusePermissionStatus
+        if screenCaptureAllowed {
+            screenRecording = .granted
+        } else if freshTCCProbe?.screenRecording == true {
+            screenRecording = .grantedPendingRelaunch
+        } else {
+            screenRecording = .notDetermined
+        }
 
         return Self(
             accessibility: accessibility,
@@ -246,12 +359,16 @@ struct DeskFusePermissionSnapshot: Equatable, Sendable {
 
     /// Reads current macOS permission state without triggering any system prompts.
     @MainActor
-    static func current() -> Self {
+    static func current(
+        wifiPermission: NativeWifiPermissionState? = nil,
+        freshTCCProbe: FreshTCCProbeResult? = nil
+    ) -> Self {
         make(
             inputEnvironment: .current(),
-            wifiPermission: NativeWifiEnvironmentObserver.currentPermissionState(),
+            wifiPermission: wifiPermission ?? NativeWifiEnvironmentObserver.currentPermissionState(),
             microphonePermission: NativeAudioCapture.microphonePermission,
-            screenCaptureAllowed: CGPreflightScreenCaptureAccess()
+            screenCaptureAllowed: ScreenCaptureAccessState.isGranted,
+            freshTCCProbe: freshTCCProbe
         )
     }
 
@@ -263,13 +380,13 @@ struct DeskFusePermissionSnapshot: Equatable, Sendable {
             let env = MacInputEnvironment.current()
             return env.accessibilityTrusted && env.postAccess
         case .inputMonitoring:
-            return CGPreflightListenEventAccess()
+            return MacInputEnvironment.current().listenAccess
         case .location:
             return NativeWifiEnvironmentObserver.currentPermissionState().isGranted
         case .microphone:
             return NativeAudioCapture.microphonePermission == .authorized
         case .screenRecording:
-            return CGPreflightScreenCaptureAccess()
+            return ScreenCaptureAccessState.isGranted
         }
     }
 
@@ -280,11 +397,11 @@ struct DeskFusePermissionSnapshot: Equatable, Sendable {
             let env = MacInputEnvironment.current()
             return env.accessibilityTrusted && env.postAccess
         case .inputMonitoring:
-            return CGPreflightListenEventAccess()
+            return MacInputEnvironment.current().listenAccess
         case .microphone:
             return NativeAudioCapture.microphonePermission == .authorized
         case .screenRecording:
-            return CGPreflightScreenCaptureAccess()
+            return ScreenCaptureAccessState.isGranted
         case .location:
             return nil
         }
@@ -375,6 +492,13 @@ struct PermissionPromptContext: Equatable, Sendable {
         id: "screen-wallpaper",
         title: "显示真实桌面壁纸需要屏幕录制权限",
         subtitle: "仅用于读取各显示器的壁纸缩略图，让屏幕排布画布与真实显示器保持一致。",
+        permissions: [.screenRecording]
+    )
+
+    static let remoteScreenShare = PermissionPromptContext(
+        id: "remote-screen-share",
+        title: "共享本机屏幕需要屏幕录制权限",
+        subtitle: "允许后，已配对的另一台设备即可查看并操作这台 Mac 的远程桌面与远程应用。",
         permissions: [.screenRecording]
     )
 }

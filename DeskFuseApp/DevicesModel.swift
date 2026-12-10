@@ -1500,7 +1500,7 @@ final class DevicesModel: ObservableObject {
             publishInputActivity()
             return
         }
-        let lostPermission = receiveOwner === session && !CGPreflightPostEventAccess()
+        let lostPermission = receiveOwner === session && !MacInputEnvironment.current().canPost
         releaseReceiveOwner(session)
         if lostPermission {
             try? session.setInputTargetAllowed(false)

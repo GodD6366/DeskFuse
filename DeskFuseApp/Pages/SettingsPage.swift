@@ -550,7 +550,10 @@ private struct PermissionsPage: View {
     private var snapshot: DeskFusePermissionSnapshot { coordinator.snapshot }
 
     private var showsRelaunchAssist: Bool {
-        DeskFusePermission.allCases.contains {
+        if !snapshot.permissionsPendingRelaunch.isEmpty {
+            return true
+        }
+        return DeskFusePermission.allCases.contains {
             $0.mayRequireRelaunch
                 && coordinator.attemptedRelaunchSensitive.contains($0)
                 && !snapshot.isGranted($0)
@@ -565,7 +568,7 @@ private struct PermissionsPage: View {
             }
 
             DFSection("系统权限", icon: .shield,
-                      footer: "点击「前往授权」后将打开对应系统设置页，并在底部贴靠悬浮拖入引导卡。各功能在缺少权限时也会在流程中主动弹窗引导。") {
+                      footer: "核心权限（辅助功能、输入监控、屏幕录制）用于键鼠共享与远程屏幕共享；Wi-Fi 场景与麦克风会在实际使用时按需申请。") {
                 ForEach(Array(DeskFusePermission.allCases.enumerated()), id: \.element.id) { index, permission in
                     if index > 0 { DFDivider() }
                     permissionRow(permission)
@@ -573,17 +576,21 @@ private struct PermissionsPage: View {
             }
 
             if showsRelaunchAssist, coordinator.canRelaunchApp() {
+                let confirmedNames = snapshot.permissionsPendingRelaunch.map(\.title).joined(separator: "、")
+                let confirmed = !confirmedNames.isEmpty
                 DFNotice(
-                    tone: .warning,
-                    title: "已在系统设置中允许但状态尚未更新？",
-                    message: "macOS 对输入监控、录屏等权限有时需要重新打开应用才能立即生效。",
+                    tone: confirmed ? .accent : .warning,
+                    title: confirmed ? "系统已授予权限，重新打开即可生效" : "已在系统设置中允许但状态尚未更新？",
+                    message: confirmed
+                        ? "已检测到系统设置中授予了「\(confirmedNames)」，macOS 需重新启动应用进程以激活系统令牌。"
+                        : "macOS 对输入监控、录屏等权限有时需要重新打开应用才能立即生效。",
                     actionTitle: "重新打开 DeskFuse",
                     action: { coordinator.relaunchApp() }
                 )
             }
 
             HStack(spacing: DFSpace.s) {
-                Button("重新检查") { coordinator.refresh() }
+                Button("重新检查") { coordinator.refreshLive(probeFreshTCC: true) }
                     .buttonStyle(.dfSecondary)
                 Button("打开权限引导") { coordinator.presentOnboarding(manual: true) }
                     .buttonStyle(.dfSecondary)
@@ -602,7 +609,9 @@ private struct PermissionsPage: View {
         let status = snapshot[permission]
         let isGuided = coordinator.guidedPermission == permission
         let isRequesting = coordinator.requestingPermissions.contains(permission)
-        let tone: DFTone = status.isGranted ? .success : (isGuided ? .accent : .warning)
+        let tone: DFTone = status.isGranted
+            ? .success
+            : ((status.needsRelaunchToActivate || isGuided) ? .accent : .warning)
 
         return HStack(spacing: DFSpace.m) {
             permissionIcon(status.isGranted ? .checkCircle : permission.icon, tone: tone)
@@ -625,7 +634,8 @@ private struct PermissionsPage: View {
                 isGuided: isGuided,
                 isRequesting: isRequesting,
                 onAuthorize: { coordinator.requestPermission(permission) },
-                onRefocus: { coordinator.guideController.reopenCurrentSettingsPane() }
+                onRefocus: { coordinator.guideController.reopenCurrentSettingsPane() },
+                onRelaunch: coordinator.canRelaunchApp() ? { coordinator.relaunchApp() } : nil
             )
         }
         .padding(.vertical, DFSpace.xs)

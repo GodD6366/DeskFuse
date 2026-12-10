@@ -28,14 +28,32 @@ struct PermissionPromptView: View {
         missingPrimary.first
     }
 
+    private var firstUnresolvedPrimary: DeskFusePermission? {
+        missingPrimary.first { !snapshot[$0].isGrantedInSystemSettings }
+    }
+
+    private var primaryPendingRelaunch: [DeskFusePermission] {
+        primaryPermissions.filter { snapshot[$0] == .grantedPendingRelaunch }
+    }
+
+    private var displayedPendingRelaunch: [DeskFusePermission] {
+        let displayed = request.isOnboarding
+            ? (primaryPermissions + (optionalExpanded ? DeskFusePermission.onboardingOptional : []))
+            : primaryPermissions
+        return displayed.filter { snapshot[$0] == .grantedPendingRelaunch }
+    }
+
     private var showsDragTip: Bool {
-        missingPrimary.contains(where: \.supportsFloatingGuide)
+        missingPrimary.contains { $0.supportsFloatingGuide && !snapshot[$0].isGrantedInSystemSettings }
             || (request.isOnboarding && optionalExpanded && DeskFusePermission.onboardingOptional.contains {
-                $0.supportsFloatingGuide && !snapshot.isGranted($0)
+                $0.supportsFloatingGuide && !snapshot[$0].isGrantedInSystemSettings
             })
     }
 
     private var showsRelaunchAssist: Bool {
+        if !displayedPendingRelaunch.isEmpty {
+            return true
+        }
         let displayed = request.isOnboarding
             ? (primaryPermissions + (optionalExpanded ? DeskFusePermission.onboardingOptional : []))
             : primaryPermissions
@@ -79,12 +97,16 @@ struct PermissionPromptView: View {
                                     status: snapshot[permission],
                                     isGuided: coordinator.guidedPermission == permission,
                                     isRequesting: coordinator.requestingPermissions.contains(permission),
-                                    isEmphasizedNext: permission == firstMissingPrimary,
+                                    isEmphasizedNext: permission == (firstUnresolvedPrimary ?? firstMissingPrimary),
+                                    canRelaunch: coordinator.canRelaunchApp(),
                                     onAuthorize: {
                                         coordinator.requestPermission(permission)
                                     },
                                     onRefocusGuide: {
                                         coordinator.guideController.reopenCurrentSettingsPane()
+                                    },
+                                    onRelaunch: {
+                                        coordinator.relaunchApp()
                                     }
                                 )
                             }
@@ -122,19 +144,19 @@ struct PermissionPromptView: View {
         )
         .background(DFPalette.glassStageFill(scheme))
         .onAppear {
-            coordinator.refresh()
+            coordinator.refreshLive(probeFreshTCC: true)
         }
     }
 
     private var idealHeight: CGFloat {
         if request.isOnboarding {
-            var height: CGFloat = 492
-            if optionalExpanded { height += 248 }
-            if showsRelaunchAssist { height += 64 }
-            return min(700, height)
+            var height: CGFloat = 564
+            if optionalExpanded { height += 188 }
+            if showsRelaunchAssist { height += 68 }
+            return min(720, height)
         } else {
             var height: CGFloat = primaryPermissions.count > 1 ? 444 : 362
-            if showsRelaunchAssist { height += 64 }
+            if showsRelaunchAssist { height += 68 }
             return min(580, height)
         }
     }
@@ -219,9 +241,9 @@ struct PermissionPromptView: View {
         switch request.kind {
         case .onboarding:
             if allPrimaryGranted {
-                "核心权限均已允许，现在可以完整体验跨设备键鼠共享、自动粘贴与鼠标按键。"
+                "核心权限均已允许，现在可以完整体验跨设备键鼠共享、远程屏幕共享、自动粘贴与鼠标按键。"
             } else {
-                "新安装 DeskFuse 需要授予以下核心 macOS 权限，授权后会立即生效。"
+                "新安装 DeskFuse 需要授予以下核心 macOS 权限；Wi-Fi 场景与麦克风会在实际使用时按需申请。"
             }
         case let .contextual(context):
             if allPrimaryGranted {
@@ -256,7 +278,7 @@ struct PermissionPromptView: View {
                         .dfSecondaryText()
                     DFIcon(.sparkle, size: 13)
                         .foregroundStyle(DFPalette.accent)
-                    Text("按需增强权限（Wi-Fi 场景、麦克风、壁纸预览）")
+                    Text("按需权限（Wi-Fi 场景、麦克风 · 使用时再申请）")
                         .font(DFType.detail.weight(.medium))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -285,11 +307,15 @@ struct PermissionPromptView: View {
                             isGuided: coordinator.guidedPermission == permission,
                             isRequesting: coordinator.requestingPermissions.contains(permission),
                             isEmphasizedNext: false,
+                            canRelaunch: coordinator.canRelaunchApp(),
                             onAuthorize: {
                                 coordinator.requestPermission(permission)
                             },
                             onRefocusGuide: {
                                 coordinator.guideController.reopenCurrentSettingsPane()
+                            },
+                            onRelaunch: {
+                                coordinator.relaunchApp()
                             }
                         )
                     }
@@ -326,31 +352,37 @@ struct PermissionPromptView: View {
     }
 
     private var relaunchAssistStrip: some View {
-        HStack(spacing: DFSpace.m) {
+        let confirmedNames = displayedPendingRelaunch.map(\.title).joined(separator: "、")
+        let confirmedInTCC = !confirmedNames.isEmpty
+        let tint: Color = confirmedInTCC ? DFPalette.systemAccent : DFPalette.warning
+        let message = confirmedInTCC
+            ? "已检测到系统设置中授予了「\(confirmedNames)」，macOS 需重新打开应用进程才能立即生效。"
+            : "已在系统设置中勾选但状态仍未刷新？macOS 对输入监控与录屏权限有时需要重新打开应用生效。"
+        return HStack(spacing: DFSpace.m) {
             DFIcon(.refreshCw, size: 14, lineWidth: 1.9)
-                .foregroundStyle(DFPalette.warning)
-            Text("已在系统设置中勾选但状态仍未刷新？macOS 对输入监控与录屏权限有时需要重新打开应用生效。")
+                .foregroundStyle(tint)
+            Text(message)
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: DFSpace.s)
             if coordinator.canRelaunchApp() {
-                Button("重新打开 DeskFuse") {
+                Button(confirmedInTCC ? "立即重新打开" : "重新打开 DeskFuse") {
                     coordinator.relaunchApp()
                 }
-                .buttonStyle(.df(.secondary, compact: true))
+                .buttonStyle(.df(confirmedInTCC ? .primary : .secondary, compact: true))
             }
         }
         .padding(.horizontal, DFSpace.m)
         .padding(.vertical, DFSpace.s + 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            DFPalette.warning.opacity(scheme == .dark ? 0.14 : 0.08),
+            tint.opacity(scheme == .dark ? 0.14 : 0.08),
             in: RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
         )
         .overlay {
             RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-                .strokeBorder(DFPalette.warning.opacity(0.28), lineWidth: 0.75)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 0.75)
         }
     }
 
@@ -359,7 +391,7 @@ struct PermissionPromptView: View {
     private var footerBar: some View {
         HStack(spacing: DFSpace.s) {
             Button {
-                coordinator.refresh()
+                coordinator.refreshLive(probeFreshTCC: true)
             } label: {
                 HStack(spacing: DFSpace.xs + 1) {
                     DFIcon(.refreshCw, size: 12, lineWidth: 1.9)
@@ -383,7 +415,7 @@ struct PermissionPromptView: View {
                 }
                 .buttonStyle(.dfGlassSecondary)
 
-                if let nextPermission = firstMissingPrimary {
+                if let nextPermission = firstUnresolvedPrimary {
                     let buttonLabel = nextPermission.supportsFloatingGuide
                         ? "前往授权「\(nextPermission.title)」"
                         : "授权「\(nextPermission.title)」"
@@ -393,6 +425,14 @@ struct PermissionPromptView: View {
                         keycap: nil
                     ) {
                         coordinator.requestPermission(nextPermission)
+                    }
+                } else if !primaryPendingRelaunch.isEmpty, coordinator.canRelaunchApp() {
+                    DFGlassPrimaryActionPill(
+                        "重新打开 DeskFuse 生效",
+                        icon: .refreshCw,
+                        keycap: nil
+                    ) {
+                        coordinator.relaunchApp()
                     }
                 }
             }
@@ -411,14 +451,16 @@ private struct PermissionPromptCardRow: View {
     let isGuided: Bool
     let isRequesting: Bool
     let isEmphasizedNext: Bool
+    var canRelaunch: Bool = false
     let onAuthorize: () -> Void
     let onRefocusGuide: () -> Void
+    var onRelaunch: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
 
     private var iconTone: DFTone {
         if status.isGranted { return .success }
-        if isGuided || isEmphasizedNext { return .accent }
+        if status.needsRelaunchToActivate || isGuided || isEmphasizedNext { return .accent }
         return .warning
     }
 
@@ -462,6 +504,14 @@ private struct PermissionPromptCardRow: View {
     private var trailingControl: some View {
         if status.isGranted {
             DFStatusPill(text: "已允许", tone: .success)
+        } else if status.needsRelaunchToActivate {
+            HStack(spacing: DFSpace.xs + 2) {
+                DFStatusPill(text: status.pillTitle, tone: .accent)
+                if canRelaunch, let onRelaunch {
+                    Button("重新打开", action: onRelaunch)
+                        .buttonStyle(.df(.secondary, compact: true))
+                }
+            }
         } else if isRequesting {
             HStack(spacing: DFSpace.xs + 2) {
                 ProgressView()
@@ -505,10 +555,19 @@ struct PermissionFlowActionButton: View {
     var compact: Bool = true
     let onAuthorize: () -> Void
     var onRefocus: (() -> Void)? = nil
+    var onRelaunch: (() -> Void)? = nil
 
     var body: some View {
         if status.isGranted {
             DFStatusPill(text: "已允许", tone: .success)
+        } else if status.needsRelaunchToActivate {
+            HStack(spacing: DFSpace.s) {
+                DFStatusPill(text: status.pillTitle, tone: .accent)
+                if let onRelaunch {
+                    Button("重新打开", action: onRelaunch)
+                        .buttonStyle(.df(.primary, compact: compact))
+                }
+            }
         } else if isRequesting {
             ProgressView()
                 .controlSize(.small)

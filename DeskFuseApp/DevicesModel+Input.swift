@@ -760,9 +760,10 @@ extension DevicesModel {
                 inputError = "当前未作为主控，请先启用主控后再开启跨屏。"
                 return
             }
+            let permissions = MacInputEnvironment.current()
             guard inputCleanup == nil, screenInputAvailable, receiveOwner == nil, !inputControlling,
                   inputStackOwner == nil || inputStackOwner == .armed,
-                  AXIsProcessTrusted(), CGPreflightListenEventAccess() else {
+                  permissions.accessibilityTrusted, permissions.listenAccess else {
                 inputError = inputCleanup != nil
                     ? "正在释放上一次键鼠会话，请稍候再开启跨屏。"
                     : inputStackOwner != nil
