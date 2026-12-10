@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -84,15 +85,29 @@ std::string joinTypes(const std::map<std::string, Bytes>& formats) {
     return out;
 }
 
+void appendWindowsRdpPort(ControlHello& hello, Platform& platform) {
+    if (auto port = platform.windowsRdpPort()) {
+        Bytes payload;
+        storeLE16(payload, *port);
+        hello.extensions.push_back({0x5244, std::move(payload)});
+    }
+}
+
 std::string timestamp() {
     using namespace std::chrono;
-    const auto now = system_clock::now().time_since_epoch();
-    const auto totalSeconds = duration_cast<seconds>(now).count() % 86400;
-    char buffer[16];
-    std::snprintf(buffer, sizeof(buffer), "%02lld:%02lld:%02lld",
-                  static_cast<long long>(totalSeconds / 3600),
-                  static_cast<long long>((totalSeconds / 60) % 60),
-                  static_cast<long long>(totalSeconds % 60));
+    const auto now = floor<milliseconds>(system_clock::now());
+    const auto secondsPart = floor<seconds>(now);
+    const auto value = system_clock::to_time_t(secondsPart);
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &value);
+#else
+    gmtime_r(&value, &utc);
+#endif
+    char date[32]{};
+    std::strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &utc);
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%s.%03dZ", date, static_cast<int>((now - secondsPart).count()));
     return buffer;
 }
 
@@ -686,7 +701,7 @@ void Engine::run() {
     disconnect(false);
     if (bulkDial_.valid()) {
         try { bulkDial_.get().reset(); }
-        catch (const std::exception& error) { appendLog(error.what()); }
+        catch (const std::exception& error) { appendLog(error.what(), "ERROR", "engine"); }
     }
     platformNetworkShutdown();
 }
@@ -884,7 +899,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 header.resize(102);
                 remoteStream_ = mainLink_->mux.open(Channel::data, header);
             } catch (const std::exception& error) {
-                appendLog(error.what());
+                appendLog(error.what(), "ERROR", "engine");
                 if (remoteStream_) stopRemoteView();
                 else {
                     std::lock_guard lock(remoteMutex_);
@@ -1007,7 +1022,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                         sendLocalClipboard(*formats, true);
                     }
                 } else {
-                    appendLog("写入剪贴板失败");
+                    appendLog("写入剪贴板失败", "ERROR", "clipboard");
                 }
             }
             if (copiedSerial == 0 && command.clipboardCopyResult) command.clipboardCopyResult(0);
@@ -1470,7 +1485,7 @@ void Engine::startAcceptorMainAfterPairing() {
         appendLog("已通知对端主会话端口 (TCP " + std::to_string(mainListener_.port()) + ")");
         setPhase(EnginePhase::connecting, "配对已保存，正在等待对端建立主会话…");
     } catch (const std::exception& e) {
-        appendLog(std::string("发送主会话端口失败: ") + e.what());
+        appendLog(std::string("发送主会话端口失败: ") + e.what(), "ERROR", "network");
     }
 }
 
@@ -1517,7 +1532,7 @@ void Engine::pollListeners(std::uint64_t now) {
                 appendLog("已接受来自 " + initialLink_->host + " 的配对连接");
             }
         } else if (!err.empty()) {
-            appendLog("配对入站 TLS 握手失败: " + err);
+            appendLog("配对入站 TLS 握手失败: " + err, "ERROR", "pairing");
         }
     }
     if (pinnedListener_.isOpen() && !pinnedLink_ && pairingAsAcceptor_ && pairLocalApproved_) {
@@ -1530,7 +1545,7 @@ void Engine::pollListeners(std::uint64_t now) {
             phaseStarted_ = now;
             appendLog("已接受配对双向证书确认连接");
         } else if (!err.empty()) {
-            appendLog("配对确认入站 TLS 失败: " + err);
+            appendLog("配对确认入站 TLS 失败: " + err, "ERROR", "pairing");
         }
     }
     if (mainListener_.isOpen() && !mainLink_ && config_.trusted) {
@@ -1556,7 +1571,7 @@ void Engine::pollListeners(std::uint64_t now) {
             setPhase(EnginePhase::connecting, "已收到主会话连接，正在协商会话…");
             appendLog("已接受来自 " + mainLink_->host + " 的主连接");
         } else if (!err.empty()) {
-            appendLog("主会话入站 TLS 失败: " + err);
+            appendLog("主会话入站 TLS 失败: " + err, "ERROR", "network");
         }
     }
 }
@@ -1609,6 +1624,7 @@ void Engine::beginMain(const std::string& host, std::uint16_t port) {
     hello.capabilities = localCapabilities;
     hello.required = capHeartbeat;
     hello.receiveMaximum = 2 * 1024 * 1024;
+    appendWindowsRdpPort(hello, platform_);
     sendControl(encodeControlHello(hello));
     config_.host = host;
     config_.mainPort = port;
@@ -1933,7 +1949,7 @@ std::unique_ptr<Engine::Link> Engine::makeLink(const std::string& host, std::uin
     link->host = host;
     std::string error;
     if (!link->tls.connect(host, port, *identity_, alpn, expectedPin, &error, 6000)) {
-        appendLog(label + " TLS 失败: " + error);
+        appendLog(label + " TLS 失败: " + error, "ERROR", "network");
         return nullptr;
     }
     link->controlId = link->mux.open(Channel::control);
@@ -1987,7 +2003,7 @@ bool Engine::pollLink(Link& link) {
                         if (link.failed) return anyProgress;
                     }
                 } catch (const std::exception& e) {
-                    appendLog(link.label + " 协议错误: " + e.what());
+                    appendLog(link.label + " 协议错误: " + e.what(), "ERROR", "network");
                     link.failed = true;
                     onLinkFailure(link);
                     return anyProgress;
@@ -2025,7 +2041,7 @@ bool Engine::pumpWrites(Link& link) {
                         link.out.insert(link.out.end(), encoded.begin(), encoded.end());
                     }
                 } catch (const std::exception& e) {
-                    appendLog(link.label + " 编码失败: " + e.what());
+                    appendLog(link.label + " 编码失败: " + e.what(), "ERROR", "network");
                     link.failed = true;
                     onLinkFailure(link);
                     return wroteAny;
@@ -2048,7 +2064,7 @@ bool Engine::pumpWrites(Link& link) {
 }
 
 void Engine::onLinkFailure(Link& link) {
-    if (!link.tls.lastError().empty()) appendLog(link.label + " 传输错误: " + link.tls.lastError());
+    if (!link.tls.lastError().empty()) appendLog(link.label + " 传输错误: " + link.tls.lastError(), "ERROR", "network");
     link.failed = true;
     if (link.isMesh) {
         if (auto it = meshSessions_.find(link.peerId); it != meshSessions_.end()) {
@@ -2143,7 +2159,7 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                                       inbound.begin() + static_cast<std::ptrdiff_t>(offset));
                 }
             } catch (const std::exception& e) {
-                appendLog(link.label + " 消息错误: " + e.what());
+                appendLog(link.label + " 消息错误: " + e.what(), "ERROR", "network");
                 link.failed = true;
                 onLinkFailure(link);
             }
@@ -2182,7 +2198,7 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                         sendPairing(link, name);
                         appendLog("配对控制流已建立，等待对方设备信息");
                     } catch (const std::exception& e) {
-                        appendLog(std::string("发送配对握手失败: ") + e.what());
+                        appendLog(std::string("发送配对握手失败: ") + e.what(), "ERROR", "pairing");
                         link.failed = true;
                         onLinkFailure(link);
                     }
@@ -2199,7 +2215,7 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                             startAcceptorMainAfterPairing();
                         }
                     } catch (const std::exception& e) {
-                        appendLog(std::string("发送配对完成失败: ") + e.what());
+                        appendLog(std::string("发送配对完成失败: ") + e.what(), "ERROR", "pairing");
                         link.failed = true;
                         onLinkFailure(link);
                     }
@@ -2355,7 +2371,7 @@ void Engine::ensureBulk() {
     try {
         sendControl(encodeControlBulk(mainBinding_, offer));
     } catch (const std::exception& e) {
-        appendLog(e.what());
+        appendLog(e.what(), "ERROR", "engine");
         resetBulk(false);
     }
 }
@@ -2393,7 +2409,7 @@ void Engine::handleBulkControl(Link& link, const Bytes& bytes) {
         });
     } catch (const std::exception& error) {
         bulk_.reset();
-        appendLog(error.what());
+        appendLog(error.what(), "ERROR", "engine");
     }
 }
 
@@ -2553,7 +2569,7 @@ bool Engine::pollBulk(std::uint64_t now) {
         }
     } catch (const std::exception& error) {
         resetBulk(true);
-        appendLog(error.what());
+        appendLog(error.what(), "ERROR", "engine");
     }
     return progress;
 }
@@ -2583,7 +2599,7 @@ void Engine::sendLease(const InputLeaseMessage& message) {
         auto encoded = encodeInputLease(message);
         sendControl(encodeControlInputLease(mainBinding_, encoded));
     } catch (const std::exception& e) {
-        appendLog(std::string("发送租约失败: ") + e.what());
+        appendLog(std::string("发送租约失败: ") + e.what(), "ERROR", "input");
     }
 }
 
@@ -2596,7 +2612,7 @@ void Engine::sendInputPacket(const InputPacket& packet) {
         mainLink_->mux.enqueue(stream, framed);
         pumpWrites(*mainLink_);
     } catch (const std::exception& e) {
-        appendLog(std::string("发送输入失败: ") + e.what());
+        appendLog(std::string("发送输入失败: ") + e.what(), "ERROR", "input");
     }
 }
 
@@ -2605,7 +2621,7 @@ void Engine::handlePairingBody(Link& link, const Bytes& body) {
     try {
         message = decodePairing(body);
     } catch (const std::exception& e) {
-        appendLog(std::string("配对消息无效: ") + e.what());
+        appendLog(std::string("配对消息无效: ") + e.what(), "ERROR", "pairing");
         link.failed = true;
         onLinkFailure(link);
         return;
@@ -2898,7 +2914,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
     try {
         envelope = decodeControl(body);
     } catch (const std::exception& e) {
-        appendLog(std::string("控制消息无效: ") + e.what());
+        appendLog(std::string("控制消息无效: ") + e.what(), "ERROR", "network");
         link.failed = true;
         onLinkFailure(link);
         return;
@@ -2947,6 +2963,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             reply.capabilities = localCapabilities;
             reply.required = capHeartbeat;
             reply.receiveMaximum = 2 * 1024 * 1024;
+            appendWindowsRdpPort(reply, platform_);
             sendControl(encodeControlHello(reply));
             if (!mainReadySent_) {
                 sendControl(encodeControlReady(mainBinding_, true));
@@ -2996,7 +3013,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
                 auto message = decodeClipboardMessage(envelope.payload);
                 receiveClipboard(message);
             } catch (const std::exception& e) {
-                appendLog(std::string("忽略无法解析的剪贴板消息（前向兼容）: ") + e.what());
+                appendLog(std::string("忽略无法解析的剪贴板消息（前向兼容）: ") + e.what(), "WARN", "clipboard");
             }
             break;
         }
@@ -3009,7 +3026,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
                 auto message = decodeInputLease(envelope.payload);
                 handleLease(message);
             } catch (const std::exception& e) {
-                appendLog(std::string("忽略无法解析的租约消息（前向兼容）: ") + e.what());
+                appendLog(std::string("忽略无法解析的租约消息（前向兼容）: ") + e.what(), "WARN", "input");
             }
             break;
         }
@@ -3086,7 +3103,7 @@ void Engine::activateMain() {
                 mainLink_->inputId = mainLink_->mux.open(Channel::inputControl);
                 mainLink_->motionId = mainLink_->mux.open(Channel::motion);
             } catch (const std::exception& e) {
-                appendLog(std::string("打开输入通道失败: ") + e.what());
+                appendLog(std::string("打开输入通道失败: ") + e.what(), "ERROR", "input");
             }
         }
         announceTargets(true);
@@ -3158,7 +3175,7 @@ void Engine::announceTargets(bool force) {
         appendLog("已声明本机显示器（" + std::to_string(message.displays.size()) + " 台 · " +
                   summary + "）");
     } catch (const std::exception& e) {
-        appendLog(std::string("声明显示器失败: ") + e.what());
+        appendLog(std::string("声明显示器失败: ") + e.what(), "ERROR", "input");
     }
 }
 
@@ -3186,7 +3203,7 @@ void Engine::handleLease(const InputLeaseMessage& message) {
                 denied.kind = LeaseKind::denied;
                 denied.reason = 1;  // permissionDenied
                 sendLease(denied);
-                appendLog("拒绝远程控制请求：当前角色不允许被控");
+                appendLog("拒绝远程控制请求：当前角色不允许被控", "WARN", "input");
                 return;
             }
             const auto displays = platform_.displays();
@@ -3219,7 +3236,8 @@ void Engine::handleLease(const InputLeaseMessage& message) {
             granted.kind = LeaseKind::grant;
             granted.leaseId = lease.leaseId;
             sendLease(granted);
-            appendLog("已允许远程键鼠控制");
+            appendLog("已进入被控屏幕 " + found->id + " " + std::to_string(found->width) + "×" +
+                      std::to_string(found->height) + " scale=" + std::to_string(found->scale), "INFO", "input");
             break;
         }
         case LeaseKind::renew: {
@@ -3398,7 +3416,7 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
         try {
             platform_.applyInput(batch);
         } catch (const std::exception& e) {
-            appendLog(std::string("本地输入注入失败: ") + e.what());
+            appendLog(std::string("本地输入注入失败: ") + e.what(), "ERROR", "input");
             revokeLease(4);  // agentDied
         }
     };
@@ -3555,7 +3573,10 @@ void Engine::revokeLease(std::uint8_t reason) {
         sendLease(revoked);
     } catch (...) {
     }
-    appendLog("远程键鼠已释放");
+    static constexpr const char* reasons[]{"未知", "租约到期", "连接断开", "权限撤销", "输入代理异常", "紧急停止",
+        "路径变化", "屏幕布局变化", "队列溢出", "协议异常", "重置", "移回本机", "时钟回退", "安全输入"};
+    appendLog(std::string("远程键鼠已释放：") + (reason < std::size(reasons) ? reasons[reason] : "未知"),
+              reason == 11 ? "INFO" : "WARN", "input");
 }
 
 ClipboardFingerprint Engine::fingerprintClipboard(const std::map<std::string, Bytes>& formats) {
@@ -3789,7 +3810,7 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats, boo
         }
         if (sentAny) appendLog("已发送剪贴板: " + joinTypes(usable));
     } catch (const std::exception& e) {
-        appendLog(std::string("发送剪贴板失败: ") + e.what());
+        appendLog(std::string("发送剪贴板失败: ") + e.what(), "ERROR", "clipboard");
     }
 }
 
@@ -3916,7 +3937,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             if (representation == incomingClip_->offer.representations.end() ||
                 incomingClip_->currentBytes.size() != representation->byteCount ||
                 sha256(incomingClip_->currentBytes) != representation->sha256) {
-                appendLog("剪贴板分块校验失败");
+                appendLog("剪贴板分块校验失败", "ERROR", "clipboard");
                 incomingClip_.reset();
                 return;
             }
@@ -3960,7 +3981,7 @@ void Engine::startClipboardDownload(IncomingClip& job) {
         try {
             sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(pull)));
         } catch (const std::exception& e) {
-            appendLog(std::string("请求剪贴板内容失败: ") + e.what());
+            appendLog(std::string("请求剪贴板内容失败: ") + e.what(), "ERROR", "clipboard");
             incomingClip_.reset();
         }
         return;
@@ -4019,10 +4040,10 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             clipboardSuppressedUntil_ = nowMs() + 1000;
             appendLog("已应用来自 " + sourceName + " 的剪贴板: " + joinTypes(job.downloaded));
         } else {
-            appendLog("写入本机剪贴板失败（内容已存入历史）");
+            appendLog("写入本机剪贴板失败（内容已存入历史）", "ERROR", "clipboard");
         }
     } catch (const std::exception& e) {
-        appendLog(std::string("应用剪贴板失败: ") + e.what());
+        appendLog(std::string("应用剪贴板失败: ") + e.what(), "ERROR", "clipboard");
     }
 }
 
@@ -4592,7 +4613,7 @@ void Engine::sendEnvironmentLease(const InputLeaseMessage& message) {
             sendControlOnLink(*session.link, encodeControlInputLease(session.binding, encoded));
         }
     } catch (const std::exception& e) {
-        appendLog(std::string("发送网内设备主控状态失败: ") + e.what());
+        appendLog(std::string("发送网内设备主控状态失败: ") + e.what(), "ERROR", "network");
     }
 }
 
@@ -4651,8 +4672,8 @@ void Engine::refreshLocalWallpaper() {
     }
 }
 
-void Engine::appendLog(const std::string& line) {
-    auto entry = timestamp() + "  " + line;
+void Engine::appendLog(const std::string& line, const char* level, const char* category) {
+    auto entry = timestamp() + " " + level + " app [" + category + "] " + line;
     log_.push_back(entry);
     while (log_.size() > 200) log_.pop_front();
     platform_.log(entry);
@@ -4962,7 +4983,7 @@ bool Engine::sendMeshClipboardOffer(MeshPeerSession& session,
                           encodeControlClipboard(session.binding, encodeClipboardMessage(msg)));
         return true;
     } catch (const std::exception& e) {
-        appendLog(std::string("发送网内设备剪贴板失败: ") + e.what());
+        appendLog(std::string("发送网内设备剪贴板失败: ") + e.what(), "ERROR", "clipboard");
         return false;
     }
 }
@@ -5159,7 +5180,7 @@ bool Engine::sendCollectionSyncOnLink(Link& link, const Binding& binding,
         sendControlOnLink(link, body);
         return true;
     } catch (const std::exception& e) {
-        appendLog(std::string("发送收藏与列表同步消息失败: ") + e.what());
+        appendLog(std::string("发送收藏与列表同步消息失败: ") + e.what(), "ERROR", "clipboard");
         return false;
     }
 }
@@ -5173,7 +5194,7 @@ void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
     try {
         msg = decodeClipboardCollectionSyncMessage(payload);
     } catch (const std::exception& e) {
-        appendLog(std::string("忽略无效的收藏与列表同步消息: ") + e.what());
+        appendLog(std::string("忽略无效的收藏与列表同步消息: ") + e.what(), "WARN", "clipboard");
         state.inbound.reset();
         state.activeBlobFetch.reset();
         return;
@@ -5416,7 +5437,7 @@ void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
             }
         }
     } catch (const std::exception& e) {
-        appendLog(std::string("收藏与列表同步处理失败: ") + e.what());
+        appendLog(std::string("收藏与列表同步处理失败: ") + e.what(), "ERROR", "clipboard");
         state.inbound.reset();
         state.activeBlobFetch.reset();
     }
@@ -5628,7 +5649,7 @@ void Engine::broadcastNetworkMembership() {
                     primaryLastSentMembership_ = std::move(payload);
                 }
             } catch (const std::exception& e) {
-                appendLog(std::string("发送网络成员列表失败: ") + e.what());
+                appendLog(std::string("发送网络成员列表失败: ") + e.what(), "ERROR", "network");
             }
         }
     }
@@ -5650,7 +5671,7 @@ void Engine::broadcastNetworkMembership() {
                 session.lastSentNetworkMembershipPayload = std::move(payload);
             }
         } catch (const std::exception& e) {
-            appendLog(std::string("发送网内设备成员列表失败: ") + e.what());
+            appendLog(std::string("发送网内设备成员列表失败: ") + e.what(), "ERROR", "network");
         }
     }
 }
@@ -5663,7 +5684,7 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
     try {
         msg = decodeNetworkMembershipMessage(payload);
     } catch (const std::exception& e) {
-        appendLog(std::string("收到无效网络成员消息: ") + e.what());
+        appendLog(std::string("收到无效网络成员消息: ") + e.what(), "ERROR", "network");
         return;
     }
 
@@ -5842,6 +5863,7 @@ void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
     hello.capabilities = localCapabilities;
     hello.required = capHeartbeat;
     hello.receiveMaximum = 2 * 1024 * 1024;
+    appendWindowsRdpPort(hello, platform_);
     sendControlOnLink(*session.link, encodeControlHello(hello));
     if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
         rec->host = host;
@@ -5860,7 +5882,7 @@ void Engine::beginMeshListen(MeshPeerSession& session) {
         std::string err;
         if (!session.listener.listen(0, &err)) {
             session.lastError = "无法开启监听端口: " + err;
-            appendLog("网内设备监听失败: " + err);
+            appendLog("网内设备监听失败: " + err, "ERROR", "network");
             return;
         }
     }
@@ -5894,7 +5916,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
     try {
         envelope = decodeControl(body);
     } catch (const std::exception& e) {
-        appendLog(std::string("网内设备控制消息无效: ") + e.what());
+        appendLog(std::string("网内设备控制消息无效: ") + e.what(), "ERROR", "network");
         link.failed = true;
         onLinkFailure(link);
         return;
@@ -5941,6 +5963,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             reply.capabilities = localCapabilities;
             reply.required = capHeartbeat;
             reply.receiveMaximum = 2 * 1024 * 1024;
+            appendWindowsRdpPort(reply, platform_);
             sendControlOnLink(link, encodeControlHello(reply));
             if (!session.readySent) {
                 sendControlOnLink(link, encodeControlReady(session.binding, true));
@@ -5983,7 +6006,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
                 auto message = decodeClipboardMessage(envelope.payload);
                 receiveMeshClipboard(session, message);
             } catch (const std::exception& e) {
-                appendLog(std::string("忽略无法解析的网内剪贴板消息（前向兼容）: ") + e.what());
+                appendLog(std::string("忽略无法解析的网内剪贴板消息（前向兼容）: ") + e.what(), "WARN", "clipboard");
             }
             break;
         }

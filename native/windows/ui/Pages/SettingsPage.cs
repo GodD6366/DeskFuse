@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.IO;
+using System.IO.Compression;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -365,18 +367,56 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     private void BuildLogs()
     {
         var actionsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var copyLogBtn = new Button { Style = DFTheme.Style("DFPrimaryCtaButton"), Content = "复制全部日志" };
+        var copyLogBtn = new Button { Style = DFTheme.Style("DFPrimaryCtaButton"), Content = "复制最近日志" };
         copyLogBtn.Click += (_, _) =>
         {
             var pkg = new DataPackage();
             pkg.SetText(string.Join(Environment.NewLine, _state.Log));
             Clipboard.SetContent(pkg);
-            _shell.ShowToast("已复制全部运行日志");
+            _shell.ShowToast("已复制最近运行日志");
         };
         var openLogBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "打开日志目录" };
         openLogBtn.Click += (_, _) => _shell.OpenFolderInExplorer(_state.DataDirectory);
         actionsRow.Children.Add(copyLogBtn);
         actionsRow.Children.Add(openLogBtn);
+        var exportBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "导出诊断日志" };
+        exportBtn.Click += async (_, _) =>
+        {
+            var root = _state.DataDirectory;
+            if (string.IsNullOrWhiteSpace(root)) { _shell.ShowToast("日志目录尚未就绪"); return; }
+            var folder = Path.Combine(root, "Diagnostics");
+            var destination = Path.Combine(folder, $"DeskFuse-{DateTime.Now:yyyyMMdd-HHmmss-fff}.zip");
+            exportBtn.IsEnabled = false;
+            try
+            {
+                await System.Threading.Tasks.Task.Run(() =>
+                {
+                    Directory.CreateDirectory(folder);
+                    using var archive = ZipFile.Open(destination, ZipArchiveMode.Create);
+                    bool added = false;
+                    for (int index = 0; index <= 11; ++index)
+                    {
+                        var name = index == 0 ? "deskfuse.log" : $"deskfuse.log.{index}";
+                        var path = Path.Combine(root, name);
+                        if (!File.Exists(path)) continue;
+                        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        using var output = archive.CreateEntry(name).Open();
+                        input.CopyTo(output);
+                        added = true;
+                    }
+                    if (!added) throw new IOException();
+                });
+                _shell.OpenFolderInExplorer(folder);
+                _shell.ShowToast("已导出诊断日志，可将压缩包发给支持人员");
+            }
+            catch (Exception)
+            {
+                try { File.Delete(destination); } catch (Exception) { }
+                _shell.ShowToast("导出失败，请打开日志目录复制 deskfuse.log");
+            }
+            finally { exportBtn.IsEnabled = true; }
+        };
+        actionsRow.Children.Add(exportBtn);
 
         var logText = _state.Log.Count > 0
             ? string.Join(Environment.NewLine, _state.Log.AsEnumerable().Reverse())

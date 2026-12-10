@@ -80,7 +80,7 @@ struct RemoteViewPage: View {
                 ContentUnavailableView {
                     Label("还没有已配对的电脑", systemImage: "laptopcomputer")
                 } description: {
-                    Text("先在设备页完成配对并连接另一台 Mac，即可在这里预览对方屏幕、打开远程桌面或把对方应用拉到本机桌面独立运行。")
+                    Text("先在设备页完成配对并连接另一台电脑，即可打开远程桌面。连接 Mac 时还可以单独打开远程应用。")
                 } actions: {
                     Button("打开设备页", action: openDevices)
                         .buttonStyle(.df(.primary))
@@ -89,7 +89,9 @@ struct RemoteViewPage: View {
             } else {
                 peerToolbar
 
-                if let remote = selectedRemoteLink {
+                if let session = selectedSession, let port = session.windowsRdpPort {
+                    WindowsRDPView(session: session, port: port).id(selection)
+                } else if let remote = selectedRemoteLink {
                     RemotePeerWorkspaceView(link: remote)
                         .id(ObjectIdentifier(remote))
                 } else if let peer = selectedPeer {
@@ -341,6 +343,50 @@ private struct RemotePeerUnavailableView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct WindowsRDPView: View {
+    @ObservedObject var session: DevicesPeerSession
+    let port: UInt16
+    @State private var notice: String?
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Windows 远程桌面", systemImage: "desktopcomputer")
+        } description: {
+            Text(notice ?? (port == 0 ? "请在 Windows 设置 → 系统 → 远程桌面中启用远程桌面，然后重新连接 DeskFuse。Windows 家庭版不支持作为 RDP 主机。" : "使用 Mac 上的 RDP 客户端登录这台电脑。连接后，Windows 本机屏幕可能会锁定。"))
+        } actions: {
+            if port != 0 {
+                Button("打开远程桌面") { Task { await openDesktop() } }.buttonStyle(.df(.primary))
+            }
+        }
+    }
+
+    private func openDesktop() async {
+        guard let host = DevicesPeerSession.extractIPv4Host(from: session.activeRemoteEndpoint), !host.hasPrefix("127.") else {
+            notice = "未找到可直连的 Windows 地址，请通过局域网重新连接这台设备。"; return
+        }
+        let workspace = NSWorkspace.shared
+        let client = workspace.urlForApplication(withBundleIdentifier: "com.microsoft.rdc.macos")
+            ?? URL(string: "rdp://").flatMap { workspace.urlForApplication(toOpen: $0) }
+        guard let client else {
+            notice = "请在 Mac 安装 Windows App 或其他支持 RDP 的客户端，再点一次打开。"; return
+        }
+        do {
+            let directory = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                .appendingPathComponent("DeskFuse/RDP", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let file = directory.appendingPathComponent("\(host)-\(port).rdp")
+            let settings = "full address:s:\(host):\(port)\r\nprompt for credentials:i:1\r\nauthentication level:i:2\r\n"
+            try settings.write(to: file, atomically: true, encoding: .utf16)
+            _ = try await workspace.open([file], withApplicationAt: client, configuration: NSWorkspace.OpenConfiguration())
+            notice = nil
+            DFLog.info("rdp", "已将远程桌面交给本机 RDP 客户端")
+        } catch {
+            notice = "无法打开远程桌面，请检查本机缓存目录和 RDP 客户端后重试。"
+            DFLog.warning("rdp", "打开 RDP 连接文件失败")
+        }
     }
 }
 

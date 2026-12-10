@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -75,6 +77,15 @@ inline DisplayDescriptor toLogicalDisplay(const DisplayDescriptor& d, double fal
     out.scale = s;
     return out;
 }
+
+struct RemotePointerAxis {
+    double position = 0;
+    long absolute(double logicalOrigin, double scale, long start, long end, int desktopStart, int desktopSize) const {
+        const auto pixel = std::clamp(std::round(start + (position - logicalOrigin) * scale),
+                                      static_cast<double>(start), static_cast<double>(end - 1));
+        return static_cast<long>(std::floor((pixel - desktopStart + 0.5) * 65536.0 / std::max(1, desktopSize)));
+    }
+};
 
 struct LayoutDisplay {
     std::string deviceFingerprint;

@@ -216,6 +216,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var inputAvailable: Bool { mainActive && inputTarget != nil }
     var inputAppleFnAvailable: Bool { main?.inputAppleFnAvailable == true }
     var inputMacAuxAvailable: Bool { main?.inputMacAuxAvailable == true }
+    var windowsRdpPort: UInt16? { main?.windowsRdpPort }
     var inputTrackpadAvailable: Bool { main?.inputTrackpadAvailable == true }
     var inputCanDeliverMouseIntent: Bool {
         mainActive && inputTarget != nil && inputSource?.canCapture == true

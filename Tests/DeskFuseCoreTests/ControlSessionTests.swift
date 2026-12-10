@@ -119,6 +119,7 @@ struct ControlSessionTests {
 
         // Future peer appending unknown trailing TLV extensions still handshakes cleanly.
         let futureExt = [ControlHelloExtension(type: 0x0001, value: Data([1, 2, 3, 4, 5, 6, 7, 8])),
+                         ControlHelloExtension(type: 0x5244, value: Data([0x3d, 0x0d])),
                          ControlHelloExtension(type: 0x9999, value: Data("future".utf8))]
         let futureHello = ControlHello(device: first, initiator: true, binding: binding,
                                        capabilities: [.heartbeat, .updates], required: [.heartbeat],
@@ -137,6 +138,7 @@ struct ControlSessionTests {
         _ = try client.receiveWire(Data(try reply[0].framed().dropFirst(4)), now: 12)
         _ = try client.receiveWire(Data(try reply[1].framed().dropFirst(4)), now: 13)
         #expect(client.isActive && server.negotiated.contains(.updates))
+        #expect(server.windowsRdpPort == 3389 && client.windowsRdpPort == nil)
 
         // Truncated TLV extension must still be rejected.
         var truncated = Data(futureFramed.dropFirst(4))

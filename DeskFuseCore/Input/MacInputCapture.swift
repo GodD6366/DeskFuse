@@ -31,6 +31,11 @@ enum MacBackgroundCursor {
         return api.setProperty(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue) == 0
     }
 
+    static func parkAndHide(disassociate: () -> Bool, park: () -> Bool, hide: () throws -> Void) throws {
+        guard disassociate(), park() else { throw MacCaptureError.cursorUnavailable }
+        try hide()
+    }
+
     static func hideForCapture(enableBackground: () -> Bool = enable,
                                hide: () -> Bool = { CGDisplayHideCursor(CGMainDisplayID()) == .success }) throws {
         guard enableBackground(), hide() else { throw MacCaptureError.cursorUnavailable }
@@ -652,12 +657,34 @@ public final class MacInputCapture: Sendable {
                                                    eventsOfInterest: MacGestureField.tapMask, callback: callback, userInfo: userInfo)
                 let gestureSource = gestureTap.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
                 if gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
-                do { try MacBackgroundCursor.hideForCapture() } catch {
+                MacEventSuppression.clear()
+                let origin = CGEvent(source: nil)?.location
+                do {
+                    guard let origin else { throw MacCaptureError.cursorUnavailable }
+                    try MacBackgroundCursor.parkAndHide(
+                        disassociate: { CGAssociateMouseAndMouseCursorPosition(0) == .success },
+                        park: { CGWarpMouseCursorPosition(Self.parkingPoint(near: origin)) == .success },
+                        hide: { try MacBackgroundCursor.hideForCapture() }
+                    )
+                } catch {
+                    if let origin { _ = CGWarpMouseCursorPosition(origin) }
+                    Self.recouple()
+                    DFLog.warning("input", "本机光标未能停放并隐藏，已取消跨屏")
                     if let gestureTap { CFMachPortInvalidate(gestureTap) }
                     CFMachPortInvalidate(tap)
                     completion.resume(throwing: error); return
                 }
-                defer { _ = CGDisplayShowCursor(CGMainDisplayID()) }
+                DFLog.info("input", "跨屏捕获已隐藏本机光标")
+                defer {
+                    let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
+                    if let point { _ = CGWarpMouseCursorPosition(point) }
+                    Self.recouple()
+                    if CGDisplayShowCursor(CGMainDisplayID()) == .success {
+                        DFLog.info("input", "跨屏捕获结束，已恢复本机光标")
+                    } else {
+                        DFLog.warning("input", "跨屏捕获结束，系统未能恢复本机光标")
+                    }
+                }
                 context.attach(tap: tap, gestureTap: gestureSource == nil ? nil : gestureTap)
                 let loop = CFRunLoopGetCurrent()
                 CFRunLoopAddSource(loop, source, .commonModes)
@@ -671,22 +698,6 @@ public final class MacInputCapture: Sendable {
                 RunLoop.current.add(timer, forMode: .common)
                 CGEvent.tapEnable(tap: tap, enable: true)
                 if let gestureTap, gestureSource != nil { CGEvent.tapEnable(tap: gestureTap, enable: true) }
-                // Clear the window server's post-warp hardware suppression before the
-                // return warp arms it (Deskflow avoidHesitatingCursor; v1 CursorGuard).
-                MacEventSuppression.clear()
-                let disassociated = CGAssociateMouseAndMouseCursorPosition(0) == .success
-                // Park the hidden cursor mid-display. Left on the exit edge it keeps a
-                // fullscreen app's menu bar (or Dock / hot corner) revealed, and that
-                // menu bar draws its own visible cursor beside the remote one.
-                let origin = CGEvent(source: nil)?.location
-                if let origin { _ = CGWarpMouseCursorPosition(Self.parkingPoint(near: origin)) }
-                defer {
-                    // Warp first, then re-associate: re-association ends the ~250ms
-                    // post-warp suppression, so the cursor moves at once.
-                    let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
-                    if let point { _ = CGWarpMouseCursorPosition(point) }
-                    if disassociated || point != nil { Self.recouple() }
-                }
                 completion.resume()
                 withExtendedLifetime(context) { CFRunLoopRun() }
                 CGEvent.tapEnable(tap: tap, enable: false)
