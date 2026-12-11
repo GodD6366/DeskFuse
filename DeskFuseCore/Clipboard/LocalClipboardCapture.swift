@@ -410,7 +410,6 @@ public enum ClipboardCaptureWire {
             }
         }
         guard items.count == 1, let url = singleFile,
-              preferInline || !items[0].types.contains(where: { supportedTypes.contains($0.rawValue) || rasterTypes.contains($0.rawValue) }),
               !url.pathComponents.contains("group.com.apple.coreservices.useractivityd") else { return nil }
         let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }

@@ -262,7 +262,7 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
         try await session.close()
     }
 
-    @Test @MainActor func fileURLAloneRecognizesImageContentsFromAnyApp() async throws {
+    @Test @MainActor func fileURLRecognizesImageContentsFromAnyApp() async throws {
         let fixture = WorkerFixture()
         defer { fixture.remove() }
         let session = try await HistorySession.open(directory: fixture.directory.appendingPathComponent("history"),
@@ -284,6 +284,11 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
             board.prepareLocalContents()
             let item = NSPasteboardItem()
             item.setString(file.absoluteString, forType: .fileURL)
+            if source == "com.apple.finder" {
+                item.setString(file.lastPathComponent, forType: .string)
+                item.setString(file.lastPathComponent, forType: .init("public.utf16-external-plain-text"))
+                item.setData(Data(), forType: .init("com.apple.icns"))
+            }
             #expect(board.writeObjects([item]))
             let id = try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: board.changeCount, sourceAppID: source)
             try FileManager.default.removeItem(at: file)
