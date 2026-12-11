@@ -455,18 +455,37 @@ def upload_asset(url: str, path: Path) -> None:
         time.sleep(2 * attempt)
 
 
+def delete_asset(repo: str, asset_id: int) -> None:
+    """Remove one already-uploaded asset so a stale attempt can be replaced."""
+    run_curl(["--request", "DELETE", "--output", os.devnull,
+              "--header", f"Authorization: Bearer {token()}",
+              "--header", "Accept: application/vnd.github+json",
+              "--header", "X-GitHub-Api-Version: 2022-11-28",
+              f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}"])
+
+
 def upload_assets(directory: Path, repo: str, tag: str, names: tuple[str, ...]) -> None:
     """Upload every asset on its own connection and report how long each took.
 
     A single stalled stream must not serialize the whole release, and per-asset
-    timing makes the slow one visible in the job log.
+    timing makes the slow one visible in the job log. A retry after a failure
+    later in `publish` reuses the same draft, so assets already uploaded with
+    the same size are kept instead of being rejected as duplicates (HTTP 422).
     """
     remote = release_record(repo, tag)
     base = remote["upload_url"].split("{", 1)[0]
+    uploaded = {item["name"]: item for item in remote.get("assets", [])}
 
     def upload(name: str) -> None:
+        path = directory / name
+        current = uploaded.get(name)
+        if current is not None:
+            if current.get("size") == path.stat().st_size:
+                print(f"kept uploaded {name} ({current['size']} bytes)", flush=True)
+                return
+            delete_asset(repo, int(current["id"]))
         started = time.monotonic()
-        upload_asset(f"{base}?name={urllib.parse.quote(name)}", directory / name)
+        upload_asset(f"{base}?name={urllib.parse.quote(name)}", path)
         print(f"uploaded {name} in {time.monotonic() - started:.1f}s", flush=True)
 
     failures: list[Exception] = []
