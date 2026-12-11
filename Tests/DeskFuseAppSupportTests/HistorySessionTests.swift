@@ -223,7 +223,7 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
         try await session.close()
     }
 
-    @Test @MainActor func feishuJPEGBitmapAndImageFileURLProduceImageHistoryButFinderKeepsFile() async throws {
+    @Test @MainActor func feishuJPEGBitmapAndImageFileURLProduceImageHistory() async throws {
         let fixture = WorkerFixture()
         defer { fixture.remove() }
         let directory = fixture.directory.appendingPathComponent("history")
@@ -256,14 +256,13 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
             #expect(local.bytes == ["public.png": downloaded.data])
         }
         let client = ClipboardCaptureWorkerClient(executable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable))
-        await #expect(throws: ClipboardCaptureError.fileTransferRequired) {
-            try await client.capture(name: board.name.rawValue, source: source, sourceAppID: "com.apple.finder")
-        }
+        let finderImage = try await client.capture(name: board.name.rawValue, source: source, sourceAppID: "com.apple.finder")
+        #expect(finderImage.bytes["public.png"] != nil)
         await client.close()
         try await session.close()
     }
 
-    @Test @MainActor func snapzyFileURLAloneProducesPasteablePNG() async throws {
+    @Test @MainActor func fileURLAloneRecognizesImageContentsFromAnyApp() async throws {
         let fixture = WorkerFixture()
         defer { fixture.remove() }
         let session = try await HistorySession.open(directory: fixture.directory.appendingPathComponent("history"),
@@ -275,7 +274,8 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
         let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 19, pixelsHigh: 7,
             bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         let png = try #require(bitmap.representation(using: .png, properties: [:]))
-        for (path, source) in [("custom/screenshot.png", "com.trongduong.snapzy"),
+        for (path, source) in [("custom/screenshot.unknown", "com.example.any-app"),
+                               ("custom/no-extension", "com.apple.finder"),
                                ("Desktop/Snapzy/Snapzy_2026-12-11.png", "com.deskfuse.app"),
                                ("Library/Application Support/Snapzy/Captures/Snapzy_clipboard_123.png", "com.apple.Notes")] {
             let file = fixture.directory.appendingPathComponent(path)
@@ -289,6 +289,12 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
             try FileManager.default.removeItem(at: file)
             #expect(try await session.publication(id).bytes["public.png"] == png)
         }
+        let document = fixture.directory.appendingPathComponent("document.png")
+        try Data("plain text".utf8).write(to: document)
+        board.prepareLocalContents()
+        board.setString(document.absoluteString, forType: .fileURL)
+        let documentID = try await session.capture(pasteboardName: board.name.rawValue, sourceAppID: "com.apple.finder")
+        #expect(try await session.fileReference(documentID) == .local([document]))
     }
 
     @Test func publicationFastPathBypassesSlowOCRAndCancelledDetailWaiterReleasesCleanly() async throws {
@@ -467,7 +473,7 @@ printf '%s' '{"version":1,"text":"done","truncated":false,"error":null,"resident
         )
         #expect(pdfImage == nil)
 
-        // 4. Finder copying the same image stays a file reference (never hijacked).
+        // Finder 提供同一个文件引用时同样识别图片。
         let source = try DeviceID(spkiSHA256: Array(repeating: 9, count: 32))
         let client = ClipboardCaptureWorkerClient(
             executable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable)
@@ -476,9 +482,8 @@ printf '%s' '{"version":1,"text":"done","truncated":false,"error":null,"resident
         let finderItem = NSPasteboardItem()
         finderItem.setString(refString, forType: .fileURL)
         #expect(board.writeObjects([finderItem]))
-        await #expect(throws: ClipboardCaptureError.fileTransferRequired) {
-            try await client.capture(name: board.name.rawValue, source: source, sourceAppID: "com.apple.finder")
-        }
+        let finderImage = try await client.capture(name: board.name.rawValue, source: source, sourceAppID: "com.apple.finder")
+        #expect(finderImage.bytes["public.png"] != nil)
         await client.close()
 
         // 5. HistorySession.markUsed moves an earlier entry to the head of rows.
