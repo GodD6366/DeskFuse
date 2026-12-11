@@ -3,7 +3,7 @@
  * 1. 静态页面与 /api/releases* 元数据直接由 Workers Static Assets 在边缘直出（不进此脚本）。
  * 2. /dl/:tag/:filename 与 /dl/latest/:platform 从 R2 流式返回安装包（支持 Range 断点续传与边缘缓存）；
  *    若指定版本尚未同步到 R2，自动 302 回退到 GitHub Releases，保证零 404。
- * 3. 在服务端通过 Workers Analytics Engine + 结构化日志记录下载与 Homebrew 命令复制事件（仅后台可见）。
+ * 3. 在服务端通过 Cloudflare D1 (`deskfuse-stats`) + 结构化日志记录精确下载与 Homebrew 命令复制次数（仅后台可见）。
  */
 
 const TAG_PATTERN = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
@@ -51,6 +51,7 @@ function shouldCountDownload(request: Request): boolean {
 
 function recordAnalyticsEvent(
   env: Cloudflare.Env,
+  ctx: ExecutionContext,
   request: Request,
   params: {
     event: 'download' | 'brew_copy'
@@ -64,28 +65,37 @@ function recordAnalyticsEvent(
   const cf = (request as Request & { cf?: { country?: string; colo?: string } }).cf
   const country = typeof cf?.country === 'string' && cf.country ? cf.country : 'XX'
   const colo = typeof cf?.colo === 'string' && cf.colo ? cf.colo : 'XX'
+  const nowIso = new Date().toISOString()
+  const day = nowIso.slice(0, 10)
 
-  try {
-    env.ANALYTICS?.writeDataPoint({
-      indexes: [params.event],
-      blobs: [
+  if (env.STATS_DB) {
+    const writePromise = env.STATS_DB.prepare(
+      `INSERT INTO download_counts (day, event, platform, tag, filename, delivery, country, count, bytes, updated_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
+       ON CONFLICT (day, event, platform, tag, filename, delivery, country)
+       DO UPDATE SET count = count + 1, bytes = bytes + excluded.bytes, updated_at = excluded.updated_at`,
+    )
+      .bind(
+        day,
         params.event,
         params.platform,
         params.tag,
         params.filename,
         params.delivery,
         country,
-        colo,
-      ],
-      doubles: [1, params.bytes],
-    })
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        message: 'analytics_write_failed',
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    )
+        params.bytes,
+        nowIso,
+      )
+      .run()
+      .catch((error: unknown) => {
+        console.error(
+          JSON.stringify({
+            message: 'stats_db_write_failed',
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        )
+      })
+    ctx.waitUntil(writePromise)
   }
 
   console.log(
@@ -178,7 +188,12 @@ function parseSingleByteRange(
   return { offset: start, length: end - start + 1, end }
 }
 
-async function handleDownload(request: Request, env: Cloudflare.Env, pathname: string): Promise<Response> {
+async function handleDownload(
+  request: Request,
+  env: Cloudflare.Env,
+  ctx: ExecutionContext,
+  pathname: string,
+): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', {
       status: 405,
@@ -269,7 +284,7 @@ async function handleDownload(request: Request, env: Cloudflare.Env, pathname: s
         }
 
         if (countThisRequest) {
-          recordAnalyticsEvent(env, request, {
+          recordAnalyticsEvent(env, ctx, request, {
             event: 'download',
             platform,
             tag,
@@ -297,7 +312,7 @@ async function handleDownload(request: Request, env: Cloudflare.Env, pathname: s
   const fallbackUrl = `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`
 
   if (countThisRequest) {
-    recordAnalyticsEvent(env, request, {
+    recordAnalyticsEvent(env, ctx, request, {
       event: 'download',
       platform,
       tag,
@@ -317,7 +332,11 @@ async function handleDownload(request: Request, env: Cloudflare.Env, pathname: s
   })
 }
 
-async function handleClientEvent(request: Request, env: Cloudflare.Env): Promise<Response> {
+async function handleClientEvent(
+  request: Request,
+  env: Cloudflare.Env,
+  ctx: ExecutionContext,
+): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response('Method Not Allowed', {
       status: 405,
@@ -362,7 +381,7 @@ async function handleClientEvent(request: Request, env: Cloudflare.Env): Promise
   }
 
   const tag = typeof payload.tag === 'string' && TAG_PATTERN.test(payload.tag) ? payload.tag : 'unknown'
-  recordAnalyticsEvent(env, request, {
+  recordAnalyticsEvent(env, ctx, request, {
     event: 'brew_copy',
     platform: 'homebrew',
     tag,
@@ -378,13 +397,13 @@ async function handleClientEvent(request: Request, env: Cloudflare.Env): Promise
 }
 
 export default {
-  async fetch(request, env): Promise<Response> {
+  async fetch(request, env, ctx): Promise<Response> {
     const url = new URL(request.url)
     if (url.pathname.startsWith('/dl/')) {
-      return handleDownload(request, env, url.pathname)
+      return handleDownload(request, env, ctx, url.pathname)
     }
     if (url.pathname === '/api/event') {
-      return handleClientEvent(request, env)
+      return handleClientEvent(request, env, ctx)
     }
     return env.ASSETS.fetch(request)
   },
