@@ -309,6 +309,22 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("edit", commands)
             self.assertIn("--draft", runner.call_args_list[0].args[0])
 
+    def test_upload_assets_keeps_matching_assets_and_replaces_stale_ones(self):
+        payload = b"payload"
+        (self.root / release.MACOS_ASSETS[0]).write_bytes(payload)
+        (self.root / release.MACOS_ASSETS[1]).write_bytes(b"other")
+        remote = {
+            "upload_url": self.upload_url,
+            "assets": [
+                {"id": 11, "name": release.MACOS_ASSETS[0], "size": len(payload)},
+                {"id": 12, "name": release.MACOS_ASSETS[1], "size": 3},
+            ],
+        }
+        with patch.object(release, "release_record", return_value=remote), patch.object(release, "upload_asset") as upload, patch.object(release, "delete_asset") as delete:
+            release.upload_assets(self.root, "owner/repo", "v0.1.0", (release.MACOS_ASSETS[0], release.MACOS_ASSETS[1]))
+        self.assertEqual([call.args[1].name for call in upload.call_args_list], [release.MACOS_ASSETS[1]])
+        self.assertEqual([call.args[1] for call in delete.call_args_list], [12])
+
     def test_retry_reuses_an_existing_draft(self):
         self.make_inventory()
         (self.root / "CHANGELOG.md").write_text("## [0.1.0]\nTest release")
