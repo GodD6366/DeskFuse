@@ -36,4 +36,10 @@ function deskfuseSiteBuildPlugin(): Plugin {
 export default defineConfig({
   plugins: [deskfuseSiteBuildPlugin(), vue(), cloudflare()],
   base: './',
+  // 只有本次构建会把 Worker 部署上去时，下载按钮才指向同源 `/dl/` 网关。
+  define: {
+    'import.meta.env.VITE_EDGE_DOWNLOADS': JSON.stringify(
+      process.env.CF_EDGE_DOWNLOADS === '1' ? '1' : '0',
+    ),
+  },
 })

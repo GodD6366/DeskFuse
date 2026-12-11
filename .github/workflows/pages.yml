@@ -96,7 +96,15 @@ jobs:
           # 已认证的读取配额（5000/小时），避免共享 runner IP 撞上匿名限流
           GITHUB_TOKEN: ${{ github.token }}
           CF_WEB_ANALYTICS_TOKEN: ${{ steps.rum.outputs.token }}
-        run: npx cf build
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        # 没有 Cloudflare 凭据时 Worker 不会部署，下载按钮必须直连 GitHub Releases，
+        # 否则站点更新后 `/dl/` 全部 404。
+        run: |
+          set -euo pipefail
+          if [ -n "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            export CF_EDGE_DOWNLOADS=1
+          fi
+          npx cf build
 
       - name: Typecheck and test Worker
         working-directory: web
