@@ -215,7 +215,7 @@ private struct DeskFuseClipboardWorker {
                 let resolvedFileURLs = types.isDisjoint(with: ClipboardCaptureWire.fileTypes)
                     ? []
                     : ((try? fileURLs(on: board)) ?? [])
-                if let png = try ClipboardCaptureWire.feishuImage(
+                if let png = try ClipboardCaptureWire.stagedClipboardImage(
                     sourceAppID: request.sourceAppID,
                     items: items,
                     fileURLs: resolvedFileURLs,

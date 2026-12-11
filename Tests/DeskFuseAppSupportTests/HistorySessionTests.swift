@@ -263,6 +263,34 @@ printf '%s' '{"version":1,"text":"ok","truncated":false,"error":null,"residentBy
         try await session.close()
     }
 
+    @Test @MainActor func snapzyFileURLAloneProducesPasteablePNG() async throws {
+        let fixture = WorkerFixture()
+        defer { fixture.remove() }
+        let session = try await HistorySession.open(directory: fixture.directory.appendingPathComponent("history"),
+            ephemeralIdentity: true, workerExecutable: workerExecutable,
+            clipboardWorkerExecutable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable))
+        defer { Task { try? await session.close() } }
+        let board = NSPasteboard(name: .init("DeskFuse-Snapzy-\(UUID())"))
+        defer { board.releaseGlobally() }
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 19, pixelsHigh: 7,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        for (path, source) in [("custom/screenshot.png", "com.trongduong.snapzy"),
+                               ("Desktop/Snapzy/Snapzy_2026-12-11.png", "com.deskfuse.app"),
+                               ("Library/Application Support/Snapzy/Captures/Snapzy_clipboard_123.png", "com.apple.Notes")] {
+            let file = fixture.directory.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try png.write(to: file)
+            board.prepareLocalContents()
+            let item = NSPasteboardItem()
+            item.setString(file.absoluteString, forType: .fileURL)
+            #expect(board.writeObjects([item]))
+            let id = try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: board.changeCount, sourceAppID: source)
+            try FileManager.default.removeItem(at: file)
+            #expect(try await session.publication(id).bytes["public.png"] == png)
+        }
+    }
+
     @Test func publicationFastPathBypassesSlowOCRAndCancelledDetailWaiterReleasesCleanly() async throws {
         let fixture = WorkerFixture()
         defer { fixture.remove() }
@@ -431,7 +459,7 @@ printf '%s' '{"version":1,"text":"done","truncated":false,"error":null,"resident
         let pdfItem = NSPasteboardItem()
         pdfItem.setString(pdfFile.absoluteString, forType: .fileURL)
         #expect(board.writeObjects([pdfItem]))
-        let pdfImage = try ClipboardCaptureWire.feishuImage(
+        let pdfImage = try ClipboardCaptureWire.stagedClipboardImage(
             sourceAppID: "com.electron.lark.helper",
             items: board.pasteboardItems ?? [],
             fileURLs: [pdfFile],
