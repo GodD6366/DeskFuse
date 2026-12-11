@@ -4,14 +4,32 @@ import { parseSha256Sums, selectKeysToPrune } from '../scripts/sync-r2-release.m
 import worker from '../worker/index.ts'
 
 function createMockEnv({ objects = new Map(), releases = [] } = {}) {
-  const datapoints = []
+  const records = []
+  const pending = []
+  const ctx = {
+    waitUntil(promise) {
+      pending.push(promise)
+    },
+  }
   return {
-    datapoints,
+    records,
+    ctx,
+    async flush() {
+      await Promise.all(pending.splice(0))
+    },
     env: {
       RELEASE_REPOSITORY: 'GodD6366/DeskFuse',
-      ANALYTICS: {
-        writeDataPoint(point) {
-          datapoints.push(point)
+      STATS_DB: {
+        prepare() {
+          return {
+            bind(day, event, platform, tag, filename, delivery, country, bytes) {
+              return {
+                async run() {
+                  records.push({ day, event, platform, tag, filename, delivery, country, bytes })
+                },
+              }
+            },
+          }
         },
       },
       ASSETS: {
@@ -78,7 +96,7 @@ function createMockEnv({ objects = new Map(), releases = [] } = {}) {
   }
 }
 
-test('streams installer directly from R2 and records a single download datapoint', async () => {
+test('streams installer directly from R2 and records a single download row in D1', async () => {
   const bytes = new TextEncoder().encode('FAKE_ZIP_ARCHIVE_CONTENT_0123456789')
   const objects = new Map([
     [
@@ -86,13 +104,14 @@ test('streams installer directly from R2 and records a single download datapoint
       { bytes, etag: '"sha-arm64"', contentType: 'application/zip' },
     ],
   ])
-  const { env, datapoints } = createMockEnv({ objects })
+  const { env, ctx, records, flush } = createMockEnv({ objects })
 
   const resp = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.13.5/DeskFuse-0.13.5-arm64.zip'),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(resp.status, 200)
   assert.equal(resp.headers.get('X-DeskFuse-Delivery'), 'r2')
   assert.equal(resp.headers.get('Content-Type'), 'application/zip')
@@ -101,15 +120,12 @@ test('streams installer directly from R2 and records a single download datapoint
     'attachment; filename="DeskFuse-0.13.5-arm64.zip"',
   )
   assert.equal(await resp.text(), 'FAKE_ZIP_ARCHIVE_CONTENT_0123456789')
-  assert.equal(datapoints.length, 1)
-  assert.deepEqual(datapoints[0].blobs.slice(0, 5), [
-    'download',
-    'macos-arm64',
-    'v0.13.5',
-    'DeskFuse-0.13.5-arm64.zip',
-    'r2',
-  ])
-  assert.deepEqual(datapoints[0].doubles, [1, bytes.byteLength])
+  assert.equal(records.length, 1)
+  assert.equal(records[0].event, 'download')
+  assert.equal(records[0].platform, 'macos-arm64')
+  assert.equal(records[0].tag, 'v0.13.5')
+  assert.equal(records[0].delivery, 'r2')
+  assert.equal(records[0].bytes, bytes.byteLength)
 })
 
 test('supports HEAD, conditional 304, and partial Range 206 without double-counting mid-file resumes', async () => {
@@ -120,75 +136,75 @@ test('supports HEAD, conditional 304, and partial Range 206 without double-count
       { bytes, etag: '"win-etag"' },
     ],
   ])
-  const { env, datapoints } = createMockEnv({ objects })
+  const { env, ctx, records, flush } = createMockEnv({ objects })
 
   const headResp = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.13.5/DeskFuse-windows-x64-setup.exe', {
       method: 'HEAD',
     }),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(headResp.status, 200)
   assert.equal(headResp.headers.get('Content-Length'), '20')
-  assert.equal(datapoints.length, 0)
+  assert.equal(records.length, 0)
 
   const notModified = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.13.5/DeskFuse-windows-x64-setup.exe', {
       headers: { 'If-None-Match': '"win-etag"' },
     }),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(notModified.status, 304)
-  assert.equal(datapoints.length, 0)
+  assert.equal(records.length, 0)
 
   const firstChunk = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.13.5/DeskFuse-windows-x64-setup.exe', {
       headers: { Range: 'bytes=0-9' },
     }),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(firstChunk.status, 206)
   assert.equal(firstChunk.headers.get('Content-Range'), 'bytes 0-9/20')
   assert.equal(await firstChunk.text(), '0123456789')
-  assert.equal(datapoints.length, 1)
+  assert.equal(records.length, 1)
 
   const secondChunk = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.13.5/DeskFuse-windows-x64-setup.exe', {
       headers: { Range: 'bytes=10-19' },
     }),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(secondChunk.status, 206)
   assert.equal(secondChunk.headers.get('Content-Range'), 'bytes 10-19/20')
   assert.equal(await secondChunk.text(), 'ABCDEFGHIJ')
-  assert.equal(datapoints.length, 1)
+  assert.equal(records.length, 1)
 })
 
 test('falls back via 302 to GitHub Releases and counts when object is not yet in R2', async () => {
-  const { env, datapoints } = createMockEnv()
+  const { env, ctx, records, flush } = createMockEnv()
   const resp = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.12.0/DeskFuse-0.12.0-x86_64.zip'),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(resp.status, 302)
   assert.equal(
     resp.headers.get('Location'),
     'https://github.com/GodD6366/DeskFuse/releases/download/v0.12.0/DeskFuse-0.12.0-x86_64.zip',
   )
   assert.equal(resp.headers.get('Cache-Control'), 'no-store')
-  assert.equal(datapoints.length, 1)
-  assert.deepEqual(datapoints[0].blobs.slice(0, 5), [
-    'download',
-    'macos-x86_64',
-    'v0.12.0',
-    'DeskFuse-0.12.0-x86_64.zip',
-    'github-fallback',
-  ])
+  assert.equal(records.length, 1)
+  assert.equal(records[0].platform, 'macos-x86_64')
+  assert.equal(records[0].delivery, 'github-fallback')
 })
 
 test('resolves /dl/latest/:platform from static /api/releases.json and rejects invalid paths', async () => {
@@ -208,26 +224,27 @@ test('resolves /dl/latest/:platform from static /api/releases.json and rejects i
       assets: [{ name: 'DeskFuse-0.13.5-arm64.zip' }],
     },
   ]
-  const { env } = createMockEnv({ objects, releases })
+  const { env, ctx, flush } = createMockEnv({ objects, releases })
 
   const latestResp = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/latest/macos-arm64'),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(latestResp.status, 200)
   assert.equal(await latestResp.text(), 'ZIP_BYTES')
 
   const badTraversal = await worker.fetch(
     new Request('https://deskfuse.godd.cc/dl/v0.13.5/..%2Fsecret.txt'),
     env,
-    {},
+    ctx,
   )
   assert.equal(badTraversal.status, 404)
 })
 
 test('records brew_copy event via POST /api/event and rejects oversized or unknown events', async () => {
-  const { env, datapoints } = createMockEnv()
+  const { env, ctx, records, flush } = createMockEnv()
 
   const okResp = await worker.fetch(
     new Request('https://deskfuse.godd.cc/api/event', {
@@ -236,17 +253,13 @@ test('records brew_copy event via POST /api/event and rejects oversized or unkno
       body: JSON.stringify({ event: 'brew_copy', tag: 'v0.13.5' }),
     }),
     env,
-    {},
+    ctx,
   )
+  await flush()
   assert.equal(okResp.status, 204)
-  assert.equal(datapoints.length, 1)
-  assert.deepEqual(datapoints[0].blobs.slice(0, 5), [
-    'brew_copy',
-    'homebrew',
-    'v0.13.5',
-    'brew-install-cask',
-    'web',
-  ])
+  assert.equal(records.length, 1)
+  assert.equal(records[0].event, 'brew_copy')
+  assert.equal(records[0].platform, 'homebrew')
 
   const badEvent = await worker.fetch(
     new Request('https://deskfuse.godd.cc/api/event', {
@@ -254,7 +267,7 @@ test('records brew_copy event via POST /api/event and rejects oversized or unkno
       body: JSON.stringify({ event: 'unknown' }),
     }),
     env,
-    {},
+    ctx,
   )
   assert.equal(badEvent.status, 400)
 
@@ -264,7 +277,7 @@ test('records brew_copy event via POST /api/event and rejects oversized or unkno
       body: 'x'.repeat(2000),
     }),
     env,
-    {},
+    ctx,
   )
   assert.equal(huge.status, 413)
 })

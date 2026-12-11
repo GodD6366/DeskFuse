@@ -1,21 +1,24 @@
 /**
  * 后台私享下载统计查询脚本（不在前端页面公开任何统计数据）：
  * 1. 汇总 GitHub Releases 各平台安装包官方累计 `download_count`；
- * 2. 若设置了 `CLOUDFLARE_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID`，同时查询
- *    Workers Analytics Engine (`deskfuse_analytics`) 最近 N 天（默认 30 天）
- *    边缘下载量与 Homebrew 命令复制次数。
+ * 2. 通过 Cloudflare D1 (`deskfuse-stats`) 查询官网边缘下载量与 Homebrew 命令复制次数。
  *
  * 用法：
  *   npm --prefix web run stats
  *   DAYS=7 npm --prefix web run stats
  */
+import { execFile } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
+const execFileAsync = promisify(execFile)
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const webRoot = resolve(scriptDir, '..')
-const days = Math.max(1, Math.min(90, Number.parseInt(process.env.DAYS ?? '30', 10) || 30))
+const days = Math.max(1, Math.min(365, Number.parseInt(process.env.DAYS ?? '30', 10) || 30))
+const D1_DB_ID = 'defcf50c-b652-4c66-9769-bd1cfb5ae773'
+const DEFAULT_ACCOUNT_ID = 'e7d368a9737267bcd5d6a16bb6f74aa7'
 
 const distribution = JSON.parse(
   await readFile(resolve(webRoot, 'src/config/distribution.json'), 'utf8'),
@@ -68,50 +71,34 @@ async function queryGitHubDownloadCounts() {
   console.table(rows)
 }
 
-async function queryWorkersAnalyticsEngine() {
-  const token = process.env.CLOUDFLARE_API_TOKEN
-  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID
-  if (!token || !accountId) {
+async function queryD1Stats() {
+  const cfBin = resolve(webRoot, 'node_modules/.bin/cf')
+  const cutoff = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10)
+  const sql = `SELECT event, platform, tag, delivery, SUM(count) AS count, ROUND(SUM(bytes) / 1048576.0, 1) AS total_mib FROM download_counts WHERE day >= '${cutoff}' GROUP BY event, platform, tag, delivery ORDER BY count DESC LIMIT 50;`
+  try {
+    const { stdout } = await execFileAsync(cfBin, ['d1', 'query', D1_DB_ID, '--sql', sql], {
+      cwd: webRoot,
+      env: {
+        ...process.env,
+        CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID || DEFAULT_ACCOUNT_ID,
+        CF_SEND_TELEMETRY: 'false',
+      },
+    })
+    const parsed = JSON.parse(stdout)
+    const list = Array.isArray(parsed) ? parsed : (parsed?.result ?? [])
+    const rows = list[0]?.results ?? []
+    console.log(`\n=== Cloudflare 官网边缘下载与 Homebrew 复制（自 ${cutoff} 起） ===`)
+    if (!rows.length) {
+      console.log('暂无官网下载记录。')
+      return
+    }
+    console.table(rows)
+  } catch (error) {
     console.log(
-      '\n提示：设置 CLOUDFLARE_API_TOKEN 与 CLOUDFLARE_ACCOUNT_ID 后，可在此同时查询 Cloudflare R2 边缘下载与 Homebrew 复制统计；也可直接在 Cloudflare Dashboard -> Web Analytics / Workers Observability 查看。',
+      `\n提示：本机未登录 cf 或未设置 CLOUDFLARE_API_TOKEN，无法直接读取 D1（${error.message.split('\n')[0]}）。可运行 cf auth login 或在 Cloudflare Dashboard -> Storage & Databases -> D1 -> deskfuse-stats 查看。`,
     )
-    return
   }
-
-  const sql = `
-    SELECT
-      blob1 AS event,
-      blob2 AS platform,
-      blob3 AS tag,
-      blob5 AS delivery,
-      SUM(_sample_interval * double1) AS count
-    FROM deskfuse_analytics
-    WHERE timestamp >= NOW() - INTERVAL '${days}' DAY
-    GROUP BY event, platform, tag, delivery
-    ORDER BY count DESC
-    LIMIT 50
-  `
-  const resp = await fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${accountId}/analytics_engine/sql`,
-    {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: sql,
-    },
-  )
-  if (!resp.ok) {
-    const body = await resp.text()
-    console.warn(`Workers Analytics Engine SQL 查询返回 ${resp.status}: ${body}`)
-    return
-  }
-  const payload = await resp.json()
-  console.log(`\n=== Cloudflare 官网边缘下载与 Homebrew 复制（最近 ${days} 天） ===`)
-  if (!payload?.data?.length) {
-    console.log('暂无事件记录（首次部署并产生下载后自动创建数据集）。')
-    return
-  }
-  console.table(payload.data)
 }
 
 await queryGitHubDownloadCounts()
-await queryWorkersAnalyticsEngine()
+await queryD1Stats()

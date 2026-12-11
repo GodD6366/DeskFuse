@@ -35,7 +35,10 @@ export default defineConfig({
     env: {
       ASSETS: bindings.assets(),
       RELEASE_BUCKET: bindings.r2({ name: 'deskfuse-releases' }),
-      ANALYTICS: bindings.analyticsEngineDataset({ name: 'deskfuse_analytics' }),
+      STATS_DB: bindings.d1({
+        id: 'defcf50c-b652-4c66-9769-bd1cfb5ae773',
+        name: 'deskfuse-stats',
+      }),
       RELEASE_REPOSITORY: bindings.text(distribution.release_repository),
     },
   },

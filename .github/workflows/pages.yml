@@ -85,7 +85,7 @@ jobs:
                 const created = run(["rum", "site-info", "create", "--host", "deskfuse.godd.cc", "--no-auto-install"]);
                 hit = created?.result ?? created;
               }
-              if (hit?.site_token) process.stdout.write(String(hit.site_token));
+              if (hit?.site_token && !hit?.auto_install) process.stdout.write(String(hit.site_token));
             }).catch(() => {});
           ' 2>/dev/null || true)
           echo "token=$token" >> "$GITHUB_OUTPUT"
