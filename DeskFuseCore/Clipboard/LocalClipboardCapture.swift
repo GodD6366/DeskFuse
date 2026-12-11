@@ -2,6 +2,7 @@ import AppKit
 import CryptoKit
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 public extension NSPasteboard {
     /// Clears previous pasteboard contents restricted to this host only so
@@ -282,7 +283,7 @@ public enum ClipboardCaptureWire {
     private static func rasterPNG(_ data: Data, allowMultipleFrames: Bool) -> Data? {
         guard data.count >= 8,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let identifier = CGImageSourceGetType(source) as String?, rasterTypes.contains(identifier),
+              let identifier = CGImageSourceGetType(source) as String?, UTType(identifier)?.conforms(to: .image) == true,
               let count = Optional(CGImageSourceGetCount(source)),
               allowMultipleFrames ? count >= 1 : count == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -369,20 +370,12 @@ public enum ClipboardCaptureWire {
         return resolved
     }
 
-    private static func isSnapzyCapture(_ url: URL) -> Bool {
-        guard url.lastPathComponent.hasPrefix("Snapzy_"), url.pathExtension.lowercased() == "png" else { return false }
-        let directory = url.deletingLastPathComponent()
-        return directory.lastPathComponent == "Snapzy"
-            || directory.pathComponents.suffix(3) == ["Application Support", "Snapzy", "Captures"]
-    }
-
     public static func stagedClipboardImage(
         sourceAppID: String?,
         items: [NSPasteboardItem],
         fileURLs: [URL] = [],
         maximum: Int
     ) throws -> Data? {
-        let isImageSource = isFeishuBundleID(sourceAppID) || sourceAppID == "com.trongduong.snapzy"
         var resolvedFiles: [URL] = []
         if !fileURLs.isEmpty {
             for candidate in fileURLs {
@@ -400,16 +393,13 @@ public enum ClipboardCaptureWire {
             }
         }
 
-        if !isImageSource {
-            guard sourceAppID?.lowercased() != "com.apple.finder",
-                  resolvedFiles.count == 1,
-                  let single = resolvedFiles.first,
-                  isFeishuCachedImageFile(single) || isSnapzyCapture(single) else { return nil }
-        }
-
+        let singleFile = resolvedFiles.count == 1 && fileURLs.count <= 1 ? resolvedFiles.first : nil
         let images = items.filter { item in item.types.contains { rasterTypes.contains($0.rawValue) } }
-        guard images.count <= 1, resolvedFiles.count <= 1 else { throw ClipboardCaptureError.multipleItems }
-        if let item = images.first {
+        let preferInline = isFeishuBundleID(sourceAppID) || (sourceAppID != "com.apple.finder" && singleFile.map { isFeishuCachedImageFile($0) } == true)
+        if preferInline {
+            guard images.count <= 1, resolvedFiles.count <= 1 else { throw ClipboardCaptureError.multipleItems }
+        }
+        if preferInline, let item = images.first {
             for type in rasterTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) where item.types.contains(type) {
                 guard let data = item.data(forType: type) else { continue }
                 guard data.count <= maximum else { throw ClipboardCaptureError.tooLarge }
@@ -419,9 +409,8 @@ public enum ClipboardCaptureWire {
                 }
             }
         }
-        guard let url = resolvedFiles.first else { return nil }
-        let ext = url.pathExtension.lowercased()
-        guard ext.isEmpty || rasterExtensions.contains(ext),
+        guard items.count == 1, let url = singleFile,
+              preferInline || !items[0].types.contains(where: { supportedTypes.contains($0.rawValue) || rasterTypes.contains($0.rawValue) }),
               !url.pathComponents.contains("group.com.apple.coreservices.useractivityd") else { return nil }
         let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
@@ -429,8 +418,8 @@ public enum ClipboardCaptureWire {
         defer { try? handle.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
-        guard info.st_size <= maximum else { throw ClipboardCaptureError.tooLarge }
-        guard let data = try handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
+        guard info.st_size <= maximum else { return nil }
+        guard let data = try? handle.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
               let png = firstFramePNG(data) else { return nil }
         guard png.count <= maximum else { throw ClipboardCaptureError.tooLarge }
         return png
