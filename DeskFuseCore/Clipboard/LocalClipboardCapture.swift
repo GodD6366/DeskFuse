@@ -282,7 +282,7 @@ public enum ClipboardCaptureWire {
     private static func rasterPNG(_ data: Data, allowMultipleFrames: Bool) -> Data? {
         guard data.count >= 8,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let identifier = CGImageSourceGetType(source) as String?, feishuRasterTypes.contains(identifier),
+              let identifier = CGImageSourceGetType(source) as String?, rasterTypes.contains(identifier),
               let count = Optional(CGImageSourceGetCount(source)),
               allowMultipleFrames ? count >= 1 : count == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -305,11 +305,11 @@ public enum ClipboardCaptureWire {
         return png.isEmpty ? nil : png
     }
 
-    private static let feishuRasterTypes = [
+    private static let rasterTypes = [
         "public.png", "public.jpeg", "public.tiff", "org.webmproject.webp",
         "public.heic", "com.compuserve.gif", "com.microsoft.bmp",
     ]
-    private static let feishuImageExtensions: Set<String> = [
+    private static let rasterExtensions: Set<String> = [
         "png", "jpg", "jpeg", "tif", "tiff", "webp", "heic", "gif", "bmp",
     ]
 
@@ -329,7 +329,7 @@ public enum ClipboardCaptureWire {
     ) -> Bool {
         guard let resolved = resolvedLocalFileURL(url) else { return false }
         let ext = resolved.pathExtension.lowercased()
-        guard ext.isEmpty || feishuImageExtensions.contains(ext) else { return false }
+        guard ext.isEmpty || rasterExtensions.contains(ext) else { return false }
         let parts = resolved.path.split(separator: "/", omittingEmptySubsequences: true).map { $0.lowercased() }
         guard !parts.isEmpty else { return false }
         if parts.contains("group.com.apple.coreservices.useractivityd") { return false }
@@ -369,13 +369,20 @@ public enum ClipboardCaptureWire {
         return resolved
     }
 
-    public static func feishuImage(
+    private static func isSnapzyCapture(_ url: URL) -> Bool {
+        guard url.lastPathComponent.hasPrefix("Snapzy_"), url.pathExtension.lowercased() == "png" else { return false }
+        let directory = url.deletingLastPathComponent()
+        return directory.lastPathComponent == "Snapzy"
+            || directory.pathComponents.suffix(3) == ["Application Support", "Snapzy", "Captures"]
+    }
+
+    public static func stagedClipboardImage(
         sourceAppID: String?,
         items: [NSPasteboardItem],
         fileURLs: [URL] = [],
         maximum: Int
     ) throws -> Data? {
-        let isFeishuApp = isFeishuBundleID(sourceAppID)
+        let isImageSource = isFeishuBundleID(sourceAppID) || sourceAppID == "com.trongduong.snapzy"
         var resolvedFiles: [URL] = []
         if !fileURLs.isEmpty {
             for candidate in fileURLs {
@@ -393,17 +400,17 @@ public enum ClipboardCaptureWire {
             }
         }
 
-        if !isFeishuApp {
+        if !isImageSource {
             guard sourceAppID?.lowercased() != "com.apple.finder",
                   resolvedFiles.count == 1,
                   let single = resolvedFiles.first,
-                  isFeishuCachedImageFile(single) else { return nil }
+                  isFeishuCachedImageFile(single) || isSnapzyCapture(single) else { return nil }
         }
 
-        let images = items.filter { item in item.types.contains { feishuRasterTypes.contains($0.rawValue) } }
+        let images = items.filter { item in item.types.contains { rasterTypes.contains($0.rawValue) } }
         guard images.count <= 1, resolvedFiles.count <= 1 else { throw ClipboardCaptureError.multipleItems }
         if let item = images.first {
-            for type in feishuRasterTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) where item.types.contains(type) {
+            for type in rasterTypes.map(NSPasteboard.PasteboardType.init(rawValue:)) where item.types.contains(type) {
                 guard let data = item.data(forType: type) else { continue }
                 guard data.count <= maximum else { throw ClipboardCaptureError.tooLarge }
                 if let png = firstFramePNG(data) {
@@ -414,7 +421,7 @@ public enum ClipboardCaptureWire {
         }
         guard let url = resolvedFiles.first else { return nil }
         let ext = url.pathExtension.lowercased()
-        guard ext.isEmpty || feishuImageExtensions.contains(ext),
+        guard ext.isEmpty || rasterExtensions.contains(ext),
               !url.pathComponents.contains("group.com.apple.coreservices.useractivityd") else { return nil }
         let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
@@ -470,7 +477,7 @@ public actor LocalClipboardCapture {
         let resolvedFileURLs = types.isDisjoint(with: ClipboardCaptureWire.fileTypes)
             ? []
             : (board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
-        if let png = try ClipboardCaptureWire.feishuImage(
+        if let png = try ClipboardCaptureWire.stagedClipboardImage(
             sourceAppID: sourceAppID,
             items: items,
             fileURLs: resolvedFileURLs,
