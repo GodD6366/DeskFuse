@@ -17,6 +17,7 @@
 | 音频 | 双向虚拟麦克风，QUIC 常态拟用 Opus 5ms / 48kHz，端到端目标 <20ms；TCP 独立降级预算 | [协议草案](PROTOCOL_SPEC.md) |
 | 工作流 | Trigger → Conditions → Actions 的轻量规则引擎；远端触发受本地授权约束 | [词汇表](GLOSSARY.md) |
 | 迁移与发行 | 先并存、验证、迁移与发布工具替换，后删除旧工作区；保留 v1 维护和回退路径 | [ADR-007](ADR-007-migration-and-release-contract.md) |
+| Windows 远程桌面 | Windows Host 使用 WGC + Media Foundation 原生串流；RDP 保留 fallback；RemoteApp 后续单独评估 | [ADR-008](ADR-008-windows-native-remote-desktop.md) |
 
 ## 分期范围
 
@@ -62,6 +63,6 @@ flowchart TB
 2. [统一词汇表](GLOSSARY.md)
 3. [原生开发入口](MACOS_DEV_GUIDE.md)
 4. [原生界面设计系统与交互契约](../../DESIGN.md)
-5. 上表对应 ADR（001–007）
+5. 上表对应 ADR（001–008）
 
 早期 Phase 0A 阶段性 PoC 原始日志与历史批次记录已从工作树归档至 Git 历史，不再作为并行文档维护。文档中的目标不代表已经实机双设备验收通过。

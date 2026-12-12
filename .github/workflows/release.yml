@@ -189,7 +189,7 @@ jobs:
       - name: Build the MinGW OpenSSL runtime
         run: native/windows/scripts/build-openssl-win.sh 3.5.4
       - name: Cross-build the Windows native core
-        run: native/windows/scripts/build-windows.sh
+        run: native/windows/scripts/build-native-core.sh
       - name: Store the native core for the Windows runner
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
