@@ -11,6 +11,7 @@
 #include "app/clipboard_format.hpp"
 #include "app/clipboard_history.hpp"
 #include "app/engine.hpp"
+#include "app/remote_host.hpp"
 #include "app/trackpad_actions.hpp"
 #include "app/file_transfer.hpp"
 #include "app/screen_layout.hpp"
@@ -3260,6 +3261,106 @@ static void testControlBulkEncoding() {
 }
 
 
+static void testWindowsRemoteHostProtocolCodecAndInput() {
+    // 1. DF2VIEW1 header binding verification (102 bytes exact)
+    const Uuid session = randomUuid();
+    const Bytes header = makeRemoteViewStreamHeader(session, 42);
+    CHECK(header.size() == 102);
+    CHECK(std::memcmp(header.data(), "DF2VIEW1", 8) == 0);
+    CHECK(isRemoteViewStreamHeader(header, session, 42));
+    CHECK(!isRemoteViewStreamHeader(header, session, 43));
+    Bytes truncated(header.begin(), header.begin() + 32);
+    CHECK(!isRemoteViewStreamHeader(truncated, session, 42));
+
+    // 2. Annex B -> 4-byte BIG-ENDIAN AVCC conversion (VideoToolbox wire contract)
+    const Bytes annexB = {
+        0x00, 0x00, 0x00, 0x01, 0x09, 0x10,                         // AUD (skipped)
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x00, 0x28,             // SPS (NAL 7, 4 bytes)
+        0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C,                         // PPS (NAL 8, 3 bytes, 3-byte start code)
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0,       // IDR (NAL 5, 5 bytes)
+    };
+    const auto parsed = convertAnnexBToAvcc(annexB);
+    CHECK(parsed.has_value());
+    CHECK(parsed->keyFrame);
+    CHECK(parsed->sps == Bytes({0x67, 0x4D, 0x00, 0x28}));
+    CHECK(parsed->pps == Bytes({0x68, 0xEE, 0x3C}));
+    // Must be 4-byte BIG-ENDIAN length (0x00, 0x00, 0x00, 0x05) followed by IDR payload
+    CHECK(parsed->avcc == Bytes({0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0}));
+
+    // 3. Binary RemoteStreamFrame packet framing (keyframe includes SPS/PPS, delta omits them)
+    const Bytes keyPacket = buildRemoteVideoPacket(
+        session, 2560, 1440, 2560.0f, 1440.0f, 1, 16'666'667,
+        true, parsed->sps, parsed->pps, parsed->avcc);
+    CHECK(keyPacket.size() == 5 + 56 + parsed->sps.size() + parsed->pps.size() + parsed->avcc.size());
+    CHECK(loadLE32(keyPacket.data()) == keyPacket.size() - 4);
+    CHECK(keyPacket[4] == 2);
+    CHECK(keyPacket[5 + 16] == 1);  // H.264
+    CHECK(keyPacket[5 + 17] == 1);  // keyframe
+    CHECK(loadLE16(keyPacket.data() + 5 + 18) == 2560);
+    CHECK(loadLE16(keyPacket.data() + 5 + 20) == 1440);
+    CHECK(loadLE16(keyPacket.data() + 5 + 48) == parsed->sps.size());
+    CHECK(loadLE16(keyPacket.data() + 5 + 50) == parsed->pps.size());
+    CHECK(loadLE32(keyPacket.data() + 5 + 52) == parsed->avcc.size());
+
+    const Bytes deltaPacket = buildRemoteVideoPacket(
+        session, 2560, 1440, 2560.0f, 1440.0f, 2, 33'333'333,
+        false, parsed->sps, parsed->pps, parsed->avcc);
+    CHECK(deltaPacket.size() == 5 + 56 + parsed->avcc.size());
+    CHECK(deltaPacket[5 + 17] == 0);
+    CHECK(loadLE16(deltaPacket.data() + 5 + 48) == 0);
+    CHECK(loadLE16(deltaPacket.data() + 5 + 50) == 0);
+
+    // 4. Bidirectional control packet classification (Host vs Viewer, case-insensitive UUID stop)
+    const std::string activeUpper = "A1B2C3D4-E5F6-4789-ABCD-0123456789EF";
+    const std::string activeLower = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+    CHECK(sameRemoteSessionId(activeUpper, activeLower));
+    CHECK(classifyRemoteControlPacket(*Json::parse(R"({"listDisplays":{"requestID":"1"}})"), activeUpper) ==
+          RemoteControlDirection::host);
+    CHECK(classifyRemoteControlPacket(*Json::parse(R"({"mouse":{"sessionID":"1","event":{"x":0.5,"y":0.5,"action":1}}})"), activeUpper) ==
+          RemoteControlDirection::host);
+    CHECK(classifyRemoteControlPacket(*Json::parse(R"({"displays":{"requestID":"1","items":[]}})"), activeUpper) ==
+          RemoteControlDirection::viewer);
+    CHECK(classifyRemoteControlPacket(*Json::parse(R"({"surface":{"_0":{"sessionID":"1"}}})"), activeUpper) ==
+          RemoteControlDirection::viewer);
+    CHECK(classifyRemoteControlPacket(
+              *Json::parse(R"({"stop":{"sessionID":"a1b2c3d4-e5f6-4789-abcd-0123456789ef"}})"), activeUpper) ==
+          RemoteControlDirection::host);
+    CHECK(classifyRemoteControlPacket(
+              *Json::parse(R"({"stop":{"sessionID":"00000000-0000-4000-8000-000000000001"}})"), activeUpper) ==
+          RemoteControlDirection::viewer);
+
+    // 5. Normalized [0..1] coordinate mapping on 5K & negative-origin multi-monitor desktop
+    const auto center5k = mapNormalizedToDisplayPixel(0.5, 0.5, 0, 0, 5120, 2880);
+    CHECK(center5k.x == 2560 && center5k.y == 1440);
+    const auto leftMon = mapNormalizedToDisplayPixel(0.0, 1.0, -1920, 0, 1920, 1080);
+    CHECK(leftMon.x == -1920 && leftMon.y == 1079);
+    const auto absLeft = mapVirtualScreenToSendInputAbsolute(-1920, 1079, -1920, 0, 7040, 2880);
+    CHECK(absLeft.x == 0 && absLeft.y > 24000 && absLeft.y < 25000);
+
+    // 6. Complete macOS CGKeyCode -> Windows VK/scancode mapping (including Return=36 regression)
+    const auto retKey = mapMacKeyCodeToWindows(36);
+    CHECK(retKey && retKey->vk == 0x0D && retKey->scan == 0x1C && !retKey->extended);
+    const auto bKey = mapMacKeyCodeToWindows(11);
+    CHECK(bKey && bKey->vk == 'B');
+    const auto oneKey = mapMacKeyCodeToWindows(18);
+    CHECK(oneKey && oneKey->vk == '1');
+    const auto zeroKey = mapMacKeyCodeToWindows(29);
+    CHECK(zeroKey && zeroKey->vk == '0');
+    const auto delKey = mapMacKeyCodeToWindows(117);
+    CHECK(delKey && delKey->vk == 0x2E && delKey->extended);
+    const auto cmdKey = mapMacKeyCodeToWindows(55);
+    CHECK(cmdKey && cmdKey->vk == 0x5B && cmdKey->extended && cmdKey->modifierMask == (1ULL << 20));
+    const auto ctrlKey = mapMacKeyCodeToWindows(59);
+    CHECK(ctrlKey && ctrlKey->vk == 0xA2 && !ctrlKey->extended && ctrlKey->modifierMask == (1ULL << 18));
+
+    // 7. Safe signed scroll delta math (continuous remainder + discrete + negative clamping)
+    double remX = 0.0, remY = 0.0;
+    const auto cont = computeRemoteScrollDeltas(1.5, -2.5, true, remX, remY);
+    CHECK(cont.vertical == -30 && cont.horizontal == -18);
+    const auto disc = computeRemoteScrollDeltas(-1.0, 2.0, false, remX, remY);
+    CHECK(disc.vertical == 240 && disc.horizontal == 120);
+}
+
 static void testClickMatchesMotionOnScaledSecondaryMonitor() {
     RemotePointerAxis motion{-1240};
     for (int index = 0; index < 71; ++index) motion.position += 0.25;
@@ -3275,6 +3376,7 @@ int main(int argc, char** argv) {
         if (!failures) std::puts("file shelf setting: passed");
         return failures == 0 ? 0 : 1;
     }
+    testWindowsRemoteHostProtocolCodecAndInput();
     testClickMatchesMotionOnScaledSecondaryMonitor();
     testTrackpadGestureWireAndWindowsActions();
     testSha();

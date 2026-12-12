@@ -26,11 +26,8 @@
 #include "protocol/lan_discovery.hpp"
 #include "protocol/mux.hpp"
 #include "protocol/network_membership.hpp"
-#include "protocol/wire.hpp"
-
-#ifdef _WIN32
 #include "app/remote_host.hpp"
-#endif
+#include "protocol/wire.hpp"
 
 namespace dfw {
 
@@ -152,6 +149,7 @@ struct EngineCommand {
         quit,
         openRemote,
         sendRemote,
+        sendRemoteHost,
         closeRemote,
         setFileShelf, shelfReveal, shelfHide, shelfAdd, shelfRemove, shelfSend,
         sendFile,
@@ -203,6 +201,7 @@ struct EngineCommand {
     Bytes data;
     std::filesystem::path path;
     Uuid offerId{};
+    DeviceId peerId{};
     std::string itemId;
     std::vector<std::string> itemIds;
     std::string auxText;
@@ -386,6 +385,12 @@ class Engine {
     bool pumpWrites(Link& link);
     void handleFrame(Link& link, const MuxEvent& event);
     void handleDataFrame(Link& link, const MuxEvent& event);
+    void openLinkRemoteView(Link& link, const Binding& binding);
+    void closeLinkRemoteView(Link& link, bool notifyViewer, bool scheduleReopen);
+    void enqueueLinkRemotePacket(Link& link, Bytes packet, bool isVideo);
+    bool pumpLinkRemoteOutbox(Link& link);
+    void receiveLinkRemoteBytes(Link& link, Bytes bytes);
+    Link* findActiveLinkForPeer(const DeviceId& peer);
     void onLinkFailure(Link& link);
     void handleBody(Link& link, Channel channel, const Bytes& body);
     void handlePairingBody(Link& link, const Bytes& body);
@@ -527,14 +532,12 @@ class Engine {
     bool snapshotDirty_ = true;
     std::atomic<bool> stop_{false};
     std::size_t pendingRemoteBytes_ = 0;
+    std::size_t pendingRemoteHostVideos_ = 0;
     std::mutex remoteMutex_;
     std::deque<Bytes> remoteData_;
     std::size_t remoteDataBytes_ = 0;
     std::uint64_t remoteDisconnects_ = 0;
-    std::uint32_t remoteStream_ = 0;
-    bool remoteHostStream_ = false;
-    std::uint32_t closingRemoteStream_ = 0;
-    std::uint64_t remoteCloseAt_ = 0;
+    bool remoteViewerActive_ = false;
 #ifdef _WIN32
     std::unique_ptr<RemoteHost> remoteHost_;
 #endif

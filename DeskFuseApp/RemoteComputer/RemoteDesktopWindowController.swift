@@ -21,6 +21,7 @@ final class RemoteDesktopWindowModel: ObservableObject {
     @Published var displayName: String
     @Published var activeDisplayID: UInt32
     @Published var isVirtualDisplay: Bool
+    let isWindowsHost: Bool
     @Published var availableDisplays: [RemoteDisplayInfo]
     @Published var isStreaming = false
     @Published var isConnecting = true
@@ -75,23 +76,36 @@ final class RemoteDesktopWindowModel: ObservableObject {
         return fixedResolution?.title ?? "原始"
     }
 
-    init(peerName: String, display: RemoteDisplayInfo, allDisplays: [RemoteDisplayInfo], isVirtual: Bool = false) {
+    init(
+        peerName: String,
+        display: RemoteDisplayInfo,
+        allDisplays: [RemoteDisplayInfo],
+        isVirtual: Bool = false,
+        isWindowsHost: Bool = false
+    ) {
         self.peerName = peerName
         self.displayName = display.name
         self.activeDisplayID = display.displayID
         self.isVirtualDisplay = isVirtual || display.isVirtual
+        self.isWindowsHost = isWindowsHost
         self.availableDisplays = allDisplays.isEmpty ? [display] : allDisplays
         let defaults = UserDefaults.standard
-        self.fixedResolution = (isVirtual || display.isVirtual) ? nil
-            : defaults.string(forKey: Self.fixedResolutionDefaultsKey).flatMap(RemoteResolutionPreset.init(rawValue:))
-        self.resolutionHiDPI = defaults.object(forKey: Self.resolutionHiDPIDefaultsKey) == nil
-            ? true : defaults.bool(forKey: Self.resolutionHiDPIDefaultsKey)
-        if isVirtual || display.isVirtual {
-            self.dynamicResolutionEnabled = true
-        } else if UserDefaults.standard.object(forKey: Self.dynamicResolutionDefaultsKey) != nil {
-            self.dynamicResolutionEnabled = UserDefaults.standard.bool(forKey: Self.dynamicResolutionDefaultsKey)
-        } else {
+        if isWindowsHost {
+            self.fixedResolution = nil
+            self.resolutionHiDPI = true
             self.dynamicResolutionEnabled = false
+        } else {
+            self.fixedResolution = (isVirtual || display.isVirtual) ? nil
+                : defaults.string(forKey: Self.fixedResolutionDefaultsKey).flatMap(RemoteResolutionPreset.init(rawValue:))
+            self.resolutionHiDPI = defaults.object(forKey: Self.resolutionHiDPIDefaultsKey) == nil
+                ? true : defaults.bool(forKey: Self.resolutionHiDPIDefaultsKey)
+            if isVirtual || display.isVirtual {
+                self.dynamicResolutionEnabled = true
+            } else if UserDefaults.standard.object(forKey: Self.dynamicResolutionDefaultsKey) != nil {
+                self.dynamicResolutionEnabled = UserDefaults.standard.bool(forKey: Self.dynamicResolutionDefaultsKey)
+            } else {
+                self.dynamicResolutionEnabled = false
+            }
         }
     }
 }
@@ -168,7 +182,8 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
             peerName: session.peerName,
             display: display,
             allDisplays: allDisplays,
-            isVirtual: isVirtual
+            isVirtual: isVirtual,
+            isWindowsHost: session.isWindowsHost
         )
 
         let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
@@ -715,7 +730,7 @@ private struct RemoteDesktopOverlayView: View {
                 HStack(spacing: DFSpace.xs) {
                     Image(systemName: "hand.raised")
                         .font(DFType.caption)
-                    Text("被控 Mac 未授予辅助功能权限，当前仅可观看")
+                    Text(model.isWindowsHost ? "被控 Windows 当前仅可观看" : "被控 Mac 未授予辅助功能权限，当前仅可观看")
                         .font(DFType.caption)
                 }
                 .foregroundStyle(.white)
@@ -867,32 +882,34 @@ private struct RemoteDesktopOverlayView: View {
             }
             .buttonStyle(.plain)
 
-            Menu {
-                resolutionItem("自动（跟随窗口）", selected: model.dynamicResolutionEnabled) {
-                    onSelectResolution(nil, true)
-                }
-                if !model.isVirtualDisplay {
-                    resolutionItem("原始分辨率", selected: !model.dynamicResolutionEnabled && model.fixedResolution == nil) {
-                        onSelectResolution(nil, false)
+            if !model.isWindowsHost {
+                Menu {
+                    resolutionItem("自动（跟随窗口）", selected: model.dynamicResolutionEnabled) {
+                        onSelectResolution(nil, true)
                     }
-                }
-                Divider()
-                ForEach(RemoteResolutionPreset.allCases) { preset in
-                    resolutionItem(preset.title, selected: !model.dynamicResolutionEnabled && model.fixedResolution == preset) {
-                        onSelectResolution(preset, false)
+                    if !model.isVirtualDisplay {
+                        resolutionItem("原始分辨率", selected: !model.dynamicResolutionEnabled && model.fixedResolution == nil) {
+                            onSelectResolution(nil, false)
+                        }
                     }
+                    Divider()
+                    ForEach(RemoteResolutionPreset.allCases) { preset in
+                        resolutionItem(preset.title, selected: !model.dynamicResolutionEnabled && model.fixedResolution == preset) {
+                            onSelectResolution(preset, false)
+                        }
+                    }
+                    Divider()
+                    resolutionItem("高清（HiDPI）", selected: model.resolutionHiDPI) {
+                        onToggleHiDPI(!model.resolutionHiDPI)
+                    }
+                } label: {
+                    toolbarChipLabel(icon: "rectangle.and.arrow.up.right.and.arrow.down.left", text: model.resolutionLabel)
                 }
-                Divider()
-                resolutionItem("高清（HiDPI）", selected: model.resolutionHiDPI) {
-                    onToggleHiDPI(!model.resolutionHiDPI)
-                }
-            } label: {
-                toolbarChipLabel(icon: "rectangle.and.arrow.up.right.and.arrow.down.left", text: model.resolutionLabel)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("分辨率：\(model.resolutionLabel)")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("分辨率：\(model.resolutionLabel)")
 
             // Quality & codec menu
             Menu {
@@ -919,7 +936,7 @@ private struct RemoteDesktopOverlayView: View {
             // Send system shortcut menu (CrossDesk style)
             Menu {
                 ForEach(RemoteSystemShortcut.allCases) { shortcut in
-                    Button(shortcut.title) {
+                    Button(shortcutTitle(for: shortcut)) {
                         onSendShortcut(shortcut)
                     }
                 }
@@ -1012,7 +1029,9 @@ private struct RemoteDesktopOverlayView: View {
             statRow("实时帧率", model.stats.fps > 0 ? "\(model.stats.fps) FPS" : "—")
             statRow("实时码率", model.stats.bitrateMbps > 0 ? String(format: "%.1f Mbps", model.stats.bitrateMbps) : "—")
             statRow("画面分辨率", model.stats.pixelWidth > 0 ? "\(model.stats.pixelWidth) × \(model.stats.pixelHeight)" : "—")
-            statRow("动态分辨率", model.dynamicResolutionEnabled ? "已开启（随窗口/屏幕匹配）" : "已关闭")
+            if !model.isWindowsHost {
+                statRow("动态分辨率", model.dynamicResolutionEnabled ? "已开启（随窗口/屏幕匹配）" : "已关闭")
+            }
             statRow("链路往返延迟", model.rttMilliseconds.map { "\($0) ms" } ?? "—")
             Divider()
             Text("快捷键：⌃⌥⌘F 切换全屏 · ⌃⌥Esc 释放焦点 · 1:1 模式下 ⌥+滚轮平移")
@@ -1022,6 +1041,18 @@ private struct RemoteDesktopOverlayView: View {
         }
         .padding(DFSpace.m)
         .frame(width: 270)
+    }
+
+    private func shortcutTitle(for shortcut: RemoteSystemShortcut) -> String {
+        guard model.isWindowsHost else { return shortcut.title }
+        switch shortcut {
+        case .spotlight: return "开始 / 搜索（Win）"
+        case .appSwitcher: return "切换窗口（Alt + Tab）"
+        case .missionControl: return "任务视图（Win + Tab）"
+        case .hideApp: return "显示桌面（Win + D）"
+        case .forceQuit: return "任务管理器（Ctrl + Shift + Esc）"
+        case .lockScreen: return "锁定屏幕（Win + L）"
+        }
     }
 
     private func statRow(_ label: String, _ value: String) -> some View {

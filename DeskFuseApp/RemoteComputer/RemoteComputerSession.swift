@@ -171,6 +171,8 @@ final class RemoteComputerSession: ObservableObject {
     private static let maximumControlQueue = 256
 
     var isConnected: Bool { main?.supportsRemoteView == true }
+    var isWindowsHost: Bool { main?.windowsRdpPort != nil }
+    var supportsVirtualDisplayAndApplications: Bool { !isWindowsHost }
     var roundTripMilliseconds: UInt64? { main?.controlRoundTripMilliseconds }
 
     init(peerID: DeviceID, peerName: String, main: NativeMainNode, featureEnabled: Bool = true) {

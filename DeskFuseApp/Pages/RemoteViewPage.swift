@@ -89,11 +89,11 @@ struct RemoteViewPage: View {
             } else {
                 peerToolbar
 
-                if let session = selectedSession, let port = session.windowsRdpPort {
-                    WindowsRDPView(session: session, port: port).id(selection)
-                } else if let remote = selectedRemoteLink {
+                if let remote = selectedRemoteLink {
                     RemotePeerWorkspaceView(link: remote)
                         .id(ObjectIdentifier(remote))
+                } else if let session = selectedSession, let port = session.windowsRdpPort {
+                    WindowsRDPView(session: session, port: port).id(selection)
                 } else if let peer = selectedPeer {
                     RemotePeerUnavailableView(
                         peer: peer,
@@ -149,10 +149,12 @@ struct RemoteViewPage: View {
             }
 
             if let link = selectedRemoteLink {
-                let busy = link.loadingDisplays || link.loadingApplications
+                let busy = link.loadingDisplays || (link.supportsVirtualDisplayAndApplications && link.loadingApplications)
                 Button {
                     link.refreshDisplays()
-                    link.refreshApplications()
+                    if link.supportsVirtualDisplayAndApplications {
+                        link.refreshApplications()
+                    }
                 } label: {
                     if busy {
                         ProgressView().controlSize(.mini)
@@ -166,7 +168,7 @@ struct RemoteViewPage: View {
                     Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
                 }
                 .disabled(busy)
-                .accessibilityLabel("刷新屏幕与应用")
+                .accessibilityLabel(link.supportsVirtualDisplayAndApplications ? "刷新屏幕与应用" : "刷新屏幕")
             }
         }
         .frame(height: 34)
@@ -317,8 +319,8 @@ private struct RemotePeerUnavailableView: View {
                         .font(DFType.title)
                     Text(
                         unsupported
-                            ? "请在两台 Mac 上升级到同一版本的 DeskFuse 并重新连接。"
-                            : "连接这台 Mac 后，可在这里预览并打开它的屏幕桌面，或将对方应用以独立窗口拉到本机运行。"
+                            ? "请在两台设备上升级到同一版本的 DeskFuse 并重新连接。"
+                            : "连接这台电脑后，可在这里预览并打开它的屏幕桌面；连接 Mac 时还可以将应用以独立窗口拉到本机运行。"
                     )
                     .font(DFType.detail)
                     .foregroundStyle(DFPalette.secondaryText(scheme))
@@ -415,14 +417,22 @@ private struct RemotePeerWorkspaceView: View {
             return [RemoteDisplayStageEntry(id: "loading:\(groupID)", groupID: groupID, peerName: link.peerName, kind: .loading)]
         }
         if let notice = link.displaysNotice {
-            return [RemoteDisplayStageEntry(id: "error:\(groupID)", groupID: groupID, peerName: link.peerName, kind: .error(notice))]
+            return [RemoteDisplayStageEntry(
+                id: "error:\(groupID)",
+                groupID: groupID,
+                peerName: link.peerName,
+                kind: .error(notice, supportsVirtualDisplay: link.supportsVirtualDisplayAndApplications)
+            )]
         }
         return [
             RemoteDisplayStageEntry(
                 id: "headless:\(groupID)",
                 groupID: groupID,
                 peerName: link.peerName,
-                kind: .headless(virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID))
+                kind: .headless(
+                    virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID),
+                    supportsVirtualDisplay: link.supportsVirtualDisplayAndApplications
+                )
             ),
         ]
     }
@@ -454,6 +464,8 @@ private struct RemotePeerWorkspaceView: View {
     var body: some View {
         RemoteUnifiedWorkspace(
             peerName: link.peerName,
+            supportsVirtualDisplay: link.supportsVirtualDisplayAndApplications,
+            supportsApplications: link.supportsVirtualDisplayAndApplications,
             displayEntries: displayEntries,
             selectedDisplayID: $selectedDisplayID,
             virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID),
@@ -511,7 +523,8 @@ private struct RemotePeerWorkspaceView: View {
                 link.refreshDisplays()
             }
         }
-        if link.applications.isEmpty && !link.loadingApplications && link.applicationsNotice == nil {
+        if link.supportsVirtualDisplayAndApplications,
+           link.applications.isEmpty && !link.loadingApplications && link.applicationsNotice == nil {
             link.refreshApplications()
         }
     }
@@ -520,6 +533,8 @@ private struct RemotePeerWorkspaceView: View {
 /// 纯视图容器（方便单测和视觉快照直接渲染完整融合工作台）。
 struct RemoteUnifiedWorkspace: View {
     let peerName: String
+    var supportsVirtualDisplay: Bool = true
+    var supportsApplications: Bool = true
     let displayEntries: [RemoteDisplayStageEntry]
     @Binding var selectedDisplayID: String?
     let virtualDesktopOpen: Bool
@@ -551,46 +566,62 @@ struct RemoteUnifiedWorkspace: View {
     }
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: DFSpace.m) {
-                DFGlassCanvasWell {
-                    RemoteDisplaysStage(
-                        entries: displayEntries,
-                        selection: $selectedDisplayID,
-                        compact: true,
-                        openWindow: openDisplayWindow,
-                        openFullScreen: openDisplayFullScreen,
-                        statusPrimary: { runDisplayStatusAction(id: $0, primary: true) },
-                        statusSecondary: { runDisplayStatusAction(id: $0, primary: false) },
-                        controls: { desktopStageControls }
-                    )
-                }
-                .frame(height: Self.desktopWellHeight)
+        if supportsApplications {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: DFSpace.m) {
+                    DFGlassCanvasWell {
+                        RemoteDisplaysStage(
+                            entries: displayEntries,
+                            selection: $selectedDisplayID,
+                            compact: true,
+                            openWindow: openDisplayWindow,
+                            openFullScreen: openDisplayFullScreen,
+                            statusPrimary: { runDisplayStatusAction(id: $0, primary: true) },
+                            statusSecondary: { runDisplayStatusAction(id: $0, primary: false) },
+                            controls: { desktopStageControls }
+                        )
+                    }
+                    .frame(height: Self.desktopWellHeight)
 
-                DFGlassCanvasWell {
-                    RemoteApplicationsCatalog(
-                        peerName: peerName,
-                        running: runningApps,
-                        installed: installedApps,
-                        totalCount: totalAppCount,
-                        runningCount: runningAppCount,
-                        isLoading: loadingApps,
-                        notice: appsNotice,
-                        embedded: true,
-                        query: $query,
-                        category: $category,
-                        counts: categoryCounts,
-                        refresh: refreshApps,
-                        isOpen: isAppOpen,
-                        open: openApp
-                    )
+                    DFGlassCanvasWell {
+                        RemoteApplicationsCatalog(
+                            peerName: peerName,
+                            running: runningApps,
+                            installed: installedApps,
+                            totalCount: totalAppCount,
+                            runningCount: runningAppCount,
+                            isLoading: loadingApps,
+                            notice: appsNotice,
+                            embedded: true,
+                            query: $query,
+                            category: $category,
+                            counts: categoryCounts,
+                            refresh: refreshApps,
+                            isOpen: isAppOpen,
+                            open: openApp
+                        )
+                    }
+                    .frame(minHeight: 320, alignment: .topLeading)
                 }
-                .frame(minHeight: 320, alignment: .topLeading)
+                .padding(.bottom, DFSpace.xs)
             }
-            .padding(.bottom, DFSpace.xs)
+            .scrollIndicators(.never)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        } else {
+            DFGlassCanvasWell {
+                RemoteDisplaysStage(
+                    entries: displayEntries,
+                    selection: $selectedDisplayID,
+                    compact: false,
+                    openWindow: openDisplayWindow,
+                    openFullScreen: openDisplayFullScreen,
+                    statusPrimary: { runDisplayStatusAction(id: $0, primary: true) },
+                    statusSecondary: { runDisplayStatusAction(id: $0, primary: false) },
+                    controls: { desktopStageControls }
+                )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .scrollIndicators(.never)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var desktopStageControls: some View {
@@ -624,17 +655,19 @@ struct RemoteUnifiedWorkspace: View {
                 Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
             }
 
-            Button(action: openVirtualDesktop) {
-                HStack(spacing: 4) {
-                    DFIcon(.plus, size: 11.5, lineWidth: 2.1)
-                    Text(virtualDesktopOpen ? "切到虚拟显示器" : "新建虚拟显示器")
+            if supportsVirtualDisplay {
+                Button(action: openVirtualDesktop) {
+                    HStack(spacing: 4) {
+                        DFIcon(.plus, size: 11.5, lineWidth: 2.1)
+                        Text(virtualDesktopOpen ? "切到虚拟显示器" : "新建虚拟显示器")
+                    }
                 }
+                .buttonStyle(.dfGlassSecondary(compact: true))
             }
-            .buttonStyle(.dfGlassSecondary(compact: true))
 
             Spacer(minLength: DFSpace.s)
 
-            if displayCount > 0 {
+            if supportsApplications, displayCount > 0 {
                 Text("点选查看，再点打开")
                     .font(DFType.tiny)
                     .foregroundStyle(DFPalette.tertiaryText(scheme))
@@ -649,9 +682,13 @@ struct RemoteUnifiedWorkspace: View {
         case .display, .loading:
             return
         case .headless:
-            if primary { openVirtualDesktop() } else { refreshDisplays() }
+            if supportsVirtualDisplay {
+                if primary { openVirtualDesktop() } else { refreshDisplays() }
+            } else {
+                refreshDisplays()
+            }
         case .error:
-            if primary { refreshDisplays() } else { openVirtualDesktop() }
+            if primary { refreshDisplays() } else if supportsVirtualDisplay { openVirtualDesktop() }
         }
     }
 }
@@ -663,8 +700,8 @@ struct RemoteDisplayStageEntry: Identifiable, Equatable {
     enum Kind: Equatable {
         case display(RemoteDisplayInfo, isOpen: Bool)
         case loading
-        case headless(virtualDesktopOpen: Bool)
-        case error(String)
+        case headless(virtualDesktopOpen: Bool, supportsVirtualDisplay: Bool = true)
+        case error(String, supportsVirtualDisplay: Bool = true)
     }
 
     let id: String
@@ -711,15 +748,19 @@ struct RemoteDisplayStageEntry: Identifiable, Equatable {
         switch kind {
         case .display: nil
         case .loading: "正在读取「\(peerName)」的在线显示器画面"
-        case .headless: "对方可能处于无显示器或合盖状态，可直接新建虚拟显示器。"
-        case let .error(message): message
+        case let .headless(_, supportsVirtualDisplay):
+            supportsVirtualDisplay
+                ? "对方可能处于无显示器或合盖状态，可直接新建虚拟显示器。"
+                : "未检测到活跃的物理显示器，请确认对端已解锁桌面后刷新。"
+        case let .error(message, _): message
         }
     }
 
     var primaryLabel: String? {
         switch kind {
         case .display, .loading: nil
-        case let .headless(virtualDesktopOpen): virtualDesktopOpen ? "切到虚拟显示器" : "新建虚拟显示器"
+        case let .headless(virtualDesktopOpen, supportsVirtualDisplay):
+            supportsVirtualDisplay ? (virtualDesktopOpen ? "切到虚拟显示器" : "新建虚拟显示器") : "刷新"
         case .error: "重试"
         }
     }
@@ -727,8 +768,8 @@ struct RemoteDisplayStageEntry: Identifiable, Equatable {
     var secondaryLabel: String? {
         switch kind {
         case .display, .loading: nil
-        case .headless: "刷新"
-        case .error: "新建虚拟显示器"
+        case let .headless(_, supportsVirtualDisplay): supportsVirtualDisplay ? "刷新" : nil
+        case let .error(_, supportsVirtualDisplay): supportsVirtualDisplay ? "新建虚拟显示器" : nil
         }
     }
 }
@@ -1026,8 +1067,17 @@ struct RemoteDisplayScreen: View {
     }
 
     private var subtitle: String {
-        let scaleText = display.scaleFactor > 1.05 ? String(format: "Retina %.0f×", display.scaleFactor) : "1×"
+        let scaleText = Self.formatScaleFactor(display.scaleFactor)
         return "\(display.pixelWidth.formatted()) × \(display.pixelHeight.formatted()) · \(scaleText) · \(Int(display.refreshHz.rounded())) Hz"
+    }
+
+    private static func formatScaleFactor(_ scale: Double) -> String {
+        guard scale > 1.05 else { return "1×" }
+        let rounded = scale.rounded()
+        if abs(scale - rounded) < 0.05 {
+            return String(format: "%.0f×", rounded)
+        }
+        return "\(Int((scale * 100).rounded()))%"
     }
 }
 
@@ -1119,7 +1169,13 @@ struct RemoteDisplayInspector: View {
     }
 
     private var scaleLabel: String {
-        display.scaleFactor > 1.05 ? String(format: "Retina %.0f×", display.scaleFactor) : "1×"
+        let scale = display.scaleFactor
+        guard scale > 1.05 else { return "1×" }
+        let rounded = scale.rounded()
+        if abs(scale - rounded) < 0.05 {
+            return String(format: "%.0f×", rounded)
+        }
+        return "\(Int((scale * 100).rounded()))%"
     }
 
     private var subtitle: String {
