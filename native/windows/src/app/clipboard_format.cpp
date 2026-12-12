@@ -346,6 +346,13 @@ LocalCaptureDecision ClipboardEchoGuard::evaluateLocalCapture(const ClipboardFin
         return decision;
     }
 
+    // A cross-device image can be re-encoded into different bytes on every hop.
+    // Treat a rapid sequence of image captures as a loop even when the payload
+    // hash changes, so third-party screenshot tools cannot flood the history.
+    if ((fp.formatMask & kClipFormatImage) != 0) {
+        return evaluateImageBurst(fp, nowMs);
+    }
+
     // Check active loop-block cooldown for the same plain-text/format signature.
     if (!loopBlockedPlainTextHash_.empty() && nowMs < loopBlockedUntilMs_ &&
         fp.plainTextHash == loopBlockedPlainTextHash_ &&
@@ -386,6 +393,50 @@ LocalCaptureDecision ClipboardEchoGuard::evaluateLocalCapture(const ClipboardFin
     return decision;
 }
 
+LocalCaptureDecision ClipboardEchoGuard::evaluateRemoteApply(const ClipboardFingerprint& fp,
+                                                             std::uint64_t nowMs) {
+    LocalCaptureDecision decision;
+    if (fp.empty() || matchesActiveOrReadBack(fp)) {
+        decision.ignore = true;
+        return decision;
+    }
+    if ((fp.formatMask & kClipFormatImage) != 0) {
+        return evaluateImageBurst(fp, nowMs);
+    }
+    return decision;
+}
+
+LocalCaptureDecision ClipboardEchoGuard::evaluateImageBurst(const ClipboardFingerprint& fp,
+                                                             std::uint64_t nowMs) {
+    LocalCaptureDecision decision;
+    if ((fp.formatMask & kClipFormatImage) == 0) return decision;
+    if (imageLoopBlocked_) {
+        if (nowMs < imageLoopBlockedUntilMs_) {
+            decision.ignore = true;
+            return decision;
+        }
+        imageLoopBlocked_ = false;
+        imageLoopBlockedUntilMs_ = 0;
+        imageBurstCount_ = 0;
+        imageBurstWindowStartMs_ = 0;
+    }
+    if (imageBurstCount_ > 0 && nowMs >= imageBurstWindowStartMs_ &&
+        (nowMs - imageBurstWindowStartMs_) <= kImageLoopBurstWindowMs) {
+        ++imageBurstCount_;
+        if (imageBurstCount_ >= kImageLoopBurstThreshold) {
+            imageLoopBlocked_ = true;
+            imageLoopBlockedUntilMs_ = nowMs + kImageLoopBlockDurationMs;
+            decision.ignore = true;
+            decision.loopTripped = true;
+            return decision;
+        }
+    } else {
+        imageBurstWindowStartMs_ = nowMs;
+        imageBurstCount_ = 1;
+    }
+    return decision;
+}
+
 bool ClipboardEchoGuard::shouldIgnoreRemoteApply(const ClipboardFingerprint& fp) const {
     return matchesActiveOrReadBack(fp);
 }
@@ -394,6 +445,12 @@ void ClipboardEchoGuard::recordLocalCommitted(const ClipboardFingerprint& fp, st
     active_ = fp;
     readBack_ = {};
     activeUpdatedAtMs_ = nowMs;
+    if ((fp.formatMask & kClipFormatImage) == 0) {
+        imageBurstWindowStartMs_ = 0;
+        imageBurstCount_ = 0;
+        imageLoopBlocked_ = false;
+        imageLoopBlockedUntilMs_ = 0;
+    }
 }
 
 void ClipboardEchoGuard::recordRemoteApplied(const ClipboardFingerprint& remoteFp,
@@ -402,6 +459,12 @@ void ClipboardEchoGuard::recordRemoteApplied(const ClipboardFingerprint& remoteF
     active_ = remoteFp;
     readBack_ = readBackFp;
     activeUpdatedAtMs_ = nowMs;
+    if ((remoteFp.formatMask & kClipFormatImage) == 0) {
+        imageBurstWindowStartMs_ = 0;
+        imageBurstCount_ = 0;
+        imageLoopBlocked_ = false;
+        imageLoopBlockedUntilMs_ = 0;
+    }
     // Only reset burst tracking when genuinely different content arrives from remote,
     // so a remote-in-the-loop mutating echo cannot continually reset the circuit breaker.
     if (remoteFp.plainTextHash != burstPlainTextHash_) {
@@ -424,6 +487,10 @@ void ClipboardEchoGuard::recordHistoryCopy(const ClipboardFingerprint& formatsFp
     burstCount_ = 0;
     loopBlockedPlainTextHash_.clear();
     loopBlockedUntilMs_ = 0;
+    imageBurstWindowStartMs_ = 0;
+    imageBurstCount_ = 0;
+    imageLoopBlocked_ = false;
+    imageLoopBlockedUntilMs_ = 0;
 }
 
 namespace {

@@ -18,6 +18,7 @@ namespace {
 
 constexpr std::size_t kMaxUnprotectedItems = 500;
 constexpr std::size_t kMaxBlobBytes = kClipboardHistoryMaxBlobBytes;
+constexpr std::uint64_t kImageSemanticDedupeWindowMs = 10'000;
 
 std::uint64_t fallbackEpochMs() {
     return static_cast<std::uint64_t>(
@@ -987,7 +988,8 @@ std::optional<Bytes> ClipboardHistoryStore::loadItemFormatBytes(const ClipboardH
 
 std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::string, Bytes>& formats,
                                                          const std::string& source, bool isRemote,
-                                                         std::uint64_t nowEpochMs) {
+                                                         std::uint64_t nowEpochMs,
+                                                         const std::string& imageSemanticKey) {
     std::map<std::string, Bytes> usable;
     for (const auto& key : {"public.utf8-plain-text", "public.png", "public.rtf", "public.html"}) {
         auto it = formats.find(key);
@@ -1006,6 +1008,27 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
     }
     if (!hasImage && !hasRtf && !hasHtml && trimAscii(plainText).empty()) return std::nullopt;
 
+    // A screenshot that crosses devices is re-encoded (DIB <-> PNG) on every
+    // hop, so its raw content hash changes while the pixels do not. Reuse the
+    // recent visual item instead of adding another identical-looking card.
+    if (hasImage && !imageSemanticKey.empty()) {
+        for (auto it = items_.begin(); it != items_.end(); ++it) {
+            if (it->imageSemanticKey != imageSemanticKey) continue;
+            if (nowEpochMs < it->createdAtMs ||
+                nowEpochMs - it->createdAtMs > kImageSemanticDedupeWindowMs) continue;
+            ClipboardHistoryItem existing = std::move(*it);
+            items_.erase(it);
+            existing.createdAtMs = nowEpochMs;
+            existing.source = source.empty() ? "本机" : source;
+            existing.isRemote = isRemote;
+            const auto id = existing.id;
+            items_.insert(items_.begin(), std::move(existing));
+            ++revision_;
+            save();
+            return id;
+        }
+    }
+
     const auto hashHex = toHex(canonicalHash(usable));
     for (auto it = items_.begin(); it != items_.end(); ++it) {
         if (it->contentHashHex == hashHex) {
@@ -1020,6 +1043,7 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
                 persistItemFormats(existing, usable);
                 existing.expectedFormats.clear();
             }
+            if (!imageSemanticKey.empty()) existing.imageSemanticKey = imageSemanticKey;
             const auto id = existing.id;
             items_.insert(items_.begin(), std::move(existing));
             ++revision_;
@@ -1031,6 +1055,7 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
     ClipboardHistoryItem item;
     item.id = toHex(randomUuid());
     item.contentHashHex = hashHex;
+    item.imageSemanticKey = hasImage ? imageSemanticKey : std::string{};
     item.source = source.empty() ? "本机" : source;
     item.isRemote = isRemote;
     item.createdAtMs = nowEpochMs;

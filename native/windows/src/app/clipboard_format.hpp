@@ -145,9 +145,21 @@ class ClipboardEchoGuard {
     static constexpr std::uint64_t kLoopBurstWindowMs = 8000;
     static constexpr std::uint32_t kLoopBurstThreshold = 4;
     static constexpr std::uint64_t kLoopBlockDurationMs = 30000;
+    // Images are re-encoded on every cross-device hop, so raw/semantic hashes
+    // change even when the visible pixels do not. Count rapid image captures
+    // as a burst regardless of payload identity and stop the flood.
+    static constexpr std::uint64_t kImageLoopBurstWindowMs = 8000;
+    static constexpr std::uint32_t kImageLoopBurstThreshold = 4;
+    static constexpr std::uint64_t kImageLoopBlockDurationMs = 30000;
 
     LocalCaptureDecision evaluateLocalCapture(const ClipboardFingerprint& fp,
                                               bool isOwnPublication, std::uint64_t nowMs);
+
+    // Applies the same burst protection before a remote image is written into
+    // history or the local clipboard. Exact echoes are handled by
+    // shouldIgnoreRemoteApply().
+    LocalCaptureDecision evaluateRemoteApply(const ClipboardFingerprint& fp,
+                                             std::uint64_t nowMs);
 
     bool shouldIgnoreRemoteApply(const ClipboardFingerprint& fp) const;
 
@@ -161,6 +173,8 @@ class ClipboardEchoGuard {
 
   private:
     bool matchesActiveOrReadBack(const ClipboardFingerprint& fp) const;
+    LocalCaptureDecision evaluateImageBurst(const ClipboardFingerprint& fp,
+                                            std::uint64_t nowMs);
 
     ClipboardFingerprint active_;
     ClipboardFingerprint readBack_;
@@ -176,6 +190,11 @@ class ClipboardEchoGuard {
     Bytes loopBlockedPlainTextHash_;
     std::uint32_t loopBlockedFormatMask_ = 0;
     std::uint64_t loopBlockedUntilMs_ = 0;
+
+    std::uint64_t imageBurstWindowStartMs_ = 0;
+    std::uint32_t imageBurstCount_ = 0;
+    bool imageLoopBlocked_ = false;
+    std::uint64_t imageLoopBlockedUntilMs_ = 0;
 };
 
 }  // namespace dfw
