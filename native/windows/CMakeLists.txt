@@ -34,8 +34,8 @@ target_link_libraries(dfw-core PUBLIC dfw-sqlite)
 
 if(WIN32)
     find_package(OpenSSL REQUIRED)
-    target_link_libraries(dfw-core PUBLIC OpenSSL::SSL OpenSSL::Crypto ws2_32 iphlpapi crypt32 bcrypt user32 advapi32
-        mfplat mfuuid wmcodecdspuuid)
+    target_link_libraries(dfw-core PUBLIC OpenSSL::SSL OpenSSL::Crypto ws2_32 iphlpapi crypt32 bcrypt user32 gdi32 advapi32
+        ole32 windowscodecs d3d11 dxgi mfplat mfuuid wmcodecdspuuid)
     target_compile_definitions(dfw-core PUBLIC _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
     add_library(dfw-platform-win STATIC src/platform/platform_win.cpp)
     target_include_directories(dfw-platform-win PUBLIC src)

@@ -131,6 +131,143 @@ struct RemoteViewAppTests {
         #expect(client.isActive && server.isActive)
     }
 
+    @Test(arguments: [NativeTransport.quic, .tcp])
+    func acceptorViewerCanListAndReceiveStreamWhenInitiatorOpensDF2VIEW1(transport: NativeTransport) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let initiatorID = try NativeIdentity.ephemeral()
+        let acceptorID = try NativeIdentity.ephemeral()
+        let initiatorDir = directory.appendingPathComponent("initiator")
+        let acceptorDir = directory.appendingPathComponent("acceptor")
+        for (folder, identity) in [(initiatorDir, acceptorID), (acceptorDir, initiatorID)] {
+            var trust = try PeerTrustStore(directory: folder)
+            try trust.trust(TrustedPeer(deviceID: identity.deviceID, pairingContextID: Data(repeating: 7, count: 32), trustedAt: Date()))
+        }
+
+        let options = ControlSessionOptions(capabilities: [.heartbeat, .remoteView])
+        let initiator = try await NativeMainNode.open(identity: initiatorID, peer: acceptorID.deviceID, directory: initiatorDir, options: options, transport: transport)
+        let acceptor = try await NativeMainNode.open(identity: acceptorID, peer: initiatorID.deviceID, directory: acceptorDir, options: options, transport: transport)
+        defer { initiator.close(); acceptor.close() }
+
+        let port = try await acceptor.startAccepting(bindHost: .ipv4(.loopback))
+        try initiator.connect(host: .ipv4(.loopback), port: port)
+        try await wait { initiator.isActive && acceptor.isActive }
+
+        // Initiator (e.g. Windows PC dialing Mac) proactively opens DF2VIEW1 and serves host requests.
+        var hostDecoder = RemoteViewDecoder()
+        let fakePreview = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let winDisplay = RemoteDisplayInfo(
+            displayID: 1,
+            name: "RTX 5K Monitor",
+            width: 2560,
+            height: 1440,
+            pixelWidth: 5120,
+            pixelHeight: 2880,
+            scaleFactor: 2.0,
+            refreshHz: 59.0,
+            isMain: true,
+            isVirtual: false,
+            originX: 0,
+            originY: 0,
+            previewJPEG: fakePreview
+        )
+        initiator.onViewReadable = {
+            while true {
+                let chunk = try initiator.readView()
+                guard !chunk.isEmpty else { break }
+                for packet in try hostDecoder.append(chunk) {
+                    if case let .control(.listDisplays(requestID)) = packet {
+                        try initiator.writeView(RemoteViewPacket.control(.displays(requestID: requestID, items: [winDisplay])).framed())
+                    } else if case let .control(.startDesktop(sessionID, displayID, _)) = packet {
+                        let meta = RemoteSurfaceMetadata(
+                            sessionID: sessionID,
+                            kind: .desktop,
+                            title: winDisplay.name,
+                            displayID: displayID,
+                            logicalWidth: 2560,
+                            logicalHeight: 1440,
+                            pixelWidth: 2560,
+                            pixelHeight: 1440,
+                            scaleFactor: 2.0,
+                            availableDisplays: [winDisplay],
+                            inputPermitted: true,
+                            isVirtualDisplay: false,
+                            showsMenuBar: false,
+                            hasMenuBar: false
+                        )
+                        try initiator.writeView(RemoteViewPacket.control(.surface(meta)).framed())
+                        let avcc = Data([0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0])
+                        let frame = RemoteStreamFrame(
+                            sessionID: sessionID,
+                            codec: .h264,
+                            sequence: 1,
+                            presentationNanos: 16_666_667,
+                            isKeyFrame: true,
+                            pixelWidth: 2560,
+                            pixelHeight: 1440,
+                            logicalWidth: 2560,
+                            logicalHeight: 1440,
+                            sps: Data([0x67, 0x4D, 0x00, 0x28]),
+                            pps: Data([0x68, 0xEE, 0x3C]),
+                            avccBytes: avcc
+                        )
+                        try initiator.writeView(RemoteViewPacket.video(frame).framed())
+                    }
+                }
+            }
+        }
+
+        let acceptorRemote = RemoteComputerSession(peerID: initiatorID.deviceID, peerName: "PC", main: acceptor, featureEnabled: true)
+        defer { acceptorRemote.disconnect(parkVirtualDisplaysForReconnect: false) }
+
+        try initiator.prepareView()
+        try acceptor.prepareView()
+        try await wait { initiator.isViewOpen && acceptor.isViewOpen }
+
+        acceptorRemote.refreshDisplays()
+        try await wait { acceptorRemote.displays.count == 1 }
+        #expect(acceptorRemote.displays[0].name == "RTX 5K Monitor")
+        #expect(acceptorRemote.displays[0].previewJPEG == fakePreview)
+
+        var gotSurfaceTitle: String?
+        var gotKeyFrameSeq: UInt64 = 0
+        let sid = UUID()
+        acceptorRemote.startDesktopSession(
+            sessionID: sid,
+            displayID: 1,
+            quality: .ultra,
+            callbacks: RemoteViewerCallbacks(
+                onSurface: { meta in gotSurfaceTitle = meta.title },
+                onVideoFrame: { frame in gotKeyFrameSeq = frame.sequence },
+                onCursor: { _ in },
+                onCrossAppActivated: { _ in },
+                onFailure: { _, _ in },
+                onStopped: {}
+            )
+        )
+        try await wait { gotSurfaceTitle == "RTX 5K Monitor" && gotKeyFrameSeq == 1 }
+        #expect(initiator.isActive && acceptor.isActive)
+    }
+
+    @Test func desktopOnlyStageEntriesHideVirtualDisplayActions() {
+        let headless = RemoteDisplayStageEntry(
+            id: "headless:pc",
+            peerName: "PC",
+            kind: .headless(virtualDesktopOpen: false, supportsVirtualDisplay: false)
+        )
+        #expect(headless.primaryLabel == "刷新")
+        #expect(headless.secondaryLabel == nil)
+
+        let errored = RemoteDisplayStageEntry(
+            id: "error:pc",
+            peerName: "PC",
+            kind: .error("超时", supportsVirtualDisplay: false)
+        )
+        #expect(errored.primaryLabel == "重试")
+        #expect(errored.secondaryLabel == nil)
+    }
+
     @Test func remoteAppKeyNormalizesBundleIdentifierAndQualityPresetsAreOrdered() {
         let appA = RemoteAppInfo(
             id: UUID(),

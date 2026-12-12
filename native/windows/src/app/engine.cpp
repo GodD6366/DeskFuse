@@ -271,6 +271,26 @@ PeerLinkLocality classifyPeerLinkLocality(const std::string& remoteHost,
 }
 
 struct Engine::Link {
+    struct RemoteOutbox {
+        struct ActivePacket {
+            Bytes data;
+            std::size_t offset = 0;
+        };
+        std::deque<Bytes> controlQueue;
+        std::deque<Bytes> videoQueue;
+        std::optional<ActivePacket> active;
+        std::uint64_t lastDropKeyFrameRequestMs = 0;
+        static constexpr std::size_t maxControlPackets = 256;
+        static constexpr std::size_t maxVideoFrames = 4;
+
+        bool empty() const { return !active && controlQueue.empty() && videoQueue.empty(); }
+        void clear() {
+            controlQueue.clear();
+            videoQueue.clear();
+            active.reset();
+        }
+    };
+
     std::string label;
     std::string host;
     DeviceId peerId{};
@@ -283,6 +303,11 @@ struct Engine::Link {
     std::uint32_t controlId = 0;
     std::uint32_t inputId = 0;
     std::uint32_t motionId = 0;
+    std::uint32_t remoteViewId = 0;
+    std::uint64_t remoteViewReopenAt = 0;
+    Bytes remoteInbound;
+    std::size_t remoteInboundOffset = 0;
+    RemoteOutbox remoteOutbox;
     std::map<std::uint32_t, Bytes> inbound;
     std::map<std::uint32_t, std::uint64_t> inboundSince;
     std::set<std::uint32_t> accepted;
@@ -348,10 +373,15 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
     loadConfig();
 #ifdef _WIN32
     remoteHost_ = std::make_unique<RemoteHost>(
-        [this](Bytes data) {
-            post(EngineCommand{.kind = EngineCommand::Kind::sendRemote, .data = std::move(data)});
+        [this](const DeviceId& peer, Bytes data, bool isVideo) {
+            post(EngineCommand{
+                .kind = EngineCommand::Kind::sendRemoteHost,
+                .enabled = isVideo,
+                .data = std::move(data),
+                .peerId = peer,
+            });
         },
-        [this] { return config_.inputAllowed; },
+        [] { return true; },
         [this](const std::string& line, const char* level, const char* category) {
             appendLog(line, level, category);
         });
@@ -396,13 +426,18 @@ void Engine::post(EngineCommand command) {
                 return;
             }
             if (command.data.size() > remoteQueueLimit - pendingRemoteBytes_) {
-                if (isMouseMove) return;
-                if (commands_.empty() || commands_.back().kind != EngineCommand::Kind::closeRemote)
-                    commands_.push_back(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
-                commandCv_.notify_one();
                 return;
             }
             pendingRemoteBytes_ += command.data.size();
+        } else if (command.kind == EngineCommand::Kind::sendRemoteHost && command.enabled) {
+            // Bounded video command queue: drop excess frames under pressure instead of closing stream.
+            if (pendingRemoteHostVideos_ >= 6) {
+#ifdef _WIN32
+                if (remoteHost_) remoteHost_->requestKeyFrame();
+#endif
+                return;
+            }
+            ++pendingRemoteHostVideos_;
         }
         commands_.push_back(std::move(command));
     }
@@ -634,6 +669,7 @@ void Engine::run() {
                 std::lock_guard lock(commandMutex_);
                 pending.swap(commands_);
                 pendingRemoteBytes_ = 0;
+                pendingRemoteHostVideos_ = 0;
             }
             if (!pending.empty()) ioProgress = true;
             for (const auto& command : pending) {
@@ -684,9 +720,13 @@ void Engine::run() {
             }
         }
         if (!ioProgress) {
+            bool remoteHostStreaming = false;
+#ifdef _WIN32
+            remoteHostStreaming = remoteHost_ && remoteHost_->active();
+#endif
             const bool highPriority =
                 (supportsTransfer() && transfer_.isActiveTransfer()) ||
-                remoteStream_ != 0 || controllerCapturing_ || lease_.has_value();
+                remoteViewerActive_ || remoteHostStreaming || controllerCapturing_ || lease_.has_value();
             const bool connectedOrPairing =
                 mainActive_ || mainLink_ != nullptr || initialLink_ != nullptr ||
                 pinnedLink_ != nullptr || !meshSessions_.empty();
@@ -709,6 +749,9 @@ void Engine::run() {
     }
     meshSessions_.clear();
     disconnect(false);
+#ifdef _WIN32
+    if (remoteHost_) remoteHost_->stop();
+#endif
     if (bulkDial_.valid()) {
         try { bulkDial_.get().reset(); }
         catch (const std::exception& error) { appendLog(error.what(), "ERROR", "engine"); }
@@ -896,46 +939,38 @@ void Engine::handleCommand(const EngineCommand& command) {
             return;
         }
         case EngineCommand::Kind::openRemote:
-            try {
-                if (!supportsRemoteView() || remoteStream_) throw WireError("remote view unavailable");
-                if (closingRemoteStream_) {
-                    mainLink_->mux.cancelData(closingRemoteStream_);
-                    closingRemoteStream_ = 0;
-                }
-                Bytes header;
-                append(header, std::string_view{"DF2VIEW1"});
-                append(header, mainBinding_.session);
-                storeLE64(header, mainBinding_.generation);
-                header.resize(102);
-                remoteStream_ = mainLink_->mux.open(Channel::data, header);
-                remoteHostStream_ = false;
-            } catch (const std::exception& error) {
-                appendLog(error.what(), "ERROR", "engine");
-                if (remoteStream_) stopRemoteView();
-                else {
-                    std::lock_guard lock(remoteMutex_);
-                    ++remoteDisconnects_;
-                }
+            if (!supportsRemoteView()) {
+                std::lock_guard lock(remoteMutex_);
+                ++remoteDisconnects_;
+                break;
+            }
+            remoteViewerActive_ = true;
+            if (mainLink_ && mainLink_->remoteViewId == 0 && mainLink_->mux.isInitiator()) {
+                openLinkRemoteView(*mainLink_, mainBinding_);
             }
             break;
         case EngineCommand::Kind::sendRemote:
-            if (remoteStream_ && mainLink_) {
-                if (!mainLink_->mux.canEnqueue(remoteStream_, command.data.size())) {
-                    pumpWrites(*mainLink_);
-                }
-                if (mainLink_->mux.canEnqueue(remoteStream_, command.data.size())) {
-                    mainLink_->mux.enqueue(remoteStream_, command.data);
-                    pumpWrites(*mainLink_);
-                } else {
-                    const bool isMouseMove =
-                        command.data.size() > 13 &&
-                        std::memcmp(command.data.data() + 5, "{\"mouse\":", 9) == 0;
-                    if (!isMouseMove) stopRemoteView();
+            if (mainLink_ && !mainLink_->failed && supportsRemoteView()) {
+                enqueueLinkRemotePacket(*mainLink_, std::move(command.data), false);
+            }
+            return;
+        case EngineCommand::Kind::sendRemoteHost:
+            if (auto* link = findActiveLinkForPeer(command.peerId)) {
+                if (link->remoteViewId != 0) {
+                    enqueueLinkRemotePacket(*link, std::move(command.data), command.enabled);
                 }
             }
             return;
         case EngineCommand::Kind::closeRemote:
-            stopRemoteView(true);
+            remoteViewerActive_ = false;
+            {
+                std::lock_guard lock(remoteMutex_);
+                remoteData_.clear();
+                remoteDataBytes_ = 0;
+            }
+            if (mainLink_ && !mainLink_->failed) {
+                pumpLinkRemoteOutbox(*mainLink_);
+            }
             break;
         case EngineCommand::Kind::setFileShelf:
             config_.fileShelfEnabled = command.enabled;
@@ -1568,6 +1603,7 @@ void Engine::pollListeners(std::uint64_t now) {
             syncDiscoveryAdvertisements();
             mainIsInitiator_ = false;
             mainLink_ = acceptLink(std::move(tls), "main");
+            mainLink_->peerId = config_.peer;
             if (!mainLink_->host.empty()) {
                 config_.host = mainLink_->host;
                 saveConfig();
@@ -1618,6 +1654,7 @@ void Engine::beginMain(const std::string& host, std::uint16_t port) {
         setPhase(EnginePhase::error, "无法建立主连接，请确认对方已打开 DeskFuse");
         return;
     }
+    mainLink_->peerId = config_.peer;
     mainHelloReceived_ = false;
     mainReadyReceived_ = false;
     mainReadySent_ = false;
@@ -1993,6 +2030,12 @@ bool Engine::pollLink(Link& link) {
     bool progress = true;
     for (int batches = 0; progress && !link.failed && batches < 16; ++batches) {
         progress = false;
+        if (link.remoteViewId != 0 && !link.remoteOutbox.empty()) {
+            if (pumpLinkRemoteOutbox(link)) {
+                progress = true;
+                anyProgress = true;
+            }
+        }
         if (pumpWrites(link)) {
             progress = true;
             anyProgress = true;
@@ -2235,18 +2278,6 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                 link.inputId = event.streamId;
             } else if (event.channel == Channel::motion && link.label == "main") {
                 link.motionId = event.streamId;
-            } else if (event.channel == Channel::data && link.label == "main") {
-#ifdef _WIN32
-                constexpr std::string_view remoteMagic = "DF2VIEW1";
-                const bool isRemote = event.header.size() >= remoteMagic.size() &&
-                                      std::memcmp(event.header.data(), remoteMagic.data(), remoteMagic.size()) == 0;
-                if (isRemote && remoteStream_ == 0 && remoteHost_) {
-                    remoteStream_ = event.streamId;
-                    remoteHostStream_ = true;
-                } else if (isRemote && remoteStream_ != event.streamId) {
-                    link.mux.cancelData(event.streamId, ResetReason::noResources);
-                }
-#endif
             }
             break;
         }
@@ -2269,55 +2300,301 @@ void Engine::handleBody(Link& link, Channel channel, const Bytes& body) {
     }
 }
 
+void Engine::openLinkRemoteView(Link& link, const Binding& binding) {
+    if (link.failed || link.remoteViewId != 0 || !link.mux.isInitiator()) return;
+    try {
+        link.remoteViewId = link.mux.open(Channel::data, makeRemoteViewStreamHeader(binding.session, binding.generation));
+        link.remoteViewReopenAt = 0;
+        link.remoteInbound.clear();
+        link.remoteInboundOffset = 0;
+        pumpLinkRemoteOutbox(link);
+        pumpWrites(link);
+    } catch (const std::exception& error) {
+        appendLog(std::string("打开远程画面通道失败: ") + error.what(), "WARN", "remote");
+        link.remoteViewId = 0;
+    }
+}
+
+void Engine::closeLinkRemoteView(Link& link, bool notifyViewer, bool scheduleReopen) {
+    const DeviceId peerId = link.isMesh ? link.peerId : config_.peer;
+#ifdef _WIN32
+    if (remoteHost_) remoteHost_->stopForPeer(peerId);
+#endif
+    if (link.remoteViewId != 0) {
+        if (!link.failed) {
+            link.mux.cancelData(link.remoteViewId);
+        }
+        link.remoteViewId = 0;
+    }
+    link.remoteInbound.clear();
+    link.remoteInboundOffset = 0;
+    link.remoteOutbox.clear();
+    if (scheduleReopen && !link.failed && link.mux.isInitiator()) {
+        link.remoteViewReopenAt = nowMs() + 250;
+    } else {
+        link.remoteViewReopenAt = 0;
+    }
+    if (notifyViewer && !link.isMesh) {
+        std::lock_guard lock(remoteMutex_);
+        remoteData_.clear();
+        remoteDataBytes_ = 0;
+        if (remoteViewerActive_) ++remoteDisconnects_;
+    }
+}
+
+Engine::Link* Engine::findActiveLinkForPeer(const DeviceId& peer) {
+    if (mainActive_ && mainLink_ && !mainLink_->failed && config_.trusted && config_.peer == peer) {
+        return mainLink_.get();
+    }
+    if (auto it = meshSessions_.find(peer);
+        it != meshSessions_.end() && it->second.active && it->second.link && !it->second.link->failed) {
+        return it->second.link.get();
+    }
+    return nullptr;
+}
+
+void Engine::enqueueLinkRemotePacket(Link& link, Bytes packet, bool isVideo) {
+    if (link.failed || packet.empty()) return;
+    auto& outbox = link.remoteOutbox;
+    if (isVideo) {
+        if (outbox.videoQueue.size() >= Link::RemoteOutbox::maxVideoFrames) {
+            outbox.videoQueue.clear();
+            const auto now = nowMs();
+            if (now - outbox.lastDropKeyFrameRequestMs >= 650) {
+                outbox.lastDropKeyFrameRequestMs = now;
+#ifdef _WIN32
+                if (remoteHost_) remoteHost_->requestKeyFrame();
+#endif
+            }
+        }
+        outbox.videoQueue.push_back(std::move(packet));
+    } else {
+        const bool isMouseMove =
+            packet.size() > 13 && std::memcmp(packet.data() + 5, "{\"mouse\":", 9) == 0;
+        if (isMouseMove && !outbox.controlQueue.empty()) {
+            const auto& back = outbox.controlQueue.back();
+            if (back.size() > 13 && std::memcmp(back.data() + 5, "{\"mouse\":", 9) == 0) {
+                outbox.controlQueue.back() = std::move(packet);
+                pumpLinkRemoteOutbox(link);
+                return;
+            }
+        }
+        if (outbox.controlQueue.size() >= Link::RemoteOutbox::maxControlPackets) {
+            auto moveIt = std::find_if(outbox.controlQueue.begin(), outbox.controlQueue.end(), [](const Bytes& item) {
+                return item.size() > 13 && std::memcmp(item.data() + 5, "{\"mouse\":", 9) == 0;
+            });
+            if (moveIt != outbox.controlQueue.end()) outbox.controlQueue.erase(moveIt);
+            else outbox.controlQueue.pop_front();
+        }
+        outbox.controlQueue.push_back(std::move(packet));
+    }
+    pumpLinkRemoteOutbox(link);
+}
+
+bool Engine::pumpLinkRemoteOutbox(Link& link) {
+    if (link.failed || link.remoteViewId == 0) return false;
+    auto& outbox = link.remoteOutbox;
+    bool enqueuedAny = false;
+    while (link.remoteViewId != 0 && !link.failed) {
+        if (!outbox.active) {
+            if (!outbox.controlQueue.empty()) {
+                outbox.active = Link::RemoteOutbox::ActivePacket{std::move(outbox.controlQueue.front()), 0};
+                outbox.controlQueue.pop_front();
+            } else if (!outbox.videoQueue.empty()) {
+                outbox.active = Link::RemoteOutbox::ActivePacket{std::move(outbox.videoQueue.front()), 0};
+                outbox.videoQueue.pop_front();
+            } else {
+                break;
+            }
+        }
+        auto& active = *outbox.active;
+        bool blocked = false;
+        while (active.offset < active.data.size()) {
+            const std::size_t chunk = std::min(Mux::maximumPayload, active.data.size() - active.offset);
+            if (!link.mux.canEnqueue(link.remoteViewId, chunk)) {
+                pumpWrites(link);
+                if (link.failed || !link.mux.canEnqueue(link.remoteViewId, chunk)) {
+                    blocked = true;
+                    break;
+                }
+            }
+            link.mux.enqueue(
+                link.remoteViewId,
+                std::span<const std::uint8_t>(active.data.data() + active.offset, chunk));
+            active.offset += chunk;
+            enqueuedAny = true;
+        }
+        if (blocked) break;
+        outbox.active.reset();
+    }
+    if (enqueuedAny) pumpWrites(link);
+    return enqueuedAny;
+}
+
+void Engine::receiveLinkRemoteBytes(Link& link, Bytes bytes) {
+    constexpr std::size_t kMaxRemotePacket = 4 * 1024 * 1024;
+    append(link.remoteInbound, bytes);
+    const DeviceId peerId = link.isMesh ? link.peerId : config_.peer;
+    while (link.remoteInbound.size() - link.remoteInboundOffset >= 4) {
+        const auto* base = link.remoteInbound.data() + link.remoteInboundOffset;
+        const auto length = loadLE32(base);
+        if (length < 2 || length > kMaxRemotePacket) {
+            appendLog("远程画面通道消息长度无效，仅重置当前远程流", "WARN", "remote");
+            closeLinkRemoteView(link, !link.isMesh, true);
+            return;
+        }
+        if (link.remoteInbound.size() - link.remoteInboundOffset < 4 + length) break;
+        const std::uint8_t tag = base[4];
+        const auto bodySpan = std::span<const std::uint8_t>(base + 5, length - 1);
+        const auto framedSpan = std::span<const std::uint8_t>(base, 4 + length);
+
+        bool deliverToViewer = false;
+        if (tag == 2) {
+            deliverToViewer = !link.isMesh && remoteViewerActive_;
+        } else if (tag == 1) {
+            std::string jsonText(reinterpret_cast<const char*>(bodySpan.data()), bodySpan.size());
+            const auto parsed = Json::parse(jsonText);
+            if (!parsed || !parsed->isObject()) {
+                appendLog("远程画面控制包 JSON 无效，仅重置当前远程流", "WARN", "remote");
+                closeLinkRemoteView(link, !link.isMesh, true);
+                return;
+            }
+            std::string activeSession;
+#ifdef _WIN32
+            if (remoteHost_) activeSession = remoteHost_->activeSessionId();
+#endif
+            const auto dir = classifyRemoteControlPacket(*parsed, activeSession);
+            if (dir == RemoteControlDirection::host) {
+#ifdef _WIN32
+                if (remoteHost_) {
+                    try {
+                        remoteHost_->receiveControlJson(peerId, jsonText);
+                    } catch (const std::exception& error) {
+                        appendLog(std::string("Windows 远程桌面控制包错误: ") + error.what(),
+                                  "ERROR", "remote-host");
+                        closeLinkRemoteView(link, !link.isMesh, true);
+                        return;
+                    }
+                }
+#else
+                (void)peerId;
+#endif
+            } else {
+                deliverToViewer = !link.isMesh && remoteViewerActive_;
+            }
+        } else {
+            appendLog("收到未知远程画面消息类型，仅重置当前远程流", "WARN", "remote");
+            closeLinkRemoteView(link, !link.isMesh, true);
+            return;
+        }
+
+        if (deliverToViewer) {
+            bool accepted = false;
+            {
+                std::lock_guard lock(remoteMutex_);
+                if (framedSpan.size() <= remoteQueueLimit - remoteDataBytes_) {
+                    remoteDataBytes_ += framedSpan.size();
+                    remoteData_.emplace_back(framedSpan.begin(), framedSpan.end());
+                    accepted = true;
+                }
+            }
+            if (!accepted) {
+                closeLinkRemoteView(link, true, true);
+                return;
+            }
+        }
+        link.remoteInboundOffset += 4 + length;
+    }
+
+    if (link.remoteInboundOffset >= link.remoteInbound.size()) {
+        link.remoteInbound.clear();
+        link.remoteInboundOffset = 0;
+    } else if (link.remoteInboundOffset >= 256 * 1024) {
+        link.remoteInbound.erase(
+            link.remoteInbound.begin(),
+            link.remoteInbound.begin() + static_cast<std::ptrdiff_t>(link.remoteInboundOffset));
+        link.remoteInboundOffset = 0;
+    }
+    if (link.remoteInbound.size() - link.remoteInboundOffset > kMaxRemotePacket + 64) {
+        closeLinkRemoteView(link, !link.isMesh, true);
+    }
+}
+
 void Engine::handleDataFrame(Link& link, const MuxEvent& event) {
-    if (link.label != "main") return;
+    if (link.label != "main" && !link.isMesh) return;
+
+    if (event.kind == MuxEvent::Kind::opened) {
+        const bool looksRemote = event.header.size() >= 8 &&
+                                 std::memcmp(event.header.data(), "DF2VIEW1", 8) == 0;
+        if (looksRemote) {
+            bool eligible = false;
+            Binding expectedBinding{};
+            if (!link.isMesh) {
+                eligible = mainActive_ && !link.mux.isInitiator() &&
+                           (mainCapabilities_ & capRemoteView) != 0;
+                expectedBinding = mainBinding_;
+            } else if (auto it = meshSessions_.find(link.peerId); it != meshSessions_.end()) {
+                eligible = it->second.active && !link.mux.isInitiator() &&
+                           (it->second.capabilities & capRemoteView) != 0;
+                expectedBinding = it->second.binding;
+            }
+            if (eligible && link.remoteViewId == 0 &&
+                isRemoteViewStreamHeader(event.header, expectedBinding.session, expectedBinding.generation)) {
+                link.remoteViewId = event.streamId;
+                link.remoteViewReopenAt = 0;
+                link.remoteInbound.clear();
+                link.remoteInboundOffset = 0;
+                pumpLinkRemoteOutbox(link);
+            } else {
+                link.mux.cancelData(event.streamId, ResetReason::noResources);
+            }
+        }
+        return;
+    }
+
+    if (event.kind == MuxEvent::Kind::accepted) {
+        if (event.streamId == link.remoteViewId) {
+            pumpLinkRemoteOutbox(link);
+        }
+        return;
+    }
+
     if (event.kind == MuxEvent::Kind::readable) {
         while (true) {
             auto bytes = link.mux.consume(event.streamId, Mux::maximumPayload);
             if (bytes.empty()) break;
-            if (event.streamId == remoteStream_) {
-#ifdef _WIN32
-                if (remoteHostStream_ && remoteHost_) {
-                    try {
-                        remoteHost_->receive(std::move(bytes));
-                    } catch (const std::exception& error) {
-                        appendLog(std::string("Windows 远程桌面控制包错误: ") + error.what(), "ERROR", "remote-host");
-                        stopRemoteView();
-                    }
-                    continue;
-                }
-#endif
-                bool accepted = false;
-                {
-                    std::lock_guard lock(remoteMutex_);
-                    if (bytes.size() <= remoteQueueLimit - remoteDataBytes_) {
-                        remoteDataBytes_ += bytes.size();
-                        remoteData_.push_back(std::move(bytes));
-                        accepted = true;
-                    }
-                }
-                if (!accepted) {
-                    stopRemoteView();
-                    break;
-                }
-            } else if (event.streamId != closingRemoteStream_ && supportsTransfer()) {
+            if (event.streamId == link.remoteViewId) {
+                receiveLinkRemoteBytes(link, std::move(bytes));
+                if (link.remoteViewId == 0 || link.failed) break;
+            } else if (!link.isMesh && supportsTransfer()) {
                 if (!shelf_.onData(event.streamId, bytes)) transfer_.onData(event.streamId, std::move(bytes));
             }
         }
         return;
     }
+
     if (event.kind == MuxEvent::Kind::writable) {
-        if (event.streamId != remoteStream_ && event.streamId != closingRemoteStream_ && supportsTransfer()) {
-            shelf_.onWritable(event.streamId); transfer_.onWritable(event.streamId);
+        if (event.streamId == link.remoteViewId) {
+            pumpLinkRemoteOutbox(link);
+        } else if (!link.isMesh && supportsTransfer()) {
+            shelf_.onWritable(event.streamId);
+            transfer_.onWritable(event.streamId);
         }
         return;
     }
+
     if (event.kind == MuxEvent::Kind::remoteFinished || event.kind == MuxEvent::Kind::reset ||
         event.kind == MuxEvent::Kind::rejected || event.kind == MuxEvent::Kind::closed) {
-        if (event.streamId == remoteStream_) stopRemoteView();
-        else if (event.streamId == closingRemoteStream_) closingRemoteStream_ = 0;
-        else if (supportsTransfer()) { shelf_.onClosed(event.streamId); transfer_.onClosed(event.streamId); }
-        if (event.kind == MuxEvent::Kind::remoteFinished) link.mux.cancelData(event.streamId);
+        if (event.streamId == link.remoteViewId) {
+            if (event.kind == MuxEvent::Kind::remoteFinished) link.mux.cancelData(event.streamId);
+            closeLinkRemoteView(link, !link.isMesh, true);
+        } else if (!link.isMesh && supportsTransfer()) {
+            shelf_.onClosed(event.streamId);
+            transfer_.onClosed(event.streamId);
+            if (event.kind == MuxEvent::Kind::remoteFinished) link.mux.cancelData(event.streamId);
+        } else if (event.kind == MuxEvent::Kind::remoteFinished) {
+            link.mux.cancelData(event.streamId);
+        }
     }
 }
 
@@ -2331,30 +2608,23 @@ bool Engine::supportsRemoteView() const {
 }
 
 void Engine::stopRemoteView(bool flush) {
+    (void)flush;
+    if (mainLink_) {
+        closeLinkRemoteView(*mainLink_, true, false);
+    } else {
 #ifdef _WIN32
-    if (remoteHost_) remoteHost_->stop();
+        if (remoteHost_) remoteHost_->stopForPeer(config_.peer);
 #endif
-    if (!remoteStream_) return;
-    if (mainLink_ && !mainLink_->failed) {
-        if (flush) {
-            mainLink_->mux.finishData(remoteStream_);
-            closingRemoteStream_ = remoteStream_;
-            remoteCloseAt_ = nowMs() + 1000;
-        } else {
-            mainLink_->mux.cancelData(remoteStream_);
-        }
+        std::lock_guard lock(remoteMutex_);
+        remoteData_.clear();
+        remoteDataBytes_ = 0;
+        if (remoteViewerActive_) ++remoteDisconnects_;
     }
-    remoteStream_ = 0;
-    remoteHostStream_ = false;
-    std::lock_guard lock(remoteMutex_);
-    remoteData_.clear();
-    remoteDataBytes_ = 0;
-    if (!flush) ++remoteDisconnects_;
+    remoteViewerActive_ = false;
 }
 
 void Engine::closeMainFeatures() {
     stopRemoteView();
-    closingRemoteStream_ = 0;
     resetBulk(false);
     shelf_.configure({}, false);
     if (!shelfDirectIds_.empty()) shelf_.error("连接已断开，未发送的文件仍在暂存区");
@@ -3147,6 +3417,9 @@ void Engine::activateMain() {
         announceTargets(true);
         broadcastControllerPresence(true);
         requestPeerWallpapers();
+    }
+    if (mainIsInitiator_ && (mainCapabilities_ & capRemoteView) != 0 && mainLink_) {
+        openLinkRemoteView(*mainLink_, mainBinding_);
     }
     clipboardSerialSeen_ = platform_.clipboardSerial();
     resetClipboardRetry();
@@ -4086,9 +4359,11 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
 }
 
 void Engine::tick(std::uint64_t now) {
-    if (closingRemoteStream_ && now >= remoteCloseAt_) {
-        if (mainLink_) mainLink_->mux.cancelData(closingRemoteStream_);
-        closingRemoteStream_ = 0;
+    if (mainActive_ && mainLink_ && !mainLink_->failed &&
+        mainLink_->remoteViewId == 0 && mainLink_->remoteViewReopenAt != 0 &&
+        now >= mainLink_->remoteViewReopenAt && mainLink_->mux.isInitiator() &&
+        (mainCapabilities_ & capRemoteView) != 0) {
+        openLinkRemoteView(*mainLink_, mainBinding_);
     }
     if (supportsTransfer()) transfer_.tick(now);
     observeTransferHistory();
@@ -5929,6 +6204,9 @@ void Engine::beginMeshListen(MeshPeerSession& session) {
 }
 
 void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) {
+#ifdef _WIN32
+    if (remoteHost_) remoteHost_->stopForPeer(session.peerId);
+#endif
     if (session.link) {
         session.link->mux.close();
         session.link->tls.close();
@@ -6141,6 +6419,9 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
         pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
                                session.collectionSync, nowMs(), true);
     }
+    if (session.isInitiator && (session.capabilities & capRemoteView) != 0 && session.link) {
+        openLinkRemoteView(*session.link, session.binding);
+    }
     updateSnapshot();
 }
 
@@ -6194,6 +6475,11 @@ void Engine::tickMeshSessions(std::uint64_t now) {
                 session.lastError = "主会话握手超时";
                 closeMeshLink(session, "handshake-timeout");
             } else if (session.active) {
+                if (session.link->remoteViewId == 0 && session.link->remoteViewReopenAt != 0 &&
+                    now >= session.link->remoteViewReopenAt && session.link->mux.isInitiator() &&
+                    (session.capabilities & capRemoteView) != 0) {
+                    openLinkRemoteView(*session.link, session.binding);
+                }
                 if (session.pendingHeartbeat != 0 && now - session.pendingHeartbeatAt > 3000) {
                     session.lastError = "心跳中断";
                     closeMeshLink(session, "heartbeat-timeout");
@@ -6404,6 +6690,10 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
                 broadcastControllerPresence(true);
                 requestPeerWallpapers();
             }
+            if (mainIsInitiator_ && (mainCapabilities_ & capRemoteView) != 0 && mainLink_ &&
+                mainLink_->remoteViewId == 0) {
+                openLinkRemoteView(*mainLink_, mainBinding_);
+            }
         } else if (mainLink_) {
             setPhase(EnginePhase::connecting, "正在连接 " + config_.peerName + "…");
         } else {
@@ -6489,6 +6779,9 @@ void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
 void Engine::forgetAllTrustedPeers() {
     if (!identity_) return;
     disconnect(false);
+#ifdef _WIN32
+    if (remoteHost_) remoteHost_->stop();
+#endif
     for (auto& [_, s] : meshSessions_) {
         s.listener.close();
         closeMeshLink(s, "leave-network");
