@@ -11,24 +11,24 @@ Rust、Go 或 WebView。当前实现覆盖：
     `SendInput` 键盘/鼠标注入，撤权时释放全部按键。
   - Windows 控制 macOS：低级键盘/鼠标 Hook 捕获并抑制本地输入，累计位移，
     请求 Mac 租约并发送输入；`Ctrl+Alt+Esc` 立即停止控制。
-- 远程控制：在 Windows 窗口显示已配对 Mac 的物理桌面，使用鼠标和键盘操作。
+- 远程控制：Windows 与 Mac 的普通物理桌面均可走 DeskFuse 原生串流；Windows Host 使用桌面采集、Media Foundation H.264 编码和 SendInput，RDP 仅作为特殊权限场景 fallback。
 - 局域网传输：与已配对 Mac 双向收发单个普通文件，支持直接拖拽文件发送；Windows 接收时选择保存位置，不覆盖已有文件。
 - C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面主界面（`native/windows/ui/`），对齐 macOS DeskFuse 视觉体系，不使用 WebView。
 
 ## 构建
 
-要求 LLVM/GCC C++23、CMake 3.25+、OpenSSL 3.5（静态链接到 exe）和 MinGW-w64
+要求 LLVM/GCC C++23、CMake 3.25+、OpenSSL 3.5（静态链接到 `dfw_native.dll` 和 `DeskFuseSelfTest.exe`）和 MinGW-w64
 或 MSVC。macOS 上交叉编译 x64 的步骤：
 
 ```bash
 native/windows/scripts/build-openssl-win.sh
-native/windows/scripts/build-windows.sh
+native/windows/scripts/build-native-core.sh
 ```
 
-产物：`native/windows/artifacts/DeskFuse-Windows-x64.zip`，内含 `DeskFuseWin.exe` 与
-`DeskFuseSelfTest.exe`。exe 为静态链接，除 Windows 系统 DLL 和 UCRT 外不需要额外运行时。
-这是在 macOS 上交叉编译出的核心与旧 Win32 外壳，用于排查协议问题；正式发布的 WinUI 3 客户端
-见下一节。当前没有 Authenticode 签名，也没有 ARM64 包。
+产物：`native/windows/build/windows-x64/libdfw_native.dll` 与
+`native/windows/build/windows-x64/DeskFuseSelfTest.exe`。C++ 核心构建不再生成桌面 UI。
+这是在 macOS 上交叉编译出的协议与系统能力核心，用于排查协议问题；桌面 UI 只由下一节的 WinUI 3
+发布流程生成。当前没有 Authenticode 签名，也没有 ARM64 包。
 
 Windows 剪贴板历史使用内置 SQLite 数据库，文件位于 %APPDATA%\\DeskFuse\\history\\history.sqlite。
 旧版本的 index.json 会在首次启动时导入一次，此后不再写入 JSON 索引；大内容仍保存在同目录的
@@ -39,8 +39,7 @@ blobs 文件夹中。
 正式发布的 Windows 应用由 WinUI 3 工程（`native/windows/ui/`）构建，需要在 Windows 上执行：
 
 ```powershell
-# 在 macOS 上先交叉编译核心：native/windows/scripts/build-windows.sh
-# 产物 native/windows/build/windows-x64/libdfw_native.dll 拷到 Windows 后：
+# 先将 native/windows/build/windows-x64/libdfw_native.dll 拷到 Windows，再执行：
 .\native\windows\scripts\package-windows.ps1 `
     -ProjectRoot . `
     -ReleaseMetadata .\release.json `
@@ -66,7 +65,7 @@ native/windows/scripts/test-windows-protocol.sh
    显示器枚举、剪贴板文本/PNG 转换和低级 Hook 安装，并输出 `SELFTEST PASS/FAIL`；
    它会临时改写剪贴板后尽量恢复，建议在空剪贴板上执行。日志写入
    `%APPDATA%\DeskFuse\deskfuse.log`。
-1. 在 Windows 运行 `DeskFuseWin.exe`，允许 Windows 防火墙的“专用网络”访问。
+1. 在 Windows 安装并运行 `package-windows.ps1` 生成的 WinUI 3 `DeskFuseWin.exe`，允许 Windows 防火墙的“专用网络”访问。
 2. 在 Mac 的 DeskFuse v2「设备」窗口点「添加电脑」，记下本机等待地址和配对端口。
 3. 在 Windows 填入 IP 与配对端口，点「配对」；在 Mac 弹窗允许。
 4. 配对完成后点「连接上次会话」。Windows 会记住 Mac 的主连接端口。
@@ -103,12 +102,12 @@ native/windows/scripts/test-windows-protocol.sh
 - Windows 端是普通用户会话进程，不是 Session 0 服务 + Agent；锁屏、UAC 安全桌面、
   管理员窗口（UIPI）和跨用户/RDP 隔离未实现。远程控制只适用于同一用户会话的普通桌面。
 - 剪贴板为主动快照，不使用 `WM_RENDERFORMAT` 延迟渲染；超过 1 MiB 的内容不会发送。
-- Windows 查看 Mac 仍使用 DeskFuse 的桌面串流。反方向在 Mac 的「远程控制」选择已连接的 Windows 设备，点「打开远程桌面」，使用本机 RDP 客户端登录。Windows 需支持并启用系统远程桌面，Mac 需能直连其 IPv4 地址与 RDP 端口。修改 Windows 系统设置后重新连接 DeskFuse。此入口不提供虚拟显示器或 RemoteApp。
+- Windows 与 Mac 的普通桌面均使用 DeskFuse 的独立 Remote View 串流；Mac 连接 Windows 时不再要求开启 RDP。RDP 仅在原生串流不可用、需要特殊权限或进入未支持的安全桌面场景时作为 fallback。Windows 端当前不提供虚拟显示器或 RemoteApp。
 - 反馈问题时在 Windows「设置 → 诊断日志」导出压缩包；包含引擎日志，不包含剪贴板数据库或设备密钥。
 - 文件传输不包含文件夹、剪贴板文件或断点续传。
 - 控制器只把本地捕获发送到 Mac；不支持边角切换、拖放、HID++ 或鼠标配置同步。
-- 未签名、未公证。Windows SmartScreen 可能提示；当前不提供安装器或自动启动。
-- 实机 Windows 的 WIC、剪贴板、SendInput、低级 Hook、UIPI 和防火墙矩阵仍需验证；
+- 未签名、未公证。Windows SmartScreen 可能提示；当前不提供自动启动，安装包为未签名 NSIS 安装器。
+- 实机 Windows 的桌面采集、Media Foundation 编码、WIC、剪贴板、SendInput、低级 Hook、UIPI 和防火墙矩阵仍需验证；
   当前的自动化证据只有 macOS 上对真实 Swift 核心的 TCP 互通和交叉编译。
 
 ## 代码结构
@@ -117,8 +116,9 @@ native/windows/scripts/test-windows-protocol.sh
 src/common/     字节、JSON、SHA-256、P-256 身份、OpenSSL TLS
 third_party/    固定版本的 SQLite 与 OpenSSL 构建输入
 src/protocol/   配对/控制/输入/剪贴板线格式、TCP 逻辑复用
-src/app/        Engine 状态机、devhost、Win32 窗口
+src/app/        Engine 状态机、C ABI 桥、远程桌面 Host/View、devhost
 src/platform/   Platform 抽象、Win32 剪贴板/WIC/SendInput/低级 Hook、开发后端
+ui/             WinUI 3 桌面主界面（唯一 DeskFuseWin.exe 来源）
 tests/          线格式与复用单元测试
 interop/        与真实 Swift 核心的互通脚本（待补）
 ```

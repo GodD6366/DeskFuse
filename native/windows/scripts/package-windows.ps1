@@ -14,7 +14,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $ProjectRoot,
     [Parameter(Mandatory = $true)] [string] $ReleaseMetadata,
     [Parameter(Mandatory = $true)] [string] $OutputDirectory,
-    [string] $NativeLibrary,
+    [Parameter(Mandatory = $true)] [string] $NativeLibrary,
     [string] $Makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
 )
 
@@ -51,10 +51,8 @@ $dotnetArgs = @('publish', $uiProject, '-c', 'Release', '-r', 'win-x64',
     '--self-contained', 'true', '-o', $stage,
     "-p:Version=$version",
     '-p:WindowsAppSDKSelfContained=true')
-if ($NativeLibrary) {
-    $dll = (Resolve-Path -LiteralPath $NativeLibrary).Path
-    $dotnetArgs += "-p:DeskFuseNativeLibrary=$dll"
-}
+$dll = (Resolve-Path -LiteralPath $NativeLibrary).Path
+$dotnetArgs += "-p:DeskFuseNativeLibrary=$dll"
 Write-Output "dotnet $($dotnetArgs -join ' ')"
 & dotnet @dotnetArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }

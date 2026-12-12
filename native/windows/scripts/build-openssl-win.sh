@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-build the OpenSSL runtime used by the Windows client. The result is
-# git-ignored and statically linked into DeskFuseWin.exe.
+# git-ignored and statically linked into dfw_native.dll and DeskFuseSelfTest.exe.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

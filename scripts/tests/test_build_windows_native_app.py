@@ -247,6 +247,27 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
             with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError("git missing")):
                 self.assertIsNone(self.mod.resolve_source_commit(non_git))
 
+    def test_legacy_win32_shell_chain_removed_and_guardrails_present(self):
+        windows_root = ROOT / "native/windows"
+        self.assertFalse((windows_root / "src/app/win32_main.cpp").exists())
+        self.assertFalse((windows_root / "scripts/build-windows.sh").exists())
+
+        core_script = windows_root / "scripts/build-native-core.sh"
+        self.assertTrue(core_script.is_file())
+        self.assertTrue(os.access(core_script, os.X_OK))
+        self.assertTrue((windows_root / "AGENTS.md").is_file())
+
+        cmake_text = (windows_root / "CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertNotIn("add_executable(DeskFuseWin", cmake_text)
+        self.assertNotIn("win32_main.cpp", cmake_text)
+
+        csproj_text = (windows_root / "ui/DeskFuse.Windows.csproj").read_text(encoding="utf-8")
+        self.assertNotIn("windows-native-build", csproj_text)
+
+        release_workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("native/windows/scripts/build-native-core.sh", release_workflow)
+        self.assertNotIn("native/windows/scripts/build-windows.sh", release_workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

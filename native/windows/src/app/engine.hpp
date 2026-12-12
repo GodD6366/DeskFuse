@@ -28,6 +28,10 @@
 #include "protocol/network_membership.hpp"
 #include "protocol/wire.hpp"
 
+#ifdef _WIN32
+#include "app/remote_host.hpp"
+#endif
+
 namespace dfw {
 
 enum class EnginePhase {
@@ -528,8 +532,12 @@ class Engine {
     std::size_t remoteDataBytes_ = 0;
     std::uint64_t remoteDisconnects_ = 0;
     std::uint32_t remoteStream_ = 0;
+    bool remoteHostStream_ = false;
     std::uint32_t closingRemoteStream_ = 0;
     std::uint64_t remoteCloseAt_ = 0;
+#ifdef _WIN32
+    std::unique_ptr<RemoteHost> remoteHost_;
+#endif
     void syncShelfParticipation();
     void tickShelfDirect();
     FileTransferCallbacks transferCallbacks_;

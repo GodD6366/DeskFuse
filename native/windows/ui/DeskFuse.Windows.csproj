@@ -34,12 +34,6 @@
     <Content Include="Assets\Devices\*.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- The native core is cross-built on macOS and passed in by the packaging
-       script; the default path keeps local builds working unchanged. -->
-  <PropertyGroup>
-    <DeskFuseNativeLibrary Condition="'$(DeskFuseNativeLibrary)' == ''">$(MSBuildThisFileDirectory)..\..\..\dist\windows-native-build\build\Release\dfw_native.dll</DeskFuseNativeLibrary>
-  </PropertyGroup>
-
   <ItemGroup Condition="Exists('$(DeskFuseNativeLibrary)')">
     <None Include="$(DeskFuseNativeLibrary)">
       <Link>dfw_native.dll</Link>

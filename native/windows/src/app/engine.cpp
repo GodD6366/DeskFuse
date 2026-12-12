@@ -346,6 +346,16 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
       }), transfer_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
     loadConfig();
+#ifdef _WIN32
+    remoteHost_ = std::make_unique<RemoteHost>(
+        [this](Bytes data) {
+            post(EngineCommand{.kind = EngineCommand::Kind::sendRemote, .data = std::move(data)});
+        },
+        [this] { return config_.inputAllowed; },
+        [this](const std::string& line, const char* level, const char* category) {
+            appendLog(line, level, category);
+        });
+#endif
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
     snapshot_.shelf = shelf_.snapshot();
     snapshot_.status = "未连接";
@@ -898,6 +908,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 storeLE64(header, mainBinding_.generation);
                 header.resize(102);
                 remoteStream_ = mainLink_->mux.open(Channel::data, header);
+                remoteHostStream_ = false;
             } catch (const std::exception& error) {
                 appendLog(error.what(), "ERROR", "engine");
                 if (remoteStream_) stopRemoteView();
@@ -2224,6 +2235,18 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                 link.inputId = event.streamId;
             } else if (event.channel == Channel::motion && link.label == "main") {
                 link.motionId = event.streamId;
+            } else if (event.channel == Channel::data && link.label == "main") {
+#ifdef _WIN32
+                constexpr std::string_view remoteMagic = "DF2VIEW1";
+                const bool isRemote = event.header.size() >= remoteMagic.size() &&
+                                      std::memcmp(event.header.data(), remoteMagic.data(), remoteMagic.size()) == 0;
+                if (isRemote && remoteStream_ == 0 && remoteHost_) {
+                    remoteStream_ = event.streamId;
+                    remoteHostStream_ = true;
+                } else if (isRemote && remoteStream_ != event.streamId) {
+                    link.mux.cancelData(event.streamId, ResetReason::noResources);
+                }
+#endif
             }
             break;
         }
@@ -2253,6 +2276,17 @@ void Engine::handleDataFrame(Link& link, const MuxEvent& event) {
             auto bytes = link.mux.consume(event.streamId, Mux::maximumPayload);
             if (bytes.empty()) break;
             if (event.streamId == remoteStream_) {
+#ifdef _WIN32
+                if (remoteHostStream_ && remoteHost_) {
+                    try {
+                        remoteHost_->receive(std::move(bytes));
+                    } catch (const std::exception& error) {
+                        appendLog(std::string("Windows 远程桌面控制包错误: ") + error.what(), "ERROR", "remote-host");
+                        stopRemoteView();
+                    }
+                    continue;
+                }
+#endif
                 bool accepted = false;
                 {
                     std::lock_guard lock(remoteMutex_);
@@ -2297,6 +2331,9 @@ bool Engine::supportsRemoteView() const {
 }
 
 void Engine::stopRemoteView(bool flush) {
+#ifdef _WIN32
+    if (remoteHost_) remoteHost_->stop();
+#endif
     if (!remoteStream_) return;
     if (mainLink_ && !mainLink_->failed) {
         if (flush) {
@@ -2308,6 +2345,7 @@ void Engine::stopRemoteView(bool flush) {
         }
     }
     remoteStream_ = 0;
+    remoteHostStream_ = false;
     std::lock_guard lock(remoteMutex_);
     remoteData_.clear();
     remoteDataBytes_ = 0;
