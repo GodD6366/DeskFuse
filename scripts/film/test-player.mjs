@@ -36,7 +36,7 @@ try {
     assert.equal(await video.evaluate((v) => v.duration), 54)
     assert.equal(await video.evaluate((v) => v.videoWidth), 1920)
     assert.match(await page.locator('.film__bar').innerText(), /00:54/)
-    assert.match(await video.getAttribute('aria-label'), /麦克风共享/)
+    assert.match(await video.getAttribute('aria-label'), /远程打开微信.*麦克风共享/)
     const rect = await page.locator('dialog').boundingBox()
     assert(rect.x >= 0 && rect.y >= 0 && rect.width + rect.x <= width && rect.height + rect.y <= height)
     await page.keyboard.press('Escape')

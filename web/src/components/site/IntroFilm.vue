@@ -6,7 +6,7 @@ const open = defineModel<boolean>('open', { required: true })
 const dialog = ref<HTMLDialogElement>()
 const video = ref<HTMLVideoElement>()
 const failed = ref(false)
-const film = '/assets/deskfuse-intro-v2.mp4'
+const film = '/assets/deskfuse-intro-v3.mp4'
 
 function show() {
   failed.value = false
@@ -42,8 +42,8 @@ function onClose() {
         v-else-if="open"
         ref="video"
         :src="film"
-        poster="/assets/deskfuse-intro-v2.jpg"
-        aria-label="多台电脑，像一台一样使用。演示键鼠跨屏、剪贴板、暂存抽屉、远程应用和麦克风共享。"
+        poster="/assets/deskfuse-intro-v3.jpg"
+        aria-label="多台电脑，像一台一样使用。演示键鼠跨屏、剪贴板、暂存抽屉、远程打开微信和麦克风共享。"
         controls
         playsinline
         autoplay
