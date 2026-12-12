@@ -1,9 +1,45 @@
+import CryptoKit
 import DeskFuseCore
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
 public enum FinderHistoryError: Error { case missingOriginal }
+
+private struct ClipboardImageSignature {
+    let width: Int
+    let height: Int
+    let beforeShift: SHA256.Digest
+    let afterShift: SHA256.Digest
+
+    init?(_ snapshot: MaterializedClipboard) {
+        guard snapshot.bytes.count == 1, let bytes = snapshot.bytes["public.png"] ?? snapshot.bytes["public.tiff"],
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              image.width >= 8, image.height >= 2, image.width <= 4_194_304 / image.height,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: image.width * 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let buffer = context.data else { return nil }
+        width = image.width
+        height = image.height
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let pixels = Data(bytesNoCopy: buffer, count: width * height * 4, deallocator: .none)
+        let maskBytes = 3 * MemoryLayout<UInt32>.size
+        (beforeShift, afterShift) = withExtendedLifetime(context) {
+            (SHA256.hash(data: pixels.dropFirst(maskBytes)), SHA256.hash(data: pixels.dropLast(maskBytes)))
+        }
+    }
+
+    func isEcho(of previous: Self) -> Bool {
+        width == previous.width && height == previous.height &&
+            ((previous.beforeShift != previous.afterShift && afterShift == previous.beforeShift) ||
+             (beforeShift == previous.beforeShift && afterShift == previous.afterShift))
+    }
+}
 
 public struct HistoryDetail: Sendable {
     public let historyID: UUID
@@ -33,6 +69,7 @@ public actor HistorySession {
     /// background OCR, slow provider captures, or cancelled preview scrolls can
     /// never block an explicit clipboard copy/paste (`publication`).
     private var captureGate = CancellableGate()
+    private var lastObservedImage: (signature: ClipboardImageSignature, time: ContinuousClock.Instant)?
     private var detailGate = CancellableGate()
     private var closed = false
     public let source: DeviceID
@@ -145,7 +182,8 @@ public actor HistorySession {
     }
     private func requireOpen() throws { guard !closed else { throw HistoryError.cancelled } }
 
-    public func capture(pasteboardName: String, expectedChangeCount: Int? = nil, sourceAppID: String? = nil) async throws -> UUID {
+    public func capture(pasteboardName: String, expectedChangeCount: Int? = nil, sourceAppID: String? = nil,
+                        automaticSync: Bool = false) async throws -> UUID {
         try await acquireCaptureGate()
         defer { releaseCaptureGate() }
         try Task.checkCancellation()
@@ -160,11 +198,20 @@ public actor HistorySession {
             guard !result.fileURLs.isEmpty else { throw error }
             try Task.checkCancellation()
             try requireOpen()
+            lastObservedImage = nil
             return try await store.recordFiles(.local(result.fileURLs), names: result.fileURLs.map(\.lastPathComponent), sourceAppID: sourceAppID)
         }
         try Task.checkCancellation()
         guard !closed else { throw HistoryError.cancelled }
-        return try await store.storeMaterialized(snapshot, sourceAppID: sourceAppID)
+        let signature = automaticSync ? ClipboardImageSignature(snapshot) : nil
+        if let signature, let previous = lastObservedImage, previous.time.duration(to: .now) <= .seconds(8),
+           signature.isEcho(of: previous.signature) {
+            lastObservedImage = (signature, .now)
+            throw ClipboardCaptureError.ownPublication
+        }
+        let historyID = try await store.storeMaterialized(snapshot, sourceAppID: sourceAppID)
+        lastObservedImage = signature.map { ($0, .now) }
+        return historyID
     }
     public func insertFixture(text: String, sourceAppID: String? = nil) async throws -> UUID {
         let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])

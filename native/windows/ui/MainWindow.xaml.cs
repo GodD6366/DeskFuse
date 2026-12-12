@@ -550,7 +550,8 @@ public sealed partial class MainWindow : Window, IAppShell
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
 
-        if (!force && !historyChanged && stateSig == _lastStateSignature) return;
+        if (!force && !historyChanged && stateSig == _lastStateSignature &&
+            state.InputControllerName == CurrentState.InputControllerName) return;
         _lastStateSignature = stateSig;
         CurrentState = state;
         _historyWindow?.UpdateState(CurrentState);

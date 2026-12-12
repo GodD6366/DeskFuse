@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -221,6 +222,11 @@ class InputRoleMachine {
     void setLocalSsid(std::optional<std::string> ssid);
     void setPeerLinkContext(PeerLinkLocality locality, bool includedInLayout);
     void setPeerDisconnected();
+    void updateMeshController(const std::string& peer, const InputLeaseMessage& presence,
+                              PeerLinkLocality locality, bool included, std::uint64_t nowMs);
+    void removeMeshController(const std::string& peer);
+    bool allowsMeshController(const std::string& peer) const;
+    const std::string& electedMeshController() const { return electedMeshController_; }
 
     std::vector<InputLeaseMessage> enableLocalController(const DeviceId& localId,
                                                          std::uint64_t wallMs,
@@ -252,6 +258,15 @@ class InputRoleMachine {
     bool shouldAllowIncomingControl(bool peerConnected, bool peerSupportsEnv) const;
 
   private:
+    struct MeshClaim {
+        std::uint64_t claim;
+        std::uint64_t seen;
+        std::optional<std::string> ssid;
+        PeerLinkLocality locality;
+        bool included;
+    };
+    std::map<std::string, MeshClaim> meshClaims_;
+    std::string electedMeshController_;
     std::string localFp_;
     std::string peerFp_;
     bool localControllerEnabled_ = false;

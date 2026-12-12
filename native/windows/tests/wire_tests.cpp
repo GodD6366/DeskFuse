@@ -684,6 +684,37 @@ static void testInputRoleMachine() {
     CHECK(rm.roleState(true, false) == InputRoleState::waitingForController);
 }
 
+static void testMeshInputElection() {
+    InputRoleMachine roles;
+    roles.configure("win", "primary", true, 100);
+    roles.setLocalSsid("Home");
+    roles.onPeerPresence(true, 200, false, 1, "Home");
+    InputLeaseMessage presence;
+    presence.kind = LeaseKind::controllerPresence;
+    presence.isController = true;
+    presence.claimedAtMs = 300;
+    presence.ssid = "Office";
+    roles.updateMeshController("other", presence, PeerLinkLocality::remoteTunnel, true, 10);
+    roles.tick(10, true, false);
+    CHECK(roles.shouldAllowIncomingControl(true, true));
+    CHECK(!roles.allowsMeshController("other"));
+    presence.ssid = "Home";
+    roles.updateMeshController("mesh", presence, PeerLinkLocality::sameLan, true, 20);
+    roles.tick(20, true, false);
+    CHECK(roles.allowsMeshController("mesh"));
+    CHECK(!roles.shouldAllowIncomingControl(true, true));
+    roles.closeIncomingControl();
+    roles.onPeerPresence(false, std::nullopt, false, 30, "Home");
+    roles.tick(30, false, false);
+    CHECK(!roles.allowsMeshController("mesh"));
+    CHECK(roles.roleState(false, false) == InputRoleState::controlledPaused);
+    roles.resumeIncomingControl();
+    CHECK(roles.allowsMeshController("mesh"));
+    roles.tick(20 + InputRoleMachine::kPeerPresenceTimeoutMs, false, false);
+    CHECK(!roles.allowsMeshController("mesh"));
+    CHECK(roles.roleState(false, false) == InputRoleState::activeController);
+}
+
 static void testInputRoleMachineSceneProximityAndSsid() {
     // 0. SSID validation matches macOS InputSharingEnvironmentRules.isValidSSID
     CHECK(isValidWifiSsid("Studio-5G"));
@@ -1625,6 +1656,31 @@ static void testClipboardImageLoopBreakerAndSemanticDedupe() {
         m["public.png"] = Bytes{0x89, 'P', 'N', 'G', tag};
         return m;
     };
+
+    {
+        auto image = [&](int offset, bool edited) {
+            Bytes bgra(16 * 8 * 4);
+            for (int index = 0; index < 128; ++index) {
+                const auto pixel = (7 - index / 16) * 16 + index % 16;
+                bgra[pixel * 4] = static_cast<std::uint8_t>(index + offset);
+                bgra[pixel * 4 + 3] = 255;
+            }
+            if (edited) bgra[50 * 4] = 250;
+            auto fingerprint = computeClipboardFingerprint(imageFormats(offset + edited));
+            fingerprint.imageShift = dibShiftSignature(bgra, 16, 8);
+            return fingerprint;
+        };
+        ClipboardEchoGuard guard;
+        const auto original = image(0, false);
+        const auto shifted = image(3, false);
+        guard.recordRemoteApplied(original, {}, 100);
+        CHECK(guard.evaluateRemoteApply(shifted, 1300).ignore);
+        CHECK(guard.evaluateLocalCapture(shifted, false, 1300).ignore);
+        CHECK(guard.evaluateRemoteApply(image(6, false), 2400).ignore);
+        CHECK(guard.evaluateRemoteApply(image(9, false), 3500).ignore);
+        CHECK(!guard.evaluateRemoteApply(image(12, true), 3600).ignore);
+        CHECK(!guard.evaluateRemoteApply(shifted, 9000).ignore);
+    }
 
     // Screenshot tools and cross-device re-encoding change image bytes on every
     // hop while the visible content stays the same. Four image captures in the
@@ -3480,6 +3536,7 @@ int main(int argc, char** argv) {
     testInputEnvironmentLeaseWire();
     testScreenLayoutAndCrossing();
     testInputRoleMachine();
+    testMeshInputElection();
     testInputRoleMachineSceneProximityAndSsid();
     testLanDiscoveryWire();
     testServerMuxRoundTrip();

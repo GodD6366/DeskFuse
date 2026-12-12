@@ -115,7 +115,21 @@ inline constexpr std::uint32_t kClipFormatHtml = 1u << 1;
 inline constexpr std::uint32_t kClipFormatRtf = 1u << 2;
 inline constexpr std::uint32_t kClipFormatImage = 1u << 3;
 
+struct ImageShiftSignature {
+    std::uint32_t width = 0;
+    Bytes beforeShift;
+    Bytes afterShift;
+
+    bool echoes(const ImageShiftSignature& previous) const {
+        return width != 0 && width == previous.width && !afterShift.empty() &&
+               previous.beforeShift != previous.afterShift && afterShift == previous.beforeShift;
+    }
+};
+
+ImageShiftSignature dibShiftSignature(Bytes bgra, std::uint32_t width, std::uint32_t height);
+
 struct ClipboardFingerprint {
+    ImageShiftSignature imageShift;
     Bytes rawHash;
     Bytes semanticHash;
     Bytes plainTextHash;
@@ -178,6 +192,8 @@ class ClipboardEchoGuard {
 
     ClipboardFingerprint active_;
     ClipboardFingerprint readBack_;
+    ImageShiftSignature lastImageEcho_;
+    std::uint64_t lastImageEchoAtMs_ = 0;
     std::uint64_t activeUpdatedAtMs_ = 0;
 
     // Rapid ping-pong loop detector (guards against unknown third-party tools

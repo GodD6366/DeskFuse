@@ -103,6 +103,7 @@ struct EngineSnapshot {
     bool controlling = false;
     bool controlledByMac = false;
     InputRoleState inputRoleState = InputRoleState::waitingForController;
+    std::string inputControllerName;
     bool localControllerEnabled = false;
     bool screenCrossingEnabled = true;
     bool peerIncludedInLayout = true;
@@ -345,6 +346,8 @@ class Engine {
         CollectionSyncPeerState collectionSync;
     };
     struct LeaseState {
+        DeviceId peer{};
+        Binding binding;
         Uuid leaseId{};
         std::string displayId;
         std::uint64_t topology = 0;
@@ -420,8 +423,9 @@ class Engine {
     bool reserveBulk(std::size_t payloadBytes);
     void noteRealtime();
     void tick(std::uint64_t now);
-    void announceTargets(bool force = false);
-    void handleLease(const InputLeaseMessage& message);
+    void startInputLink(Link& link, const Binding& binding);
+    void announceTargets(Link& link);
+    void handleLease(Link& link, const InputLeaseMessage& message);
     void handleIncomingPacket(const InputPacket& packet);
     void revokeLease(std::uint8_t reason);
     void toggleControlMac();
@@ -531,6 +535,7 @@ class Engine {
     EngineSnapshot snapshot_;
     std::atomic<std::uint64_t> snapshotRevision_{1};
     bool snapshotDirty_ = true;
+    std::string snapshotMeshController_;
     std::atomic<bool> stop_{false};
     std::size_t pendingRemoteBytes_ = 0;
     std::size_t pendingRemoteHostVideos_ = 0;
@@ -645,7 +650,6 @@ class Engine {
 
     // Input target
     bool inputAllowed_ = false;
-    std::uint64_t topologyGeneration_ = 0;
     std::optional<LeaseState> lease_;
     std::uint64_t controlSequence_ = 0;
     std::uint64_t motionSequence_ = 0;

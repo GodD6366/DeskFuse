@@ -233,10 +233,11 @@ public sealed class InputPage : Grid, IRefreshablePage
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        leftCol.Children.Add(DFDeviceIcons.Create(_state.DisplayPeerName, 92));
+        var controllerName = string.IsNullOrWhiteSpace(_state.InputControllerName) ? _state.DisplayPeerName : _state.InputControllerName;
+        leftCol.Children.Add(DFDeviceIcons.Create(controllerName, 92));
         leftCol.Children.Add(new TextBlock
         {
-            Text = _state.DisplayPeerName,
+            Text = controllerName,
             FontSize = 12,
             FontWeight = FontWeights.Medium,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),

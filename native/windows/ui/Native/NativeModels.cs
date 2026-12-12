@@ -178,6 +178,7 @@ public sealed class EngineState
     [JsonPropertyName("controlling")] public bool Controlling { get; set; }
     [JsonPropertyName("controlledByMac")] public bool ControlledByMac { get; set; }
     [JsonPropertyName("inputRoleState")] public string InputRoleState { get; set; } = "waitingForController";
+    [JsonPropertyName("inputControllerName")] public string InputControllerName { get; set; } = "";
     [JsonPropertyName("localControllerEnabled")] public bool LocalControllerEnabled { get; set; }
     [JsonPropertyName("screenCrossingEnabled")] public bool ScreenCrossingEnabled { get; set; } = true;
     [JsonPropertyName("peerIncludedInLayout")] public bool PeerIncludedInLayout { get; set; } = true;

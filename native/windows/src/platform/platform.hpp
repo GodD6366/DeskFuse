@@ -13,6 +13,8 @@
 
 namespace dfw {
 
+struct ImageShiftSignature;
+
 struct ClipboardSnapshot {
     std::uint64_t serial = 0;
     std::map<std::string, Bytes> formats;
@@ -92,7 +94,7 @@ class Platform {
     virtual std::uint64_t clipboardSerial() = 0;
     virtual ClipboardReadResult readClipboard() = 0;
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;
-    virtual Bytes imagePixelHash(const Bytes& imageBytes) {
+    virtual Bytes imagePixelHash(const Bytes& imageBytes, ImageShiftSignature* = nullptr) {
         (void)imageBytes;
         return {};
     }

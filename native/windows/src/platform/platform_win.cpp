@@ -1064,11 +1064,12 @@ class Win32Platform final : public Platform {
         return wrote;
     }
 
-    Bytes imagePixelHash(const Bytes& imageBytes) override {
+    Bytes imagePixelHash(const Bytes& imageBytes, ImageShiftSignature* shift) override {
         UINT width = 0, height = 0;
-        const Bytes bgra = decodeImageToBgra(imageBytes, width, height);
+        Bytes bgra = decodeImageToBgra(imageBytes, width, height);
         if (bgra.empty()) return {};
         const Bytes pixelDigest = sha256(bgra);
+        if (shift) *shift = dibShiftSignature(std::move(bgra), width, height);
         Bytes combined;
         combined.reserve(8 + pixelDigest.size());
         storeLE32(combined, static_cast<std::uint32_t>(width));
