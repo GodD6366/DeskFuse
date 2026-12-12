@@ -22,6 +22,9 @@ def main() -> int:
     errors = []
     forbidden = ("artifacts/", "target/", "dist/", ".agents/", ".codex/", "docs/archive/", "docs/history/", "design/iterations/", "design/current/archive/", ".antigravitycli/", "design/atelier/", "design/proposals/", "resources/generated/")
     allowed_symlinks = {"COpus/vendor"}
+    # Vendored SQLite amalgamation is a single generated C source required by
+    # the Windows core build; the generic 5 MiB limit is meant for our sources.
+    allowed_large_sources = {"native/windows/third_party/sqlite/sqlite3.c"}
     secret_patterns = [r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----", r"\bAKIA[0-9A-Z]{16}\b", r"\bgh[pousr]_[A-Za-z0-9]{30,}\b", r"\bgithub_pat_[A-Za-z0-9_]{40,}\b"]
     for name in sorted(files):
         path = ROOT / name
@@ -42,7 +45,7 @@ def main() -> int:
             errors.append(f"tracked file missing: {name}")
             continue
         raw = path.read_bytes()
-        if len(raw) > 5 * 1024 * 1024:
+        if len(raw) > 5 * 1024 * 1024 and name not in allowed_large_sources:
             errors.append(f"file exceeds 5 MiB public-source limit: {name}")
         if "\0" in raw[:8192].decode("utf-8", errors="ignore"):
             continue
