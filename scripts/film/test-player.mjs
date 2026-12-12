@@ -31,6 +31,12 @@ async function check(width, height, mode = 'normal') {
   await page.goto('https://deskfuse.test/')
   const preview = page.locator('.preview video')
   await preview.waitFor()
+  if (width >= 900 && height >= 600) {
+    const frame = await preview.boundingBox()
+    assert(Math.abs(frame.x + frame.width / 2 - width / 2) < 1, 'center the film')
+    assert(frame.y + frame.height <= height, 'keep video controls above the fold')
+    assert(frame.width >= Math.min(width * 0.8, height * 1.06), 'use the available desktop space')
+  }
   await preview.scrollIntoViewIfNeeded()
   const media = () => [...requests].filter((path) => path.endsWith('.mp4'))
   if (mode === 'reduced' || mode === 'save') {
@@ -82,15 +88,22 @@ async function check(width, height, mode = 'normal') {
   await page.getByRole('alert').waitFor()
   await page.getByRole('button', { name: '关闭视频' }).click()
   await page.locator('dialog').waitFor({ state: 'hidden' })
+  // A tall viewport can show the lab tabs while part of the enlarged video is still visible.
+  await page.locator('.hero__actions a[href="#lab"]').click()
   await page.getByRole('tab', { name: '键鼠' }).click()
   await page.locator('#lab-panel-cross .stage').waitFor()
+  await page.locator("#lab-panel-cross").evaluate((panel) => panel.scrollIntoView({ block: "start", behavior: "instant" }))
+  assert(await preview.evaluate((v) => v.getBoundingClientRect().bottom < 0))
   await page.waitForFunction(() => document.querySelector('.preview video').paused)
   console.log(width + 'x' + height, mode, bytes, 'bytes, preview, HD, fallback, cross-screen lab OK')
   await page.close()
 }
 
 try {
+  await check(2048, 1070)
   await check(1440, 900)
+  await check(1280, 720)
+  await check(900, 600)
   await check(390, 844)
   await check(844, 390, 'slow')
   await check(320, 640, 'reduced')
