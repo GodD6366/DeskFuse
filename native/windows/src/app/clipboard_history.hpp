@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include <sqlite3.h>
+
 #include "app/clipboard_format.hpp"
 #include "common/bytes.hpp"
 #include "common/json.hpp"
@@ -62,6 +64,9 @@ struct ClipboardCollectionMergeOutcome {
 class ClipboardHistoryStore {
   public:
     explicit ClipboardHistoryStore(std::string dataDirectory);
+    ~ClipboardHistoryStore();
+    ClipboardHistoryStore(const ClipboardHistoryStore&) = delete;
+    ClipboardHistoryStore& operator=(const ClipboardHistoryStore&) = delete;
 
     void setSyncActorId(std::string actorId);
     void load();
@@ -123,6 +128,11 @@ class ClipboardHistoryStore {
     std::filesystem::path historyDir() const;
     std::filesystem::path blobsDir() const;
     std::filesystem::path indexPath() const;
+    std::filesystem::path databasePath() const;
+    bool openDatabase();
+    bool initializeDatabase();
+    bool loadDatabase();
+    bool saveDatabase() const;
     void removeBlobsFor(const ClipboardHistoryItem& item) const;
     void pruneIfNeeded();
 
@@ -151,6 +161,7 @@ class ClipboardHistoryStore {
 
     std::string directory_;
     std::string syncActorId_ = "local";
+    sqlite3* database_ = nullptr;
     std::vector<ClipboardHistoryItem> items_;
     std::vector<ClipboardList> lists_;
     std::map<std::string, SyncedClipboardList> listSyncs_;

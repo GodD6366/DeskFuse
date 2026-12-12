@@ -30,6 +30,10 @@ native/windows/scripts/build-windows.sh
 这是在 macOS 上交叉编译出的核心与旧 Win32 外壳，用于排查协议问题；正式发布的 WinUI 3 客户端
 见下一节。当前没有 Authenticode 签名，也没有 ARM64 包。
 
+Windows 剪贴板历史使用内置 SQLite 数据库，文件位于 %APPDATA%\\DeskFuse\\history\\history.sqlite。
+旧版本的 index.json 会在首次启动时导入一次，此后不再写入 JSON 索引；大内容仍保存在同目录的
+blobs 文件夹中。
+
 ### WinUI 3 客户端与安装包
 
 正式发布的 Windows 应用由 WinUI 3 工程（`native/windows/ui/`）构建，需要在 Windows 上执行：
@@ -111,6 +115,7 @@ native/windows/scripts/test-windows-protocol.sh
 
 ```text
 src/common/     字节、JSON、SHA-256、P-256 身份、OpenSSL TLS
+third_party/    固定版本的 SQLite 与 OpenSSL 构建输入
 src/protocol/   配对/控制/输入/剪贴板线格式、TCP 逻辑复用
 src/app/        Engine 状态机、devhost、Win32 窗口
 src/platform/   Platform 抽象、Win32 剪贴板/WIC/SendInput/低级 Hook、开发后端

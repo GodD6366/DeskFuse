@@ -404,6 +404,8 @@ static void testClipboardHistory() {
     ClipboardHistoryStore store(dir.string());
     store.load();
     CHECK(store.items().empty());
+    CHECK(std::filesystem::exists(dir / "history" / "history.sqlite"));
+    CHECK(!std::filesystem::exists(dir / "history" / "index.json"));
 
     // Text item
     auto id1 = store.record({{"public.utf8-plain-text", toBytes("Hello DeskFuse 中文测试")}}, "本机", false, 1000);
@@ -1821,6 +1823,7 @@ static void testClipboardHistoryCollectionSyncBatchDeleteAndMigration() {
         ClipboardHistoryStore migrated((base / "migrate").string());
         migrated.setSyncActorId(std::string(64, 'c'));
         migrated.load();
+        CHECK(std::filesystem::exists(base / "migrate" / "history" / "history.sqlite"));
         CHECK(migrated.items().size() == 1);
         if (migrated.items().size() == 1) {
             ClipboardOffer expectedOffer;
