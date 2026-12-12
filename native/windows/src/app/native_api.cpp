@@ -236,6 +236,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["controlling"] = Json(s.controlling);
         root["controlledByMac"] = Json(s.controlledByMac);
         root["inputRoleState"] = Json(roleStateName(s.inputRoleState));
+        root["inputControllerName"] = Json(s.inputControllerName);
         root["localControllerEnabled"] = Json(s.localControllerEnabled);
         root["screenCrossingEnabled"] = Json(s.screenCrossingEnabled);
         root["peerIncludedInLayout"] = Json(s.peerIncludedInLayout);

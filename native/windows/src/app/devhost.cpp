@@ -99,7 +99,15 @@ int main(int argc, char** argv) {
             std::istringstream stream(line);
             std::string command;
             stream >> command;
-            if (command == "move") {
+            if (command == "pair") {
+                EngineCommand action;
+                action.kind = EngineCommand::Kind::pair;
+                action.host = "127.0.0.1";
+                stream >> action.port;
+                engine.post(action);
+            } else if (command == "allow-input") {
+                engine.post(EngineCommand{.kind = EngineCommand::Kind::setInput, .enabled = true});
+            } else if (command == "move") {
                 CaptureEvent event;
                 event.kind = CaptureEvent::Kind::move;
                 stream >> event.dx >> event.dy;

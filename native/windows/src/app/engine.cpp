@@ -303,6 +303,10 @@ struct Engine::Link {
     std::uint32_t controlId = 0;
     std::uint32_t inputId = 0;
     std::uint32_t motionId = 0;
+    Binding inputBinding;
+    std::uint64_t localTopology = 0;
+    std::uint64_t remoteTopology = 0;
+    std::vector<DisplayDescriptor> remoteDisplays;
     std::uint32_t remoteViewId = 0;
     std::uint64_t remoteViewReopenAt = 0;
     Bytes remoteInbound;
@@ -823,7 +827,10 @@ void Engine::handleCommand(const EngineCommand& command) {
             } else {
                 auto msg = roleMachine_.resumeIncomingControl();
                 sendEnvironmentLease(msg);
-                if (mainActive_) announceTargets(true);
+                if (mainActive_ && mainLink_ && (mainCapabilities_ & capInput)) announceTargets(*mainLink_);
+                for (auto& [_, session] : meshSessions_) {
+                    if (session.active && session.link && (session.capabilities & capInput)) announceTargets(*session.link);
+                }
             }
             appendLog(command.enabled ? "已允许远程键鼠控制" : "已停止远程键鼠控制");
             break;
@@ -2122,6 +2129,8 @@ void Engine::onLinkFailure(Link& link) {
     if (!link.tls.lastError().empty()) appendLog(link.label + " 传输错误: " + link.tls.lastError(), "ERROR", "network");
     link.failed = true;
     if (link.isMesh) {
+        roleMachine_.removeMeshController(deviceIdFingerprint(link.peerId));
+        if (lease_ && lease_->peer == link.peerId) revokeLease(2);
         if (auto it = meshSessions_.find(link.peerId); it != meshSessions_.end()) {
             it->second.active = false;
             it->second.pingRttMs = -1;
@@ -2137,12 +2146,6 @@ void Engine::onLinkFailure(Link& link) {
     if (wasMain) {
         closeMainFeatures();
         stopControlMac(false);
-        if (lease_) {
-            platform_.releaseInput();
-            lease_.reset();
-            held_.clear();
-            motionGate_ = false;
-        }
         mainActive_ = false;
         pingRttMs_ = -1;
         primaryLastSentMembership_.clear();
@@ -2275,9 +2278,9 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                         onLinkFailure(link);
                     }
                 }
-            } else if (event.channel == Channel::inputControl && link.label == "main") {
+            } else if (event.channel == Channel::inputControl && (link.label == "main" || link.isMesh)) {
                 link.inputId = event.streamId;
-            } else if (event.channel == Channel::motion && link.label == "main") {
+            } else if (event.channel == Channel::motion && (link.label == "main" || link.isMesh)) {
                 link.motionId = event.streamId;
             }
             break;
@@ -2297,7 +2300,7 @@ void Engine::handleBody(Link& link, Channel channel, const Bytes& body) {
             handleControlBody(link, body);
         }
     } else if (channel == Channel::inputControl || channel == Channel::motion) {
-        if (!link.isMesh) handleInputBody(link, channel, body);
+        handleInputBody(link, channel, body);
     }
 }
 
@@ -2625,6 +2628,7 @@ void Engine::stopRemoteView(bool flush) {
 }
 
 void Engine::closeMainFeatures() {
+    if (lease_ && mainLink_ && lease_->peer == mainLink_->peerId) revokeLease(2);
     stopRemoteView();
     resetBulk(false);
     shelf_.configure({}, false);
@@ -3134,12 +3138,6 @@ void Engine::commitPairing() {
         const bool shelfParticipant = shelf_.peerParticipates();
         closeMainFeatures();
         stopControlMac(false);
-        if (lease_) {
-            platform_.releaseInput();
-            lease_.reset();
-            held_.clear();
-            motionGate_ = false;
-        }
         auto& demoted = meshSessions_[oldPrimary];
         demoted.peerId = oldPrimary;
         demoted.peerShelfParticipant = shelfParticipant;
@@ -3333,7 +3331,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             }
             try {
                 auto message = decodeInputLease(envelope.payload);
-                handleLease(message);
+                handleLease(link, message);
             } catch (const std::exception& e) {
                 appendLog(std::string("忽略无法解析的租约消息（前向兼容）: ") + e.what(), "WARN", "input");
             }
@@ -3407,15 +3405,7 @@ void Engine::activateMain() {
     refreshWifiSsid(nowMs(), true, false);
     syncPeerLinkContext();
     if (mainCapabilities_ & capInput) {
-        if (mainIsInitiator_) {
-            try {
-                mainLink_->inputId = mainLink_->mux.open(Channel::inputControl);
-                mainLink_->motionId = mainLink_->mux.open(Channel::motion);
-            } catch (const std::exception& e) {
-                appendLog(std::string("打开输入通道失败: ") + e.what(), "ERROR", "input");
-            }
-        }
-        announceTargets(true);
+        startInputLink(*mainLink_, mainBinding_);
         broadcastControllerPresence(true);
         requestPeerWallpapers();
     }
@@ -3451,8 +3441,21 @@ void Engine::activateMain() {
     syncEdgeMonitor();
 }
 
-void Engine::announceTargets(bool force) {
-    if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capInput) == 0) return;
+void Engine::startInputLink(Link& link, const Binding& binding) {
+    link.inputBinding = binding;
+    if (link.mux.isInitiator()) {
+        try {
+            if (!link.inputId) link.inputId = link.mux.open(Channel::inputControl);
+            if (!link.motionId) link.motionId = link.mux.open(Channel::motion);
+        } catch (const std::exception& error) {
+            appendLog(std::string("打开输入通道失败: ") + error.what(), "ERROR", "input");
+            return;
+        }
+    }
+    announceTargets(link);
+}
+
+void Engine::announceTargets(Link& link) {
     std::vector<DisplayDescriptor> displays;
     try {
         displays = platform_.displays();
@@ -3476,14 +3479,12 @@ void Engine::announceTargets(bool force) {
                    std::to_string(static_cast<int>(std::lround(ld.height))) + " pt";
         logicalDisplays.push_back(std::move(ld));
     }
-    topologyGeneration_ += 1;
     InputLeaseMessage message;
     message.kind = LeaseKind::targets;
-    message.generation = topologyGeneration_;
+    message.generation = ++link.localTopology;
     message.displays = std::move(logicalDisplays);
-    (void)force;
     try {
-        sendLease(message);
+        sendControlOnLink(link, encodeControlInputLease(link.inputBinding, encodeInputLease(message)));
         appendLog("已声明本机显示器（" + std::to_string(message.displays.size()) + " 台 · " +
                   summary + "）");
     } catch (const std::exception& e) {
@@ -3491,7 +3492,11 @@ void Engine::announceTargets(bool force) {
     }
 }
 
-void Engine::handleLease(const InputLeaseMessage& message) {
+void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
+    const auto respond = [&](const InputLeaseMessage& reply) {
+        sendControlOnLink(link, encodeControlInputLease(link.inputBinding, encodeInputLease(reply)));
+    };
+    const bool ownsLease = lease_ && lease_->peer == link.peerId && lease_->binding == link.inputBinding;
     switch (message.kind) {
         case LeaseKind::request: {
             if (lease_ && nowMs() >= lease_->expiresAt) revokeLease(1);
@@ -3499,22 +3504,25 @@ void Engine::handleLease(const InputLeaseMessage& message) {
                 InputLeaseMessage denied = message;
                 denied.kind = LeaseKind::denied;
                 denied.reason = 2;  // busy
-                sendLease(denied);
+                respond(denied);
                 return;
             }
             if (controllerCapturing_ || controllerRequesting_) {
                 InputLeaseMessage denied = message;
                 denied.kind = LeaseKind::denied;
                 denied.reason = 2;  // busy (this side is currently controlling the peer)
-                sendLease(denied);
+                respond(denied);
                 return;
             }
-            const bool peerSupportsEnv = (mainCapabilities_ & capInputEnvironment) != 0;
-            if (!roleMachine_.shouldAllowIncomingControl(mainActive_, peerSupportsEnv)) {
+            roleMachine_.tick(nowMs(), mainActive_, false);
+            const bool allowed = link.isMesh
+                ? roleMachine_.allowsMeshController(deviceIdFingerprint(link.peerId))
+                : roleMachine_.shouldAllowIncomingControl(mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
+            if (!allowed) {
                 InputLeaseMessage denied = message;
                 denied.kind = LeaseKind::denied;
                 denied.reason = 1;  // permissionDenied
-                sendLease(denied);
+                respond(denied);
                 appendLog("拒绝远程控制请求：当前角色不允许被控", "WARN", "input");
                 return;
             }
@@ -3523,14 +3531,16 @@ void Engine::handleLease(const InputLeaseMessage& message) {
                                             [&](const DisplayDescriptor& d) {
                                                 return d.id == message.displayId;
                                             });
-            if (found == displays.end() || message.topologyGeneration != topologyGeneration_) {
+            if (found == displays.end() || !link.localTopology || message.topologyGeneration != link.localTopology) {
                 InputLeaseMessage denied = message;
                 denied.kind = LeaseKind::denied;
                 denied.reason = 3;  // wrongTarget
-                sendLease(denied);
+                respond(denied);
                 return;
             }
             LeaseState lease;
+            lease.peer = link.peerId;
+            lease.binding = link.inputBinding;
             lease.leaseId = randomUuid();
             lease.displayId = message.displayId;
             lease.topology = message.topologyGeneration;
@@ -3547,13 +3557,13 @@ void Engine::handleLease(const InputLeaseMessage& message) {
             InputLeaseMessage granted = message;
             granted.kind = LeaseKind::grant;
             granted.leaseId = lease.leaseId;
-            sendLease(granted);
+            respond(granted);
             appendLog("已进入被控屏幕 " + found->id + " " + std::to_string(found->width) + "×" +
                       std::to_string(found->height) + " scale=" + std::to_string(found->scale), "INFO", "input");
             break;
         }
         case LeaseKind::renew: {
-            if (!lease_ || message.leaseId != lease_->leaseId) return;
+            if (!ownsLease || message.leaseId != lease_->leaseId) return;
             if (nowMs() >= lease_->expiresAt) {
                 revokeLease(1);
                 return;
@@ -3564,14 +3574,23 @@ void Engine::handleLease(const InputLeaseMessage& message) {
             renewed.kind = LeaseKind::renewed;
             renewed.leaseId = lease_->leaseId;
             renewed.ttl = message.ttl;
-            sendLease(renewed);
+            respond(renewed);
             break;
         }
         case LeaseKind::release:
-            if (lease_ && message.leaseId == lease_->leaseId) revokeLease(11);  // leave
+            if (ownsLease && message.leaseId == lease_->leaseId) revokeLease(11);
             break;
         case LeaseKind::targets:
-            if (message.generation > peerTopology_) {
+            if (message.generation > link.remoteTopology) {
+                link.remoteTopology = message.generation;
+                link.remoteDisplays = message.displays;
+                if (link.isMesh) {
+                    if (auto* record = trustStore_.findTrustedMutable(link.peerId)) {
+                        record->cachedPeerDisplays = message.displays;
+                        saveConfig();
+                    }
+                    return;
+                }
                 peerTopology_ = message.generation;
                 peerTargets_ = message.displays;
                 config_.cachedPeerDisplays = peerTargets_;
@@ -3646,9 +3665,17 @@ void Engine::handleLease(const InputLeaseMessage& message) {
             sendLocalWallpapers();
             break;
         case LeaseKind::controllerPresence:
-            syncPeerLinkContext();
-            roleMachine_.onPeerPresence(message.isController, message.claimedAtMs,
-                                        message.receiverPaused, nowMs(), message.ssid);
+            if (link.isMesh) {
+                const auto* record = trustStore_.findTrusted(link.peerId);
+                if (!record) return;
+                const auto locality = classifyPeerLinkLocality(peerRemoteAddress(link.tls, link.host), localAddresses_);
+                roleMachine_.updateMeshController(deviceIdFingerprint(link.peerId), message, locality,
+                                                  record->peerIncludedInLayout, nowMs());
+            } else {
+                syncPeerLinkContext();
+                roleMachine_.onPeerPresence(message.isController, message.claimedAtMs,
+                                            message.receiverPaused, nowMs(), message.ssid);
+            }
             roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
             if ((controllerCapturing_ || controllerRequesting_) &&
                 roleMachine_.roleState(mainActive_, lease_.has_value()) !=
@@ -3678,9 +3705,9 @@ void Engine::handleLease(const InputLeaseMessage& message) {
 }
 
 void Engine::handleInputBody(Link& link, Channel channel, const Bytes& body) {
-    if (!mainActive_ || !lease_) return;
+    if (!lease_ || link.failed || lease_->peer != link.peerId || lease_->binding != link.inputBinding) return;
     noteRealtime();
-    auto packet = decodeInputPacket(body, channel == Channel::motion, mainBinding_, lease_->leaseId);
+    auto packet = decodeInputPacket(body, channel == Channel::motion, lease_->binding, lease_->leaseId);
     if (!packet) return;  // late packet for a retired lease
     if (nowMs() >= lease_->expiresAt) {
         revokeLease(1);
@@ -3871,7 +3898,7 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
 
 void Engine::revokeLease(std::uint8_t reason) {
     if (!lease_) return;
-    const auto leaseId = lease_->leaseId;
+    const auto owner = *lease_;
     lease_.reset();
     held_.clear();
     motionGate_ = false;
@@ -3879,10 +3906,14 @@ void Engine::revokeLease(std::uint8_t reason) {
     platform_.releaseInput();
     InputLeaseMessage revoked;
     revoked.kind = LeaseKind::revoked;
-    revoked.leaseId = leaseId;
+    revoked.leaseId = owner.leaseId;
     revoked.reason = reason;
     try {
-        sendLease(revoked);
+        auto* link = mainLink_.get();
+        if (auto found = meshSessions_.find(owner.peer); found != meshSessions_.end()) link = found->second.link.get();
+        if (link && !link->failed && link->peerId == owner.peer && link->inputBinding == owner.binding) {
+            sendControlOnLink(*link, encodeControlInputLease(owner.binding, encodeInputLease(revoked)));
+        }
     } catch (...) {
     }
     static constexpr const char* reasons[]{"未知", "租约到期", "连接断开", "权限撤销", "输入代理异常", "紧急停止",
@@ -3893,13 +3924,16 @@ void Engine::revokeLease(std::uint8_t reason) {
 
 ClipboardFingerprint Engine::fingerprintClipboard(const std::map<std::string, Bytes>& formats) {
     Bytes pixelHash;
+    ImageShiftSignature shift;
     if (auto png = formats.find("public.png"); png != formats.end() && !png->second.empty()) {
-        pixelHash = platform_.imagePixelHash(png->second);
+        pixelHash = platform_.imagePixelHash(png->second, &shift);
     } else if (auto tiff = formats.find("public.tiff");
                tiff != formats.end() && !tiff->second.empty()) {
-        pixelHash = platform_.imagePixelHash(tiff->second);
+        pixelHash = platform_.imagePixelHash(tiff->second, &shift);
     }
-    return computeClipboardFingerprint(formats, pixelHash);
+    auto fingerprint = computeClipboardFingerprint(formats, pixelHash);
+    fingerprint.imageShift = std::move(shift);
+    return fingerprint;
 }
 
 bool Engine::anyClipboardPeerReady() const {
@@ -5095,6 +5129,7 @@ bool Engine::hasSnapshotChanges() {
         snapshot_.controlling != (controllerCapturing_ || controllerRequesting_) ||
         snapshot_.controlledByMac != lease_.has_value() ||
         snapshot_.inputRoleState != roleState ||
+        snapshotMeshController_ != roleMachine_.electedMeshController() ||
         snapshot_.remoteViewAvailable != supportsRemoteView() ||
         snapshot_.transferAvailable != supportsTransfer() ||
         snapshot_.transfer.phase != xfer.phase ||
@@ -5175,7 +5210,7 @@ void Engine::updateSnapshot() {
             ps.mainPort = rec.mainPort;
             ps.listenPort = s.listener.isOpen() ? s.listener.port() : 0;
             ps.clipboardEnabled = config_.clipboardEnabled;
-            ps.inputAllowed = rec.inputAllowed;
+            ps.inputAllowed = s.active && roleMachine_.allowsMeshController(ps.deviceKey);
             if (s.active) {
                 ps.status = "已连接 " + ps.name;
             } else if (s.link) {
@@ -5238,6 +5273,12 @@ void Engine::updateSnapshot() {
                            roleState == InputRoleState::activeController;
     snapshot_.controlling = controllerCapturing_ || controllerRequesting_;
     snapshot_.controlledByMac = lease_.has_value();
+    snapshotMeshController_ = roleMachine_.electedMeshController();
+    const auto controllerKey = lease_ ? deviceIdFingerprint(lease_->peer) : snapshotMeshController_;
+    const auto controller = std::find_if(peerSnapshots.begin(), peerSnapshots.end(), [&](const auto& peer) {
+        return peer.deviceKey == controllerKey;
+    });
+    snapshot_.inputControllerName = controller != peerSnapshots.end() ? controller->name : config_.peerName;
     snapshot_.inputRoleState = roleState;
     snapshot_.localControllerEnabled = roleMachine_.localControllerEnabled();
     snapshot_.screenCrossingEnabled = screenCrossingEnabled_;
@@ -6211,6 +6252,8 @@ void Engine::beginMeshListen(MeshPeerSession& session) {
 }
 
 void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) {
+    roleMachine_.removeMeshController(deviceIdFingerprint(session.peerId));
+    if (lease_ && lease_->peer == session.peerId) revokeLease(2);
 #ifdef _WIN32
     if (remoteHost_) remoteHost_->stopForPeer(session.peerId);
 #endif
@@ -6337,20 +6380,13 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             if (!session.active || (session.capabilities & capInput) == 0) return;
             try {
                 auto msg = decodeInputLease(envelope.payload);
-                if (msg.kind == LeaseKind::targets && !msg.displays.empty()) {
-                    if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
-                        rec->cachedPeerDisplays = msg.displays;
-                        saveConfig();
-                    }
-                } else if (msg.kind == LeaseKind::request) {
-                    InputLeaseMessage denied;
-                    denied.kind = LeaseKind::denied;
-                    denied.requestId = msg.requestId;
-                    denied.reason = 3;
-                    sendControlOnLink(
-                        link, encodeControlInputLease(session.binding, encodeInputLease(denied)));
+                if (msg.kind == LeaseKind::targets || msg.kind == LeaseKind::request ||
+                    msg.kind == LeaseKind::renew || msg.kind == LeaseKind::release ||
+                    (msg.kind == LeaseKind::controllerPresence && (session.capabilities & capInputEnvironment))) {
+                    handleLease(link, msg);
                 }
-            } catch (...) {
+            } catch (const std::exception& error) {
+                appendLog(std::string("忽略无法解析的网内租约消息: ") + error.what(), "WARN", "input");
             }
             break;
         }
@@ -6418,6 +6454,7 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
     syncDiscoveryAdvertisements();
     const auto* rec = trustStore_.findTrusted(session.peerId);
     appendLog("网内设备「" + (rec ? rec->name() : std::string("Mac")) + "」直连主会话已激活");
+    if (session.link && (session.capabilities & capInput)) startInputLink(*session.link, session.binding);
     broadcastNetworkMembership();
     broadcastControllerPresence(true);
     session.collectionSync.reset();
@@ -6600,12 +6637,6 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         const bool shelfParticipant = shelf_.peerParticipates();
         closeMainFeatures();
         stopControlMac(false);
-        if (lease_) {
-            platform_.releaseInput();
-            lease_.reset();
-            held_.clear();
-            motionGate_ = false;
-        }
         auto& demoted = meshSessions_[oldPrimary];
         demoted.peerId = oldPrimary;
         demoted.peerShelfParticipant = shelfParticipant;
@@ -6655,6 +6686,8 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
 
     bool peerShelfParticipant = false;
     loadPrimaryFromTrustStore(targetPeer);
+    peerTopology_ = 0;
+    roleMachine_.removeMeshController(deviceIdFingerprint(targetPeer));
     if (auto it = meshSessions_.find(targetPeer); it != meshSessions_.end()) {
         auto& promoted = it->second;
         peerShelfParticipant = promoted.peerShelfParticipant;
@@ -6686,14 +6719,9 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
             setPhase(EnginePhase::active,
                      "已连接 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
             if (mainCapabilities_ & capInput) {
-                if (mainIsInitiator_ && mainLink_ && mainLink_->inputId == 0) {
-                    try {
-                        mainLink_->inputId = mainLink_->mux.open(Channel::inputControl);
-                        mainLink_->motionId = mainLink_->mux.open(Channel::motion);
-                    } catch (...) {
-                    }
-                }
-                announceTargets(true);
+                peerTopology_ = mainLink_->remoteTopology;
+                peerTargets_ = mainLink_->remoteDisplays;
+                startInputLink(*mainLink_, mainBinding_);
                 broadcastControllerPresence(true);
                 requestPeerWallpapers();
             }

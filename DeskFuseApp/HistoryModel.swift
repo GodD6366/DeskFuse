@@ -58,6 +58,7 @@ final class AppRuntime: ObservableObject {
         let id: UUID
         let generation: Int
         let bundleID: String?
+        let automatic: Bool
         let task: Task<UUID, any Error>
     }
     private var historyCaptureRequest: HistoryCaptureRequest?
@@ -593,20 +594,21 @@ final class AppRuntime: ObservableObject {
     }
     func capture(_ observation: ObservedClipboard) async throws -> UUID {
         do {
-            return try await captureHistory(expectedGeneration: observation.generation, bundleID: observation.bundleID)
+            return try await captureHistory(expectedGeneration: observation.generation, bundleID: observation.bundleID,
+                                            automatic: automaticClipboardSyncActive)
         } catch let captureError as ClipboardCaptureError where captureError == .empty || captureError == .unsupported {
             scheduleObservedClipboardRetry(observation)
             throw captureError
         }
     }
-    private func captureHistory(expectedGeneration: Int, bundleID: String?) async throws -> UUID {
+    private func captureHistory(expectedGeneration: Int, bundleID: String?, automatic: Bool = false) async throws -> UUID {
         while let request = historyCaptureRequest {
             try Task.checkCancellation()
             guard !stopping else { throw AppActionError.sessionUnavailable }
             if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
                 throw AppHistoryPolicyError.excludedApplication
             }
-            if request.generation == expectedGeneration, request.bundleID == bundleID {
+            if request.generation == expectedGeneration, request.bundleID == bundleID, request.automatic == automatic {
                 defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
                 let id = try await request.task.value
                 try Task.checkCancellation()
@@ -627,7 +629,10 @@ final class AppRuntime: ObservableObject {
         }
         let name = board.name.rawValue
         let request = HistoryCaptureRequest(id: UUID(), generation: expectedGeneration, bundleID: bundleID,
-            task: Task { try await session.capture(pasteboardName: name, expectedChangeCount: expectedGeneration, sourceAppID: bundleID) })
+            automatic: automatic, task: Task {
+                try await session.capture(pasteboardName: name, expectedChangeCount: expectedGeneration,
+                                          sourceAppID: bundleID, automaticSync: automatic)
+            })
         historyCaptureRequest = request
         defer { if historyCaptureRequest?.id == request.id { historyCaptureRequest = nil } }
         let id = try await request.task.value

@@ -322,6 +322,20 @@ ClipboardFingerprint computeClipboardFingerprint(const std::map<std::string, Byt
     return fp;
 }
 
+ImageShiftSignature dibShiftSignature(Bytes bgra, std::uint32_t width, std::uint32_t height) {
+    std::span<std::uint8_t> topDownBgra(bgra);
+    if (width < 8 || height < 2 || width > 4'194'304 / height) return {};
+    const std::size_t stride = width * 4;
+    if (topDownBgra.size() != stride * height) return {};
+    for (std::size_t row = 0; row < height / 2; ++row) {
+        auto first = topDownBgra.subspan(row * stride, stride);
+        auto last = topDownBgra.subspan((height - row - 1) * stride, stride);
+        std::swap_ranges(first.begin(), first.end(), last.begin());
+    }
+    constexpr auto maskBytes = 3 * sizeof(std::uint32_t);
+    return {width, sha256(topDownBgra.subspan(maskBytes)), sha256(topDownBgra.first(topDownBgra.size() - maskBytes))};
+}
+
 bool ClipboardEchoGuard::matchesActiveOrReadBack(const ClipboardFingerprint& fp) const {
     if (fp.empty()) return false;
     auto matches = [&](const ClipboardFingerprint& ref) {
@@ -410,6 +424,18 @@ LocalCaptureDecision ClipboardEchoGuard::evaluateImageBurst(const ClipboardFinge
                                                              std::uint64_t nowMs) {
     LocalCaptureDecision decision;
     if ((fp.formatMask & kClipFormatImage) == 0) return decision;
+    const auto recent = [&](std::uint64_t time) {
+        return nowMs >= time && nowMs - time <= kImageLoopBurstWindowMs;
+    };
+    if (fp.formatMask == kClipFormatImage &&
+        ((recent(activeUpdatedAtMs_) && (fp.imageShift.echoes(active_.imageShift) || fp.imageShift.echoes(readBack_.imageShift))) ||
+         (recent(lastImageEchoAtMs_) && fp.imageShift.echoes(lastImageEcho_)))) {
+        lastImageEcho_ = fp.imageShift;
+        lastImageEchoAtMs_ = nowMs;
+        decision.ignore = true;
+        decision.loopTripped = true;
+        return decision;
+    }
     if (imageLoopBlocked_) {
         if (nowMs < imageLoopBlockedUntilMs_) {
             decision.ignore = true;
@@ -442,6 +468,7 @@ bool ClipboardEchoGuard::shouldIgnoreRemoteApply(const ClipboardFingerprint& fp)
 }
 
 void ClipboardEchoGuard::recordLocalCommitted(const ClipboardFingerprint& fp, std::uint64_t nowMs) {
+    lastImageEcho_ = {};
     active_ = fp;
     readBack_ = {};
     activeUpdatedAtMs_ = nowMs;
@@ -456,6 +483,7 @@ void ClipboardEchoGuard::recordLocalCommitted(const ClipboardFingerprint& fp, st
 void ClipboardEchoGuard::recordRemoteApplied(const ClipboardFingerprint& remoteFp,
                                              const ClipboardFingerprint& readBackFp,
                                              std::uint64_t nowMs) {
+    lastImageEcho_ = {};
     active_ = remoteFp;
     readBack_ = readBackFp;
     activeUpdatedAtMs_ = nowMs;
@@ -479,6 +507,7 @@ void ClipboardEchoGuard::recordRemoteApplied(const ClipboardFingerprint& remoteF
 void ClipboardEchoGuard::recordHistoryCopy(const ClipboardFingerprint& formatsFp,
                                            const ClipboardFingerprint& readBackFp,
                                            std::uint64_t nowMs) {
+    lastImageEcho_ = {};
     active_ = formatsFp;
     readBack_ = readBackFp;
     activeUpdatedAtMs_ = nowMs;

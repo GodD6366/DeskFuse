@@ -86,7 +86,7 @@ class Running:
 
 
 def run_target_scenario(root):
-    print("[1/8] Mac controls Windows target + clipboard both ways")
+    print("[1/9] Mac controls Windows target + clipboard both ways")
     mac_dir = root / "mac-target"
     win_dir = root / "win-target"
     win_dir.mkdir(parents=True)
@@ -123,8 +123,49 @@ def run_target_scenario(root):
         harness.stop()
 
 
+def run_mesh_input_scenario(root):
+    print("[9/9] 两台 Mac 同时连接，未选中的 Mac 仍可跨屏")
+    win_dir = root / "win-mesh"
+    win_dir.mkdir()
+    first = Running([HARNESS, root / "first", "FirstMac", "", "--input-environment"], "first", stdin=True)
+    second = Running([HARNESS, root / "second", "SecondMac", "", "--input-environment"], "second", stdin=True)
+    try:
+        ports = [re.search(r"port=(\d+)", mac.wait(r"PAIR listening port=")).group(1)
+                 for mac in (first, second)]
+        win = Running([DEVHOST, "--dir", win_dir, "--pair", f"127.0.0.1:{ports[0]}",
+                       "--allow-input", "--seconds", "45"], "windows", stdin=True)
+        try:
+            first.wait("INPUT targets generation=")
+            win.send(f"pair {ports[1]}")
+            second.wait("INPUT targets generation=")
+            win.send("allow-input")
+            first.wait("INPUT targets generation=2")
+            second.wait("INPUT targets generation=2")
+            first.send("claim 100")
+            first.wait("INPUT claimed 100")
+            first.send("request")
+            response = first.wait("INPUT (grant|denied)")
+            assert "grant" in response, response
+            second.send("request")
+            second.wait("INPUT denied .*busy")
+            for command in ("enter", "press 5", "release 5", "leave"):
+                first.send(command)
+            first.wait("INPUT revoked .*leave")
+            log = (win_dir / "input.log").read_text()
+            assert "kind=keyDown" in log and "usage=5" in log and "releaseAll" in log, log
+            second.send("claim 200")
+            second.wait("INPUT claimed 200")
+            second.send("request")
+            second.wait("INPUT grant")
+        finally:
+            win.stop()
+    finally:
+        first.stop()
+        second.stop()
+
+
 def run_controller_scenario(root):
-    print("[2/8] Windows controls Mac target")
+    print("[2/9] Windows controls Mac target")
     mac_dir = root / "mac-target-out"
     win_dir = root / "win-controller"
     win_dir.mkdir(parents=True)
@@ -153,7 +194,7 @@ def run_controller_scenario(root):
 
 
 def run_collection_sync_scenario(root):
-    print("[3/8] Mac <-> Windows favorites & custom lists sync (with large chunked blob)")
+    print("[3/9] Mac <-> Windows favorites & custom lists sync (with large chunked blob)")
     mac_dir = root / "mac-collections"
     win_dir = root / "win-collections"
     win_dir.mkdir(parents=True)
@@ -243,7 +284,7 @@ def verify_received(source, saved, digest, folder):
 
 
 def run_transfer_mac_to_windows(root, folder=False):
-    print(f"[{7 if folder else 4}/8] Mac sends a {'folder' if folder else 'file'} to Windows over transferLink")
+    print(f"[{7 if folder else 4}/9] Mac sends a {'folder' if folder else 'file'} to Windows over transferLink")
     mac_dir = root / "mac-xfer-send"
     win_dir = root / "win-xfer-recv"
     receive_dir = win_dir / "received"
@@ -276,7 +317,7 @@ def run_transfer_mac_to_windows(root, folder=False):
 
 
 def run_transfer_windows_to_mac(root, folder=False):
-    print(f"[{8 if folder else 5}/8] Windows sends a {'folder' if folder else 'file'} to Mac over transferLink")
+    print(f"[{8 if folder else 5}/9] Windows sends a {'folder' if folder else 'file'} to Mac over transferLink")
     mac_dir = root / "mac-xfer-recv"
     win_dir = root / "win-xfer-send"
     win_dir.mkdir(parents=True)
@@ -305,7 +346,7 @@ def run_transfer_windows_to_mac(root, folder=False):
 
 
 def run_shared_shelf(root):
-    print("[6/8] Shared shelf: reveal, private copy and consumption both ways; direct send outside layout")
+    print("[6/9] Shared shelf: reveal, private copy and consumption both ways; direct send outside layout")
     mac_dir, win_dir = root / "mac-shelf", root / "win-shelf"
     mac_downloads, win_downloads = mac_dir / "xfer" / "downloads", win_dir / "Downloads"
     win_downloads.mkdir(parents=True)
@@ -464,6 +505,7 @@ def main():
         run_shared_shelf(root)
         run_transfer_mac_to_windows(root / "trees", folder=True)
         run_transfer_windows_to_mac(root / "trees", folder=True)
+        run_mesh_input_scenario(root)
     except AssertionError as error:
         print(f"FAILED: {error}", file=sys.stderr)
         return 1

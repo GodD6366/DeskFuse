@@ -142,6 +142,7 @@ private final class Harness {
     func openMain(peer: TrustedPeer) async {
         do {
             var caps: ControlCapabilities = [.heartbeat, .clipboard, .input, .inputTrackpad]
+            if CommandLine.arguments.contains("--input-environment") { caps.insert(.inputEnvironment) }
             if shelfEnvironment != nil { caps.formUnion([.sharedShelf, .sharedShelfSync, .inputEnvironment]) }
             if syncCollections { caps.insert(.clipboardCollections) }
             if transferDirectory != nil { caps.formUnion([.transfer, .bulk]) }
@@ -276,6 +277,18 @@ private final class Harness {
             sendOffer(text: parts.count > 1 ? parts[1] : "hello from Mac")
         case "request":
             requestLease()
+        case "claim":
+            guard let main else { return }
+            let claim = UInt64(parts.last ?? "") ?? 1
+            Task {
+                do {
+                    try await main.sendInputLease(.controllerPresence(isController: true, ssid: nil,
+                        preferredController: identity.deviceID.fingerprint, claimedAtMs: claim, receiverPaused: false))
+                    hlog("INPUT claimed \(claim)")
+                } catch {
+                    hlog("INPUT claim failed \(error)")
+                }
+            }
         case "enter":
             sendEnter()
         case "press":

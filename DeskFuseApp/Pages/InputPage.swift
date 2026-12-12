@@ -537,7 +537,7 @@ struct InputPageView: View {
             if !onlineIncluded.isEmpty {
                 DFDivider()
                 VStack(alignment: .leading, spacing: DFSpace.xs) {
-                    Text("已在排布中")
+                    Text("已加入的设备")
                         .font(DFType.caption)
                         .dfSecondaryText()
                     ForEach(onlineIncluded, id: \.peer.deviceID.fingerprint) { session in
@@ -546,6 +546,11 @@ struct InputPageView: View {
                             Text(session.peer.name)
                                 .font(DFType.detail)
                                 .lineLimit(1)
+                            if session.inputRemoteDisplays.isEmpty {
+                                Text("等待屏幕信息")
+                                    .font(DFType.caption)
+                                    .dfSecondaryText()
+                            }
                             Spacer()
                             Button("移出") {
                                 model.removePeerFromScreenLayout(fp)
@@ -580,7 +585,7 @@ struct InputPageView: View {
 
             DFDivider()
             HStack {
-                Text("需要配对新的 Mac？")
+                Text("需要配对新电脑？")
                     .font(DFType.caption)
                     .dfSecondaryText()
                 Spacer()
@@ -611,6 +616,10 @@ struct ScreenCanvasView: View {
     var onAddScreen: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
 
+    private var pendingScreen: DevicesPeerSession? {
+        model.onlineIncludedScreenSessions.first { $0.inputRemoteDisplays.isEmpty }
+    }
+
     private var screenCount: Int {
         if let layout = model.routingLayout {
             let unavailable = model.unavailableLayoutDisplays(layout)
@@ -633,7 +642,7 @@ struct ScreenCanvasView: View {
                         canvasOverlayHeader
                             .allowsHitTesting(false)
                         Spacer(minLength: 0)
-                        if session == nil {
+                        if session == nil || pendingScreen != nil {
                             HStack {
                                 awaitingPeerBanner
                                 Spacer(minLength: 0)
@@ -662,8 +671,12 @@ struct ScreenCanvasView: View {
         let message: String
         let actionTitle: String
         let action: () -> Void
-        if model.peers.isEmpty {
-            message = "还没有已配对的电脑，先配对另一台 Mac 后即可添加屏幕"
+        if let pendingScreen {
+            message = "已添加 \(pendingScreen.peer.name)，正在等待对方发送屏幕信息"
+            actionTitle = "管理屏幕"
+            action = onAddScreen
+        } else if model.peers.isEmpty {
+            message = "先配对另一台电脑，即可添加屏幕"
             actionTitle = "前往设备"
             action = { navigate(.devices) }
         } else if model.includedScreenPeers.isEmpty {

@@ -8,6 +8,49 @@ import Testing
 
 @Suite("Native history session and capture")
 struct HistorySessionTests {
+    @Test @MainActor func automaticSyncRejectsShiftedDIBEchoBeforeHistoryAndSharing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
+        let board = NSPasteboard(name: .init("DeskFuse-image-echo-\(UUID())"))
+        defer { board.releaseGlobally() }
+        func write(_ pixels: [UInt8]) throws {
+            let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 8,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 64, bitsPerPixel: 32))
+            let data = try #require(bitmap.bitmapData)
+            for (index, value) in pixels.enumerated() {
+                let offset = ((7 - index / 16) * 16 + index % 16) * 4
+                data[offset] = value
+                data[offset + 1] = 64
+                data[offset + 2] = 128
+                data[offset + 3] = 255
+            }
+            board.clearContents()
+            board.setData(try #require(bitmap.representation(using: .png, properties: [:])), forType: .png)
+        }
+        let original = Array(UInt8(0)..<128)
+        try write(original)
+        let first = try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
+        var echoed = original
+        for _ in 0..<5 {
+            echoed = Array(echoed.dropFirst(3)) + [111, 123, 100]
+            try write(echoed)
+            await #expect(throws: ClipboardCaptureError.ownPublication) {
+                try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
+            }
+        }
+        #expect(try await session.rows(query: "", favorites: false).map(\.id) == [first])
+        var edited = Array(echoed.dropFirst(3)) + [111, 123, 100]
+        edited[50] = 250
+        try write(edited)
+        let second = try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
+        #expect(second != first)
+        try write(Array(edited.dropFirst(3)) + [12, 13, 14])
+        #expect(try await session.capture(pasteboardName: board.name.rawValue) != second)
+        try await session.close()
+    }
+
     @Test @MainActor func finderHistoryKeepsMultiFileReferencesPrivateAndDeduplicatesAcrossCaptureAndRestart() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
