@@ -25,9 +25,6 @@ function canvas(w = W, h = H) {
   c.height = h
   return c.getContext('2d')
 }
-const icon = new Image()
-icon.src = 'icon.png'
-await icon.decode()
 function box(c, x, y, w, h, r, color) {
   c.fillStyle = color
   c.beginPath()
@@ -190,14 +187,6 @@ function device() {
 }
 const devices = [0, 1, 2].map(device)
 const out = canvas()
-const [apps, mic, history] = await Promise.all(
-  ['apps', 'mic', 'history'].map(async (name) => {
-    const image = new Image()
-    image.src = name + '.png'
-    await image.decode()
-    return image
-  }),
-)
 function panel(c, x, y, w, h, name, win = false) {
   c.save()
   shadow(c, 0.36)
@@ -509,63 +498,253 @@ function screens(t) {
     }
   }
 }
-function nativeDetail(image, cx, cy, w) {
-  const h = (w * image.height) / image.width
+// Every element, including both application marks, is drawn from geometry.
+function brand(c, x, y, size) {
+  c.save()
+  c.translate(x - size / 2, y - size / 2)
+  c.scale(size / 240, size / 240)
+  box(c, 0, 0, 240, 240, 52, gradient(c, 0, 0, 0, 240, '#fffcf9', '#eae8e4'))
+  for (const [left, top, w, h, hot] of [
+    [20, 68, 97, 60, true],
+    [121, 77, 97, 60, false],
+    [41, 132, 76, 50, false],
+  ]) {
+    box(c, left, top + 4, w, h, 8, '#00000012')
+    box(
+      c,
+      left,
+      top,
+      w,
+      h,
+      8,
+      gradient(c, 0, top, 0, top + h, ...(hot ? ['#ff854f', '#ed4818'] : ['#43474e', '#17191e'])),
+    )
+    box(c, left + 4, top + 1, w - 8, 4, 2, '#ffffff19')
+  }
+  c.restore()
+}
+
+function clipboard(t) {
+  const selected = ease(t, 21.45, 21.72)
   out.save()
-  out.translate(cx, cy)
-  shadow(out, 0.32, 64)
-  box(out, -w / 2, -h / 2, w, h, 34, '#141822')
+  out.translate(960, 607)
+  const scale = 0.94 + 0.08 * ease(t, 20, 23)
+  out.scale(scale, scale)
+  shadow(out, 0.45, 65)
+  box(out, -733, -321, 1466, 642, 38, '#f2f5fa')
+  out.shadowColor = 'transparent'
+  label(out, '剪贴板历史', -674, -247, 42, ink, 650, 'left')
+  label(out, '图片     文本     文件', 670, -246, 30, '#617087', 500, 'right')
+  const texts = ['潮汐海报', '周五 14:00  设计评审', '海面之上']
+  for (let i = 0; i < 3; i++) {
+    const y = -176 + 143 * i
+    const active = t >= 21.5 ? i === 0 : i === 1
+    box(out, -680, y, 602, 123, 19, active ? '#dbeaff' : white)
+    if (active) {
+      out.strokeStyle = blue
+      out.lineWidth = 3
+      out.stroke()
+    }
+    if (i === 0) out.drawImage(art[0], -656, y + 20, 130, 82)
+    else {
+      box(out, -656, y + 20, 130, 82, 12, '#f0f4fa')
+      label(out, 'Aa', -591, y + 62, 38, '#778599')
+    }
+    label(out, texts[i], -493, y + 61, 31, ink, 550, 'left')
+  }
+  box(out, -25, -176, 700, 410, 22, white)
+  if (selected < 1) {
+    label(out, '周五 14:00', 35, -47, 48, ink, 650, 'left')
+    label(out, '设计评审', 35, 43, 37, '#57647a', 500, 'left')
+  }
+  out.globalAlpha = selected
+  box(out, -25, -176, 700, 410, 22, white)
+  out.drawImage(art[0], 13, -166, 624, 390)
+  out.restore()
+  pointer(
+    out,
+    mix(686, 511, ease(t, 20.4, 21.48)),
+    mix(641, 499, ease(t, 20.4, 21.48)),
+    1.1,
+    ramp(t, 21.5, 22),
+  )
+}
+function wechatMark(c, x, y, w) {
+  c.save()
+  c.translate(x, y)
+  c.scale(w / 100, w / 100)
+  box(c, -50, -50, 100, 100, 22, gradient(c, 0, -50, 0, 50, '#29df61', '#02b642'))
+  for (const [cx, cy, s, dir] of [
+    [-9, -7, 1, -1],
+    [14, 12, 0.81, 1],
+  ]) {
+    c.save()
+    c.translate(cx, cy)
+    c.scale(s, s)
+    c.fillStyle = white
+    c.beginPath()
+    c.ellipse(0, 0, 29, 24, 0, 0, Math.PI * 2)
+    c.fill()
+    c.beginPath()
+    c.moveTo(dir * 18, 15)
+    c.lineTo(dir * 20, 28)
+    c.lineTo(dir * 7, 21)
+    c.fill()
+    for (const sign of [-1, 1]) dot(c, sign * 10, -5, 3.1, '#08bf56')
+    c.restore()
+  }
+  c.restore()
+}
+function chat(t) {
+  const sent = ease(t, 37.05, 37.31)
+  const reply = '好，就用这张。'
+  out.save()
+  shadow(out, 0.42, 62)
+  box(out, -548, -378, 1096, 756, 25, '#f4f4f4')
   out.shadowColor = 'transparent'
   out.clip()
-  out.drawImage(image, -w / 2, -h / 2, w, h)
+  box(out, -548, -378, 1096, 74, 0, '#fff')
+  for (const [i, color] of ['#ff625b', '#ffbd44', '#29c540'].entries())
+    dot(out, -508 + i * 30, -342, 9, color)
+  wechatMark(out, -130, -342, 45)
+  label(out, '微信  ·  Mac mini', 29, -341, 29, ink, 570)
+  box(out, -548, -304, 310, 682, 0, '#e6e7e8')
+  box(out, -528, -282, 270, 53, 13, '#dadcde')
+  label(out, '搜索', -496, -255, 24, '#78818b', 400, 'left')
+  box(out, -548, -204, 310, 107, 0, '#cfd1d3')
+  for (const [i, name] of ['潮汐设计组', '文件传输助手', '摄影小组'].entries()) {
+    const y = -151 + i * 107
+    box(out, -525, y - 31, 62, 62, 12, ['#4474bc', '#12b976', '#b88356'][i])
+    label(out, ['潮', '⇅', '光'][i], -494, y, 28)
+    label(out, name, -443, y, 25, ink, 530, 'left')
+  }
+  label(out, '潮汐设计组', -197, -253, 31, ink, 600, 'left')
+  box(out, -238, -206, 786, 2, 0, '#dedede')
+  box(out, -200, -169, 58, 58, 12, '#4474bc')
+  label(out, '林', -171, -140, 26)
+  box(out, -118, -169, 312, 66, 14, white)
+  label(out, '封面用这张，怎么样？', 38, -135, 27, ink, 450)
+  out.drawImage(art[0], -118, -83, 296, 185)
+  box(out, -238, 207, 786, 171, 0, white)
+  if (sent > 0) {
+    out.save()
+    out.globalAlpha = sent
+    out.translate(0, (1 - sent) * 35)
+    box(out, 450, 117, 58, 58, 12, '#45505e')
+    label(out, '我', 479, 146, 25)
+    box(out, 193, 112, 235, 67, 14, '#95ec69')
+    label(out, reply, 310, 146, 27, ink, 450)
+    out.restore()
+  }
+  const typed = t < 37.05 ? reply.slice(0, Math.floor(ramp(t, 35.61, 36.8) * reply.length)) : ''
+  label(out, typed, -195, 263, 29, ink, 450, 'left')
+  if (t > 35.4 && t < 37.05) box(out, -193 + out.measureText(typed).width, 245, 3, 35, 1, '#10af55')
+  box(out, 376, 300, 129, 55, 13, typed ? '#07c160' : '#e6e7e9')
+  label(out, '发送', 440, 328, 25, typed ? white : '#888f93', 550)
   out.restore()
 }
 function application(t) {
-  const a = ease(t, 34, 34.72),
-    w = 1580 + (t - 31) * 30
+  const a = ease(t, 33.45, 34.28)
+  const k = ease(t, 31, 32.8)
   out.save()
-  out.globalAlpha = 1 - a * 0.88
-  nativeDetail(apps, 960, 609, w)
+  out.translate(960, 611)
+  out.scale(0.96 + 0.04 * k, 0.96 + 0.04 * k)
+  out.globalAlpha = 1 - a
+  // The source Mac remains distinct from the local window.
+  box(out, -624, -242, 1248, 484, 42, gradient(out, 0, -242, 0, 242, '#31435a', '#182436'))
+  label(out, 'Mac mini', 0, -166, 44)
+  dot(out, -140, -166, 8, '#63d99c')
+  label(out, '远程应用', 0, -102, 28, '#abc4df', 500)
+  box(out, -410, -36, 820, 206, 32, '#ffffff12')
+  wechatMark(out, -240, 37, 112)
+  label(out, '微信', -240, 125, 30)
+  box(out, -56, -19, 112, 112, 24, white)
+  box(out, -56, -19, 112, 35, 14, '#ffce41')
+  for (let j = 0; j < 3; j++) box(out, -38, 33 + j * 17, 76, 3, 1, '#c7c9ce')
+  label(out, '备忘录', 0, 125, 30)
+  box(out, 184, -19, 112, 112, 24, white)
+  label(out, '周五', 240, 4, 23, '#fc4a44')
+  label(out, '12', 240, 54, 58, ink, 450)
+  label(out, '日历', 240, 125, 30)
   out.restore()
-  const x = 960 - w * 0.4
   if (a > 0) {
     out.save()
     out.globalAlpha = a
-    out.translate(mix(x, 960, a), mix(580, 610, a))
-    out.scale(0.06 + 0.94 * a, 0.06 + 0.94 * a)
-    panel(out, -594, -402, 1188, 804, '潮汐.png    ·    Mac mini')
-    out.drawImage(art[0], -570, -328, 1140, 712)
+    out.translate(-5, 218)
+    out.scale(0.82, 0.82)
+    documentDesk(out, 13.9)
+    out.restore()
+    out.save()
+    out.globalAlpha = a
+    out.translate(mix(720, 1184, a), mix(648, 612, a))
+    out.scale(0.11 + 0.89 * a, 0.11 + 0.89 * a)
+    chat(t)
     out.restore()
   }
-  pointer(
-    out,
-    track(t, [
-      [31, 1310],
-      [33.7, x],
-      [34, x],
-      [35, 984],
-      [38.6, 1358],
-    ]),
-    track(t, [
-      [31, 826],
-      [33.7, 578],
-      [34, 578],
-      [36, 633],
-      [38.6, 765],
-    ]),
-    1.17,
-    ramp(t, 34, 34.52),
-  )
+  const x = track(t, [
+    [31, 1370],
+    [33.12, 720],
+    [33.45, 720],
+    [35.4, 1020],
+    [36.35, 1090],
+    [37.05, 1624],
+    [38.9, 1680],
+  ])
+  const y = track(t, [
+    [31, 824],
+    [33.12, 648],
+    [33.45, 648],
+    [35.4, 875],
+    [36.35, 875],
+    [37.05, 940],
+    [38.9, 966],
+  ])
+  const click = t < 35 ? 33.45 : t < 36 ? 35.4 : 37.05
+  pointer(out, x, y, 1.05, ramp(t, click, click + 0.44))
 }
 function sound(t) {
-  const k = ease(t, 39, 41),
-    w = 1500 + k * 160 + (t - 41) * 10
-  nativeDetail(mic, 960, 608, w)
+  const volume = 0.5 + 0.21 * Math.sin(t * 9) + 0.21 * Math.sin(t * 16)
+  out.save()
+  out.translate(960, 571)
+  const zoom = 0.93 + 0.07 * ease(t, 39, 42)
+  out.scale(zoom, zoom)
   for (let i = 0; i < 2; i++) {
-    const f = (t * 1.27 + i * 0.43) % 1
-    const x = 960 + w * ((i ? 0.149 : -0.35) + f * 0.203)
-    dot(out, x, 608 - w * 0.044, 6, i ? '#42df96' : '#67baff')
+    const x = i ? 581 : -581
+    const color = i ? '#55dea3' : '#68b5fd'
+    for (let n = 0; n < 26; n++) {
+      const phase = n / 26 - t * 1.2
+      const h = 5 + volume * 54 * (0.55 + 0.45 * Math.cos(phase * 6.28)) * Math.sin((n * Math.PI) / 26)
+      box(out, (i ? 204 : -452) + 10 * n, -h, 5, h * 2, 2.5, color)
+    }
+    box(out, x - 138, -89, 276, 178, 15, '#a5b4c4')
+    box(out, x - 134, -85, 268, 170, 13, '#121621')
+    out.drawImage(art[i * 2], x - 126, -77, 252, 154)
+    if (!i) box(out, x - 160, 89, 320, 13, 6, '#c9d2dc')
+    else {
+      box(out, x - 20, 88, 40, 30, 3, '#abb6c6')
+      box(out, x - 68, 116, 136, 7, 3, '#c9d2dc')
+    }
+    label(out, i ? 'Mac mini' : 'MacBook Pro', x, 194, 41)
+    label(out, i ? '接收声音' : '麦克风来源', x, 254, 30, color, 500)
   }
+  for (let j = 0; j < 90; j++) {
+    out.save()
+    out.rotate((j * Math.PI) / 45)
+    const v = Math.sin(j * 0.42 + t * 8) * 0.5 + 0.5
+    box(out, -2.5, -173 - 28 * v * volume, 5, 25 + 28 * v * volume, 2.5, j < 45 ? '#55dea3' : '#68b5fd')
+    out.restore()
+  }
+  box(out, -28, -73, 56, 94, 28, white)
+  out.strokeStyle = white
+  out.lineWidth = 8
+  out.beginPath()
+  out.arc(0, -6, 49, 0, Math.PI)
+  out.stroke()
+  box(out, -4, 42, 8, 27, 3, white)
+  box(out, -28, 68, 56, 8, 4, white)
+  dot(out, -125, 255, 8, '#55dea3')
+  label(out, '正在传输声音', 20, 255, 36)
+  out.restore()
 }
 const captions = [
   [0, '三台电脑，一套键鼠。'],
@@ -577,8 +756,8 @@ const captions = [
   [20, '打开剪贴板，找回刚才的图片。'],
   [23, '放进暂存抽屉。'],
   [27, '在另一台电脑上取出。'],
-  [31, '打开另一台 Mac 上的「预览」。'],
-  [34.8, '应用在那边运行，窗口就在眼前。'],
+  [31, '打开 Mac mini 上的微信。'],
+  [34.45, '在 MacBook 上直接回消息。'],
   [39, '共享 MacBook 的麦克风。'],
   [42.25, '在 Mac mini 上开会。'],
   [46, '无需注册。局域网加密直连。'],
@@ -591,7 +770,7 @@ export function draw(t) {
     const a = ease(t, 50, 50.66),
       s = 210 + 32 * a
     out.globalAlpha = a
-    out.drawImage(icon, 960 - s / 2, 310 - s / 2, s, s)
+    brand(out, 960, 310, s)
     label(out, 'DeskFuse', 960, 550 + 35 * (1 - a), 137, white, 720)
     out.globalAlpha = ease(t, 50.35, 51.04)
     label(out, '多台电脑，像一台一样使用。', 960, 714, 62)
@@ -602,8 +781,7 @@ export function draw(t) {
   }
   if (stage) screens(t)
   else if (t < 23) {
-    nativeDetail(history, 960, 604, 1450 + 180 * ease(t, 20, 23))
-    pointer(out, mix(930, 433, ease(t, 20.25, 21.5)), 604 + 21 * Math.cos(t * 3), 1.18, ramp(t, 21.5, 22))
+    clipboard(t)
   } else if (t < 39) application(t)
   else sound(t)
   const i = captions.findLastIndex(([start]) => t >= start)
