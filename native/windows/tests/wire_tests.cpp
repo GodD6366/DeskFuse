@@ -3359,6 +3359,29 @@ static void testWindowsRemoteHostProtocolCodecAndInput() {
     CHECK(cont.vertical == -30 && cont.horizontal == -18);
     const auto disc = computeRemoteScrollDeltas(-1.0, 2.0, false, remX, remY);
     CHECK(disc.vertical == 240 && disc.horizontal == 120);
+
+    // 8. Preview BGRA32 -> BGR24 packing (regression: WIC JPEG 24bppBGR vertical-stripe garbling)
+    const Bytes bgra2x2 = {
+        0x11, 0x22, 0x33, 0x00,  0x44, 0x55, 0x66, 0xFF,  // row 0: 2 pixels (alpha=0x00/0xFF)
+        0x77, 0x88, 0x99, 0x00,  0xAA, 0xBB, 0xCC, 0x7F,  // row 1: 2 pixels
+    };
+    const Bytes bgr2x2 = packBgra32ToBgr24(bgra2x2, 2, 2);
+    CHECK(bgr2x2 == Bytes({
+        0x11, 0x22, 0x33,  0x44, 0x55, 0x66,
+        0x77, 0x88, 0x99,  0xAA, 0xBB, 0xCC,
+    }));
+    // Stride-padded BGRA rows (e.g. 12-byte stride for 2-pixel rows) and invalid/truncated inputs
+    const Bytes paddedBgra = {
+        0x01, 0x02, 0x03, 0x00,  0x04, 0x05, 0x06, 0x00,  0xDE, 0xAD, 0xBE, 0xEF,
+        0x07, 0x08, 0x09, 0x00,  0x0A, 0x0B, 0x0C, 0x00,
+    };
+    CHECK(packBgra32ToBgr24(paddedBgra, 2, 2, 12) == Bytes({
+        0x01, 0x02, 0x03,  0x04, 0x05, 0x06,
+        0x07, 0x08, 0x09,  0x0A, 0x0B, 0x0C,
+    }));
+    CHECK(packBgra32ToBgr24(bgra2x2, 0, 2).empty());
+    CHECK(packBgra32ToBgr24(bgra2x2, 3, 2).empty());
+    CHECK(packBgra32ToBgr24(bgra2x2, 2, 2, 4).empty());
 }
 
 static void testClickMatchesMotionOnScaledSecondaryMonitor() {
