@@ -168,16 +168,14 @@ function solid(parent, w, h, r, d, color, x, y, z, flat = false) {
   parent.add(mesh)
   return mesh
 }
-function device(i) {
+function device() {
   const g = new T.Group()
   scene.add(g)
-  const laptop = i === 0,
-    w = laptop ? 1088 : 1168,
-    h = laptop ? 680 : 657
-  const base = laptop ? -145 : 0
-  solid(g, w + 44, h + 44, 34, 34, 0xa6afbd, 0, base, -22)
-  solid(g, w + 36, h + 36, 30, 4, 0x040509, 0, base, -4)
-  const c = canvas(1600, laptop ? 1000 : 900)
+  const w = 1120,
+    h = 700
+  solid(g, w + 44, h + 44, 34, 34, 0xa6afbd, 0, 0, -22)
+  solid(g, w + 36, h + 36, 30, 4, 0x040509, 0, 0, -4)
+  const c = canvas(1600, 1000)
   const texture = new T.CanvasTexture(c.canvas)
   texture.colorSpace = T.SRGBColorSpace
   texture.minFilter = T.LinearFilter
@@ -186,50 +184,20 @@ function device(i) {
   const uv = surface.attributes.uv
   for (let j = 0; j < uv.count; j++) uv.setXY(j, uv.getX(j) / w + 0.5, uv.getY(j) / h + 0.5)
   const screen = new T.Mesh(surface, new T.MeshBasicMaterial({ map: texture }))
-  screen.position.set(0, base, 3)
+  screen.position.set(0, 0, 3)
   g.add(screen)
-  if (laptop) {
-    solid(g, w + 64, 690, 38, 25, 0xa7b0c0, 0, -500, 320, true)
-    solid(g, 420, 228, 16, 2, 0x8892a1, 0, -482, 532, true)
-    solid(g, 414, 222, 14, 2, 0xa3abbb, 0, -479, 532, true)
-    solid(g, 1000, 330, 15, 3, 0x232832, 0, -481, 202, true)
-    const keys = new T.InstancedMesh(
-      new T.BoxGeometry(61, 7, 48),
-      new T.MeshPhongMaterial({ color: 0x080c12 }),
-      90,
-    )
-    for (let j = 0; j < 90; j++)
-      keys.setMatrixAt(
-        j,
-        new T.Matrix4().makeTranslation(((j % 15) - 7) * 66, -473, 65 + Math.floor(j / 15) * 55),
-      )
-    g.add(keys)
-  } else {
-    solid(g, 184, 280, 16, 36, 0x8a94a6, 0, -365, -62)
-    solid(g, 413, 316, 28, 18, 0xb6bdca, 0, -503, -15, true)
-  }
-  const shade = canvas(512, 128),
-    grad = shade.createRadialGradient(256, 64, 0, 256, 64, 255)
-  grad.addColorStop(0, '#020923aa')
-  grad.addColorStop(1, '#02092300')
-  shade.scale(1, 0.25)
-  shade.translate(0, 192)
-  box(shade, 0, -192, 512, 512, 0, grad)
-  const contact = new T.Mesh(
-    new T.PlaneGeometry(laptop ? 1700 : 1200, laptop ? 1300 : 780),
-    new T.MeshBasicMaterial({
-      map: new T.CanvasTexture(shade.canvas),
-      transparent: true,
-      depthWrite: false,
-    }),
-  )
-  contact.rotation.x = -Math.PI / 2
-  contact.position.set(0, -518, laptop ? 310 : 0)
-  g.add(contact)
-  return { g, c, texture, screen, base, w, h }
+  return { g, c, texture, screen, w, h }
 }
 const devices = [0, 1, 2].map(device)
 const out = canvas()
+const [apps, mic, history] = await Promise.all(
+  ['apps', 'mic', 'history'].map(async (name) => {
+    const image = new Image()
+    image.src = name + '.png'
+    await image.decode()
+    return image
+  }),
+)
 function panel(c, x, y, w, h, name, win = false) {
   c.save()
   shadow(c, 0.36)
@@ -258,327 +226,399 @@ function file(c, x, y, s) {
   label(c, 'TIDAL', 0, 76, 29, ink, 800)
   c.restore()
 }
-function desktop(c, i, t) {
-  const h = c.canvas.height,
-    mid = h / 2,
-    win = i === 1
-  c.drawImage(art[i], 0, 0, 1600, h)
-  box(c, 0, win ? h - 54 : 0, 1600, win ? 54 : 42, 0, '#08192b69')
-  if (win) {
-    for (let k = 0; k < 4; k++)
-      box(c, 664 + 16 * (k % 2), h - 42 + 16 * Math.floor(k / 2), 14, 14, 1, '#69ceff')
-    box(c, 718, h - 45, 200, 36, 18, '#ffffff45')
-    label(c, '搜索', 766, h - 26, 20)
-  } else {
-    label(c, '访达      文件      编辑      显示      前往      窗口', 40, 23, 21, white, 500, 'left')
-  }
-  label(c, ['MacBook Pro', 'Windows 11', 'Mac mini'][i], 1550, win ? h - 26 : 23, 22, white, 600, 'right')
-  if (t < 17) {
-    const u = [5.95, 9.72, 13.18][i],
-      a = ease(t, u, u + 0.38)
-    if (a > 0) {
-      c.save()
-      c.globalAlpha = a
-      c.translate(0, 50 * (1 - a))
-      panel(c, 310, mid - 193, 980, 386, ['项目', '设计稿', '交付'][i], win)
-      const s = ['TIDAL', 'Ocean Series', 'Vol. 01'][i]
-      const typed = s.slice(0, Math.max(0, Math.floor((t - u - 0.55) * 6)))
-      label(c, typed, 390, mid + 20, 88, ink, 700, 'left')
-      if (t < u + 3.2 && (typed.length < s.length || t % 1 < 0.54))
-        box(c, 396 + c.measureText(typed).width, mid - 30, 6, 100, 2, blue)
-      c.restore()
+// The two left screens share a right edge, mirroring the DeskFuse app icon.
+const layout = [
+  [-610, 320, 1],
+  [-494, -404, 0.8],
+  [610, 210, 1],
+]
+function editor(c, t) {
+  box(c, 0, 0, 1600, 1000, 0, gradient(c, 0, 0, 1000, 980, '#fc9253', '#e64d2a', '#963124'))
+  shadow(c, 0.36, 44)
+  box(c, 78, 78, 1444, 844, 31, '#171b23')
+  c.shadowColor = 'transparent'
+  ;['#ff685a', '#ffbb44', '#32cc6c'].forEach((v, j) => dot(c, 120 + j * 37, 124, 12, v))
+  label(c, 'TIDAL     /     Wave.swift', 800, 126, 31, '#bfc6d2')
+  box(c, 78, 168, 1444, 2, 0, '#303947')
+  const lines = [
+    'import SwiftUI',
+    '',
+    'struct Wave: View {',
+    '    var body: some View {',
+    '        Image("Tidal")',
+    '            .resizable()',
+    '            .scaledToFit()',
+    '    }',
+    '}',
+  ]
+  const n = Math.floor(14 * ease(t, 5.05, 6.65))
+  lines[6] = lines[6].slice(0, 12 + n)
+  for (const [j, s] of lines.entries()) {
+    const y = 243 + j * 74
+    if (j === 6) box(c, 175, y - 34, 1347, 68, 0, '#212c3a')
+    label(c, j + 1, 143, y, 29, '#778499', 500)
+    c.font = '500 42px Menlo, monospace'
+    c.textAlign = 'left'
+    let x = 208
+    for (const token of s.split(/(import|struct|var|some|SwiftUI|View|Wave|Image|"Tidal"|\.\w+)/g)) {
+      c.fillStyle = /^(import|struct|var|some)$/.test(token)
+        ? '#ff87ac'
+        : token.startsWith('.')
+          ? '#81beff'
+          : token.startsWith('"')
+            ? '#ffac75'
+            : /^[A-Z]/.test(token)
+              ? '#7dded4'
+              : '#d9dfed'
+      c.fillText(token, x, y)
+      x += c.measureText(token).width
     }
-    if (t < 6 && !i) pointer(c, 740 + ease(t, 3.5, 6) * 200, mid + 25, 1.7)
-    else if (t >= 6) {
-      const pos =
-        track(t, [
-          [6, 0.59],
-          [7.8, 0.65],
-          [9.72, 1.42],
-          [11.5, 1.58],
-          [13.18, 2.38],
-          [16.8, 2.76],
-        ]) - i
-      pointer(c, pos * 1600, mid + 86 + 45 * Math.sin(t * 2), 1.45, ramp(t, u, u + 0.55))
-    }
-  } else if (t < 28) {
-    panel(c, 225, mid - 331, 1150, 662, win ? 'TIDAL  /  海报设计' : '潮汐.png', win)
-    if (!win) {
-      c.drawImage(art[0], 378, mid - 236, 844, 528)
-      if (t > 18.3) key(c, '⌘  C', 800, mid + 200)
-    } else {
-      box(c, 286, mid - 200, 1028, 464, 12, '#eff3f8')
-      label(c, 'TIDAL', 470, mid - 45, 84, ink, 800)
-      label(c, 'OCEAN    /    01', 469, mid + 46, 30, '#356cac')
-      const a = ease(t, 21.8, 22.26)
-      if (a > 0) c.drawImage(art[0], 968 - 280 * a, mid + 32 - 212 * a, 560 * a, 424 * a)
-      if (t > 21.6 && t < 23.25) key(c, 'Ctrl  V', 800, mid + 231)
-    }
-    const p =
-      track(t, [
-        [17, 0.35],
-        [18.3, 0.51],
-        [19.3, 0.55],
-        [21.6, 1.56],
-        [24, 1.72],
-      ]) - i
-    pointer(c, p * 1600, mid + 54 * Math.sin(t * 2), 1.4, ramp(t, win ? 21.8 : 18.3, win ? 22.3 : 18.8))
-  } else if (t < 39) {
-    const left = i === 0
-    const a = ease(t, 28.7, 29.4),
-      b = ease(t, 30, 31.4),
-      d = ease(t, 35.15, 36.75)
-    const sx = left ? 1170 : 430
-    if (a > 0) {
-      c.save()
-      c.globalAlpha = a
-      c.translate(sx, mid)
-      c.scale(0.8 + 0.2 * a, 0.8 + 0.2 * a)
-      shadow(c, 0.25, 40)
-      box(c, -265, -228, 530, 456, 48, '#ffffffbd')
-      c.shadowColor = 'transparent'
-      box(c, -261, -224, 522, 448, 44, '#e3f1fff0')
-      label(c, '暂存抽屉', 0, -164, 39, ink)
-      box(c, -224, -107, 448, 288, 26, '#b2cced8c')
-      if (t < 31.15 || t > 35.65) label(c, '放入文件', 0, 34, 32, '#516988')
-      c.restore()
-    }
-    const fx = left ? mix(400, sx, b) : mix(sx, 1180, d)
-    const fy = mid + mix(-40, 40, b) + d * 74 - Math.sin((b + d) * Math.PI) * 80
-    if ((left && t < 36.75) || (!left && t >= 31.4)) file(c, fx, fy, 1.15 - 0.25 * (b - d))
-    if ((left && t < 30) || (!left && t > 36.75)) label(c, 'TIDAL.pdf', fx, fy + 174, 36)
-    const x = left ? fx + 25 + ease(t, 32, 33.4) * 500 : mix(-90, fx + 30, ease(t, 33.4, 35))
-    pointer(c, x, fy + 27 + Math.sin(t * 3) * 12, 1.55, ramp(t, left ? 31.4 : 36.75, left ? 32 : 37.35))
-  } else if (t < 49) {
-    panel(c, 90, 115, 790, 660, '项目笔记')
-    label(c, 'TIDAL', 155, 310, 84, ink, 800, 'left')
-    label(c, '海报系列   /   01', 155, 400, 36, '#56657a', 500, 'left')
-    c.drawImage(art[0], 155, 475, 356, 222)
-    const a = ease(t, 41.6, 42.68),
-      x = mix(520, 598, a),
-      y = mix(285, 102, a)
-    if (a < 1) {
-      c.save()
-      c.globalAlpha = 1 - a
-      panel(c, 510, 241, 970, 391, 'DeskFuse    /    远程应用')
-      label(c, 'Mac mini', 582, 380, 42, ink, 650, 'left')
-      box(c, 570, 444, 842, 126, 20, '#e9f1ff')
-      label(c, '访达', 620, 509, 38, ink, 600, 'left')
-      box(c, 1194, 472, 175, 70, 35, blue)
-      label(c, '打开', 1282, 509, 33)
-      c.restore()
-    }
-    if (a > 0) {
-      c.save()
-      c.globalAlpha = a
-      c.translate(x, y)
-      c.scale(0.78 + 0.22 * a, 0.78 + 0.22 * a)
-      panel(c, 0, 0, 952, 692, '访达   ·   Mac mini')
-      box(c, 30, 110, 892, 64, 10, '#ecf1f7')
-      label(c, '下载', 58, 142, 31, ink, 600, 'left')
-      for (let j = 0; j < 3; j++) {
-        c.drawImage(art[j], 59 + j * 285, 243, 260, 175)
-        label(c, '潮汐 0' + (j + 1) + '.png', 189 + j * 285, 472, 25, ink)
-      }
-      const sel = ease(t, 45.25, 45.52)
-      if (sel) {
-        box(c, 340, 445, 270, 55, 12, blue)
-        label(c, '潮汐 02.png', 475, 473, 25)
-      }
-      c.restore()
-    }
-    pointer(
-      c,
-      track(t, [
-        [39, 681],
-        [41.5, 1280],
-        [42.8, 1300],
-        [45.25, 1100],
-        [48.9, 1150],
-      ]),
-      track(t, [
-        [39, 708],
-        [41.5, 504],
-        [42.8, 560],
-        [45.25, 440],
-        [49, 480],
-      ]),
-      1.55,
-      ramp(t, t < 43 ? 41.6 : 45.25, t < 43 ? 42.1 : 45.8),
-    )
+    if (j === 6 && t < 7) box(c, x, y - 25, 4, 50, 1, white)
   }
 }
-function history(t) {
-  const c = out,
-    a = ease(t, 24, 24.55)
-  c.save()
-  c.translate(960, 650 + (1 - a) * 300)
-  c.scale(0.94 + (t - 24) * 0.02, 0.94 + (t - 24) * 0.02)
-  c.globalAlpha = a
-  panel(c, -765, -359, 1530, 718, 'DeskFuse    /    剪贴板')
-  label(c, '分组与列表', -697, -207, 37, ink, 700, 'left')
-  ;['全部', '图片', '文件', '收藏'].forEach((s, j) => {
-    if (!j) box(c, -712, -152, 300, 73, 14, '#dfeafe')
-    label(c, s, -678, -112 + j * 90, 32, j ? '#49566a' : blue, 550, 'left')
-  })
-  label(c, '历史记录', -340, -207, 37, ink, 700, 'left')
-  for (let j = 0; j < 3; j++) {
-    box(c, -350, -150 + j * 134, 398, 115, 17, j ? '#f2f5fa' : '#deebff')
-    c.drawImage(art[j], -332, -131 + j * 134, 115, 77)
-    label(c, ['图片', '潮汐 02.png', '潮汐 03.png'][j], -195, -91 + j * 134, 28, ink, 500, 'left')
+function hand(c, t) {
+  box(c, 0, 0, 1600, 1000, 0, gradient(c, 0, 0, 200, 1000, '#164f54', '#083d40', '#062d32'))
+  label(c, '接 龙', 110, 76, 38)
+  label(c, '得分    ' + (t < 9.16 ? '120' : '130'), 1430, 76, 34)
+  function card(x, y, s, v, back = false) {
+    c.save()
+    c.translate(x, y)
+    shadow(c, 0.28, 16)
+    box(c, -91, -126, 182, 252, 16, '#fffef9')
+    c.shadowColor = 'transparent'
+    if (back) {
+      box(c, -83, -118, 166, 236, 11, '#346bce')
+      for (let a = -66; a < 80; a += 22) for (let b = -99; b <= 100; b += 22) dot(c, a, b, 4, '#85bbff')
+    } else {
+      const color = '♥♦'.includes(s) ? '#d63f43' : '#182340'
+      label(c, v, -59, -88, 44, color)
+      label(c, s, 0, 5, 105, color)
+      label(c, v, 59, 89, 44, color)
+    }
+    c.restore()
   }
-  c.drawImage(art[0], 104, -151, 602, 376)
-  label(c, '图片预览', 110, -206, 31, ink, 600, 'left')
-  pointer(c, -240 + ease(t, 24.5, 25.5) * 157, -25 - ease(t, 24.5, 25.5) * 50, 1.1, ramp(t, 25.5, 26))
+  card(169, 300, '', '', true)
+  card(379, 300, '♣', 'A')
+  for (let j = 0; j < 4; j++) {
+    box(c, 707 + j * 210, 174, 182, 252, 17, '#ffffff13')
+    label(c, '♣♥♠♦'[j], 798 + j * 210, 300, 86, '#ffffff38')
+  }
+  for (let j = 0; j < 7; j++) {
+    const x = 169 + j * 210
+    if (j === 3) {
+      card(x, 702, '♠', 'J', t < 8.74)
+      continue
+    }
+    card(x, 620, '', '', true)
+    card(x, 702, '♥♠♣♦♠♥♣'[j], ['Q', '9', '8', 'J', 'K', '3', '5'][j])
+  }
+  const k = ease(t, 8.5, 9.16)
+  card(799 - 210 * k, 702 + 93 * k - Math.sin(k * Math.PI) * 152, '♦', '7')
+}
+function documentDesk(c, t) {
+  panel(c, 68, 80, 907, 846, '潮汐   /   拍摄手记')
+  label(c, '潮汐', 147, 275, 87, ink, 750, 'left')
+  label(c, 'T I D A L    01     /     海面之上', 150, 376, 30, blue, 600, 'left')
+  box(c, 149, 444, 682, 2, 0, '#dde4ee')
+  const lines = ['清晨六点，月亮还没落下。', '我们沿着海岸，跟着潮水往前走。', '远处的浪，一层层亮了起来。']
+  const length = Math.floor(lines[2].length * ease(t, 11.6, 13.62))
+  for (const [j, line] of lines.entries()) {
+    const y = 529 + j * 81
+    label(c, j === 2 ? line.slice(0, length) : line, 149, y, 39, '#25394e', 450, 'left')
+    if (j === 2 && t < 14) box(c, 151 + c.measureText(line.slice(0, length)).width, y - 24, 4, 48, 1, blue)
+  }
+  c.save()
+  shadow(c, 0.38)
+  box(c, 830, 297, 714, 450, 26, '#05090f')
+  c.clip()
+  c.shadowColor = 'transparent'
+  const phase = t < 15 ? t : 15
+  c.drawImage(art[0], 830 - 112 - 104 * Math.sin(phase * 0.36), 247, 938, 586)
+  for (let j = 0; j < 4; j++) {
+    const x = 890 + ((phase * 55 + 86 * j) % 590),
+      y = 420 + 20 * Math.cos(phase * 2 + j * 3) + 30 * j
+    c.beginPath()
+    c.moveTo(x - 14, y - 4)
+    c.quadraticCurveTo(x - 6, y - 6, x, y + 5)
+    c.quadraticCurveTo(x + 4, y - 4, x + 15, y - 4)
+    c.strokeStyle = '#0b2754'
+    c.lineWidth = 3
+    c.stroke()
+  }
+  box(c, 830, 606, 714, 143, 0, gradient(c, 0, 606, 0, 749, '#00000000', '#000000bb'))
+  box(c, 883, 689, 8, 29, 2, white)
+  box(c, 898, 689, 8, 29, 2, white)
+  box(c, 940, 700, 528, 6, 3, '#ffffff73')
+  box(c, 940, 700, 528 * (0.1 + phase / 24), 6, 3, white)
   c.restore()
 }
-function title(t, start, end, s, dark, sub) {
-  const a = ease(t, start, start + 0.53) * (1 - ease(t, end - 0.46, end))
-  out.save()
-  out.globalAlpha = a
-  label(out, s, 960, 140 + (1 - a) * 36, 78, dark ? white : ink, 700)
-  if (sub) label(out, sub, 960, 231 + (1 - a) * 25, 33, dark ? '#a5cdfd' : '#3e5a7b', 500)
-  out.restore()
+function work(c, i, t) {
+  c.drawImage(art[i], 0, 0, 1600, 1000)
+  if (i === 0) editor(c, t)
+  if (i === 1) hand(c, t)
+  if (i === 2) documentDesk(c, t)
+  if (t >= 14 && i === 2) {
+    const a = ease(t, 14, 14.55)
+    c.save()
+    c.globalAlpha = a
+    panel(c, 196, 84, 1208, 832, '潮汐.png')
+    c.drawImage(art[0], 226, 168, 1148, 718)
+    if (t > 15 && t < 16.48) key(c, '⌘  C', 800, 773)
+    c.restore()
+  }
+  if (t >= 14 && i === 1) {
+    panel(c, 92, 70, 1416, 860, '海报设计', true)
+    label(c, 'TIDAL', 375, 437, 125, ink, 800)
+    label(c, 'OCEAN    /    01', 374, 579, 42, blue)
+    const k = ease(t, 18, 18.34)
+    box(c, 684, 227, 744, 548, 16, '#e8eff6')
+    if (k > 0) c.drawImage(art[0], 1056 - 372 * k, 501 - 274 * k, 744 * k, 548 * k)
+    if (t > 17.86 && t < 19.24) key(c, 'Ctrl  V', 800, 793)
+  }
+}
+// Project a single cursor through each display's local coordinate space.
+function cross(t) {
+  const path = [
+    [0, 0, 1160, 540],
+    [5.4, 0, 965, 673],
+    [6.7, 0, 965, 673],
+    [8.5, 1, 830, 735],
+    [9.16, 1, 620, 824],
+    [9.8, 1, 620, 824],
+    [10.57, 1, 1490, 68],
+    [11.4, 2, 487, 644],
+    [13.6, 2, 726, 725],
+    [15, 2, 992, 528],
+    [15.65, 2, 992, 528],
+    [16.82, 2, 78, 938],
+    [17.9, 1, 1120, 510],
+    [20, 1, 1240, 576],
+  ]
+  const points = path.map(([at, i, x, y]) => {
+    const [cx, cy, s] = layout[i]
+    return [at, cx + (x - 800) * 0.7 * s, cy - (y - 500) * 0.7 * s]
+  })
+  const x = track(
+      t,
+      points.map(([at, x]) => [at, x]),
+    ),
+    y = track(
+      t,
+      points.map(([at, , y]) => [at, y]),
+    )
+  const lift = Math.sin(Math.PI * ease(t, 8.5, 9.16)) * 152 * 0.56
+  const [px, py] = project(new T.Vector3(x, y + lift, 5))
+  const click = [8.5, 9.16, 15, 18].find((a) => t >= a && t < a + 0.45)
+  pointer(out, px, py, 1.22, click ? ramp(t, click, click + 0.45) : 0)
+}
+function shelf(c, i, t) {
+  c.drawImage(art[i], 0, 0, 1600, 1000)
+  if (i === 1) {
+    hand(c, t)
+    return
+  }
+  const left = i === 0
+  const a = ease(t, 23.6, 24.2),
+    b = ease(t, 24.5, 25.65),
+    d = ease(t, 28.24, 29.55)
+  const sx = left ? 1100 : 456
+  c.save()
+  c.globalAlpha = a
+  c.translate(sx, 500)
+  c.scale(0.84 + 0.16 * a, 0.84 + 0.16 * a)
+  shadow(c, 0.25, 40)
+  box(c, -265, -228, 530, 456, 48, '#ffffffbf')
+  c.shadowColor = 'transparent'
+  box(c, -261, -224, 522, 448, 44, '#e3f1fff0')
+  label(c, '暂存抽屉', 0, -164, 39, ink)
+  box(c, -224, -107, 448, 288, 26, '#b2cced8c')
+  if (t < 25.42 || t > 28.84) label(c, '放入文件', 0, 34, 32, '#516988')
+  c.restore()
+  const fx = left ? mix(400, sx, b) : mix(sx, 1180, d)
+  const fy = 500 + mix(-40, 40, b) + d * 74 - Math.sin((b + d) * Math.PI) * 80
+  if ((left && t < 29.55) || (!left && t >= 25.65)) file(c, fx, fy, 1.15 - 0.25 * (b - d))
+  if ((left && t < 24.5) || (!left && t > 29.55)) label(c, 'TIDAL.pdf', fx, fy + 174, 36)
+  const x = left ? fx + 25 + ease(t, 26, 27.1) * 500 : mix(-90, fx + 30, ease(t, 27.1, 28.2))
+  pointer(c, x, fy + 27 + Math.sin(t * 3) * 12, 1.55, ramp(t, left ? 25.65 : 29.55, left ? 26.2 : 30))
 }
 function project(v) {
   v.project(camera)
   return [(v.x + 1) * 960, (1 - v.y) * 540]
 }
-function network(t) {
-  const pts = devices.map(({ g, base }) => project(g.localToWorld(new T.Vector3(0, base, 8))))
-  for (let i = 0; i < 3; i++) {
-    const [x, y] = pts[i],
-      [u, v] = pts[(i + 1) % 3],
-      h = i === 2 ? 390 : 145
-    const growth = ease(t, 49 + i * 0.37, 50.7 + i * 0.37)
-    out.beginPath()
-    for (let j = 0; j <= 100; j++) {
-      const k = (growth * j) / 100
-      out.lineTo(mix(x, u, k), mix(y, v, k) - h * 4 * k * (1 - k))
+function screens(t) {
+  const wide = t < 4 || t >= 46
+  const shots = [
+    [0, -310, 165, 2880],
+    [3.25, 0, 125, 3630],
+    [4, 0, 125, 3630],
+    [5.12, -610, 320, 1830],
+    [6.7, -610, 320, 1740],
+    [8.22, -494, -404, 1530],
+    [9.8, -494, -404, 1480],
+    [10.57, -104, -133, 2580],
+    [11.48, 610, 210, 2040],
+    [14, 610, 210, 1890],
+    [15.7, 610, 210, 1990],
+    [16.8, 0, -180, 2830],
+    [17.83, -494, -404, 1540],
+    [20, -494, -404, 1440],
+    [23, -610, 320, 1870],
+    [26, -610, 320, 1790],
+    [27, -28, 152, 2970],
+    [28.2, 610, 210, 2150],
+    [31, 610, 210, 1980],
+    [46, 0, 110, 3660],
+    [50, 0, 110, 3990],
+  ]
+  const value = (k) =>
+    track(
+      t,
+      shots.map((p) => [p[0], p[k]]),
+    )
+  const x = value(1),
+    z = value(3),
+    y = value(2) + (wide ? 0 : 55 * ease(t, 4, 5))
+  camera.position.set(x + (wide ? 260 : 90) * Math.sin(t * 0.77), y + 60, z)
+  camera.lookAt(x, y, 0)
+  devices.forEach(({ g, c, texture, screen }, i) => {
+    const [cx, cy, s] = layout[i]
+    g.position.set(cx, cy, 0)
+    g.scale.setScalar(s)
+    screen.material.color.setScalar(0.02 + 0.98 * ease(t, 0.08 + i * 0.39, 0.94 + i * 0.39))
+    if (t >= 23 && t < 31) shelf(c, i, t)
+    else work(c, i, t >= 46 ? 13.86 : t)
+    texture.needsUpdate = true
+  })
+  renderer.render(scene, camera)
+  out.drawImage(renderer.domElement, 0, 0)
+  if (t < 20) cross(t)
+  if (t >= 46) {
+    const pts = layout.map(([x, y]) => project(new T.Vector3(x, y, 0)))
+    for (let i = 0; i < 3; i++) {
+      const [x, y] = pts[i],
+        [X, Y] = pts[(i + 1) % 3]
+      out.beginPath()
+      out.moveTo(x, y)
+      out.lineTo(X, Y)
+      out.strokeStyle = '#beecffbd'
+      out.lineWidth = 3
+      out.stroke()
+      const k = (t * 0.61 + i * 0.28) % 1
+      dot(out, mix(x, X, k), mix(y, Y, k), 8, white)
+      dot(out, x, y, 14, white)
     }
-    out.strokeStyle = '#96dcffe0'
-    out.lineWidth = 3
-    out.stroke()
-    const k = growth * ((t * 0.55 + i * 0.333) % 1)
-    dot(out, mix(x, u, k), mix(y, v, k) - h * 4 * k * (1 - k), 8, white)
-  }
-  for (const [x, y] of pts) {
-    dot(out, x, y, 24, '#ffffff64')
-    dot(out, x, y, 11, white)
   }
 }
-export function draw(t) {
-  const dark = t < 16.99 || t >= 49
-  box(
-    out,
-    0,
-    0,
-    W,
-    H,
-    0,
-    dark
-      ? gradient(out, 0, 180, 0, 1080, '#03060b', '#15233c', '#060a12')
-      : gradient(out, 0, 0, 0, 1080, '#ffffff', '#e7f0fc', '#f9fbff'),
-  )
-  if (t >= 55) {
-    const a = ease(t, 55, 55.85),
-      b = ease(t, 55.47, 56.18),
-      s = 208 + 30 * a
+function nativeDetail(image, cx, cy, w) {
+  const h = (w * image.height) / image.width
+  out.save()
+  out.translate(cx, cy)
+  shadow(out, 0.32, 64)
+  box(out, -w / 2, -h / 2, w, h, 34, '#141822')
+  out.shadowColor = 'transparent'
+  out.clip()
+  out.drawImage(image, -w / 2, -h / 2, w, h)
+  out.restore()
+}
+function application(t) {
+  const a = ease(t, 34, 34.72),
+    w = 1580 + (t - 31) * 30
+  out.save()
+  out.globalAlpha = 1 - a * 0.88
+  nativeDetail(apps, 960, 609, w)
+  out.restore()
+  const x = 960 - w * 0.4
+  if (a > 0) {
+    out.save()
     out.globalAlpha = a
-    out.drawImage(icon, 960 - s / 2, 312 - s / 2, s, s)
+    out.translate(mix(x, 960, a), mix(580, 610, a))
+    out.scale(0.06 + 0.94 * a, 0.06 + 0.94 * a)
+    panel(out, -594, -402, 1188, 804, '潮汐.png    ·    Mac mini')
+    out.drawImage(art[0], -570, -328, 1140, 712)
+    out.restore()
+  }
+  pointer(
+    out,
+    track(t, [
+      [31, 1310],
+      [33.7, x],
+      [34, x],
+      [35, 984],
+      [38.6, 1358],
+    ]),
+    track(t, [
+      [31, 826],
+      [33.7, 578],
+      [34, 578],
+      [36, 633],
+      [38.6, 765],
+    ]),
+    1.17,
+    ramp(t, 34, 34.52),
+  )
+}
+function sound(t) {
+  const k = ease(t, 39, 41),
+    w = 1500 + k * 160 + (t - 41) * 10
+  nativeDetail(mic, 960, 608, w)
+  for (let i = 0; i < 2; i++) {
+    const f = (t * 1.27 + i * 0.43) % 1
+    const x = 960 + w * ((i ? 0.149 : -0.35) + f * 0.203)
+    dot(out, x, 608 - w * 0.044, 6, i ? '#42df96' : '#67baff')
+  }
+}
+const captions = [
+  [0, '三台电脑，一套键鼠。'],
+  [4.3, '在这台写代码。'],
+  [7.3, '向下一滑，接着出牌。'],
+  [10.5, '移到右边，边看边写。'],
+  [14, '在 Mac 上复制。'],
+  [16.6, '到 Windows 粘贴。'],
+  [20, '打开剪贴板，找回刚才的图片。'],
+  [23, '放进暂存抽屉。'],
+  [27, '在另一台电脑上取出。'],
+  [31, '打开另一台 Mac 上的「预览」。'],
+  [34.8, '应用在那边运行，窗口就在眼前。'],
+  [39, '共享 MacBook 的麦克风。'],
+  [42.25, '在 Mac mini 上开会。'],
+  [46, '无需注册。局域网加密直连。'],
+  [50, ''],
+]
+export function draw(t) {
+  const stage = t < 20 || (t >= 23 && t < 31) || (t >= 46 && t < 50)
+  box(out, 0, 0, W, H, 0, gradient(out, 0, 0, 0, H, '#04070c', '#142439', '#070b11'))
+  if (t >= 50) {
+    const a = ease(t, 50, 50.66),
+      s = 210 + 32 * a
+    out.globalAlpha = a
+    out.drawImage(icon, 960 - s / 2, 310 - s / 2, s, s)
     label(out, 'DeskFuse', 960, 550 + 35 * (1 - a), 137, white, 720)
-    out.globalAlpha = b
-    label(out, '多台电脑，像一台一样使用。', 960, 714 + 30 * (1 - b), 62, white)
-    out.globalAlpha = ease(t, 56.45, 57.2)
+    out.globalAlpha = ease(t, 50.35, 51.04)
+    label(out, '多台电脑，像一台一样使用。', 960, 714, 62)
+    out.globalAlpha = ease(t, 50.95, 51.58)
     label(out, 'macOS    ·    Windows        免费下载', 960, 872, 36, '#9fc6fc', 500)
     out.globalAlpha = 1
     return out.canvas
   }
-  if (t >= 24 && t < 28) {
-    history(t)
-    title(t, 24, 28, '刚才复制的，都找得到。', false)
-  } else {
-    let x = 0,
-      z = 4700,
-      offset = 0,
-      y = 300,
-      target = 190
-    if (t < 6) {
-      const a = ease(t, 0, 5.5)
-      x = mix(-1010, 0, a)
-      z = mix(1500, 4800, a)
-      offset = mix(-810, 90, a)
-      y = mix(30, 370, a)
-      target = mix(135, 188, a)
-      title(t, 1.5, 5.95, '你的桌上，有几台电脑？', true)
-    } else if (t < 17) {
-      x = track(t, [
-        [6, -1280],
-        [7.8, -1220],
-        [9.72, -30],
-        [11.5, 45],
-        [13.18, 1260],
-        [15.2, 1280],
-        [17, 1130],
-      ])
-      z = 2020 + Math.cos(t * 1.9) * 123
-      offset = Math.sin(t * 0.8) * 220
-      target = 187 - 116 * ease(-x, 0, 1280)
-      title(
-        t,
-        6,
-        16.95,
-        '一套键鼠，掌控全局。',
-        true,
-        t < 8.9 ? 'MacBook Pro' : t < 12.3 ? 'Windows 11' : 'Mac mini',
-      )
-    } else if (t < 24) {
-      x = mix(-1280, 0, ease(t, 19.2, 21.75))
-      z = 1790 + 830 * Math.sin(Math.PI * ease(t, 19, 22))
-      offset = mix(-175, 160, ease(t, 17, 24))
-      target = 55 + 142 * ease(t, 19, 22)
-      title(t, 17, 20.45, '在这里复制。', false)
-      title(t, 20.45, 24, '在那里粘贴。', false)
-    } else if (t < 39) {
-      x = mix(-640, 640, ease(t, 31.9, 34.95))
-      z = 1980 + 1180 * Math.sin(Math.PI * ease(t, 31, 36))
-      offset = mix(-270, 240, ease(t, 28, 39))
-      target = 55 + 145 * ease(t, 32, 35)
-      title(t, 28, 39, '文件，也能随手带走。', false, '共享暂存抽屉')
-    } else if (t < 49) {
-      x = -1280 + mix(182, -28, ease(t, 40, 45))
-      z = mix(1520, 1980, ease(t, 40, 45)) - ease(t, 45, 49) * 156
-      offset = mix(205, -198, ease(t, 39, 49))
-      target = 46
-      title(t, 39, 49, '另一台 Mac 的应用，就在眼前。', false)
-    } else {
-      z = mix(4340, 5110, ease(t, 49, 55))
-      target = 170
-      y = 660
-      offset = mix(-510, 500, ease(t, 49, 55))
-      title(t, 49, 54.9, '无需注册。局域网加密直连。', true)
-    }
-    camera.position.set(x + offset, y, z)
-    camera.lookAt(x, target, 0)
-    devices.forEach(({ g, c, texture, screen }, i) => {
-      const shelf = t >= 28 && t < 39
-      g.visible = shelf ? i !== 1 : t >= 39 && t < 49 ? i === 0 : t >= 17 && t < 24 ? i < 2 : true
-      g.position.x = (i - 1) * (shelf ? 640 : 1280)
-      g.rotation.y = (1 - i) * (shelf ? 0.065 : 0.12)
-      if (!g.visible) return
-      screen.material.color.setScalar(t < 6 ? 0.015 + 0.985 * ease(t, 0.12 + i * 0.7, 1 + i * 0.7) : 1)
-      if (t < 49) desktop(c, i, t)
-      else c.drawImage(art[i], 0, 0, 1600, c.canvas.height)
-      texture.needsUpdate = true
-    })
-    renderer.render(scene, camera)
-    out.drawImage(renderer.domElement, 0, 0)
-    if (t >= 49) network(t)
-  }
-  for (const cut of [6, 17, 24, 28, 39, 49, 55]) {
-    const a = 1 - ease(Math.abs(t - cut), 0, 0.24)
-    if (a > 0)
-      box(out, 0, 0, W, H, 0, 'rgba(' + (cut < 17 || cut >= 49 ? '3,6,11' : '248,251,255') + ',' + a + ')')
+  if (stage) screens(t)
+  else if (t < 23) {
+    nativeDetail(history, 960, 604, 1450 + 180 * ease(t, 20, 23))
+    pointer(out, mix(930, 433, ease(t, 20.25, 21.5)), 604 + 21 * Math.cos(t * 3), 1.18, ramp(t, 21.5, 22))
+  } else if (t < 39) application(t)
+  else sound(t)
+  const i = captions.findLastIndex(([start]) => t >= start)
+  const [start, caption] = captions[i],
+    end = captions[i + 1][0]
+  const a = ease(t, start, start + 0.34) * (1 - ease(t, end - 0.28, end))
+  if (stage) box(out, 0, 0, 1920, 282, 0, gradient(out, 0, 0, 0, 282, '#020508fa', '#040810b8', '#04081000'))
+  out.save()
+  out.globalAlpha = a
+  shadow(out, 0.7, 21)
+  label(out, caption, 960, (stage ? 83 : 133) + 15 * (1 - a), stage ? 65 : 72)
+  out.restore()
+  for (const cut of [20, 23, 31, 39, 46, 50]) {
+    const fade = 1 - ease(Math.abs(t - cut), 0, 0.21)
+    if (fade > 0) box(out, 0, 0, W, H, 0, 'rgba(4,7,12,' + fade + ')')
   }
   return out.canvas
 }
