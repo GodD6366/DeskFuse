@@ -595,7 +595,7 @@ final class AppRuntime: ObservableObject {
     func capture(_ observation: ObservedClipboard) async throws -> UUID {
         do {
             return try await captureHistory(expectedGeneration: observation.generation, bundleID: observation.bundleID,
-                                            automatic: automaticClipboardSyncActive)
+                                            automatic: true)
         } catch let captureError as ClipboardCaptureError where captureError == .empty || captureError == .unsupported {
             scheduleObservedClipboardRetry(observation)
             throw captureError
@@ -772,6 +772,7 @@ final class AppRuntime: ObservableObject {
             if let expectedGeneration {
                 guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
             }
+            if !isUserInitiated { await session.noteRemoteApply(payload) }
             let next = try NativeClipboardPublication(materialized: payload, pasteboard: board)
             let old = publication
             publication = next

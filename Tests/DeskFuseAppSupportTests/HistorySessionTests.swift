@@ -8,7 +8,7 @@ import Testing
 
 @Suite("Native history session and capture")
 struct HistorySessionTests {
-    @Test @MainActor func automaticSyncRejectsShiftedDIBEchoBeforeHistoryAndSharing() async throws {
+    @Test @MainActor func remoteAppliedImageIsNeverRecapturedAsLocalOrRebroadcast() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
@@ -32,6 +32,7 @@ struct HistorySessionTests {
         let original = Array(UInt8(0)..<128)
         try write(original)
         let first = try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
+        await session.noteRemoteApply(try await session.publication(first))
         var echoed = original
         for _ in 0..<5 {
             echoed = Array(echoed.dropFirst(3)) + [111, 123, 100]
@@ -41,6 +42,7 @@ struct HistorySessionTests {
             }
         }
         #expect(try await session.rows(query: "", favorites: false).map(\.id) == [first])
+        try await Task.sleep(for: .seconds(3.2))
         var edited = Array(echoed.dropFirst(3)) + [111, 123, 100]
         edited[50] = 250
         try write(edited)
@@ -48,6 +50,27 @@ struct HistorySessionTests {
         #expect(second != first)
         try write(Array(edited.dropFirst(3)) + [12, 13, 14])
         #expect(try await session.capture(pasteboardName: board.name.rawValue) != second)
+        try await session.close()
+    }
+
+    @Test @MainActor func remoteAppliedTextIsNotCapturedAgain() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
+        let board = NSPasteboard(name: .init("DeskFuse-text-echo-(UUID())"))
+        defer { board.releaseGlobally() }
+        let source = try DeskFuseCore.DeviceID(spkiSHA256: Array(repeating: 7, count: 32))
+        let snapshot = try LocalClipboardSnapshot(source: source,
+                                                  bytes: ["public.utf8-plain-text": Data("remote text".utf8)])
+        await session.noteRemoteApply(try MaterializedClipboard(offer: snapshot.offer, bytes: snapshot.bytes))
+        board.clearContents()
+        board.setString("remote text", forType: .string)
+        await #expect(throws: ClipboardCaptureError.ownPublication) {
+            try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
+        }
+        board.clearContents()
+        board.setString("local text", forType: .string)
+        _ = try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
         try await session.close()
     }
 

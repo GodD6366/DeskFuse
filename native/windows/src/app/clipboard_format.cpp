@@ -336,6 +336,56 @@ ImageShiftSignature dibShiftSignature(Bytes bgra, std::uint32_t width, std::uint
     return {width, sha256(topDownBgra.subspan(maskBytes)), sha256(topDownBgra.first(topDownBgra.size() - maskBytes))};
 }
 
+namespace {
+bool sameClipboardContent(const ClipboardFingerprint& left, const ClipboardFingerprint& right) {
+    if (!left.rawHash.empty() && left.rawHash == right.rawHash) return true;
+    if (!left.semanticHash.empty() && left.semanticHash == right.semanticHash) return true;
+    if (left.imageShift.equals(right.imageShift)) return true;
+    return left.imageShift.echoes(right.imageShift) || right.imageShift.echoes(left.imageShift);
+}
+}  // namespace
+
+void RemoteApplyGuard::note(const ClipboardFingerprint& fingerprint, std::uint64_t nowMs) {
+    if ((fingerprint.formatMask & kClipFormatImage) != 0) {
+        quietFirstMs_ = nowMs;
+        quietUntilMs_ = nowMs + 3000;
+    }
+    std::erase_if(entries_, [nowMs](const Entry& entry) {
+        return nowMs >= entry.firstMs && nowMs - entry.firstMs > kMaximumMs;
+    });
+    for (auto& entry : entries_) {
+        if (sameClipboardContent(entry.fingerprint, fingerprint)) {
+            entry.fingerprint = fingerprint;
+            entry.seenMs = nowMs;
+            return;
+        }
+    }
+    entries_.push_back({fingerprint, nowMs, nowMs});
+    if (entries_.size() > 8) {
+        entries_.erase(entries_.begin(), entries_.begin() + (entries_.size() - 8));
+    }
+}
+
+bool RemoteApplyGuard::shouldSuppress(const ClipboardFingerprint& fingerprint, std::uint64_t nowMs) {
+    if ((fingerprint.formatMask & kClipFormatImage) != 0 && nowMs < quietUntilMs_) {
+        quietUntilMs_ = std::max(quietUntilMs_,
+                                 std::min(nowMs + 1500, quietFirstMs_ + 8000));
+        return true;
+    }
+    std::erase_if(entries_, [nowMs](const Entry& entry) {
+        return nowMs >= entry.firstMs && nowMs - entry.firstMs > kMaximumMs;
+    });
+    for (auto& entry : entries_) {
+        if (nowMs >= entry.seenMs && nowMs - entry.seenMs <= kWindowMs &&
+            sameClipboardContent(entry.fingerprint, fingerprint)) {
+            entry.fingerprint = fingerprint;
+            entry.seenMs = nowMs;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ClipboardEchoGuard::matchesActiveOrReadBack(const ClipboardFingerprint& fp) const {
     if (fp.empty()) return false;
     auto matches = [&](const ClipboardFingerprint& ref) {
