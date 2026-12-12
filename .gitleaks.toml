@@ -35,3 +35,7 @@ condition = "AND"
 paths = ['''(?:^|/)docs/v2-native/evidence/[^/]+/(?:failure-)?source-sha256\.json$''']
 regexTarget = "line"
 regexes = ['''"interop/run-native-auth-poc\.py": "[0-9a-f]{64}"''']
+
+[[allowlists]]
+description = "Vendored SQLite amalgamation contains generated API dispatch tables, not credentials"
+paths = ['''native/windows/third_party/sqlite/sqlite3\.c''', '''native/windows/third_party/sqlite/sqlite3ext\.h''']
