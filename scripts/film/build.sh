@@ -15,5 +15,7 @@ ffmpeg -v error -y -i "$out/silent.mp4" -i "$out/score.wav" -vf fps=30 \
   -c:v libx264 -crf 21 -preset medium -maxrate 4M -bufsize 6M -g 60 \
   -c:a aac -b:a 256k -movflags +faststart "$web.mp4"
 test "$(wc -c < "$web.mp4")" -lt 25000000
-python3 scripts/film/verify.py "$out/DeskFuse-1080p60.mp4" "$web.mp4"
+preview=web/public/assets/deskfuse-hero-v3
+scripts/film/preview.sh "$preview" "$web.jpg"
+python3 scripts/film/verify.py "$out/DeskFuse-1080p60.mp4" "$web.mp4" "$preview-960.mp4" "$preview-640.mp4"
 ls -lh "$out/DeskFuse-1080p60.mp4" "$web".*

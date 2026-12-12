@@ -11,7 +11,7 @@
 | 39–46 | 麦克风波形从 MacBook Pro 传到 Mac mini。 |
 | 46–54 | 拉远到三屏连接全景，最后显示品牌与下载提示。 |
 
-在仓库根目录执行以下命令。构建环境为 macOS、PingFang SC、Chrome、Node.js 20+、Python 3（NumPy）、FFmpeg（含 libx264）和 ffprobe。
+在仓库根目录执行以下命令。构建环境为 macOS、PingFang SC、Chrome、Node.js 20+、Python 3（NumPy）、FFmpeg（含 libx264）、ffprobe 和 cwebp。
 
 ```sh
 npm ci --prefix scripts/film
@@ -21,7 +21,8 @@ scripts/film/build.sh
 
 - 指定秒数只输出对应 PNG 到 `artifacts/film/`。在 `film.js` 的 `draw(t)` 改镜头，`work` 和 `shelf` 改屏幕内容。
 - 完整构建输出 `artifacts/film/DeskFuse-1080p60.mp4`，并更新 `web/public/assets/deskfuse-intro-v3.{mp4,jpg}`。已有 silent.mp4、score.wav 时可加 `--encode-only` 重新压制。构建结尾用 ffprobe 校验编码、时长、帧数、音轨和快速播放头。
-- 官网素材使用长期缓存。已上线后更换视频时同步递增脚本和 IntroFilm.vue 内的文件版本号。
+- `scripts/film/preview.sh` 从无声母版生成 960×540 和 640×360 两档静音视频，以及首屏 WebP 封面。封面先加载，静音版进入视口后才播放。点击放大时才请求带音轨的 1080p 版。
+- 官网素材使用长期缓存。已上线后更换视频时同步递增脚本、web/index.html 和 IntroFilm.vue 内的文件版本号。
 - 在 web 依赖已安装的情况下，执行以下命令检查构建产物中的播放器。测试用 Chrome 隔离页面，不访问线上站点。
 
 ```sh

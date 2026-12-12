@@ -50,7 +50,7 @@ onBeforeUnmount(() => {
   <header ref="root" class="nav-wrap" :class="{ 'is-scrolled': scrolled || open }">
     <div class="nav glass-surface">
       <a class="nav__brand" href="#top" aria-label="DeskFuse 首页" @click="open = false">
-        <img :src="asset('assets/icon.png')" alt="" width="24" height="24" />
+        <img :src="asset('assets/icon-96.png')" alt="" width="24" height="24" />
         <span>DeskFuse</span>
       </a>
 
@@ -291,6 +291,21 @@ onBeforeUnmount(() => {
 @media (max-width: 480px) {
   .nav__cta {
     padding: 0 12px;
+  }
+}
+
+@media (max-width: 360px) {
+  .nav {
+    gap: 4px;
+    padding-inline: 10px 6px;
+  }
+
+  .nav__right a.nav__icon {
+    display: none;
+  }
+
+  .nav__cta {
+    white-space: nowrap;
   }
 }
 </style>
