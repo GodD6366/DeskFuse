@@ -124,6 +124,11 @@ struct ImageShiftSignature {
         return width != 0 && width == previous.width && !afterShift.empty() &&
                previous.beforeShift != previous.afterShift && afterShift == previous.beforeShift;
     }
+
+    bool equals(const ImageShiftSignature& other) const {
+        return width != 0 && width == other.width && !beforeShift.empty() && beforeShift == other.beforeShift &&
+               afterShift == other.afterShift;
+    }
 };
 
 ImageShiftSignature dibShiftSignature(Bytes bgra, std::uint32_t width, std::uint32_t height);
@@ -137,6 +142,29 @@ struct ClipboardFingerprint {
     std::size_t totalBytes = 0;
 
     bool empty() const { return rawHash.empty(); }
+};
+
+// Remembers content that this device installed from a peer. A clipboard read
+// matching that content is the receiving side's echo and must never be stored
+// or offered to another peer, even when the OS re-encodes the bitmap.
+class RemoteApplyGuard {
+  public:
+    static constexpr std::uint64_t kWindowMs = 5000;
+    static constexpr std::uint64_t kMaximumMs = 10000;
+
+    void note(const ClipboardFingerprint& fingerprint, std::uint64_t nowMs);
+    bool shouldSuppress(const ClipboardFingerprint& fingerprint, std::uint64_t nowMs);
+    void clear() { entries_.clear(); }
+
+  private:
+    struct Entry {
+        ClipboardFingerprint fingerprint;
+        std::uint64_t firstMs = 0;
+        std::uint64_t seenMs = 0;
+    };
+    std::vector<Entry> entries_;
+    std::uint64_t quietFirstMs_ = 0;
+    std::uint64_t quietUntilMs_ = 0;
 };
 
 // Computes raw and semantic fingerprints for a clipboard format map.

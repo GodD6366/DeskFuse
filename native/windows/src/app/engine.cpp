@@ -4004,7 +4004,10 @@ void Engine::clipboardTick(std::uint64_t now) {
                     }
                     if (effectiveSerial != clipboardAppliedSerial_) {
                         const auto fp = fingerprintClipboard(readResult.snapshot.formats);
-                        const auto decision = echoGuard_.evaluateLocalCapture(
+                        if (remoteApplyGuard_.shouldSuppress(fp, now)) {
+                            appendLog("已抑制远端剪贴板回写，不再重复入库或广播", "INFO", "clipboard");
+                        } else {
+                            const auto decision = echoGuard_.evaluateLocalCapture(
                             fp, readResult.snapshot.isOwnPublication, now);
                         if (decision.loopTripped) {
                             appendLog("检测到外部剪贴板工具循环回写，已自动阻断重复同步");
@@ -4028,6 +4031,7 @@ void Engine::clipboardTick(std::uint64_t now) {
                             }
                             if (config_.clipboardEnabled && anyClipboardPeerReady()) {
                                 sendLocalClipboard(readResult.snapshot.formats, false);
+                            }
                             }
                         }
                     }
@@ -4379,6 +4383,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
                 readBackFp = fingerprintClipboard(rb.snapshot.formats);
             }
             echoGuard_.recordRemoteApplied(incomingFp, readBackFp, nowMs());
+            remoteApplyGuard_.note(incomingFp, nowMs());
             lastAppliedHash_ = incomingFp.rawHash;
             if (!job.offer.contentHash.empty()) {
                 lastOfferedHash_ = job.offer.contentHash;

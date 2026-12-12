@@ -643,6 +643,7 @@ class Engine {
     Bytes lastOfferedHash_;
     Bytes lastAppliedHash_;
     ClipboardEchoGuard echoGuard_;
+    RemoteApplyGuard remoteApplyGuard_;
     std::optional<OutgoingClip> outgoingClip_;
     std::optional<IncomingClip> incomingClip_;
     std::uint64_t clipboardPollAt_ = 0;

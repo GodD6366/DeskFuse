@@ -1650,6 +1650,50 @@ static void testClipboardEchoGuardAndLoopBreaker() {
     }
 }
 
+static void testRemoteApplyGuard() {
+    Bytes sequence;
+    for (std::uint8_t value = 1; value <= 12; ++value) sequence.push_back(value);
+    ImageShiftSignature base;
+    base.width = 16;
+    base.beforeShift = sha256(Bytes(sequence.begin(), sequence.end() - 3));
+    base.afterShift = sha256(Bytes(sequence.begin(), sequence.end() - 6));
+    auto image = [](const ImageShiftSignature& shift, std::uint8_t tag) {
+        auto fingerprint = computeClipboardFingerprint({{"public.png", Bytes{0x89, 'P', 'N', 'G', tag}}});
+        fingerprint.imageShift = shift;
+        return fingerprint;
+    };
+    RemoteApplyGuard guard;
+    guard.note(image(base, 1), 1000);
+    CHECK(guard.shouldSuppress(image(base, 2), 1100));
+    ImageShiftSignature next;
+    next.width = 16;
+    next.beforeShift = sha256(Bytes(sequence.begin() + 3, sequence.end() - 3));
+    next.afterShift = base.beforeShift;
+    CHECK(guard.shouldSuppress(image(next, 3), 1300));
+    ImageShiftSignature unrelated;
+    unrelated.width = 16;
+    unrelated.beforeShift = sha256(Bytes{99, 98, 97, 96});
+    unrelated.afterShift = sha256(Bytes{95, 94, 93, 92});
+    CHECK(!guard.shouldSuppress(image(unrelated, 4), 5000));
+    CHECK(guard.shouldSuppress(image(next, 5), 5000));
+    ImageShiftSignature nextNext;
+    nextNext.width = 16;
+    nextNext.beforeShift = sha256(Bytes(sequence.begin() + 6, sequence.end() - 3));
+    nextNext.afterShift = next.beforeShift;
+    CHECK(guard.shouldSuppress(image(nextNext, 7), 5100));
+    CHECK(!guard.shouldSuppress(image(next, 6), 12000));
+
+    auto text = [](const std::string& value) {
+        return computeClipboardFingerprint(
+            {{"public.utf8-plain-text", Bytes(value.begin(), value.end())}});
+    };
+    guard.clear();
+    guard.note(text("remote"), 1000);
+    CHECK(guard.shouldSuppress(text("remote"), 1200));
+    CHECK(!guard.shouldSuppress(text("local"), 1300));
+    CHECK(!guard.shouldSuppress(text("remote"), 12000));
+}
+
 static void testClipboardImageLoopBreakerAndSemanticDedupe() {
     auto imageFormats = [](std::uint8_t tag) {
         std::map<std::string, Bytes> m;
@@ -3537,6 +3581,7 @@ int main(int argc, char** argv) {
     testScreenLayoutAndCrossing();
     testInputRoleMachine();
     testMeshInputElection();
+    testRemoteApplyGuard();
     testInputRoleMachineSceneProximityAndSsid();
     testLanDiscoveryWire();
     testServerMuxRoundTrip();

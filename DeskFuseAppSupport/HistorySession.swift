@@ -13,7 +13,7 @@ private struct ClipboardImageSignature {
     let afterShift: SHA256.Digest
 
     init?(_ snapshot: MaterializedClipboard) {
-        guard snapshot.bytes.count == 1, let bytes = snapshot.bytes["public.png"] ?? snapshot.bytes["public.tiff"],
+        guard let bytes = snapshot.bytes["public.png"] ?? snapshot.bytes["public.tiff"],
               let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
               image.width >= 8, image.height >= 2, image.width <= 4_194_304 / image.height,
@@ -34,10 +34,32 @@ private struct ClipboardImageSignature {
         }
     }
 
-    func isEcho(of previous: Self) -> Bool {
+    func matches(_ previous: Self) -> Bool {
         width == previous.width && height == previous.height &&
             ((previous.beforeShift != previous.afterShift && afterShift == previous.beforeShift) ||
              (beforeShift == previous.beforeShift && afterShift == previous.afterShift))
+    }
+}
+
+/// Content identity carried by a clipboard item that DeskFuse just applied from
+/// a peer. A receiving device must never publish that content again, even when
+/// the OS or another app re-encodes or shifts the bitmap on the next read.
+private struct ClipboardEchoSignature {
+    let formats: [String: SHA256.Digest]
+    let text: SHA256.Digest?
+    let image: ClipboardImageSignature?
+
+    init?(_ snapshot: MaterializedClipboard) {
+        guard !snapshot.bytes.isEmpty else { return nil }
+        formats = snapshot.bytes.mapValues { SHA256.hash(data: $0) }
+        text = snapshot.bytes["public.utf8-plain-text"].map { SHA256.hash(data: $0) }
+        image = ClipboardImageSignature(snapshot)
+    }
+
+    func matches(_ previous: Self) -> Bool {
+        if let image, let previousImage = previous.image, image.matches(previousImage) { return true }
+        if let text, let previousText = previous.text, text == previousText { return true }
+        return formats == previous.formats
     }
 }
 
@@ -69,7 +91,16 @@ public actor HistorySession {
     /// background OCR, slow provider captures, or cancelled preview scrolls can
     /// never block an explicit clipboard copy/paste (`publication`).
     private var captureGate = CancellableGate()
-    private var lastObservedImage: (signature: ClipboardImageSignature, time: ContinuousClock.Instant)?
+    private struct RemoteApply {
+        var signature: ClipboardEchoSignature
+        let first: ContinuousClock.Instant
+        var seen: ContinuousClock.Instant
+    }
+    private static let remoteEchoWindow: Duration = .seconds(5)
+    private static let remoteEchoMaximum: Duration = .seconds(10)
+    private var recentRemoteApplies: [RemoteApply] = []
+    private var remoteImageQuietUntil: ContinuousClock.Instant?
+    private var remoteImageQuietStarted: ContinuousClock.Instant?
     private var detailGate = CancellableGate()
     private var closed = false
     public let source: DeviceID
@@ -198,20 +229,57 @@ public actor HistorySession {
             guard !result.fileURLs.isEmpty else { throw error }
             try Task.checkCancellation()
             try requireOpen()
-            lastObservedImage = nil
             return try await store.recordFiles(.local(result.fileURLs), names: result.fileURLs.map(\.lastPathComponent), sourceAppID: sourceAppID)
         }
         try Task.checkCancellation()
         guard !closed else { throw HistoryError.cancelled }
-        let signature = automaticSync ? ClipboardImageSignature(snapshot) : nil
-        if let signature, let previous = lastObservedImage, previous.time.duration(to: .now) <= .seconds(8),
-           signature.isEcho(of: previous.signature) {
-            lastObservedImage = (signature, .now)
+        if automaticSync, shouldSuppressRemoteEcho(snapshot) {
             throw ClipboardCaptureError.ownPublication
         }
         let historyID = try await store.storeMaterialized(snapshot, sourceAppID: sourceAppID)
-        lastObservedImage = signature.map { ($0, .now) }
         return historyID
+    }
+
+    /// Records the exact content a peer just installed on the local pasteboard.
+    /// Any automatic capture matching it is the receiving side's own echo and
+    /// must be dropped instead of being stored and broadcast again.
+    public func noteRemoteApply(_ snapshot: MaterializedClipboard) {
+        guard let signature = ClipboardEchoSignature(snapshot) else { return }
+        let now = ContinuousClock.now
+        if signature.image != nil {
+            remoteImageQuietStarted = now
+            remoteImageQuietUntil = now.advanced(by: .seconds(3))
+        }
+        recentRemoteApplies.removeAll { $0.first.duration(to: now) > Self.remoteEchoMaximum }
+        if let index = recentRemoteApplies.firstIndex(where: { $0.signature.matches(signature) }) {
+            recentRemoteApplies[index].signature = signature
+            recentRemoteApplies[index].seen = now
+        } else {
+            recentRemoteApplies.append(RemoteApply(signature: signature, first: now, seen: now))
+            if recentRemoteApplies.count > 8 {
+                recentRemoteApplies.removeFirst(recentRemoteApplies.count - 8)
+            }
+        }
+    }
+
+    private func shouldSuppressRemoteEcho(_ snapshot: MaterializedClipboard) -> Bool {
+        guard let signature = ClipboardEchoSignature(snapshot) else { return false }
+        let now = ContinuousClock.now
+        if signature.image != nil, let until = remoteImageQuietUntil, now < until {
+            let started = remoteImageQuietStarted ?? now
+            remoteImageQuietUntil = Swift.max(until,
+                Swift.min(now.advanced(by: .seconds(2)), started.advanced(by: .seconds(8))))
+            return true
+        }
+        recentRemoteApplies.removeAll { $0.first.duration(to: now) > Self.remoteEchoMaximum }
+        for index in recentRemoteApplies.indices where
+            recentRemoteApplies[index].seen.duration(to: now) <= Self.remoteEchoWindow &&
+            recentRemoteApplies[index].signature.matches(signature) {
+            recentRemoteApplies[index].signature = signature
+            recentRemoteApplies[index].seen = now
+            return true
+        }
+        return false
     }
     public func insertFixture(text: String, sourceAppID: String? = nil) async throws -> UUID {
         let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])
