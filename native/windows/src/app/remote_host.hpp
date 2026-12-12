@@ -83,6 +83,8 @@ ScrollWheelDelta computeRemoteScrollDeltas(double deltaX, double deltaY, bool co
                                            double& remainderX, double& remainderY);
 RemoteQualityConfig remoteQualityConfig(std::string_view preset);
 bool sameRemoteSessionId(std::string_view lhs, std::string_view rhs);
+Bytes packBgra32ToBgr24(std::span<const std::uint8_t> bgra, int width, int height,
+                        std::size_t srcStrideBytes = 0);
 
 #ifdef _WIN32
 

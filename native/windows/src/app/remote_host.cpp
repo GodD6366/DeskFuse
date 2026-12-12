@@ -440,6 +440,35 @@ RemoteQualityConfig remoteQualityConfig(std::string_view preset) {
     return RemoteQualityConfig{1920, 60, 9'000'000};
 }
 
+Bytes packBgra32ToBgr24(std::span<const std::uint8_t> bgra, int width, int height,
+                        std::size_t srcStrideBytes) {
+    if (width <= 0 || height <= 0) return {};
+    const auto w = static_cast<std::size_t>(width);
+    const auto h = static_cast<std::size_t>(height);
+    constexpr std::size_t kMaxDim = 16384;
+    if (w > kMaxDim || h > kMaxDim) return {};
+    const std::size_t minRowBytes = w * 4;
+    const std::size_t rowStride = srcStrideBytes == 0 ? minRowBytes : srcStrideBytes;
+    if (rowStride < minRowBytes) return {};
+    const std::size_t requiredBytes = (h - 1) * rowStride + minRowBytes;
+    if (bgra.size() < requiredBytes) return {};
+
+    Bytes out(w * h * 3);
+    const std::size_t dstStride = w * 3;
+    for (std::size_t row = 0; row < h; ++row) {
+        const std::uint8_t* src = bgra.data() + row * rowStride;
+        std::uint8_t* dst = out.data() + row * dstStride;
+        for (std::size_t col = 0; col < w; ++col) {
+            dst[0] = src[0];  // B
+            dst[1] = src[1];  // G
+            dst[2] = src[2];  // R
+            src += 4;
+            dst += 3;
+        }
+    }
+    return out;
+}
+
 #ifdef _WIN32
 namespace {
 
@@ -650,12 +679,20 @@ Bytes captureDisplayPreviewJpeg(const RemoteHost::Display& display) {
     const bool ok = StretchBlt(memory, 0, 0, pw, ph, screen,
                                display.x, display.y, display.width, display.height,
                                SRCCOPY) != FALSE;
+    if (ok) GdiFlush();
     SelectObject(memory, previous);
 
     Bytes jpeg;
     if (ok) {
+        const auto rawBgra = std::span<const std::uint8_t>(
+            static_cast<const std::uint8_t*>(bits),
+            static_cast<std::size_t>(pw) * static_cast<std::size_t>(ph) * 4);
+        // WIC's JPEG encoder negotiates 24bppBGR (3 bytes/pixel); pack BGRA32 -> BGR24 explicitly
+        // so alpha bytes never shift into color channels or crop the right quarter of each row.
+        Bytes bgr24 = packBgra32ToBgr24(rawBgra, pw, ph);
         Com<IWICImagingFactory> factory;
-        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        if (!bgr24.empty() &&
+            SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(factory.put())))) {
             Com<IStream> stream;
             if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put()))) {
@@ -674,12 +711,14 @@ Bytes captureDisplayPreviewJpeg(const RemoteHost::Display& display) {
                         if (props) props->Write(1, &opt, &var);
                         if (SUCCEEDED(frame->Initialize(props.ptr)) &&
                             SUCCEEDED(frame->SetSize(static_cast<UINT>(pw), static_cast<UINT>(ph)))) {
-                            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGR;
+                            WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+                            const UINT bgrStride = static_cast<UINT>(pw) * 3u;
                             if (SUCCEEDED(frame->SetPixelFormat(&fmt)) &&
+                                IsEqualGUID(fmt, GUID_WICPixelFormat24bppBGR) &&
                                 SUCCEEDED(frame->WritePixels(static_cast<UINT>(ph),
-                                                             static_cast<UINT>(pw * 4),
-                                                             static_cast<UINT>(pw * ph * 4),
-                                                             static_cast<BYTE*>(bits))) &&
+                                                             bgrStride,
+                                                             static_cast<UINT>(bgr24.size()),
+                                                             bgr24.data())) &&
                                 SUCCEEDED(frame->Commit()) &&
                                 SUCCEEDED(encoder->Commit())) {
                                 HGLOBAL hGlobal = nullptr;
@@ -1011,7 +1050,9 @@ class DxgiDisplayCapturer {
         if (gotTex) {
             D3D11_TEXTURE2D_DESC desc{};
             desktopTex->GetDesc(&desc);
-            if (static_cast<int>(desc.Width) != srcWidth_ || static_cast<int>(desc.Height) != srcHeight_) {
+            if (static_cast<int>(desc.Width) != srcWidth_ ||
+                static_cast<int>(desc.Height) != srcHeight_ ||
+                desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
                 duplication_->ReleaseFrame();
                 return CaptureStatus::failed;
             }
@@ -1105,6 +1146,7 @@ class H264Encoder {
         fallbackPps_.clear();
         async_ = false;
         hardware_ = false;
+        pendingInputRequests_ = 0;
         width_ = height_ = fps_ = 0;
         inputStreamId_ = outputStreamId_ = 0;
     }
@@ -1330,6 +1372,10 @@ class H264Encoder {
         if (data.pEvents) data.pEvents->Release();
         if (result == MF_E_TRANSFORM_NEED_MORE_INPUT) return std::nullopt;
         if (result == MF_E_TRANSFORM_STREAM_CHANGE) {
+            Com<IMFMediaType> nextOut;
+            if (SUCCEEDED(transform_->GetOutputAvailableType(outputStreamId_, 0, nextOut.put())) && nextOut) {
+                (void)transform_->SetOutputType(outputStreamId_, nextOut.ptr, 0);
+            }
             extractSequenceHeaderFromOutputType();
             return std::nullopt;
         }
@@ -1379,6 +1425,11 @@ class H264Encoder {
                                                   const std::atomic<bool>& stopRequested) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         bool inputFed = false;
+        if (pendingInputRequests_ > 0) {
+            checked(transform_->ProcessInput(inputStreamId_, input, 0), "硬件 H.264 编码输入失败");
+            --pendingInputRequests_;
+            inputFed = true;
+        }
         while (!stopRequested.load() && std::chrono::steady_clock::now() < deadline) {
             Com<IMFMediaEvent> event;
             const HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.put());
@@ -1389,9 +1440,13 @@ class H264Encoder {
             checked(hr, "硬件 H.264 编码器事件失败");
             MediaEventType type = MEUnknown;
             checked(event->GetType(&type), "无法读取硬件编码器事件类型");
-            if (type == METransformNeedInput && !inputFed) {
-                checked(transform_->ProcessInput(inputStreamId_, input, 0), "硬件 H.264 编码输入失败");
-                inputFed = true;
+            if (type == METransformNeedInput) {
+                if (!inputFed) {
+                    checked(transform_->ProcessInput(inputStreamId_, input, 0), "硬件 H.264 编码输入失败");
+                    inputFed = true;
+                } else {
+                    ++pendingInputRequests_;
+                }
             } else if (type == METransformHaveOutput) {
                 auto out = drainOneOutput();
                 if (out) return out;
@@ -1413,6 +1468,7 @@ class H264Encoder {
     Bytes fallbackPps_;
     bool async_ = false;
     bool hardware_ = false;
+    int pendingInputRequests_ = 0;
     int width_ = 0;
     int height_ = 0;
     int fps_ = 60;
