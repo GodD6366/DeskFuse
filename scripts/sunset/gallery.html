@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeskFuse 影片版本库</title>
+<style>
+:root{color-scheme:dark;--text:#f5f5f7;--dim:#aaaab4;--line:#2d3038;--accent:#ff754d;--panel:#191b22}
+*{box-sizing:border-box}
+body{margin:0;background:#0f1015;color:var(--text);font:15px/1.5 system-ui,"PingFang SC",sans-serif}
+button,input,textarea{font:inherit;color:inherit}
+button,a{touch-action:manipulation}
+button{border:0;background:none;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+a{color:inherit;text-decoration:none}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+h1,h2,p{margin:0}
+svg{width:19px;height:19px;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.wrap{width:min(94%,calc((100svh - 260px)*1.778 + 414px),1900px);min-width:min(94%,1110px);margin:auto}
+header,.row,.btn,.group,.info{display:flex;align-items:center}
+header,.row{justify-content:space-between;gap:12px}
+header{padding:24px 0;border-bottom:1px solid var(--line)}
+h1{font-size:24px;letter-spacing:-.9px}
+.group{gap:9px}
+.group img{width:42px}
+.subtitle{font-size:16px;color:var(--dim);border-left:1px solid #45474e;margin-left:10px;padding-left:18px}
+.btn{justify-content:center;gap:8px;background:#292b34;padding:10px 16px;font-size:14px;font-weight:600;border-radius:10px;white-space:nowrap}
+.btn:hover{filter:brightness(1.15)}
+.primary{background:var(--accent);color:#1d110f}
+main{display:grid;grid-template-columns:minmax(0,1fr) clamp(330px,26vw,390px);gap:clamp(22px,2.3vw,44px);padding:32px 0 52px}
+section,aside{min-width:0}
+.stage{position:relative;border-radius:15px;overflow:hidden;background:#020205;aspect-ratio:16/9}
+video{display:block;object-fit:contain;width:100%;height:100%}
+#state:not(:empty){position:absolute;inset:0;display:grid;place-items:center;text-align:center;background:#0b0c10d9;padding:20px}
+.details{padding:22px 0 10px}
+.info{gap:12px;min-width:0}
+#name{overflow-wrap:anywhere;font-size:clamp(21px,1.8vw,30px);letter-spacing:-.4px}
+.badge{color:var(--accent);font:bold 15px ui-monospace,monospace}
+#meta,.meta{font-size:13px;color:var(--dim);font-variant-numeric:tabular-nums}
+#note{font-size:16px;color:#dddee5;margin-top:14px;overflow-wrap:anywhere;white-space:pre-line}
+aside h2{font-size:18px}
+#count{color:var(--dim);font-weight:400;font-size:15px;margin-left:8px}
+.switch{display:flex;align-items:center;gap:8px;font-size:13px;color:#d3d4da;cursor:pointer}
+.switch input{margin:0;appearance:none;width:32px;height:19px;border-radius:10px;background:#555964;padding:3px;cursor:pointer}
+.switch input:checked{background:var(--accent)}
+.switch input:before{content:"";display:block;width:13px;height:13px;background:white;border-radius:50%}
+.switch input:checked:before{transform:translateX(13px)}
+#list{display:grid;gap:9px;margin-top:18px;max-height:max(450px,calc(100svh - 233px));overflow:auto}
+.cut{display:flex;align-items:center;text-align:left;gap:14px;padding:12px;width:100%;min-width:0;background:var(--panel);border:1px solid transparent;border-radius:13px}
+.cut:hover{background:#23252c}
+.cut[aria-current=true]{background:#2a1c19;border-color:var(--accent)}
+.thumb{flex:0 0 41%;position:relative;aspect-ratio:16/9;background:#07080b;border-radius:7px;overflow:hidden}
+.thumb img{display:block;width:100%;height:100%;object-fit:cover;position:absolute}
+.time{position:absolute;right:4px;bottom:4px;background:#000b;border-radius:4px;padding:1px 5px;font:600 11px/1.5 ui-monospace,monospace}
+.caption{min-width:0;display:grid;gap:3px}
+.cut strong{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:16px}
+.cut .badge{font-size:12px;color:var(--dim)}
+.cut[aria-current=true] .badge{color:var(--accent)}
+.cut .meta{font-size:12px}
+dialog{width:min(460px,92vw);background:var(--panel);border:1px solid #383b45;color:inherit;padding:24px;border-radius:20px}
+dialog::backdrop{background:#030408bf}
+dialog h2{font-size:21px;margin-bottom:16px}
+dialog label{display:block;margin:14px 0;font-size:14px}
+dialog input,textarea{display:block;margin-top:6px;border:1px solid #383b45;background:#0f1015;width:100%;padding:11px;border-radius:9px}
+textarea{resize:vertical}
+#drop{border:1px dashed #626574;padding:18px;display:flex;align-items:center;flex-direction:column;gap:7px;border-radius:12px;width:100%;overflow-wrap:anywhere}
+#drop.hot,#drop:hover{border-color:var(--accent);background:#2a1c19}
+#drop svg{color:var(--accent);width:26px;height:26px}
+.actions{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+#message,#error{color:#ffb299;overflow-wrap:anywhere}
+progress{width:100%;accent-color:var(--accent)}
+[hidden]{display:none!important}
+@media(max-width:950px){
+ .wrap{width:92%}main{grid-template-columns:1fr;gap:22px;padding:20px 0 36px}
+ header{padding:16px 0}#list{max-height:none;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr))}
+ .details{padding:16px 0 8px}aside{border-top:1px solid var(--line);padding-top:20px}
+}
+@media(max-width:560px){
+ h1{font-size:19px}.subtitle{display:none}.group img{width:34px}.btn{padding:9px 12px;font-size:13px}
+ .stage{border-radius:10px}.cut{padding:10px}.info{gap:8px}#note{font-size:14px}#meta{font-size:12px}
+ #list{gap:7px;margin-top:12px}#save span{display:none}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <div class="group"><img src="icon.png" alt=""><h1>DeskFuse</h1><span class="subtitle">影片版本库</span></div>
+ <button class="btn primary" id="upload" disabled><svg viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg>上传版本</button>
+</header>
+<main>
+ <section>
+  <div class="stage"><video id="player" playsinline controls preload="metadata" poster="cover.jpg" src="DeskFuse.mp4" aria-label="影片播放器"></video><div id="state" role="status"></div></div>
+  <div class="row details"><div class="info"><span class="badge" id="number"></span><h2 id="name"></h2></div>
+   <a class="btn" id="save" href="DeskFuse.mp4" download aria-label="下载当前版本"><svg viewBox="0 0 24 24"><path d="M12 3v13m-5-5 5 5 5-5M4 16v4h16v-4"/></svg><span>下载原片</span></a>
+  </div>
+  <p id="meta"></p><p id="note"></p>
+ </section>
+ <aside>
+  <div class="row"><h2>版本记录<span id="count"></span></h2><label class="switch"><input id="sync" type="checkbox" checked>切换时保留进度</label></div>
+  <div id="list"></div><p id="error" role="alert"></p>
+ </aside>
+</main>
+</div>
+<dialog id="local">
+ <h2>在主机上上传</h2>
+ <p>请在运行 Magpie 的 Mac 上打开本机入口。上传完成后，其他设备刷新此页即可查看。</p>
+ <form method="dialog" class="actions"><button class="btn">关闭</button><a class="btn primary" id="localLink" target="_blank" rel="noopener">打开本机入口</a></form>
+</dialog>
+<dialog id="modal" aria-labelledby="heading">
+ <form id="form">
+  <h2 id="heading">上传新版本</h2>
+  <input type="file" id="file" accept="video/mp4,video/quicktime,video/webm,.m4v" hidden>
+  <button id="drop" type="button"><svg viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg><strong id="filename">选择视频或拖到这里</strong><span class="meta">MP4、MOV、WebM、M4V · 最大 512 MB</span></button>
+  <label>版本名称<input id="title" maxlength="80" required placeholder="例如，配音版"></label>
+  <label>改动说明（选填）<textarea id="changes" maxlength="450" rows="3" placeholder="这一版改了什么？"></textarea></label>
+  <progress id="progress" hidden></progress><p id="message" role="status"></p>
+  <div class="actions"><button class="btn" id="cancel" type="button">取消</button><button class="btn primary" id="submit" disabled>确认上传</button></div>
+ </form>
+</dialog>
+<script>
+const $ = id => document.getElementById(id)
+const player = $('player'), modal = $('modal'), list = $('list')
+const MiB = 1024 * 1024, chunkSize = 30 * MiB
+let artifact, catalog, revision, current, file, busy = false, switching, objectURL
+const clock = seconds => [Math.floor(seconds/60), Math.floor(seconds%60)].map(n=>String(n).padStart(2,'0')).join(':')
+const stamp = item => new Date(item.at).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'})
+const badge = item => 'V'+String(item.version).padStart(2,'0')
+function node(tag, cls, text){
+  const n = document.createElement(tag)
+  n.className = cls
+  if(text) n.textContent = text
+  return n
+}
+function render(selected){
+  const items = catalog.map(item=>({...item}))
+  items.forEach((item,i)=>item.version = i+1)
+  $('count').textContent = items.length
+  list.replaceChildren()
+  for(const item of items.reverse()){
+    const button = node('button','cut')
+    button.dataset.id = item.id
+    button.setAttribute('aria-current',String(current?.id===item.id))
+    const image = node('img','')
+    image.alt = ''
+    image.src = item.poster
+    const thumb = node('span','thumb')
+    thumb.append(image,node('span','time',clock(Math.round(item.duration))))
+    const caption = node('span','caption')
+    caption.append(node('span','badge',badge(item)),node('strong','',item.title),node('span','meta',stamp(item)))
+    button.append(thumb,caption)
+    button.onclick = ()=>select(item)
+    list.append(button)
+  }
+  if(items.length) select(selected || items[0])
+}
+async function select(item){
+  if(current?.id===item.id && !$('state').textContent) return
+  const keep = $('sync').checked && current && !player.ended && !$('state').textContent
+  const time = keep ? player.currentTime : 0, playing = keep && !player.paused
+  switching?.abort()
+  switching = new AbortController()
+  const {signal} = switching
+  current = item
+  player.pause()
+  player.onloadedmetadata = null
+  player.onerror = null
+  if(objectURL){URL.revokeObjectURL(objectURL); objectURL = null}
+  for(const btn of list.children) btn.setAttribute('aria-current',String(btn.dataset.id===item.id))
+  $('name').textContent = item.title
+  $('number').textContent = badge(item)
+  $('note').textContent = item.note
+  $('meta').textContent = [stamp(item),clock(Math.round(item.duration)),item.height+'p',item.fps && item.fps+' fps',(item.size/MiB).toFixed(1)+' MB'].filter(Boolean).join('　·　')
+  $('state').textContent = ''
+  $('save').hidden = true
+  player.poster = item.poster
+  let src = item.parts[0]
+  if(item.parts.length>1){
+    player.removeAttribute('src')
+    player.load()
+    const parts = []
+    try {
+      for(const path of item.parts){
+        $('state').textContent = '正在读取影片 '+(parts.length+1)+' / '+item.parts.length
+        const response = await fetch(path,{signal})
+        if(!response.ok) throw Error()
+        parts.push(await response.blob())
+      }
+      if(signal.aborted) return
+      const movie = new Blob(parts,{type:item.type})
+      if(movie.size!==item.size) throw Error()
+      src = objectURL = URL.createObjectURL(movie)
+    } catch {
+      if(!signal.aborted) $('state').textContent = '读取未完成，请点选该版本重试。'
+      return
+    }
+  }
+  $('state').textContent = ''
+  $('save').href = src
+  $('save').download = item.filename
+  $('save').hidden = false
+  player.onloadedmetadata = ()=>{
+    if(time) player.currentTime = Math.min(time,Math.max(0,player.duration-.1))
+    if(playing) player.play().catch(()=>{})
+  }
+  player.onerror = ()=>$('state').textContent = '播放失败，请重新点选或下载原片。'
+  player.src = src
+}
+// 局域网视图只有静态文件可读。用同一份目录承载播放顺序与上传记录。
+async function digest(text){
+  const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('')
+}
+async function init(){
+  const response = await fetch('library.json',{cache:'no-store'})
+  if(!response.ok) throw Error()
+  const text = await response.text()
+  catalog = JSON.parse(text)
+  render()
+  artifact = await window.claude?.use('artifact')
+  if(artifact){
+    revision = await digest(text)
+    $('upload').disabled = false
+  } else {
+    $('upload').hidden = true
+    const link = node('a','btn','本机上传')
+    const local = new URL(location.href)
+    local.hostname = '127.0.0.1'
+    link.href = local.href
+    link.onclick = event=>{
+      event.preventDefault()
+      $('localLink').href = link.href
+      $('local').showModal()
+    }
+    $('upload').after(link)
+  }
+}
+init().catch(()=>$('error').textContent = '版本库连接失败，请从原链接刷新页面。')
+
+const types = {mp4:'video/mp4',m4v:'video/mp4',mov:'video/quicktime',webm:'video/webm'}
+const extension = file => file.name.split('.').pop().toLowerCase()
+function choose(video){
+  if(busy) return
+  const valid = video && Object.hasOwn(types,extension(video)) && video.size && video.size<=512*MiB
+  file = valid ? video : null
+  $('filename').textContent = valid ? file.name : '选择视频或拖到这里'
+  $('message').textContent = valid ? '' : '请选择 512 MB 以内的有效视频文件。'
+  $('submit').disabled = !valid
+  $('title').value = valid ? file.name.replace(/\.[^.]+$/,'').slice(0,80) : ''
+}
+$('upload').onclick = ()=>{
+  $('form').reset()
+  file = null
+  $('filename').textContent = '选择视频或拖到这里'
+  $('message').textContent = ''
+  $('submit').disabled = true
+  modal.showModal()
+}
+$('cancel').onclick = ()=>modal.close()
+modal.oncancel = event=>{if(busy) event.preventDefault()}
+$('drop').onclick = ()=>$('file').click()
+$('file').onchange = e=>{if(e.target.files.length) choose(e.target.files[0])}
+$('drop').ondragover = e=>{e.preventDefault();$('drop').classList.add('hot')}
+$('drop').ondragleave = ()=>$('drop').classList.remove('hot')
+$('drop').ondrop = e=>{
+  e.preventDefault()
+  $('drop').classList.remove('hot')
+  choose(e.dataTransfer.files[0])
+}
+
+async function inspect(video){
+  const probe = document.createElement('video')
+  const url = URL.createObjectURL(video)
+  probe.muted = true
+  probe.playsInline = true
+  let timer
+  try {
+    await new Promise((resolve,reject)=>{
+      timer = setTimeout(reject,20000)
+      probe.onerror = reject
+      probe.onloadeddata = ()=>{
+        if(!probe.videoWidth||!Number.isFinite(probe.duration)||probe.duration<=0) return reject()
+        probe.onseeked = resolve
+        probe.currentTime = Math.min(probe.duration*.2,3)
+      }
+      probe.preload = 'auto'
+      probe.src = url
+    })
+    const canvas = document.createElement('canvas')
+    const scale = Math.min(1,1280/probe.videoWidth,720/probe.videoHeight)
+    canvas.width = Math.round(probe.videoWidth*scale)
+    canvas.height = Math.round(probe.videoHeight*scale)
+    canvas.getContext('2d').drawImage(probe,0,0,canvas.width,canvas.height)
+    const cover = await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.87))
+    if(!cover) throw Error()
+    return {duration:probe.duration,height:probe.videoHeight,cover}
+  } finally {
+    clearTimeout(timer)
+    URL.revokeObjectURL(url)
+  }
+}
+
+// 文件按 Magpie 单次发布容量分段。所有分段写完后才让新版本出现在列表。
+async function storeMovie(video, title, note){
+  $('message').textContent = '正在检查视频…'
+  const {duration,height,cover} = await inspect(video).catch(()=>{
+    throw Error('当前浏览器无法读取该视频，请转成 H.264 编码的 MP4 后重试。')
+  })
+  const id = crypto.randomUUID()
+  const folder = 'uploads/'+id
+  const parts = [], poster = folder+'/cover.jpg', type = types[extension(video)]
+  $('progress').hidden = false
+  $('progress').max = video.size
+  $('progress').value = 0
+  for(let start=0;start<video.size;start+=chunkSize){
+    const end = Math.min(video.size,start+chunkSize)
+    const path = folder+'/'+parts.length+'.'+extension(video)
+    const files = {[path]:video.slice(start,end,type)}
+    if(!start) files[poster] = cover
+    $('message').textContent = '正在上传 '+(parts.length+1)+' / '+Math.ceil(video.size/chunkSize)
+    parts.push(path)
+    if(end<video.size){
+      await artifact.publish(files)
+    } else {
+      const item = {id,title,note,at:Date.now(),type,parts,poster,filename:video.name,size:video.size,duration,height}
+      const content = JSON.stringify([...catalog,item])
+      files['library.json'] = {content,contentType:'application/json',ifMatch:revision}
+      await artifact.publish(files)
+      revision = await digest(content)
+      catalog.push(item)
+      render(item)
+      list.scrollTop = 0
+    }
+    $('progress').value = end
+  }
+}
+$('form').onsubmit = async event=>{
+  event.preventDefault()
+  if(busy||!file) return
+  const title = $('title').value.trim()
+  if(!title){$('message').textContent='请填写版本名称。';return}
+  busy = true
+  for(const control of $('form').elements) control.disabled = true
+  try {
+    await storeMovie(file,title,$('changes').value.trim())
+    modal.close()
+    file = null
+    $('file').value = ''
+  } catch(err){
+    const errors = {
+      too_large:'版本库空间不足，请压缩后重试。',
+      conflict:'其他窗口已更新版本库，请刷新后重试。',
+      not_granted:'此页面无法写入，请从本机版本库上传。'
+    }
+    $('message').textContent = errors[err?.code] || (err?.message?.startsWith('当前浏览器') ? err.message : '上传失败，请检查连接后重试。')
+  } finally {
+    busy = false
+    $('progress').hidden = true
+    for(const control of $('form').elements) control.disabled = false
+  }
+}
+</script>
+</body>
+</html>
