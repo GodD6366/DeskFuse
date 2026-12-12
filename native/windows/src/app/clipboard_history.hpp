@@ -90,6 +90,9 @@ class ClipboardHistoryStore {
     std::size_t deleteItems(const std::vector<std::string>& itemIds, bool includeProtected,
                             std::uint64_t nowEpochMs = 0);
     std::size_t clearNonProtected();
+    // Deletes unprotected, untitled, unlisted history inside a recent window.
+    // Collection-sync tombstones are preserved.
+    std::size_t clearRecent(std::uint64_t sinceEpochMs, std::uint64_t nowEpochMs = 0);
 
     std::string createList(const std::string& name, std::uint64_t nowEpochMs);
     std::string createListWithItem(const std::string& name, const std::string& itemId,

@@ -341,6 +341,11 @@ public sealed class NativeBridge : IDisposable
         if (_handle != IntPtr.Zero) dfw_clear_history(_handle);
     }
 
+    public void ClearHistoryRecent(int days)
+    {
+        if (_handle != IntPtr.Zero && days > 0) dfw_clear_history_recent(_handle, days);
+    }
+
     public void CreateList(string name)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(name)) return;
@@ -565,6 +570,8 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_clear_history(IntPtr handle);
+    [DllImport("dfw_native.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_clear_history_recent(IntPtr handle, int days);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_create_list(IntPtr handle, IntPtr nameUtf8);

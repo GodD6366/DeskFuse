@@ -1309,6 +1309,28 @@ std::size_t ClipboardHistoryStore::clearNonProtected() {
     return removed;
 }
 
+std::size_t ClipboardHistoryStore::clearRecent(std::uint64_t sinceEpochMs,
+                                                std::uint64_t nowEpochMs) {
+    if (sinceEpochMs == 0) return 0;
+    const auto now = nowEpochMs > 0 ? nowEpochMs : fallbackEpochMs();
+    std::size_t removed = 0;
+    for (auto it = items_.begin(); it != items_.end();) {
+        if (it->createdAtMs < sinceEpochMs || it->favorite || !it->customTitle.empty() ||
+            !it->listIds.empty() || entrySyncs_.contains(it->contentHashHex)) {
+            ++it;
+            continue;
+        }
+        removeBlobsFor(*it);
+        it = items_.erase(it);
+        ++removed;
+    }
+    if (removed > 0) {
+        ++revision_;
+        save();
+    }
+    return removed;
+}
+
 std::string ClipboardHistoryStore::createList(const std::string& name, std::uint64_t nowEpochMs) {
     auto trimmed = trimAscii(name);
     if (trimmed.empty()) return {};
@@ -2015,6 +2037,7 @@ Json ClipboardHistoryStore::toJson() const {
         obj["id"] = Json(item.id);
         obj["kind"] = Json(item.kind);
         obj["title"] = Json(item.customTitle.empty() ? item.title : item.customTitle);
+        obj["customTitle"] = Json(item.customTitle);
         obj["preview"] = Json(item.preview);
         obj["formatLabel"] = Json(item.formatLabel);
         obj["source"] = Json(item.source);

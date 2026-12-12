@@ -350,19 +350,15 @@ void RemoteApplyGuard::note(const ClipboardFingerprint& fingerprint, std::uint64
         quietFirstMs_ = nowMs;
         quietUntilMs_ = nowMs + 3000;
     }
-    std::erase_if(entries_, [nowMs](const Entry& entry) {
-        return nowMs >= entry.firstMs && nowMs - entry.firstMs > kMaximumMs;
+    // Receivers must never publish remote content again. Keep the identity for
+    // the session (bounded) instead of trusting a short window: OS re-encodes
+    // and DIB/PNG conversions can arrive late.
+    std::erase_if(entries_, [&fingerprint](const Entry& entry) {
+        return sameClipboardContent(entry.fingerprint, fingerprint);
     });
-    for (auto& entry : entries_) {
-        if (sameClipboardContent(entry.fingerprint, fingerprint)) {
-            entry.fingerprint = fingerprint;
-            entry.seenMs = nowMs;
-            return;
-        }
-    }
-    entries_.push_back({fingerprint, nowMs, nowMs});
-    if (entries_.size() > 8) {
-        entries_.erase(entries_.begin(), entries_.begin() + (entries_.size() - 8));
+    entries_.push_back({fingerprint, nowMs});
+    if (entries_.size() > 32) {
+        entries_.erase(entries_.begin(), entries_.begin() + (entries_.size() - 32));
     }
 }
 
@@ -372,12 +368,8 @@ bool RemoteApplyGuard::shouldSuppress(const ClipboardFingerprint& fingerprint, s
                                  std::min(nowMs + 1500, quietFirstMs_ + 8000));
         return true;
     }
-    std::erase_if(entries_, [nowMs](const Entry& entry) {
-        return nowMs >= entry.firstMs && nowMs - entry.firstMs > kMaximumMs;
-    });
     for (auto& entry : entries_) {
-        if (nowMs >= entry.seenMs && nowMs - entry.seenMs <= kWindowMs &&
-            sameClipboardContent(entry.fingerprint, fingerprint)) {
+        if (sameClipboardContent(entry.fingerprint, fingerprint)) {
             entry.fingerprint = fingerprint;
             entry.seenMs = nowMs;
             return true;

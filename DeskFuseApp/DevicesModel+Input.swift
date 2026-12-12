@@ -507,6 +507,7 @@ extension DevicesModel {
 
     func addPeerToScreenLayout(_ fingerprint: String) {
         guard !fingerprint.isEmpty, let runtime else { return }
+        DFLog.info("input", "屏幕排布加入设备 tag=\(DFLog.tag(fingerprint))")
         let sceneStorageKey = currentInputSceneStorageKey
         let seedPeers = includedScreenPeers.map(\.deviceID.fingerprint)
         var next = runtime.preferences
@@ -525,6 +526,7 @@ extension DevicesModel {
 
     func removePeerFromScreenLayout(_ fingerprint: String) {
         guard !fingerprint.isEmpty, let runtime else { return }
+        DFLog.info("input", "屏幕排布移出设备 tag=\(DFLog.tag(fingerprint))")
         if controlSession?.peer.deviceID.fingerprint == fingerprint {
             endInputControl()
         }

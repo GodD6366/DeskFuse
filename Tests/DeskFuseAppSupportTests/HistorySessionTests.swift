@@ -33,6 +33,13 @@ struct HistorySessionTests {
         try write(original)
         let first = try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
         await session.noteRemoteApply(try await session.publication(first))
+        // A late OS re-encode is still the same remote item. The receiver must
+        // never capture it as local or broadcast it, even after the quiet window.
+        try await Task.sleep(for: .seconds(3.2))
+        try write(Array(original.dropFirst(3)) + [111, 123, 100])
+        await #expect(throws: ClipboardCaptureError.ownPublication) {
+            try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
+        }
         var echoed = original
         for _ in 0..<5 {
             echoed = Array(echoed.dropFirst(3)) + [111, 123, 100]
@@ -42,7 +49,7 @@ struct HistorySessionTests {
             }
         }
         #expect(try await session.rows(query: "", favorites: false).map(\.id) == [first])
-        try await Task.sleep(for: .seconds(3.2))
+        // A genuinely different local image is still captured normally.
         var edited = Array(echoed.dropFirst(3)) + [111, 123, 100]
         edited[50] = 250
         try write(edited)

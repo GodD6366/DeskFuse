@@ -59,6 +59,31 @@ struct ClipboardHistoryTests {
         try await store.close()
     }
 
+    @Test func recentCleanupKeepsFavoritesTitlesListsAndSyncTombstones() async throws {
+        let fixture = HistoryFixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let plain = try await store.store(prepared(snapshot("plain cleanup", retention: 1)))
+        let favorite = try await store.store(prepared(snapshot("favorite cleanup", retention: 1)))
+        try await store.favorite(favorite, mode: .offline)
+        let titled = try await store.store(prepared(snapshot("titled cleanup", retention: 1)))
+        try await store.setTitle(titled, title: "保留标题")
+        let listed = try await store.store(prepared(snapshot("listed cleanup", retention: 1)))
+        let list = try await store.createList(name: "保留列表")
+        try await store.addListMember(listed, to: list.id)
+        let tombstoned = try await store.store(prepared(snapshot("tombstone cleanup", retention: 1)))
+        try await store.favorite(tombstoned, mode: .offline)
+        try await store.favorite(tombstoned, mode: .none)
+
+        let cutoff = fixture.clock.now().wallMilliseconds
+        fixture.clock.advance(2)
+        #expect(try await store.countRecentHistory(since: cutoff) == 1)
+        #expect(try await store.clearRecentHistory(since: cutoff) == 1)
+        let remaining = Set(try await store.search().map(\.id))
+        #expect(remaining == Set([favorite, titled, listed, tombstoned]))
+        #expect(!remaining.contains(plain))
+        try await store.close()
+    }
+
     @Test func twoCharacterSearchMatchesBodyBeyondPreview() async throws {
         let fixture = HistoryFixture(); defer { fixture.remove() }
         let store = try fixture.store()

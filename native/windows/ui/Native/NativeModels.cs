@@ -234,6 +234,7 @@ public sealed class ClipboardItem
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("kind")] public string Kind { get; set; } = "text";
     [JsonPropertyName("title")] public string Title { get; set; } = "";
+    [JsonPropertyName("customTitle")] public string CustomTitle { get; set; } = "";
     [JsonPropertyName("preview")] public string Preview { get; set; } = "";
     [JsonPropertyName("formatLabel")] public string FormatLabel { get; set; } = "纯文本";
     [JsonPropertyName("source")] public string Source { get; set; } = "本机";

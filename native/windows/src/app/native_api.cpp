@@ -786,6 +786,14 @@ DFW_API void dfw_clear_history(DfwHandle* handle) {
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::clearHistory});
 }
 
+DFW_API void dfw_clear_history_recent(DfwHandle* handle, int days) {
+    if (!handle || !handle->engine || days <= 0) return;
+    EngineCommand cmd;
+    cmd.kind = EngineCommand::Kind::clearHistoryRecent;
+    cmd.days = static_cast<std::uint32_t>(days);
+    handle->engine->post(std::move(cmd));
+}
+
 DFW_API void dfw_create_list(DfwHandle* handle, const char* name_utf8) {
     if (!handle || !handle->engine || !name_utf8) return;
     handle->engine->post(EngineCommand{

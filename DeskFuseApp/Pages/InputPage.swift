@@ -620,6 +620,18 @@ struct ScreenCanvasView: View {
         model.onlineIncludedScreenSessions.first { $0.inputRemoteDisplays.isEmpty }
     }
 
+    private var onlineCandidate: TrustedPeer? {
+        model.availableScreenCandidatePeers.first { peer in
+            guard model.session(for: peer)?.mainActive == true else { return false }
+            if let status = model.inputEnvironment?.peerStatuses.first(where: {
+                $0.fingerprint == peer.deviceID.fingerprint
+            }), case .otherLocation = status.scope {
+                return false
+            }
+            return true
+        }
+    }
+
     private var screenCount: Int {
         if let layout = model.routingLayout {
             let unavailable = model.unavailableLayoutDisplays(layout)
@@ -675,6 +687,10 @@ struct ScreenCanvasView: View {
             message = "已添加 \(pendingScreen.peer.name)，正在等待对方发送屏幕信息"
             actionTitle = "管理屏幕"
             action = onAddScreen
+        } else if let onlineCandidate {
+            message = "\(onlineCandidate.name) 已在线，尚未加入屏幕排布"
+            actionTitle = "加入"
+            action = { model.addPeerToScreenLayout(onlineCandidate.deviceID.fingerprint) }
         } else if model.peers.isEmpty {
             message = "先配对另一台电脑，即可添加屏幕"
             actionTitle = "前往设备"
