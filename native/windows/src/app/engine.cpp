@@ -1118,6 +1118,20 @@ void Engine::handleCommand(const EngineCommand& command) {
             appendLog("已清理 " + std::to_string(removed) + " 条历史记录");
             break;
         }
+        case EngineCommand::Kind::clearHistoryRecent: {
+            std::size_t removed = 0;
+            const auto now = epochMs();
+            const auto days = command.days > 0 ? command.days : 1;
+            const auto span = static_cast<std::uint64_t>(days) * 86'400'000ULL;
+            const auto since = now > span ? now - span : 0;
+            {
+                std::lock_guard lock(historyMutex_);
+                removed = history_.clearRecent(since, now);
+            }
+            appendLog("已清理最近 " + std::to_string(days) + " 天内的 " +
+                      std::to_string(removed) + " 条历史记录");
+            break;
+        }
         case EngineCommand::Kind::createList: {
             std::string createdId;
             {
@@ -4079,6 +4093,15 @@ void Engine::sendLocalClipboard(bool force) {
 
 void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats, bool force) {
     if (!config_.clipboardEnabled || !identity_) return;
+    // Automatic broadcasts only originate from a genuine local copy. A
+    // receiver's clipboard echo must never be forwarded to another peer.
+    if (!force) {
+        const auto fp = fingerprintClipboard(formats);
+        if (remoteApplyGuard_.shouldSuppress(fp, nowMs())) {
+            appendLog("跳过远端剪贴板回写广播", "INFO", "clipboard");
+            return;
+        }
+    }
     const bool primaryReady =
         mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0;
     bool meshReady = false;

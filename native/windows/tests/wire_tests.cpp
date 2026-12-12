@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -462,6 +464,48 @@ static void testClipboardHistory() {
     CHECK(reloaded.lists().empty());
     CHECK(reloaded.deleteItem(*id1));
     CHECK(reloaded.items().size() == 1);
+}
+
+static void testClipboardRecentCleanup() {
+    const auto dir = std::filesystem::temp_directory_path() / ("dfw-recent-cleanup-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code cleanupError;
+    std::filesystem::remove_all(dir, cleanupError);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code e;
+            std::filesystem::remove_all(path, e);
+        }
+    } cleanup{dir};
+
+    auto toBytes = [](std::string_view s) {
+        return Bytes(reinterpret_cast<const std::uint8_t*>(s.data()),
+                     reinterpret_cast<const std::uint8_t*>(s.data()) + s.size());
+    };
+    ClipboardHistoryStore store(dir.string());
+    store.load();
+    const auto old = store.record({{"public.utf8-plain-text", toBytes("old")}}, "本机", false, 1000);
+    const auto plain = store.record({{"public.utf8-plain-text", toBytes("recent plain")}}, "本机", false, 10000);
+    const auto favorite = store.record({{"public.utf8-plain-text", toBytes("recent favorite")}}, "本机", false, 11000);
+    const auto listed = store.record({{"public.utf8-plain-text", toBytes("recent listed")}}, "本机", false, 12000);
+    const auto synced = store.record({{"public.utf8-plain-text", toBytes("recent synced")}}, "本机", false, 13000);
+    CHECK(old && plain && favorite && listed && synced);
+    CHECK(store.toggleFavorite(*favorite, 11100));
+    const auto listId = store.createList("保留", 12100);
+    CHECK(!listId.empty());
+    CHECK(store.toggleItemInList(*listed, listId, 12200));
+    CHECK(store.toggleFavorite(*synced, 13100));
+    CHECK(store.toggleFavorite(*synced, 13200));
+
+    CHECK(store.clearRecent(9000, 14000) == 1);
+    const auto remaining = store.items();
+    CHECK(remaining.size() == 4);
+    const auto has = [&](const std::string& id) {
+        return std::any_of(remaining.begin(), remaining.end(),
+                           [&](const ClipboardHistoryItem& item) { return item.id == id; });
+    };
+    CHECK(has(*old) && has(*favorite) && has(*listed) && has(*synced));
+    CHECK(!has(*plain));
 }
 
 static void testInputEnvironmentLeaseWire() {
@@ -1681,7 +1725,9 @@ static void testRemoteApplyGuard() {
     nextNext.beforeShift = sha256(Bytes(sequence.begin() + 6, sequence.end() - 3));
     nextNext.afterShift = next.beforeShift;
     CHECK(guard.shouldSuppress(image(nextNext, 7), 5100));
-    CHECK(!guard.shouldSuppress(image(next, 6), 12000));
+    // A late re-encode is still the same remote item and must stay suppressed.
+    CHECK(guard.shouldSuppress(image(next, 6), 12000));
+    CHECK(guard.shouldSuppress(image(nextNext, 8), 60000));
 
     auto text = [](const std::string& value) {
         return computeClipboardFingerprint(
@@ -1691,7 +1737,7 @@ static void testRemoteApplyGuard() {
     guard.note(text("remote"), 1000);
     CHECK(guard.shouldSuppress(text("remote"), 1200));
     CHECK(!guard.shouldSuppress(text("local"), 1300));
-    CHECK(!guard.shouldSuppress(text("remote"), 12000));
+    CHECK(guard.shouldSuppress(text("remote"), 12000));
 }
 
 static void testClipboardImageLoopBreakerAndSemanticDedupe() {
@@ -3582,6 +3628,7 @@ int main(int argc, char** argv) {
     testInputRoleMachine();
     testMeshInputElection();
     testRemoteApplyGuard();
+    testClipboardRecentCleanup();
     testInputRoleMachineSceneProximityAndSsid();
     testLanDiscoveryWire();
     testServerMuxRoundTrip();

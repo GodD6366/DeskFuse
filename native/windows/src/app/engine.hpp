@@ -162,6 +162,7 @@ struct EngineCommand {
         deleteHistoryItem,
         deleteHistoryItems,
         clearHistory,
+        clearHistoryRecent,
         createList,
         renameList,
         deleteList,
@@ -195,6 +196,7 @@ struct EngineCommand {
     std::string host;
     std::uint16_t port = 0;
     bool enabled = false;
+    std::uint32_t days = 0;
     CaptureEvent capture;
     EdgeSample edgeSample;
     double dx = 0;

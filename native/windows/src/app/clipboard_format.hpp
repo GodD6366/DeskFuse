@@ -149,9 +149,6 @@ struct ClipboardFingerprint {
 // or offered to another peer, even when the OS re-encodes the bitmap.
 class RemoteApplyGuard {
   public:
-    static constexpr std::uint64_t kWindowMs = 5000;
-    static constexpr std::uint64_t kMaximumMs = 10000;
-
     void note(const ClipboardFingerprint& fingerprint, std::uint64_t nowMs);
     bool shouldSuppress(const ClipboardFingerprint& fingerprint, std::uint64_t nowMs);
     void clear() { entries_.clear(); }
@@ -159,7 +156,6 @@ class RemoteApplyGuard {
   private:
     struct Entry {
         ClipboardFingerprint fingerprint;
-        std::uint64_t firstMs = 0;
         std::uint64_t seenMs = 0;
     };
     std::vector<Entry> entries_;

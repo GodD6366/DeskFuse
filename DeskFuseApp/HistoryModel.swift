@@ -1268,6 +1268,12 @@ final class HistoryModel: ObservableObject {
         var unprotectedCount: Int { unprotectedEntries.count }
     }
 
+    struct AgeCleanupPlan: Identifiable {
+        let days: Int
+        let count: Int
+        var id: Int { days }
+    }
+
     static func deletionPlan(for entries: [HistoryEntry]) -> PendingDeletion? {
         var seen = Set<UUID>()
         let unique = entries.filter { seen.insert($0.id).inserted }
@@ -1286,6 +1292,7 @@ final class HistoryModel: ObservableObject {
     @Published var isSelecting = false
     @Published var selectedIDs: Set<UUID> = []
     @Published var pendingDeletion: PendingDeletion?
+    @Published var pendingAgeCleanup: AgeCleanupPlan?
     @Published var detail: HistoryDetail?
     @Published var thumbnail: NSImage?
     @Published var loading = false
@@ -1648,6 +1655,40 @@ final class HistoryModel: ObservableObject {
             requestDelete(selectedEntries)
         } else if let entry = selected {
             requestDelete([entry])
+        }
+    }
+
+    func prepareAgeCleanup(days: Int) async {
+        guard let session = runtime.session, days > 0, !actionBusy else { return }
+        do {
+            let count = try await session.countRecentHistory(recentDays: UInt32(days))
+            guard count > 0 else {
+                showNotice("最近 \(days) 天没有可清理的记录")
+                return
+            }
+            pendingAgeCleanup = AgeCleanupPlan(days: days, count: count)
+        } catch {
+            self.error = HistoryPresentation.recovery(error)
+        }
+    }
+
+    func performAgeCleanup(_ plan: AgeCleanupPlan) async {
+        guard let session = runtime.session, !actionBusy else { return }
+        pendingAgeCleanup = nil
+        await action {
+            let removed = try await session.clearRecentHistory(recentDays: UInt32(plan.days))
+            guard removed > 0 else {
+                self.showNotice("最近 \(plan.days) 天没有可清理的记录")
+                return
+            }
+            self.selectedIDs.removeAll()
+            self.isSelecting = false
+            self.selection = nil
+            self.detail = nil
+            self.thumbnail = nil
+            self.runtime.historyChanged()
+            await self.refresh()
+            self.showNotice("已清理最近 \(plan.days) 天内的 \(removed) 条记录")
         }
     }
 

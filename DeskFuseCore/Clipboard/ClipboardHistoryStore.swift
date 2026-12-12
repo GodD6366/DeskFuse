@@ -143,8 +143,8 @@ public struct HistoryEntry: Sendable {
         self.ocrMatched = ocrMatched
     }
 
-    /// Whether this entry is protected by user organization (favorite or custom list membership).
-    public var isCollectionProtected: Bool { favorite || !listIDs.isEmpty }
+    /// Whether this entry is protected by user organization (favorite, custom title, or custom list membership).
+    public var isCollectionProtected: Bool { favorite || !title.isEmpty || !listIDs.isEmpty }
 }
 
 public struct HistoryRemovalOptions: OptionSet, Sendable, Equatable {
@@ -158,7 +158,7 @@ public struct HistoryRemovalOptions: OptionSet, Sendable, Equatable {
     public static let withdrawActiveOffers = HistoryRemovalOptions(rawValue: 1 << 0)
     /// Release durable current-clipboard protection pins on the removed entries.
     public static let releaseCurrentPin = HistoryRemovalOptions(rawValue: 1 << 1)
-    /// Allow deleting entries that are favorited or belong to custom lists.
+    /// Allow deleting entries that are favorited, custom-titled, or belong to custom lists.
     public static let includeProtectedCollections = HistoryRemovalOptions(rawValue: 1 << 2)
 
     /// Explicit deletion for regular history entries (non-favorite and not in any custom list).
@@ -1332,6 +1332,67 @@ public actor ClipboardHistoryStore {
         return removed
     }
 
+    /// Counts entries inside a recent window that a user-initiated cleanup may
+    /// remove. Favorites, custom titles, list members, protected entries and
+    /// content with collection-sync metadata (tombstones) are always excluded.
+    public func countRecentHistory(since cutoffMilliseconds: Int64) throws -> Int {
+        try db.rows(
+            """
+            SELECT h.id FROM history h
+            WHERE h.last_used>=?
+              AND h.favorite=0 AND h.offline_favorite=0 AND h.title=''
+              AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
+              AND NOT EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
+              AND NOT EXISTS (SELECT 1 FROM history_entry_sync s WHERE s.content_hash=h.content_hash)
+            ORDER BY h.last_used DESC,h.id
+            """,
+            [.integer(cutoffMilliseconds)]
+        ).count
+    }
+
+    /// Deletes unprotected entries from a recent window in bounded transactions.
+    /// Collection-sync tombstones are never removed here.
+    @discardableResult
+    public func clearRecentHistory(since cutoffMilliseconds: Int64, batchSize: Int = 500) throws -> Int {
+        guard batchSize > 0 else { throw HistoryError.invalidData }
+        let ids = try db.rows(
+            """
+            SELECT h.id FROM history h
+            WHERE h.last_used>=?
+              AND h.favorite=0 AND h.offline_favorite=0 AND h.title=''
+              AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
+              AND NOT EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
+              AND NOT EXISTS (SELECT 1 FROM history_entry_sync s WHERE s.content_hash=h.content_hash)
+            ORDER BY h.last_used DESC,h.id
+            """,
+            [.integer(cutoffMilliseconds)]
+        ).compactMap { $0["id"]?.text }
+        guard !ids.isEmpty else { return 0 }
+        var removed = 0
+        for start in stride(from: 0, to: ids.count, by: batchSize) {
+            let chunk = ids[start..<min(start + batchSize, ids.count)]
+            let now = try instant()
+            var batchRemoved = 0
+            try db.transaction {
+                for id in chunk {
+                    if try isProtected(id, now: now.uptimeMilliseconds) { continue }
+                    try recordSyncEntryDeletion(historyID: id, now: now.wallMilliseconds)
+                    try delete(id)
+                    batchRemoved += 1
+                }
+                if batchRemoved > 0 { try dropOrphanBlobs() }
+            }
+            removed += batchRemoved
+        }
+        guard removed > 0 else { return 0 }
+        try sweepFiles()
+        try reconcileDeadlines()
+        try checkpointDatabase(.truncate)
+        try reclaimPages(maximumPages: 4096)
+        invalidateDiskUsage()
+        return removed
+    }
+
     public func updateLimits(_ newLimits: HistoryLimits) throws {
         let now = try instant()
         limits = newLimits
@@ -1716,6 +1777,7 @@ public actor ClipboardHistoryStore {
         if !options.contains(.includeProtectedCollections) {
             if try db.scalar("SELECT favorite FROM history WHERE id=?", [.text(id)]) == 1 { return true }
             if try db.scalar("SELECT COUNT(*) FROM history_list_members WHERE history_id=?", [.text(id)]) > 0 { return true }
+            if try db.scalar("SELECT COUNT(*) FROM history WHERE id=? AND title<>''", [.text(id)]) > 0 { return true }
         }
         if !options.contains(.releaseCurrentPin) {
             if try db.scalar("SELECT COUNT(*) FROM protections WHERE history_id=? AND kind='current'", [.text(id)]) > 0 { return true }

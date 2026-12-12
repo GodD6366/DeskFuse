@@ -894,6 +894,15 @@ final class DevicesModel: ObservableObject {
                 } else {
                     self.peers.append(record)
                 }
+                // Pairing a first computer should put its screen on the canvas
+                // without a second trip through the add-screen popover. An
+                // explicit scene exclusion is never overridden.
+                if self.includedScreenPeers.isEmpty,
+                   self.runtime?.preferences.hasExplicitScreenIncludedPeers(
+                       forSceneKey: self.currentInputSceneStorageKey
+                   ) != true {
+                    self.addPeerToScreenLayout(record.deviceID.fingerprint)
+                }
                 self.broadcastNetworkMembership()
                 guard role == .acceptor else { return }
                 Task { [weak self, weak opened] in

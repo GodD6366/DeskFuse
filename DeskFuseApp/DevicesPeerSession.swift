@@ -2328,6 +2328,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 self.inputRemoteTopology = generation
                 self.inputRemoteDisplays = displays
+                DFLog.info("input", "收到 \(self.peer.name) 的屏幕信息：\(displays.count) 台")
                 self.restoringScreenLayout = true
                 if let saved = self.runtime?.preferences.screenLayouts[self.peer.deviceID.fingerprint] {
                     if displays.contains(where: { $0.id == saved.remoteDisplayID }) {

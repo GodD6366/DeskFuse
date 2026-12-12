@@ -166,6 +166,23 @@ struct ClipboardPageView: View {
         } message: {
             Text(deletionDialogMessage)
         }
+        .confirmationDialog(
+            model.pendingAgeCleanup.map { "清理最近 \($0.days) 天内的记录？" } ?? "清理历史记录？",
+            isPresented: Binding(
+                get: { model.pendingAgeCleanup != nil },
+                set: { if !$0 { model.pendingAgeCleanup = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let plan = model.pendingAgeCleanup {
+                Button("清理 \(plan.count) 条", role: .destructive) {
+                    Task { await model.performAgeCleanup(plan) }
+                }
+            }
+            Button("取消", role: .cancel) { model.pendingAgeCleanup = nil }
+        } message: {
+            Text("收藏、已命名、已加入列表、正在使用和同步保留的记录会保留。清理后无法恢复。")
+        }
         .confirmationDialog("删除这个列表？", isPresented: Binding(
             get: { pendingListDelete != nil },
             set: { if !$0 { pendingListDelete = nil } }
@@ -212,6 +229,9 @@ struct ClipboardPageView: View {
         guard let plan = model.pendingDeletion else { return "删除后无法恢复。" }
         if plan.totalCount == 1, let entry = plan.entries.first {
             let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
+            if !entry.title.isEmpty {
+                return "这条记录已命名。删除后将清除名称，且无法恢复。"
+            }
             switch (entry.favorite, !entry.listIDs.isEmpty) {
             case (true, true):
                 let listsText = listNames.isEmpty ? "自定义列表" : "列表「\(listNames.joined(separator: "、"))」"
@@ -226,9 +246,9 @@ struct ClipboardPageView: View {
             }
         }
         if plan.unprotectedCount == 0 {
-            return "这 \(plan.totalCount) 条记录均已收藏或属于自定义列表，删除后将同时取消收藏并从列表中移除，且无法恢复。"
+            return "这 \(plan.totalCount) 条记录均已收藏、已命名或属于自定义列表，删除后将同时清除这些标记并从列表中移除，且无法恢复。"
         }
-        return "其中 \(plan.protectedCount) 条已收藏或属于自定义列表，删除后将同时取消收藏并从列表中移除，且无法恢复。"
+        return "其中 \(plan.protectedCount) 条已收藏、已命名或属于自定义列表，删除后将同时清除这些标记并从列表中移除，且无法恢复。"
     }
 
     @ViewBuilder private var captureNotice: some View {
@@ -444,6 +464,10 @@ struct ClipboardPageView: View {
                         Button("刷新") { Task { await model.refresh() } }
                         Button("清除筛选") { clearFilters() }
                             .disabled(model.kind == nil && !model.favorites && model.listID == nil && model.query.isEmpty)
+                        Divider()
+                        Button("清理最近 1 天…") { Task { await model.prepareAgeCleanup(days: 1) } }
+                        Button("清理最近 7 天…") { Task { await model.prepareAgeCleanup(days: 7) } }
+                        Button("清理最近 30 天…") { Task { await model.prepareAgeCleanup(days: 30) } }
                     } label: {
                         DFIcon(.ellipsis, size: 14)
                             .foregroundStyle(Color.primary.opacity(scheme == .dark ? 0.80 : 0.72))

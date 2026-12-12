@@ -35,9 +35,11 @@ private struct ClipboardImageSignature {
     }
 
     func matches(_ previous: Self) -> Bool {
-        width == previous.width && height == previous.height &&
-            ((previous.beforeShift != previous.afterShift && afterShift == previous.beforeShift) ||
-             (beforeShift == previous.beforeShift && afterShift == previous.afterShift))
+        guard width == previous.width, height == previous.height else { return false }
+        if beforeShift == previous.beforeShift && afterShift == previous.afterShift { return true }
+        // Accept a one-pixel shift in either direction. Decoding order differs
+        // between AppKit, Windows DIB and screen-capture providers.
+        return afterShift == previous.beforeShift || beforeShift == previous.afterShift
     }
 }
 
@@ -93,11 +95,8 @@ public actor HistorySession {
     private var captureGate = CancellableGate()
     private struct RemoteApply {
         var signature: ClipboardEchoSignature
-        let first: ContinuousClock.Instant
         var seen: ContinuousClock.Instant
     }
-    private static let remoteEchoWindow: Duration = .seconds(5)
-    private static let remoteEchoMaximum: Duration = .seconds(10)
     private var recentRemoteApplies: [RemoteApply] = []
     private var remoteImageQuietUntil: ContinuousClock.Instant?
     private var remoteImageQuietStarted: ContinuousClock.Instant?
@@ -170,6 +169,20 @@ public actor HistorySession {
     public func renameList(_ id: String, to name: String) async throws { try requireOpen(); try await store.renameList(id, to: name) }
     public func deleteList(_ id: String) async throws { try requireOpen(); try await store.deleteList(id) }
     public func addListMember(_ historyID: UUID, to listID: String) async throws { try requireOpen(); try await store.addListMember(historyID, to: listID) }
+    /// User-initiated cleanup for a recent window. Favorites, custom titles,
+    /// list members, protected entries and collection-sync tombstones remain.
+    public func countRecentHistory(recentDays: UInt32) async throws -> Int {
+        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - Int64(recentDays) * 86_400_000
+        return try await store.countRecentHistory(since: cutoff)
+    }
+
+    @discardableResult
+    public func clearRecentHistory(recentDays: UInt32) async throws -> Int {
+        try requireOpen()
+        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - Int64(recentDays) * 86_400_000
+        return try await store.clearRecentHistory(since: cutoff)
+    }
+
     public func removeListMember(_ historyID: UUID, from listID: String) async throws { try requireOpen(); try await store.removeListMember(historyID, from: listID) }
     public func collectionSyncSnapshot(includePayloads: Bool = true) async throws -> ClipboardCollectionSyncSnapshot {
         try requireOpen()
@@ -250,15 +263,13 @@ public actor HistorySession {
             remoteImageQuietStarted = now
             remoteImageQuietUntil = now.advanced(by: .seconds(3))
         }
-        recentRemoteApplies.removeAll { $0.first.duration(to: now) > Self.remoteEchoMaximum }
-        if let index = recentRemoteApplies.firstIndex(where: { $0.signature.matches(signature) }) {
-            recentRemoteApplies[index].signature = signature
-            recentRemoteApplies[index].seen = now
-        } else {
-            recentRemoteApplies.append(RemoteApply(signature: signature, first: now, seen: now))
-            if recentRemoteApplies.count > 8 {
-                recentRemoteApplies.removeFirst(recentRemoteApplies.count - 8)
-            }
+        // A receiver must never publish remote content again. Keep the identity
+        // for the lifetime of the session (bounded) instead of trusting a short
+        // time window: OS re-encodes and DIB/PNG conversions can arrive late.
+        recentRemoteApplies.removeAll { $0.signature.matches(signature) }
+        recentRemoteApplies.append(RemoteApply(signature: signature, seen: now))
+        if recentRemoteApplies.count > 32 {
+            recentRemoteApplies.removeFirst(recentRemoteApplies.count - 32)
         }
     }
 
@@ -269,14 +280,23 @@ public actor HistorySession {
             let started = remoteImageQuietStarted ?? now
             remoteImageQuietUntil = Swift.max(until,
                 Swift.min(now.advanced(by: .seconds(2)), started.advanced(by: .seconds(8))))
+            // Track each re-encode so late echoes still match after the window.
+            if let index = recentRemoteApplies.firstIndex(where: { $0.signature.matches(signature) }) {
+                recentRemoteApplies[index].signature = signature
+                recentRemoteApplies[index].seen = now
+            } else {
+                recentRemoteApplies.append(RemoteApply(signature: signature, seen: now))
+                if recentRemoteApplies.count > 32 {
+                    recentRemoteApplies.removeFirst(recentRemoteApplies.count - 32)
+                }
+            }
             return true
         }
-        recentRemoteApplies.removeAll { $0.first.duration(to: now) > Self.remoteEchoMaximum }
         for index in recentRemoteApplies.indices where
-            recentRemoteApplies[index].seen.duration(to: now) <= Self.remoteEchoWindow &&
             recentRemoteApplies[index].signature.matches(signature) {
             recentRemoteApplies[index].signature = signature
             recentRemoteApplies[index].seen = now
+            DFLog.info("clipboard", "已抑制远端剪贴板回写，不再入库或广播")
             return true
         }
         return false

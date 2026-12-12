@@ -427,6 +427,18 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         };
 
         var toolbarRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        var cleanupBtn = new Button
+        {
+            Style = DFTheme.Style("DFSecondaryButton"),
+            Content = "清理",
+            Padding = new Thickness(10, 4, 10, 4),
+            MinHeight = 28,
+            CornerRadius = new CornerRadius(9),
+            FontSize = 12,
+        };
+        ToolTipService.SetToolTip(cleanupBtn, "按时间清理历史记录");
+        cleanupBtn.Click += (_, _) => ShowCleanupFlyout(cleanupBtn);
+        toolbarRight.Children.Add(cleanupBtn);
         toolbarRight.Children.Add(_selectModeBtn);
         toolbarRight.Children.Add(modeSwitchWrap);
         Grid.SetColumn(toolbarRight, 1);
@@ -725,6 +737,58 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _batchBar.Child = barGrid;
     }
 
+    private void ShowCleanupFlyout(Button anchor)
+    {
+        var flyout = new MenuFlyout();
+        foreach (var days in new[] { 1, 7, 30 })
+        {
+            var item = new MenuFlyoutItem { Text = $"清理最近 {days} 天…" };
+            item.Click += (_, _) => PromptRecentCleanup(days);
+            flyout.Items.Add(item);
+        }
+        flyout.ShowAt(anchor);
+    }
+
+    private async void PromptRecentCleanup(int days)
+    {
+        if (_deleteDialogOpen || XamlRoot is null) return;
+        long cutoff = DateTimeOffset.Now.AddDays(-days).ToUnixTimeMilliseconds();
+        int candidates = _history.Items.Count(item =>
+            item.CreatedAtMs >= cutoff &&
+            !item.Favorite &&
+            string.IsNullOrEmpty(item.CustomTitle) &&
+            (item.ListIds is null || item.ListIds.Count == 0));
+        if (candidates == 0)
+        {
+            _shell.ShowToast($"最近 {days} 天没有可清理的记录");
+            return;
+        }
+        _deleteDialogOpen = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot,
+                Title = $"清理最近 {days} 天内的记录？",
+                Content = $"将清理约 {candidates} 条记录。收藏、已命名、已加入列表、正在使用和同步保留的记录会保留，清理后无法恢复。",
+                PrimaryButtonText = "清理",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+            };
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            {
+                _shell.Engine.ClearHistoryRecent(days);
+                _shell.ShowToast($"已清理最近 {days} 天内的记录");
+                _shell.RefreshNow();
+            }
+        }
+        finally
+        {
+            _deleteDialogOpen = false;
+        }
+    }
+
     private void ResetSelectionOnFilterChange()
     {
         if (!_selectionMode && _selectedIds.Count == 0) return;
@@ -734,7 +798,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     }
 
     private static bool IsProtectedItem(ClipboardItem item) =>
-        item.Favorite || (item.ListIds is not null && item.ListIds.Count > 0);
+        item.Favorite || !string.IsNullOrEmpty(item.CustomTitle) ||
+        (item.ListIds is not null && item.ListIds.Count > 0);
 
     private void UpdateBatchBar()
     {
@@ -753,7 +818,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
         _batchCountText.Text = $"已选 {count} 条";
         _batchCountText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
-        _batchProtectedHint.Text = protectedCount > 0 ? $"含 {protectedCount} 条收藏/列表" : "";
+        _batchProtectedHint.Text = protectedCount > 0 ? $"含 {protectedCount} 条收藏/命名/列表" : "";
         _batchProtectedHint.Visibility = protectedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
         _batchProtectedHint.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
 
@@ -1714,11 +1779,12 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             {
                 if (favCount > 0 && listCount > 0) detail = "这条记录已收藏且已加入自定义列表，删除后将从收藏和列表中移除并同步到已配对设备。";
                 else if (favCount > 0) detail = "这条记录已收藏，删除后将从收藏中移除并同步到已配对设备。";
+                else if (!string.IsNullOrEmpty(targets[0].CustomTitle)) detail = "这条记录已命名，删除后将清除名称并同步到已配对设备。";
                 else detail = "这条记录已加入自定义列表，删除后将从所属列表移除并同步到已配对设备。";
             }
             else
             {
-                detail = $"选中的 {targets.Count} 条记录中包含 {protectedItems.Count} 条已收藏或已加入列表的记录，删除后将一并移除并同步到已配对设备。";
+                detail = $"选中的 {targets.Count} 条记录中包含 {protectedItems.Count} 条已收藏、已命名或已加入列表的记录，删除后将一并移除并同步到已配对设备。";
             }
 
             var dialog = new ContentDialog
@@ -1733,7 +1799,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             };
             if (unprotectedItems.Count > 0)
             {
-                dialog.SecondaryButtonText = $"仅删除未收藏和未分组的 {unprotectedItems.Count} 条";
+                dialog.SecondaryButtonText = $"仅删除未收藏、未命名和未分组的 {unprotectedItems.Count} 条";
             }
 
             var result = await dialog.ShowAsync();
