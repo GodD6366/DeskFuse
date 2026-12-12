@@ -1619,6 +1619,66 @@ static void testClipboardEchoGuardAndLoopBreaker() {
     }
 }
 
+static void testClipboardImageLoopBreakerAndSemanticDedupe() {
+    auto imageFormats = [](std::uint8_t tag) {
+        std::map<std::string, Bytes> m;
+        m["public.png"] = Bytes{0x89, 'P', 'N', 'G', tag};
+        return m;
+    };
+
+    // Screenshot tools and cross-device re-encoding change image bytes on every
+    // hop while the visible content stays the same. Four image captures in the
+    // burst window must trip the breaker even when every semantic hash differs.
+    ClipboardEchoGuard guard;
+    for (int i = 0; i < 3; ++i) {
+        const auto fp = computeClipboardFingerprint(
+            imageFormats(static_cast<std::uint8_t>(i)), Bytes{static_cast<std::uint8_t>(i)});
+        const auto decision = guard.evaluateLocalCapture(fp, false, 10'000 + i * 250);
+        CHECK(!decision.ignore && !decision.loopTripped);
+        guard.recordLocalCommitted(fp, 10'000 + i * 250);
+    }
+    const auto fourth = computeClipboardFingerprint(imageFormats(4), Bytes{4});
+    auto decision = guard.evaluateLocalCapture(fourth, false, 10'750);
+    CHECK(decision.ignore && decision.loopTripped);
+    const auto fifth = computeClipboardFingerprint(imageFormats(5), Bytes{5});
+    decision = guard.evaluateLocalCapture(fifth, false, 11'000);
+    CHECK(decision.ignore && !decision.loopTripped);
+
+    // Remote applies run through the same guard before they are recorded.
+    ClipboardEchoGuard remoteGuard;
+    for (int i = 0; i < 3; ++i) {
+        const auto fp = computeClipboardFingerprint(
+            imageFormats(10 + i), Bytes{static_cast<std::uint8_t>(10 + i)});
+        const auto remote = remoteGuard.evaluateRemoteApply(fp, 20'000 + i * 250);
+        CHECK(!remote.ignore && !remote.loopTripped);
+        remoteGuard.recordRemoteApplied(fp, {}, 20'000 + i * 250);
+    }
+    const auto remoteFourth =
+        computeClipboardFingerprint(imageFormats(20), Bytes{20});
+    const auto remoteDecision = remoteGuard.evaluateRemoteApply(remoteFourth, 20'750);
+    CHECK(remoteDecision.ignore && remoteDecision.loopTripped);
+
+    // A re-encoded PNG with the same decoded pixels reuses the recent history
+    // item instead of adding another card; a later capture is a new item.
+    const auto base = std::filesystem::temp_directory_path() /
+                      ("dfw_clip_image_dedupe_" + uuidString(randomUuid()));
+    std::filesystem::create_directories(base);
+    {
+        ClipboardHistoryStore store(base.string());
+        const std::map<std::string, Bytes> pngA{{"public.png", Bytes{0x89, 'P', 'N', 'G', 1}}};
+        const std::map<std::string, Bytes> pngB{{"public.png", Bytes{0x89, 'P', 'N', 'G', 2}}};
+        const auto first = store.record(pngA, "本机", false, 30'000, "pixel-key");
+        const auto second = store.record(pngB, "本机", false, 30'500, "pixel-key");
+        CHECK(first && second && *first == *second);
+        CHECK(store.items().size() == 1);
+        const auto later = store.record(pngB, "本机", false, 41'000, "pixel-key");
+        CHECK(later && *later != *second);
+        CHECK(store.items().size() == 2);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+}
+
 static std::string lowerHex(std::span<const std::uint8_t> bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string out;
@@ -3429,6 +3489,7 @@ int main(int argc, char** argv) {
     testClipboardHistoryCreateListWithItem();
     testCfHtmlStripAndWrapRoundTrip();
     testClipboardEchoGuardAndLoopBreaker();
+    testClipboardImageLoopBreakerAndSemanticDedupe();
     testClipboardCollectionSyncWireAndDigestVector();
     testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
     testEngineClipboardBusyRetryAndLimits();

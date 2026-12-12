@@ -482,7 +482,8 @@ void Engine::resetClipboardRetry() {
 }
 
 std::optional<std::string> Engine::recordLocalHistoryWithDiagnostics(
-    const std::map<std::string, Bytes>& formats) {
+    const std::map<std::string, Bytes>& formats,
+    const std::string& imageSemanticKey) {
     for (const auto& [type, bytes] : formats) {
         if (bytes.size() > kClipboardHistoryMaxBlobBytes) {
             appendLog("剪贴板格式 " + type + " 超过历史记录 " +
@@ -492,7 +493,7 @@ std::optional<std::string> Engine::recordLocalHistoryWithDiagnostics(
         }
     }
     std::lock_guard lock(historyMutex_);
-    return history_.record(formats, "本机", false, epochMs());
+    return history_.record(formats, "本机", false, epochMs(), imageSemanticKey);
 }
 
 void Engine::run() {
@@ -528,7 +529,7 @@ void Engine::run() {
         if (initialClip.hasSnapshot()) {
             const auto fp = fingerprintClipboard(initialClip.snapshot.formats);
             echoGuard_.recordLocalCommitted(fp, nowMs());
-            recordLocalHistoryWithDiagnostics(initialClip.snapshot.formats);
+            recordLocalHistoryWithDiagnostics(initialClip.snapshot.formats, hex(fp.semanticHash));
         } else if (initialClip.status == ClipboardReadStatus::openFailed) {
             clipboardRetrySerial_ = clipboardSerialSeen_;
             clipboardRetryAttempts_ = 1;
@@ -3976,7 +3977,8 @@ void Engine::clipboardTick(std::uint64_t now) {
                         } else if (!decision.ignore) {
                             echoGuard_.recordLocalCommitted(fp, now);
                             const auto recordedId =
-                                recordLocalHistoryWithDiagnostics(readResult.snapshot.formats);
+                                recordLocalHistoryWithDiagnostics(readResult.snapshot.formats,
+                                                                  hex(fp.semanticHash));
                             if (recordedId) {
                                 std::string summary = readResult.captureSummary;
                                 if (summary.empty()) {
@@ -4310,7 +4312,11 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         !job.sourceName.empty() ? job.sourceName : (config_.peerName.empty() ? std::string("Mac") : config_.peerName);
     try {
         const auto incomingFp = fingerprintClipboard(job.downloaded);
-        if (echoGuard_.shouldIgnoreRemoteApply(incomingFp)) {
+        const auto echoDecision = echoGuard_.evaluateRemoteApply(incomingFp, nowMs());
+        if (echoDecision.ignore) {
+            if (echoDecision.loopTripped) {
+                appendLog("检测到远端图片剪贴板循环，已自动阻断重复同步");
+            }
             if (!job.offer.contentHash.empty()) {
                 lastOfferedHash_ = job.offer.contentHash;
                 for (auto& [_, s] : meshSessions_) {
@@ -4323,7 +4329,8 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         // local clipboard changed meanwhile (aligned with macOS commit 6cbd3bf).
         {
             std::lock_guard lock(historyMutex_);
-            history_.record(job.downloaded, sourceName, true, epochMs());
+            history_.record(job.downloaded, sourceName, true, epochMs(),
+                            hex(incomingFp.semanticHash));
         }
         const auto currentSerial = platform_.clipboardSerial();
         if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&

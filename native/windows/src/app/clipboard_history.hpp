@@ -45,6 +45,9 @@ struct ClipboardHistoryItem {
     std::string imageBlobFile;
     std::string rtfBlobFile;
     std::string htmlBlobFile;
+    // In-memory visual identity (decoded pixel hash) used to collapse
+    // cross-device PNG/DIB re-encodings within a short capture burst.
+    std::string imageSemanticKey;
     std::uint32_t imageWidth = 0;
     std::uint32_t imageHeight = 0;
     std::vector<SyncedClipboardFormat> expectedFormats;
@@ -76,7 +79,8 @@ class ClipboardHistoryStore {
     // by updating timestamp and bumping to top. Returns item id if recorded.
     std::optional<std::string> record(const std::map<std::string, Bytes>& formats,
                                       const std::string& source, bool isRemote,
-                                      std::uint64_t nowEpochMs);
+                                      std::uint64_t nowEpochMs,
+                                      const std::string& imageSemanticKey = {});
 
     std::optional<std::map<std::string, Bytes>> loadFormats(const std::string& itemId) const;
     std::string loadText(const std::string& itemId) const;

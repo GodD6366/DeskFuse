@@ -445,7 +445,8 @@ class Engine {
     void clipboardTick(std::uint64_t now);
     void resetClipboardRetry();
     std::optional<std::string> recordLocalHistoryWithDiagnostics(
-        const std::map<std::string, Bytes>& formats);
+        const std::map<std::string, Bytes>& formats,
+        const std::string& imageSemanticKey = {});
     ClipboardFingerprint fingerprintClipboard(const std::map<std::string, Bytes>& formats);
     bool anyClipboardPeerReady() const;
     void sendLocalClipboard(bool force = false);
