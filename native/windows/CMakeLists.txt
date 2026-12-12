@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(DeskFuseWindows LANGUAGES CXX)
+project(DeskFuseWindows LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +26,10 @@ set(DFW_CORE_SOURCES
 
 add_library(dfw-core STATIC ${DFW_CORE_SOURCES})
 target_include_directories(dfw-core PUBLIC src)
+add_library(dfw-sqlite STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(dfw-sqlite PUBLIC third_party/sqlite)
+target_compile_definitions(dfw-sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION=1)
+target_link_libraries(dfw-core PUBLIC dfw-sqlite)
 
 if(WIN32)
     find_package(OpenSSL REQUIRED)

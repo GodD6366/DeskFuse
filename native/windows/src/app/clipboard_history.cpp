@@ -268,7 +268,13 @@ std::size_t estimateSyncedEntryJsonBytes(const SyncedClipboardEntry& e) {
 }  // namespace
 
 ClipboardHistoryStore::ClipboardHistoryStore(std::string dataDirectory)
-    : directory_(std::move(dataDirectory)) {}
+    : directory_(std::move(dataDirectory)) {
+    openDatabase();
+}
+
+ClipboardHistoryStore::~ClipboardHistoryStore() {
+    if (database_) sqlite3_close(database_);
+}
 
 void ClipboardHistoryStore::setSyncActorId(std::string actorId) {
     if (!actorId.empty()) syncActorId_ = std::move(actorId);
@@ -284,6 +290,367 @@ std::filesystem::path ClipboardHistoryStore::blobsDir() const {
 
 std::filesystem::path ClipboardHistoryStore::indexPath() const {
     return historyDir() / "index.json";
+}
+
+std::filesystem::path ClipboardHistoryStore::databasePath() const {
+    return historyDir() / "history.sqlite";
+}
+
+bool ClipboardHistoryStore::openDatabase() {
+    if (database_) return true;
+    std::error_code ec;
+    std::filesystem::create_directories(historyDir(), ec);
+    if (ec) return false;
+    const auto path = pathToUtf8(databasePath());
+    if (sqlite3_open_v2(path.c_str(), &database_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                        nullptr) != SQLITE_OK) {
+        if (database_) sqlite3_close(database_);
+        database_ = nullptr;
+        return false;
+    }
+    sqlite3_busy_timeout(database_, 2000);
+    return initializeDatabase();
+}
+
+bool ClipboardHistoryStore::initializeDatabase() {
+    if (!database_) return false;
+    const char* schema = R"sql(
+        PRAGMA journal_mode=WAL;
+        PRAGMA synchronous=NORMAL;
+        PRAGMA foreign_keys=ON;
+        PRAGMA busy_timeout=2000;
+        CREATE TABLE IF NOT EXISTS metadata (
+            key TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS items (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            custom_title TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            format_label TEXT NOT NULL,
+            source TEXT NOT NULL,
+            is_remote INTEGER NOT NULL,
+            byte_count INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            favorite INTEGER NOT NULL,
+            content_hash TEXT NOT NULL,
+            text_blob_file TEXT NOT NULL,
+            image_blob_file TEXT NOT NULL,
+            rtf_blob_file TEXT NOT NULL,
+            html_blob_file TEXT NOT NULL,
+            image_width INTEGER NOT NULL,
+            image_height INTEGER NOT NULL,
+            sort_order INTEGER NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS items_content_hash ON items(content_hash);
+        CREATE INDEX IF NOT EXISTS items_order ON items(sort_order);
+        CREATE TABLE IF NOT EXISTS lists (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS item_lists (
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            PRIMARY KEY(item_id, list_id)
+        );
+        CREATE INDEX IF NOT EXISTS item_lists_list ON item_lists(list_id, position, item_id);
+        CREATE TABLE IF NOT EXISTS expected_formats (
+            item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+            type TEXT NOT NULL,
+            byte_count INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            PRIMARY KEY(item_id, type)
+        );
+        CREATE TABLE IF NOT EXISTS list_syncs (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            updated_by TEXT NOT NULL,
+            deleted INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS entry_syncs (
+            content_hash TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            title_updated_at_ms INTEGER NOT NULL,
+            title_updated_by TEXT NOT NULL,
+            favorite INTEGER NOT NULL,
+            favorite_updated_at_ms INTEGER NOT NULL,
+            favorite_updated_by TEXT NOT NULL,
+            deleted_at_ms INTEGER NOT NULL,
+            deleted_by TEXT NOT NULL,
+            last_used_ms INTEGER NOT NULL,
+            source_app_id TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS entry_memberships (
+            content_hash TEXT NOT NULL REFERENCES entry_syncs(content_hash) ON DELETE CASCADE,
+            list_id TEXT NOT NULL,
+            present INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL,
+            updated_by TEXT NOT NULL,
+            PRIMARY KEY(content_hash, list_id)
+        );
+    )sql";
+    return sqlite3_exec(database_, schema, nullptr, nullptr, nullptr) == SQLITE_OK;
+}
+
+bool ClipboardHistoryStore::loadDatabase() {
+    if (!database_) return false;
+    auto text = [](sqlite3_stmt* statement, int column) -> std::string {
+        const auto* value = sqlite3_column_text(statement, column);
+        const auto length = sqlite3_column_bytes(statement, column);
+        return value && length > 0 ? std::string(reinterpret_cast<const char*>(value), length) : std::string();
+    };
+    auto integer = [](sqlite3_stmt* statement, int column) -> std::int64_t {
+        return sqlite3_column_int64(statement, column);
+    };
+    auto prepare = [&](const char* sql, sqlite3_stmt** statement) {
+        return sqlite3_prepare_v2(database_, sql, -1, statement, nullptr) == SQLITE_OK;
+    };
+    auto step = [](sqlite3_stmt* statement) { return sqlite3_step(statement) == SQLITE_ROW; };
+
+    items_.clear();
+    lists_.clear();
+    listSyncs_.clear();
+    entrySyncs_.clear();
+    cachedCollectionDigest_.clear();
+    cachedMissingBlobs_.clear();
+    cachedDigestCollectionRevision_ = UINT64_MAX;
+    cachedMissingBlobsRevision_ = UINT64_MAX;
+    blobMetaCache_.clear();
+
+    sqlite3_stmt* statement = nullptr;
+    if (!prepare("SELECT id,kind,title,custom_title,preview,format_label,source,is_remote,"
+                 "byte_count,created_at_ms,favorite,content_hash,text_blob_file,image_blob_file,"
+                 "rtf_blob_file,html_blob_file,image_width,image_height FROM items ORDER BY sort_order,id",
+                 &statement)) return false;
+    while (step(statement)) {
+        ClipboardHistoryItem item;
+        item.id = text(statement, 0);
+        item.kind = text(statement, 1);
+        item.title = text(statement, 2);
+        item.customTitle = text(statement, 3);
+        item.preview = text(statement, 4);
+        item.formatLabel = text(statement, 5);
+        item.source = text(statement, 6);
+        item.isRemote = integer(statement, 7) != 0;
+        item.byteCount = static_cast<std::uint64_t>(std::max<std::int64_t>(0, integer(statement, 8)));
+        item.createdAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, integer(statement, 9)));
+        item.favorite = integer(statement, 10) != 0;
+        item.contentHashHex = text(statement, 11);
+        item.textBlobFile = text(statement, 12);
+        item.imageBlobFile = text(statement, 13);
+        item.rtfBlobFile = text(statement, 14);
+        item.htmlBlobFile = text(statement, 15);
+        item.imageWidth = static_cast<std::uint32_t>(std::max<std::int64_t>(0, integer(statement, 16)));
+        item.imageHeight = static_cast<std::uint32_t>(std::max<std::int64_t>(0, integer(statement, 17)));
+        items_.push_back(std::move(item));
+    }
+    sqlite3_finalize(statement);
+
+    if (!prepare("SELECT id,name,created_at_ms,position,updated_at_ms FROM lists ORDER BY position,id",
+                 &statement)) return false;
+    while (step(statement)) {
+        ClipboardList list;
+        list.id = text(statement, 0);
+        list.name = text(statement, 1);
+        list.createdAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, integer(statement, 2)));
+        list.position = integer(statement, 3);
+        list.updatedAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, integer(statement, 4)));
+        lists_.push_back(std::move(list));
+    }
+    sqlite3_finalize(statement);
+
+    std::map<std::string, ClipboardHistoryItem*> itemsByID;
+    for (auto& item : items_) itemsByID[item.id] = &item;
+    if (!prepare("SELECT item_id,list_id FROM item_lists ORDER BY item_id,position,list_id", &statement)) return false;
+    while (step(statement)) {
+        auto item = itemsByID.find(text(statement, 0));
+        if (item != itemsByID.end()) item->second->listIds.push_back(text(statement, 1));
+    }
+    sqlite3_finalize(statement);
+
+    if (!prepare("SELECT item_id,type,byte_count,sha256 FROM expected_formats ORDER BY item_id,type",
+                 &statement)) return false;
+    while (step(statement)) {
+        auto item = itemsByID.find(text(statement, 0));
+        if (item == itemsByID.end()) continue;
+        item->second->expectedFormats.push_back(SyncedClipboardFormat{
+            text(statement, 1), static_cast<std::int64_t>(std::max<std::int64_t>(0, integer(statement, 2))),
+            text(statement, 3)});
+    }
+    sqlite3_finalize(statement);
+
+    if (!prepare("SELECT id,name,position,created_at_ms,updated_at_ms,updated_by,deleted FROM list_syncs ORDER BY id",
+                 &statement)) return false;
+    while (step(statement)) {
+        SyncedClipboardList list;
+        list.id = text(statement, 0);
+        list.name = text(statement, 1);
+        list.position = integer(statement, 2);
+        list.createdAtMs = integer(statement, 3);
+        list.updatedAtMs = integer(statement, 4);
+        list.updatedBy = text(statement, 5);
+        list.deleted = integer(statement, 6) != 0;
+        listSyncs_[list.id] = std::move(list);
+    }
+    sqlite3_finalize(statement);
+
+    if (!prepare("SELECT content_hash,title,title_updated_at_ms,title_updated_by,favorite,"
+                 "favorite_updated_at_ms,favorite_updated_by,deleted_at_ms,deleted_by,last_used_ms,source_app_id "
+                 "FROM entry_syncs ORDER BY content_hash", &statement)) return false;
+    while (step(statement)) {
+        SyncedClipboardEntry entry;
+        entry.contentHash = text(statement, 0);
+        entry.title = text(statement, 1);
+        entry.titleUpdatedAtMs = integer(statement, 2);
+        entry.titleUpdatedBy = text(statement, 3);
+        entry.favorite = integer(statement, 4) != 0;
+        entry.favoriteUpdatedAtMs = integer(statement, 5);
+        entry.favoriteUpdatedBy = text(statement, 6);
+        entry.deletedAtMs = integer(statement, 7);
+        entry.deletedBy = text(statement, 8);
+        entry.lastUsedMs = integer(statement, 9);
+        entry.sourceAppID = text(statement, 10);
+        entrySyncs_[entry.contentHash] = std::move(entry);
+    }
+    sqlite3_finalize(statement);
+
+    if (!prepare("SELECT content_hash,list_id,present,position,updated_at_ms,updated_by "
+                 "FROM entry_memberships ORDER BY content_hash,list_id", &statement)) return false;
+    while (step(statement)) {
+        auto entry = entrySyncs_.find(text(statement, 0));
+        if (entry == entrySyncs_.end()) continue;
+        entry->second.memberships.push_back(SyncedClipboardMembership{
+            text(statement, 1), integer(statement, 2) != 0, integer(statement, 3),
+            integer(statement, 4), text(statement, 5)});
+    }
+    sqlite3_finalize(statement);
+
+    revision_ = 1;
+    collectionRevision_ = 1;
+    if (prepare("SELECT key,value FROM metadata", &statement)) {
+        while (step(statement)) {
+            const auto key = text(statement, 0);
+            if (key == "revision") revision_ = static_cast<std::uint64_t>(std::max<std::int64_t>(1, integer(statement, 1)));
+            if (key == "collection_revision") collectionRevision_ = static_cast<std::uint64_t>(std::max<std::int64_t>(1, integer(statement, 1)));
+        }
+        sqlite3_finalize(statement);
+    }
+    syncMetadataBackfilled_ = true;
+    return true;
+}
+
+bool ClipboardHistoryStore::saveDatabase() const {
+    if (!database_) return false;
+    auto exec = [&](const char* sql) { return sqlite3_exec(database_, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
+    if (!exec("BEGIN IMMEDIATE; DELETE FROM item_lists; DELETE FROM expected_formats; DELETE FROM entry_memberships; "
+              "DELETE FROM items; DELETE FROM lists; DELETE FROM list_syncs; DELETE FROM entry_syncs;")) {
+        sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return false;
+    }
+    auto bindText = [](sqlite3_stmt* statement, int index, const std::string& value) {
+        return sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+    };
+    auto bindInteger = [](sqlite3_stmt* statement, int index, std::int64_t value) {
+        return sqlite3_bind_int64(statement, index, value) == SQLITE_OK;
+    };
+    auto insert = [&](const char* sql, const auto& bind) {
+        sqlite3_stmt* statement = nullptr;
+        if (sqlite3_prepare_v2(database_, sql, -1, &statement, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        const bool bound = bind(statement);
+        const bool done = bound && sqlite3_step(statement) == SQLITE_DONE;
+        sqlite3_finalize(statement);
+        return done;
+    };
+    bool ok = true;
+    for (std::size_t index = 0; ok && index < items_.size(); ++index) {
+        const auto& item = items_[index];
+        ok = insert("INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+            return bindText(s, 1, item.id) && bindText(s, 2, item.kind) && bindText(s, 3, item.title) &&
+                   bindText(s, 4, item.customTitle) && bindText(s, 5, item.preview) && bindText(s, 6, item.formatLabel) &&
+                   bindText(s, 7, item.source) && bindInteger(s, 8, item.isRemote) && bindInteger(s, 9, item.byteCount) &&
+                   bindInteger(s, 10, item.createdAtMs) && bindInteger(s, 11, item.favorite) && bindText(s, 12, item.contentHashHex) &&
+                   bindText(s, 13, item.textBlobFile) && bindText(s, 14, item.imageBlobFile) && bindText(s, 15, item.rtfBlobFile) &&
+                   bindText(s, 16, item.htmlBlobFile) && bindInteger(s, 17, item.imageWidth) && bindInteger(s, 18, item.imageHeight) &&
+                   bindInteger(s, 19, static_cast<std::int64_t>(index));
+        });
+        for (const auto& format : item.expectedFormats) {
+            ok = ok && insert("INSERT INTO expected_formats(item_id,type,byte_count,sha256) VALUES(?,?,?,?)", [&](sqlite3_stmt* s) {
+                return bindText(s, 1, item.id) && bindText(s, 2, format.type) && bindInteger(s, 3, format.byteCount) && bindText(s, 4, format.sha256);
+            });
+        }
+    }
+    for (std::size_t index = 0; ok && index < lists_.size(); ++index) {
+        const auto& list = lists_[index];
+        ok = insert("INSERT INTO lists VALUES(?,?,?,?,?)", [&](sqlite3_stmt* s) {
+            return bindText(s, 1, list.id) && bindText(s, 2, list.name) && bindInteger(s, 3, list.createdAtMs) &&
+                   bindInteger(s, 4, list.position) && bindInteger(s, 5, list.updatedAtMs);
+        });
+    }
+    for (const auto& item : items_) {
+        if (!ok) break;
+        for (std::size_t position = 0; position < item.listIds.size(); ++position) {
+            const auto& listID = item.listIds[position];
+            ok = insert("INSERT INTO item_lists(item_id,list_id,position) VALUES(?,?,?)", [&](sqlite3_stmt* s) {
+                return bindText(s, 1, item.id) && bindText(s, 2, listID) &&
+                       bindInteger(s, 3, static_cast<std::int64_t>(position));
+            });
+            if (!ok) break;
+        }
+    }
+    for (const auto& [_, list] : listSyncs_) {
+        if (!ok) break;
+        ok = insert("INSERT INTO list_syncs VALUES(?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+            return bindText(s, 1, list.id) && bindText(s, 2, list.name) && bindInteger(s, 3, list.position) &&
+                   bindInteger(s, 4, list.createdAtMs) && bindInteger(s, 5, list.updatedAtMs) && bindText(s, 6, list.updatedBy) &&
+                   bindInteger(s, 7, list.deleted);
+        });
+    }
+    for (const auto& [_, entry] : entrySyncs_) {
+        if (!ok) break;
+        ok = insert("INSERT INTO entry_syncs VALUES(?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+            return bindText(s, 1, entry.contentHash) && bindText(s, 2, entry.title) && bindInteger(s, 3, entry.titleUpdatedAtMs) &&
+                   bindText(s, 4, entry.titleUpdatedBy) && bindInteger(s, 5, entry.favorite) && bindInteger(s, 6, entry.favoriteUpdatedAtMs) &&
+                   bindText(s, 7, entry.favoriteUpdatedBy) && bindInteger(s, 8, entry.deletedAtMs) && bindText(s, 9, entry.deletedBy) &&
+                   bindInteger(s, 10, entry.lastUsedMs) && bindText(s, 11, entry.sourceAppID);
+        });
+        for (const auto& membership : entry.memberships) {
+            if (!ok) break;
+            ok = insert("INSERT INTO entry_memberships VALUES(?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+                return bindText(s, 1, entry.contentHash) && bindText(s, 2, membership.listID) && bindInteger(s, 3, membership.present) &&
+                       bindInteger(s, 4, membership.position) && bindInteger(s, 5, membership.updatedAtMs) && bindText(s, 6, membership.updatedBy);
+            });
+        }
+    }
+    if (ok) {
+        ok = insert("INSERT OR REPLACE INTO metadata(key,value) VALUES('revision',?)", [&](sqlite3_stmt* s) {
+            return bindInteger(s, 1, revision_);
+        });
+    }
+    if (ok) {
+        ok = insert("INSERT OR REPLACE INTO metadata(key,value) VALUES('collection_revision',?)", [&](sqlite3_stmt* s) {
+            return bindInteger(s, 1, collectionRevision_);
+        });
+    }
+    if (ok) {
+        ok = insert("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_imported',1)", [&](sqlite3_stmt*) { return true; });
+    }
+    if (!ok || !exec("COMMIT")) {
+        sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return false;
+    }
+    return true;
 }
 
 std::int64_t ClipboardHistoryStore::nextSyncTs(std::uint64_t nowEpochMs,
@@ -305,10 +672,27 @@ void ClipboardHistoryStore::load() {
     blobMetaCache_.clear();
     std::error_code ec;
     const auto path = indexPath();
+    if (openDatabase()) {
+        bool legacyImported = false;
+        sqlite3_stmt* marker = nullptr;
+        if (sqlite3_prepare_v2(database_,
+                               "SELECT value FROM metadata WHERE key='legacy_imported'",
+                               -1, &marker, nullptr) == SQLITE_OK) {
+            legacyImported = sqlite3_step(marker) == SQLITE_ROW;
+            sqlite3_finalize(marker);
+        }
+        if (legacyImported || !std::filesystem::exists(path, ec)) {
+            if (loadDatabase()) {
+                if (!legacyImported) saveDatabase();
+                return;
+            }
+        }
+    }
     if (!std::filesystem::exists(path, ec)) {
         syncMetadataBackfilled_ = true;
         ++collectionRevision_;
         ++revision_;
+        save();
         return;
     }
     std::ifstream in(path, std::ios::binary);
@@ -457,142 +841,24 @@ void ClipboardHistoryStore::load() {
     }
 
     // Migrate schema 1 hashes (which lacked the domain prefix) to match macOS canonical contentHash.
-    bool migrated = false;
     if (schema < 2) {
         for (auto& item : items_) {
             if (auto formats = loadFormats(item.id); formats && !formats->empty()) {
                 const auto updatedHash = toHex(canonicalHash(*formats));
                 if (updatedHash != item.contentHashHex) {
                     item.contentHashHex = updatedHash;
-                    migrated = true;
                 }
             }
         }
     }
     ensureBackfilledSyncMetadata();
-    if (migrated) save();
     ++collectionRevision_;
     ++revision_;
+    save();
 }
 
 void ClipboardHistoryStore::save() const {
-    try {
-        std::error_code ec;
-        std::filesystem::create_directories(historyDir(), ec);
-
-        Json::Array listsJson;
-        for (const auto& list : lists_) {
-            Json::Object obj;
-            obj["id"] = Json(list.id);
-            obj["name"] = Json(list.name);
-            obj["createdAtMs"] = Json(static_cast<std::int64_t>(list.createdAtMs));
-            obj["position"] = Json(list.position);
-            obj["updatedAtMs"] = Json(static_cast<std::int64_t>(list.updatedAtMs));
-            listsJson.emplace_back(std::move(obj));
-        }
-
-        Json::Array itemsJson;
-        for (const auto& item : items_) {
-            Json::Object obj;
-            obj["id"] = Json(item.id);
-            obj["kind"] = Json(item.kind);
-            obj["title"] = Json(item.title);
-            obj["customTitle"] = Json(item.customTitle);
-            obj["preview"] = Json(item.preview);
-            obj["formatLabel"] = Json(item.formatLabel);
-            obj["source"] = Json(item.source);
-            obj["isRemote"] = Json(item.isRemote);
-            obj["byteCount"] = Json(static_cast<std::int64_t>(item.byteCount));
-            obj["createdAtMs"] = Json(static_cast<std::int64_t>(item.createdAtMs));
-            obj["favorite"] = Json(item.favorite);
-            obj["contentHashHex"] = Json(item.contentHashHex);
-            obj["textBlobFile"] = Json(item.textBlobFile);
-            obj["imageBlobFile"] = Json(item.imageBlobFile);
-            obj["rtfBlobFile"] = Json(item.rtfBlobFile);
-            obj["htmlBlobFile"] = Json(item.htmlBlobFile);
-            obj["imageWidth"] = Json(static_cast<std::int64_t>(item.imageWidth));
-            obj["imageHeight"] = Json(static_cast<std::int64_t>(item.imageHeight));
-            Json::Array lids;
-            for (const auto& lid : item.listIds) lids.emplace_back(lid);
-            obj["listIds"] = Json(std::move(lids));
-            if (!item.expectedFormats.empty()) {
-                Json::Array exp;
-                for (const auto& f : item.expectedFormats) {
-                    Json::Object fo;
-                    fo["type"] = Json(f.type);
-                    fo["byteCount"] = Json(f.byteCount);
-                    fo["sha256"] = Json(f.sha256);
-                    exp.emplace_back(std::move(fo));
-                }
-                obj["expectedFormats"] = Json(std::move(exp));
-            }
-            itemsJson.emplace_back(std::move(obj));
-        }
-
-        Json::Array listSyncsJson;
-        for (const auto& [_, s] : listSyncs_) {
-            Json::Object obj;
-            obj["id"] = Json(s.id);
-            obj["name"] = Json(s.name);
-            obj["position"] = Json(s.position);
-            obj["createdAtMs"] = Json(s.createdAtMs);
-            obj["updatedAtMs"] = Json(s.updatedAtMs);
-            obj["updatedBy"] = Json(s.updatedBy);
-            obj["deleted"] = Json(s.deleted);
-            listSyncsJson.emplace_back(std::move(obj));
-        }
-
-        Json::Array entrySyncsJson;
-        for (const auto& [_, s] : entrySyncs_) {
-            Json::Object obj;
-            obj["contentHash"] = Json(s.contentHash);
-            obj["title"] = Json(s.title);
-            obj["titleUpdatedAtMs"] = Json(s.titleUpdatedAtMs);
-            obj["titleUpdatedBy"] = Json(s.titleUpdatedBy);
-            obj["favorite"] = Json(s.favorite);
-            obj["favoriteUpdatedAtMs"] = Json(s.favoriteUpdatedAtMs);
-            obj["favoriteUpdatedBy"] = Json(s.favoriteUpdatedBy);
-            obj["deletedAtMs"] = Json(s.deletedAtMs);
-            obj["deletedBy"] = Json(s.deletedBy);
-            obj["lastUsedMs"] = Json(s.lastUsedMs);
-            Json::Array ms;
-            for (const auto& m : s.memberships) {
-                Json::Object mo;
-                mo["listID"] = Json(m.listID);
-                mo["present"] = Json(m.present);
-                mo["position"] = Json(m.position);
-                mo["updatedAtMs"] = Json(m.updatedAtMs);
-                mo["updatedBy"] = Json(m.updatedBy);
-                ms.emplace_back(std::move(mo));
-            }
-            obj["memberships"] = Json(std::move(ms));
-            entrySyncsJson.emplace_back(std::move(obj));
-        }
-
-        Json::Object root;
-        root["schema"] = Json(2);
-        root["lists"] = Json(std::move(listsJson));
-        root["items"] = Json(std::move(itemsJson));
-        root["listSyncs"] = Json(std::move(listSyncsJson));
-        root["entrySyncs"] = Json(std::move(entrySyncsJson));
-
-        const auto serialized = Json(std::move(root)).dump();
-        const auto target = indexPath();
-        auto temp = target;
-        temp += ".tmp";
-        {
-            std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-            if (!out) return;
-            out.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-            out.flush();
-        }
-        std::filesystem::rename(temp, target, ec);
-        if (ec) {
-            std::filesystem::remove(target, ec);
-            std::filesystem::rename(temp, target, ec);
-        }
-    } catch (...) {
-    }
+    (void)saveDatabase();
 }
 
 void ClipboardHistoryStore::populateItemMetadataFromFormats(

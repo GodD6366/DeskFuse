@@ -35,6 +35,9 @@ DeskFuse Windows preview
 OpenSSL 3.5.4 is statically linked for TLS 1.3, P-256 and SHA-256.
 OpenSSL is licensed under the Apache License 2.0:
 https://www.openssl.org/source/license.html
+SQLite 3.54.1 is statically linked for the Windows clipboard history database.
+SQLite is dedicated to the public domain:
+https://www.sqlite.org/copyright.html
 NOTICE
 (cd "$ARTIFACTS" && rm -f DeskFuse-Windows-x64.zip && zip -q -r DeskFuse-Windows-x64.zip DeskFuse-Windows-x64)
 echo "artifact: $ARTIFACTS/DeskFuse-Windows-x64.zip"
