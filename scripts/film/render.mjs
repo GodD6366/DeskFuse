@@ -17,6 +17,9 @@ try {
     'three.js': 'node_modules/three/build/three.module.js',
     'three.core.js': 'node_modules/three/build/three.core.js',
     'icon.png': '../../web/public/assets/icon.png',
+    ...Object.fromEntries(
+      ['apps', 'mic', 'history'].map((name) => [name + '.png', 'native/' + name + '.png']),
+    ),
   }
   await page.route('**/*', (route) => {
     const name = new URL(route.request().url()).pathname.slice(1)
@@ -73,7 +76,7 @@ try {
     try {
       await page.evaluate(async () => {
         let sent
-        for (let i = 0; i < 3600; i++) {
+        for (let i = 0; i < 3240; i++) {
           const data = draw(i / 60)
             .toDataURL('image/jpeg', 0.97)
             .split(',')[1]

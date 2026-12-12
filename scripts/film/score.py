@@ -5,7 +5,7 @@ import wave
 import numpy as np
 
 rate = 48000
-mix = np.zeros((60 * rate, 2))
+mix = np.zeros((54 * rate, 2))
 rng = np.random.default_rng(42)
 tau = np.pi * 2
 
@@ -47,7 +47,7 @@ def wash(start, duration, pan):
 # D major, 120 bpm. Voicings leave the upper register for gesture cues.
 chords = [(31, 54, 57, 59, 62), (35, 54, 57, 61, 62),
           (38, 52, 54, 57, 61), (33, 52, 56, 59, 61)]
-for bar in range(28):
+for bar in range(25):
     start = bar*2
     root, *notes = chords[bar % 4]
     t = time(3.2)
@@ -56,7 +56,7 @@ for bar in range(28):
         pad = np.sin(phase) + .45*np.sin(phase*1.003) + .12*np.sin(phase*2)
         pad *= np.sin(np.pi*t/3.2)**1.5
         add(start, pad, .042, (j-1.5)*.45)
-    if bar < 3:
+    if bar < 2:
         chime(start+.25, notes[-1]+12, .105, .4-bar*.32, .82)
         continue
     for beat in range(4):
@@ -78,19 +78,20 @@ for bar in range(28):
         n = notes[[0, 2, 1, 3][j]] + (12 if bar >= 8 else 0)
         chime(start+slot*.25, n, .06 if j else .085, -.45+.3*j, .29)
 
-for at in (5.95, 8.8, 12.35, 17, 20.45, 24, 28, 33.4, 39, 42, 49, 55):
+for at in (4.4, 7.5, 10.56, 14, 16.8, 20, 23, 27, 31, 34.25, 39, 46, 50):
     wash(at-.59, 1.08, -.53)
-for at, count, pan in [(5.95, 5, -.48), (9.72, 12, 0), (13.18, 7, .48)]:
+for at, count, pan in [(4.42, 13, -.48), (11.04, 14, .48)]:
     for k in range(count):
         t = time(.07)
         click = rng.normal(size=len(t))*.45 + np.sin(t*tau*rng.uniform(620,970))
-        add(at+.55+(k+1)/6, click*np.exp(-89*t), .094, pan)
-for at, note, pan in [(18.3,74,-.42),(21.8,81,.42),(25.5,78,0),(30,62,-.4),
-                      (31.4,74,-.4),(35.15,69,.4),(36.75,78,.4),(41.6,74,0),(45.25,81,.25)]:
+        add(at+.55+(k+1)/7, click*np.exp(-89*t), .094, pan)
+for at, note, pan in [(8.50,66,-.32),(9.16,73,-.32),(15,74,.42),(18,81,-.42),
+                      (21.5,78,0),(24.5,62,-.4),(25.65,74,-.4),(28.24,69,.4),
+                      (29.55,78,.4),(34,74,0),(39.42,81,.25),(42.45,78,.3)]:
     chime(at, note, .16, pan, .16)
     chime(at+.09, note+7, .084, pan, .2)
 for j, n in enumerate([50, 57, 64, 66, 74, 81]):
-    chime(55.14+j*.19, n, .135, (j-2.5)*.2, 1.14)
+    chime(50.1+j*.19, n, .135, (j-2.5)*.2, 1.14)
 
 mix[-2*rate:] *= np.linspace(1, 0, 2*rate)[:, None]**2
 mix = np.tanh(mix*1.7)

@@ -4,13 +4,19 @@ import GlyphIcon from '../GlyphIcon.vue'
 
 const open = defineModel<boolean>('open', { required: true })
 const dialog = ref<HTMLDialogElement>()
+const video = ref<HTMLVideoElement>()
 const failed = ref(false)
-const film = '/assets/deskfuse-intro-v1.mp4'
+const film = '/assets/deskfuse-intro-v2.mp4'
 
 function show() {
   failed.value = false
   open.value = true
   dialog.value?.showModal()
+}
+
+function onClose() {
+  video.value?.pause()
+  open.value = false
 }
 </script>
 
@@ -23,20 +29,21 @@ function show() {
     <dialog
       ref="dialog"
       class="film"
-      aria-label="DeskFuse 一分钟介绍"
-      @close="open = false"
+      aria-label="DeskFuse 功能介绍"
+      @close="onClose"
       @click.self="dialog?.close()"
     >
       <div class="film__bar">
-        <span>DeskFuse · 01:00</span>
+        <span>DeskFuse · 00:54</span>
         <button type="button" autofocus aria-label="关闭视频" @click="dialog?.close()">×</button>
       </div>
       <p v-if="failed" role="alert">视频加载失败，<a :href="film" download>下载 MP4</a> 后观看。</p>
       <video
         v-else-if="open"
+        ref="video"
         :src="film"
-        poster="/assets/deskfuse-intro-v1.jpg"
-        aria-label="多台电脑，像一台一样使用。演示键鼠跨屏、剪贴板、暂存抽屉和远程应用。"
+        poster="/assets/deskfuse-intro-v2.jpg"
+        aria-label="多台电脑，像一台一样使用。演示键鼠跨屏、剪贴板、暂存抽屉、远程应用和麦克风共享。"
         controls
         playsinline
         autoplay
