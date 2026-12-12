@@ -39,7 +39,7 @@ const groups = [
       <div class="footer__grid">
         <div class="footer__brand">
           <a href="#top" aria-label="回到顶部">
-            <img :src="asset('assets/icon.png')" alt="" width="28" height="28" />
+            <img :src="asset('assets/icon-96.png')" alt="" width="28" height="28" />
             <span>DeskFuse</span>
           </a>
           <p>一套键鼠，管桌上所有电脑。</p>

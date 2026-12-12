@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import SignalField from './components/site/SignalField.vue'
 import SiteNav from './components/site/SiteNav.vue'
-import HeroCross from './components/site/HeroCross.vue'
+import Hero from './components/site/Hero.vue'
 import LabSection from './components/site/LabSection.vue'
 import PrivacySection from './components/site/PrivacySection.vue'
 import CompareSection from './components/site/CompareSection.vue'
@@ -15,7 +15,7 @@ import SiteFooter from './components/site/SiteFooter.vue'
   <SignalField />
   <SiteNav />
   <main id="main" tabindex="-1">
-    <HeroCross />
+    <Hero />
     <LabSection />
     <PrivacySection />
     <CompareSection />

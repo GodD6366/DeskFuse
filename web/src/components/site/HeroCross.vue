@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import GlyphIcon from '../GlyphIcon.vue'
-import IntroFilm from './IntroFilm.vue'
-import { useDownloads } from '../../composables/useDownloads'
 import { useInView, useReducedMotion } from '../../composables/useMotion'
 import { useTheme } from '../../composables/useTheme'
 
 /**
- * 首屏液态玻璃跨屏舞台：
+ * 互动体验区液态玻璃跨屏舞台：
  * - 三台电脑各干各的：Mac mini 写代码、MacBook Pro 看视频、Windows 打纸牌；
  * - 无人操作时自动无缝演示；鼠标移入舞台后平滑切换为指数阻尼亲自控制，滑过屏边触发折射涟漪，
  *   移出后自动平滑回到演示循环；支持暂停与减弱动态效果。
@@ -16,7 +14,6 @@ type Side = 'local' | 'remote' | 'win'
 interface Pt { x: number; y: number }
 interface Box { x: number; y: number; w: number; h: number }
 
-const { tag, prerelease } = useDownloads()
 const { isDark } = useTheme()
 const reduced = useReducedMotion()
 const stage = ref<HTMLElement | null>(null)
@@ -112,7 +109,6 @@ const s = reactive({
 })
 const bursts = ref<{ id: number; x: number; y: number }[]>([])
 const stopped = ref(false)
-const filmOpen = ref(false)
 const manual = ref(false)
 let burstId = 0
 
@@ -285,7 +281,7 @@ function glide(to: Pt, ms: number) {
 }
 
 async function play() {
-  if (running || reduced.value || stopped.value || filmOpen.value || manual.value || !inView.value) return
+  if (running || reduced.value || stopped.value || manual.value || !inView.value) return
   const t = ++token
   running = true
   const ck = () => {
@@ -373,14 +369,14 @@ async function play() {
   }
 }
 
-watch([inView, stopped, reduced, filmOpen], () => {
+watch([inView, stopped, reduced], () => {
   if (reduced.value) {
     stopAuto()
     stopManualLoop()
     manual.value = false
     reset()
     s.typed = upTo(6)
-  } else if (!inView.value || stopped.value || filmOpen.value) {
+  } else if (!inView.value || stopped.value) {
     stopAuto()
   } else if (!manual.value) {
     void play()
@@ -395,23 +391,6 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section id="top" class="hero">
-    <div class="page hero__grid">
-      <div class="hero__copy">
-        <p class="tag">DeskFuse {{ tag }}{{ prerelease ? ' · 预览版' : '' }}</p>
-        <h1>一套键鼠，<br />管桌上<span class="hero__hl">所有电脑</span>。</h1>
-        <p class="hero__lead">
-          几台电脑各干各的：这台写代码，那台看视频，另一台打局牌。鼠标滑过屏幕边缘就能切过去，剪贴板和文件也跟着走。不用注册，局域网直连。
-        </p>
-        <div class="hero__actions">
-          <a class="btn btn--primary" href="#download">免费下载</a>
-          <IntroFilm v-model:open="filmOpen" />
-          <a class="hero__try" href="#lab">往下试试看 ↓</a>
-        </div>
-        <p class="hero__meta">macOS 14+ · Windows 11 · 局域网端到端加密</p>
-      </div>
-
-      <div class="hero__stagewrap">
         <div
           ref="stage"
           class="stage canvas-well"
@@ -555,95 +534,9 @@ onBeforeUnmount(() => {
               <GlyphIcon :name="stopped ? 'play' : 'pause'" :size="12" />
             </button>
           </div>
-      </div>
-    </div>
-  </section>
 </template>
 
 <style scoped>
-.hero {
-  position: relative;
-  display: grid;
-  align-items: center;
-  min-height: 100svh;
-  padding: calc(70px + clamp(24px, 4svh, 44px)) 0 clamp(28px, 4svh, 44px);
-}
-
-.hero__copy {
-  display: grid;
-  gap: 20px;
-  justify-items: start;
-}
-
-.hero h1 {
-  font-size: var(--t-h1);
-  line-height: 1.05;
-  letter-spacing: -0.028em;
-}
-
-.hero__hl {
-  color: var(--accent);
-  white-space: nowrap;
-}
-
-.hero__lead {
-  max-width: 500px;
-  color: var(--text-2);
-  font-size: var(--t-lead);
-  line-height: 1.65;
-}
-
-.hero__actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 4px;
-}
-
-.hero__try {
-  padding: 12px 6px;
-  font-size: var(--t-small);
-  color: var(--text-2);
-}
-
-.hero__try:hover {
-  color: var(--accent-deep);
-}
-
-.hero__meta {
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  letter-spacing: 0.01em;
-}
-
-.hero__stagewrap {
-  min-width: 0;
-  margin-top: clamp(32px, 5vw, 56px);
-}
-
-@media (min-width: 1080px) {
-  .hero {
-    padding-block: calc(70px + clamp(24px, 4svh, 48px)) clamp(24px, 4svh, 48px);
-  }
-
-  .hero__grid {
-    display: grid;
-    grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.22fr);
-    gap: clamp(28px, 3.6vw, 52px);
-    align-items: center;
-  }
-
-  .hero h1 {
-    font-size: clamp(2.45rem, 3.25vw, 3.6rem);
-  }
-
-  .hero__stagewrap {
-    margin-top: 0;
-  }
-}
-
 /* ---------- 舞台（默认浅色液态玻璃三屏；.is-dark 自动切深色三屏） ---------- */
 
 .stage {

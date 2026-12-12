@@ -225,6 +225,16 @@ function drawIconPath(ctx: CanvasRenderingContext2D, name: string, cx: number, c
     ctx.lineTo(16, 13)
     ctx.moveTo(8, 17)
     ctx.lineTo(13, 17)
+  } else if (name === 'keyboard') {
+    ctx.roundRect(2, 5, 20, 14, 3)
+    for (const y of [9, 12]) {
+      for (const x of [6, 10, 14, 18]) {
+        ctx.moveTo(x, y)
+        ctx.lineTo(x + 0.1, y)
+      }
+    }
+    ctx.moveTo(8, 15)
+    ctx.lineTo(16, 15)
   } else if (name === 'folder') {
     ctx.moveTo(3, 7.5)
     ctx.arcTo(3, 6, 4.5, 6, 1.5)
@@ -700,8 +710,31 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 640px) {
-  .lg-dock__tab {
-    padding: 0 14px;
+  /* Fit all five labels without clipping the WebGL texture on narrow screens. */
+  .lg-dock {
+    width: 100%;
+    gap: 0;
+    padding: 3px;
+  }
+
+  .lg-dock__gl,
+  .lg-dock__tab :deep(svg) {
+    display: none;
+  }
+
+  .lg-dock .lg-dock__tab {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding: 0 3px;
+    color: var(--text-2);
+    font-size: clamp(12px, 3.5vw, 14px);
+  }
+
+  .lg-dock .lg-dock__tab.is-active {
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-card);
+    color: var(--text);
+    font-weight: 600;
   }
 }
 </style>

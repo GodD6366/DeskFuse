@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import LiquidGlassDock from './LiquidGlassDock.vue'
 import ClipboardLab from './lab/ClipboardLab.vue'
 import FilesLab from './lab/FilesLab.vue'
@@ -26,6 +26,15 @@ const experiments: Experiment[] = [
     body: '文字、图片、代码、文件，在这台复制、那台就能直接粘，原来的格式也不会丢。历史自动分类，鼠标悬停就能看大预览，收藏和自定义列表也会跨设备同步，连截图里的字都能搜出来。',
     try: '在左边的 Mac mini 点一下「复制」，再到右边搜「发票」——截图里的字也能找到。',
     note: '历史只存在你自己的电脑里，不上传云端',
+  },
+  {
+    id: 'cross',
+    name: '键鼠',
+    icon: 'keyboard',
+    title: '鼠标到哪，键盘就跟到哪。',
+    body: '按桌上的位置排好屏幕，光标滑过边缘就能操作另一台电脑。',
+    try: '把鼠标移到右边的屏幕，点一下暂停视频，再移到左下角出牌。',
+    note: '支持 Mac 和 Windows 之间切换',
   },
   {
     id: 'files',
@@ -59,6 +68,7 @@ const experiments: Experiment[] = [
 
 const components: Record<string, unknown> = {
   clipboard: ClipboardLab,
+  cross: defineAsyncComponent(() => import('./HeroCross.vue')),
   files: FilesLab,
   mic: MicLab,
   remote: RemoteLab,
