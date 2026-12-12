@@ -1,0 +1,9 @@
+{
+  "name": "deskfuse-film",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "1.66.0",
+    "three": "0.187.0"
+  }
+}

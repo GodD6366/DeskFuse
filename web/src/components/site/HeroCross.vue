@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import GlyphIcon from '../GlyphIcon.vue'
+import IntroFilm from './IntroFilm.vue'
 import { useDownloads } from '../../composables/useDownloads'
 import { useInView, useReducedMotion } from '../../composables/useMotion'
 import { useTheme } from '../../composables/useTheme'
@@ -111,6 +112,7 @@ const s = reactive({
 })
 const bursts = ref<{ id: number; x: number; y: number }[]>([])
 const stopped = ref(false)
+const filmOpen = ref(false)
 const manual = ref(false)
 let burstId = 0
 
@@ -283,7 +285,7 @@ function glide(to: Pt, ms: number) {
 }
 
 async function play() {
-  if (running || reduced.value || stopped.value || manual.value || !inView.value) return
+  if (running || reduced.value || stopped.value || filmOpen.value || manual.value || !inView.value) return
   const t = ++token
   running = true
   const ck = () => {
@@ -371,14 +373,14 @@ async function play() {
   }
 }
 
-watch([inView, stopped, reduced], () => {
+watch([inView, stopped, reduced, filmOpen], () => {
   if (reduced.value) {
     stopAuto()
     stopManualLoop()
     manual.value = false
     reset()
     s.typed = upTo(6)
-  } else if (!inView.value || stopped.value) {
+  } else if (!inView.value || stopped.value || filmOpen.value) {
     stopAuto()
   } else if (!manual.value) {
     void play()
@@ -403,7 +405,8 @@ onBeforeUnmount(() => {
         </p>
         <div class="hero__actions">
           <a class="btn btn--primary" href="#download">免费下载</a>
-          <a class="btn btn--glass" href="#lab">往下试试看 ↓</a>
+          <IntroFilm v-model:open="filmOpen" />
+          <a class="hero__try" href="#lab">往下试试看 ↓</a>
         </div>
         <p class="hero__meta">macOS 14+ · Windows 11 · 局域网端到端加密</p>
       </div>
@@ -592,9 +595,20 @@ onBeforeUnmount(() => {
 
 .hero__actions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 10px;
   margin-top: 4px;
+}
+
+.hero__try {
+  padding: 12px 6px;
+  font-size: var(--t-small);
+  color: var(--text-2);
+}
+
+.hero__try:hover {
+  color: var(--accent-deep);
 }
 
 .hero__meta {
