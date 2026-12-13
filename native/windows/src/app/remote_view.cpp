@@ -1,4 +1,5 @@
 #include "app/remote_view.hpp"
+#include "app/remote_host.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +16,7 @@
 namespace dfw {
 namespace {
 constexpr std::size_t maxRecord = 4 * 1024 * 1024;
-constexpr std::uint32_t maxEdge = 2560;
+constexpr std::uint32_t maxDecodedBytes = 16 * 1024 * 1024;
 constexpr wchar_t className[] = L"DeskFuseMacDesktop";
 constexpr CLSID h264Decoder{0x62CE7E72, 0x4C71, 0x4D20, {0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D}};
 
@@ -240,8 +241,8 @@ class Decoder {
             if (FAILED(transform->SetOutputType(0, type.ptr, 0))) continue;
             checked(MFGetAttributeSize(type.ptr, MF_MT_FRAME_SIZE, &width, &height));
             if (FAILED(type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride))) stride = width;
-            if (!width || !height || width > maxEdge || height > maxEdge || width % 2 || height % 2 ||
-                stride < width || stride > maxEdge + 128) throw WireError("桌面画面尺寸无效");
+            if (!width || !height || width > remoteMaxEdge || height > remoteMaxEdge || width % 2 || height % 2 ||
+                stride < width || stride > remoteMaxEdge + 128 || stride * height * 3 / 2 > maxDecodedBytes) throw WireError("桌面画面尺寸无效");
             return;
         }
     }
@@ -256,7 +257,7 @@ class Decoder {
             MFT_OUTPUT_DATA_BUFFER result{};
             const int writeSlot = (latestSlot == 0) ? 1 : 0;
             if (!providesSamples) {
-                if (info.cbSize > 16 * 1024 * 1024) throw WireError("桌面画面缓冲区过大");
+                if (info.cbSize > maxDecodedBytes) throw WireError("桌面画面缓冲区过大");
                 const DWORD needed = std::max<DWORD>(info.cbSize, stride * height * 3 / 2);
                 ensureReusableOutputSample(outputSamples[writeSlot], outputBuffers[writeSlot],
                                            outputCapacities[writeSlot], needed);
@@ -382,8 +383,13 @@ struct RemoteViewWindow::Impl {
     bool canControl() const { return tracking && allowed && !viewOnly; }
     std::vector<std::pair<std::uint32_t, std::wstring>> displays;
     std::uint32_t activeDisplay = 0;
-    unsigned quality = 2;
-    static constexpr std::array qualities{"ultra", "balanced", "smooth"};
+    struct Resolution { const char* wire; const wchar_t* title; };
+    static constexpr std::array resolutions{
+        Resolution{"uhd", L"3840 × 2160 (4K)"}, Resolution{"ultra", L"2560 × 1440"},
+        Resolution{"balanced", L"1920 × 1080"}, Resolution{"smooth", L"1440 × 810"}
+    };
+    bool supports4K = false;
+    unsigned quality = resolutions.size() - 1;
     static constexpr UINT menuCommand = 0x1f10;
     bool handlingFullScreenKey = false;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
@@ -431,7 +437,7 @@ struct RemoteViewWindow::Impl {
 
     enum Command : UINT {
         enterFull = 1, disconnect, refresh, onlyView, lockScreen, nextDisplay,
-        adaptive, actual, fit, ultra, balanced, smooth, firstDisplay
+        adaptive, actual, fit, firstResolution, firstDisplay = firstResolution + resolutions.size()
     };
 
     void showMenu() {
@@ -453,10 +459,16 @@ struct RemoteViewWindow::Impl {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
         if (ready) {
-            const auto picture = submenu(L"画质");
-            AppendMenuW(picture, checked(quality == 0), ultra, L"超清  60 帧");
-            AppendMenuW(picture, checked(quality == 1), balanced, L"高清  60 帧");
-            AppendMenuW(picture, checked(quality == 2), smooth, L"流畅  30 帧");
+            const auto picture = submenu(L"分辨率");
+            if (decoder.hasFrame) {
+                const auto current = L"当前  " + std::to_wstring(decoder.width) + L" × " + std::to_wstring(decoder.height);
+                AppendMenuW(picture, MF_GRAYED, 0, current.c_str());
+                AppendMenuW(picture, MF_SEPARATOR, 0, nullptr);
+            }
+            for (UINT i = 0; i < resolutions.size(); ++i) {
+                const auto flags = checked(quality == i) | (i == 0 && !supports4K ? MF_GRAYED : MF_ENABLED);
+                AppendMenuW(picture, flags, firstResolution + i, resolutions[i].title);
+            }
         }
         const auto size = submenu(L"窗口");
         AppendMenuW(size, checked(scale() == RemoteViewScale::adaptive), adaptive, L"自适应");
@@ -501,9 +513,10 @@ struct RemoteViewWindow::Impl {
             send("systemShortcut", {{"sessionID", uuidString(session)}, {"shortcut", "lockScreen"}});
         } else if (id == refresh) {
             sessionCommand("requestKeyFrame");
-        } else if (id >= ultra && id <= smooth) {
-            quality = id - ultra;
-            send("updateQuality", {{"sessionID", uuidString(session)}, {"quality", qualities[quality]}});
+        } else if (id >= firstResolution && id < firstDisplay) {
+            if (id == firstResolution && !supports4K) return;
+            quality = id - firstResolution;
+            send("updateQuality", {{"sessionID", uuidString(session)}, {"quality", resolutions[quality].wire}});
         } else if ((id == nextDisplay || id >= firstDisplay) && displays.size() > 1) {
             auto index = id - firstDisplay;
             if (id == nextDisplay) {
@@ -532,7 +545,8 @@ struct RemoteViewWindow::Impl {
         if (tracking && notify) {
             sessionCommand("releaseInput"); sessionCommand("stop"); stopStream();
         }
-        tracking = allowed = receivedSurface = false; button = -1;
+        tracking = allowed = receivedSurface = supports4K = false; button = -1;
+        if (quality == 0) quality = 1;
         if (GetCapture() == window) ReleaseCapture();
         inbound.clear(); inboundOffset = 0; decoder.reset(); session = {};
         status = std::move(message);
@@ -560,11 +574,12 @@ struct RemoteViewWindow::Impl {
             session = randomUuid();
             activeDisplay = selected->find("displayID")->asU32();
             send("startDesktop", {{"sessionID", uuidString(session)}, {"displayID", activeDisplay},
-                                  {"quality", qualities[quality]}});
+                                  {"quality", resolutions[quality].wire}});
         } else if (const auto* surface = json->find("surface")) {
             const auto* metadata = surface->find("_0");
             if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == "desktop") {
                 const bool firstSurface = !receivedSurface;
+                supports4K = flag(*metadata, "supports4K");
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
                 if (firstSurface) sessionCommand("requestKeyFrame");
                 if (const auto* id = metadata->find("displayID"); id && id->isInteger()) activeDisplay = id->asU32();
@@ -589,7 +604,7 @@ struct RemoteViewWindow::Impl {
         const auto width = loadLE16(data + 18), height = loadLE16(data + 20);
         const auto vps = loadLE16(data + 46), sps = loadLE16(data + 48), pps = loadLE16(data + 50);
         const auto length = loadLE32(data + 52);
-        if (data[16] != 1 || width == 0 || height == 0 || width > maxEdge || height > maxEdge || vps ||
+        if (data[16] != 1 || !validRemoteFrameSize(width, height) || vps ||
             (key && (!sps || !pps)) || length > 3 * 1024 * 1024 || body.size() != 56u + sps + pps + length)
             throw WireError("Mac 桌面视频格式无效");
         if (!key && (needKeyFrame || sequence != lastSequence + 1)) {

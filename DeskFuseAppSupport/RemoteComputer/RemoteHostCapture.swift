@@ -1215,6 +1215,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 isVirtualDisplay: isVirtualDisplay,
                 showsMenuBar: showsMenuBar,
                 hasMenuBar: hasMenuBar,
+                supports4K: true,
                 applicationState: currentApplicationState
             )
         }
@@ -1415,9 +1416,14 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         let rawH = max(2.0, logicalSize.height * max(1.0, scaleFactor))
         let longEdge = max(rawW, rawH)
         let cap = Double(max(320, maxLongEdge))
-        let factor = longEdge > cap ? (cap / longEdge) : 1.0
-        let evenW = max(2, Int((rawW * factor).rounded()) & ~1)
-        let evenH = max(2, Int((rawH * factor).rounded()) & ~1)
-        return CGSize(width: evenW, height: evenH)
+        // Bound the decoded pixel count as well as the longest edge on tall or square displays.
+        let pixelLimit = 3840.0 * 2160.0
+        let edgeFactor = min(1.0, cap / longEdge)
+        let areaFactor = sqrt(pixelLimit / (rawW * rawH))
+        func even(_ length: Double) -> Int {
+            let scaled = areaFactor < edgeFactor ? length * areaFactor : (length * edgeFactor).rounded()
+            return max(2, Int(scaled) & ~1)
+        }
+        return CGSize(width: even(rawW), height: even(rawH))
     }
 }

@@ -24,12 +24,14 @@ struct RemoteVideoCodecTests {
         } == 0)
     }
 
-    @Test func encoderProducesKeyframeThatSampleBufferBuilderAccepts() async throws {
+    @Test(arguments: [RemoteQualityPreset.balanced, .uhd])
+    func encoderProducesKeyframeThatSampleBufferBuilderAccepts(preset: RemoteQualityPreset) async throws {
+        let (width, height) = preset == .uhd ? (3840, 2160) : (640, 480)
         var pixelBuffer: CVPixelBuffer?
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault,
-            640,
-            480,
+            width,
+            height,
             kCVPixelFormatType_32BGRA,
             [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as CFDictionary,
             &pixelBuffer
@@ -40,8 +42,8 @@ struct RemoteVideoCodecTests {
         if let base = CVPixelBufferGetBaseAddress(buffer) {
             let stride = CVPixelBufferGetBytesPerRow(buffer)
             let bytes = base.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<480 {
-                for x in 0..<640 {
+            for y in 0..<height {
+                for x in 0..<width {
                     let offset = y * stride + x * 4
                     bytes[offset] = UInt8((x + y) & 0xFF)
                     bytes[offset + 1] = UInt8((x * 2) & 0xFF)
@@ -54,7 +56,7 @@ struct RemoteVideoCodecTests {
 
         let sid = UUID()
         let collected = Mutex<[RemoteStreamFrame]>([])
-        let encoder = RemoteVideoEncoder(sessionID: sid, codec: .h264, quality: .balanced) { frame in
+        let encoder = RemoteVideoEncoder(sessionID: sid, codec: .h264, quality: preset) { frame in
             collected.withLock { $0.append(frame) }
         }
         defer { encoder.invalidate() }
@@ -62,7 +64,7 @@ struct RemoteVideoCodecTests {
         encoder.encode(
             pixelBuffer: buffer,
             presentationTime: CMTime(value: 1, timescale: 60),
-            logicalSize: CGSize(width: 320, height: 240)
+            logicalSize: CGSize(width: width / 2, height: height / 2)
         )
 
         // Allow generous headroom for first-run VideoToolbox XPC / AMFI cold-start under build load;
@@ -76,7 +78,7 @@ struct RemoteVideoCodecTests {
         let first = try #require(frames.first)
         #expect(first.sessionID == sid)
         #expect(first.isKeyFrame)
-        #expect(first.pixelWidth == 640 && first.pixelHeight == 480)
+        #expect(first.pixelWidth == width && first.pixelHeight == height)
         #expect(!first.sps.isEmpty && !first.pps.isEmpty && !first.avccBytes.isEmpty)
 
         // Binary round-trip + AVSampleBufferDisplayLayer sample buffer creation.
@@ -87,13 +89,17 @@ struct RemoteVideoCodecTests {
         let builder = RemoteSampleBufferBuilder()
         let sampleBuffer = try #require(try builder.makeSampleBuffer(from: decoded))
         #expect(CMSampleBufferIsValid(sampleBuffer))
+        let format = try #require(CMSampleBufferGetFormatDescription(sampleBuffer))
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+        #expect(dimensions.width == width && dimensions.height == height)
         #expect(CMSampleBufferGetTotalSampleSize(sampleBuffer) == first.avccBytes.count)
 
         // A delta frame after a sequence gap references a frame the viewer never saw: hold until a key frame.
         func delta(_ sequence: UInt64) -> RemoteStreamFrame {
             RemoteStreamFrame(
                 sessionID: sid, codec: .h264, sequence: sequence, presentationNanos: Int64(sequence),
-                isKeyFrame: false, pixelWidth: 640, pixelHeight: 480, logicalWidth: 320, logicalHeight: 240,
+                isKeyFrame: false, pixelWidth: first.pixelWidth, pixelHeight: first.pixelHeight,
+                logicalWidth: first.logicalWidth, logicalHeight: first.logicalHeight,
                 avccBytes: first.avccBytes
             )
         }
@@ -131,6 +137,17 @@ struct RemoteVideoCodecTests {
     }
 
     @Test func capturePixelSizeMaintainsRetinaSharpnessAndEvenDimensions() {
+        func capture4K(_ width: Int, _ height: Int) -> CGSize {
+            RemoteCaptureStreamSession.computePixelSize(
+                logicalSize: CGSize(width: width, height: height), scaleFactor: 1,
+                maxLongEdge: RemoteQualityPreset.uhd.maxLongEdge
+            )
+        }
+        #expect(capture4K(5120, 2880) == CGSize(width: 3840, height: 2160))
+        #expect(capture4K(2160, 3840) == CGSize(width: 2160, height: 3840))
+        #expect(capture4K(1920, 1080) == CGSize(width: 1920, height: 1080))
+        #expect(capture4K(3840, 3840) == CGSize(width: 2880, height: 2880))
+
         let retina = RemoteCaptureStreamSession.computePixelSize(
             logicalSize: CGSize(width: 1001, height: 641),
             scaleFactor: 2.0,

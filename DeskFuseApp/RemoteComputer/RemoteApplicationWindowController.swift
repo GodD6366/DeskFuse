@@ -23,6 +23,7 @@ final class RemoteAppWindowModel: ObservableObject {
     @Published var failureCode: RemoteFailureCode = .generic
     @Published var inputPermitted = true
     @Published var quality: RemoteQualityPreset = .ultra
+    @Published var supports4K = false
     @Published var stats = RemoteStreamStats()
     @Published var availableWindows: [RemoteAppWindowInfo] = []
     @Published var activeWindowID: UInt32?
@@ -211,6 +212,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     }
 
     func reconnect() {
+        model.supports4K = false
+        if model.quality == .uhd { model.quality = .ultra }
         model.failureMessage = nil
         model.failureCode = .generic
         model.isConnecting = true
@@ -428,6 +431,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     }
 
     private func handleSurfaceUpdate(_ meta: RemoteSurfaceMetadata) {
+        model.supports4K = meta.supports4K == true
         model.windowTitle = meta.title
         model.inputPermitted = meta.inputPermitted
         model.showsMenuBar = meta.showsMenuBar
@@ -905,17 +909,18 @@ private struct RemoteAppWindowOverlayView: View {
                     }
                 }
 
-                Section("画质与帧率") {
+                Section("分辨率") {
                     ForEach(RemoteQualityPreset.allCases) { preset in
                         Button {
                             onSelectQuality(preset)
                         } label: {
                             if preset == model.quality {
-                                Label("\(preset.title) · \(preset.detail)", systemImage: "checkmark")
+                                Label(preset.title, systemImage: "checkmark")
                             } else {
-                                Text("\(preset.title) · \(preset.detail)")
+                                Text(preset.title)
                             }
                         }
+                        .disabled(preset == .uhd && !model.supports4K)
                     }
                     Button("刷新画面（重新同步关键帧）", action: onRefreshKeyFrame)
                 }

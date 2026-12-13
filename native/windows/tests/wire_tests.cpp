@@ -3877,6 +3877,19 @@ static void testRemoteDesktopFullScreen() {
 }
 
 static void testWindowsRemoteHostProtocolCodecAndInput() {
+    const auto uhd = remoteQualityConfig("uhd");
+    CHECK(uhd.maxLongEdge == 3840 && uhd.targetFps == 60 && uhd.targetBitrate == 36'000'000);
+    CHECK(uhd.pixelSize(5120, 2880) == std::make_pair(3840, 2160));
+    CHECK(uhd.pixelSize(2160, 3840) == std::make_pair(2160, 3840));
+    CHECK(uhd.pixelSize(1920, 1080) == std::make_pair(1920, 1080));
+    CHECK(uhd.pixelSize(3840, 3840) == std::make_pair(2880, 2880));
+    CHECK(remoteQualityConfig("ultra").pixelSize(3840, 2160) == std::make_pair(2560, 1440));
+    CHECK(remoteQualityConfig("balanced").pixelSize(3840, 2160) == std::make_pair(1920, 1080));
+    CHECK(remoteQualityConfig("smooth").pixelSize(3840, 2160) == std::make_pair(1440, 810));
+    CHECK(validRemoteFrameSize(3840, 2160) && validRemoteFrameSize(2160, 3840));
+    CHECK(!validRemoteFrameSize(3840, 3840) && !validRemoteFrameSize(3842, 1080));
+    CHECK(!validRemoteFrameSize(3839, 2160) && !validRemoteFrameSize(0, 2160));
+
     // 1. DF2VIEW1 header binding verification (102 bytes exact)
     const Uuid session = randomUuid();
     const Bytes header = makeRemoteViewStreamHeader(session, 42);

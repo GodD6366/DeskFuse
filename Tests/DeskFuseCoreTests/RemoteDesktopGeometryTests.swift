@@ -457,6 +457,7 @@ struct RemoteDesktopGeometryTests {
                 ),
             ]),
             .startVirtualDesktop(sessionID: sid, width: 1920, height: 1080, scaleFactor: 2.0, quality: .ultra),
+            .updateQuality(sessionID: sid, quality: .uhd),
             .appWindowDragged(sessionID: sid),
             .startApplication(
                 sessionID: sid,

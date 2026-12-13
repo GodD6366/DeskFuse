@@ -40,10 +40,27 @@ struct RemoteViewAppTests {
         #expect(view.makeControlMenu().item(withTitle: "窗口")?.submenu?.items[1].state == .on)
         try choose(menu, "切换下一个屏幕")
         #expect(switched == 2)
-        let picture = try #require(menu.item(withTitle: "画质")?.submenu)
-        #expect(picture.item(withTitle: "分辨率")?.submenu != nil)
-        try choose(picture, "流畅  30 帧")
+        #expect(menu.item(withTitle: "画质") == nil)
+        let picture = try #require(menu.item(withTitle: "分辨率")?.submenu)
+        #expect(picture.items.prefix(4).map(\.title) == ["3840 × 2160 (4K)", "2560 × 1440", "1920 × 1080", "1440 × 810"])
+        #expect(!picture.items[0].isEnabled)
+        #expect(picture.items[1].state == .on)
+        #expect(picture.item(withTitle: "被控端显示设置")?.submenu?.item(withTitle: "3840 × 2160") != nil)
+        model.supports4K = true
+        let upgraded = try #require(view.makeControlMenu().item(withTitle: "分辨率")?.submenu)
+        #expect(upgraded.items[0].isEnabled)
+        try choose(upgraded, "3840 × 2160 (4K)")
+        #expect(quality == .uhd)
+        model.supports4K = false
+        try choose(picture, "1440 × 810")
         #expect(quality == .smooth)
+        try choose(upgraded, "3840 × 2160 (4K)")
+        #expect(quality == .smooth)
+        view.canvas.enqueue(RemoteStreamFrame(sessionID: UUID(), sequence: 1, presentationNanos: 0,
+                                              isKeyFrame: false, pixelWidth: 1920, pixelHeight: 1080,
+                                              logicalWidth: 1920, logicalHeight: 1080, avccBytes: Data()))
+        let current = try #require(view.makeControlMenu().item(withTitle: "分辨率")?.submenu?.items.first)
+        #expect(current.title == "当前  1920 × 1080" && !current.isEnabled)
         let security = try #require(menu.item(withTitle: "安全")?.submenu)
         try choose(security, "仅查看")
         #expect(!model.canControl)
@@ -275,6 +292,23 @@ struct RemoteViewAppTests {
                 for packet in try hostDecoder.append(chunk) {
                     if case let .control(.listDisplays(requestID)) = packet {
                         try initiator.writeView(RemoteViewPacket.control(.displays(requestID: requestID, items: [winDisplay])).framed())
+                    } else if case let .control(.updateQuality(sessionID, .uhd)) = packet {
+                        let avcc = Data([0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0])
+                        let frame = RemoteStreamFrame(
+                            sessionID: sessionID,
+                            codec: .h264,
+                            sequence: 1,
+                            presentationNanos: 16_666_667,
+                            isKeyFrame: true,
+                            pixelWidth: 3840,
+                            pixelHeight: 2160,
+                            logicalWidth: 2560,
+                            logicalHeight: 1440,
+                            sps: Data([0x67, 0x4D, 0x00, 0x28]),
+                            pps: Data([0x68, 0xEE, 0x3C]),
+                            avccBytes: avcc
+                        )
+                        try initiator.writeView(RemoteViewPacket.video(frame).framed())
                     } else if case let .control(.startDesktop(sessionID, displayID, _)) = packet {
                         let meta = RemoteSurfaceMetadata(
                             sessionID: sessionID,
@@ -290,25 +324,10 @@ struct RemoteViewAppTests {
                             inputPermitted: true,
                             isVirtualDisplay: false,
                             showsMenuBar: false,
-                            hasMenuBar: false
+                            hasMenuBar: false,
+                            supports4K: true
                         )
                         try initiator.writeView(RemoteViewPacket.control(.surface(meta)).framed())
-                        let avcc = Data([0x00, 0x00, 0x00, 0x05, 0x65, 0x88, 0x84, 0x21, 0xA0])
-                        let frame = RemoteStreamFrame(
-                            sessionID: sessionID,
-                            codec: .h264,
-                            sequence: 1,
-                            presentationNanos: 16_666_667,
-                            isKeyFrame: true,
-                            pixelWidth: 2560,
-                            pixelHeight: 1440,
-                            logicalWidth: 2560,
-                            logicalHeight: 1440,
-                            sps: Data([0x67, 0x4D, 0x00, 0x28]),
-                            pps: Data([0x68, 0xEE, 0x3C]),
-                            avccBytes: avcc
-                        )
-                        try initiator.writeView(RemoteViewPacket.video(frame).framed())
                     }
                 }
             }
@@ -334,8 +353,14 @@ struct RemoteViewAppTests {
             displayID: 1,
             quality: .ultra,
             callbacks: RemoteViewerCallbacks(
-                onSurface: { meta in gotSurfaceTitle = meta.title },
-                onVideoFrame: { frame in gotKeyFrameSeq = frame.sequence },
+                onSurface: { meta in
+                    gotSurfaceTitle = meta.title
+                    if meta.supports4K == true { acceptorRemote.updateQuality(sessionID: sid, quality: .uhd) }
+                },
+                onVideoFrame: { frame in
+                    #expect(frame.pixelWidth == 3840 && frame.pixelHeight == 2160)
+                    gotKeyFrameSeq = frame.sequence
+                },
                 onCursor: { _ in },
                 onCrossAppActivated: { _ in },
                 onFailure: { _, _ in },

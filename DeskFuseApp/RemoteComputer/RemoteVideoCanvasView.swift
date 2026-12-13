@@ -62,7 +62,7 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     private let sampleBuilder = RemoteSampleBufferBuilder()
 
     private var remoteLogicalSize: CGSize = .zero
-    private var videoSize: CGSize = .zero
+    private(set) var videoSize: CGSize = .zero
     private var contentRect: CGRect = .zero
     private var panOffset: CGPoint = .zero
     private var trackingArea: NSTrackingArea?

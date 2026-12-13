@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/bytes.hpp"
@@ -50,10 +51,19 @@ struct ScrollWheelDelta {
     std::int32_t horizontal = 0;
 };
 
+inline constexpr int remoteMaxEdge = 3840;
+inline constexpr int remoteMaxPixels = remoteMaxEdge * 2160;
+
+inline bool validRemoteFrameSize(std::uint32_t width, std::uint32_t height) {
+    return width && height && width <= remoteMaxEdge && height <= remoteMaxEdge &&
+           width % 2 == 0 && height % 2 == 0 && width * height <= remoteMaxPixels;
+}
+
 struct RemoteQualityConfig {
     int maxLongEdge = 1920;
     int targetFps = 60;
     int targetBitrate = 9'000'000;
+    std::pair<int, int> pixelSize(int width, int height) const;
 };
 
 // Pure protocol & input-mapping helpers compiled on all platforms for unit testing.
