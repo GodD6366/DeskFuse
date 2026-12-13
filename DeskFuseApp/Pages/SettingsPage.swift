@@ -7,19 +7,13 @@ import SwiftUI
 struct SettingsPageView: View {
     @ObservedObject var runtime: AppRuntime
     let category: NativeSettingsCategory
-    var openAudioComponents: () -> Void = {}
+    let featureTarget: NativeFeature?
+    let audioComponents: AudioComponentsModel?
     var openMigration: () -> Void = {}
     var openCleanup: (() -> Void)?
     var openUpdateSheet: () -> Void = {}
-    @ObservedObject private var hotKeyRegistration = NativeHistoryPanelHotKey.shared
-    @ObservedObject private var shelfHotKeyRegistration = NativeHistoryPanelHotKey.shelf
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var historyPanelHotKeyEnabled = true
-    @State private var historyPanelHotKeyCode: UInt32 = NativeHistoryPanelHotKeyDefaults.binding.keyCode
-    @State private var historyPanelHotKeyModifiers: WorkflowHotKeyModifiers = NativeHistoryPanelHotKeyDefaults.binding.modifiers
-    @State private var historyPanelHotKeyMessage: String?
     @State private var loginEnabled = false
     @State private var loginRequiresApproval = false
     @State private var loginBusy = false
@@ -28,9 +22,21 @@ struct SettingsPageView: View {
     @State private var historySizeMessage: String?
     @FocusState private var historySizeFocused: Bool
 
+    private enum SectionID { case history, features, maintenance }
+
+    private func reveal(_ section: SectionID, in proxy: ScrollViewProxy) {
+        withMotion(DFMotion.snappy) { proxy.scrollTo(section, anchor: .top) }
+    }
+
     var body: some View {
+        ScrollViewReader { proxy in
+            settingsContent(proxy)
+        }
+    }
+
+    private func settingsContent(_ proxy: ScrollViewProxy) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: DFSpace.xl) {
+            VStack(alignment: .leading, spacing: DFSpace.l) {
                 if let error = runtime.preferencesError {
                     DFNotice(tone: .warning, title: "设置没有保存成功", message: error,
                              actionTitle: "反馈问题", action: { DeskFuseSupport.feedback(error: error) })
@@ -43,21 +49,21 @@ struct SettingsPageView: View {
                 }
                 Group {
                     switch category {
-                    case .general: general
+                    case .general: general(proxy)
                     case .permissions: PermissionsPage()
-                    case .about: about
+                    case .about: about(proxy)
                     }
                 }
                 .id(category)
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 4)))
             }
             .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: category)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: DFMetrics.formMaxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, DFMetrics.pageInset)
             .padding(.top, DFSpace.s)
             .padding(.bottom, DFMetrics.pageBottomInset)
         }
-        .scrollIndicators(.never)
         .background(Color.clear)
         .task {
             loadFields()
@@ -77,38 +83,101 @@ struct SettingsPageView: View {
 
     // MARK: - 通用
 
-    @ViewBuilder private var general: some View {
-        DFSection("外观", icon: .monitor) {
-            DFSettingRow(title: "外观模式", detail: "自动模式下跟随 macOS 系统深色或浅色外观。") {
+    @ViewBuilder private func general(_ proxy: ScrollViewProxy) -> some View {
+        DFSection("外观与运行", icon: .monitor, padding: DFSpace.m) {
+            DFSettingRow(title: "外观模式") {
                 DFSegmented(
-                    options: NativeAppearanceMode.allCases.map { ($0, $0.title) },
+                    options: NativeAppearanceMode.allCases.map { ($0, $0 == .system ? "跟随系统" : $0.title) },
                     selection: Binding(
                         get: { runtime.preferences.appearance },
-                        set: { mode in
-                            runtime.updatePreferences { $0.appearance = mode }
-                        }
+                        set: { mode in runtime.updatePreferences { $0.appearance = mode } }
                     )
                 )
-                .frame(width: 210)
+                .frame(width: 224)
             }
+            .disabled(!runtime.preferencesLoaded)
+            DFDivider()
+            DFToggleRow("登录时启动", detail: loginMessage, isOn: Binding(
+                get: { loginEnabled }, set: setLogin
+            ))
+            .disabled(loginBusy)
+            if loginRequiresApproval {
+                Button("打开登录项设置") { SMAppService.openSystemSettingsLoginItems() }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .padding(.bottom, DFSpace.s)
+            }
+            DFDivider()
+            DFToggleRow("隐藏 Dock 图标", detail: "隐藏后可从菜单栏打开 DeskFuse。", isOn: Binding(
+                get: { runtime.preferences.hideDockIcon },
+                set: { hidden in runtime.updatePreferences { $0.hideDockIcon = hidden } }
+            ))
+            .disabled(!runtime.preferencesLoaded)
+            DFDivider()
+            KeepAwakeSettingsRow(keepAwake: runtime.keepAwake, canChange: runtime.canChangeKeepAwake,
+                                 select: runtime.setKeepAwake)
+        }
+
+        tools
+        VStack(spacing: 0) {
+            DFDisclosure("剪贴板历史", icon: .clipboard, summary: Self.historySummary(runtime.preferences),
+                         onExpand: { reveal(.history, in: proxy) }) {
+                clipboardHistorySection
+            }
+            .id(SectionID.history)
+            DFDisclosure("功能管理", icon: .sliders, summary: Self.featureSummary(runtime.preferences),
+                         initiallyExpanded: featureTarget != nil, onExpand: { reveal(.features, in: proxy) }) {
+                featureControls
+            }
+            .id(SectionID.features)
+            .onAppear { if featureTarget != nil { proxy.scrollTo(SectionID.features, anchor: .top) } }
+        }
+    }
+
+    private var tools: some View {
+        let prefs = runtime.preferences
+        let historyKey = prefs.historyPanelHotKey ?? NativeHistoryPanelHotKeyDefaults.binding
+        return DFSection("常用工具", icon: .command, padding: DFSpace.m) {
+            SettingsShortcutRow(
+                title: "剪贴板浮窗快捷键", registration: .shared,
+                shortcut: historyKey, defaultKey: NativeHistoryPanelHotKeyDefaults.binding,
+                enabled: Binding(get: { prefs.historyPanelHotKeyEnabled }, set: { enabled in
+                    runtime.updatePreferences {
+                        $0.historyPanelHotKeyEnabled = enabled
+                        $0.historyPanelHotKey = historyKey
+                    }
+                }),
+                unavailable: prefs.isFeatureEnabled(.clipboard) ? nil : "剪贴板已关闭，可在功能管理中开启。",
+                save: { key in runtime.updatePreferences { $0.historyPanelHotKey = key } }
+            )
+            DFDivider()
+            DFToggleRow("文件暂存抽屉", detail: prefs.isFeatureEnabled(.files)
+                        ? "拖动文件时晃动鼠标即可打开。" : "局域网传输已关闭，可在功能管理中开启。", isOn: Binding(
+                get: { runtime.preferences.fileShelfEnabled },
+                set: { enabled in runtime.updatePreferences { $0.fileShelfEnabled = enabled } }
+            ))
+            DFDivider()
+            SettingsShortcutRow(
+                title: "暂存抽屉快捷键", registration: .shelf,
+                shortcut: prefs.shelfHotKey ?? NativeHistoryPanelHotKeyDefaults.shelfBinding,
+                defaultKey: NativeHistoryPanelHotKeyDefaults.shelfBinding,
+                enabled: Binding(get: { prefs.shelfHotKey != nil }, set: { enabled in
+                    runtime.updatePreferences { $0.shelfHotKey = enabled ? NativeHistoryPanelHotKeyDefaults.shelfBinding : nil }
+                }),
+                unavailable: prefs.fileShelfAvailable ? nil : "暂存抽屉未启用",
+                save: { key in runtime.updatePreferences { $0.shelfHotKey = key } }
+            )
         }
         .disabled(!runtime.preferencesLoaded)
+    }
 
-        DFSection("功能", icon: .sliders,
-                  footer: "这些开关只在这里；关闭后停止相关后台任务，对应页面会显示演示和重新开启入口。") {
+    private var featureControls: some View {
+        DFSection(footer: "关闭功能也会停止相关后台任务。关闭剪贴板会同时停止本机记录和跨设备同步。") {
             ForEach(Array(NativeFeature.allCases.enumerated()), id: \.element.id) { index, feature in
                 if index > 0 { DFDivider() }
                 HStack(spacing: DFSpace.m) {
-                    DFIcon(feature.icon, size: 15)
-                        .dfSecondaryText()
-                        .frame(width: 20)
-                    HStack(spacing: DFSpace.s) {
-                        Text(feature.title)
-                            .font(DFType.body)
-                        if feature.isBeta {
-                            DFBadge(text: "Beta", tone: .beta)
-                        }
-                    }
+                    DFIcon(feature.icon, size: 15).dfSecondaryText().frame(width: 20)
+                    Text(feature.title).font(DFType.body)
+                    if feature.isBeta { DFBadge(text: "Beta", tone: .beta) }
                     Spacer(minLength: DFSpace.m)
                     Toggle(feature.title, isOn: Binding(
                         get: { runtime.preferences.isFeatureEnabled(feature) },
@@ -118,116 +187,29 @@ struct SettingsPageView: View {
                     .labelsHidden()
                     .controlSize(.small)
                 }
-                .padding(.vertical, DFSpace.xs)
+                .padding(.horizontal, DFSpace.s)
                 .frame(minHeight: DFMetrics.rowHeight)
-            }
-        }
-        .disabled(!runtime.preferencesLoaded)
-
-        DFSection("启动", icon: .power) {
-            DFToggleRow("登录时启动", detail: loginMessage, isOn: Binding(
-                get: { loginEnabled },
-                set: { setLogin($0) }
-            ))
-            .disabled(loginBusy)
-            if loginRequiresApproval {
-                DFDivider()
-                DFSettingRow(title: "系统登录项审批", detail: "macOS 需要你在系统设置中允许 DeskFuse 后台启动。") {
-                    Button("打开登录项设置") { SMAppService.openSystemSettingsLoginItems() }
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
-            }
-            DFDivider()
-            DFToggleRow("隐藏 Dock 图标",
-                        detail: "隐藏后只保留菜单栏图标；仍可从菜单栏打开主窗口和设置。",
-                        isOn: Binding(
-                            get: { runtime.preferences.hideDockIcon },
-                            set: { hidden in
-                                runtime.updatePreferences { $0.hideDockIcon = hidden }
-                            }
-                        ))
-            .disabled(!runtime.preferencesLoaded)
-        }
-
-        KeepAwakeSettingsSection(keepAwake: runtime.keepAwake, canChange: runtime.canChangeKeepAwake,
-                                 select: runtime.setKeepAwake)
-
-        clipboardHistorySection
-
-        DFSection("剪贴板浮窗快捷键", icon: .command,
-                  footer: "点击下方录制框后按下组合键即可更新；如果与其他软件冲突，会在此提示。") {
-            DFToggleRow("使用全局快捷键唤出浮窗", isOn: Binding(
-                get: { historyPanelHotKeyEnabled },
-                set: { enabled in
-                    historyPanelHotKeyEnabled = enabled
-                    saveHistoryPanelHotKey(enabled: enabled)
-                }
-            ))
-            if historyPanelHotKeyEnabled {
-                DFDivider()
-                DFShortcutRecorder(
-                    binding: currentHistoryPanelHotKey,
-                    isDisabled: !runtime.preferencesLoaded
-                ) { recorded in
-                    historyPanelHotKeyCode = recorded.keyCode
-                    historyPanelHotKeyModifiers = recorded.modifiers
-                    historyPanelHotKeyMessage = nil
-                    saveHistoryPanelHotKey(enabled: historyPanelHotKeyEnabled)
-                }
-                .padding(.vertical, DFSpace.s)
-                HStack(spacing: DFSpace.s) {
-                    registrationStatus
-                    Spacer()
-                    if currentHistoryPanelHotKey != NativeHistoryPanelHotKeyDefaults.binding {
-                        Button("恢复默认") {
-                            let binding = NativeHistoryPanelHotKeyDefaults.binding
-                            historyPanelHotKeyCode = binding.keyCode
-                            historyPanelHotKeyModifiers = binding.modifiers
-                            historyPanelHotKeyMessage = nil
-                            saveHistoryPanelHotKey(enabled: historyPanelHotKeyEnabled)
-                        }
-                        .buttonStyle(.df(.plain, compact: true))
+                .background {
+                    if feature == featureTarget && !runtime.preferences.isFeatureEnabled(feature) {
+                        RoundedRectangle(cornerRadius: DFRadius.row).fill(DFPalette.accent.opacity(DFOpacity.soft))
                     }
                 }
-                .padding(.bottom, DFSpace.s)
-                if let historyPanelHotKeyMessage {
-                    Text(historyPanelHotKeyMessage)
-                        .font(DFType.caption)
-                        .foregroundStyle(DFPalette.warning)
-                        .padding(.bottom, DFSpace.xs)
-                }
             }
         }
         .disabled(!runtime.preferencesLoaded)
+    }
 
-        DFSection("文件暂存抽屉", icon: .tray) {
-            DFToggleRow("启用暂存抽屉", detail: runtime.preferences.isFeatureEnabled(.files)
-                        ? "拖着文件晃动鼠标，可在键鼠共享的电脑上同时打开抽屉。" : "局域网传输已关闭，暂存抽屉已暂停。", isOn: Binding(
-                get: { runtime.preferences.fileShelfEnabled },
-                set: { enabled in runtime.updatePreferences { $0.fileShelfEnabled = enabled } }
-            ))
-            DFDivider()
-            DFToggleRow("使用全局快捷键打开抽屉", isOn: Binding(
-                get: { runtime.preferences.shelfHotKey != nil },
-                set: { enabled in
-                    runtime.updatePreferences { $0.shelfHotKey = enabled ? NativeHistoryPanelHotKeyDefaults.shelfBinding : nil }
-                }
-            ))
-            .disabled(!runtime.preferences.fileShelfAvailable)
-            if runtime.preferences.fileShelfAvailable, let binding = runtime.preferences.shelfHotKey {
-                DFDivider()
-                DFShortcutRecorder(binding: binding) { recorded in
-                    runtime.updatePreferences { $0.shelfHotKey = recorded }
-                }
-                .padding(.vertical, DFSpace.s)
-                if let failure = shelfHotKeyRegistration.lastFailure {
-                    Label(failure.message, systemImage: "exclamationmark.triangle.fill")
-                        .font(DFType.caption).foregroundStyle(DFPalette.danger)
-                        .padding(.bottom, DFSpace.s)
-                }
-            }
-        }
-        .disabled(!runtime.preferencesLoaded)
+    static func featureSummary(_ prefs: NativePreferences) -> String {
+        let features = NativeFeature.allCases
+        return "已开启 \(features.filter { prefs.isFeatureEnabled($0) }.count) / \(features.count)"
+    }
+
+    static func historySummary(_ prefs: NativePreferences) -> String {
+        guard prefs.isFeatureEnabled(.clipboard) else { return "剪贴板已关闭" }
+        let ocr = prefs.automaticImageOCR ? "自动识别图片文字" : "不自动识别图片文字"
+        let age = prefs.historyRetentionDays.map(retentionLabel) ?? "时间不限"
+        let capacity = prefs.historyUnlimitedCapacity ? "容量不限" : "\(formatGigabytesInput(prefs.historyPayloadBytes)) GB"
+        return "\(ocr) · \(age) · \(capacity)"
     }
 
     private static let historyRetentionOptions: [UInt32] = [0, 7, 14, 30, 90, 180, 365]
@@ -246,8 +228,7 @@ struct SettingsPageView: View {
             ? 0
             : runtime.preferences.clipboardSyncBufferBytes
 
-        DFSection("剪贴板历史", icon: .clipboard,
-                  footer: "保存时间与容量上限同时生效：超出时间或容量上限时，优先清理最久未使用的记录；收藏与列表不受影响。") {
+        DFSection(footer: "保存时间与容量上限同时生效：超出时间或容量上限时，优先清理最久未使用的记录；收藏与列表不受影响。") {
             DFToggleRow("自动识别图片文字",
                         detail: "复制截图或图片后在后台自动建立文字索引，方便直接搜索图中内容。",
                         isOn: Binding(
@@ -310,11 +291,11 @@ struct SettingsPageView: View {
                 }
             }
             DFDivider()
-            DFSettingRow(title: "自动同步缓冲区",
+            DFSettingRow(title: "同步缓存上限",
                          detail: runtime.preferences.clipboardSyncBufferUnlimited
                             ? "不限制跨设备同步保留期占用的空间，仅受同步过期时间与磁盘可用空间限制。"
                             : "跨设备同步保留期最多占用的空间，超出时优先释放较旧的同步保留。") {
-                Picker("自动同步缓冲区", selection: Binding(
+                Picker("同步缓存上限", selection: Binding(
                     get: {
                         runtime.preferences.clipboardSyncBufferUnlimited
                             ? 0
@@ -397,25 +378,14 @@ struct SettingsPageView: View {
         return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
 
-    @ViewBuilder private var registrationStatus: some View {
-        if let failure = hotKeyRegistration.lastFailure, historyPanelHotKeyEnabled {
-            Label(failure.message, systemImage: "exclamationmark.triangle.fill")
-                .font(DFType.caption).foregroundStyle(DFPalette.danger).lineLimit(2)
-        } else if historyPanelHotKeyEnabled, hotKeyRegistration.isRegistered {
-            DFStatusPill(text: "已启用 \(hotKeyRegistration.activeBinding?.displayName ?? "")", tone: .success)
-        } else if let binding = currentHistoryPanelHotKey {
-            Text(binding.displayName).font(DFType.keycap).dfSecondaryText()
-        }
-    }
-
     // MARK: - 关于
 
-    @ViewBuilder private var about: some View {
+    @ViewBuilder private func about(_ proxy: ScrollViewProxy) -> some View {
         AboutHeaderCard(updates: runtime.updates)
         AboutUpdateSection(runtime: runtime, updates: runtime.updates, openUpdateSheet: openUpdateSheet)
 
-        DFSection("帮助与反馈", icon: .circleHelp) {
-            DFSettingRow(title: "反馈问题", detail: "自动生成最近 30 分钟日志的诊断包并在访达中选中，拖入 Issue 即可。") {
+        DFSection("帮助与诊断", icon: .circleHelp) {
+            DFSettingRow(title: "反馈问题", detail: "生成最近 30 分钟的诊断包，供你附在反馈中。") {
                 Button("反馈问题…") { DeskFuseSupport.feedback() }
                     .buttonStyle(.df(.secondary, compact: true))
             }
@@ -430,88 +400,50 @@ struct SettingsPageView: View {
             }
             if DeskFuseSupport.websiteURL != nil || DeskFuseSupport.releasesURL != nil || DeskFuseSupport.issuesURL != nil {
                 DFDivider()
-                DFSettingRow(title: "相关链接") {
-                    HStack(spacing: DFSpace.s) {
-                        if let url = DeskFuseSupport.websiteURL {
-                            Button("官方网站") { NSWorkspace.shared.open(url) }
-                                .buttonStyle(.df(.secondary, compact: true))
-                        }
-                        if let url = DeskFuseSupport.releasesURL {
-                            Button("发行说明") { NSWorkspace.shared.open(url) }
-                                .buttonStyle(.df(.secondary, compact: true))
-                        }
-                        if let url = DeskFuseSupport.issuesURL {
-                            Button("已报告的问题") { NSWorkspace.shared.open(url) }
-                                .buttonStyle(.df(.secondary, compact: true))
-                        }
+                DFSettingRow(title: "官方网站与支持") {
+                    Menu("更多链接") {
+                        if let url = DeskFuseSupport.websiteURL { Link("官方网站", destination: url) }
+                        if let url = DeskFuseSupport.releasesURL { Link("发行说明", destination: url) }
+                        if let url = DeskFuseSupport.issuesURL { Link("已报告的问题", destination: url) }
                     }
+                    .fixedSize()
                 }
             }
         }
 
-        DFDisclosure("故障排查与维护", icon: .sliders) {
-            VStack(spacing: 0) {
-                DFSettingRow(title: "数据目录", detail: runtime.directory.path) {
+        DFDisclosure("故障排查与维护", icon: .sliders, onExpand: { reveal(.maintenance, in: proxy) }) {
+            DFSection {
+                DFSettingRow(title: "数据目录") {
                     Button("在访达中打开") { NSWorkspace.shared.open(runtime.directory) }
                         .buttonStyle(.df(.secondary, compact: true))
                 }
+                Text(runtime.directory.path)
+                    .font(DFType.mono)
+                    .dfSecondaryText()
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.bottom, DFSpace.m)
                 DFDivider()
-                DFSettingRow(title: "虚拟麦克风", detail: "在麦克风共享页安装和维护 DeskFuse Mic。") {
-                    Button("前往麦克风共享", action: openAudioComponents)
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
-                DFDivider()
-                DFSettingRow(title: "从旧版迁移", detail: "离线导入旧版数据，原数据保留。") {
-                    Button("打开迁移…", action: openMigration)
-                        .buttonStyle(.df(.secondary, compact: true))
-                }
-                if let openCleanup {
-                    DFDivider()
-                    DFSettingRow(title: "旧版数据和日志") {
-                        Button("释放空间…", action: openCleanup)
+                DFSettingRow(title: "旧版数据") {
+                    HStack(spacing: DFSpace.s) {
+                        Button("从旧版迁移…", action: openMigration)
                             .buttonStyle(.df(.secondary, compact: true))
+                        if let openCleanup {
+                            Button("释放空间…", action: openCleanup)
+                                .buttonStyle(.df(.secondary, compact: true))
+                        }
                     }
                 }
-                DFDivider()
-                DFSettingRow(title: "恢复默认设置", detail: "只重置选项，保留历史、文件和配对记录。") {
-                    Button("恢复默认…", role: .destructive) { runtime.resetPreferencesAndRetry() }
-                        .buttonStyle(.df(.destructive, compact: true))
-                        .disabled(!runtime.canResetPreferences)
-                }
             }
-            .padding(.horizontal, DFMetrics.cardPadding)
-            .dfCard()
+            if !runtime.preferences.isFeatureEnabled(.microphone), let audioComponents {
+                // The disabled feature page cannot present its normal driver controls.
+                AudioComponentsView(model: audioComponents)
+            }
         }
-    }
-
-    // MARK: - 状态同步
-
-    private var currentHistoryPanelHotKey: WorkflowHotKey? {
-        try? WorkflowHotKey(keyCode: historyPanelHotKeyCode, modifiers: historyPanelHotKeyModifiers)
-    }
-
-    private func saveHistoryPanelHotKey(enabled: Bool) {
-        if enabled, currentHistoryPanelHotKey == nil {
-            historyPanelHotKeyMessage = "快捷键需要 ⌘、⌥ 或 ⌃ 中的至少一个修饰键。"
-            return
-        }
-        let binding = currentHistoryPanelHotKey ?? NativeHistoryPanelHotKeyDefaults.binding
-        var next = runtime.preferences
-        next.historyPanelHotKeyEnabled = enabled
-        next.historyPanelHotKey = binding
-        do {
-            runtime.updatePreferences(try next.validated())
-            historyPanelHotKeyMessage = nil
-        } catch {
-            historyPanelHotKeyMessage = "快捷键设置未保存，请检查组合键。"
-        }
+        .id(SectionID.maintenance)
     }
 
     private func loadFields() {
-        historyPanelHotKeyEnabled = runtime.preferences.historyPanelHotKeyEnabled
-        let hotKey = runtime.preferences.historyPanelHotKey ?? NativeHistoryPanelHotKeyDefaults.binding
-        historyPanelHotKeyCode = hotKey.keyCode
-        historyPanelHotKeyModifiers = hotKey.modifiers
         historySizeInput = Self.formatGigabytesInput(runtime.preferences.historyPayloadBytes)
         historySizeMessage = nil
     }
@@ -537,6 +469,57 @@ struct SettingsPageView: View {
                 loginMessage = "登录启动未能更新。请从应用程序目录运行，或在系统设置中调整。"
                 runtime.recordFailure(error)
             }
+        }
+    }
+}
+
+private struct SettingsShortcutRow: View {
+    let title: String
+    @ObservedObject var registration: NativeHistoryPanelHotKey
+    let shortcut: WorkflowHotKey
+    let defaultKey: WorkflowHotKey
+    @Binding var enabled: Bool
+    let unavailable: String?
+    let save: (WorkflowHotKey) -> Void
+    @State private var editing = false
+
+    var body: some View {
+        DFSettingRow(title: title, detail: unavailable) {
+            if enabled, unavailable == nil {
+                if shortcut != defaultKey {
+                    Button("恢复默认") { save(defaultKey) }
+                        .buttonStyle(.df(.plain, compact: true))
+                }
+                Button { editing = true } label: {
+                    HStack(spacing: DFSpace.s) {
+                        DFShortcutKeycaps(binding: shortcut)
+                        DFIcon(.pencil, size: 13).dfSecondaryText()
+                    }
+                    .padding(.horizontal, DFSpace.xs)
+                    .frame(minHeight: DFMetrics.controlHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("录制\(title)，当前为\(shortcut.displayName)")
+                .popover(isPresented: $editing) {
+                    DFShortcutRecorder(binding: shortcut, startRecording: true) { key in
+                        save(key)
+                        editing = false
+                    }
+                    .frame(width: 360)
+                    .padding(DFSpace.l)
+                }
+            }
+            Toggle(title, isOn: $enabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(unavailable != nil)
+        }
+        if enabled, unavailable == nil, let failure = registration.lastFailure {
+            Label(failure.message, systemImage: "exclamationmark.triangle.fill")
+                .font(DFType.caption).foregroundStyle(DFPalette.danger)
+                .padding(.bottom, DFSpace.s)
         }
     }
 }
@@ -913,11 +896,11 @@ private struct AboutUpdateSection: View {
         }
     }
 
-    private var statusDetail: String {
+    private var statusDetail: String? {
         if let checked = updates.lastCheckedAt {
             return "上次检查：\(checked.formatted(date: .omitted, time: .shortened))"
         }
-        return "当前版本 \(updates.currentVersionLabel)"
+        return nil
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {

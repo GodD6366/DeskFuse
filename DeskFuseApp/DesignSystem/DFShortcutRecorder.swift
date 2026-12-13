@@ -68,6 +68,7 @@ struct DFShortcutRecorder: View {
     let binding: WorkflowHotKey?
     let placeholder: String
     let isDisabled: Bool
+    let startRecording: Bool
     let onRecord: (WorkflowHotKey) -> Void
 
     @State private var recording = false
@@ -79,11 +80,13 @@ struct DFShortcutRecorder: View {
         binding: WorkflowHotKey?,
         placeholder: String = "例如 ⌃⌥V，随时唤起剪贴板悬浮窗",
         isDisabled: Bool = false,
+        startRecording: Bool = false,
         onRecord: @escaping (WorkflowHotKey) -> Void
     ) {
         self.binding = binding
         self.placeholder = placeholder
         self.isDisabled = isDisabled
+        self.startRecording = startRecording
         self.onRecord = onRecord
     }
 
@@ -151,6 +154,7 @@ struct DFShortcutRecorder: View {
                     .dfSecondaryText()
             }
         }
+        .onAppear { if startRecording && !isDisabled { beginRecording() } }
         .onDisappear { stopRecording() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             stopRecording()
