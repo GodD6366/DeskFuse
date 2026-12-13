@@ -314,30 +314,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     // MARK: - Streaming & Input Wiring
 
     private func configureCanvasCallbacks() {
-        canvasView.onMouse = { [weak self] event in
-            guard let self else { return }
-            self.computerSession?.sendMouse(sessionID: self.sessionID, event: event)
-        }
-        canvasView.onScroll = { [weak self] event in
-            guard let self else { return }
-            self.computerSession?.sendScroll(sessionID: self.sessionID, event: event)
-        }
-        canvasView.onKey = { [weak self] event in
-            guard let self else { return }
-            self.computerSession?.sendKey(sessionID: self.sessionID, event: event)
-        }
-        canvasView.onTextCommit = { [weak self] text in
-            guard let self else { return }
-            self.computerSession?.sendTextCommit(sessionID: self.sessionID, text: text)
-        }
-        canvasView.onReleaseInput = { [weak self] in
-            guard let self else { return }
-            self.computerSession?.releaseInput(sessionID: self.sessionID)
-        }
-        canvasView.onRequestKeyFrame = { [weak self] in
-            guard let self else { return }
-            self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
-        }
+        canvasView.bindSession(computerSession, sessionID: sessionID, owner: self)
         canvasView.onLocalShortcut = { [weak self] shortcut in
             guard let self else { return false }
             switch shortcut {

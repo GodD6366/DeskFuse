@@ -104,6 +104,33 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
         fatalError("Programmatic view")
     }
 
+    func bindSession(_ session: RemoteComputerSession?, sessionID: UUID, owner: NSWindowController) {
+        onMouse = { [weak session, weak owner] event in
+            guard owner != nil else { return }
+            session?.sendMouse(sessionID: sessionID, event: event)
+        }
+        onScroll = { [weak session, weak owner] event in
+            guard owner != nil else { return }
+            session?.sendScroll(sessionID: sessionID, event: event)
+        }
+        onKey = { [weak session, weak owner] event in
+            guard owner != nil else { return }
+            session?.sendKey(sessionID: sessionID, event: event)
+        }
+        onTextCommit = { [weak session, weak owner] text in
+            guard owner != nil else { return }
+            session?.sendTextCommit(sessionID: sessionID, text: text)
+        }
+        onReleaseInput = { [weak session, weak owner] in
+            guard owner != nil else { return }
+            session?.releaseInput(sessionID: sessionID)
+        }
+        onRequestKeyFrame = { [weak session, weak owner] in
+            guard owner != nil else { return }
+            session?.requestKeyFrame(sessionID: sessionID)
+        }
+    }
+
     override var isOpaque: Bool { mode == .desktop }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }

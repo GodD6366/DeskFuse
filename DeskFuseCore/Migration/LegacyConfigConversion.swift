@@ -108,7 +108,7 @@ public struct LegacyConfigConverter: Sendable {
         data: Data,
         context: LegacyConversionContext
     ) throws -> MigrationConversionResult {
-        guard data.count <= MigrationJSON.maximumBytes else {
+        guard data.count <= LegacyV1JSON.maximumBytes else {
             throw MigrationError.unsupportedConversion("configuration document is larger than 16 MiB")
         }
         switch artifact {
@@ -208,8 +208,13 @@ public struct LegacyConfigConverter: Sendable {
     // MARK: - File transfer settings
 
     private func convertFileTransfer(_ data: Data) throws -> MigrationConversionResult {
-        let value = try MigrationJSON.parse(data)
-        let object = try MigrationJSON.object(
+        let value: Any
+        do {
+            value = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        } catch {
+            throw MigrationError.unsupportedConversion("document is not valid JSON: \(error.localizedDescription)")
+        }
+        let object = try LegacyV1JSON.object(
             value,
             path: "$",
             required: [
@@ -217,15 +222,15 @@ public struct LegacyConfigConverter: Sendable {
                 "cache_max_bytes", "download_directory",
             ]
         )
-        _ = try MigrationJSON.bool(object["enabled"], path: "$.enabled")
-        _ = try MigrationJSON.bool(
+        _ = try LegacyV1JSON.bool(object["enabled"], path: "$.enabled")
+        _ = try LegacyV1JSON.bool(
             object["small_file_prefetch_enabled"], path: "$.small_file_prefetch_enabled"
         )
-        let threshold = try MigrationJSON.uint64(
+        let threshold = try LegacyV1JSON.uint64(
             object["small_file_threshold_bytes"], path: "$.small_file_threshold_bytes"
         )
-        let cacheMax = try MigrationJSON.uint64(object["cache_max_bytes"], path: "$.cache_max_bytes")
-        _ = try MigrationJSON.string(object["download_directory"], path: "$.download_directory")
+        let cacheMax = try LegacyV1JSON.uint64(object["cache_max_bytes"], path: "$.cache_max_bytes")
+        _ = try LegacyV1JSON.string(object["download_directory"], path: "$.download_directory")
 
         let tebibyte: UInt64 = 1 << 40
         guard threshold > 0, threshold <= tebibyte else {
@@ -299,77 +304,5 @@ public struct LegacyConfigConverter: Sendable {
         activation: MigrationActivationPolicy
     ) throws -> MigrationConversionResult {
         try MigrationConversionResult(outputs: outputs, issues: issues, activation: activation)
-    }
-}
-
-private enum MigrationJSON {
-    static let maximumBytes = 16 * 1024 * 1024
-
-    static func parse(_ data: Data) throws -> Any {
-        guard data.count <= maximumBytes else {
-            throw MigrationError.unsupportedConversion("JSON document exceeds 16 MiB")
-        }
-        do {
-            return try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        } catch {
-            throw MigrationError.unsupportedConversion("document is not valid JSON: \(error.localizedDescription)")
-        }
-    }
-
-    static func object(
-        _ value: Any?,
-        path: String,
-        required: Set<String>,
-        optional: Set<String> = []
-    ) throws -> [String: Any] {
-        guard let value, !isNull(value), let dictionary = value as? [String: Any] else {
-            throw MigrationError.unsupportedConversion("expected an object at \(path)")
-        }
-        let keys = Set(dictionary.keys)
-        if let unexpected = keys.subtracting(required.union(optional)).sorted().first {
-            throw MigrationError.unsupportedConversion("unexpected field \(unexpected) at \(path)")
-        }
-        if let missing = required.subtracting(keys).sorted().first {
-            throw MigrationError.unsupportedConversion("missing field \(missing) at \(path)")
-        }
-        return dictionary
-    }
-
-    static func array(_ value: Any?, path: String) throws -> [Any] {
-        guard let value, !isNull(value), let array = value as? [Any] else {
-            throw MigrationError.unsupportedConversion("expected an array at \(path)")
-        }
-        return array
-    }
-
-    static func string(_ value: Any?, path: String) throws -> String {
-        guard let value, let string = value as? String else {
-            throw MigrationError.unsupportedConversion("expected a string at \(path)")
-        }
-        return string
-    }
-
-    static func bool(_ value: Any?, path: String) throws -> Bool {
-        guard let value, let number = value as? NSNumber,
-              CFGetTypeID(number) == CFBooleanGetTypeID() else {
-            throw MigrationError.unsupportedConversion("expected a boolean at \(path)")
-        }
-        return number.boolValue
-    }
-
-    static func uint64(_ value: Any?, path: String, maximum: UInt64 = UInt64.max) throws -> UInt64 {
-        guard let value, let number = value as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID() else {
-            throw MigrationError.unsupportedConversion("expected an integer at \(path)")
-        }
-        guard let integer = UInt64(number.stringValue), integer <= maximum else {
-            throw MigrationError.unsupportedConversion("integer out of range at \(path)")
-        }
-        return integer
-    }
-
-    static func isNull(_ value: Any?) -> Bool {
-        guard let value else { return true }
-        return value is NSNull
     }
 }
