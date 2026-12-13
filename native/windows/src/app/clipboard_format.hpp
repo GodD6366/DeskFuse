@@ -154,11 +154,7 @@ class RemoteApplyGuard {
     void clear() { entries_.clear(); }
 
   private:
-    struct Entry {
-        ClipboardFingerprint fingerprint;
-        std::uint64_t seenMs = 0;
-    };
-    std::vector<Entry> entries_;
+    std::vector<ClipboardFingerprint> entries_;
     std::uint64_t quietFirstMs_ = 0;
     std::uint64_t quietUntilMs_ = 0;
 };

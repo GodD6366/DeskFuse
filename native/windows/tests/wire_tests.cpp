@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -2330,18 +2331,27 @@ class MockClipboardPlatform final : public Platform {
         if (onRead) return onRead();
         return {};
     }
-    bool writeClipboard(const std::map<std::string, Bytes>&) override { return true; }
+    bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
+        if (onWrite) onWrite(formats);
+        return true;
+    }
+    Bytes imagePixelHash(const Bytes& imageBytes, ImageShiftSignature*) override {
+        ++imageFingerprintCalls;
+        return sha256(imageBytes);
+    }
     void applyInput(const InjectionBatch&) override {}
     void releaseInput() override {}
     std::string dataDirectory() override { return dir_; }
     void log(const std::string& line) override { logs.push_back(line); }
 
-    std::uint64_t serial = 1;
+    std::atomic_uint64_t serial = 1;
     bool useNotifications = false;
     bool pendingNotification = false;
     int serialReads = 0;
     int readCalls = 0;
+    std::atomic_int imageFingerprintCalls = 0;
     std::function<ClipboardReadResult()> onRead;
+    std::function<void(const std::map<std::string, Bytes>&)> onWrite;
     std::vector<std::string> logs;
 
   private:
@@ -2349,6 +2359,68 @@ class MockClipboardPlatform final : public Platform {
 };
 
 }  // namespace
+
+static void testEngineReusesAutomaticClipboardFingerprint() {
+    using namespace std::chrono_literals;
+    const auto base =
+        std::filesystem::temp_directory_path() / ("dfw_clip_send_" + uuidString(randomUuid()));
+    const Bytes image = buildSizedValidPng(1280, 720, 4096);
+    std::atomic_bool receivedImage = false;
+    MockClipboardPlatform sender((base / "sender").string());
+    MockClipboardPlatform receiver((base / "receiver").string());
+    sender.onRead = [&]() {
+        if (sender.serial.load() != 2) return ClipboardReadResult{};
+        return ClipboardReadResult{
+            .status = ClipboardReadStatus::ok,
+            .snapshot = {.serial = 2, .formats = {{"public.png", image}}},
+        };
+    };
+    receiver.onWrite = [&](const auto& formats) {
+        const auto found = formats.find("public.png");
+        if (found != formats.end() && found->second == image) receivedImage = true;
+    };
+    const auto waitFor = [](const auto& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(10ms);
+        }
+        return true;
+    };
+    const auto run = [&] {
+        Engine outgoing(sender, sender.dataDirectory());
+        Engine incoming(receiver, receiver.dataDirectory());
+        outgoing.start();
+        incoming.start();
+        incoming.post({.kind = EngineCommand::Kind::startPairingWindow});
+        std::uint16_t pairingPort = 0;
+        const bool pairingOpened = waitFor([&] {
+            pairingPort = incoming.snapshot().pairingListenPort;
+            return pairingPort != 0;
+        });
+        CHECK(pairingOpened);
+        if (!pairingOpened) return;
+        outgoing.post({.kind = EngineCommand::Kind::pair, .host = "127.0.0.1", .port = pairingPort});
+        std::optional<PendingPairRequest> request;
+        const bool pairingRequested = waitFor([&] {
+            request = incoming.snapshot().pendingPairRequest;
+            return request.has_value();
+        });
+        CHECK(pairingRequested);
+        if (!pairingRequested) return;
+        incoming.post({.kind = EngineCommand::Kind::approvePairing, .auxText = request->contextHex});
+        const bool connected = waitFor([&] { return outgoing.snapshot().connected && incoming.snapshot().connected; });
+        CHECK(connected);
+        if (!connected) return;
+
+        sender.serial = 2;
+        CHECK(waitFor([&] { return receivedImage.load(); }));
+        std::printf("automatic clipboard image fingerprints: %d\n", sender.imageFingerprintCalls.load());
+        CHECK(sender.imageFingerprintCalls == 1);
+    };
+    run();
+    std::filesystem::remove_all(base);
+}
 
 static void testEngineClipboardBusyRetryAndLimits() {
     const auto base =
@@ -3605,6 +3677,10 @@ int main(int argc, char** argv) {
         if (!failures) std::puts("file shelf setting: passed");
         return failures == 0 ? 0 : 1;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--clipboard-fingerprint") {
+        testEngineReusesAutomaticClipboardFingerprint();
+        return failures == 0 ? 0 : 1;
+    }
     testWindowsRemoteHostProtocolCodecAndInput();
     testClickMatchesMotionOnScaledSecondaryMonitor();
     testTrackpadGestureWireAndWindowsActions();
@@ -3642,6 +3718,7 @@ int main(int argc, char** argv) {
     testClipboardCollectionSyncWireAndDigestVector();
     testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
     testEngineClipboardBusyRetryAndLimits();
+    testEngineReusesAutomaticClipboardFingerprint();
     testClipboard5KRealWorldScenariosAndDibToPng();
     testPhase5PerfRegressions();
     if (failures == 0) {

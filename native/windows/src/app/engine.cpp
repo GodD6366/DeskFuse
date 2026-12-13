@@ -1064,7 +1064,6 @@ void Engine::handleCommand(const EngineCommand& command) {
                         readBackFp = fingerprintClipboard(rb.snapshot.formats);
                     }
                     echoGuard_.recordHistoryCopy(formatsFp, readBackFp, nowMs());
-                    lastAppliedHash_ = formatsFp.rawHash;
                     clipboardAppliedSerial_ = platform_.clipboardSerial();
                     clipboardSerialSeen_ = clipboardAppliedSerial_;
                     resetClipboardRetry();
@@ -1073,7 +1072,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                     if (copiedSerial != 0 && command.clipboardCopyResult) command.clipboardCopyResult(copiedSerial);
                     appendLog("已从历史记录复制到剪贴板");
                     if (config_.clipboardEnabled && anyClipboardPeerReady()) {
-                        sendLocalClipboard(*formats, true);
+                        sendLocalClipboard(*formats, formatsFp, true);
                     }
                 } else {
                     appendLog("写入剪贴板失败", "ERROR", "clipboard");
@@ -4044,7 +4043,7 @@ void Engine::clipboardTick(std::uint64_t now) {
                                           std::to_string(effectiveSerial) + "，" + summary + "）");
                             }
                             if (config_.clipboardEnabled && anyClipboardPeerReady()) {
-                                sendLocalClipboard(readResult.snapshot.formats, false);
+                                sendLocalClipboard(readResult.snapshot.formats, fp, false);
                             }
                             }
                         }
@@ -4085,22 +4084,14 @@ void Engine::clipboardTick(std::uint64_t now) {
     }
 }
 
-void Engine::sendLocalClipboard(bool force) {
-    auto readResult = platform_.readClipboard();
-    if (!readResult.hasSnapshot()) return;
-    sendLocalClipboard(readResult.snapshot.formats, force);
-}
-
-void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats, bool force) {
+void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
+                                const ClipboardFingerprint& fingerprint, bool force) {
     if (!config_.clipboardEnabled || !identity_) return;
     // Automatic broadcasts only originate from a genuine local copy. A
     // receiver's clipboard echo must never be forwarded to another peer.
-    if (!force) {
-        const auto fp = fingerprintClipboard(formats);
-        if (remoteApplyGuard_.shouldSuppress(fp, nowMs())) {
-            appendLog("跳过远端剪贴板回写广播", "INFO", "clipboard");
-            return;
-        }
+    if (!force && remoteApplyGuard_.shouldSuppress(fingerprint, nowMs())) {
+        appendLog("跳过远端剪贴板回写广播", "INFO", "clipboard");
+        return;
     }
     const bool primaryReady =
         mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0;
@@ -4407,7 +4398,6 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             }
             echoGuard_.recordRemoteApplied(incomingFp, readBackFp, nowMs());
             remoteApplyGuard_.note(incomingFp, nowMs());
-            lastAppliedHash_ = incomingFp.rawHash;
             if (!job.offer.contentHash.empty()) {
                 lastOfferedHash_ = job.offer.contentHash;
                 for (auto& [_, s] : meshSessions_) {
