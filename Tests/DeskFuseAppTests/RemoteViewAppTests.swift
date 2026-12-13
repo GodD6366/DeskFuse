@@ -1,3 +1,4 @@
+import AVFoundation
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
@@ -7,6 +8,36 @@ import Testing
 
 @MainActor
 struct RemoteViewAppTests {
+    @Test func desktopFullScreenFillsByDefaultAndRestoresWindowScale() throws {
+        let display = RemoteDisplayInfo(displayID: 1, name: "Desktop", width: 1920, height: 1080,
+                                        pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1, refreshHz: 60,
+                                        isMain: true, isVirtual: false, originX: 0, originY: 0, previewJPEG: nil)
+        let model = RemoteDesktopWindowModel(peerName: "Peer", display: display, allDisplays: [display])
+        let canvas = RemoteVideoCanvasView(mode: .desktop)
+        canvas.setFrameSize(CGSize(width: 1512, height: 982))
+        model.onScaleModeChanged = { canvas.scaleMode = $0 }
+        // Only surface geometry is needed, before a decodable key frame arrives.
+        canvas.enqueue(RemoteStreamFrame(sessionID: UUID(), sequence: 1, presentationNanos: 0,
+                                         isKeyFrame: false, pixelWidth: 1920, pixelHeight: 1080,
+                                         logicalWidth: 1920, logicalHeight: 1080, avccBytes: Data()))
+        let video = try #require(canvas.layer?.sublayers?.compactMap { $0 as? AVSampleBufferDisplayLayer }.first)
+        #expect(model.scaleMode == .fit)
+        #expect(video.frame.height < canvas.bounds.height)
+        model.scaleMode = .actualSize
+        model.isFullScreen = true
+        #expect(video.frame == canvas.bounds)
+        #expect(video.videoGravity == .resize)
+        canvas.setFrameSize(CGSize(width: 2560, height: 1080))
+        canvas.layoutSubtreeIfNeeded()
+        #expect(video.frame == canvas.bounds)
+        model.scaleMode = .fit
+        model.isFullScreen = false
+        #expect(canvas.scaleMode == .actualSize)
+        model.isFullScreen = true
+        #expect(canvas.scaleMode == .fit)
+        #expect(video.frame.width < canvas.bounds.width)
+    }
+
     private func wait(_ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         while !condition(), ContinuousClock.now < deadline {

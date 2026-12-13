@@ -374,6 +374,31 @@ struct RemoteViewWindow::Impl {
     std::uint64_t lastKeyFrameRequestMs = 0;
     std::uint64_t lastMouseMoveSentMs = 0;
     int button = -1;
+    bool fullScreen = false;
+    bool handlingFullScreenKey = false;
+    WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
+
+    bool coverMonitor() {
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        const auto& r = monitor.rcMonitor;
+        return SetWindowPos(window, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                            SWP_FRAMECHANGED | SWP_NOACTIVATE);
+    }
+
+    void toggleFullScreen() {
+        if (!fullScreen) {
+            if (!GetWindowPlacement(window, &windowedPlacement)) return;
+            if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
+            SetWindowLongPtrW(window, GWL_STYLE, (GetWindowLongPtrW(window, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+            fullScreen = true;
+            if (coverMonitor()) return;
+        }
+        fullScreen = false;
+        SetWindowLongPtrW(window, GWL_STYLE, (GetWindowLongPtrW(window, GWL_STYLE) & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(window, &windowedPlacement);
+        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
 
     void send(const char* type, Json::Object values) {
         const auto json = Json(Json::Object{{type, Json(std::move(values))}}).dump();
@@ -434,7 +459,8 @@ struct RemoteViewWindow::Impl {
                 const bool firstSurface = !receivedSurface;
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
                 if (firstSurface) sessionCommand("requestKeyFrame");
-                SetWindowTextW(window, allowed ? L"DeskFuse · Mac 桌面" : L"DeskFuse · Mac 桌面（仅查看）");
+                SetWindowTextW(window, allowed ? L"DeskFuse · Mac 桌面 · Alt+Enter 全屏"
+                                               : L"DeskFuse · Mac 桌面（仅查看）· Alt+Enter 全屏");
             }
         } else if (const auto* failure = json->find("failure")) {
             const auto failed = parseUuid(field(*failure, "sessionID"));
@@ -496,11 +522,8 @@ struct RemoteViewWindow::Impl {
     RECT picture() const {
         RECT client{};
         GetClientRect(window, &client);
-        if (!decoder.width || !decoder.height || client.right <= 0 || client.bottom <= 0) return {};
-        const auto ratio = std::min(double(client.right) / decoder.width, double(client.bottom) / decoder.height);
-        const auto width = static_cast<LONG>(decoder.width * ratio), height = static_cast<LONG>(decoder.height * ratio);
-        const auto left = (client.right - width) / 2, top = (client.bottom - height) / 2;
-        return {left, top, left + width, top + height};
+        const auto rect = remotePictureRect(client.right, client.bottom, decoder.width, decoder.height, fullScreen);
+        return {rect.left, rect.top, rect.right, rect.bottom};
     }
 
     void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
@@ -540,9 +563,13 @@ struct RemoteViewWindow::Impl {
         switch (message) {
             case WM_ERASEBKGND: return 1;
             case WM_SIZE: InvalidateRect(window, nullptr, FALSE); return 0;
+            case WM_DISPLAYCHANGE:
+                if (fullScreen && !coverMonitor()) toggleFullScreen();
+                break;
             case WM_TIMER: end(L"Mac 未返回画面。请检查连接及 Mac 的屏幕录制权限。", true); return 0;
             case WM_CLOSE: end(L"", true); DestroyWindow(window); return 0;
             case WM_KILLFOCUS:
+                handlingFullScreenKey = false;
                 if (tracking) sessionCommand("releaseInput");
                 button = -1;
                 if (GetCapture() == window) ReleaseCapture();
@@ -596,6 +623,17 @@ struct RemoteViewWindow::Impl {
             case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
             case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: mouse(message, param, key); return 0;
             case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+                if (key == VK_RETURN) {
+                    if (message == WM_SYSKEYDOWN && (param & (1 << 29)) && !(param & (1 << 30))) {
+                        handlingFullScreenKey = true;
+                        toggleFullScreen();
+                        return 0;
+                    }
+                    if (handlingFullScreenKey) {
+                        if (message == WM_KEYUP || message == WM_SYSKEYUP) handlingFullScreenKey = false;
+                        return 0;
+                    }
+                }
                 if (key == VK_F4 && (param & (1 << 29))) break;
                 if (tracking && allowed && decoder.hasFrame) {
                     if (const auto code = macKey(key, param)) {
@@ -621,6 +659,7 @@ struct RemoteViewWindow::Impl {
         }
         if (!self) return DefWindowProcW(handle, message, key, param);
         if (message == WM_NCDESTROY) {
+            self->fullScreen = false;
             self->window = nullptr; SetWindowLongPtrW(handle, GWLP_USERDATA, 0);
             return DefWindowProcW(handle, message, key, param);
         }
@@ -648,7 +687,8 @@ void RemoteViewWindow::show() {
             view.stopStream(); return;
         }
     }
-    ShowWindow(view.window, SW_RESTORE); SetForegroundWindow(view.window);
+    ShowWindow(view.window, IsIconic(view.window) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(view.window);
     if (!view.tracking) view.begin();
 }
 
