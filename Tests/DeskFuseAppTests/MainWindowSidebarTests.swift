@@ -6,6 +6,36 @@ import Testing
 
 @MainActor
 struct MainWindowSidebarTests {
+    @Test(arguments: [NSAppearance.Name.aqua, .darkAqua])
+    func expandedSettingsCardShadowFadesBeforeDisclosureClipsIt(appearance: NSAppearance.Name) throws {
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: SettingsDisclosure("功能管理", initiallyExpanded: true) {
+            DFSection { Color.clear.frame(height: 80) }
+        }.frame(width: 400))
+        host.appearance = NSAppearance(named: appearance)
+        host.frame.size = host.fittingSize
+        host.layoutSubtreeIfNeeded()
+        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: bitmap)
+        // Sample the shadow on a transparent background, away from text and the divider.
+        let y = bitmap.pixelsHigh * 2 / 3
+        let across = try (0..<bitmap.pixelsWide).map { x in
+            try #require(bitmap.colorAt(x: x, y: y)).alphaComponent
+        }
+        let down = try (0..<bitmap.pixelsHigh).map { y in
+            try #require(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: y)).alphaComponent
+        }
+        let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+        for samples in [across, Array(across.reversed()), down] {
+            let edge = try #require(samples.firstIndex { $0 > 0.5 })
+            let near = edge - Int(2 * scale)
+            let far = edge - Int(12 * scale)
+            try #require(far >= 0)
+            #expect(samples[near] > samples[far])
+            #expect(samples[far] <= 0.01)
+        }
+    }
+
     @Test func settingsSummariesFollowTheActualPreferences() {
         var prefs = NativePreferences()
         #expect(SettingsPageView.featureSummary(prefs) == "已开启 7 / 7")
