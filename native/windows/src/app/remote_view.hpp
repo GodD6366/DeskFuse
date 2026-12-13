@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <memory>
 
@@ -17,9 +18,23 @@ struct RemotePictureRect {
     int left, top, right, bottom;
 };
 
-inline RemotePictureRect remotePictureRect(int width, int height, int videoWidth, int videoHeight, bool fullScreen) {
+inline RemotePictureRect remotePictureRect(int width, int height, int videoWidth, int videoHeight,
+                                           bool fullScreen, int pan = 0) {
     if (width <= 0 || height <= 0 || videoWidth <= 0 || videoHeight <= 0) return {};
-    if (fullScreen) return {0, 0, width, height};
+    if (fullScreen) {
+        // Scale the source's long edge to the matching monitor dimension.
+        const auto offset = [pan](int space) {
+            return space >= 0 ? space / 2 : std::clamp(space / 2 + pan, space, 0);
+        };
+        if (videoWidth >= videoHeight) {
+            const int h = std::max(1, static_cast<int>(std::lround(double(width) * videoHeight / videoWidth)));
+            const int top = offset(height - h);
+            return {0, top, width, top + h};
+        }
+        const int w = std::max(1, static_cast<int>(std::lround(double(height) * videoWidth / videoHeight)));
+        const int left = offset(width - w);
+        return {left, 0, left + w, height};
+    }
     const auto ratio = std::min(double(width) / videoWidth, double(height) / videoHeight);
     const int w = static_cast<int>(videoWidth * ratio), h = static_cast<int>(videoHeight * ratio);
     const int left = (width - w) / 2, top = (height - h) / 2;

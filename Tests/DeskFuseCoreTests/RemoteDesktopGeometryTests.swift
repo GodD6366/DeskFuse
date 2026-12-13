@@ -75,21 +75,27 @@ struct RemoteDesktopGeometryTests {
                                       viewerSize: viewer, generation: 1) == nil)
     }
 
-    @Test func filledDesktopKeepsAllEdgesReachableAcrossAspectRatios() throws {
+    @Test func desktopMatchesLongEdgeWithoutStretchingAndMapsVisiblePixels() throws {
         let screen = CGSize(width: 1512, height: 982)
         for source in [CGSize(width: 1920, height: 1080), CGSize(width: 800, height: 600),
                        CGSize(width: 1080, height: 1920)] {
-            let rect = RemoteVideoViewport.contentRect(logicalSize: source, containerSize: screen,
-                                                       scaleMode: .fill, panOffset: CGPoint(x: 100, y: -20))
-            #expect(rect == CGRect(origin: .zero, size: screen))
-            for x in [0.5, screen.width / 2, screen.width - 0.5] {
-                for y in [0.5, screen.height / 2, screen.height - 0.5] {
-                    let point = try #require(RemoteVideoViewport.normalizedPoint(viewPoint: CGPoint(x: x, y: y), in: rect))
-                    #expect(abs(point.x - x / screen.width) < 0.000001)
-                    #expect(abs(point.y - (1 - y / screen.height)) < 0.000001)
-                }
-            }
+            let rect = RemoteVideoViewport.contentRect(logicalSize: source, containerSize: screen, scaleMode: .fill)
+            #expect(rect.midX == screen.width / 2 && rect.midY == screen.height / 2)
+            #expect(abs(rect.width / rect.height - source.width / source.height) < 0.000001)
+            #expect(source.width > source.height ? rect.width == screen.width : rect.height == screen.height)
+            let local = CGPoint(x: rect.minX + rect.width / 4, y: rect.minY + rect.height / 4)
+            let point = try #require(RemoteVideoViewport.normalizedPoint(viewPoint: local, in: rect))
+            #expect(point == CGPoint(x: 0.25, y: 0.75))
         }
+        let wide = RemoteVideoViewport.contentRect(logicalSize: CGSize(width: 1920, height: 1080),
+                                                   containerSize: screen, scaleMode: .fill)
+        #expect(RemoteVideoViewport.normalizedPoint(viewPoint: CGPoint(x: 700, y: 30), in: wide) == nil)
+        let shifted = RemoteVideoViewport.contentRect(logicalSize: CGSize(width: 800, height: 600),
+                                                      containerSize: screen, scaleMode: .fill,
+                                                      panOffset: CGPoint(x: 500, y: 500))
+        #expect(shifted.minX == 0 && shifted.minY == 0)
+        #expect(shifted.size == CGSize(width: 1512, height: 1134))
+        #expect(RemoteVideoViewport.normalizedPoint(viewPoint: .zero, in: shifted) == CGPoint(x: 0, y: 1))
         #expect(RemoteVideoViewport.contentRect(logicalSize: .zero, containerSize: screen, scaleMode: .fill) == .zero)
     }
 

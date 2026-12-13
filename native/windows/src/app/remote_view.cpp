@@ -375,6 +375,7 @@ struct RemoteViewWindow::Impl {
     std::uint64_t lastMouseMoveSentMs = 0;
     int button = -1;
     bool fullScreen = false;
+    int picturePan = 0;
     bool handlingFullScreenKey = false;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
 
@@ -387,6 +388,7 @@ struct RemoteViewWindow::Impl {
     }
 
     void toggleFullScreen() {
+        picturePan = 0;
         if (!fullScreen) {
             if (!GetWindowPlacement(window, &windowedPlacement)) return;
             if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
@@ -515,6 +517,7 @@ struct RemoteViewWindow::Impl {
         }
         if (encodedBuffer.empty()) return;
         const auto nanos = static_cast<std::int64_t>(loadLE64(data + 30));
+        if (width != decoder.width || height != decoder.height) picturePan = 0;
         decoder.feed(encodedBuffer, width, height, key, std::max<std::int64_t>(nanos, 0) / 100);
         if (decoder.hasFrame) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
     }
@@ -522,12 +525,26 @@ struct RemoteViewWindow::Impl {
     RECT picture() const {
         RECT client{};
         GetClientRect(window, &client);
-        const auto rect = remotePictureRect(client.right, client.bottom, decoder.width, decoder.height, fullScreen);
+        const auto rect = remotePictureRect(client.right, client.bottom, decoder.width, decoder.height, fullScreen, picturePan);
         return {rect.left, rect.top, rect.right, rect.bottom};
     }
 
     void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
-        if (!tracking || !allowed || !decoder.hasFrame) return;
+        if (!tracking || !decoder.hasFrame) return;
+        // Panning is local and is also available in view-only sessions.
+        if (fullScreen && (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && GetKeyState(VK_MENU) < 0) {
+            RECT client{};
+            GetClientRect(window, &client);
+            const auto rect = picture();
+            const int overflow = std::max(rect.right - rect.left - client.right, rect.bottom - rect.top - client.bottom);
+            if (overflow > 0) {
+                const int delta = GET_WHEEL_DELTA_WPARAM(wheel) * (message == WM_MOUSEHWHEEL ? -1 : 1);
+                picturePan = std::clamp(picturePan + delta, overflow / 2 - overflow, overflow / 2);
+                InvalidateRect(window, nullptr, FALSE);
+                return;
+            }
+        }
+        if (!allowed) return;
         if (message == WM_MOUSEMOVE) {
             const auto now = GetTickCount64();
             if (now - lastMouseMoveSentMs < 8) return;
@@ -562,7 +579,7 @@ struct RemoteViewWindow::Impl {
     LRESULT dispatch(UINT message, WPARAM key, LPARAM param) {
         switch (message) {
             case WM_ERASEBKGND: return 1;
-            case WM_SIZE: InvalidateRect(window, nullptr, FALSE); return 0;
+            case WM_SIZE: picturePan = 0; InvalidateRect(window, nullptr, FALSE); return 0;
             case WM_DISPLAYCHANGE:
                 if (fullScreen && !coverMonitor()) toggleFullScreen();
                 break;
