@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
@@ -25,11 +26,25 @@ struct RemoteViewAppTests {
         #expect(video.frame.height < canvas.bounds.height)
         model.scaleMode = .actualSize
         model.isFullScreen = true
-        #expect(video.frame == canvas.bounds)
-        #expect(video.videoGravity == .resize)
+        #expect(video.frame == CGRect(x: 0, y: 65.75, width: 1512, height: 850.5))
+        #expect(video.videoGravity == .resizeAspect)
         canvas.setFrameSize(CGSize(width: 2560, height: 1080))
         canvas.layoutSubtreeIfNeeded()
-        #expect(video.frame == canvas.bounds)
+        #expect(video.frame == CGRect(x: 0, y: -180, width: 2560, height: 1440))
+        // A change of encoded aspect alone also refreshes the viewport.
+        canvas.enqueue(RemoteStreamFrame(sessionID: UUID(), sequence: 2, presentationNanos: 1,
+                                         isKeyFrame: false, pixelWidth: 1280, pixelHeight: 718,
+                                         logicalWidth: 1920, logicalHeight: 1080, avccBytes: Data()))
+        #expect(video.frame == CGRect(x: 0, y: -178, width: 2560, height: 1436))
+        // Local Option-scroll can expose both edges even in a view-only session.
+        canvas.isInputEnabled = false
+        for delta: Int32 in [500, -500] {
+            let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                             wheel1: delta, wheel2: 0, wheel3: 0))
+            wheel.flags = .maskAlternate
+            canvas.scrollWheel(with: try #require(NSEvent(cgEvent: wheel)))
+            #expect(delta > 0 ? video.frame.maxY == canvas.bounds.maxY : video.frame.minY == 0)
+        }
         model.scaleMode = .fit
         model.isFullScreen = false
         #expect(canvas.scaleMode == .actualSize)

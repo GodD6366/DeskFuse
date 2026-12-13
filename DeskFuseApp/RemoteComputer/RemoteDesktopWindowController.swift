@@ -865,7 +865,7 @@ private struct RemoteDesktopOverlayView: View {
             } label: {
                 switch model.scaleMode {
                 case .fit: toolbarChipLabel(icon: "arrow.up.left.and.arrow.down.right", text: "适应")
-                case .fill: toolbarChipLabel(icon: "rectangle.expand.vertical", text: "铺满")
+                case .fill: toolbarChipLabel(icon: "arrow.left.and.right", text: "长边铺满")
                 case .actualSize: toolbarChipLabel(icon: "1.square", text: "1:1")
                 }
             }

@@ -51,7 +51,7 @@ public enum RemoteScaleMode: String, Codable, CaseIterable, Identifiable, Sendab
     public var title: String {
         switch self {
         case .fit: "适应窗口"
-        case .fill: "铺满窗口"
+        case .fill: "长边铺满"
         case .actualSize: "1:1 原始尺寸"
         }
     }
@@ -77,8 +77,14 @@ public enum RemoteVideoViewport {
         let targetSize: CGSize
         switch scaleMode {
         case .fill:
-            // Keep the entire desktop reachable, including taskbars and screen corners.
-            return CGRect(origin: .zero, size: containerSize)
+            // Match the source's long edge exactly; only the other axis can pan.
+            if logicalSize.width >= logicalSize.height {
+                targetSize = CGSize(width: containerSize.width,
+                                    height: containerSize.width * (logicalSize.height / logicalSize.width))
+            } else {
+                targetSize = CGSize(width: containerSize.height * (logicalSize.width / logicalSize.height),
+                                    height: containerSize.height)
+            }
         case .fit:
             let scale = min(containerSize.width / logicalSize.width, containerSize.height / logicalSize.height)
             targetSize = CGSize(width: logicalSize.width * scale, height: logicalSize.height * scale)

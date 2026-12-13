@@ -3856,10 +3856,15 @@ static void testControlBulkEncoding() {
 
 
 static void testRemoteDesktopFullScreen() {
-    for (const auto [width, height] : {std::pair{1920, 1080}, std::pair{1080, 1920}, std::pair{800, 600}}) {
-        const auto rect = remotePictureRect(1512, 982, width, height, true);
-        CHECK(rect.left == 0 && rect.top == 0 && rect.right == 1512 && rect.bottom == 982);
-    }
+    const auto wide = remotePictureRect(1512, 982, 1920, 1080, true);
+    CHECK(wide.left == 0 && wide.right == 1512 && wide.top == 65 && wide.bottom == 916);
+    const auto tall = remotePictureRect(1512, 982, 1080, 1920, true);
+    CHECK(tall.top == 0 && tall.bottom == 982 && tall.left == 480 && tall.right == 1032);
+    const auto cropped = remotePictureRect(1512, 982, 800, 600, true);
+    CHECK(cropped.left == 0 && cropped.right == 1512 && cropped.top == -76 && cropped.bottom == 1058);
+    CHECK(remotePictureRect(1512, 982, 800, 600, true, 500).top == 0);
+    CHECK(remotePictureRect(1512, 982, 800, 600, true, -500).bottom == 982);
+    CHECK(remotePictureRect(900, 1600, 900, 1200, true, -500).right == 900);
     const auto fit = remotePictureRect(1280, 800, 1920, 1080, false);
     CHECK(fit.left == 0 && fit.top == 40 && fit.right == 1280 && fit.bottom == 760);
     CHECK(remotePictureRect(1280, 800, 0, 0, true).right == 0);

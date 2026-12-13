@@ -62,6 +62,7 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     private let sampleBuilder = RemoteSampleBufferBuilder()
 
     private var remoteLogicalSize: CGSize = .zero
+    private var videoSize: CGSize = .zero
     private var contentRect: CGRect = .zero
     private var panOffset: CGPoint = .zero
     private var trackingArea: NSTrackingArea?
@@ -84,8 +85,6 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     private var bytesInWindow = 0
     private var statsWindowStart = CFAbsoluteTimeGetCurrent()
     private var lastCodecLabel = "H.264"
-    private var lastPixelWidth = 0
-    private var lastPixelHeight = 0
     private var lastKeyFrameRequestAt: CFAbsoluteTime = 0
 
     init(mode: PresentationMode) {
@@ -168,12 +167,18 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
 
     func enqueue(_ frame: RemoteStreamFrame) {
         let incomingLogical = CGSize(width: CGFloat(frame.logicalWidth), height: CGFloat(frame.logicalHeight))
+        let pixels = CGSize(width: Int(frame.pixelWidth), height: Int(frame.pixelHeight))
+        let pixelsChanged = pixels != videoSize
+        videoSize = pixels
         let sizeChanged = abs(incomingLogical.width - remoteLogicalSize.width) > 1.5
             || abs(incomingLogical.height - remoteLogicalSize.height) > 1.5
         if sizeChanged {
             remoteLogicalSize = incomingLogical
+            if scaleMode == .fill { panOffset = .zero }
             updateVideoLayerFrame()
             onLogicalSizeChanged?(incomingLogical)
+        } else if pixelsChanged && scaleMode == .fill {
+            updateVideoLayerFrame()
         }
 
         if videoLayer.status == .failed || videoLayer.sampleBufferRenderer.requiresFlushToResumeDecoding {
@@ -211,6 +216,7 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
         videoLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         sampleBuilder.reset()
         remoteLogicalSize = .zero
+        videoSize = .zero
         panOffset = .zero
         framesInWindow = 0
         bytesInWindow = 0
@@ -252,8 +258,6 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
         framesInWindow += 1
         bytesInWindow += frame.avccBytes.count + frame.sps.count + frame.pps.count + frame.vps.count
         lastCodecLabel = frame.codec.label
-        lastPixelWidth = Int(frame.pixelWidth)
-        lastPixelHeight = Int(frame.pixelHeight)
 
         let now = CFAbsoluteTimeGetCurrent()
         let elapsed = now - statsWindowStart
@@ -267,8 +271,8 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
                 fps: fps,
                 bitrateMbps: mbps,
                 codecLabel: lastCodecLabel,
-                pixelWidth: lastPixelWidth,
-                pixelHeight: lastPixelHeight
+                pixelWidth: Int(frame.pixelWidth),
+                pixelHeight: Int(frame.pixelHeight)
             ))
         }
     }
@@ -276,31 +280,20 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     private func updateVideoLayerFrame() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if mode == .application {
-            let sourceSize = (remoteLogicalSize.width > 0 && remoteLogicalSize.height > 0)
-                ? remoteLogicalSize
-                : bounds.size
-            contentRect = RemoteVideoViewport.contentRect(
-                logicalSize: sourceSize,
-                containerSize: bounds.size,
-                scaleMode: .fit,
-                panOffset: .zero
-            )
-            videoLayer.frame = contentRect
-            videoLayer.videoGravity = .resize
-        } else {
-            let sourceSize = (remoteLogicalSize.width > 0 && remoteLogicalSize.height > 0)
-                ? remoteLogicalSize
-                : bounds.size
-            contentRect = RemoteVideoViewport.contentRect(
-                logicalSize: sourceSize,
-                containerSize: bounds.size,
-                scaleMode: scaleMode,
-                panOffset: panOffset
-            )
-            videoLayer.frame = contentRect
-            videoLayer.videoGravity = .resize
+        let scaling: RemoteScaleMode = mode == .application ? .fit : scaleMode
+        // The encoder rounds to even pixels. Use the actual image aspect for both drawing and input.
+        let source = scaling == .fill ? videoSize : remoteLogicalSize
+        contentRect = RemoteVideoViewport.contentRect(
+            logicalSize: source.width > 0 && source.height > 0 ? source : bounds.size,
+            containerSize: bounds.size,
+            scaleMode: scaling,
+            panOffset: panOffset
+        )
+        if scaling == .fill {
+            panOffset = CGPoint(x: contentRect.midX - bounds.midX, y: contentRect.midY - bounds.midY)
         }
+        videoLayer.frame = contentRect
+        videoLayer.videoGravity = scaling == .fill ? .resizeAspect : .resize
         CATransaction.commit()
     }
 
@@ -402,6 +395,16 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if mode == .desktop, scaleMode == .fill, event.modifierFlags.contains(.option),
+           contentRect.width > bounds.width || contentRect.height > bounds.height {
+            if contentRect.width > bounds.width {
+                panOffset.x += event.scrollingDeltaX == 0 ? event.scrollingDeltaY : event.scrollingDeltaX
+            } else {
+                panOffset.y -= event.scrollingDeltaY
+            }
+            updateVideoLayerFrame()
+            return
+        }
         if mode == .desktop && scaleMode == .actualSize && event.modifierFlags.contains(.option) {
             panOffset.x += event.scrollingDeltaX
             panOffset.y -= event.scrollingDeltaY
