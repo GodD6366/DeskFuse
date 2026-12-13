@@ -124,7 +124,7 @@ def run_target_scenario(root):
 
 
 def run_mesh_input_scenario(root):
-    print("[9/9] 两台 Mac 同时连接，未选中的 Mac 仍可跨屏")
+    print("[9/9] 两台 Mac 同时连接，切换选中设备后仍可跨屏")
     win_dir = root / "win-mesh"
     win_dir.mkdir()
     first = Running([HARNESS, root / "first", "FirstMac", "", "--input-environment"], "first", stdin=True)
@@ -155,8 +155,39 @@ def run_mesh_input_scenario(root):
             assert "kind=keyDown" in log and "usage=5" in log and "releaseAll" in log, log
             second.send("claim 200")
             second.wait("INPUT claimed 200")
+            second_mark = second.mark()
             second.send("request")
-            second.wait("INPUT grant")
+            second.wait("INPUT grant", after=second_mark)
+
+            # Switching the selected device retires the old primary's lease
+            # while both authenticated links stay online.
+            release_log = (win_dir / "input.log").read_text().count("releaseAll\n")
+            win_mark = win.mark()
+            first_mark = first.mark()
+            win.send("select-peer FirstMac")
+            second.wait(r"INPUT revoked .*disconnected", after=second_mark)
+            first.wait(r"INPUT targets generation=3 ", after=first_mark)
+            win.wait(r"STATE .*connected=1 .*online=2 status=已连接 FirstMac$", after=win_mark)
+            assert (win_dir / "input.log").read_text().count("releaseAll\n") == release_log + 1
+
+            win_mark = win.mark()
+            second_mark = second.mark()
+            win.send("select-peer SecondMac")
+            second.wait(r"INPUT targets generation=3 ", after=second_mark)
+            win.wait(r"STATE .*connected=1 .*online=2 status=已连接 SecondMac$", after=win_mark)
+
+            # The first device is a mesh peer again and can still acquire and use a lease.
+            first_mark = first.mark()
+            first.send("claim 300")
+            first.wait("INPUT claimed 300", after=first_mark)
+            first.send("request")
+            first.wait("INPUT grant", after=first_mark)
+            for command in ("enter", "press 6", "release 6", "leave"):
+                first.send(command)
+            first.wait("INPUT revoked .*leave", after=first_mark)
+            log = (win_dir / "input.log").read_text()
+            assert re.search(r"kind=keyDown [^\n]+ usage=6\n", log), log
+            assert re.search(r"kind=keyUp [^\n]+ usage=6\n", log), log
         finally:
             win.stop()
     finally:

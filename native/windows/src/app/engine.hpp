@@ -323,7 +323,6 @@ class Engine {
         DeviceId peerId{};
         std::unique_ptr<Link> link;
         TlsListener listener;
-        bool isInitiator = true;
         bool helloReceived = false;
         bool readyReceived = false;
         bool readySent = false;
@@ -504,6 +503,8 @@ class Engine {
     void handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host);
     void syncPrimaryToTrustStore();
     void loadPrimaryFromTrustStore(const DeviceId& peerId);
+    void demotePrimaryPeer();
+    void resetPrimarySessionState();
     bool switchPrimaryPeer(const DeviceId& targetPeer);
     void forgetSinglePeer(const DeviceId& targetPeer);
     void forgetAllTrustedPeers();
@@ -601,7 +602,6 @@ class Engine {
     bool pairPinnedCompleteSent_ = false;
     std::uint16_t pairPendingMainPort_ = 0;
     std::string pairPendingPeerHost_;
-    bool mainIsInitiator_ = true;
     std::map<DeviceId, std::uint64_t> rejectedPairWakeCooldown_;
     std::map<DeviceId, std::uint64_t> lastPairWakeBySender_;
     std::uint64_t lastPairWakeGlobalAt_ = 0;
