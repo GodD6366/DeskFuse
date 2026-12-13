@@ -58,9 +58,7 @@
 - **改动对应验证**：
   - 改动 `src/`、协议或 `CMakeLists.txt`（macOS 可执行）：
     ```bash
-    cmake -S native/windows -B native/windows/build/protocol -DCMAKE_BUILD_TYPE=Debug \
-      && cmake --build native/windows/build/protocol -j --target dfw-tests deskfuse-devhost \
-      && ctest --test-dir native/windows/build/protocol --output-on-failure
+    # 单次配置并构建 dfw-tests 与 deskfuse-devhost，依次运行 CTest 和 Swift 互操作
     ./native/windows/scripts/test-windows-protocol.sh
     ```
     涉及 Windows 平台代码、Media Foundation 或 C ABI 导出时，补充运行 `native/windows/scripts/build-native-core.sh`。
