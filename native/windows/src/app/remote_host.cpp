@@ -434,7 +434,18 @@ ScrollWheelDelta computeRemoteScrollDeltas(double deltaX, double deltaY, bool co
     return out;
 }
 
+std::pair<int, int> RemoteQualityConfig::pixelSize(int width, int height) const {
+    const double edgeFactor = std::min(1.0, static_cast<double>(maxLongEdge) / std::max({1, width, height}));
+    const double areaFactor = std::sqrt(remoteMaxPixels / (static_cast<double>(std::max(1, width)) * std::max(1, height)));
+    const auto even = [&](int length) {
+        const auto scaled = areaFactor < edgeFactor ? length * areaFactor : std::round(length * edgeFactor);
+        return std::max(2, static_cast<int>(scaled) & ~1);
+    };
+    return {even(width), even(height)};
+}
+
 RemoteQualityConfig remoteQualityConfig(std::string_view preset) {
+    if (preset == "uhd") return RemoteQualityConfig{remoteMaxEdge, 60, 36'000'000};
     if (preset == "ultra") return RemoteQualityConfig{2560, 60, 16'000'000};
     if (preset == "smooth") return RemoteQualityConfig{1440, 30, 4'000'000};
     return RemoteQualityConfig{1920, 60, 9'000'000};
@@ -1720,10 +1731,7 @@ void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID
 
     const Display selected = *found;
     const auto q = remoteQualityConfig(quality);
-    const double factor = std::min(1.0, static_cast<double>(q.maxLongEdge) /
-                                        std::max(1, std::max(selected.width, selected.height)));
-    const int targetWidth = std::max(2, static_cast<int>(std::lround(selected.width * factor)) & ~1);
-    const int targetHeight = std::max(2, static_cast<int>(std::lround(selected.height * factor)) & ~1);
+    const auto [targetWidth, targetHeight] = q.pixelSize(selected.width, selected.height);
     const double scale = (std::isfinite(selected.scale) && selected.scale >= 0.5) ? selected.scale : 1.0;
     const bool permitted = !inputAllowed_ || inputAllowed_();
 
@@ -1749,6 +1757,7 @@ void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID
         {"displayID", Json(selected.id)},
         {"logicalWidth", Json(std::max(1.0, std::round(selected.width / scale)))},
         {"logicalHeight", Json(std::max(1.0, std::round(selected.height / scale)))},
+        {"supports4K", Json(true)},
         {"pixelWidth", Json(targetWidth)},
         {"pixelHeight", Json(targetHeight)},
         {"scaleFactor", Json(scale)},

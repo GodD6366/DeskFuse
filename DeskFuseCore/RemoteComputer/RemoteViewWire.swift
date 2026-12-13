@@ -19,6 +19,7 @@ public enum RemoteVideoCodec: UInt8, Codable, Sendable {
 }
 
 public enum RemoteQualityPreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case uhd
     case ultra
     case balanced
     case smooth
@@ -27,22 +28,16 @@ public enum RemoteQualityPreset: String, Codable, CaseIterable, Identifiable, Se
 
     public var title: String {
         switch self {
-        case .ultra: "超清原画"
-        case .balanced: "均衡高清"
-        case .smooth: "流畅省流"
-        }
-    }
-
-    public var detail: String {
-        switch self {
-        case .ultra: "60 FPS · 高码率"
-        case .balanced: "60 FPS · 均衡"
-        case .smooth: "30 FPS · 低带宽"
+        case .uhd: "3840 × 2160 (4K)"
+        case .ultra: "2560 × 1440"
+        case .balanced: "1920 × 1080"
+        case .smooth: "1440 × 810"
         }
     }
 
     public var maxLongEdge: Int {
         switch self {
+        case .uhd: 3840
         case .ultra: 2560
         case .balanced: 1920
         case .smooth: 1440
@@ -51,14 +46,14 @@ public enum RemoteQualityPreset: String, Codable, CaseIterable, Identifiable, Se
 
     public var targetFPS: Int {
         switch self {
-        case .ultra: 60
-        case .balanced: 60
+        case .uhd, .ultra, .balanced: 60
         case .smooth: 30
         }
     }
 
     public var targetBitrate: Int {
         switch self {
+        case .uhd: 36_000_000
         case .ultra: 16_000_000
         case .balanced: 9_000_000
         case .smooth: 4_000_000
@@ -256,6 +251,7 @@ public struct RemoteSurfaceMetadata: Codable, Equatable, Sendable {
     public let isVirtualDisplay: Bool
     public let showsMenuBar: Bool
     public let hasMenuBar: Bool
+    public let supports4K: Bool?
     public let applicationState: RemoteApplicationWindowState
 
     public init(
@@ -279,6 +275,7 @@ public struct RemoteSurfaceMetadata: Codable, Equatable, Sendable {
         isVirtualDisplay: Bool = false,
         showsMenuBar: Bool = true,
         hasMenuBar: Bool = false,
+        supports4K: Bool? = nil,
         applicationState: RemoteApplicationWindowState = .active
     ) {
         self.sessionID = sessionID
@@ -301,6 +298,7 @@ public struct RemoteSurfaceMetadata: Codable, Equatable, Sendable {
         self.isVirtualDisplay = isVirtualDisplay
         self.showsMenuBar = showsMenuBar
         self.hasMenuBar = hasMenuBar
+        self.supports4K = supports4K
         self.applicationState = applicationState
     }
 }

@@ -64,6 +64,7 @@ final class RemoteDesktopWindowModel: ObservableObject {
         didSet { UserDefaults.standard.set(resolutionHiDPI, forKey: Self.resolutionHiDPIDefaultsKey) }
     }
     @Published var quality: RemoteQualityPreset = .ultra
+    @Published var supports4K = false
     @Published var stats = RemoteStreamStats()
     @Published var rttMilliseconds: UInt64?
     @Published var isFullScreen = false {
@@ -270,6 +271,8 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     }
 
     func reconnect() {
+        model.supports4K = false
+        if model.quality == .uhd { model.quality = .ultra }
         model.failureMessage = nil
         model.isConnecting = true
         model.isStreaming = false
@@ -416,6 +419,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         let callbacks = RemoteViewerCallbacks(
             onSurface: { [weak self] meta in
                 guard let self else { return }
+                self.model.supports4K = meta.supports4K == true
                 self.model.displayName = meta.title
                 self.model.inputPermitted = meta.inputPermitted
                 self.model.isVirtualDisplay = meta.isVirtualDisplay
@@ -1000,20 +1004,23 @@ struct RemoteDesktopOverlayView: View {
             onSwitchDisplay(displays[((active ?? -1) + 1) % displays.count].displayID)
         }
         menu.addItem(.separator())
-        let quality = menu.desktopSubmenu("画质", icon: "photo")
+        let stream = menu.desktopSubmenu("分辨率", icon: "aspectratio")
+        let pixels = canvas.videoSize
+        if pixels.width > 0 && pixels.height > 0 {
+            stream.addItem(withTitle: "当前  \(Int(pixels.width)) × \(Int(pixels.height))",
+                           action: nil, keyEquivalent: "").isEnabled = false
+            stream.addItem(.separator())
+        }
         for preset in RemoteQualityPreset.allCases {
-            let label = switch preset {
-            case .ultra: "超清"
-            case .balanced: "高清"
-            case .smooth: "流畅"
-            }
-            quality.desktopAction("\(label)  \(preset.targetFPS) 帧", checked: model.quality == preset) {
+            let available = preset != .uhd || model.supports4K
+            stream.desktopAction(preset.title, checked: model.quality == preset, enabled: available) {
+                guard preset != .uhd || model.supports4K else { return }
                 onSelectQuality(preset)
             }
         }
         if !model.isWindowsHost {
-            quality.addItem(.separator())
-            let resolution = quality.desktopSubmenu("分辨率", icon: "display")
+            stream.addItem(.separator())
+            let resolution = stream.desktopSubmenu("被控端显示设置", icon: "display")
             resolution.desktopAction("跟随窗口", checked: model.dynamicResolutionEnabled) {
                 onSelectResolution(nil, true)
             }
@@ -1126,7 +1133,7 @@ private extension NSMenu {
 /// 远程桌面手动分辨率档位（逻辑点），远端选最接近的显示模式。
 enum RemoteResolutionPreset: String, CaseIterable, Identifiable {
     case w1280x800 = "1280x800", w1440x900 = "1440x900", w1680x1050 = "1680x1050"
-    case w1920x1080 = "1920x1080", w2560x1440 = "2560x1440"
+    case w1920x1080 = "1920x1080", w2560x1440 = "2560x1440", w3840x2160 = "3840x2160"
 
     var id: String { rawValue }
     private var parts: [Int] { rawValue.split(separator: "x").compactMap { Int($0) } }
