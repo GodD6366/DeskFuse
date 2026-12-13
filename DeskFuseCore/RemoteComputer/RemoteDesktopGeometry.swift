@@ -50,9 +50,9 @@ public enum RemoteScaleMode: String, Codable, CaseIterable, Identifiable, Sendab
 
     public var title: String {
         switch self {
-        case .fit: "适应窗口"
-        case .fill: "长边铺满"
-        case .actualSize: "1:1 原始尺寸"
+        case .fit: "显示完整桌面"
+        case .fill: "自适应"
+        case .actualSize: "实际大小 1:1"
         }
     }
 }
