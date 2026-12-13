@@ -1622,7 +1622,6 @@ void Engine::pollListeners(std::uint64_t now) {
         if (tls) {
             mainListener_.close();
             syncDiscoveryAdvertisements();
-            mainIsInitiator_ = false;
             mainLink_ = acceptLink(std::move(tls), "main");
             mainLink_->peerId = config_.peer;
             if (!mainLink_->host.empty()) {
@@ -1668,7 +1667,6 @@ void Engine::beginMain(const std::string& host, std::uint16_t port) {
     }
     stopMainListener();
     if (mainLink_) closeLink(mainLink_, "replace");
-    mainIsInitiator_ = true;
     setPhase(EnginePhase::connecting, "正在连接主会话 " + host + ":" + std::to_string(port) + "…");
     mainLink_ = makeLink(host, port, std::string(mainAlpn), config_.peer, "main");
     if (!mainLink_) {
@@ -3144,55 +3142,10 @@ void Engine::commitPairing() {
     pairCommitted_ = true;
     pendingPairRequest_.reset();
 
-    // If another peer is already primary, demote it cleanly into meshSessions_ without dropping its link.
+    // Keep an existing peer connected when the newly paired device becomes primary.
     if (config_.trusted && config_.peer != DeviceId{} && config_.peer != pairingPeer_) {
-        syncPrimaryToTrustStore();
-        const DeviceId oldPrimary = config_.peer;
-        const bool shelfParticipant = shelf_.peerParticipates();
-        closeMainFeatures();
-        stopControlMac(false);
-        auto& demoted = meshSessions_[oldPrimary];
-        demoted.peerId = oldPrimary;
-        demoted.peerShelfParticipant = shelfParticipant;
-        if (mainLink_) {
-            demoted.link = std::move(mainLink_);
-            demoted.link->label = "mesh";
-            demoted.link->peerId = oldPrimary;
-            demoted.link->isMesh = true;
-        }
-        demoted.isInitiator = mainIsInitiator_;
-        demoted.helloReceived = mainHelloReceived_;
-        demoted.readyReceived = mainReadyReceived_;
-        demoted.readySent = mainReadySent_;
-        demoted.active = mainActive_;
-        demoted.binding = mainBinding_;
-        demoted.capabilities = mainCapabilities_;
-        demoted.peerReceiveMaximum = mainPeerReceiveMaximum_;
-        demoted.lastHeartbeat = lastHeartbeat_;
-        demoted.pendingHeartbeat = pendingHeartbeat_;
-        demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
-        demoted.pingRttMs = pingRttMs_;
-        demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
-        demoted.collectionSync = std::move(primaryCollectionSync_);
-        primaryCollectionSync_.reset();
-        demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
-        if (mainListener_.isOpen()) {
-            mainListener_.close();
-            if (!demoted.active && !demoted.link && identity_ &&
-                !shouldDialMeshPeer(identity_->deviceId, oldPrimary)) {
-                beginMeshListen(demoted);
-            }
-        }
-        mainActive_ = false;
-        mainHelloReceived_ = false;
-        mainReadyReceived_ = false;
-        mainReadySent_ = false;
-        mainCapabilities_ = 0;
-        pingRttMs_ = -1;
-        peerTargets_.clear();
-        outgoingClip_.reset();
-        incomingClip_.reset();
-        primaryLastSentMembership_.clear();
+        demotePrimaryPeer();
+        resetPrimarySessionState();
     }
 
     // Remove any stale mesh entry for the newly paired peer before making it primary.
@@ -3246,7 +3199,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             return;
         }
         const auto& hello = *envelope.hello;
-        if (mainIsInitiator_) {
+        if (link.mux.isInitiator()) {
             if (hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 hello.binding != mainBinding_ || (hello.required & ~hello.capabilities) != 0 ||
                 (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
@@ -3422,7 +3375,7 @@ void Engine::activateMain() {
         broadcastControllerPresence(true);
         requestPeerWallpapers();
     }
-    if (mainIsInitiator_ && (mainCapabilities_ & capRemoteView) != 0 && mainLink_) {
+    if (mainLink_ && mainLink_->mux.isInitiator() && (mainCapabilities_ & capRemoteView) != 0) {
         openLinkRemoteView(*mainLink_, mainBinding_);
     }
     clipboardSerialSeen_ = platform_.clipboardSerial();
@@ -6212,7 +6165,6 @@ void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
     if (!identity_ || host.empty() || port == 0) return;
     session.listener.close();
     closeMeshLink(session, "replace");
-    session.isInitiator = true;
     session.helloReceived = false;
     session.readyReceived = false;
     session.readySent = false;
@@ -6312,7 +6264,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             return;
         }
         const auto& hello = *envelope.hello;
-        if (session.isInitiator) {
+        if (link.mux.isInitiator()) {
             if (hello.initiator || hello.device != session.peerId || hello.version != 2 ||
                 hello.binding != session.binding || (hello.required & ~hello.capabilities) != 0 ||
                 (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
@@ -6481,7 +6433,7 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
         pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
                                session.collectionSync, nowMs(), true);
     }
-    if (session.isInitiator && (session.capabilities & capRemoteView) != 0 && session.link) {
+    if (session.link && session.link->mux.isInitiator() && (session.capabilities & capRemoteView) != 0) {
         openLinkRemoteView(*session.link, session.binding);
     }
     updateSnapshot();
@@ -6499,7 +6451,6 @@ bool Engine::pollMeshSessions(std::uint64_t now) {
                 progress = true;
                 session.listener.close();
                 syncDiscoveryAdvertisements();
-                session.isInitiator = false;
                 session.helloReceived = false;
                 session.readyReceived = false;
                 session.readySent = false;
@@ -6645,50 +6596,45 @@ void Engine::loadPrimaryFromTrustStore(const DeviceId& peerId) {
     config_.cachedPeerDisplays = rec->cachedPeerDisplays;
 }
 
-bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
-    if (!identity_ || !trustStore_.findTrusted(targetPeer)) return false;
-    if (config_.trusted && config_.peer == targetPeer) return true;
-
+void Engine::demotePrimaryPeer() {
+    if (!config_.trusted || config_.peer == DeviceId{}) return;
     syncPrimaryToTrustStore();
-    if (config_.trusted && config_.peer != DeviceId{}) {
-        const DeviceId oldPrimary = config_.peer;
-        const bool shelfParticipant = shelf_.peerParticipates();
-        closeMainFeatures();
-        stopControlMac(false);
-        auto& demoted = meshSessions_[oldPrimary];
-        demoted.peerId = oldPrimary;
-        demoted.peerShelfParticipant = shelfParticipant;
-        if (mainLink_) {
-            demoted.link = std::move(mainLink_);
-            demoted.link->label = "mesh";
-            demoted.link->peerId = oldPrimary;
-            demoted.link->isMesh = true;
-        }
-        demoted.isInitiator = mainIsInitiator_;
-        demoted.helloReceived = mainHelloReceived_;
-        demoted.readyReceived = mainReadyReceived_;
-        demoted.readySent = mainReadySent_;
-        demoted.active = mainActive_;
-        demoted.binding = mainBinding_;
-        demoted.capabilities = mainCapabilities_;
-        demoted.peerReceiveMaximum = mainPeerReceiveMaximum_;
-        demoted.lastHeartbeat = lastHeartbeat_;
-        demoted.pendingHeartbeat = pendingHeartbeat_;
-        demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
-        demoted.pingRttMs = pingRttMs_;
-        demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
-        demoted.collectionSync = std::move(primaryCollectionSync_);
-        primaryCollectionSync_.reset();
-        demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
-        if (mainListener_.isOpen()) {
-            mainListener_.close();
-            if (!demoted.active && !demoted.link &&
-                !shouldDialMeshPeer(identity_->deviceId, oldPrimary)) {
-                beginMeshListen(demoted);
-            }
+    const DeviceId oldPrimary = config_.peer;
+    const bool shelfParticipant = shelf_.peerParticipates();
+    closeMainFeatures();
+    auto& demoted = meshSessions_[oldPrimary];
+    demoted.peerId = oldPrimary;
+    demoted.peerShelfParticipant = shelfParticipant;
+    if (mainLink_) {
+        demoted.link = std::move(mainLink_);
+        demoted.link->label = "mesh";
+        demoted.link->peerId = oldPrimary;
+        demoted.link->isMesh = true;
+    }
+    demoted.helloReceived = mainHelloReceived_;
+    demoted.readyReceived = mainReadyReceived_;
+    demoted.readySent = mainReadySent_;
+    demoted.active = mainActive_;
+    demoted.binding = mainBinding_;
+    demoted.capabilities = mainCapabilities_;
+    demoted.peerReceiveMaximum = mainPeerReceiveMaximum_;
+    demoted.lastHeartbeat = lastHeartbeat_;
+    demoted.pendingHeartbeat = pendingHeartbeat_;
+    demoted.pendingHeartbeatAt = pendingHeartbeatAt_;
+    demoted.pingRttMs = pingRttMs_;
+    demoted.lastSentNetworkMembershipPayload = std::move(primaryLastSentMembership_);
+    demoted.collectionSync.reset();
+    demoted.hintAddresses = sanitizeHintAddresses(knownHintsForPeer(oldPrimary));
+    if (mainListener_.isOpen()) {
+        mainListener_.close();
+        if (!demoted.active && !demoted.link && identity_ &&
+            !shouldDialMeshPeer(identity_->deviceId, oldPrimary)) {
+            beginMeshListen(demoted);
         }
     }
+}
 
+void Engine::resetPrimarySessionState() {
     mainActive_ = false;
     mainHelloReceived_ = false;
     mainReadyReceived_ = false;
@@ -6699,6 +6645,14 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
     outgoingClip_.reset();
     incomingClip_.reset();
     primaryLastSentMembership_.clear();
+}
+
+bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
+    if (!identity_ || !trustStore_.findTrusted(targetPeer)) return false;
+    if (config_.trusted && config_.peer == targetPeer) return true;
+
+    demotePrimaryPeer();
+    resetPrimarySessionState();
     remoteWallpapers_.clear();
     ++wallpaperRevision_;
 
@@ -6716,7 +6670,6 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
             mainLink_->peerId = targetPeer;
             mainLink_->isMesh = false;
         }
-        mainIsInitiator_ = promoted.isInitiator;
         mainHelloReceived_ = promoted.helloReceived;
         mainReadyReceived_ = promoted.readyReceived;
         mainReadySent_ = promoted.readySent;
@@ -6743,7 +6696,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
                 broadcastControllerPresence(true);
                 requestPeerWallpapers();
             }
-            if (mainIsInitiator_ && (mainCapabilities_ & capRemoteView) != 0 && mainLink_ &&
+            if (mainLink_ && mainLink_->mux.isInitiator() && (mainCapabilities_ & capRemoteView) != 0 &&
                 mainLink_->remoteViewId == 0) {
                 openLinkRemoteView(*mainLink_, mainBinding_);
             }

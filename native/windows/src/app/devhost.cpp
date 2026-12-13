@@ -107,6 +107,15 @@ int main(int argc, char** argv) {
                 engine.post(action);
             } else if (command == "allow-input") {
                 engine.post(EngineCommand{.kind = EngineCommand::Kind::setInput, .enabled = true});
+            } else if (command == "select-peer") {
+                std::string name;
+                std::getline(stream >> std::ws, name);
+                for (const auto& peer : engine.snapshot().peers) {
+                    if (peer.name != name) continue;
+                    engine.post(EngineCommand{.kind = EngineCommand::Kind::selectPeer,
+                                              .itemId = peer.deviceKey});
+                    break;
+                }
             } else if (command == "move") {
                 CaptureEvent event;
                 event.kind = CaptureEvent::Kind::move;
@@ -200,9 +209,10 @@ int main(int argc, char** argv) {
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         auto snapshot = engine.snapshot();
-        std::printf("STATE phase=%d connected=%d trusted=%d input=%d clip=%d status=%s\n",
+        std::printf("STATE phase=%d connected=%d trusted=%d input=%d clip=%d online=%zu status=%s\n",
                     static_cast<int>(snapshot.phase), snapshot.connected, snapshot.trusted,
-                    snapshot.inputAllowed, snapshot.clipboardEnabled, snapshot.status.c_str());
+                    snapshot.inputAllowed, snapshot.clipboardEnabled, snapshot.onlinePeerCount,
+                    snapshot.status.c_str());
         if (shelf && lastShelfEnabled != snapshot.fileShelfEnabled) {
             lastShelfEnabled = snapshot.fileShelfEnabled;
             std::printf("SHELF_ENABLED %d\n", snapshot.fileShelfEnabled);
