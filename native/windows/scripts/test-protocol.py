@@ -124,7 +124,7 @@ def run_target_scenario(root):
 
 
 def run_mesh_input_scenario(root):
-    print("[9/9] 两台 Mac 同时连接，切换选中设备后仍可跨屏")
+    print("[9/9] 两台 Mac 同时连接，切换选中设备后仍可跨屏并接收剪贴板广播")
     win_dir = root / "win-mesh"
     win_dir.mkdir()
     first = Running([HARNESS, root / "first", "FirstMac", "", "--input-environment"], "first", stdin=True)
@@ -132,7 +132,8 @@ def run_mesh_input_scenario(root):
     try:
         ports = [re.search(r"port=(\d+)", mac.wait(r"PAIR listening port=")).group(1)
                  for mac in (first, second)]
-        win = Running([DEVHOST, "--dir", win_dir, "--pair", f"127.0.0.1:{ports[0]}",
+        clipboard = win_dir / "clipboard.txt"
+        win = Running([DEVHOST, "--dir", win_dir, "--clipboard", clipboard, "--pair", f"127.0.0.1:{ports[0]}",
                        "--allow-input", "--seconds", "45"], "windows", stdin=True)
         try:
             first.wait("INPUT targets generation=")
@@ -188,6 +189,11 @@ def run_mesh_input_scenario(root):
             log = (win_dir / "input.log").read_text()
             assert re.search(r"kind=keyDown [^\n]+ usage=6\n", log), log
             assert re.search(r"kind=keyUp [^\n]+ usage=6\n", log), log
+
+            # A single local copy must reach both the selected and the other peer.
+            clipboard.write_text("one copy for both Macs")
+            for mac in (first, second):
+                mac.wait(r"CLIPBOARD inline text=one copy for both Macs$")
         finally:
             win.stop()
     finally:
