@@ -22,7 +22,7 @@ cd third-party/opus && shasum -a 256 -c SHA256SUMS
 ## 图标与图形
 
 - `resources/icons/`：Lucide SVG，见该目录的 `LICENSE`（ISC）与 `README.md`，保留 Lucide／Feather 的原始署名。原生界面其余控件使用系统 SF Symbols。
-- `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`、`macos_center_icon.svg`、`resources/mice/`：项目维护的品牌、安装与设备图形源，按项目双许可证分发；派生 PNG、ICNS 与中心图由 `scripts/generate-assets.sh` 生成。
+- `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`、`macos_center_icon.svg`、`resources/mice/`：项目维护的品牌、安装与设备图形源，按项目双许可证分发；派生 PNG 和 ICNS 由 `scripts/generate-assets.sh` 生成，透明中心图可用 `scripts/export-center-icon.py` 单独导出。
 - `resources/microphone/` 中的驱动安装与兼容脚本、`driver-identity.json` 由项目维护，用于本机虚拟麦克风组件的安装、修复与卸载。
 
 ## Apple 系统框架

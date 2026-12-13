@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -16,7 +17,8 @@ def load_module():
     spec = importlib.util.spec_from_file_location("build_windows_native_app", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with mock.patch.object(sys, "path", [str(SCRIPT_PATH.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -108,7 +110,7 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
             with mock.patch.object(self.mod, "ROOT", fake_root), \
                  mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
                  mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}, clear=False), \
-                 mock.patch.object(self.mod, "resolve_source_commit", return_value="a" * 40):
+                 mock.patch.object(self.mod.build_metadata, "resolve_source_commit", return_value="a" * 40):
                 first = self.mod.prepare_lan_release_descriptor()
                 second = self.mod.prepare_lan_release_descriptor()
 
@@ -154,7 +156,7 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
             with mock.patch.object(self.mod, "ROOT", fake_root), \
                  mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
                  mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}, clear=False), \
-                 mock.patch.object(self.mod, "resolve_source_commit", return_value="b" * 40):
+                 mock.patch.object(self.mod.build_metadata, "resolve_source_commit", return_value="b" * 40):
                 desc = self.mod.prepare_lan_release_descriptor(install_dir=custom_installed)
 
             self.assertEqual(desc["build_number"], 581)
@@ -199,13 +201,13 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
                  mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
                  mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}, clear=False):
                 # Clean repository returns plain <sha>
-                self.assertEqual(self.mod.resolve_source_commit(repo), sha)
+                self.assertEqual(self.mod.build_metadata.resolve_source_commit(repo), sha)
                 dev_desc = self.mod.workspace_release_descriptor()
                 self.assertEqual(dev_desc["commit"], sha)
                 lan_desc = self.mod.prepare_lan_release_descriptor()
                 self.assertEqual(lan_desc["commit"], sha)
 
-                self.mod.write_release_metadata(clean_stage, lan_desc, "lan")
+                self.mod.build_metadata.write_release_metadata(clean_stage, lan_desc, "lan", repo_root=repo)
                 written_clean = json.loads((clean_stage / "release.json").read_text(encoding="utf-8"))
                 self.assertEqual(written_clean["commit"], sha)
                 self.assertEqual(written_clean["build_number"], 557)
@@ -213,7 +215,7 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
 
                 # Dirty repository appends -dirty
                 (repo / "README.md").write_text("modified\n", encoding="utf-8")
-                self.assertEqual(self.mod.resolve_source_commit(repo), f"{sha}-dirty")
+                self.assertEqual(self.mod.build_metadata.resolve_source_commit(repo), f"{sha}-dirty")
                 dirty_dev_desc = self.mod.workspace_release_descriptor()
                 self.assertEqual(dirty_dev_desc["commit"], f"{sha}-dirty")
 
@@ -223,7 +225,7 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
                     "build_number": 556,
                     "release_id": str(uuid.uuid4()),
                 }
-                self.mod.write_release_metadata(dirty_stage, bare_descriptor, "development")
+                self.mod.build_metadata.write_release_metadata(dirty_stage, bare_descriptor, "development", repo_root=repo)
                 written_dirty = json.loads((dirty_stage / "release.json").read_text(encoding="utf-8"))
                 self.assertEqual(written_dirty["commit"], f"{sha}-dirty")
                 self.assertEqual((dirty_stage / "update-channel").read_text(encoding="utf-8"), "development\n")
@@ -236,16 +238,16 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
             stage.mkdir()
 
             with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve())}, clear=False):
-                self.assertIsNone(self.mod.resolve_source_commit(non_git))
+                self.assertIsNone(self.mod.build_metadata.resolve_source_commit(non_git))
                 bare = {"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}
-                written_desc = self.mod.write_release_metadata(stage, bare, "development", repo_root=non_git)
+                written_desc = self.mod.build_metadata.write_release_metadata(stage, bare, "development", repo_root=non_git)
 
             self.assertNotIn("commit", written_desc)
             payload = json.loads((stage / "release.json").read_text(encoding="utf-8"))
             self.assertEqual(set(payload.keys()), {"version", "build_number", "release_id"})
 
             with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError("git missing")):
-                self.assertIsNone(self.mod.resolve_source_commit(non_git))
+                self.assertIsNone(self.mod.build_metadata.resolve_source_commit(non_git))
 
     def test_legacy_win32_shell_chain_removed_and_guardrails_present(self):
         windows_root = ROOT / "native/windows"
