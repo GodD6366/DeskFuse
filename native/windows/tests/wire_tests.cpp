@@ -3856,18 +3856,24 @@ static void testControlBulkEncoding() {
 
 
 static void testRemoteDesktopFullScreen() {
-    const auto wide = remotePictureRect(1512, 982, 1920, 1080, true);
+    const auto wide = remotePictureRect(1512, 982, 1920, 1080, RemoteViewScale::adaptive);
     CHECK(wide.left == 0 && wide.right == 1512 && wide.top == 65 && wide.bottom == 916);
-    const auto tall = remotePictureRect(1512, 982, 1080, 1920, true);
+    const auto tall = remotePictureRect(1512, 982, 1080, 1920, RemoteViewScale::adaptive);
     CHECK(tall.top == 0 && tall.bottom == 982 && tall.left == 480 && tall.right == 1032);
-    const auto cropped = remotePictureRect(1512, 982, 800, 600, true);
+    const auto cropped = remotePictureRect(1512, 982, 800, 600, RemoteViewScale::adaptive);
     CHECK(cropped.left == 0 && cropped.right == 1512 && cropped.top == -76 && cropped.bottom == 1058);
-    CHECK(remotePictureRect(1512, 982, 800, 600, true, 500).top == 0);
-    CHECK(remotePictureRect(1512, 982, 800, 600, true, -500).bottom == 982);
-    CHECK(remotePictureRect(900, 1600, 900, 1200, true, -500).right == 900);
-    const auto fit = remotePictureRect(1280, 800, 1920, 1080, false);
+    CHECK(remotePictureRect(1512, 982, 800, 600, RemoteViewScale::adaptive, 0, 500).top == 0);
+    CHECK(remotePictureRect(1512, 982, 800, 600, RemoteViewScale::adaptive, 0, -500).bottom == 982);
+    CHECK(remotePictureRect(900, 1600, 900, 1200, RemoteViewScale::adaptive, -500).right == 900);
+    const auto actual = remotePictureRect(1280, 800, 1920, 1080, RemoteViewScale::actualSize);
+    CHECK(actual.left == -320 && actual.top == -140 && actual.right == 1600 && actual.bottom == 940);
+    const auto panned = remotePictureRect(1280, 800, 1920, 1080, RemoteViewScale::actualSize, -900, 500);
+    CHECK(panned.right == 1280 && panned.top == 0);
+    const auto complete = remotePictureRect(2560, 1080, 1920, 1080, RemoteViewScale::fit);
+    CHECK(complete.left == 320 && complete.right == 2240 && complete.top == 0 && complete.bottom == 1080);
+    const auto fit = remotePictureRect(1280, 800, 1920, 1080, RemoteViewScale::fit);
     CHECK(fit.left == 0 && fit.top == 40 && fit.right == 1280 && fit.bottom == 760);
-    CHECK(remotePictureRect(1280, 800, 0, 0, true).right == 0);
+    CHECK(remotePictureRect(1280, 800, 0, 0, RemoteViewScale::adaptive).right == 0);
 }
 
 static void testWindowsRemoteHostProtocolCodecAndInput() {
