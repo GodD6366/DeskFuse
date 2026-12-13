@@ -7,7 +7,7 @@ import Foundation
 enum AppActionError: Error, Equatable { case clipboardChanged, sessionUnavailable }
 enum AppHistoryPolicyError: LocalizedError {
     case excludedApplication
-    var errorDescription: String? { "当前来源应用在历史排除列表中，未记录。可在设置中调整。" }
+    var errorDescription: String? { "当前来源应用在历史排除列表中，本次复制未记录。" }
 }
 
 struct ObservedClipboard {

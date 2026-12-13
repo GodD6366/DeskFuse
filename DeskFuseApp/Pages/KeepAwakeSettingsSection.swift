@@ -2,13 +2,13 @@ import DeskFuseAppSupport
 import DeskFuseCore
 import SwiftUI
 
-struct KeepAwakeSettingsSection: View {
+struct KeepAwakeSettingsRow: View {
     @ObservedObject var keepAwake: NativeKeepAwake
     let canChange: Bool
     let select: @MainActor @Sendable (NativeKeepAwake.Mode) -> Void
 
     var body: some View {
-        DFSection("电源", icon: .power) {
+        VStack(spacing: 0) {
             DFSettingRow(title: "保持唤醒", detail: "只阻止自动休眠，不影响合盖或手动睡眠。") {
                 DFMenuPicker(
                     accessibilityLabel: "保持唤醒",

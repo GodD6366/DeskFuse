@@ -157,17 +157,27 @@ final class MainWindowState: ObservableObject {
     private static let lastPageKey = "df.native.lastPage"
     @Published var page: NativePage {
         didSet {
+            if page != .settings { settingsFeatureTarget = nil }
             UserDefaults.standard.set(page.rawValue, forKey: Self.lastPageKey)
             recordNavigationIfNeeded()
         }
     }
     @Published var settingsCategory: NativeSettingsCategory = .general {
         didSet {
+            if settingsCategory != .general { settingsFeatureTarget = nil }
             if page == .settings {
                 recordNavigationIfNeeded()
             }
         }
     }
+    @Published private(set) var settingsFeatureTarget: NativeFeature?
+
+    func openFeatureSettings(_ feature: NativeFeature) {
+        settingsCategory = .general
+        settingsFeatureTarget = feature
+        page = .settings
+    }
+
     @Published var sidebarVisible = true
     @Published private(set) var backStack: [NavigationLocation] = []
     @Published private(set) var forwardStack: [NavigationLocation] = []
@@ -482,10 +492,32 @@ struct MainShellView: View {
                     DFIcon(.chevronRight, size: 11)
                         .dfSecondaryText()
                         .opacity(0.6)
-                    Text(state.settingsCategory.title)
-                        .font(DFType.body)
+                    Menu {
+                        ForEach(NativeSettingsCategory.allCases) { category in
+                            Button {
+                                withMotion(DFMotion.page) { state.settingsCategory = category }
+                            } label: {
+                                if state.settingsCategory == category {
+                                    Label(category.title, systemImage: "checkmark")
+                                } else {
+                                    Text(category.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: DFSpace.xs) {
+                            Text(state.settingsCategory.title).font(DFType.body)
+                            Image(systemName: "chevron.down").font(DFType.icon(.micro))
+                        }
                         .dfSecondaryText()
-                        .contentTransition(.opacity)
+                        .frame(minHeight: DFMetrics.iconButton)
+                        .contentShape(Rectangle())
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .accessibilityLabel("设置分类，当前为\(state.settingsCategory.title)")
                 }
                 if state.page.isBeta {
                     DFBadge(text: "Beta", tone: .beta)
@@ -542,8 +574,7 @@ struct MainShellView: View {
     @ViewBuilder private var page: some View {
         if let feature = state.page.feature, !runtime.preferences.isFeatureEnabled(feature) {
             FeatureDisabledGateView(feature: feature) {
-                state.settingsCategory = .general
-                state.page = .settings
+                state.openFeatureSettings(feature)
             }
         } else {
             switch state.page {
@@ -557,10 +588,8 @@ struct MainShellView: View {
                 WorkflowsPageView(runtime: runtime, model: model, automation: automation)
             case .settings:
                 SettingsPageView(runtime: runtime, category: state.settingsCategory,
-                                 openAudioComponents: {
-                                     state.showAudioSetup = true
-                                     state.page = .microphone
-                                 },
+                                 featureTarget: state.settingsFeatureTarget,
+                                 audioComponents: state.audioComponents,
                                  openMigration: state.openMigration,
                                  openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil,
                                  openUpdateSheet: { state.updateSheetPresented = true })

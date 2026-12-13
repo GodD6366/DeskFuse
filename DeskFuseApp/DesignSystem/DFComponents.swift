@@ -813,10 +813,17 @@ struct DFDisclosure<Content: View>: View {
     var symbol: String? = nil
     var icon: DFLucideIcon? = nil
     @ViewBuilder var content: Content
-    @State private var expanded = false
+    let summary: String?
+    let onExpand: (() -> Void)?
+    @State private var expanded: Bool
     @Environment(\.colorScheme) private var scheme
 
-    init(_ title: String, symbol: String? = nil, icon: DFLucideIcon? = nil, @ViewBuilder content: () -> Content) {
+    init(_ title: String, symbol: String? = nil, icon: DFLucideIcon? = nil, summary: String? = nil,
+         initiallyExpanded: Bool = false, onExpand: (() -> Void)? = nil,
+         @ViewBuilder content: () -> Content) {
+        self.summary = summary
+        self.onExpand = onExpand
+        self._expanded = State(initialValue: initiallyExpanded)
         self.title = title
         self.symbol = symbol
         self.icon = icon
@@ -826,7 +833,11 @@ struct DFDisclosure<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withMotion(DFMotion.snappy) { expanded.toggle() }
+                withMotion(DFMotion.snappy) {
+                    expanded.toggle()
+                } completion: {
+                    if expanded { onExpand?() }
+                }
             } label: {
                 HStack(spacing: DFSpace.s) {
                     if let icon {
@@ -836,6 +847,9 @@ struct DFDisclosure<Content: View>: View {
                     }
                     Text(title).font(DFType.body)
                     Spacer()
+                    if let summary {
+                        Text(summary).font(DFType.detail).dfSecondaryText()
+                    }
                     DFIcon(.chevronRight, size: 12)
                         .dfSecondaryText()
                         .rotationEffect(.degrees(expanded ? 90 : 0))
@@ -844,6 +858,7 @@ struct DFDisclosure<Content: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
             if expanded {
                 content
                     .padding(.bottom, DFSpace.s)

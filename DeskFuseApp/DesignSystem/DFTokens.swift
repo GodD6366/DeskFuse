@@ -513,3 +513,8 @@ func withMotion<Result>(_ animation: Animation, _ body: () -> Result) -> Result 
     }
     return withAnimation(animation, body)
 }
+
+func withMotion(_ animation: Animation, _ body: () -> Void, completion: @escaping () -> Void) {
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    withAnimation(reduceMotion ? nil : animation, body, completion: completion)
+}

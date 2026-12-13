@@ -523,7 +523,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
     private func applyHistoryPanelHotKey(_ preferences: NativePreferences) {
-        guard !maintenanceActive, preferences == runtime.preferences else { return }
+        guard !selfChecking, !maintenanceActive, preferences == runtime.preferences else { return }
         guard preferences.historyPanelHotKeyEnabled, preferences.isFeatureEnabled(.clipboard) else {
             historyPanelHotKey.unregister()
             return
@@ -1372,6 +1372,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                                             name: "settings-general-dark", evidence: evidence)
             controller.window?.appearance = NSAppearance(named: .aqua)
             controller.window?.setContentSize(NSSize(width: 1000, height: 660))
+            images += try await galleryShot(controller, page: .settings, category: .general,
+                                            name: "settings-general-narrow", evidence: evidence)
             images += try await galleryShot(controller, page: .clipboard, name: "clipboard-narrow", evidence: evidence)
             images += try await galleryShot(controller, page: .devices, name: "devices-narrow", evidence: evidence)
             MicrophonePageView.galleryPreviewSide = "receiver"
@@ -1396,13 +1398,18 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             for (name, page, feature) in featureGatePages {
                 runtime.setFeature(feature, enabled: false)
                 images += try await galleryShot(controller, page: page, name: name, evidence: evidence)
+                if feature == .workflows {
+                    controller.state.openFeatureSettings(feature)
+                    images += try await galleryShot(controller, page: .settings,
+                                                    name: "settings-feature-target", evidence: evidence)
+                }
                 runtime.setFeature(feature, enabled: true)
             }
             DFFeatureDemo.galleryUseStillFrame = false
 
             images += try await galleryAuxiliaryShots(controller: controller, devices: devices, evidence: evidence)
             report["images"] = images
-            report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 32
+            report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 34
         } catch {
             report["passed"] = false
             report["error"] = String(describing: error)
