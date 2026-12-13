@@ -30,8 +30,14 @@ final class RemoteDesktopWindowModel: ObservableObject {
     @Published var controlEnabled = true {
         didSet { onControlEnabledChanged?(controlEnabled) }
     }
-    @Published var scaleMode: RemoteScaleMode = .fit {
-        didSet { onScaleModeChanged?(scaleMode) }
+    @Published private var windowedScale: RemoteScaleMode = .fit
+    @Published private var fullScreenScale: RemoteScaleMode = .fill
+    var scaleMode: RemoteScaleMode {
+        get { isFullScreen ? fullScreenScale : windowedScale }
+        set {
+            if isFullScreen { fullScreenScale = newValue } else { windowedScale = newValue }
+            onScaleModeChanged?(newValue)
+        }
     }
     @Published var dynamicResolutionEnabled: Bool {
         didSet {
@@ -55,7 +61,9 @@ final class RemoteDesktopWindowModel: ObservableObject {
     @Published var quality: RemoteQualityPreset = .ultra
     @Published var stats = RemoteStreamStats()
     @Published var rttMilliseconds: UInt64?
-    @Published var isFullScreen = false
+    @Published var isFullScreen = false {
+        didSet { onScaleModeChanged?(scaleMode) }
+    }
     @Published var toolbarPinned = false
     @Published var toolbarExpanded = true
     @Published var toolbarHovered = false {
@@ -848,16 +856,23 @@ private struct RemoteDesktopOverlayView: View {
             .menuIndicator(.hidden)
             .fixedSize()
 
-            // Scale mode toggle
-            Button {
-                model.scaleMode = (model.scaleMode == .fit) ? .actualSize : .fit
+            Menu {
+                ForEach(RemoteScaleMode.allCases) { mode in
+                    resolutionItem(mode.title, selected: model.scaleMode == mode) {
+                        model.scaleMode = mode
+                    }
+                }
             } label: {
-                toolbarChipLabel(
-                    icon: model.scaleMode == .fit ? "arrow.up.left.and.arrow.down.right" : "1.square",
-                    text: model.scaleMode == .fit ? "适应" : "1:1"
-                )
+                switch model.scaleMode {
+                case .fit: toolbarChipLabel(icon: "arrow.up.left.and.arrow.down.right", text: "适应")
+                case .fill: toolbarChipLabel(icon: "rectangle.expand.vertical", text: "铺满")
+                case .actualSize: toolbarChipLabel(icon: "1.square", text: "1:1")
+                }
             }
-            .buttonStyle(.plain)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("缩放：\(model.scaleMode.title)")
 
             if !model.isWindowsHost {
                 Menu {

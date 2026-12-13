@@ -43,6 +43,7 @@ public struct RemoteDesktopGeometry: Sendable {
 
 public enum RemoteScaleMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case fit
+    case fill
     case actualSize
 
     public var id: Self { self }
@@ -50,6 +51,7 @@ public enum RemoteScaleMode: String, Codable, CaseIterable, Identifiable, Sendab
     public var title: String {
         switch self {
         case .fit: "适应窗口"
+        case .fill: "铺满窗口"
         case .actualSize: "1:1 原始尺寸"
         }
     }
@@ -74,6 +76,9 @@ public enum RemoteVideoViewport {
         }
         let targetSize: CGSize
         switch scaleMode {
+        case .fill:
+            // Keep the entire desktop reachable, including taskbars and screen corners.
+            return CGRect(origin: .zero, size: containerSize)
         case .fit:
             let scale = min(containerSize.width / logicalSize.width, containerSize.height / logicalSize.height)
             targetSize = CGSize(width: logicalSize.width * scale, height: logicalSize.height * scale)

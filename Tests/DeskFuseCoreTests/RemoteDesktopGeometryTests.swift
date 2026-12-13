@@ -75,6 +75,24 @@ struct RemoteDesktopGeometryTests {
                                       viewerSize: viewer, generation: 1) == nil)
     }
 
+    @Test func filledDesktopKeepsAllEdgesReachableAcrossAspectRatios() throws {
+        let screen = CGSize(width: 1512, height: 982)
+        for source in [CGSize(width: 1920, height: 1080), CGSize(width: 800, height: 600),
+                       CGSize(width: 1080, height: 1920)] {
+            let rect = RemoteVideoViewport.contentRect(logicalSize: source, containerSize: screen,
+                                                       scaleMode: .fill, panOffset: CGPoint(x: 100, y: -20))
+            #expect(rect == CGRect(origin: .zero, size: screen))
+            for x in [0.5, screen.width / 2, screen.width - 0.5] {
+                for y in [0.5, screen.height / 2, screen.height - 0.5] {
+                    let point = try #require(RemoteVideoViewport.normalizedPoint(viewPoint: CGPoint(x: x, y: y), in: rect))
+                    #expect(abs(point.x - x / screen.width) < 0.000001)
+                    #expect(abs(point.y - (1 - y / screen.height)) < 0.000001)
+                }
+            }
+        }
+        #expect(RemoteVideoViewport.contentRect(logicalSize: .zero, containerSize: screen, scaleMode: .fill) == .zero)
+    }
+
     @Test func videoViewportMapsFitAndActualSizeAndRejectsLetterbox() throws {
         let fit = RemoteVideoViewport.contentRect(
             logicalSize: CGSize(width: 1920, height: 1080),

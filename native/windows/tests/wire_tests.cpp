@@ -22,6 +22,7 @@
 #include "app/clipboard_history.hpp"
 #include "app/engine.hpp"
 #include "app/remote_host.hpp"
+#include "app/remote_view.hpp"
 #include "app/trackpad_actions.hpp"
 #include "app/file_transfer.hpp"
 #include "app/screen_layout.hpp"
@@ -3854,6 +3855,16 @@ static void testControlBulkEncoding() {
 }
 
 
+static void testRemoteDesktopFullScreen() {
+    for (const auto [width, height] : {std::pair{1920, 1080}, std::pair{1080, 1920}, std::pair{800, 600}}) {
+        const auto rect = remotePictureRect(1512, 982, width, height, true);
+        CHECK(rect.left == 0 && rect.top == 0 && rect.right == 1512 && rect.bottom == 982);
+    }
+    const auto fit = remotePictureRect(1280, 800, 1920, 1080, false);
+    CHECK(fit.left == 0 && fit.top == 40 && fit.right == 1280 && fit.bottom == 760);
+    CHECK(remotePictureRect(1280, 800, 0, 0, true).right == 0);
+}
+
 static void testWindowsRemoteHostProtocolCodecAndInput() {
     // 1. DF2VIEW1 header binding verification (102 bytes exact)
     const Uuid session = randomUuid();
@@ -3996,6 +4007,7 @@ int main(int argc, char** argv) {
         testEngineReusesAutomaticClipboardFingerprint();
         return failures == 0 ? 0 : 1;
     }
+    testRemoteDesktopFullScreen();
     testWindowsRemoteHostProtocolCodecAndInput();
     testClickMatchesMotionOnScaledSecondaryMonitor();
     testTrackpadGestureWireAndWindowsActions();
