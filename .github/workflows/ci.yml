@@ -62,10 +62,14 @@ jobs:
         # Loopback TCP/QUIC suites own real sockets and deadlines; parallel test
         # runners oversubscribe the Mac and turn timing assertions into flakes.
         run: swift test --no-parallel
+      - name: Windows C++ core and Swift interoperability tests
+        # The self-hosted Mac needs CMake 3.25+ and discoverable OpenSSL.
+        # Run the protocol harness after Swift tests so the loopback suites
+        # do not compete for CPU and sockets.
+        run: ./native/windows/scripts/test-windows-protocol.sh
 
-  # WinUI 3 界面是 C#，macOS runner 只交叉编译 C++ 核心，所以只有到发版时才会发现
-  # 界面代码编不过。这里用托管 Windows runner 在每次推送和 PR 上做一次与打包一致的
-  # dotnet publish，让编译错误在合并前就暴露。
+  # WinUI 3 界面由托管 Windows runner 执行与打包一致的 dotnet publish，
+  # 在合并前发现 macOS 上的 C++ 核心与互操作测试无法覆盖的界面编译错误。
   windows-ui:
     name: Windows UI build
     if: >-

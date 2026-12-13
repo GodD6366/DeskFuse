@@ -46,7 +46,7 @@ DeskFuse `main` 是跨平台原生桌面协作应用：macOS 14+ 客户端（Swi
 | :--- | :--- | :--- |
 | **L0** | 纯 UI / 文案 / 布局（仅 `DeskFuseApp/Pages`、`DesignSystem`） | `git diff --check -- <files>` + `./scripts/check-ui-tokens.sh` + `swift build` |
 | **L1（日常默认）** | 局部逻辑、跨模块功能、传输层改动及日常提交 | L0 + 覆盖改动路径的定向 `swift test --no-parallel --filter "<SuiteOrTest>"`（传输层须同时覆盖 QUIC 与 TCP） |
-| **Windows / 跨端** | 改动涉及 `native/windows/` 或跨端协议 | `cmake -S native/windows -B native/windows/build/protocol -DCMAKE_BUILD_TYPE=Debug && cmake --build native/windows/build/protocol -j --target dfw-tests deskfuse-devhost && ctest --test-dir native/windows/build/protocol --output-on-failure` + `./native/windows/scripts/test-windows-protocol.sh` |
+| **Windows / 跨端** | 改动涉及 `native/windows/` 或跨端协议 | `./native/windows/scripts/test-windows-protocol.sh`（依次执行 Debug CMake 构建 `dfw-tests`、`deskfuse-devhost`，CTest 与 Swift 互操作） |
 | **Full / Release** | 仅发布新版本或用户明确要求全量回归时 | `./scripts/check.sh`（含 UI token、仓库边界、脚本单测、LanWeb 测试与全量 `swift test --no-parallel`）；发版加 `python3 scripts/release.py validate` |
 
 > `swift test` 的 loopback TCP/QUIC 套件独占真实 socket 与期限，始终携带 `--no-parallel`。
