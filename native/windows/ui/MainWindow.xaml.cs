@@ -80,6 +80,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private Action<EngineState>? _pairDialogStateListener;
     private ContentDialog? _activePairDialog;
     private bool _incomingPairDialogOpen;
+    private bool _historyCleanupOpen;
     private string _promptedPairContextHex = "";
     private XamlRoot? _trackedXamlRoot;
     private double _lastRasterizationScale;
@@ -574,7 +575,8 @@ public sealed partial class MainWindow : Window, IAppShell
 
         if (CurrentState.PendingPairRequest is { } req && !string.IsNullOrEmpty(req.ContextHex))
         {
-            if (_activePairDialog is null && !_incomingPairDialogOpen && _promptedPairContextHex != req.ContextHex)
+            if (_activePairDialog is null && !_incomingPairDialogOpen && !_historyCleanupOpen &&
+                _promptedPairContextHex != req.ContextHex)
             {
                 _promptedPairContextHex = req.ContextHex;
                 _ = ShowIncomingPairRequestDialogAsync(req);
@@ -1541,6 +1543,66 @@ public sealed partial class MainWindow : Window, IAppShell
         ToastBanner.Visibility = Visibility.Visible;
         _toastTimer.Stop();
         _toastTimer.Start();
+    }
+
+    public async Task ConfirmHistoryCleanupAsync(XamlRoot? root, int? days = null)
+    {
+        if (root is null || root != _trackedXamlRoot || _historyCleanupOpen ||
+            _incomingPairDialogOpen || _activePairDialog is not null) return;
+        _historyCleanupOpen = true;
+        try
+        {
+            ulong cutoff = days is int window
+                ? (ulong)DateTimeOffset.UtcNow.AddDays(-window).ToUnixTimeMilliseconds()
+                : 0;
+            var preview = await _engine.RequestHistoryCleanupAsync(cutoff);
+            if (root != _trackedXamlRoot) return;
+            if (preview.Count <= 0)
+            {
+                ShowToast(preview.Count < 0
+                    ? "无法预览剪贴板清理，请稍后重试"
+                    : "没有可清理的剪贴板记录");
+                return;
+            }
+            var dialog = new ContentDialog
+            {
+                XamlRoot = root,
+                Title = days is int count ? $"清理最近 {count} 天内的记录？" : "清理剪贴板历史？",
+                Content = $"将清理 {preview.Count} 条记录。收藏、已命名、已加入列表、正在使用和同步保留的记录会保留，清理后无法恢复。",
+                PrimaryButtonText = "清理",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+            };
+            ContentDialogResult confirmation;
+            try
+            {
+                confirmation = await dialog.ShowAsync();
+            }
+            catch (COMException)
+            {
+                if (root == _trackedXamlRoot) ShowToast("无法显示清理确认，请关闭当前弹窗后重试");
+                return;
+            }
+            if (confirmation != ContentDialogResult.Primary || root != _trackedXamlRoot) return;
+
+            var result = await _engine.RequestHistoryCleanupAsync(
+                cutoff, true, preview.Revision, preview.ClipboardSerial);
+            if (root != _trackedXamlRoot) return;
+            ShowToast(result.Count switch
+            {
+                -2 => "剪贴板历史已变化，请重新确认清理范围",
+                < 0 => "无法清理剪贴板历史，请检查数据目录后重试",
+                0 => "没有可清理的剪贴板记录",
+                _ => $"已清理 {result.Count} 条剪贴板记录",
+            });
+        }
+        finally
+        {
+            _historyCleanupOpen = false;
+            // Resume any pairing prompt deferred during cleanup.
+            if (root == _trackedXamlRoot) RefreshNow();
+        }
     }
 
     // MARK: - Event Handlers

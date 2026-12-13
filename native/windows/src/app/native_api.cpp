@@ -783,15 +783,39 @@ DFW_API void dfw_delete_history_items(DfwHandle* handle, const char* item_ids_js
 
 DFW_API void dfw_clear_history(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
-    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::clearHistory});
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::cleanupHistory, .enabled = true});
 }
 
 DFW_API void dfw_clear_history_recent(DfwHandle* handle, int days) {
     if (!handle || !handle->engine || days <= 0) return;
     EngineCommand cmd;
-    cmd.kind = EngineCommand::Kind::clearHistoryRecent;
+    cmd.kind = EngineCommand::Kind::cleanupHistory;
+    cmd.enabled = true;
     cmd.days = static_cast<std::uint32_t>(days);
     handle->engine->post(std::move(cmd));
+}
+
+DFW_API void dfw_request_history_cleanup(DfwHandle* handle, std::uint64_t cutoff_ms,
+                                         int execute, std::uint64_t revision,
+                                         std::uint64_t clipboard_serial,
+                                         void (*completion)(int, std::uint64_t, std::uint64_t)) {
+    if (!completion) return;
+    if (!handle || !handle->engine) {
+        completion(-1, 0, 0);
+        return;
+    }
+    try {
+        handle->engine->post(EngineCommand{
+            .kind = EngineCommand::Kind::cleanupHistory,
+            .enabled = execute != 0,
+            .historyCutoffMs = cutoff_ms,
+            .historyRevision = revision,
+            .clipboardSerial = clipboard_serial,
+            .historyCleanupResult = completion,
+        });
+    } catch (...) {
+        completion(-1, 0, 0);
+    }
 }
 
 DFW_API void dfw_create_list(DfwHandle* handle, const char* name_utf8) {

@@ -421,7 +421,12 @@ void Engine::stop() {
 
 void Engine::post(EngineCommand command) {
     {
-        std::lock_guard lock(commandMutex_);
+        std::unique_lock lock(commandMutex_);
+        if (command.kind == EngineCommand::Kind::cleanupHistory && (!historyReady_ || stop_)) {
+            lock.unlock();
+            if (command.historyCleanupResult) command.historyCleanupResult(-1, 0, 0);
+            return;
+        }
         if (command.kind == EngineCommand::Kind::sendRemote) {
             const bool isMouseMove =
                 command.data.size() > 13 &&
@@ -485,9 +490,15 @@ void Engine::resetClipboardRetry() {
     clipboardRetryAttempts_ = 0;
 }
 
+std::string_view Engine::currentHistoryItemId(std::uint64_t serial) const {
+    if (serial != 0 && serial == currentHistorySerial_) return currentHistoryId_;
+    return {};
+}
+
 std::optional<std::string> Engine::recordLocalHistoryWithDiagnostics(
     const std::map<std::string, Bytes>& formats,
-    const std::string& imageSemanticKey) {
+    const std::string& imageSemanticKey,
+    std::uint64_t clipboardSerial) {
     for (const auto& [type, bytes] : formats) {
         if (bytes.size() > kClipboardHistoryMaxBlobBytes) {
             appendLog("剪贴板格式 " + type + " 超过历史记录 " +
@@ -497,7 +508,8 @@ std::optional<std::string> Engine::recordLocalHistoryWithDiagnostics(
         }
     }
     std::lock_guard lock(historyMutex_);
-    return history_.record(formats, "本机", false, epochMs(), imageSemanticKey);
+    return history_.record(formats, "本机", false, epochMs(), imageSemanticKey,
+                           currentHistoryItemId(clipboardSerial));
 }
 
 void Engine::run() {
@@ -533,7 +545,11 @@ void Engine::run() {
         if (initialClip.hasSnapshot()) {
             const auto fp = fingerprintClipboard(initialClip.snapshot.formats);
             echoGuard_.recordLocalCommitted(fp, nowMs());
-            recordLocalHistoryWithDiagnostics(initialClip.snapshot.formats, hex(fp.semanticHash));
+            const auto serial = initialClip.snapshot.serial != 0
+                ? initialClip.snapshot.serial : clipboardSerialSeen_;
+            currentHistoryId_ = recordLocalHistoryWithDiagnostics(
+                initialClip.snapshot.formats, hex(fp.semanticHash), serial).value_or("");
+            currentHistorySerial_ = serial;
         } else if (initialClip.status == ClipboardReadStatus::openFailed) {
             clipboardRetrySerial_ = clipboardSerialSeen_;
             clipboardRetryAttempts_ = 1;
@@ -547,6 +563,7 @@ void Engine::run() {
         }
     } catch (...) {
     }
+    historyReady_ = true;
     inputAllowed_ = config_.inputAllowed;
     snapshot_.localDeviceName = localDeviceName_;
     snapshot_.dataDirectory = directory_;
@@ -678,8 +695,11 @@ void Engine::run() {
             }
             if (!pending.empty()) ioProgress = true;
             for (const auto& command : pending) {
-                handleCommand(command);
-                if (stop_) break;
+                if (!stop_) {
+                    handleCommand(command);
+                } else if (command.historyCleanupResult) {
+                    command.historyCleanupResult(-1, 0, 0);
+                }
             }
         }
         if (stop_) break;
@@ -740,6 +760,17 @@ void Engine::run() {
                                                                    : std::chrono::milliseconds(15));
             std::unique_lock lock(commandMutex_);
             commandCv_.wait_for(lock, waitMs, [this] { return stop_.load() || !commands_.empty(); });
+        }
+    }
+    {
+        std::deque<EngineCommand> pending;
+        {
+            std::lock_guard lock(commandMutex_);
+            historyReady_ = false;
+            pending.swap(commands_);
+        }
+        for (const auto& command : pending) {
+            if (command.historyCleanupResult) command.historyCleanupResult(-1, 0, 0);
         }
     }
     platform_.stopClipboardNotifications();
@@ -1058,6 +1089,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             if (formats && !formats->empty()) {
                 if (platform_.writeClipboard(*formats)) {
+                    currentHistorySerial_ = platform_.clipboardSerial();
+                    currentHistoryId_ = command.itemId;
                     const auto formatsFp = fingerprintClipboard(*formats);
                     ClipboardFingerprint readBackFp;
                     if (auto rb = platform_.readClipboard(); rb.hasSnapshot()) {
@@ -1092,43 +1125,57 @@ void Engine::handleCommand(const EngineCommand& command) {
         }
         case EngineCommand::Kind::deleteHistoryItem: {
             bool changed = false;
-            {
+            try {
                 std::lock_guard lock(historyMutex_);
                 changed = history_.deleteItem(command.itemId, epochMs());
+            } catch (const std::exception&) {
+                appendLog("未能删除剪贴板记录，请检查数据目录后重试", "ERROR", "clipboard");
             }
             if (changed) triggerCollectionSyncNow();
             break;
         }
         case EngineCommand::Kind::deleteHistoryItems: {
             std::size_t removed = 0;
-            {
+            try {
                 std::lock_guard lock(historyMutex_);
                 removed = history_.deleteItems(command.itemIds, command.enabled, epochMs());
+            } catch (const std::exception&) {
+                appendLog("未能删除剪贴板记录，请检查数据目录后重试", "ERROR", "clipboard");
             }
             if (removed > 0) triggerCollectionSyncNow();
             break;
         }
-        case EngineCommand::Kind::clearHistory: {
-            std::size_t removed = 0;
-            {
-                std::lock_guard lock(historyMutex_);
-                removed = history_.clearNonProtected();
-            }
-            appendLog("已清理 " + std::to_string(removed) + " 条历史记录");
-            break;
-        }
-        case EngineCommand::Kind::clearHistoryRecent: {
-            std::size_t removed = 0;
+        case EngineCommand::Kind::cleanupHistory: {
             const auto now = epochMs();
-            const auto days = command.days > 0 ? command.days : 1;
-            const auto span = static_cast<std::uint64_t>(days) * 86'400'000ULL;
-            const auto since = now > span ? now - span : 0;
-            {
+            const auto span = static_cast<std::uint64_t>(command.days) * 86'400'000ULL;
+            const auto since = command.historyCleanupResult
+                ? command.historyCutoffMs : (span != 0 && now > span ? now - span : 0);
+            const auto serial = platform_.clipboardSerial();
+            const auto currentId = currentHistoryItemId(serial);
+            int result = -1;
+            std::uint64_t revision = 0;
+            try {
                 std::lock_guard lock(historyMutex_);
-                removed = history_.clearRecent(since, now);
+                revision = history_.revision();
+                if (!command.enabled) {
+                    result = static_cast<int>(history_.countRecent(since, currentId));
+                } else if (command.historyCleanupResult &&
+                           (revision != command.historyRevision || serial != command.clipboardSerial)) {
+                    result = -2;
+                } else if (since != 0) {
+                    result = static_cast<int>(history_.clearRecent(since, now, currentId));
+                } else if (command.days == 0) {
+                    result = static_cast<int>(history_.clearNonProtected(currentId));
+                } else {
+                    result = 0;
+                }
+            } catch (const std::exception&) {
+                appendLog("未能清理剪贴板历史，请检查数据目录后重试", "ERROR", "clipboard");
             }
-            appendLog("已清理最近 " + std::to_string(days) + " 天内的 " +
-                      std::to_string(removed) + " 条历史记录");
+            if (command.historyCleanupResult) command.historyCleanupResult(result, revision, serial);
+            if (command.enabled && result >= 0) {
+                appendLog("已清理 " + std::to_string(result) + " 条历史记录");
+            }
             break;
         }
         case EngineCommand::Kind::createList: {
@@ -3981,7 +4028,10 @@ void Engine::clipboardTick(std::uint64_t now) {
                             echoGuard_.recordLocalCommitted(fp, now);
                             const auto recordedId =
                                 recordLocalHistoryWithDiagnostics(readResult.snapshot.formats,
-                                                                  hex(fp.semanticHash));
+                                                                  hex(fp.semanticHash),
+                                                                  effectiveSerial);
+                            currentHistorySerial_ = effectiveSerial;
+                            currentHistoryId_ = recordedId.value_or("");
                             if (recordedId) {
                                 std::string summary = readResult.captureSummary;
                                 if (summary.empty()) {
@@ -4332,19 +4382,26 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         }
         // Always persist a completed remote transfer into history even if the
         // local clipboard changed meanwhile (aligned with macOS commit 6cbd3bf).
+        std::optional<std::string> recordedId;
         {
             std::lock_guard lock(historyMutex_);
-            history_.record(job.downloaded, sourceName, true, epochMs(),
-                            hex(incomingFp.semanticHash));
+            recordedId = history_.record(job.downloaded, sourceName, true, epochMs(),
+                                         hex(incomingFp.semanticHash),
+                                         currentHistoryItemId(platform_.clipboardSerial()));
         }
         const auto currentSerial = platform_.clipboardSerial();
         if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&
             currentSerial != clipboardAppliedSerial_) {
             appendLog("远端剪贴板传输完成（来自 " + sourceName +
-                      "）。你刚复制的内容已保留；这份内容可在剪贴板历史中取用。");
+                      "）。你刚复制的内容已保留。" +
+                      (recordedId ? "这份内容可在剪贴板历史中取用。"
+                                  : "无法保存到剪贴板历史，请让对方重新复制。"),
+                      recordedId ? "INFO" : "ERROR", "clipboard");
             return;
         }
         if (platform_.writeClipboard(job.downloaded)) {
+            currentHistorySerial_ = platform_.clipboardSerial();
+            currentHistoryId_ = recordedId.value_or("");
             ClipboardFingerprint readBackFp;
             if (auto rb = platform_.readClipboard(); rb.hasSnapshot()) {
                 readBackFp = fingerprintClipboard(rb.snapshot.formats);
@@ -4361,9 +4418,13 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             clipboardSerialSeen_ = clipboardAppliedSerial_;
             resetClipboardRetry();
             clipboardSuppressedUntil_ = nowMs() + 1000;
-            appendLog("已应用来自 " + sourceName + " 的剪贴板: " + joinTypes(job.downloaded));
+            appendLog("已应用来自 " + sourceName + " 的剪贴板: " + joinTypes(job.downloaded) +
+                      (recordedId ? "" : "（无法保存到剪贴板历史）"),
+                      recordedId ? "INFO" : "ERROR", "clipboard");
         } else {
-            appendLog("写入本机剪贴板失败（内容已存入历史）", "ERROR", "clipboard");
+            appendLog(recordedId ? "写入本机剪贴板失败，内容可在剪贴板历史中取用"
+                                 : "写入本机剪贴板失败，内容也无法保存到历史，请让对方重新复制",
+                      "ERROR", "clipboard");
         }
     } catch (const std::exception& e) {
         appendLog(std::string("应用剪贴板失败: ") + e.what(), "ERROR", "clipboard");

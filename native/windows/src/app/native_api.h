@@ -94,6 +94,14 @@ DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id);
 DFW_API void dfw_delete_history_items(DfwHandle* handle, const char* item_ids_json_utf8,
                                       int include_protected);
 DFW_API void dfw_clear_history(DfwHandle* handle);
+DFW_API void dfw_clear_history_recent(DfwHandle* handle, int days);
+// A zero cutoff previews all eligible entries. Pass the returned revision and
+// clipboard serial when executing. Result is the count, -1 on failure, or -2
+// when the preview is stale.
+DFW_API void dfw_request_history_cleanup(DfwHandle* handle, std::uint64_t cutoff_ms,
+                                         int execute, std::uint64_t revision,
+                                         std::uint64_t clipboard_serial,
+                                         void (*completion)(int, std::uint64_t, std::uint64_t));
 DFW_API void dfw_create_list(DfwHandle* handle, const char* name_utf8);
 DFW_API void dfw_create_list_with_item(DfwHandle* handle, const char* name_utf8, const char* item_id);
 DFW_API void dfw_rename_list(DfwHandle* handle, const char* list_id, const char* name_utf8);

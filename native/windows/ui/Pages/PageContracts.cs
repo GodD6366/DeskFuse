@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using Microsoft.UI.Xaml;
 using Windows.System;
 
 namespace DeskFuse.Windows;
@@ -34,6 +35,7 @@ public interface IAppShell
     void SetFileShelfEnabled(bool enabled);
     void SetSettingsBreadcrumb(SettingsTab tab);
     void ShowToast(string message);
+    Task ConfirmHistoryCleanupAsync(XamlRoot? root, int? days = null);
     void OpenQuickPreview(ClipboardItem item);
     void OpenUpdateSheet();
     void StartAvailableUpdate();

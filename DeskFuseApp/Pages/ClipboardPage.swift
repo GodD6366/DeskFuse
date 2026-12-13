@@ -175,13 +175,14 @@ struct ClipboardPageView: View {
             titleVisibility: .visible
         ) {
             if let plan = model.pendingAgeCleanup {
-                Button("清理 \(plan.count) 条", role: .destructive) {
+                Button("清理", role: .destructive) {
                     Task { await model.performAgeCleanup(plan) }
                 }
             }
             Button("取消", role: .cancel) { model.pendingAgeCleanup = nil }
         } message: {
-            Text("收藏、已命名、已加入列表、正在使用和同步保留的记录会保留。清理后无法恢复。")
+            let estimate = model.pendingAgeCleanup.map { "预计清理 \($0.preview.count) 条记录。" } ?? ""
+            Text(estimate + "收藏、已命名、已加入列表、正在使用和同步保留的记录会保留。清理后无法恢复。")
         }
         .confirmationDialog("删除这个列表？", isPresented: Binding(
             get: { pendingListDelete != nil },

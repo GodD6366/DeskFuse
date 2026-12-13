@@ -1270,7 +1270,7 @@ final class HistoryModel: ObservableObject {
 
     struct AgeCleanupPlan: Identifiable {
         let days: Int
-        let count: Int
+        let preview: ClipboardHistoryStore.RecentCleanupPreview
         var id: Int { days }
     }
 
@@ -1661,12 +1661,12 @@ final class HistoryModel: ObservableObject {
     func prepareAgeCleanup(days: Int) async {
         guard let session = runtime.session, days > 0, !actionBusy else { return }
         do {
-            let count = try await session.countRecentHistory(recentDays: UInt32(days))
-            guard count > 0 else {
+            let preview = try await session.previewRecentHistory(days: UInt32(days))
+            guard preview.count > 0 else {
                 showNotice("最近 \(days) 天没有可清理的记录")
                 return
             }
-            pendingAgeCleanup = AgeCleanupPlan(days: days, count: count)
+            pendingAgeCleanup = AgeCleanupPlan(days: days, preview: preview)
         } catch {
             self.error = HistoryPresentation.recovery(error)
         }
@@ -1676,7 +1676,10 @@ final class HistoryModel: ObservableObject {
         guard let session = runtime.session, !actionBusy else { return }
         pendingAgeCleanup = nil
         await action {
-            let removed = try await session.clearRecentHistory(recentDays: UInt32(plan.days))
+            guard let removed = try await session.clearRecentHistory(plan.preview) else {
+                self.showNotice("清理范围已变化，请重新确认。")
+                return
+            }
             guard removed > 0 else {
                 self.showNotice("最近 \(plan.days) 天没有可清理的记录")
                 return

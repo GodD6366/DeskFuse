@@ -4,7 +4,10 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <set>
 #include <vector>
 
 #include <sqlite3.h>
@@ -73,26 +76,31 @@ class ClipboardHistoryStore {
 
     void setSyncActorId(std::string actorId);
     void load();
-    void save() const;
 
     // Records a clipboard snapshot (local or remote). Deduplicates by content hash
     // by updating timestamp and bumping to top. Returns item id if recorded.
     std::optional<std::string> record(const std::map<std::string, Bytes>& formats,
                                       const std::string& source, bool isRemote,
                                       std::uint64_t nowEpochMs,
-                                      const std::string& imageSemanticKey = {});
+                                      const std::string& imageSemanticKey = {},
+                                      std::string_view currentHistoryId = {});
 
     std::optional<std::map<std::string, Bytes>> loadFormats(const std::string& itemId) const;
     std::string loadText(const std::string& itemId) const;
 
     bool toggleFavorite(const std::string& itemId, std::uint64_t nowEpochMs = 0);
-    bool deleteItem(const std::string& itemId, std::uint64_t nowEpochMs = 0);
+    bool deleteItem(const std::string& itemId, std::uint64_t nowEpochMs = 0,
+                    std::string_view currentHistoryId = {});
     std::size_t deleteItems(const std::vector<std::string>& itemIds, bool includeProtected,
-                            std::uint64_t nowEpochMs = 0);
-    std::size_t clearNonProtected();
-    // Deletes unprotected, untitled, unlisted history inside a recent window.
-    // Collection-sync tombstones are preserved.
-    std::size_t clearRecent(std::uint64_t sinceEpochMs, std::uint64_t nowEpochMs = 0);
+                            std::uint64_t nowEpochMs = 0,
+                            std::string_view currentHistoryId = {});
+    std::size_t clearNonProtected(std::string_view currentHistoryId = {});
+    // Counts and deletes unprotected history inside a recent window.
+    // Automatic cleanup leaves collection-sync state intact.
+    std::size_t countRecent(std::uint64_t sinceEpochMs,
+                            std::string_view currentHistoryId = {}) const;
+    std::size_t clearRecent(std::uint64_t sinceEpochMs, std::uint64_t nowEpochMs = 0,
+                            std::string_view currentHistoryId = {});
 
     std::string createList(const std::string& name, std::uint64_t nowEpochMs);
     std::string createListWithItem(const std::string& name, const std::string& itemId,
@@ -139,9 +147,15 @@ class ClipboardHistoryStore {
     bool openDatabase();
     bool initializeDatabase();
     bool loadDatabase();
-    bool saveDatabase() const;
-    void removeBlobsFor(const ClipboardHistoryItem& item) const;
-    void pruneIfNeeded();
+    bool saveDatabase(const ClipboardHistoryItem* changed = nullptr,
+                      std::span<const std::string> evicted = {}) const;
+    bool save(const ClipboardHistoryItem* changed = nullptr, std::span<const std::string> evicted = {});
+    void restoreCommittedState();
+    void retireItemBlobs(const ClipboardHistoryItem& item);
+    void collectUnreferencedBlobs();
+    bool isProtectedFromCleanup(const ClipboardHistoryItem& item, std::string_view currentHistoryId) const;
+    std::size_t clearUnprotectedSince(std::uint64_t sinceEpochMs, std::string_view currentHistoryId);
+    std::vector<std::string> pruneIfNeeded(std::string_view currentHistoryId);
 
     std::int64_t nextSyncTs(std::uint64_t nowEpochMs, std::int64_t previous) const;
     void ensureBackfilledSyncMetadata();
@@ -154,11 +168,11 @@ class ClipboardHistoryStore {
     void recordEntryDeletionLocked(const ClipboardHistoryItem& item, std::uint64_t nowEpochMs);
     void populateItemMetadataFromFormats(ClipboardHistoryItem& item,
                                          const std::map<std::string, Bytes>& usable) const;
-    void persistItemFormats(ClipboardHistoryItem& item,
-                            const std::map<std::string, Bytes>& usable) const;
+    bool persistItemFormats(ClipboardHistoryItem& item,
+                            const std::map<std::string, Bytes>& usable);
     bool persistSingleItemFormat(ClipboardHistoryItem& item, const std::string& type,
                                  const Bytes& bytes,
-                                 const std::optional<std::string>& knownSha256Hex = std::nullopt) const;
+                                 const std::optional<std::string>& knownSha256Hex = std::nullopt);
     std::string itemFormatBlobFilename(const ClipboardHistoryItem& item,
                                        const std::string& type) const;
     std::optional<BlobMeta> getBlobMeta(const std::string& filename) const;
@@ -169,6 +183,8 @@ class ClipboardHistoryStore {
     std::string directory_;
     std::string syncActorId_ = "local";
     sqlite3* database_ = nullptr;
+    bool storageUnavailable_ = false;
+    std::set<std::string> blobCollectionCandidates_;
     std::vector<ClipboardHistoryItem> items_;
     std::vector<ClipboardList> lists_;
     std::map<std::string, SyncedClipboardList> listSyncs_;

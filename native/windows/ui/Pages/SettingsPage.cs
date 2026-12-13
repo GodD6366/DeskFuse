@@ -242,26 +242,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             _shell.RefreshNow();
         });
 
-        var clearBtn = new Button { Style = DFTheme.Style("DFDangerButton"), Content = "清理非收藏记录", MinHeight = 30 };
-        clearBtn.Click += async (_, _) =>
-        {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = "清理未收藏的历史记录？",
-                Content = "将删除所有未收藏且未归入自定义列表的剪贴板记录及本地图片缓存，收藏和列表内容会保留。",
-                PrimaryButtonText = "清理",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close,
-                RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
-            };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            {
-                _shell.Engine.ClearHistory();
-                _shell.ShowToast("已清理非收藏剪贴板历史");
-                _shell.RefreshNow();
-            }
-        };
+        var clearBtn = new Button { Style = DFTheme.Style("DFDangerButton"), Content = "清理剪贴板历史", MinHeight = 30 };
+        clearBtn.Click += async (_, _) => await _shell.ConfirmHistoryCleanupAsync(XamlRoot);
 
         var shortcutError = new TextBlock
         {

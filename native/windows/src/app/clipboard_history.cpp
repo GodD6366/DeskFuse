@@ -8,6 +8,10 @@
 #include <fstream>
 #include <memory>
 #include <set>
+#include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <openssl/evp.h>
 
@@ -19,6 +23,10 @@ namespace {
 constexpr std::size_t kMaxUnprotectedItems = 500;
 constexpr std::size_t kMaxBlobBytes = kClipboardHistoryMaxBlobBytes;
 constexpr std::uint64_t kImageSemanticDedupeWindowMs = 10'000;
+
+bool hasCollectionProtection(const ClipboardHistoryItem& item) {
+    return item.favorite || !item.customTitle.empty() || !item.listIds.empty();
+}
 
 std::uint64_t fallbackEpochMs() {
     return static_cast<std::uint64_t>(
@@ -165,6 +173,21 @@ Bytes canonicalHash(const std::map<std::string, Bytes>& formats) {
 bool writeBlobFile(const std::filesystem::path& path, const Bytes& bytes) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+#ifdef _WIN32
+    // The random filename is private until the SQLite transaction commits.
+    // Never truncate a previous version, even if a name collides.
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = bytes.size() <= kMaxBlobBytes &&
+              WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+              written == bytes.size() && FlushFileBuffers(file);
+    if (!CloseHandle(file)) ok = false;
+    if (!ok) std::filesystem::remove(path, ec);
+    return ok;
+#else
     auto temp = path;
     temp += ".tmp";
     {
@@ -174,15 +197,17 @@ bool writeBlobFile(const std::filesystem::path& path, const Bytes& bytes) {
             out.write(reinterpret_cast<const char*>(bytes.data()),
                       static_cast<std::streamsize>(bytes.size()));
         }
-        out.flush();
-        if (!out) return false;
+        out.close();
+        if (!out) {
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
     }
     std::filesystem::rename(temp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(temp, path, ec);
-    }
-    return !ec;
+    if (!ec) return true;
+    std::filesystem::remove(temp, ec);
+    return false;
+#endif
 }
 
 std::optional<Bytes> readBlobFile(const std::filesystem::path& path, std::size_t limit) {
@@ -270,7 +295,7 @@ std::size_t estimateSyncedEntryJsonBytes(const SyncedClipboardEntry& e) {
 
 ClipboardHistoryStore::ClipboardHistoryStore(std::string dataDirectory)
     : directory_(std::move(dataDirectory)) {
-    openDatabase();
+    storageUnavailable_ = !openDatabase();
 }
 
 ClipboardHistoryStore::~ClipboardHistoryStore() {
@@ -310,14 +335,18 @@ bool ClipboardHistoryStore::openDatabase() {
         return false;
     }
     sqlite3_busy_timeout(database_, 2000);
-    return initializeDatabase();
+    if (initializeDatabase()) return true;
+    sqlite3_close(database_);
+    database_ = nullptr;
+    return false;
 }
 
 bool ClipboardHistoryStore::initializeDatabase() {
     if (!database_) return false;
     const char* schema = R"sql(
         PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=NORMAL;
+        -- Retired files can be unlinked after COMMIT. Sync the WAL first.
+        PRAGMA synchronous=FULL;
         PRAGMA foreign_keys=ON;
         PRAGMA busy_timeout=2000;
         CREATE TABLE IF NOT EXISTS metadata (
@@ -416,17 +445,20 @@ bool ClipboardHistoryStore::loadDatabase() {
     auto prepare = [&](const char* sql, sqlite3_stmt** statement) {
         return sqlite3_prepare_v2(database_, sql, -1, statement, nullptr) == SQLITE_OK;
     };
-    auto step = [](sqlite3_stmt* statement) { return sqlite3_step(statement) == SQLITE_ROW; };
+    int stepResult = SQLITE_OK;
+    auto step = [&](sqlite3_stmt* statement) {
+        stepResult = sqlite3_step(statement);
+        return stepResult == SQLITE_ROW;
+    };
+    auto finish = [&](sqlite3_stmt* statement) {
+        const auto finalizeResult = sqlite3_finalize(statement);
+        return stepResult == SQLITE_DONE && finalizeResult == SQLITE_OK;
+    };
 
-    items_.clear();
-    lists_.clear();
-    listSyncs_.clear();
-    entrySyncs_.clear();
-    cachedCollectionDigest_.clear();
-    cachedMissingBlobs_.clear();
-    cachedDigestCollectionRevision_ = UINT64_MAX;
-    cachedMissingBlobsRevision_ = UINT64_MAX;
-    blobMetaCache_.clear();
+    decltype(items_) items;
+    decltype(lists_) lists;
+    decltype(listSyncs_) listSyncs;
+    decltype(entrySyncs_) entrySyncs;
 
     sqlite3_stmt* statement = nullptr;
     if (!prepare("SELECT id,kind,title,custom_title,preview,format_label,source,is_remote,"
@@ -453,9 +485,9 @@ bool ClipboardHistoryStore::loadDatabase() {
         item.htmlBlobFile = text(statement, 15);
         item.imageWidth = static_cast<std::uint32_t>(std::max<std::int64_t>(0, integer(statement, 16)));
         item.imageHeight = static_cast<std::uint32_t>(std::max<std::int64_t>(0, integer(statement, 17)));
-        items_.push_back(std::move(item));
+        items.push_back(std::move(item));
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
     if (!prepare("SELECT id,name,created_at_ms,position,updated_at_ms FROM lists ORDER BY position,id",
                  &statement)) return false;
@@ -466,18 +498,18 @@ bool ClipboardHistoryStore::loadDatabase() {
         list.createdAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, integer(statement, 2)));
         list.position = integer(statement, 3);
         list.updatedAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, integer(statement, 4)));
-        lists_.push_back(std::move(list));
+        lists.push_back(std::move(list));
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
     std::map<std::string, ClipboardHistoryItem*> itemsByID;
-    for (auto& item : items_) itemsByID[item.id] = &item;
+    for (auto& item : items) itemsByID[item.id] = &item;
     if (!prepare("SELECT item_id,list_id FROM item_lists ORDER BY item_id,position,list_id", &statement)) return false;
     while (step(statement)) {
         auto item = itemsByID.find(text(statement, 0));
         if (item != itemsByID.end()) item->second->listIds.push_back(text(statement, 1));
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
     if (!prepare("SELECT item_id,type,byte_count,sha256 FROM expected_formats ORDER BY item_id,type",
                  &statement)) return false;
@@ -488,7 +520,7 @@ bool ClipboardHistoryStore::loadDatabase() {
             text(statement, 1), static_cast<std::int64_t>(std::max<std::int64_t>(0, integer(statement, 2))),
             text(statement, 3)});
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
     if (!prepare("SELECT id,name,position,created_at_ms,updated_at_ms,updated_by,deleted FROM list_syncs ORDER BY id",
                  &statement)) return false;
@@ -501,9 +533,9 @@ bool ClipboardHistoryStore::loadDatabase() {
         list.updatedAtMs = integer(statement, 4);
         list.updatedBy = text(statement, 5);
         list.deleted = integer(statement, 6) != 0;
-        listSyncs_[list.id] = std::move(list);
+        listSyncs[list.id] = std::move(list);
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
     if (!prepare("SELECT content_hash,title,title_updated_at_ms,title_updated_by,favorite,"
                  "favorite_updated_at_ms,favorite_updated_by,deleted_at_ms,deleted_by,last_used_ms,source_app_id "
@@ -521,50 +553,58 @@ bool ClipboardHistoryStore::loadDatabase() {
         entry.deletedBy = text(statement, 8);
         entry.lastUsedMs = integer(statement, 9);
         entry.sourceAppID = text(statement, 10);
-        entrySyncs_[entry.contentHash] = std::move(entry);
+        entrySyncs[entry.contentHash] = std::move(entry);
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
     if (!prepare("SELECT content_hash,list_id,present,position,updated_at_ms,updated_by "
                  "FROM entry_memberships ORDER BY content_hash,list_id", &statement)) return false;
     while (step(statement)) {
-        auto entry = entrySyncs_.find(text(statement, 0));
-        if (entry == entrySyncs_.end()) continue;
+        auto entry = entrySyncs.find(text(statement, 0));
+        if (entry == entrySyncs.end()) continue;
         entry->second.memberships.push_back(SyncedClipboardMembership{
             text(statement, 1), integer(statement, 2) != 0, integer(statement, 3),
             integer(statement, 4), text(statement, 5)});
     }
-    sqlite3_finalize(statement);
+    if (!finish(statement)) return false;
 
-    revision_ = 1;
-    collectionRevision_ = 1;
-    if (prepare("SELECT key,value FROM metadata", &statement)) {
-        while (step(statement)) {
-            const auto key = text(statement, 0);
-            if (key == "revision") revision_ = static_cast<std::uint64_t>(std::max<std::int64_t>(1, integer(statement, 1)));
-            if (key == "collection_revision") collectionRevision_ = static_cast<std::uint64_t>(std::max<std::int64_t>(1, integer(statement, 1)));
-        }
-        sqlite3_finalize(statement);
+    std::uint64_t revision = 1;
+    std::uint64_t collectionRevision = 1;
+    if (!prepare("SELECT key,value FROM metadata", &statement)) return false;
+    while (step(statement)) {
+        const auto key = text(statement, 0);
+        if (key == "revision") revision = static_cast<std::uint64_t>(std::max<std::int64_t>(1, integer(statement, 1)));
+        if (key == "collection_revision") collectionRevision = static_cast<std::uint64_t>(std::max<std::int64_t>(1, integer(statement, 1)));
     }
+    if (!finish(statement)) return false;
+
+    items_ = std::move(items);
+    lists_ = std::move(lists);
+    listSyncs_ = std::move(listSyncs);
+    entrySyncs_ = std::move(entrySyncs);
+    revision_ = revision;
+    collectionRevision_ = collectionRevision;
+    cachedCollectionDigest_.clear();
+    cachedMissingBlobs_.clear();
+    cachedDigestCollectionRevision_ = UINT64_MAX;
+    cachedMissingBlobsRevision_ = UINT64_MAX;
+    blobMetaCache_.clear();
     syncMetadataBackfilled_ = true;
     return true;
 }
 
-bool ClipboardHistoryStore::saveDatabase() const {
+bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
+                                         std::span<const std::string> evicted) const {
     if (!database_) return false;
     auto exec = [&](const char* sql) { return sqlite3_exec(database_, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
-    if (!exec("BEGIN IMMEDIATE; DELETE FROM item_lists; DELETE FROM expected_formats; DELETE FROM entry_memberships; "
-              "DELETE FROM items; DELETE FROM lists; DELETE FROM list_syncs; DELETE FROM entry_syncs;")) {
-        sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
-        return false;
-    }
+    if (!exec("BEGIN IMMEDIATE")) return false;
     auto bindText = [](sqlite3_stmt* statement, int index, const std::string& value) {
         return sqlite3_bind_text(statement, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) == SQLITE_OK;
     };
     auto bindInteger = [](sqlite3_stmt* statement, int index, std::int64_t value) {
         return sqlite3_bind_int64(statement, index, value) == SQLITE_OK;
     };
-    auto insert = [&](const char* sql, const auto& bind) {
+    auto execute = [&](const char* sql, const auto& bind) {
         sqlite3_stmt* statement = nullptr;
         if (sqlite3_prepare_v2(database_, sql, -1, &statement, nullptr) != SQLITE_OK) {
             return false;
@@ -574,36 +614,61 @@ bool ClipboardHistoryStore::saveDatabase() const {
         sqlite3_finalize(statement);
         return done;
     };
-    bool ok = true;
-    for (std::size_t index = 0; ok && index < items_.size(); ++index) {
-        const auto& item = items_[index];
-        ok = insert("INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+    // Capture, favorite and membership edits write one item. Preserve its rank unless it
+    // moved to the front. Child rows are replaced by the existing FK cascades.
+    // Import, merge and multi-item edits still commit a full snapshot.
+    const auto rows = changed ? std::span(changed, 1) : std::span(items_);
+    std::int64_t rank = 0;
+    bool ok;
+    if (changed) {
+        const bool first = changed == items_.data();
+        const char* sql = first ? "SELECT COALESCE(MIN(sort_order),0)-1 FROM items"
+                                : "SELECT sort_order FROM items WHERE id=?";
+        sqlite3_stmt* stmt = nullptr;
+        ok = sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) == SQLITE_OK &&
+             (first || bindText(stmt, 1, changed->id)) && sqlite3_step(stmt) == SQLITE_ROW;
+        if (ok) rank = sqlite3_column_int64(stmt, 0);
+        sqlite3_finalize(stmt);
+        auto removeItem = [&](const std::string& id) {
+            return execute("DELETE FROM items WHERE id=?", [&](sqlite3_stmt* s) { return bindText(s, 1, id); });
+        };
+        // Eviction only touches entries without sync metadata.
+        for (const auto& id : evicted) ok = ok && removeItem(id);
+        ok = ok && removeItem(changed->id) && execute("DELETE FROM entry_syncs WHERE content_hash=?", [&](sqlite3_stmt* s) {
+            return bindText(s, 1, changed->contentHashHex);
+        });
+    } else {
+        ok = exec("DELETE FROM items; DELETE FROM lists; DELETE FROM list_syncs; DELETE FROM entry_syncs;");
+    }
+    for (const auto& item : rows) {
+        if (!ok) break;
+        ok = execute("INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
             return bindText(s, 1, item.id) && bindText(s, 2, item.kind) && bindText(s, 3, item.title) &&
                    bindText(s, 4, item.customTitle) && bindText(s, 5, item.preview) && bindText(s, 6, item.formatLabel) &&
                    bindText(s, 7, item.source) && bindInteger(s, 8, item.isRemote) && bindInteger(s, 9, item.byteCount) &&
                    bindInteger(s, 10, item.createdAtMs) && bindInteger(s, 11, item.favorite) && bindText(s, 12, item.contentHashHex) &&
                    bindText(s, 13, item.textBlobFile) && bindText(s, 14, item.imageBlobFile) && bindText(s, 15, item.rtfBlobFile) &&
                    bindText(s, 16, item.htmlBlobFile) && bindInteger(s, 17, item.imageWidth) && bindInteger(s, 18, item.imageHeight) &&
-                   bindInteger(s, 19, static_cast<std::int64_t>(index));
+                   bindInteger(s, 19, rank++);
         });
         for (const auto& format : item.expectedFormats) {
-            ok = ok && insert("INSERT INTO expected_formats(item_id,type,byte_count,sha256) VALUES(?,?,?,?)", [&](sqlite3_stmt* s) {
+            ok = ok && execute("INSERT INTO expected_formats(item_id,type,byte_count,sha256) VALUES(?,?,?,?)", [&](sqlite3_stmt* s) {
                 return bindText(s, 1, item.id) && bindText(s, 2, format.type) && bindInteger(s, 3, format.byteCount) && bindText(s, 4, format.sha256);
             });
         }
     }
-    for (std::size_t index = 0; ok && index < lists_.size(); ++index) {
-        const auto& list = lists_[index];
-        ok = insert("INSERT INTO lists VALUES(?,?,?,?,?)", [&](sqlite3_stmt* s) {
+    for (const auto& list : lists_) {
+        if (!ok || changed) break;
+        ok = execute("INSERT INTO lists VALUES(?,?,?,?,?)", [&](sqlite3_stmt* s) {
             return bindText(s, 1, list.id) && bindText(s, 2, list.name) && bindInteger(s, 3, list.createdAtMs) &&
                    bindInteger(s, 4, list.position) && bindInteger(s, 5, list.updatedAtMs);
         });
     }
-    for (const auto& item : items_) {
+    for (const auto& item : rows) {
         if (!ok) break;
         for (std::size_t position = 0; position < item.listIds.size(); ++position) {
             const auto& listID = item.listIds[position];
-            ok = insert("INSERT INTO item_lists(item_id,list_id,position) VALUES(?,?,?)", [&](sqlite3_stmt* s) {
+            ok = execute("INSERT INTO item_lists(item_id,list_id,position) VALUES(?,?,?)", [&](sqlite3_stmt* s) {
                 return bindText(s, 1, item.id) && bindText(s, 2, listID) &&
                        bindInteger(s, 3, static_cast<std::int64_t>(position));
             });
@@ -611,16 +676,18 @@ bool ClipboardHistoryStore::saveDatabase() const {
         }
     }
     for (const auto& [_, list] : listSyncs_) {
-        if (!ok) break;
-        ok = insert("INSERT INTO list_syncs VALUES(?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+        if (!ok || changed) break;
+        ok = execute("INSERT INTO list_syncs VALUES(?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
             return bindText(s, 1, list.id) && bindText(s, 2, list.name) && bindInteger(s, 3, list.position) &&
                    bindInteger(s, 4, list.createdAtMs) && bindInteger(s, 5, list.updatedAtMs) && bindText(s, 6, list.updatedBy) &&
                    bindInteger(s, 7, list.deleted);
         });
     }
-    for (const auto& [_, entry] : entrySyncs_) {
-        if (!ok) break;
-        ok = insert("INSERT INTO entry_syncs VALUES(?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+    const auto [begin, end] = changed ? entrySyncs_.equal_range(changed->contentHashHex)
+                                      : std::pair{entrySyncs_.begin(), entrySyncs_.end()};
+    for (auto it = begin; ok && it != end; ++it) {
+        const auto& entry = it->second;
+        ok = execute("INSERT INTO entry_syncs VALUES(?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
             return bindText(s, 1, entry.contentHash) && bindText(s, 2, entry.title) && bindInteger(s, 3, entry.titleUpdatedAtMs) &&
                    bindText(s, 4, entry.titleUpdatedBy) && bindInteger(s, 5, entry.favorite) && bindInteger(s, 6, entry.favoriteUpdatedAtMs) &&
                    bindText(s, 7, entry.favoriteUpdatedBy) && bindInteger(s, 8, entry.deletedAtMs) && bindText(s, 9, entry.deletedBy) &&
@@ -628,24 +695,24 @@ bool ClipboardHistoryStore::saveDatabase() const {
         });
         for (const auto& membership : entry.memberships) {
             if (!ok) break;
-            ok = insert("INSERT INTO entry_memberships VALUES(?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+            ok = execute("INSERT INTO entry_memberships VALUES(?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
                 return bindText(s, 1, entry.contentHash) && bindText(s, 2, membership.listID) && bindInteger(s, 3, membership.present) &&
                        bindInteger(s, 4, membership.position) && bindInteger(s, 5, membership.updatedAtMs) && bindText(s, 6, membership.updatedBy);
             });
         }
     }
     if (ok) {
-        ok = insert("INSERT OR REPLACE INTO metadata(key,value) VALUES('revision',?)", [&](sqlite3_stmt* s) {
+        ok = execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('revision',?)", [&](sqlite3_stmt* s) {
             return bindInteger(s, 1, revision_);
         });
     }
     if (ok) {
-        ok = insert("INSERT OR REPLACE INTO metadata(key,value) VALUES('collection_revision',?)", [&](sqlite3_stmt* s) {
+        ok = execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('collection_revision',?)", [&](sqlite3_stmt* s) {
             return bindInteger(s, 1, collectionRevision_);
         });
     }
     if (ok) {
-        ok = insert("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_imported',1)", [&](sqlite3_stmt*) { return true; });
+        ok = execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_imported',1)", [&](sqlite3_stmt*) { return true; });
     }
     if (!ok || !exec("COMMIT")) {
         sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -673,29 +740,32 @@ void ClipboardHistoryStore::load() {
     blobMetaCache_.clear();
     std::error_code ec;
     const auto path = indexPath();
-    if (openDatabase()) {
-        bool legacyImported = false;
+    const bool hasLegacyIndex = std::filesystem::exists(path, ec);
+    storageUnavailable_ = ec || !openDatabase();
+    if (!storageUnavailable_) {
         sqlite3_stmt* marker = nullptr;
-        if (sqlite3_prepare_v2(database_,
-                               "SELECT value FROM metadata WHERE key='legacy_imported'",
-                               -1, &marker, nullptr) == SQLITE_OK) {
-            legacyImported = sqlite3_step(marker) == SQLITE_ROW;
-            sqlite3_finalize(marker);
+        if (sqlite3_prepare_v2(database_, "SELECT value FROM metadata WHERE key='legacy_imported'",
+                               -1, &marker, nullptr) != SQLITE_OK) {
+            storageUnavailable_ = true;
+            return;
         }
-        if (legacyImported || !std::filesystem::exists(path, ec)) {
-            if (loadDatabase()) {
-                if (!legacyImported) saveDatabase();
-                return;
-            }
+        const auto markerResult = sqlite3_step(marker);
+        sqlite3_finalize(marker);
+        if (markerResult != SQLITE_ROW && markerResult != SQLITE_DONE) {
+            storageUnavailable_ = true;
+            return;
+        }
+        if (markerResult == SQLITE_ROW || !hasLegacyIndex) {
+            storageUnavailable_ = !loadDatabase();
+            return;
         }
     }
-    if (!std::filesystem::exists(path, ec)) {
-        syncMetadataBackfilled_ = true;
-        ++collectionRevision_;
-        ++revision_;
-        save();
-        return;
-    }
+    if (!hasLegacyIndex) return;
+
+    // Keep the legacy index and its files readable when a one-time import fails.
+    // An imported SQLite database never falls back to the old index.
+    const bool canImport = !storageUnavailable_;
+    storageUnavailable_ = true;
     std::ifstream in(path, std::ios::binary);
     if (!in) return;
     std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -855,11 +925,41 @@ void ClipboardHistoryStore::load() {
     ensureBackfilledSyncMetadata();
     ++collectionRevision_;
     ++revision_;
-    save();
+    storageUnavailable_ = !canImport || !saveDatabase();
 }
 
-void ClipboardHistoryStore::save() const {
-    (void)saveDatabase();
+void ClipboardHistoryStore::restoreCommittedState() {
+    if (database_ && sqlite3_exec(database_, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK) {
+        const bool restored = loadDatabase();
+        sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
+        if (restored) {
+            collectUnreferencedBlobs();
+            return;
+        }
+    }
+    // The last committed rows are unreadable. Stop mutating this store until it
+    // is reopened. Keep all files because their committed references are unknown.
+    storageUnavailable_ = true;
+    items_.clear();
+    lists_.clear();
+    listSyncs_.clear();
+    entrySyncs_.clear();
+    cachedCollectionDigest_.clear();
+    cachedMissingBlobs_.clear();
+    cachedDigestCollectionRevision_ = UINT64_MAX;
+    cachedMissingBlobsRevision_ = UINT64_MAX;
+    ++revision_;
+    ++collectionRevision_;
+}
+
+bool ClipboardHistoryStore::save(const ClipboardHistoryItem* changed, std::span<const std::string> evicted) {
+    if (storageUnavailable_) return false;
+    if (!saveDatabase(changed, evicted)) {
+        restoreCommittedState();
+        return false;
+    }
+    collectUnreferencedBlobs();
+    return true;
 }
 
 void ClipboardHistoryStore::populateItemMetadataFromFormats(
@@ -904,18 +1004,19 @@ void ClipboardHistoryStore::populateItemMetadataFromFormats(
     }
 }
 
-void ClipboardHistoryStore::persistItemFormats(ClipboardHistoryItem& item,
-                                               const std::map<std::string, Bytes>& usable) const {
+bool ClipboardHistoryStore::persistItemFormats(ClipboardHistoryItem& item,
+                                               const std::map<std::string, Bytes>& usable) {
     for (const auto& type : {"public.utf8-plain-text", "public.png", "public.rtf", "public.html"}) {
-        if (auto it = usable.find(type); it != usable.end()) {
-            persistSingleItemFormat(item, type, it->second);
+        if (auto it = usable.find(type); it != usable.end() && !itemHasLocalFormat(item, type)) {
+            if (!persistSingleItemFormat(item, type, it->second)) return false;
         }
     }
+    return true;
 }
 
 bool ClipboardHistoryStore::persistSingleItemFormat(
     ClipboardHistoryItem& item, const std::string& type, const Bytes& bytes,
-    const std::optional<std::string>& knownSha256Hex) const {
+    const std::optional<std::string>& knownSha256Hex) {
     const auto blobs = blobsDir();
     std::string* field = nullptr;
     std::string ext;
@@ -934,12 +1035,14 @@ bool ClipboardHistoryStore::persistSingleItemFormat(
     } else {
         return false;
     }
-    const auto filename = item.id + ext;
+    // The previous version may still be referenced by the committed database.
+    // Stage a new file and retire the previous one only once the reference moves.
+    const auto filename = toHex(randomUuid()) + ext;
     if (!writeBlobFile(blobs / filename, bytes)) {
-        field->clear();
-        blobMetaCache_.erase(filename);
         return false;
     }
+    if (!field->empty()) blobCollectionCandidates_.insert(*field);
+    blobCollectionCandidates_.insert(filename);
     *field = filename;
     if (knownSha256Hex && !knownSha256Hex->empty()) {
         blobMetaCache_[filename] = BlobMeta{static_cast<std::uint64_t>(bytes.size()), *knownSha256Hex};
@@ -989,7 +1092,9 @@ std::optional<Bytes> ClipboardHistoryStore::loadItemFormatBytes(const ClipboardH
 std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::string, Bytes>& formats,
                                                          const std::string& source, bool isRemote,
                                                          std::uint64_t nowEpochMs,
-                                                         const std::string& imageSemanticKey) {
+                                                         const std::string& imageSemanticKey,
+                                                         std::string_view currentHistoryId) {
+    if (storageUnavailable_) return std::nullopt;
     std::map<std::string, Bytes> usable;
     for (const auto& key : {"public.utf8-plain-text", "public.png", "public.rtf", "public.html"}) {
         auto it = formats.find(key);
@@ -1024,8 +1129,7 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
             const auto id = existing.id;
             items_.insert(items_.begin(), std::move(existing));
             ++revision_;
-            save();
-            return id;
+            return save(&items_.front()) ? std::optional(id) : std::nullopt;
         }
     }
 
@@ -1040,15 +1144,17 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
             if (existing.textBlobFile.empty() && existing.imageBlobFile.empty() &&
                 existing.rtfBlobFile.empty() && existing.htmlBlobFile.empty()) {
                 populateItemMetadataFromFormats(existing, usable);
-                persistItemFormats(existing, usable);
+                if (!persistItemFormats(existing, usable)) {
+                    restoreCommittedState();
+                    return std::nullopt;
+                }
                 existing.expectedFormats.clear();
             }
             if (!imageSemanticKey.empty()) existing.imageSemanticKey = imageSemanticKey;
             const auto id = existing.id;
             items_.insert(items_.begin(), std::move(existing));
             ++revision_;
-            save();
-            return id;
+            return save(&items_.front()) ? std::optional(id) : std::nullopt;
         }
     }
 
@@ -1060,14 +1166,16 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
     item.isRemote = isRemote;
     item.createdAtMs = nowEpochMs;
     populateItemMetadataFromFormats(item, usable);
-    persistItemFormats(item, usable);
+    if (!persistItemFormats(item, usable)) {
+        restoreCommittedState();
+        return std::nullopt;
+    }
 
     const auto id = item.id;
     items_.insert(items_.begin(), std::move(item));
-    pruneIfNeeded();
+    const auto evicted = pruneIfNeeded(currentHistoryId);
     ++revision_;
-    save();
-    return id;
+    return save(&items_.front(), evicted) ? std::optional(id) : std::nullopt;
 }
 
 std::optional<std::map<std::string, Bytes>> ClipboardHistoryStore::loadFormats(
@@ -1248,90 +1356,81 @@ void ClipboardHistoryStore::ensureBackfilledSyncMetadata() {
 }
 
 bool ClipboardHistoryStore::toggleFavorite(const std::string& itemId, std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) return false;
     auto it = std::find_if(items_.begin(), items_.end(),
                            [&](const ClipboardHistoryItem& entry) { return entry.id == itemId; });
     if (it == items_.end()) return false;
     it->favorite = !it->favorite;
     recordFavoriteLocked(*it, it->favorite, nowEpochMs);
     ++revision_;
-    save();
-    return true;
+    return save(&*it);
 }
 
-bool ClipboardHistoryStore::deleteItem(const std::string& itemId, std::uint64_t nowEpochMs) {
-    return deleteItems({itemId}, true, nowEpochMs) > 0;
+bool ClipboardHistoryStore::deleteItem(const std::string& itemId, std::uint64_t nowEpochMs,
+                                       std::string_view currentHistoryId) {
+    return deleteItems({itemId}, true, nowEpochMs, currentHistoryId) > 0;
 }
 
 std::size_t ClipboardHistoryStore::deleteItems(const std::vector<std::string>& itemIds,
-                                               bool includeProtected, std::uint64_t nowEpochMs) {
+                                               bool includeProtected, std::uint64_t nowEpochMs,
+                                               std::string_view currentHistoryId) {
+    if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");
     if (itemIds.empty()) return 0;
-    std::set<std::string> targets(itemIds.begin(), itemIds.end());
-    std::size_t removed = 0;
-    for (auto it = items_.begin(); it != items_.end();) {
-        if (!targets.contains(it->id)) {
-            ++it;
-            continue;
+    const std::set<std::string> targets(itemIds.begin(), itemIds.end());
+    const auto removed = std::erase_if(items_, [&](const ClipboardHistoryItem& item) {
+        if (item.id == currentHistoryId || !targets.contains(item.id)) return false;
+        const bool inCollection = hasCollectionProtection(item);
+        if (inCollection && !includeProtected) return false;
+        if (inCollection || entrySyncs_.contains(item.contentHashHex)) {
+            recordEntryDeletionLocked(item, nowEpochMs);
         }
-        const bool isProtected = it->favorite || !it->listIds.empty();
-        if (isProtected && !includeProtected) {
-            ++it;
-            continue;
-        }
-        if (isProtected || entrySyncs_.contains(it->contentHashHex)) {
-            recordEntryDeletionLocked(*it, nowEpochMs);
-        }
-        removeBlobsFor(*it);
-        it = items_.erase(it);
-        ++removed;
-    }
-    if (removed > 0) {
+        retireItemBlobs(item);
+        return true;
+    });
+    if (removed != 0) {
         ++revision_;
-        save();
+        if (!save()) throw std::runtime_error("无法保存剪贴板历史清理结果");
     }
     return removed;
 }
 
-std::size_t ClipboardHistoryStore::clearNonProtected() {
-    std::size_t removed = 0;
-    for (auto it = items_.begin(); it != items_.end();) {
-        if (!it->favorite && it->listIds.empty()) {
-            removeBlobsFor(*it);
-            it = items_.erase(it);
-            ++removed;
-        } else {
-            ++it;
-        }
-    }
-    if (removed > 0) {
-        ++revision_;
-        save();
-    }
-    return removed;
+bool ClipboardHistoryStore::isProtectedFromCleanup(const ClipboardHistoryItem& item,
+                                                    std::string_view currentHistoryId) const {
+    return item.id == currentHistoryId || hasCollectionProtection(item) ||
+           entrySyncs_.contains(item.contentHashHex);
+}
+
+std::size_t ClipboardHistoryStore::countRecent(std::uint64_t sinceEpochMs,
+                                               std::string_view currentHistoryId) const {
+    if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");
+    return std::count_if(items_.begin(), items_.end(), [&](const ClipboardHistoryItem& item) {
+        return item.createdAtMs >= sinceEpochMs && !isProtectedFromCleanup(item, currentHistoryId);
+    });
+}
+
+std::size_t ClipboardHistoryStore::clearNonProtected(std::string_view currentHistoryId) {
+    return clearUnprotectedSince(0, currentHistoryId);
 }
 
 std::size_t ClipboardHistoryStore::clearRecent(std::uint64_t sinceEpochMs,
-                                                std::uint64_t nowEpochMs) {
-    if (sinceEpochMs == 0) return 0;
-    const auto now = nowEpochMs > 0 ? nowEpochMs : fallbackEpochMs();
-    std::size_t removed = 0;
-    for (auto it = items_.begin(); it != items_.end();) {
-        if (it->createdAtMs < sinceEpochMs || it->favorite || !it->customTitle.empty() ||
-            !it->listIds.empty() || entrySyncs_.contains(it->contentHashHex)) {
-            ++it;
-            continue;
+                                               std::uint64_t /*nowEpochMs*/,
+                                               std::string_view currentHistoryId) {
+    return sinceEpochMs != 0 ? clearUnprotectedSince(sinceEpochMs, currentHistoryId) : 0;
+}
+
+std::size_t ClipboardHistoryStore::clearUnprotectedSince(std::uint64_t sinceEpochMs,
+                                                         std::string_view currentHistoryId) {
+    std::vector<std::string> targets;
+    for (const auto& item : items_) {
+        if (item.createdAtMs >= sinceEpochMs && !isProtectedFromCleanup(item, currentHistoryId)) {
+            targets.push_back(item.id);
         }
-        removeBlobsFor(*it);
-        it = items_.erase(it);
-        ++removed;
     }
-    if (removed > 0) {
-        ++revision_;
-        save();
-    }
-    return removed;
+    return deleteItems(targets, false, 0, currentHistoryId);
 }
 
 std::string ClipboardHistoryStore::createList(const std::string& name, std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) return {};
     auto trimmed = trimAscii(name);
     if (trimmed.empty()) return {};
     const auto ts = nowEpochMs > 0 ? nowEpochMs : fallbackEpochMs();
@@ -1345,13 +1444,13 @@ std::string ClipboardHistoryStore::createList(const std::string& name, std::uint
     lists_.push_back(list);
     recordListUpsertLocked(list, ts);
     ++revision_;
-    save();
-    return id;
+    return save() ? id : std::string{};
 }
 
 std::string ClipboardHistoryStore::createListWithItem(const std::string& name,
                                                       const std::string& itemId,
                                                       std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) return {};
     auto trimmed = trimAscii(name);
     if (trimmed.empty()) return {};
     const auto ts = nowEpochMs > 0 ? nowEpochMs : fallbackEpochMs();
@@ -1374,12 +1473,12 @@ std::string ClipboardHistoryStore::createListWithItem(const std::string& name,
         }
     }
     ++revision_;
-    save();
-    return id;
+    return save() ? id : std::string{};
 }
 
 bool ClipboardHistoryStore::renameList(const std::string& listId, const std::string& newName,
                                        std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) return false;
     auto trimmed = trimAscii(newName);
     if (trimmed.empty()) return false;
     auto it = std::find_if(lists_.begin(), lists_.end(),
@@ -1390,11 +1489,11 @@ bool ClipboardHistoryStore::renameList(const std::string& listId, const std::str
     it->updatedAtMs = ts;
     recordListUpsertLocked(*it, ts);
     ++revision_;
-    save();
-    return true;
+    return save();
 }
 
 bool ClipboardHistoryStore::deleteList(const std::string& listId, std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) return false;
     auto it = std::find_if(lists_.begin(), lists_.end(),
                            [&](const ClipboardList& l) { return l.id == listId; });
     if (it == lists_.end()) return false;
@@ -1405,12 +1504,12 @@ bool ClipboardHistoryStore::deleteList(const std::string& listId, std::uint64_t 
                            item.listIds.end());
     }
     ++revision_;
-    save();
-    return true;
+    return save();
 }
 
 bool ClipboardHistoryStore::toggleItemInList(const std::string& itemId, const std::string& listId,
                                              std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) return false;
     auto lit = std::find_if(lists_.begin(), lists_.end(),
                             [&](const ClipboardList& l) { return l.id == listId; });
     if (lit == lists_.end()) return false;
@@ -1434,8 +1533,7 @@ bool ClipboardHistoryStore::toggleItemInList(const std::string& itemId, const st
     }
     recordMembershipLocked(*it, listId, present, pos, nowEpochMs);
     ++revision_;
-    save();
-    return true;
+    return save(&*it);
 }
 
 std::string ClipboardHistoryStore::collectionSyncDigest() {
@@ -1601,6 +1699,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
     const std::vector<SyncedClipboardList>& remoteLists,
     const std::vector<SyncedClipboardEntry>& remoteEntries,
     const std::string& peerName, std::uint64_t nowEpochMs) {
+    if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");
     ensureBackfilledSyncMetadata();
     const auto now = nowEpochMs > 0 ? nowEpochMs : fallbackEpochMs();
     bool changed = false;
@@ -1731,7 +1830,10 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
 
                 if (!decodedInline.empty()) {
                     populateItemMetadataFromFormats(item, decodedInline);
-                    persistItemFormats(item, decodedInline);
+                    if (!persistItemFormats(item, decodedInline)) {
+                        restoreCommittedState();
+                        throw std::runtime_error("无法保存同步的剪贴板附件");
+                    }
                 } else {
                     std::uint64_t total = 0;
                     bool hasPng = false;
@@ -1752,6 +1854,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
             } else if (itemIt != items_.end()) {
                 if (!remote.formats.empty() && itemIt->expectedFormats.empty()) {
                     itemIt->expectedFormats = remote.formats;
+                    changed = true;
                 }
                 if (!decodedInline.empty()) {
                     bool missingAny = false;
@@ -1762,7 +1865,10 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
                         }
                     }
                     if (missingAny) {
-                        persistItemFormats(*itemIt, decodedInline);
+                        if (!persistItemFormats(*itemIt, decodedInline)) {
+                            restoreCommittedState();
+                            throw std::runtime_error("无法保存同步的剪贴板附件");
+                        }
                         populateItemMetadataFromFormats(*itemIt, decodedInline);
                         changed = true;
                     }
@@ -1783,7 +1889,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
         } else if (itemIt != items_.end()) {
             const auto localCreated = static_cast<std::int64_t>(itemIt->createdAtMs);
             if (local.deletedAtMs > 0 && local.deletedAtMs >= localCreated) {
-                removeBlobsFor(*itemIt);
+                retireItemBlobs(*itemIt);
                 items_.erase(itemIt);
                 changed = true;
             } else {
@@ -1827,7 +1933,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
     if (changed) {
         ++collectionRevision_;
         ++revision_;
-        save();
+        if (!save()) throw std::runtime_error("无法保存同步的剪贴板历史");
     }
     return ClipboardCollectionMergeOutcome{changed, missingCollectionBlobs()};
 }
@@ -1898,6 +2004,7 @@ bool ClipboardHistoryStore::commitCollectionBlob(const std::string& contentHash,
                                                  const std::string& type,
                                                  const std::string& expectedSha256,
                                                  const Bytes& bytes) {
+    if (storageUnavailable_) return false;
     if (!isHex64(contentHash) || !isHex64(expectedSha256) || !isSyncableCollectionFormat(type))
         return false;
     if (bytes.size() > kClipboardCollectionsMaxBlobBytes) return false;
@@ -1968,49 +2075,47 @@ bool ClipboardHistoryStore::commitCollectionBlob(const std::string& contentHash,
     }
 
     ++revision_;
-    save();
-    return true;
+    return save();
 }
 
-void ClipboardHistoryStore::removeBlobsFor(const ClipboardHistoryItem& item) const {
-    std::error_code ec;
-    const auto blobs = blobsDir();
-    if (!item.textBlobFile.empty()) {
-        std::filesystem::remove(blobs / item.textBlobFile, ec);
-        blobMetaCache_.erase(item.textBlobFile);
-    }
-    if (!item.imageBlobFile.empty()) {
-        std::filesystem::remove(blobs / item.imageBlobFile, ec);
-        blobMetaCache_.erase(item.imageBlobFile);
-    }
-    if (!item.rtfBlobFile.empty()) {
-        std::filesystem::remove(blobs / item.rtfBlobFile, ec);
-        blobMetaCache_.erase(item.rtfBlobFile);
-    }
-    if (!item.htmlBlobFile.empty()) {
-        std::filesystem::remove(blobs / item.htmlBlobFile, ec);
-        blobMetaCache_.erase(item.htmlBlobFile);
+void ClipboardHistoryStore::retireItemBlobs(const ClipboardHistoryItem& item) {
+    for (const auto* file : {&item.textBlobFile, &item.imageBlobFile, &item.rtfBlobFile, &item.htmlBlobFile}) {
+        if (!file->empty()) blobCollectionCandidates_.insert(*file);
     }
 }
 
-void ClipboardHistoryStore::pruneIfNeeded() {
-    std::size_t unprotected = 0;
+void ClipboardHistoryStore::collectUnreferencedBlobs() {
+    if (blobCollectionCandidates_.empty()) return;
     for (const auto& item : items_) {
-        if (!item.favorite && item.listIds.empty()) ++unprotected;
-    }
-    while (unprotected > kMaxUnprotectedItems) {
-        auto it = items_.end();
-        while (it != items_.begin()) {
-            --it;
-            if (!it->favorite && it->listIds.empty()) {
-                removeBlobsFor(*it);
-                items_.erase(it);
-                --unprotected;
-                break;
-            }
+        for (const auto* file : {&item.textBlobFile, &item.imageBlobFile, &item.rtfBlobFile, &item.htmlBlobFile}) {
+            blobCollectionCandidates_.erase(*file);
         }
-        if (it == items_.begin()) break;
+        if (blobCollectionCandidates_.empty()) return;
     }
+    const auto directory = blobsDir();
+    std::erase_if(blobCollectionCandidates_, [&](const std::string& file) {
+        // Legacy indexes can supply filenames. Reclaim only files in our blob directory.
+        if (file == "." || file == ".." || file.find_first_of("/\\:") != std::string::npos) return true;
+        std::error_code error;
+        std::filesystem::remove(directory / utf8Path(file), error);
+        if (error) return false;
+        blobMetaCache_.erase(file);
+        return true;
+    });
+}
+
+std::vector<std::string> ClipboardHistoryStore::pruneIfNeeded(std::string_view currentHistoryId) {
+    std::vector<std::string> evicted;
+    std::size_t unprotected = 0;
+    std::erase_if(items_, [&](const ClipboardHistoryItem& item) {
+        if (isProtectedFromCleanup(item, currentHistoryId) || ++unprotected <= kMaxUnprotectedItems) {
+            return false;
+        }
+        evicted.push_back(item.id);
+        retireItemBlobs(item);
+        return true;
+    });
+    return evicted;
 }
 
 Json ClipboardHistoryStore::toJson() const {
