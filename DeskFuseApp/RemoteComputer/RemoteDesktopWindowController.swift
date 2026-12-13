@@ -328,8 +328,9 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
             }
         )
         let hosting = NSHostingController(rootView: rootView)
+        // Set the initial frame on NSWindow only. AppKit can use a nonzero
+        // preferredContentSize as the full-screen limit after the first layout.
         hosting.sizingOptions = []
-        hosting.preferredContentSize = window.contentRect(forFrameRect: initialWindowFrame).size
         self.hostingController = hosting
         window.contentViewController = hosting
         window.initialFirstResponder = canvasView
