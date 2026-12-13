@@ -5,6 +5,7 @@
 #include <openssl/x509.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -121,19 +122,33 @@ bool waitRaw(RawSocket socket, bool forWrite, int timeoutMs) {
 
 }  // namespace
 
+#ifdef _WIN32
+namespace {
+std::atomic<int> wsaRefs{0};
+}
+#endif
+
 void platformNetworkInit() {
 #ifdef _WIN32
-    static bool started = false;
-    if (!started) {
+    // WSAStartup/WSACleanup 基于进程引用计数：每次 shutdown 必须与一次 startup
+    // 配对，否则首个 Engine 析构会清掉整个进程的 Winsock，之后 socket() 全部失败
+    // （WSANOTINITIALISED）。
+    if (wsaRefs.fetch_add(1) == 0) {
         WSADATA data{};
-        if (WSAStartup(MAKEWORD(2, 2), &data) == 0) started = true;
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) wsaRefs.store(0);
     }
 #endif
 }
 
 void platformNetworkShutdown() {
 #ifdef _WIN32
-    WSACleanup();
+    int previous = wsaRefs.load();
+    while (previous > 0) {
+        if (wsaRefs.compare_exchange_weak(previous, previous - 1)) {
+            if (previous == 1) WSACleanup();
+            return;
+        }
+    }
 #endif
 }
 
