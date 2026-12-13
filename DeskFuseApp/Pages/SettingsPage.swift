@@ -22,11 +22,7 @@ struct SettingsPageView: View {
     @State private var historySizeMessage: String?
     @FocusState private var historySizeFocused: Bool
 
-    private enum SectionID { case history, features, maintenance }
-
-    private func reveal(_ section: SectionID, in proxy: ScrollViewProxy) {
-        withMotion(DFMotion.snappy) { proxy.scrollTo(section, anchor: .top) }
-    }
+    private enum ScrollTarget { case features }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -51,7 +47,7 @@ struct SettingsPageView: View {
                     switch category {
                     case .general: general(proxy)
                     case .permissions: PermissionsPage()
-                    case .about: about(proxy)
+                    case .about: about
                     }
                 }
                 .id(category)
@@ -64,6 +60,9 @@ struct SettingsPageView: View {
             .padding(.top, DFSpace.s)
             .padding(.bottom, DFMetrics.pageBottomInset)
         }
+        // A legacy scrollbar would resize the centered form whenever the content
+        // crosses the viewport height. Keep the disclosure labels under the pointer.
+        .scrollIndicators(.never)
         .background(Color.clear)
         .task {
             loadFields()
@@ -119,17 +118,15 @@ struct SettingsPageView: View {
 
         tools
         VStack(spacing: 0) {
-            DFDisclosure("剪贴板历史", icon: .clipboard, summary: Self.historySummary(runtime.preferences),
-                         onExpand: { reveal(.history, in: proxy) }) {
+            SettingsDisclosure("剪贴板历史", summary: Self.historySummary(runtime.preferences)) {
                 clipboardHistorySection
             }
-            .id(SectionID.history)
-            DFDisclosure("功能管理", icon: .sliders, summary: Self.featureSummary(runtime.preferences),
-                         initiallyExpanded: featureTarget != nil, onExpand: { reveal(.features, in: proxy) }) {
+            SettingsDisclosure("功能管理", summary: Self.featureSummary(runtime.preferences),
+                               initiallyExpanded: featureTarget != nil) {
                 featureControls
             }
-            .id(SectionID.features)
-            .onAppear { if featureTarget != nil { proxy.scrollTo(SectionID.features, anchor: .top) } }
+            .id(ScrollTarget.features)
+            .onAppear { if featureTarget != nil { proxy.scrollTo(ScrollTarget.features, anchor: .top) } }
         }
     }
 
@@ -380,7 +377,7 @@ struct SettingsPageView: View {
 
     // MARK: - 关于
 
-    @ViewBuilder private func about(_ proxy: ScrollViewProxy) -> some View {
+    @ViewBuilder private var about: some View {
         AboutHeaderCard(updates: runtime.updates)
         AboutUpdateSection(runtime: runtime, updates: runtime.updates, openUpdateSheet: openUpdateSheet)
 
@@ -411,7 +408,7 @@ struct SettingsPageView: View {
             }
         }
 
-        DFDisclosure("故障排查与维护", icon: .sliders, onExpand: { reveal(.maintenance, in: proxy) }) {
+        SettingsDisclosure("故障排查与维护") {
             DFSection {
                 DFSettingRow(title: "数据目录") {
                     Button("在访达中打开") { NSWorkspace.shared.open(runtime.directory) }
@@ -440,7 +437,6 @@ struct SettingsPageView: View {
                 AudioComponentsView(model: audioComponents)
             }
         }
-        .id(SectionID.maintenance)
     }
 
     private func loadFields() {
@@ -469,6 +465,42 @@ struct SettingsPageView: View {
                 loginMessage = "登录启动未能更新。请从应用程序目录运行，或在系统设置中调整。"
                 runtime.recordFailure(error)
             }
+        }
+    }
+}
+
+private struct SettingsDisclosure<Content: View>: View {
+    let title: String
+    let summary: String?
+    let content: Content
+    @State private var expanded: Bool
+
+    init(_ title: String, summary: String? = nil, initiallyExpanded: Bool = false,
+         @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.summary = summary
+        _expanded = State(initialValue: initiallyExpanded)
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DisclosureGroup(isExpanded: $expanded) {
+                content.padding(.bottom, DFSpace.s)
+            } label: {
+                HStack(spacing: DFSpace.s) {
+                    Text(title).font(DFType.body)
+                    Spacer()
+                    if let summary {
+                        Text(summary).font(DFType.detail).dfSecondaryText()
+                    }
+                }
+                .frame(minHeight: DFMetrics.cardRowHeight)
+                .contentShape(Rectangle())
+                // On macOS the native triangle handles its own clicks, not the label.
+                .onTapGesture { withMotion(DFMotion.page) { expanded.toggle() } }
+            }
+            DFDivider()
         }
     }
 }
