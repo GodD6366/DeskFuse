@@ -375,7 +375,16 @@ struct RemoteViewWindow::Impl {
     std::uint64_t lastMouseMoveSentMs = 0;
     int button = -1;
     bool fullScreen = false;
-    int picturePan = 0;
+    int panX = 0, panY = 0;
+    RemoteViewScale windowScale = RemoteViewScale::fit, fullScale = RemoteViewScale::adaptive;
+    RemoteViewScale scale() const { return fullScreen ? fullScale : windowScale; }
+    bool viewOnly = false;
+    bool canControl() const { return tracking && allowed && !viewOnly; }
+    std::vector<std::pair<std::uint32_t, std::wstring>> displays;
+    std::uint32_t activeDisplay = 0;
+    unsigned quality = 2;
+    static constexpr std::array qualities{"ultra", "balanced", "smooth"};
+    static constexpr UINT menuCommand = 0x1f10;
     bool handlingFullScreenKey = false;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
 
@@ -388,7 +397,7 @@ struct RemoteViewWindow::Impl {
     }
 
     void toggleFullScreen() {
-        picturePan = 0;
+        panX = panY = 0;
         if (!fullScreen) {
             if (!GetWindowPlacement(window, &windowedPlacement)) return;
             if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
@@ -415,7 +424,101 @@ struct RemoteViewWindow::Impl {
         if (session != Uuid{}) send(type, {{"sessionID", uuidString(session)}});
     }
 
+    void updateTitle() {
+        SetWindowTextW(window, canControl() ? L"DeskFuse · Mac 桌面 · Alt+M 菜单 · Alt+Enter 全屏"
+                                           : L"DeskFuse · Mac 桌面（仅查看）· Alt+M 菜单 · Alt+Enter 全屏");
+    }
+
+    enum Command : UINT {
+        enterFull = 1, disconnect, refresh, onlyView, lockScreen, nextDisplay,
+        adaptive, actual, fit, ultra, balanced, smooth, firstDisplay
+    };
+
+    void showMenu() {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        const auto submenu = [menu](const wchar_t* title) {
+            HMENU child = CreatePopupMenu();
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(child), title);
+            return child;
+        };
+        const auto checked = [](bool value) { return value ? MF_CHECKED : MF_UNCHECKED; };
+        const bool ready = tracking && receivedSurface;
+        if (ready && !displays.empty()) {
+            const auto screens = submenu(L"显示器");
+            for (UINT i = 0; i < displays.size(); ++i) {
+                AppendMenuW(screens, checked(displays[i].first == activeDisplay), firstDisplay + i, displays[i].second.c_str());
+            }
+            AppendMenuW(menu, displays.size() > 1 ? MF_STRING : MF_GRAYED, nextDisplay, L"切换下一个屏幕");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        if (ready) {
+            const auto picture = submenu(L"画质");
+            AppendMenuW(picture, checked(quality == 0), ultra, L"超清  60 帧");
+            AppendMenuW(picture, checked(quality == 1), balanced, L"高清  60 帧");
+            AppendMenuW(picture, checked(quality == 2), smooth, L"流畅  30 帧");
+        }
+        const auto size = submenu(L"窗口");
+        AppendMenuW(size, checked(scale() == RemoteViewScale::adaptive), adaptive, L"自适应");
+        AppendMenuW(size, checked(scale() == RemoteViewScale::actualSize), actual, L"实际大小 1:1");
+        AppendMenuW(size, checked(scale() == RemoteViewScale::fit), fit, L"显示完整桌面");
+        if (ready) {
+            const auto security = submenu(L"安全");
+            AppendMenuW(security, checked(!canControl()) | (allowed ? 0 : MF_GRAYED), onlyView, L"仅查看");
+            AppendMenuW(security, canControl() ? MF_STRING : MF_GRAYED, lockScreen, L"锁定远端屏幕");
+            AppendMenuW(submenu(L"工具"), MF_STRING, refresh, L"刷新画面");
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, enterFull, fullScreen ? L"退出全屏\tAlt+Enter" : L"进入全屏\tAlt+Enter");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, disconnect, L"退出远控");
+        RECT client{};
+        GetClientRect(window, &client);
+        POINT anchor{client.right / 2, 0};
+        ClientToScreen(window, &anchor);
+        // Let Windows post WM_COMMAND after menu tracking ends, including on disconnect.
+        TrackPopupMenu(menu, TPM_CENTERALIGN | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, window, nullptr);
+        DestroyMenu(menu);
+    }
+
+    void handleMenu(UINT id) {
+        if (id == disconnect) { PostMessageW(window, WM_CLOSE, 0, 0); return; }
+        if (id == enterFull) { toggleFullScreen(); return; }
+        if (id >= adaptive && id <= fit) {
+            auto& mode = fullScreen ? fullScale : windowScale;
+            mode = id == adaptive ? RemoteViewScale::adaptive :
+                   id == actual ? RemoteViewScale::actualSize : RemoteViewScale::fit;
+            panX = panY = 0;
+            InvalidateRect(window, nullptr, FALSE);
+            return;
+        }
+        if (!tracking || !receivedSurface) return;
+        if (id == onlyView && allowed) {
+            viewOnly = !viewOnly;
+            if (viewOnly) sessionCommand("releaseInput");
+            updateTitle();
+        } else if (id == lockScreen && canControl()) {
+            send("systemShortcut", {{"sessionID", uuidString(session)}, {"shortcut", "lockScreen"}});
+        } else if (id == refresh) {
+            sessionCommand("requestKeyFrame");
+        } else if (id >= ultra && id <= smooth) {
+            quality = id - ultra;
+            send("updateQuality", {{"sessionID", uuidString(session)}, {"quality", qualities[quality]}});
+        } else if ((id == nextDisplay || id >= firstDisplay) && displays.size() > 1) {
+            auto index = id - firstDisplay;
+            if (id == nextDisplay) {
+                const auto it = std::find_if(displays.begin(), displays.end(), [this](const auto& d) { return d.first == activeDisplay; });
+                index = it == displays.end() ? 0 : static_cast<UINT>((it - displays.begin() + 1) % displays.size());
+            }
+            if (index < displays.size() && displays[index].first != activeDisplay) {
+                sessionCommand("releaseInput");
+                send("switchDisplay", {{"sessionID", uuidString(session)}, {"displayID", displays[index].first}});
+            }
+        }
+    }
+
     void begin() {
+        displays.clear();
         inbound.clear(); inboundOffset = 0; decoder.reset(); session = {}; request = randomUuid();
         allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
         lastKeyFrameRequestMs = 0; lastMouseMoveSentMs = 0;
@@ -448,21 +551,24 @@ struct RemoteViewWindow::Impl {
                     const auto* id = display.find("displayID");
                     if (!id || !id->isInteger() || flag(display, "isVirtual")) continue;
                     if (!selected || flag(display, "isMain")) selected = &display;
-                    if (flag(display, "isMain")) break;
+                    auto name = wide(field(display, "name"));
+                    std::replace_if(name.begin(), name.end(), [](wchar_t c) { return c < 32 || c == L'&'; }, L' ');
+                    displays.emplace_back(id->asU32(), L"显示器 " + std::to_wstring(displays.size() + 1) + L"  " + name);
                 }
             }
             if (!selected) { end(L"Mac 没有可用显示器。", true); return; }
             session = randomUuid();
-            send("startDesktop", {{"sessionID", uuidString(session)}, {"displayID", selected->find("displayID")->asU32()},
-                                  {"quality", "smooth"}});
+            activeDisplay = selected->find("displayID")->asU32();
+            send("startDesktop", {{"sessionID", uuidString(session)}, {"displayID", activeDisplay},
+                                  {"quality", qualities[quality]}});
         } else if (const auto* surface = json->find("surface")) {
             const auto* metadata = surface->find("_0");
             if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == "desktop") {
                 const bool firstSurface = !receivedSurface;
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
                 if (firstSurface) sessionCommand("requestKeyFrame");
-                SetWindowTextW(window, allowed ? L"DeskFuse · Mac 桌面 · Alt+Enter 全屏"
-                                               : L"DeskFuse · Mac 桌面（仅查看）· Alt+Enter 全屏");
+                if (const auto* id = metadata->find("displayID"); id && id->isInteger()) activeDisplay = id->asU32();
+                updateTitle();
             }
         } else if (const auto* failure = json->find("failure")) {
             const auto failed = parseUuid(field(*failure, "sessionID"));
@@ -517,7 +623,7 @@ struct RemoteViewWindow::Impl {
         }
         if (encodedBuffer.empty()) return;
         const auto nanos = static_cast<std::int64_t>(loadLE64(data + 30));
-        if (width != decoder.width || height != decoder.height) picturePan = 0;
+        if (width != decoder.width || height != decoder.height) panX = panY = 0;
         decoder.feed(encodedBuffer, width, height, key, std::max<std::int64_t>(nanos, 0) / 100);
         if (decoder.hasFrame) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
     }
@@ -525,18 +631,21 @@ struct RemoteViewWindow::Impl {
     RECT picture() const {
         RECT client{};
         GetClientRect(window, &client);
-        const auto rect = remotePictureRect(client.right, client.bottom, decoder.width, decoder.height, fullScreen, picturePan);
+        const auto rect = remotePictureRect(client.right, client.bottom, decoder.width, decoder.height, scale(), panX, panY);
         return {rect.left, rect.top, rect.right, rect.bottom};
     }
 
     void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
         if (!tracking || !decoder.hasFrame) return;
         // Panning is local and is also available in view-only sessions.
-        if (fullScreen && (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && GetKeyState(VK_MENU) < 0) {
+        if (scale() != RemoteViewScale::fit && (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && GetKeyState(VK_MENU) < 0) {
             RECT client{};
             GetClientRect(window, &client);
             const auto rect = picture();
-            const int overflow = std::max(rect.right - rect.left - client.right, rect.bottom - rect.top - client.bottom);
+            const int x = rect.right - rect.left - client.right, y = rect.bottom - rect.top - client.bottom;
+            const bool horizontal = x > 0 && (y <= 0 || message == WM_MOUSEHWHEEL || GetKeyState(VK_SHIFT) < 0);
+            const int overflow = horizontal ? x : y;
+            int& picturePan = horizontal ? panX : panY;
             if (overflow > 0) {
                 const int delta = GET_WHEEL_DELTA_WPARAM(wheel) * (message == WM_MOUSEHWHEEL ? -1 : 1);
                 picturePan = std::clamp(picturePan + delta, overflow / 2 - overflow, overflow / 2);
@@ -544,7 +653,7 @@ struct RemoteViewWindow::Impl {
                 return;
             }
         }
-        if (!allowed) return;
+        if (!canControl()) return;
         if (message == WM_MOUSEMOVE) {
             const auto now = GetTickCount64();
             if (now - lastMouseMoveSentMs < 8) return;
@@ -578,8 +687,16 @@ struct RemoteViewWindow::Impl {
 
     LRESULT dispatch(UINT message, WPARAM key, LPARAM param) {
         switch (message) {
+            case WM_SYSCOMMAND:
+                if ((key & 0xfff0) == menuCommand) { showMenu(); return 0; }
+                break;
+            case WM_ENTERMENULOOP:
+                if (tracking) sessionCommand("releaseInput");
+                button = -1;
+                return 0;
+            case WM_COMMAND: handleMenu(LOWORD(key)); return 0;
             case WM_ERASEBKGND: return 1;
-            case WM_SIZE: picturePan = 0; InvalidateRect(window, nullptr, FALSE); return 0;
+            case WM_SIZE: panX = panY = 0; InvalidateRect(window, nullptr, FALSE); return 0;
             case WM_DISPLAYCHANGE:
                 if (fullScreen && !coverMonitor()) toggleFullScreen();
                 break;
@@ -640,6 +757,10 @@ struct RemoteViewWindow::Impl {
             case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
             case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: mouse(message, param, key); return 0;
             case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+                if (key == 'M' && message == WM_SYSKEYDOWN && (param & (1 << 29))) {
+                    if (!(param & (1 << 30))) showMenu();
+                    return 0;
+                }
                 if (key == VK_RETURN) {
                     if (message == WM_SYSKEYDOWN && (param & (1 << 29)) && !(param & (1 << 30))) {
                         handlingFullScreenKey = true;
@@ -652,7 +773,7 @@ struct RemoteViewWindow::Impl {
                     }
                 }
                 if (key == VK_F4 && (param & (1 << 29))) break;
-                if (tracking && allowed && decoder.hasFrame) {
+                if (canControl() && decoder.hasFrame) {
                     if (const auto code = macKey(key, param)) {
                         const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
                         const bool modifier = key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU ||
@@ -702,6 +823,10 @@ void RemoteViewWindow::show() {
         if (!CreateWindowExW(0, className, L"DeskFuse · Mac 桌面", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                              CW_USEDEFAULT, 1024, 640, view.owner, nullptr, instance, &view)) {
             view.stopStream(); return;
+        }
+        if (auto menu = GetSystemMenu(view.window, FALSE)) {
+            InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, Impl::menuCommand, L"远控菜单\tAlt+M");
+            InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         }
     }
     ShowWindow(view.window, IsIconic(view.window) ? SW_RESTORE : SW_SHOW);
