@@ -469,7 +469,7 @@ struct SettingsPageView: View {
     }
 }
 
-private struct SettingsDisclosure<Content: View>: View {
+struct SettingsDisclosure<Content: View>: View {
     let title: String
     let summary: String?
     let content: Content
@@ -486,7 +486,10 @@ private struct SettingsDisclosure<Content: View>: View {
     var body: some View {
         VStack(spacing: 0) {
             DisclosureGroup(isExpanded: $expanded) {
-                content.padding(.bottom, DFSpace.s)
+                // DisclosureGroup clips its content to a rectangle. Keep the card's
+                // shadow inside that boundary so it can fade around all four corners.
+                VStack(alignment: .leading, spacing: DFSpace.l) { content }
+                    .padding(DFSpace.l)
             } label: {
                 HStack(spacing: DFSpace.s) {
                     Text(title).font(DFType.body)
