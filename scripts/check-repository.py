@@ -22,9 +22,13 @@ def main() -> int:
     errors = []
     forbidden = ("artifacts/", "target/", "dist/", ".agents/", ".codex/", "docs/archive/", "docs/history/", "design/iterations/", "design/current/archive/", ".antigravitycli/", "design/atelier/", "design/proposals/", "resources/generated/")
     allowed_symlinks = {"COpus/vendor"}
-    # Vendored SQLite amalgamation is a single generated C source required by
-    # the Windows core build; the generic 5 MiB limit is meant for our sources.
-    allowed_large_sources = {"native/windows/third_party/sqlite/sqlite3.c"}
+    # Vendored SQLite amalgamation and the website 60s launch film (capped at
+    # 25 MiB in scripts/film/build.sh) are fixed large assets; keep the 5 MiB
+    # limit for all other tracked files.
+    allowed_large_sources = {
+        "native/windows/third_party/sqlite/sqlite3.c",
+        "web/public/assets/deskfuse-intro-v3.mp4",
+    }
     secret_patterns = [r"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----", r"\bAKIA[0-9A-Z]{16}\b", r"\bgh[pousr]_[A-Za-z0-9]{30,}\b", r"\bgithub_pat_[A-Za-z0-9_]{40,}\b"]
     for name in sorted(files):
         path = ROOT / name
