@@ -752,36 +752,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private async void PromptRecentCleanup(int days)
     {
         if (_deleteDialogOpen || XamlRoot is null) return;
-        long cutoff = DateTimeOffset.Now.AddDays(-days).ToUnixTimeMilliseconds();
-        int candidates = _history.Items.Count(item =>
-            item.CreatedAtMs >= cutoff &&
-            !item.Favorite &&
-            string.IsNullOrEmpty(item.CustomTitle) &&
-            (item.ListIds is null || item.ListIds.Count == 0));
-        if (candidates == 0)
-        {
-            _shell.ShowToast($"最近 {days} 天没有可清理的记录");
-            return;
-        }
         _deleteDialogOpen = true;
         try
         {
-            var dialog = new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = $"清理最近 {days} 天内的记录？",
-                Content = $"将清理约 {candidates} 条记录。收藏、已命名、已加入列表、正在使用和同步保留的记录会保留，清理后无法恢复。",
-                PrimaryButtonText = "清理",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Close,
-                RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
-            };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            {
-                _shell.Engine.ClearHistoryRecent(days);
-                _shell.ShowToast($"已清理最近 {days} 天内的记录");
-                _shell.RefreshNow();
-            }
+            await _shell.ConfirmHistoryCleanupAsync(XamlRoot, days);
         }
         finally
         {

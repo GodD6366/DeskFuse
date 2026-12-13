@@ -1,14 +1,21 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <future>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
+
+#include <sqlite3.h>
 
 #include "app/bulk_rate.hpp"
 #include "app/clipboard_format.hpp"
@@ -490,23 +497,210 @@ static void testClipboardRecentCleanup() {
     const auto favorite = store.record({{"public.utf8-plain-text", toBytes("recent favorite")}}, "本机", false, 11000);
     const auto listed = store.record({{"public.utf8-plain-text", toBytes("recent listed")}}, "本机", false, 12000);
     const auto synced = store.record({{"public.utf8-plain-text", toBytes("recent synced")}}, "本机", false, 13000);
-    CHECK(old && plain && favorite && listed && synced);
+    const auto current = store.record({{"public.utf8-plain-text", toBytes("current clipboard")}}, "本机", false, 13500);
+    const auto named = store.record({{"public.utf8-plain-text", toBytes("recent named")}}, "本机", false, 13700);
+    CHECK(old && plain && favorite && listed && synced && current && named);
+    if (!old || !plain || !favorite || !listed || !synced || !current || !named) return;
     CHECK(store.toggleFavorite(*favorite, 11100));
     const auto listId = store.createList("保留", 12100);
     CHECK(!listId.empty());
     CHECK(store.toggleItemInList(*listed, listId, 12200));
     CHECK(store.toggleFavorite(*synced, 13100));
     CHECK(store.toggleFavorite(*synced, 13200));
+    const auto namedItem = std::find_if(store.items().begin(), store.items().end(),
+                                       [&](const ClipboardHistoryItem& item) { return item.id == *named; });
+    CHECK(namedItem != store.items().end());
+    if (namedItem == store.items().end()) return;
+    SyncedClipboardEntry remoteTitle;
+    remoteTitle.contentHash = namedItem->contentHashHex;
+    remoteTitle.title = "保留标题";
+    remoteTitle.titleUpdatedAtMs = 13800;
+    remoteTitle.titleUpdatedBy = std::string(64, 'b');
+    CHECK(store.mergeCollectionSync({}, {remoteTitle}, "peer", 13900).changed);
 
-    CHECK(store.clearRecent(9000, 14000) == 1);
+    CHECK(store.countRecent(9000, *current) == 1);
+    CHECK(store.countRecent(0, *current) == 2);
+    CHECK(!store.deleteItem(*current, 14000, *current));
+    CHECK(store.clearRecent(9000, 14000, *current) == 1);
     const auto remaining = store.items();
-    CHECK(remaining.size() == 4);
+    CHECK(remaining.size() == 6);
     const auto has = [&](const std::string& id) {
         return std::any_of(remaining.begin(), remaining.end(),
                            [&](const ClipboardHistoryItem& item) { return item.id == id; });
     };
-    CHECK(has(*old) && has(*favorite) && has(*listed) && has(*synced));
+    CHECK(has(*old) && has(*favorite) && has(*listed) && has(*synced) && has(*current) && has(*named));
     CHECK(!has(*plain));
+    CHECK(store.deleteItems({*named}, false, 14000) == 0);
+    CHECK(store.clearNonProtected(*current) == 1);
+    CHECK(store.loadText(*current) == "current clipboard");
+    CHECK(store.loadText(*synced) == "recent synced");
+}
+
+static void testClipboardHistorySaveFailure() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("dfw-history-rollback-" + uuidString(randomUuid()));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(dir, error);
+        }
+    } cleanup{dir};
+
+    ClipboardHistoryStore store(dir.string());
+    store.load();
+    const auto formats = [](std::string_view value) {
+        return std::map<std::string, Bytes>{{"public.utf8-plain-text", Bytes(value.begin(), value.end())}};
+    };
+    const auto item = store.record(formats("committed text"), "local", false, 1000);
+    CHECK(item);
+    if (!item) return;
+    CHECK(store.toggleFavorite(*item, 1500));
+    const auto revision = store.revision();
+    const auto collectionRevision = store.collectionRevision();
+    const auto digest = store.collectionSyncDigest();
+    const auto contentHash = store.items().front().contentHashHex;
+    const auto originalBlob = dir / "history" / "blobs" / store.items().front().textBlobFile;
+
+    sqlite3* database = nullptr;
+    const auto path = (dir / "history" / "history.sqlite").string();
+    const auto openResult = sqlite3_open_v2(path.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> handle(database, sqlite3_close);
+    CHECK(openResult == SQLITE_OK);
+    if (openResult != SQLITE_OK) return;
+    const auto exec = [&](const char* sql) { return sqlite3_exec(database, sql, nullptr, nullptr, nullptr); };
+    CHECK(exec("CREATE TRIGGER fail_history_delete BEFORE DELETE ON items "
+               "BEGIN SELECT RAISE(ABORT, 'injected history delete failure'); END;") == SQLITE_OK);
+    bool rejectedDelete = false;
+    try {
+        store.deleteItem(*item, 2000);
+    } catch (const std::runtime_error&) {
+        rejectedDelete = true;
+    }
+    CHECK(rejectedDelete);
+    CHECK(store.loadText(*item) == "committed text");
+    CHECK(store.revision() == revision && store.collectionRevision() == collectionRevision);
+    CHECK(store.collectionSyncDigest() == digest);
+    CHECK(fs::exists(originalBlob));
+
+    CHECK(exec("DROP TRIGGER fail_history_delete;"
+               "CREATE TRIGGER fail_history_insert BEFORE INSERT ON items "
+               "BEGIN SELECT RAISE(ABORT, 'injected history insert failure'); END;") == SQLITE_OK);
+    CHECK(!store.record(formats("uncommitted text"), "local", false, 3000));
+    const auto newFormats = formats("replacement text");
+    const auto& newBytes = newFormats.begin()->second;
+    auto newHash = hex(sha256(newBytes));
+    std::transform(newHash.begin(), newHash.end(), newHash.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    CHECK(!store.commitCollectionBlob(contentHash, "public.utf8-plain-text", newHash, newBytes));
+    CHECK(store.loadText(*item) == "committed text");
+    CHECK(store.items().size() == 1);
+    CHECK(std::distance(fs::directory_iterator(originalBlob.parent_path()), fs::directory_iterator()) == 1);
+    {
+        ClipboardHistoryStore reopened(dir.string());
+        reopened.load();
+        CHECK(reopened.loadText(*item) == "committed text");
+        CHECK(reopened.collectionSyncDigest() == digest);
+    }
+
+    CHECK(exec("DROP TRIGGER fail_history_insert;") == SQLITE_OK);
+    CHECK(store.deleteItem(*item, 4000));
+    CHECK(!fs::exists(originalBlob));
+    ClipboardHistoryStore reopened(dir.string());
+    reopened.load();
+    CHECK(reopened.items().empty());
+}
+
+static void testClipboardHistoryIncrementalWrite() {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("dfw-history-incremental-" + uuidString(randomUuid()));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code error;
+            fs::remove_all(dir, error);
+        }
+    } cleanup{dir};
+
+    ClipboardHistoryStore store(dir.string());
+    store.load();
+    const auto formats = [](std::string_view value) {
+        return std::map<std::string, Bytes>{{"public.utf8-plain-text", Bytes(value.begin(), value.end())}};
+    };
+    const auto target = store.record(formats("target"), "local", false, 1000);
+    const auto other = store.record(formats("other"), "local", false, 1100);
+    CHECK(target && other);
+    if (!target || !other) return;
+    const auto list = store.createListWithItem("测试列表", *target, 1200);
+    CHECK(!list.empty() && store.toggleItemInList(*other, list, 1250));
+    const auto unrelatedHash = store.items().front().contentHashHex;
+
+    sqlite3* database = nullptr;
+    const auto path = (dir / "history" / "history.sqlite").string();
+    const auto openResult = sqlite3_open_v2(path.c_str(), &database, SQLITE_OPEN_READWRITE, nullptr);
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> handle(database, sqlite3_close);
+    CHECK(openResult == SQLITE_OK);
+    if (openResult != SQLITE_OK) return;
+    const auto guards = "CREATE TRIGGER forbid_unrelated_item_delete BEFORE DELETE ON items "
+                        "WHEN old.id<>'" + *target + "' BEGIN SELECT RAISE(ABORT, 'unrelated history item'); END;"
+                        "CREATE TRIGGER forbid_unrelated_sync_delete BEFORE DELETE ON entry_syncs "
+                        "WHEN old.content_hash='" + unrelatedHash + "' BEGIN SELECT RAISE(ABORT, 'unrelated sync entry'); END;"
+                        "CREATE TRIGGER forbid_list_delete BEFORE DELETE ON lists "
+                        "BEGIN SELECT RAISE(ABORT, 'unrelated list'); END;";
+    CHECK(sqlite3_exec(database, guards.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+
+    CHECK(store.toggleFavorite(*target, 1300));
+    {
+        ClipboardHistoryStore reopened(dir.string());
+        reopened.load();
+        const auto& items = reopened.items();
+        CHECK(items.size() == 2);
+        if (items.size() != 2) return;
+        CHECK(items[0].id == *other && !items[0].favorite);
+        CHECK(items[1].id == *target && items[1].favorite);
+    }
+
+    CHECK(store.record(formats("target"), "local", false, 1400) == target);
+    const auto newItem = store.record(formats("new capture"), "local", false, 1500);
+    CHECK(newItem);
+    if (!newItem) return;
+    ClipboardHistoryStore reopened(dir.string());
+    reopened.load();
+    const auto& items = reopened.items();
+    CHECK(items.size() == 3);
+    if (items.size() != 3) return;
+    CHECK(items[0].id == *newItem && reopened.loadText(*newItem) == "new capture");
+    CHECK(items[1].id == *target && items[1].favorite && items[1].createdAtMs == 1400);
+    CHECK(items[2].id == *other && items[2].createdAtMs == 1100);
+    CHECK(items[1].listIds == std::vector<std::string>{list});
+    CHECK(items[2].listIds == std::vector<std::string>{list});
+    CHECK(reopened.lists().size() == 1 && reopened.lists().front().name == "测试列表");
+    CHECK(reopened.collectionSyncDigest() == store.collectionSyncDigest());
+
+    // At capacity the next capture must evict just the oldest ordinary item.
+    // Seed rows in one transaction so this test doesn't require 500 disk flushes.
+    CHECK(sqlite3_exec(database, R"sql(
+        DROP TRIGGER forbid_unrelated_item_delete;
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<499)
+        INSERT INTO items
+        SELECT 'old-'||n,'text','old','','','text','local',0,0,1000-n,0,
+               printf('%064x',n),'','','','',0,0,100+n FROM seq;
+        CREATE TRIGGER protect_unrelated BEFORE DELETE ON items WHEN old.id <> 'old-499'
+        BEGIN SELECT RAISE(ABORT,'unexpected eviction'); END;
+    )sql", nullptr, nullptr, nullptr) == SQLITE_OK);
+    ClipboardHistoryStore full(dir.string());
+    full.load();
+    CHECK(full.items().size() == 502);
+    const auto newest = full.record(formats("at capacity"), "local", false, 1600);
+    CHECK(newest);
+    ClipboardHistoryStore restored(dir.string());
+    restored.load();
+    CHECK(restored.items().size() == 502);
+    if (newest && restored.items().size() == 502) {
+        CHECK(restored.items().front().id == *newest);
+        CHECK(restored.items().back().id == "old-498");
+        CHECK(restored.loadText(*target) == "target");
+    }
 }
 
 static void testInputEnvironmentLeaseWire() {
@@ -3255,6 +3449,127 @@ static void testTransferBatchDownloads() {
     CHECK(read(dir / "b" / "file") == "second" && std::filesystem::is_empty(dir / "b" / "empty"));
 }
 
+static void testEngineHistoryCleanupPreviewAndResult() {
+    using namespace std::chrono_literals;
+    const auto base = std::filesystem::temp_directory_path() /
+        ("dfw-history-cleanup-" + uuidString(randomUuid()));
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } cleanup{base};
+
+    const auto text = [](std::string_view value) {
+        return std::map<std::string, Bytes>{{"public.utf8-plain-text", Bytes(value.begin(), value.end())}};
+    };
+    std::optional<std::string> ordinaryId;
+    std::optional<std::string> favoriteId;
+    {
+        ClipboardHistoryStore store(base.string());
+        store.load();
+        ordinaryId = store.record(text("old ordinary"), "local", false, 1000);
+        favoriteId = store.record(text("will be favorited"), "local", false, 2000);
+    }
+    CHECK(ordinaryId && favoriteId);
+    if (!ordinaryId || !favoriteId) return;
+
+    MockClipboardPlatform platform(base.string());
+    platform.onRead = [&] {
+        if (platform.serial.load() != 1) return ClipboardReadResult{};
+        return ClipboardReadResult{
+            .status = ClipboardReadStatus::ok,
+            .snapshot = {.serial = 1, .formats = text("current clipboard")},
+        };
+    };
+    Engine engine(platform, base.string());
+    engine.start();
+    for (int attempt = 0; attempt < 300 && engine.snapshot().localFingerprint.empty(); ++attempt) {
+        std::this_thread::sleep_for(10ms);
+    }
+    CHECK(!engine.snapshot().localFingerprint.empty());
+
+    using Result = std::tuple<int, std::uint64_t, std::uint64_t>;
+    const auto queueRequest = [&](std::uint64_t cutoff, bool execute, Result preview) {
+        auto result = std::make_shared<std::promise<Result>>();
+        auto ready = result->get_future();
+        engine.post(EngineCommand{
+            .kind = EngineCommand::Kind::cleanupHistory,
+            .enabled = execute,
+            .historyCutoffMs = cutoff,
+            .historyRevision = std::get<1>(preview),
+            .clipboardSerial = std::get<2>(preview),
+            .historyCleanupResult = [result](int count, std::uint64_t revision, std::uint64_t serial) {
+                result->set_value({count, revision, serial});
+            },
+        });
+        return ready;
+    };
+    const auto awaitResult = [](std::future<Result> ready) {
+        if (ready.wait_for(3s) != std::future_status::ready) {
+            CHECK(false && "cleanup command has not completed");
+            return Result{-99, 0, 0};
+        }
+        return ready.get();
+    };
+    const auto request = [&](std::uint64_t cutoff, bool execute = false, Result preview = {}) {
+        return awaitResult(queueRequest(cutoff, execute, preview));
+    };
+
+    const auto preview = request(1);
+    CHECK(std::get<0>(preview) == 2);
+    engine.post(EngineCommand{.kind = EngineCommand::Kind::toggleFavorite, .itemId = *favoriteId});
+    CHECK(std::get<0>(request(1, true, preview)) == -2);
+    CHECK(engine.historyItemText(*ordinaryId) == "old ordinary");
+
+    const auto fresh = request(0);
+    CHECK(std::get<0>(fresh) == 1);
+    sqlite3* connection = nullptr;
+    const auto dbPath = (base / "history" / "history.sqlite").string();
+    const int openResult = sqlite3_open_v2(dbPath.c_str(), &connection, SQLITE_OPEN_READWRITE, nullptr);
+    CHECK(openResult == SQLITE_OK);
+    if (openResult == SQLITE_OK) {
+        const int triggerResult = sqlite3_exec(connection,
+            "CREATE TRIGGER fail_cleanup BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT,'test'); END",
+            nullptr, nullptr, nullptr);
+        CHECK(triggerResult == SQLITE_OK);
+        if (triggerResult == SQLITE_OK) {
+            CHECK(std::get<0>(request(0, true, fresh)) == -1);
+            CHECK(engine.historyItemText(*ordinaryId) == "old ordinary");
+            CHECK(sqlite3_exec(connection, "DROP TRIGGER fail_cleanup", nullptr, nullptr, nullptr) == SQLITE_OK);
+        }
+    }
+    sqlite3_close(connection);
+
+    CHECK(std::get<0>(request(0, true, fresh)) == 1);
+    CHECK(engine.historyItemText(*ordinaryId).empty());
+    CHECK(engine.historyItemText(*favoriteId) == "will be favorited");
+    CHECK(engine.historyJson().find("current clipboard") != std::string::npos);
+    const auto empty = request(1);
+    CHECK(std::get<0>(empty) == 0);
+    CHECK(std::get<0>(request(1, true, empty)) == 0);
+
+    platform.serial.store(2);
+    CHECK(std::get<0>(request(1, true, empty)) == -2);
+
+    std::promise<void> started;
+    auto startSignal = started.get_future();
+    std::promise<void> release;
+    auto releaseSignal = release.get_future();
+    engine.post(EngineCommand{
+        .kind = EngineCommand::Kind::cleanupHistory,
+        .historyCleanupResult = [&](int, std::uint64_t, std::uint64_t) {
+            started.set_value();
+            releaseSignal.wait();
+        },
+    });
+    CHECK(startSignal.wait_for(3s) == std::future_status::ready);
+    engine.post(EngineCommand{.kind = EngineCommand::Kind::quit});
+    auto abandoned = queueRequest(1, false, {});
+    release.set_value();
+    CHECK(std::get<0>(awaitResult(std::move(abandoned))) == -1);
+    engine.stop();
+    CHECK(std::get<0>(request(1)) == -1);
+}
+
 static void testEngineFileShelfSetting() {
     const auto directory = std::filesystem::temp_directory_path() / ("dfw-shelf-setting-" + uuidString(randomUuid()));
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code error; std::filesystem::remove_all(path, error); } } cleanup{directory};
@@ -3705,6 +4020,9 @@ int main(int argc, char** argv) {
     testMeshInputElection();
     testRemoteApplyGuard();
     testClipboardRecentCleanup();
+    testEngineHistoryCleanupPreviewAndResult();
+    testClipboardHistorySaveFailure();
+    testClipboardHistoryIncrementalWrite();
     testInputRoleMachineSceneProximityAndSsid();
     testLanDiscoveryWire();
     testServerMuxRoundTrip();

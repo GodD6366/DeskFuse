@@ -168,16 +168,15 @@ public actor HistorySession {
     public func addListMember(_ historyID: UUID, to listID: String) async throws { try requireOpen(); try await store.addListMember(historyID, to: listID) }
     /// User-initiated cleanup for a recent window. Favorites, custom titles,
     /// list members, protected entries and collection-sync tombstones remain.
-    public func countRecentHistory(recentDays: UInt32) async throws -> Int {
-        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - Int64(recentDays) * 86_400_000
-        return try await store.countRecentHistory(since: cutoff)
+    public func previewRecentHistory(days: UInt32) async throws -> ClipboardHistoryStore.RecentCleanupPreview {
+        try requireOpen()
+        return try await store.previewRecentHistory(days: days)
     }
 
     @discardableResult
-    public func clearRecentHistory(recentDays: UInt32) async throws -> Int {
+    public func clearRecentHistory(_ preview: ClipboardHistoryStore.RecentCleanupPreview) async throws -> Int? {
         try requireOpen()
-        let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - Int64(recentDays) * 86_400_000
-        return try await store.clearRecentHistory(since: cutoff)
+        return try await store.clearRecentHistory(preview)
     }
 
     public func removeListMember(_ historyID: UUID, from listID: String) async throws { try requireOpen(); try await store.removeListMember(historyID, from: listID) }

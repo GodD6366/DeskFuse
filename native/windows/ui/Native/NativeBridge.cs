@@ -20,10 +20,14 @@ public sealed class NativeBridge : IDisposable
     private bool _disposed;
     private readonly ClipboardCopyResult _clipboardCopyCallback;
     private TaskCompletionSource<uint>? _clipboardCopy;
+    private readonly HistoryCleanupResult _historyCleanupCallback;
+    private TaskCompletionSource<(int Count, ulong Revision, ulong ClipboardSerial)>? _historyCleanup;
 
     public NativeBridge(string? dataDir = null)
     {
         _clipboardCopyCallback = serial => Interlocked.Exchange(ref _clipboardCopy, null)?.TrySetResult(serial);
+        _historyCleanupCallback = (count, revision, serial) =>
+            Interlocked.Exchange(ref _historyCleanup, null)?.TrySetResult((count, revision, serial));
         _handle = InvokeWithUtf8(dataDir, ptr => dfw_create(ptr));
         if (_handle == IntPtr.Zero)
         {
@@ -336,14 +340,24 @@ public sealed class NativeBridge : IDisposable
         InvokeWithUtf8(json, ptr => { dfw_delete_history_items(_handle, ptr, includeProtected ? 1 : 0); return 0; });
     }
 
-    public void ClearHistory()
+    public Task<(int Count, ulong Revision, ulong ClipboardSerial)> RequestHistoryCleanupAsync(
+        ulong cutoffMs, bool execute = false, ulong revision = 0, ulong clipboardSerial = 0)
     {
-        if (_handle != IntPtr.Zero) dfw_clear_history(_handle);
-    }
-
-    public void ClearHistoryRecent(int days)
-    {
-        if (_handle != IntPtr.Zero && days > 0) dfw_clear_history_recent(_handle, days);
+        if (_handle == IntPtr.Zero) return Task.FromResult((-1, 0UL, 0UL));
+        var completion = new TaskCompletionSource<(int, ulong, ulong)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _historyCleanup, completion, null) is not null)
+            return Task.FromResult((-1, 0UL, 0UL));
+        try
+        {
+            dfw_request_history_cleanup(
+                _handle, cutoffMs, execute ? 1 : 0, revision, clipboardSerial, _historyCleanupCallback);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _historyCleanupCallback(-1, 0, 0);
+        }
+        return completion.Task;
     }
 
     public void CreateList(string name)
@@ -388,6 +402,7 @@ public sealed class NativeBridge : IDisposable
             dfw_destroy(_handle);
             _handle = IntPtr.Zero;
             Interlocked.Exchange(ref _clipboardCopy, null)?.TrySetResult(0);
+            Interlocked.Exchange(ref _historyCleanup, null)?.TrySetResult((-1, 0, 0));
         }
     }
 
@@ -568,10 +583,13 @@ public sealed class NativeBridge : IDisposable
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_delete_history_items(IntPtr handle, IntPtr itemIdsJsonUtf8, int includeProtected);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void HistoryCleanupResult(int count, ulong revision, ulong clipboardSerial);
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_clear_history(IntPtr handle);
-    [DllImport("dfw_native.dll", CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_clear_history_recent(IntPtr handle, int days);
+    private static extern void dfw_request_history_cleanup(
+        IntPtr handle, ulong cutoffMs, int execute, ulong revision, ulong clipboardSerial,
+        HistoryCleanupResult completion);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_create_list(IntPtr handle, IntPtr nameUtf8);

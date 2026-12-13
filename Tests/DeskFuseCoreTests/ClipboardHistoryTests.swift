@@ -59,10 +59,11 @@ struct ClipboardHistoryTests {
         try await store.close()
     }
 
-    @Test func recentCleanupKeepsFavoritesTitlesListsAndSyncTombstones() async throws {
+    @Test func recentCleanupCountsAndRemovesOnlyUnprotectedEntries() async throws {
         let fixture = HistoryFixture(); defer { fixture.remove() }
         let store = try fixture.store()
         let plain = try await store.store(prepared(snapshot("plain cleanup", retention: 1)))
+        let plainAgain = try await store.store(prepared(snapshot("another plain cleanup", retention: 1)))
         let favorite = try await store.store(prepared(snapshot("favorite cleanup", retention: 1)))
         try await store.favorite(favorite, mode: .offline)
         let titled = try await store.store(prepared(snapshot("titled cleanup", retention: 1)))
@@ -73,14 +74,73 @@ struct ClipboardHistoryTests {
         let tombstoned = try await store.store(prepared(snapshot("tombstone cleanup", retention: 1)))
         try await store.favorite(tombstoned, mode: .offline)
         try await store.favorite(tombstoned, mode: .none)
+        let live = try await store.store(prepared(snapshot("active offer cleanup", retention: 20)))
+        let pinned = try await store.store(prepared(snapshot("pinned cleanup", retention: 1)))
+        let pin = try await store.protectCurrent(pinned)
+        let readable = try snapshot("active reader cleanup", retention: 1)
+        let readerEntry = try await store.store(prepared(readable))
+        let read = try await store.beginOfferRead(readable.offer.entryID)
+        let writable = try snapshot("active writer cleanup", retention: 1)
+        let writerEntry = try await store.store(PreparedClipboard(offer: writable.offer))
+        let write = try await store.beginBlobWrite(offerID: writable.offer.entryID, type: "public.utf8-plain-text")
 
         let cutoff = fixture.clock.now().wallMilliseconds
         fixture.clock.advance(2)
-        #expect(try await store.countRecentHistory(since: cutoff) == 1)
-        #expect(try await store.clearRecentHistory(since: cutoff) == 1)
+        #expect(try await store.countRecentHistory(since: cutoff) == 2)
+        #expect(try await store.clearRecentHistory(since: cutoff, batchSize: 1) == 2)
         let remaining = Set(try await store.search().map(\.id))
-        #expect(remaining == Set([favorite, titled, listed, tombstoned]))
+        #expect(remaining == Set([favorite, titled, listed, tombstoned, live, pinned, readerEntry, writerEntry]))
         #expect(!remaining.contains(plain))
+        #expect(!remaining.contains(plainAgain))
+        #expect(try await store.read(read, type: "public.utf8-plain-text") == readable.bytes["public.utf8-plain-text"])
+        try await store.endRead(read)
+        try await store.cancelBlobWrite(write)
+        try await store.releaseProtection(pin)
+        try await store.close()
+    }
+
+    @Test func recentCleanupPreviewUsesOneWindowAndRechecksProtectionsAtDeletion() async throws {
+        let fixture = HistoryFixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let older = try await store.store(prepared(snapshot("outside cleanup", retention: 1)))
+        fixture.clock.advance(1)
+        let cutoff = try await store.store(prepared(snapshot("cutoff cleanup", retention: 1)))
+        fixture.clock.advance(1)
+        let soonPinned = try await store.store(prepared(snapshot("will be pinned", retention: 1)))
+        fixture.clock.advance(86_400_000 - 6)
+        let activeAtPreview = try await store.store(prepared(snapshot("offer expires after preview", retention: 6)))
+        fixture.clock.advance(5)
+
+        let preview = try await store.previewRecentHistory(days: 1)
+        #expect(preview.count == 2)
+        let sameInstant = try await store.store(prepared(snapshot("copied while opening confirmation", retention: 1)))
+        fixture.clock.advance(2)
+        let later = try await store.store(prepared(snapshot("copied before confirmation", retention: 1)))
+        _ = try await store.protectCurrent(soonPinned)
+        #expect(try await store.clearRecentHistory(preview) == 1)
+        #expect(Set(try await store.search().map(\.id)) == Set([older, soonPinned, activeAtPreview, sameInstant, later]))
+        #expect(try await store.search().contains(where: { $0.id == cutoff }) == false)
+        fixture.clock.wallBackwards()
+        #expect(try await store.clearRecentHistory(preview) == nil)
+        try await store.close()
+    }
+
+    @Test func recentCleanupRetainsExpiredOffersUntilTheNextPreview() async throws {
+        let fixture = HistoryFixture(); defer { fixture.remove() }
+        let store = try fixture.store()
+        let eligible = try await store.store(prepared(snapshot("already eligible", retention: 1)))
+        let active = try await store.store(prepared(snapshot("expires during confirmation", retention: 5)))
+        fixture.clock.advance(2)
+
+        let preview = try await store.previewRecentHistory(days: 1)
+        #expect(preview.count == 1)
+        fixture.clock.advance(3)
+        #expect(try await store.clearRecentHistory(preview) == 1)
+        #expect(try await store.search().map(\.id) == [active])
+        #expect(try await store.search().contains(where: { $0.id == eligible }) == false)
+        let refreshed = try await store.previewRecentHistory(days: 1)
+        #expect(refreshed.count == 1)
+        #expect(try await store.clearRecentHistory(refreshed) == 1)
         try await store.close()
     }
 

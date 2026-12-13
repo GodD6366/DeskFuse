@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -161,8 +162,7 @@ struct EngineCommand {
         toggleFavorite,
         deleteHistoryItem,
         deleteHistoryItems,
-        clearHistory,
-        clearHistoryRecent,
+        cleanupHistory,
         createList,
         renameList,
         deleteList,
@@ -209,6 +209,10 @@ struct EngineCommand {
     std::vector<std::string> itemIds;
     std::string auxText;
     std::function<void(std::uint32_t)> clipboardCopyResult;
+    std::uint64_t historyCutoffMs = 0;
+    std::uint64_t historyRevision = 0;
+    std::uint64_t clipboardSerial = 0;
+    std::function<void(int, std::uint64_t, std::uint64_t)> historyCleanupResult;
 };
 
 struct StoredConfig {
@@ -449,9 +453,11 @@ class Engine {
     void sendControllerEnter();
     void clipboardTick(std::uint64_t now);
     void resetClipboardRetry();
+    std::string_view currentHistoryItemId(std::uint64_t serial) const;
     std::optional<std::string> recordLocalHistoryWithDiagnostics(
         const std::map<std::string, Bytes>& formats,
-        const std::string& imageSemanticKey = {});
+        const std::string& imageSemanticKey,
+        std::uint64_t clipboardSerial);
     ClipboardFingerprint fingerprintClipboard(const std::map<std::string, Bytes>& formats);
     bool anyClipboardPeerReady() const;
     void sendLocalClipboard(const std::map<std::string, Bytes>& formats,
@@ -540,6 +546,7 @@ class Engine {
     bool snapshotDirty_ = true;
     std::string snapshotMeshController_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> historyReady_{false};
     std::size_t pendingRemoteBytes_ = 0;
     std::size_t pendingRemoteHostVideos_ = 0;
     std::mutex remoteMutex_;
@@ -639,6 +646,8 @@ class Engine {
     // Clipboard
     std::uint64_t clipboardSerialSeen_ = 0;
     std::uint64_t clipboardAppliedSerial_ = 0;
+    std::uint64_t currentHistorySerial_ = 0;
+    std::string currentHistoryId_;
     std::uint64_t clipboardSuppressedUntil_ = 0;
     std::optional<std::uint64_t> clipboardRetrySerial_;
     std::uint32_t clipboardRetryAttempts_ = 0;

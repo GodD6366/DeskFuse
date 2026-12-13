@@ -1332,57 +1332,107 @@ public actor ClipboardHistoryStore {
         return removed
     }
 
-    /// Counts entries inside a recent window that a user-initiated cleanup may
-    /// remove. Favorites, custom titles, list members, protected entries and
-    /// content with collection-sync metadata (tombstones) are always excluded.
+    public struct RecentCleanupPreview: Sendable {
+        public let count: Int
+        fileprivate let store: ClipboardHistoryStore
+        fileprivate let window: ClosedRange<Int64>
+        fileprivate let protectedHistoryIDs: SQLiteValue
+    }
+
+    /// Freeze the period shown in the confirmation dialog. The current
+    /// millisecond stays outside the window so a copy at that instant is safe.
+    public func previewRecentHistory(days: UInt32) throws -> RecentCleanupPreview {
+        guard days > 0 else { throw HistoryError.invalidData }
+        let now = try instant()
+        let window = (now.wallMilliseconds - Int64(days) * 86_400_000)...(now.wallMilliseconds - 1)
+        let bindings = try recentCleanupBindings(in: window, offerTime: now.uptimeMilliseconds)
+        let count = try countRecentHistory(bindings + [.text("[]")])
+        // Keep temporary protections from the preview for this confirmation
+        // even if the Offer alias is retired or a read or pin ends before it.
+        let protected = try db.rows("""
+            SELECT h.id FROM history h WHERE h.last_used BETWEEN ? AND ?
+              AND (\(Self.recentCleanupActiveProtection))
+            """, bindings).compactMap { $0["id"]?.text }
+        return RecentCleanupPreview(count: count, store: self, window: window, protectedHistoryIDs: try Self.jsonText(protected))
+    }
+
+    /// Recheck current protections as well as honoring the ones from preview.
+    @discardableResult
+    public func clearRecentHistory(_ preview: RecentCleanupPreview) throws -> Int? {
+        guard preview.store === self else { return nil }
+        let now = try instant()
+        guard now.wallMilliseconds > preview.window.upperBound else { return nil }
+        let bindings = try recentCleanupBindings(in: preview.window, offerTime: now.uptimeMilliseconds) + [preview.protectedHistoryIDs]
+        guard try countRecentHistory(bindings) <= preview.count else { return nil }
+        return try clearRecentHistory(bindings, batchSize: 500)
+    }
+
+    private static let recentCleanupActiveProtection = """
+        EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
+        OR EXISTS (SELECT 1 FROM offers o WHERE o.history_id=h.id AND o.withdrawn=0
+                   AND upper(o.id) NOT IN (SELECT value FROM json_each(?)))
+        """
+
+    /// Favorites, custom titles, list members, protected entries and content
+    /// with collection-sync metadata (including tombstones) are excluded.
+    private static let recentCleanupCandidates = """
+        FROM history h WHERE h.last_used BETWEEN ? AND ?
+          AND h.favorite=0 AND h.offline_favorite=0 AND h.title=''
+          AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
+          AND NOT EXISTS (SELECT 1 FROM history_entry_sync s WHERE s.content_hash=h.content_hash)
+          AND NOT (\(recentCleanupActiveProtection))
+          AND h.id NOT IN (SELECT value FROM json_each(?))
+        """
+
+    private func recentCleanupBindings(in window: ClosedRange<Int64>, offerTime: UInt64) throws -> [SQLiteValue] {
+        // Deadlines are monotonic and in memory. Pass only known expired IDs,
+        // leaving any unresolved deadline protected. A single JSON parameter
+        // keeps the SQL statement stable for any number of expired aliases.
+        let expiredOffers = deadlines.compactMap { id, deadline in deadline <= offerTime ? id.uuidString : nil }
+        return [.integer(window.lowerBound), .integer(window.upperBound), try Self.jsonText(expiredOffers)]
+    }
+
+    private static func jsonText(_ values: [String]) throws -> SQLiteValue {
+        .text(String(decoding: try JSONEncoder().encode(values), as: UTF8.self))
+    }
+
+    private func countRecentHistory(_ bindings: [SQLiteValue]) throws -> Int {
+        Int(try db.scalar("SELECT COUNT(*) \(Self.recentCleanupCandidates)", bindings))
+    }
+
     public func countRecentHistory(since cutoffMilliseconds: Int64) throws -> Int {
-        try db.rows(
-            """
-            SELECT h.id FROM history h
-            WHERE h.last_used>=?
-              AND h.favorite=0 AND h.offline_favorite=0 AND h.title=''
-              AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
-              AND NOT EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
-              AND NOT EXISTS (SELECT 1 FROM history_entry_sync s WHERE s.content_hash=h.content_hash)
-            ORDER BY h.last_used DESC,h.id
-            """,
-            [.integer(cutoffMilliseconds)]
-        ).count
+        let bindings = try recentCleanupBindings(in: cutoffMilliseconds...Int64.max, offerTime: instant().uptimeMilliseconds)
+        return try countRecentHistory(bindings + [.text("[]")])
     }
 
     /// Deletes unprotected entries from a recent window in bounded transactions.
     /// Collection-sync tombstones are never removed here.
     @discardableResult
     public func clearRecentHistory(since cutoffMilliseconds: Int64, batchSize: Int = 500) throws -> Int {
+        let bindings = try recentCleanupBindings(in: cutoffMilliseconds...Int64.max, offerTime: instant().uptimeMilliseconds)
+        return try clearRecentHistory(bindings + [.text("[]")], batchSize: batchSize)
+    }
+
+    private func clearRecentHistory(_ bindings: [SQLiteValue], batchSize: Int) throws -> Int {
         guard batchSize > 0 else { throw HistoryError.invalidData }
-        let ids = try db.rows(
-            """
-            SELECT h.id FROM history h
-            WHERE h.last_used>=?
-              AND h.favorite=0 AND h.offline_favorite=0 AND h.title=''
-              AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
-              AND NOT EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
-              AND NOT EXISTS (SELECT 1 FROM history_entry_sync s WHERE s.content_hash=h.content_hash)
-            ORDER BY h.last_used DESC,h.id
-            """,
-            [.integer(cutoffMilliseconds)]
-        ).compactMap { $0["id"]?.text }
-        guard !ids.isEmpty else { return 0 }
+        let parameters = bindings + [.integer(Int64(batchSize))]
         var removed = 0
-        for start in stride(from: 0, to: ids.count, by: batchSize) {
-            let chunk = ids[start..<min(start + batchSize, ids.count)]
-            let now = try instant()
-            var batchRemoved = 0
-            try db.transaction {
-                for id in chunk {
-                    if try isProtected(id, now: now.uptimeMilliseconds) { continue }
-                    try recordSyncEntryDeletion(historyID: id, now: now.wallMilliseconds)
+        while true {
+            let batchRemoved = try db.transaction {
+                let rows = try db.rows(
+                    "SELECT h.id \(Self.recentCleanupCandidates) ORDER BY h.last_used DESC,h.id LIMIT ?", parameters
+                )
+                // The filter excludes every entry with collection-sync state.
+                // Select and delete in the same transaction so it stays true.
+                for row in rows {
+                    guard let id = row["id"]?.text else { throw HistoryError.invalidData }
                     try delete(id)
-                    batchRemoved += 1
                 }
-                if batchRemoved > 0 { try dropOrphanBlobs() }
+                if !rows.isEmpty { try dropOrphanBlobs() }
+                return rows.count
             }
             removed += batchRemoved
+            if batchRemoved < batchSize { break }
         }
         guard removed > 0 else { return 0 }
         try sweepFiles()
