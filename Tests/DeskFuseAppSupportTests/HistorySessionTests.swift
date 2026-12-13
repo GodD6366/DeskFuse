@@ -64,17 +64,20 @@ struct HistorySessionTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let session = try await HistorySession.open(directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable)
-        let board = NSPasteboard(name: .init("DeskFuse-text-echo-(UUID())"))
+        let board = NSPasteboard(name: .init("DeskFuse-text-echo-\(UUID())"))
         defer { board.releaseGlobally() }
         let source = try DeskFuseCore.DeviceID(spkiSHA256: Array(repeating: 7, count: 32))
         let snapshot = try LocalClipboardSnapshot(source: source,
-                                                  bytes: ["public.utf8-plain-text": Data("remote text".utf8)])
+                                                  bytes: ["public.utf8-plain-text": Data("remote text".utf8),
+                                                          "public.html": Data("<b>remote text</b>".utf8)])
         await session.noteRemoteApply(try MaterializedClipboard(offer: snapshot.offer, bytes: snapshot.bytes))
         board.clearContents()
         board.setString("remote text", forType: .string)
         await #expect(throws: ClipboardCaptureError.ownPublication) {
             try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)
         }
+        let copied = try await session.capture(pasteboardName: board.name.rawValue)
+        #expect(try await session.rows(query: "remote text", favorites: false).map(\.id) == [copied])
         board.clearContents()
         board.setString("local text", forType: .string)
         _ = try await session.capture(pasteboardName: board.name.rawValue, automaticSync: true)

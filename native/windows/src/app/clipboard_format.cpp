@@ -353,10 +353,10 @@ void RemoteApplyGuard::note(const ClipboardFingerprint& fingerprint, std::uint64
     // Receivers must never publish remote content again. Keep the identity for
     // the session (bounded) instead of trusting a short window: OS re-encodes
     // and DIB/PNG conversions can arrive late.
-    std::erase_if(entries_, [&fingerprint](const Entry& entry) {
-        return sameClipboardContent(entry.fingerprint, fingerprint);
+    std::erase_if(entries_, [&fingerprint](const ClipboardFingerprint& entry) {
+        return sameClipboardContent(entry, fingerprint);
     });
-    entries_.push_back({fingerprint, nowMs});
+    entries_.push_back(fingerprint);
     if (entries_.size() > 32) {
         entries_.erase(entries_.begin(), entries_.begin() + (entries_.size() - 32));
     }
@@ -369,9 +369,8 @@ bool RemoteApplyGuard::shouldSuppress(const ClipboardFingerprint& fingerprint, s
         return true;
     }
     for (auto& entry : entries_) {
-        if (sameClipboardContent(entry.fingerprint, fingerprint)) {
-            entry.fingerprint = fingerprint;
-            entry.seenMs = nowMs;
+        if (sameClipboardContent(entry, fingerprint)) {
+            entry = fingerprint;
             return true;
         }
     }

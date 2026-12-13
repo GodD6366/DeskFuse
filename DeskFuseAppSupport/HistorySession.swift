@@ -53,8 +53,9 @@ private struct ClipboardEchoSignature {
 
     init?(_ snapshot: MaterializedClipboard) {
         guard !snapshot.bytes.isEmpty else { return nil }
-        formats = snapshot.bytes.mapValues { SHA256.hash(data: $0) }
-        text = snapshot.bytes["public.utf8-plain-text"].map { SHA256.hash(data: $0) }
+        let formats = snapshot.bytes.mapValues { SHA256.hash(data: $0) }
+        self.formats = formats
+        text = formats["public.utf8-plain-text"]
         image = ClipboardImageSignature(snapshot)
     }
 
@@ -93,11 +94,7 @@ public actor HistorySession {
     /// background OCR, slow provider captures, or cancelled preview scrolls can
     /// never block an explicit clipboard copy/paste (`publication`).
     private var captureGate = CancellableGate()
-    private struct RemoteApply {
-        var signature: ClipboardEchoSignature
-        var seen: ContinuousClock.Instant
-    }
-    private var recentRemoteApplies: [RemoteApply] = []
+    private var recentRemoteApplies: [ClipboardEchoSignature] = []
     private var remoteImageQuietUntil: ContinuousClock.Instant?
     private var remoteImageQuietStarted: ContinuousClock.Instant?
     private var detailGate = CancellableGate()
@@ -266,8 +263,12 @@ public actor HistorySession {
         // A receiver must never publish remote content again. Keep the identity
         // for the lifetime of the session (bounded) instead of trusting a short
         // time window: OS re-encodes and DIB/PNG conversions can arrive late.
-        recentRemoteApplies.removeAll { $0.signature.matches(signature) }
-        recentRemoteApplies.append(RemoteApply(signature: signature, seen: now))
+        recentRemoteApplies.removeAll { $0.matches(signature) }
+        appendRemoteApply(signature)
+    }
+
+    private func appendRemoteApply(_ signature: ClipboardEchoSignature) {
+        recentRemoteApplies.append(signature)
         if recentRemoteApplies.count > 32 {
             recentRemoteApplies.removeFirst(recentRemoteApplies.count - 32)
         }
@@ -281,25 +282,17 @@ public actor HistorySession {
             remoteImageQuietUntil = Swift.max(until,
                 Swift.min(now.advanced(by: .seconds(2)), started.advanced(by: .seconds(8))))
             // Track each re-encode so late echoes still match after the window.
-            if let index = recentRemoteApplies.firstIndex(where: { $0.signature.matches(signature) }) {
-                recentRemoteApplies[index].signature = signature
-                recentRemoteApplies[index].seen = now
+            if let index = recentRemoteApplies.firstIndex(where: { $0.matches(signature) }) {
+                recentRemoteApplies[index] = signature
             } else {
-                recentRemoteApplies.append(RemoteApply(signature: signature, seen: now))
-                if recentRemoteApplies.count > 32 {
-                    recentRemoteApplies.removeFirst(recentRemoteApplies.count - 32)
-                }
+                appendRemoteApply(signature)
             }
             return true
         }
-        for index in recentRemoteApplies.indices where
-            recentRemoteApplies[index].signature.matches(signature) {
-            recentRemoteApplies[index].signature = signature
-            recentRemoteApplies[index].seen = now
-            DFLog.info("clipboard", "已抑制远端剪贴板回写，不再入库或广播")
-            return true
-        }
-        return false
+        guard let index = recentRemoteApplies.firstIndex(where: { $0.matches(signature) }) else { return false }
+        recentRemoteApplies[index] = signature
+        DFLog.info("clipboard", "已抑制远端剪贴板回写，不再入库或广播")
+        return true
     }
     public func insertFixture(text: String, sourceAppID: String? = nil) async throws -> UUID {
         let snapshot = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])

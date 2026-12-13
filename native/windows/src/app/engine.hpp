@@ -455,8 +455,8 @@ class Engine {
         const std::string& imageSemanticKey = {});
     ClipboardFingerprint fingerprintClipboard(const std::map<std::string, Bytes>& formats);
     bool anyClipboardPeerReady() const;
-    void sendLocalClipboard(bool force = false);
-    void sendLocalClipboard(const std::map<std::string, Bytes>& formats, bool force = false);
+    void sendLocalClipboard(const std::map<std::string, Bytes>& formats,
+                            const ClipboardFingerprint& fingerprint, bool force);
     void receiveClipboard(const ClipboardMessage& message);
     void startClipboardDownload(IncomingClip& job);
     void applyIncomingClipboard(IncomingClip& job);
@@ -643,7 +643,6 @@ class Engine {
     std::optional<std::uint64_t> clipboardRetrySerial_;
     std::uint32_t clipboardRetryAttempts_ = 0;
     Bytes lastOfferedHash_;
-    Bytes lastAppliedHash_;
     ClipboardEchoGuard echoGuard_;
     RemoteApplyGuard remoteApplyGuard_;
     std::optional<OutgoingClip> outgoingClip_;
