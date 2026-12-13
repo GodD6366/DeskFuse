@@ -26,9 +26,14 @@ final class RemoteDesktopWindowModel: ObservableObject {
     @Published var isStreaming = false
     @Published var isConnecting = true
     @Published var failureMessage: String?
-    @Published var inputPermitted = true
+    @Published var inputPermitted = true {
+        didSet {
+            if oldValue != inputPermitted { onControlEnabledChanged?(canControl) }
+        }
+    }
+    var canControl: Bool { inputPermitted && controlEnabled }
     @Published var controlEnabled = true {
-        didSet { onControlEnabledChanged?(controlEnabled) }
+        didSet { onControlEnabledChanged?(canControl) }
     }
     @Published private var windowedScale: RemoteScaleMode = .fit
     @Published private var fullScreenScale: RemoteScaleMode = .fill
@@ -79,10 +84,7 @@ final class RemoteDesktopWindowModel: ObservableObject {
     private static let fixedResolutionDefaultsKey = "df.native.remoteDesktop.fixedResolution"
     private static let resolutionHiDPIDefaultsKey = "df.native.remoteDesktop.resolutionHiDPI"
 
-    var resolutionLabel: String {
-        if dynamicResolutionEnabled { return "自动" }
-        return fixedResolution?.title ?? "原始"
-    }
+    var menuOpen = false
 
     init(
         peerName: String,
@@ -390,7 +392,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
             if !model.toolbarExpanded {
                 model.toolbarExpanded = true
             }
-        } else if !model.toolbarPinned && !model.toolbarHovered && !model.showStatsPopover && model.isStreaming && model.toolbarExpanded {
+        } else if !model.toolbarPinned && !model.toolbarHovered && !model.showStatsPopover && !model.menuOpen && model.isStreaming && model.toolbarExpanded {
             scheduleToolbarCollapse(delayMilliseconds: 650)
         }
     }
@@ -399,7 +401,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         autoCollapseTask?.cancel()
         autoCollapseTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return }
-            guard let self, !self.model.toolbarPinned, !self.model.toolbarHovered, !self.model.showStatsPopover, self.model.isStreaming else { return }
+            guard let self, !self.model.toolbarPinned, !self.model.toolbarHovered, !self.model.showStatsPopover, !self.model.menuOpen, self.model.isStreaming else { return }
             self.model.toolbarExpanded = false
         }
     }
@@ -454,7 +456,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 self.canvasView.enqueue(frame)
             },
             onCursor: { [weak self] cursor in
-                guard let self, self.model.controlEnabled else { return }
+                guard let self, self.model.canControl else { return }
                 self.canvasView.updateRemoteCursor(cursor)
             },
             onCrossAppActivated: { _ in },
@@ -680,7 +682,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
 
 // MARK: - UU Remote / CrossDesk Style Floating Top Bar Overlay
 
-private struct RemoteDesktopOverlayView: View {
+struct RemoteDesktopOverlayView: View {
     @ObservedObject var model: RemoteDesktopWindowModel
     let canvas: RemoteVideoCanvasView
     let onSwitchDisplay: (UInt32) -> Void
@@ -834,122 +836,24 @@ private struct RemoteDesktopOverlayView: View {
 
             toolbarDivider
 
-            // Display selector
-            Menu {
-                ForEach(model.availableDisplays) { display in
-                    Button {
-                        onSwitchDisplay(display.displayID)
-                    } label: {
-                        let tag = display.isVirtual ? "虚拟屏 · " : (display.isMain ? "主屏 · " : "")
-                        let suffix = "（\(tag)\(display.width)×\(display.height)）"
-                        if display.displayID == model.activeDisplayID {
-                            Label(display.name + suffix, systemImage: "checkmark")
-                        } else {
-                            Text(display.name + suffix)
-                        }
-                    }
-                }
-            } label: {
-                toolbarChipLabel(icon: "display", text: model.displayName)
+            Button(action: showControlMenu) {
+                toolbarChipLabel(icon: "line.3.horizontal", text: "菜单")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-
-            Menu {
-                ForEach(RemoteScaleMode.allCases) { mode in
-                    resolutionItem(mode.title, selected: model.scaleMode == mode) {
-                        model.scaleMode = mode
-                    }
-                }
-            } label: {
-                switch model.scaleMode {
-                case .fit: toolbarChipLabel(icon: "arrow.up.left.and.arrow.down.right", text: "适应")
-                case .fill: toolbarChipLabel(icon: "arrow.left.and.right", text: "长边铺满")
-                case .actualSize: toolbarChipLabel(icon: "1.square", text: "1:1")
-                }
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("缩放：\(model.scaleMode.title)")
-
-            if !model.isWindowsHost {
-                Menu {
-                    resolutionItem("自动（跟随窗口）", selected: model.dynamicResolutionEnabled) {
-                        onSelectResolution(nil, true)
-                    }
-                    if !model.isVirtualDisplay {
-                        resolutionItem("原始分辨率", selected: !model.dynamicResolutionEnabled && model.fixedResolution == nil) {
-                            onSelectResolution(nil, false)
-                        }
-                    }
-                    Divider()
-                    ForEach(RemoteResolutionPreset.allCases) { preset in
-                        resolutionItem(preset.title, selected: !model.dynamicResolutionEnabled && model.fixedResolution == preset) {
-                            onSelectResolution(preset, false)
-                        }
-                    }
-                    Divider()
-                    resolutionItem("高清（HiDPI）", selected: model.resolutionHiDPI) {
-                        onToggleHiDPI(!model.resolutionHiDPI)
-                    }
-                } label: {
-                    toolbarChipLabel(icon: "rectangle.and.arrow.up.right.and.arrow.down.left", text: model.resolutionLabel)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("分辨率：\(model.resolutionLabel)")
-            }
-
-            // Quality & codec menu
-            Menu {
-                ForEach(RemoteQualityPreset.allCases) { preset in
-                    Button {
-                        onSelectQuality(preset)
-                    } label: {
-                        if preset == model.quality {
-                            Label("\(preset.title) · \(preset.detail)", systemImage: "checkmark")
-                        } else {
-                            Text("\(preset.title) · \(preset.detail)")
-                        }
-                    }
-                }
-                Divider()
-                Button("刷新画面（同步关键帧）", action: onRefreshKeyFrame)
-            } label: {
-                toolbarChipLabel(icon: "sparkles.tv", text: model.quality.title)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-
-            // Send system shortcut menu (CrossDesk style)
-            Menu {
-                ForEach(RemoteSystemShortcut.allCases) { shortcut in
-                    Button(shortcutTitle(for: shortcut)) {
-                        onSendShortcut(shortcut)
-                    }
-                }
-            } label: {
-                toolbarChipLabel(icon: "command", text: "快捷键")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .accessibilityLabel("远控菜单")
 
             // Control vs View-Only toggle
             Button {
                 model.controlEnabled.toggle()
             } label: {
                 toolbarChipLabel(
-                    icon: model.controlEnabled ? "cursorarrow.click" : "eye",
-                    text: model.controlEnabled ? "控制中" : "仅观看",
-                    highlighted: !model.controlEnabled
+                    icon: model.canControl ? "cursorarrow.click" : "eye",
+                    text: model.canControl ? "控制中" : "仅查看",
+                    highlighted: !model.canControl
                 )
             }
             .buttonStyle(.plain)
+            .disabled(!model.inputPermitted)
 
             toolbarDivider
 
@@ -989,7 +893,7 @@ private struct RemoteDesktopOverlayView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("断开远程桌面")
+            .accessibilityLabel("退出远控")
         }
         .padding(.horizontal, DFSpace.s)
         .padding(.vertical, DFSpace.xs + 1)
@@ -1024,9 +928,9 @@ private struct RemoteDesktopOverlayView: View {
             if !model.isWindowsHost {
                 statRow("动态分辨率", model.dynamicResolutionEnabled ? "已开启（随窗口/屏幕匹配）" : "已关闭")
             }
-            statRow("链路往返延迟", model.rttMilliseconds.map { "\($0) ms" } ?? "—")
+            statRow("网络延迟", model.rttMilliseconds.map { "\($0) ms" } ?? "—")
             Divider()
-            Text("快捷键：⌃⌥⌘F 切换全屏 · ⌃⌥Esc 释放焦点 · 1:1 模式下 ⌥+滚轮平移")
+            Text("快捷键：⌃⌥⌘F 切换全屏 · ⌃⌥Esc 释放焦点 · ⌥+滚轮移动超出窗口的画面")
                 .font(DFType.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1065,18 +969,108 @@ private struct RemoteDesktopOverlayView: View {
             .frame(width: 1, height: 14)
     }
 
-    @ViewBuilder
-    private func resolutionItem(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
+    private func showControlMenu() {
+        guard !model.menuOpen, let window = canvas.window else { return }
+        model.menuOpen = true
+        defer {
+            model.menuOpen = false
+            model.onToolbarHoverChanged?(model.toolbarHovered)
         }
+        // Keep the toolbar visible for the whole native menu tracking loop.
+        let pointer = canvas.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let x = canvas.bounds.contains(pointer) ? pointer.x : canvas.bounds.midX
+        makeControlMenu().popUp(positioning: nil, at: NSPoint(x: x, y: canvas.bounds.maxY - 48), in: canvas)
+    }
+
+    func makeControlMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let displays = model.availableDisplays
+        let active = displays.firstIndex { $0.displayID == model.activeDisplayID }
+        let name = active.map { "显示器 \($0 + 1)（\(displays[$0].name)）" } ?? model.displayName
+        let screens = menu.desktopSubmenu(name, icon: "display")
+        for (index, display) in displays.enumerated() {
+            screens.desktopAction("显示器 \(index + 1)（\(display.name)）", checked: index == active) {
+                if display.displayID != model.activeDisplayID { onSwitchDisplay(display.displayID) }
+            }
+        }
+        menu.desktopAction("切换下一个屏幕", icon: "rectangle.on.rectangle", enabled: displays.count > 1) {
+            guard displays.count > 1 else { return }
+            onSwitchDisplay(displays[((active ?? -1) + 1) % displays.count].displayID)
+        }
+        menu.addItem(.separator())
+        let quality = menu.desktopSubmenu("画质", icon: "photo")
+        for preset in RemoteQualityPreset.allCases {
+            let label = switch preset {
+            case .ultra: "超清"
+            case .balanced: "高清"
+            case .smooth: "流畅"
+            }
+            quality.desktopAction("\(label)  \(preset.targetFPS) 帧", checked: model.quality == preset) {
+                onSelectQuality(preset)
+            }
+        }
+        if !model.isWindowsHost {
+            quality.addItem(.separator())
+            let resolution = quality.desktopSubmenu("分辨率", icon: "display")
+            resolution.desktopAction("跟随窗口", checked: model.dynamicResolutionEnabled) {
+                onSelectResolution(nil, true)
+            }
+            if !model.isVirtualDisplay {
+                resolution.desktopAction("原始分辨率", checked: !model.dynamicResolutionEnabled && model.fixedResolution == nil) {
+                    onSelectResolution(nil, false)
+                }
+            }
+            resolution.addItem(.separator())
+            for preset in RemoteResolutionPreset.allCases {
+                resolution.desktopAction(preset.title, checked: !model.dynamicResolutionEnabled && model.fixedResolution == preset) {
+                    onSelectResolution(preset, false)
+                }
+            }
+            resolution.addItem(.separator())
+            resolution.desktopAction("高清显示（HiDPI）", checked: model.resolutionHiDPI) {
+                onToggleHiDPI(!model.resolutionHiDPI)
+            }
+        }
+        let window = menu.desktopSubmenu("窗口", icon: "macwindow")
+        for mode in [RemoteScaleMode.fill, .actualSize, .fit] {
+            window.desktopAction(mode.title, checked: model.scaleMode == mode) { model.scaleMode = mode }
+        }
+        window.addItem(.separator())
+        window.desktopAction("固定控制栏", checked: model.toolbarPinned) { model.toolbarPinned.toggle() }
+
+        let security = menu.desktopSubmenu("安全", icon: "shield")
+        security.desktopAction("仅查看", checked: !model.canControl, enabled: model.inputPermitted) {
+            if model.inputPermitted { model.controlEnabled.toggle() }
+        }
+        security.desktopAction("锁定远端屏幕", icon: "lock", enabled: model.canControl) {
+            if model.canControl { onSendShortcut(.lockScreen) }
+        }
+        let tools = menu.desktopSubmenu("工具", icon: "wrench.and.screwdriver")
+        let shortcuts = tools.desktopSubmenu("发送快捷键", icon: "command")
+        for shortcut in RemoteSystemShortcut.allCases where shortcut != .lockScreen {
+            shortcuts.desktopAction(shortcutTitle(for: shortcut), enabled: model.canControl) {
+                if model.canControl { onSendShortcut(shortcut) }
+            }
+        }
+        tools.desktopAction("刷新画面", icon: "arrow.clockwise", action: onRefreshKeyFrame)
+        tools.desktopAction("连接信息", icon: "info.circle") { model.showStatsPopover = true }
+        menu.addItem(.separator())
+        let fullScreen = menu.desktopAction(model.isFullScreen ? "退出全屏" : "进入全屏",
+                                            icon: model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                                            action: onToggleFullScreen)
+        fullScreen.keyEquivalent = "f"
+        fullScreen.keyEquivalentModifierMask = [.control, .option, .command]
+        menu.addItem(.separator())
+        let exit = menu.desktopAction("退出远控", icon: "rectangle.portrait.and.arrow.right", action: onDisconnect)
+        exit.attributedTitle = NSAttributedString(string: exit.title, attributes: [.foregroundColor: NSColor(DFPalette.danger)])
+        return menu
     }
 
     private func toolbarChipLabel(
         icon: String,
         text: String,
-        highlighted: Bool = false,
-        accentHighlighted: Bool = false
+        highlighted: Bool = false
     ) -> some View {
         HStack(spacing: DFSpace.xs) {
             Image(systemName: icon)
@@ -1089,12 +1083,42 @@ private struct RemoteDesktopOverlayView: View {
         .padding(.horizontal, DFSpace.s)
         .frame(height: 28)
         .background(
-            accentHighlighted
-                ? DFPalette.systemAccent.opacity(0.42)
-                : (highlighted ? DFPalette.warning.opacity(0.36) : Color.white.opacity(0.08)),
+            highlighted ? DFPalette.warning.opacity(0.36) : Color.white.opacity(0.08),
             in: Capsule()
         )
         .contentShape(Capsule())
+    }
+}
+
+@MainActor
+private final class DesktopMenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func invoke(_ sender: NSMenuItem) { run() }
+}
+
+@MainActor
+private extension NSMenu {
+    @discardableResult
+    func desktopAction(_ title: String, icon: String? = nil, checked: Bool = false, enabled: Bool = true,
+                       action: @escaping () -> Void) -> NSMenuItem {
+        let handler = DesktopMenuAction(action)
+        let item = addItem(withTitle: title, action: #selector(DesktopMenuAction.invoke(_:)), keyEquivalent: "")
+        item.target = handler
+        item.representedObject = handler
+        item.state = checked ? .on : .off
+        item.isEnabled = enabled
+        if let icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
+        return item
+    }
+
+    func desktopSubmenu(_ title: String, icon: String) -> NSMenu {
+        let child = NSMenu(title: title)
+        child.autoenablesItems = false
+        let item = addItem(withTitle: title, action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+        item.submenu = child
+        return child
     }
 }
 

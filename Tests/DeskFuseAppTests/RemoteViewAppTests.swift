@@ -9,6 +9,56 @@ import Testing
 
 @MainActor
 struct RemoteViewAppTests {
+    @Test func desktopMenuGroupsRealActionsAndRespectsViewOnly() throws {
+        let displays = [1, 2].map { id in
+            RemoteDisplayInfo(displayID: UInt32(id), name: "Screen \(id)", width: 1920, height: 1080,
+                              pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1, refreshHz: 60,
+                              isMain: id == 1, isVirtual: false, originX: 0, originY: 0)
+        }
+        let model = RemoteDesktopWindowModel(peerName: "Peer", display: displays[0], allDisplays: displays)
+        model.isFullScreen = true
+        var switched: UInt32?
+        var shortcuts: [RemoteSystemShortcut] = []
+        var quality: RemoteQualityPreset?
+        var closed = false
+        let view = RemoteDesktopOverlayView(
+            model: model, canvas: RemoteVideoCanvasView(mode: .desktop),
+            onSwitchDisplay: { switched = $0 }, onSelectQuality: { quality = $0 },
+            onSelectResolution: { _, _ in }, onToggleHiDPI: { _ in }, onRefreshKeyFrame: {},
+            onSendShortcut: { shortcuts.append($0) }, onToggleFullScreen: {}, onReconnect: {},
+            onDisconnect: { closed = true })
+        let menu = view.makeControlMenu()
+        func choose(_ menu: NSMenu, _ title: String) throws {
+            let item = try #require(menu.item(withTitle: title))
+            menu.performActionForItem(at: menu.index(of: item))
+        }
+        let window = try #require(menu.item(withTitle: "窗口")?.submenu)
+        #expect(window.items.prefix(3).map(\.title) == ["自适应", "实际大小 1:1", "显示完整桌面"])
+        #expect(window.items[0].state == .on)
+        try choose(window, "实际大小 1:1")
+        #expect(model.scaleMode == .actualSize)
+        #expect(view.makeControlMenu().item(withTitle: "窗口")?.submenu?.items[1].state == .on)
+        try choose(menu, "切换下一个屏幕")
+        #expect(switched == 2)
+        let picture = try #require(menu.item(withTitle: "画质")?.submenu)
+        #expect(picture.item(withTitle: "分辨率")?.submenu != nil)
+        try choose(picture, "流畅  30 帧")
+        #expect(quality == .smooth)
+        let security = try #require(menu.item(withTitle: "安全")?.submenu)
+        try choose(security, "仅查看")
+        #expect(!model.canControl)
+        try choose(security, "锁定远端屏幕")
+        #expect(shortcuts.isEmpty)
+        model.inputPermitted = false
+        model.controlEnabled = true
+        #expect(!model.canControl)
+        let restricted = try #require(view.makeControlMenu().item(withTitle: "安全")?.submenu)
+        #expect(restricted.items.allSatisfy { !$0.isEnabled })
+        #expect(menu.item(withTitle: "退出全屏") != nil)
+        try choose(menu, "退出远控")
+        #expect(closed)
+    }
+
     @Test func desktopFullScreenFillsByDefaultAndRestoresWindowScale() throws {
         let display = RemoteDisplayInfo(displayID: 1, name: "Desktop", width: 1920, height: 1080,
                                         pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1, refreshHz: 60,
