@@ -15,6 +15,8 @@ import tempfile
 import time
 import uuid
 
+import build_metadata
+
 ROOT = Path(__file__).resolve().parent.parent
 CACHE_ROOT = Path(os.environ.get("DESKFUSE_BUILD_CACHE_ROOT", str(ROOT / ".build/native-dev-app"))).resolve()
 BUNDLE_ID = "cc.godd.deskfuse.v2.development"
@@ -75,119 +77,33 @@ HELPER_PRODUCTS: dict[str, tuple[str, ...]] = {
 INSTALLED_APP_BUNDLE = Path("/Applications/DeskFuse.app")
 
 
-def resolve_source_commit(repo_root: Path | None = None) -> str | None:
-    """Return `<sha>` (or `<sha>-dirty` if uncommitted changes exist), or None if unavailable."""
-    root = ROOT if repo_root is None else repo_root
-    try:
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=root,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stderr=subprocess.DEVNULL,
-        ).strip().lower()
-    except Exception:
-        return None
-    if not sha:
-        return None
-    try:
-        status = subprocess.check_output(
-            ["git", "status", "--porcelain"],
-            cwd=root,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        return sha
-    return f"{sha}-dirty" if status.strip() else sha
-
-
-def with_source_commit(descriptor: dict[str, object], repo_root: Path | None = None) -> dict[str, object]:
-    result = dict(descriptor)
-    commit = resolve_source_commit(repo_root)
-    if commit:
-        result["commit"] = commit
-    return result
-
-
 def ledger_root() -> Path:
     return Path.home() / "Library/Application Support/DeskFuse-release"
 
 
 def installed_build_number(app_bundle: Path | None = None) -> int:
     bundle = INSTALLED_APP_BUNDLE if app_bundle is None else app_bundle
-    release_json = bundle / "Contents/Resources/release.json"
-    if not release_json.is_file():
-        return 0
-    try:
-        payload = json.loads(release_json.read_text(encoding="utf-8-sig"))
-        if not isinstance(payload, dict):
-            return 0
-        raw_build = payload.get("build_number", 0)
-        if isinstance(raw_build, bool):
-            return 0
-        build_number = int(raw_build)
-        return build_number if build_number > 0 else 0
-    except Exception:
-        return 0
-
-
-def _read_workspace_release_base() -> dict[str, object]:
-    release_json = ROOT / "release.json"
-    if release_json.is_file():
-        try:
-            payload = json.loads(release_json.read_text(encoding="utf-8"))
-            version = str(payload.get("version", "")).strip()
-            build_number = int(payload.get("build_number", 0))
-            release_id = str(payload.get("release_id", "")).strip().lower()
-            if version and build_number > 0 and release_id:
-                return {
-                    "version": version,
-                    "build_number": build_number,
-                    "release_id": release_id,
-                }
-        except Exception:
-            pass
-    return {
-        "version": NATIVE_VERSION or "0.0.0",
-        "build_number": 1,
-        "release_id": str(uuid.uuid4()),
-    }
+    return build_metadata.read_installed_build_number(bundle / "Contents/Resources/release.json")
 
 
 def workspace_release_descriptor() -> dict[str, object]:
-    return with_source_commit(_read_workspace_release_base())
+    return build_metadata.with_source_commit(build_metadata.read_workspace_release_base(ROOT, NATIVE_VERSION), ROOT)
 
 
-def resolve_dev_bundle_versions(
-    version_override: str | None = None,
-    build_number_override: str | None = None,
-) -> tuple[str, str]:
-    """Align non-production dev builds with workspace VERSION and release.json build_number."""
+def development_bundle_metadata(
+    version_override: str | None, build_number_override: str | None
+) -> tuple[str, str, dict[str, object]]:
     descriptor = workspace_release_descriptor()
     short_version = version_override or NATIVE_VERSION
     bundle_version = build_number_override or str(descriptor["build_number"])
-    return short_version, bundle_version
-
-
-def write_release_metadata(
-    resources_dir: Path,
-    release_descriptor: dict[str, object],
-    channel: str,
-    repo_root: Path | None = None,
-) -> dict[str, object]:
-    descriptor = dict(release_descriptor)
-    if not descriptor.get("commit"):
-        descriptor = with_source_commit(descriptor, repo_root=repo_root)
-    (resources_dir / "release.json").write_text(
-        json.dumps(descriptor, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    (resources_dir / "update-channel").write_text(f"{channel}\n", encoding="utf-8")
-    return descriptor
+    descriptor["version"] = short_version
+    if build_number_override:
+        try:
+            descriptor["build_number"] = int(bundle_version)
+        except ValueError:
+            pass
+        descriptor["release_id"] = str(uuid.uuid4())
+    return short_version, bundle_version, descriptor
 
 
 def prepare_lan_release_descriptor(
@@ -215,11 +131,11 @@ def prepare_lan_release_descriptor(
             except Exception:
                 script_build = 0
             if script_build > installed_floor:
-                return with_source_commit(payload)
-    # Fallback when prepare-release.sh / Cargo.toml is unavailable (or below the installed app's
+                return build_metadata.with_source_commit(payload, ROOT)
+    # Fallback when prepare-release.sh is unavailable (or below the installed app's
     # build_number): bump a local LAN ledger strictly above release.json, build-ledger,
     # native-lan-build-number, existing dist/ builds, and the installed DeskFuse.app.
-    base = _read_workspace_release_base()
+    base = build_metadata.read_workspace_release_base(ROOT, NATIVE_VERSION)
     ledger_dir = ledger_root()
     ledger_dir.mkdir(parents=True, exist_ok=True)
     counter_path = ledger_dir / "native-lan-build-number"
@@ -248,11 +164,11 @@ def prepare_lan_release_descriptor(
     counter_path.write_text(f"{next_build}\n", encoding="utf-8")
     with ledger_path.open("a", encoding="utf-8") as handle:
         handle.write(f"{next_build}\n")
-    return with_source_commit({
+    return build_metadata.with_source_commit({
         "version": NATIVE_VERSION or str(base["version"]),
         "build_number": next_build,
         "release_id": str(uuid.uuid4()),
-    })
+    }, ROOT)
 
 
 def default_zip_name(short_version: str, bundle_version: str, arch_label: str) -> str:
@@ -1003,7 +919,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="deskfuse-release-meta-") as meta_tmp:
         if is_production:
             if args.release_descriptor is not None:
-                release_descriptor = with_source_commit(json.loads(args.release_descriptor.read_text(encoding="utf-8")))
+                release_descriptor = build_metadata.with_source_commit(
+                    json.loads(args.release_descriptor.read_text(encoding="utf-8")), ROOT
+                )
             elif is_lan and args.build_number is None and args.version is None:
                 release_descriptor = prepare_lan_release_descriptor(Path(meta_tmp))
                 release_descriptor["version"] = NATIVE_VERSION
@@ -1020,15 +938,7 @@ def main() -> None:
             app_name = "DeskFuse"
             executable_name = "deskfuse-app"
         else:
-            short_version, bundle_version = resolve_dev_bundle_versions(args.version, args.build_number)
-            release_descriptor = workspace_release_descriptor()
-            release_descriptor["version"] = short_version
-            if args.build_number:
-                try:
-                    release_descriptor["build_number"] = int(bundle_version)
-                except ValueError:
-                    pass
-                release_descriptor["release_id"] = str(uuid.uuid4())
+            short_version, bundle_version, release_descriptor = development_bundle_metadata(args.version, args.build_number)
             app_name = "DeskFuse Native Dev"
             executable_name = "DeskFuseNativeApp"
 
@@ -1143,7 +1053,7 @@ def main() -> None:
         if prev_install.is_file():
             shutil.copy2(prev_install, contents / "Resources/previous-installation.json")
         if release_descriptor is not None:
-            release_descriptor = write_release_metadata(contents / "Resources", release_descriptor, channel)
+            release_descriptor = build_metadata.write_release_metadata(contents / "Resources", release_descriptor, channel, repo_root=ROOT)
         plist = {
             "CFBundleIdentifier": bundle_id, "CFBundleExecutable": executable_name,
             "CFBundleName": app_name, "CFBundleDisplayName": app_name,

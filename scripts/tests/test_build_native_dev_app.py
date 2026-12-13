@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -17,7 +18,8 @@ def load_module():
     spec = importlib.util.spec_from_file_location("build_native_dev_app", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with mock.patch.object(sys, "path", [str(SCRIPT_PATH.parent), *sys.path]):
+        spec.loader.exec_module(module)
     return module
 
 
@@ -118,11 +120,28 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
         sleep_mock.assert_not_called()
         self.assertIn("-10810", str(ctx.exception))
 
-    def test_dev_bundle_versions_align_with_workspace_version_and_release_descriptor(self):
+    def test_dev_bundle_metadata_uses_one_workspace_snapshot(self):
         with mock.patch.object(self.mod, "NATIVE_VERSION", "0.9.2"), \
-             mock.patch.object(self.mod, "workspace_release_descriptor", return_value={"version": "0.9.2", "build_number": 484, "release_id": "id"}):
-            self.assertEqual(self.mod.resolve_dev_bundle_versions(), ("0.9.2", "484"))
-            self.assertEqual(self.mod.resolve_dev_bundle_versions("1.2.3", "999"), ("1.2.3", "999"))
+             mock.patch.object(self.mod, "workspace_release_descriptor") as read_descriptor:
+            for version, build, expected in (
+                (None, None, ("0.9.2", "484")),
+                ("1.2.3", "999", ("1.2.3", "999")),
+            ):
+                with self.subTest(version=version, build=build):
+                    read_descriptor.reset_mock()
+                    read_descriptor.return_value = {
+                        "version": "0.9.1", "build_number": 484, "release_id": "id", "commit": "a" * 40,
+                    }
+                    short_version, bundle_version, descriptor = self.mod.development_bundle_metadata(version, build)
+                    read_descriptor.assert_called_once_with()
+                    self.assertEqual((short_version, bundle_version), expected)
+                    self.assertEqual(descriptor["version"], short_version)
+                    self.assertEqual(descriptor["build_number"], int(bundle_version))
+                    self.assertEqual(descriptor["commit"], "a" * 40)
+                    if build is None:
+                        self.assertEqual(descriptor["release_id"], "id")
+                    else:
+                        self.assertIsInstance(uuid.UUID(descriptor["release_id"]), uuid.UUID)
 
     def test_default_zip_name_and_path_include_build_number(self):
         self.assertEqual(
@@ -224,7 +243,7 @@ class BuildNativeDevAppReleaseMetadataTests(unittest.TestCase):
             with mock.patch.object(self.mod, "ROOT", fake_root), \
                  mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
                  mock.patch.object(self.mod, "ledger_root", return_value=ledger_dir), \
-                 mock.patch.object(self.mod, "resolve_source_commit", return_value="c" * 40):
+                 mock.patch.object(self.mod.build_metadata, "resolve_source_commit", return_value="c" * 40):
                 first = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
                 second = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
 
@@ -269,7 +288,7 @@ class BuildNativeDevAppReleaseMetadataTests(unittest.TestCase):
             with mock.patch.object(self.mod, "ROOT", fake_root), \
                  mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
                  mock.patch.object(self.mod, "ledger_root", return_value=ledger_dir), \
-                 mock.patch.object(self.mod, "resolve_source_commit", return_value="d" * 40):
+                 mock.patch.object(self.mod.build_metadata, "resolve_source_commit", return_value="d" * 40):
                 # Script lags behind installed 569 -> bumped to 570
                 with mock.patch.object(subprocess, "run", side_effect=write_script_descriptor(560)):
                     bumped = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
@@ -322,11 +341,11 @@ class BuildNativeDevAppReleaseMetadataTests(unittest.TestCase):
             with mock.patch.object(self.mod, "ROOT", repo), \
                  mock.patch.object(self.mod, "NATIVE_VERSION", "0.11.0"), \
                  mock.patch.object(self.mod, "ledger_root", return_value=ledger_dir):
-                self.assertEqual(self.mod.resolve_source_commit(repo), sha)
+                self.assertEqual(self.mod.build_metadata.resolve_source_commit(repo), sha)
                 lan_desc = self.mod.prepare_lan_release_descriptor(meta_tmp, installed_app=installed_app)
                 self.assertEqual(lan_desc["commit"], sha)
 
-                self.mod.write_release_metadata(clean_res, lan_desc, "lan")
+                self.mod.build_metadata.write_release_metadata(clean_res, lan_desc, "lan", repo_root=repo)
                 written_clean = json.loads((clean_res / "release.json").read_text(encoding="utf-8"))
                 self.assertEqual(written_clean["commit"], sha)
                 self.assertEqual(written_clean["build_number"], 557)
@@ -334,13 +353,13 @@ class BuildNativeDevAppReleaseMetadataTests(unittest.TestCase):
 
                 # Dirty worktree appends -dirty
                 (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
-                self.assertEqual(self.mod.resolve_source_commit(repo), f"{sha}-dirty")
+                self.assertEqual(self.mod.build_metadata.resolve_source_commit(repo), f"{sha}-dirty")
                 dev_desc = self.mod.workspace_release_descriptor()
                 self.assertEqual(dev_desc["commit"], f"{sha}-dirty")
 
                 # Bare descriptor (e.g. --release-descriptor) also receives commit when written
                 bare = {"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}
-                self.mod.write_release_metadata(dirty_res, bare, "development")
+                self.mod.build_metadata.write_release_metadata(dirty_res, bare, "development", repo_root=repo)
                 written_dirty = json.loads((dirty_res / "release.json").read_text(encoding="utf-8"))
                 self.assertEqual(written_dirty["commit"], f"{sha}-dirty")
                 self.assertEqual((dirty_res / "update-channel").read_text(encoding="utf-8"), "development\n")
@@ -353,16 +372,16 @@ class BuildNativeDevAppReleaseMetadataTests(unittest.TestCase):
             res_dir.mkdir()
 
             with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve())}, clear=False):
-                self.assertIsNone(self.mod.resolve_source_commit(non_git))
+                self.assertIsNone(self.mod.build_metadata.resolve_source_commit(non_git))
                 bare = {"version": "0.11.0", "build_number": 556, "release_id": str(uuid.uuid4())}
-                written = self.mod.write_release_metadata(res_dir, bare, "development", repo_root=non_git)
+                written = self.mod.build_metadata.write_release_metadata(res_dir, bare, "development", repo_root=non_git)
 
             self.assertNotIn("commit", written)
             payload = json.loads((res_dir / "release.json").read_text(encoding="utf-8"))
             self.assertEqual(set(payload.keys()), {"version", "build_number", "release_id"})
 
             with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError("git missing")):
-                self.assertIsNone(self.mod.resolve_source_commit(non_git))
+                self.assertIsNone(self.mod.build_metadata.resolve_source_commit(non_git))
 
     def test_verify_dmg_allows_optional_commit_field_in_bundled_release_json(self):
         verify_script = (ROOT / "scripts/verify-dmg.sh").read_text(encoding="utf-8")

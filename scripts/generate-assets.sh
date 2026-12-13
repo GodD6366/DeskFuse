@@ -22,7 +22,6 @@ for relative in (
     "resources/DeskFuse-icon-light.svg",
     "resources/deskfuse-status-icon.svg",
     "resources/dmg-background.svg",
-    "scripts/export-center-icon.py",
     "scripts/pack-icon.py",
     "scripts/generate-assets.sh",
 ):
@@ -38,8 +37,7 @@ if [[ "${DESKFUSE_FORCE_ASSETS:-0}" != 1 \
   && -s "$GENERATED_DIR/DeskFuse-icon-1024.png" \
   && -s "$GENERATED_DIR/DeskFuse-icon-light-1024.png" \
   && -s "$GENERATED_DIR/deskfuse-status-icon.png" \
-  && -s "$GENERATED_DIR/dmg-background.tiff" \
-  && -s "$RESOURCE_DIR/macos_center_icon.svg" ]]; then
+  && -s "$GENERATED_DIR/dmg-background.tiff" ]]; then
   echo "asset cache hit"
   exit 0
 fi
@@ -54,7 +52,6 @@ done
 rm -rf "$ICONSET_DIR"
 mkdir -p "$ICONSET_DIR"
 
-python3 "$ROOT_DIR/scripts/export-center-icon.py"
 sips -s format png "$RESOURCE_DIR/DeskFuse-icon.svg" --out "$GENERATED_DIR/DeskFuse-icon-1024.png" >/dev/null
 sips -s format png "$RESOURCE_DIR/DeskFuse-icon-light.svg" --out "$GENERATED_DIR/DeskFuse-icon-light-1024.png" >/dev/null
 # Render the dedicated monochrome template at native 2x (36px for 18pt).
