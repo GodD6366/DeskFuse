@@ -28,13 +28,15 @@
 3. 运行 `swift build` 与 `swift test --no-parallel`，确认工作树干净可构建。
 4. 删除仅用于新版本生成的旧 `release.json`，运行 `python3 scripts/release.py prepare` 分配新的 build number 与 release id（构建号账本在仓库外，见 `$HOME/Library/Application Support/DeskFuse-release/build-ledger`）。
 5. 运行 `python3 scripts/release.py validate`。
-6. 提交并推送 main，等待 main CI 通过。
+6. 提交并推送 main，等待 main CI 通过。变更 `VERSION` 或 `release.json` 会自动触发完整检查。如果随后补交了修复，在最新 main 上手动运行 CI 并选择 `full`，确认 `macOS arm64 checks` 成功。日常的 `macOS arm64 build` 不能用于发版。
 7. 只从包含上述全部版本文件的最新提交创建 `vX.Y.Z` tag 并推送。
 8. 等待发行 workflow 的 preflight、打包（macOS arm64 + x86_64、Windows x64）、公证、publish、cask 和 pages 全部成功；随后直接请求自定义域名的 `/api/releases.json` 与 `api/releases/vX.Y.Z/{SHA256SUMS,release.json,build-info.json}` 确认线上元数据已经更新。
 
 tag 必须同时满足：tag 为 `vX.Y.Z`、tag 提交内 `VERSION` 为 `X.Y.Z`、`release.json.version` 为 `X.Y.Z`。`release.py verify-ci` 会核对 tag 提交上 `macOS arm64 checks` 的结论，重命名 CI job 时必须同步修改。
 
 ## v2 发行流水线要点
+
+所有任务使用 GitHub 标准托管 runner。预检在 Ubuntu 上核对标签、CI 和已有发行记录。两个 macOS 架构分别在独立的 `xcode-27` Apple Silicon 虚拟机上构建，Intel 包使用交叉编译。签名证书由 `release` 环境导入临时钥匙串，任务结束时清理。Windows 核心在另一台 `xcode-27` 虚拟机上安装 MinGW 并构建，无需开发机预装依赖。
 
 1. **打包与签名**：`scripts/package-macos.sh --homebrew` 调用 `interop/build-native-dev-app.py --production --release --arch <arm64|x86_64>` 生成带 `release.json`、许可证、AppIntents 元数据与音频组件的 `DeskFuse.app`，清理非系统 `LC_RPATH` 并完成 Developer ID + hardened runtime 签名。
 2. **Windows 安装包**：`windows-core` job 在 macOS runner 上只用 MinGW 交叉编译 `dfw_native.dll`，`windows-package` job 在 GitHub 托管 runner（`windows-latest`，先装 NSIS）上执行 `native/windows/scripts/package-windows.ps1`：`dotnet publish` 从 `native/windows/ui/DeskFuse.Windows.csproj` 产出唯一的 WinUI 3 应用目录，NSIS（`native/windows/installer/DeskFuse.nsi`）打成按用户目录安装的 `DeskFuse-windows-x64-setup.exe`，并写出 `.manifest.json` 与 `.sha256`。当前没有代码签名证书，因此该产物固定为 `not-signed`；`scripts/release.py` 只要求签名声明与 Authenticode 实际状态一致，不会把未签名包当作签名包发布。旧 Win32 外壳不再构建或进入发布流程。

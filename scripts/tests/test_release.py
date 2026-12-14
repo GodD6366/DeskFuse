@@ -107,6 +107,8 @@ class ReleaseTests(unittest.TestCase):
                 {"name": "checks / macOS arm64 checks", "conclusion": "failure"}]}):
             release.verify_ci("owner/repo", self.commit)
         for checks, message in (
+                ([{"name": "macOS arm64 build", "conclusion": "success"}],
+                 "no `macOS arm64 checks` check run"),
                 ([{"name": "macOS arm64 checks", "conclusion": "failure"}], "did not succeed"),
                 ([{"name": "macOS arm64 checks", "conclusion": None}], "did not succeed"),
                 ([{"name": "Windows adapters, service, and catalog checks", "conclusion": "failure"}],

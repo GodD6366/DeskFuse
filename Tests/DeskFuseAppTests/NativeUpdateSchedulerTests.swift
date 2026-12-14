@@ -155,21 +155,24 @@ struct NativeUpdateSchedulerTests {
         defer { model.stop() }
 
         let deadline = ContinuousClock.now + .seconds(3)
-        while await feed.feedRequestCount < 2, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
+        // Stop on the main actor between checks. Awaiting the feed actor between
+        // the idle check and stop would allow a third timer tick to start a request.
+        while ContinuousClock.now < deadline {
+            if await feed.feedRequestCount >= 2, !model.isBackgroundChecking { break }
+            try await Task.sleep(for: .milliseconds(5))
         }
-
-        let countBeforeStop = await feed.feedRequestCount
-        #expect(countBeforeStop >= 2)
+        try #require(!model.isBackgroundChecking)
+        model.stop()
+        let countAtStop = await feed.feedRequestCount
+        #expect(countAtStop >= 2)
         #expect(model.shouldShowSidebarUpdateCard)
         let prompt = try #require(model.activeUpdatePrompt)
         #expect(prompt.versionText == "v0.13.0")
         #expect(prompt.releaseNotes.headline == "定时更新与左下角卡片")
         #expect(prompt.releaseNotes.blocks == [.bullet("每 12 小时自动检查更新。")])
 
-        model.stop()
         try await Task.sleep(for: .milliseconds(150))
-        #expect(await feed.feedRequestCount == countBeforeStop)
+        #expect(await feed.feedRequestCount == countAtStop)
     }
 
     @Test func wakeFromSleepOnlyChecksAfterTwelveHoursElapsed() async throws {

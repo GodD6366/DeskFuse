@@ -38,28 +38,24 @@ extension ScreenLayout {
         }
 
         let inset = options.localEdgeInset.isFinite ? max(0, options.localEdgeInset) : ScreenLayoutLimits.contactTolerance
+        let layoutPoint = source.layoutPoint(fromNative: current)
         var candidates: [EdgeCandidate] = []
         for edge in ScreenLayoutEdge.allCases {
             let distance: Double
             let outward: Double
-            let alongFraction: Double
             switch edge {
             case .right:
                 distance = source.nativeBounds.x + source.nativeBounds.width - current.x
                 outward = current.x - previous.x
-                alongFraction = (current.y - source.nativeBounds.y) / max(source.nativeBounds.height, 1)
             case .left:
                 distance = current.x - source.nativeBounds.x
                 outward = previous.x - current.x
-                alongFraction = (current.y - source.nativeBounds.y) / max(source.nativeBounds.height, 1)
             case .above:
                 distance = current.y - source.nativeBounds.y
                 outward = previous.y - current.y
-                alongFraction = (current.x - source.nativeBounds.x) / max(source.nativeBounds.width, 1)
             case .below:
                 distance = source.nativeBounds.y + source.nativeBounds.height - current.y
                 outward = current.y - previous.y
-                alongFraction = (current.x - source.nativeBounds.x) / max(source.nativeBounds.width, 1)
             }
 
             let triggered = pointerIsClamped
@@ -68,9 +64,7 @@ extension ScreenLayout {
             guard triggered else { continue }
             if options.requiresOutwardMotion, outward <= 0 { continue }
 
-            let layoutAlong = edge.isVertical
-                ? source.frame.minY + alongFraction * source.frame.height
-                : source.frame.minX + alongFraction * source.frame.width
+            let layoutAlong = edge.isVertical ? layoutPoint.y : layoutPoint.x
             let seams = seams(from: active, edge: edge).filter {
                 $0.overlap.contains(layoutAlong, tolerance: ScreenLayoutLimits.contactTolerance)
             }
@@ -138,7 +132,7 @@ extension ScreenLayout {
         let entry = entryPoint(
             for: chosen,
             target: target,
-            fraction: clampedFraction,
+            layoutPoint: layoutPoint,
             overshoot: overshoot(
                 candidate: candidate,
                 source: source,
@@ -177,30 +171,28 @@ extension ScreenLayout {
     private func entryPoint(
         for seam: ScreenLayoutSeam,
         target: ScreenLayoutDisplay,
-        fraction: Double,
+        layoutPoint: InputAnchor,
         overshoot: Double
     ) -> (point: InputAnchor, overshoot: Double) {
         let bounds = target.nativeBounds
         let inset = target.isLocal ? 7.0 : 2.0
-        let along: Double
+        let mapped = target.nativePoint(fromLayout: layoutPoint)
         let perpendicular: Double
         if seam.targetEdge.isVertical {
-            along = bounds.y + fraction * max(0, bounds.height - 1)
             let lower = bounds.x + inset
             let upper = bounds.x + bounds.width - 1 - inset
             perpendicular = seam.targetEdge == .left
                 ? min(upper, max(lower, bounds.x + inset + overshoot))
                 : max(lower, min(upper, bounds.x + bounds.width - 1 - inset - overshoot))
-            let point = InputAnchor(x: perpendicular, y: along)
+            let point = InputAnchor(x: perpendicular, y: mapped.y)
             return (bounds.clamped(point), overshoot)
         }
-        along = bounds.x + fraction * max(0, bounds.width - 1)
         let lower = bounds.y + inset
         let upper = bounds.y + bounds.height - 1 - inset
         perpendicular = seam.targetEdge == .above
             ? min(upper, max(lower, bounds.y + inset + overshoot))
             : max(lower, min(upper, bounds.y + bounds.height - 1 - inset - overshoot))
-        let point = InputAnchor(x: along, y: perpendicular)
+        let point = InputAnchor(x: mapped.x, y: perpendicular)
         return (bounds.clamped(point), overshoot)
     }
 
