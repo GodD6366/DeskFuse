@@ -76,6 +76,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var hideDockIcon = false
     public var appearance: NativeAppearanceMode = .system
     public var keepAwakeDuringInput = false
+    // Old manual durations only remembered the last timer, not whether it was active.
+    public var keepAwakeAlways = false
     public var keepAwakeManualDuration: NativeKeepAwakeDuration = .thirtyMinutes
     public var disabledFeatures: [NativeFeature] = []
     /// Local controller intent for keyboard/mouse sharing (independent of per-Wi-Fi overrides).
@@ -201,7 +203,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         case schema, automaticHistory, automaticImageOCR, historyPanelHotKeyEnabled, historyPanelHotKey, fileShelfEnabled, shelfHotKey
         case clipboardPausedPeers
         case historyRetentionDays, historyExcludedBundleIDs
-        case keepAwakeDuringInput, keepAwakeManualDuration
+        case keepAwakeDuringInput, keepAwakeAlways, keepAwakeManualDuration
         case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
         case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
         case permissionOnboardingCompleted
@@ -244,6 +246,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         hideDockIcon = try values.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? false
         appearance = try values.decodeIfPresent(NativeAppearanceMode.self, forKey: .appearance) ?? .system
         keepAwakeDuringInput = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringInput) ?? false
+        keepAwakeAlways = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeAlways) ?? false
         keepAwakeManualDuration = try values.decodeIfPresent(NativeKeepAwakeDuration.self, forKey: .keepAwakeManualDuration) ?? .thirtyMinutes
         disabledFeatures = try values.decodeIfPresent([NativeFeature].self, forKey: .disabledFeatures) ?? []
         inputControllerEnabled = try values.decodeIfPresent(Bool.self, forKey: .inputControllerEnabled) ?? false

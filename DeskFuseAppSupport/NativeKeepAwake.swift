@@ -57,11 +57,6 @@ public final class NativeKeepAwake: ObservableObject {
         }
     }
 
-    public func applyAutomaticPreference(_ enabled: Bool) {
-        if enabled, mode != .duringInput { select(.duringInput) }
-        if !enabled, mode == .duringInput { select(.off) }
-    }
-
     public func updateInput(isControlling: Bool, isBeingControlled: Bool) {
         let active = isControlling || isBeingControlled
         guard inputActive != active else { return }
@@ -115,6 +110,19 @@ private extension NativeKeepAwakeDuration {
         case .oneHour: .seconds(60 * 60)
         case .twoHours: .seconds(2 * 60 * 60)
         case .untilOff: nil
+        }
+    }
+}
+
+extension NativePreferences {
+    public var keepAwakeMode: NativeKeepAwake.Mode {
+        get {
+            if keepAwakeDuringInput { return .duringInput }
+            return keepAwakeAlways ? .manual(.untilOff) : .off
+        }
+        set {
+            keepAwakeDuringInput = newValue == .duringInput
+            keepAwakeAlways = newValue == .manual(.untilOff)
         }
     }
 }

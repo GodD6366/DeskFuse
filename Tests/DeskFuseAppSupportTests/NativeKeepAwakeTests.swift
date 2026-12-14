@@ -75,24 +75,29 @@ struct NativeKeepAwakeTests {
     }
 
     @Test
-    func onlyAutomaticModeRestoresFromPreferences() throws {
+    func legacyDurationAloneNeverEnablesPermanentWake() throws {
         let assertions = Assertions()
         var preferences = NativePreferences()
         #expect(!preferences.keepAwakeDuringInput)
         #expect(preferences.keepAwakeManualDuration == .thirtyMinutes)
         preferences.keepAwakeManualDuration = .untilOff
 
-        let data = try JSONEncoder().encode(preferences)
-        let restored = try JSONDecoder().decode(NativePreferences.self, from: data)
+        func decodeLegacy(_ values: NativePreferences) throws -> NativePreferences {
+            let data = try JSONEncoder().encode(values)
+            var old = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            old.removeValue(forKey: "keepAwakeAlways")
+            return try JSONDecoder().decode(NativePreferences.self, from: JSONSerialization.data(withJSONObject: old))
+        }
+        let restored = try decodeLegacy(preferences)
         let keepAwake = makeController(assertions)
-        keepAwake.applyAutomaticPreference(restored.keepAwakeDuringInput)
+        keepAwake.select(restored.keepAwakeMode)
         #expect(restored.keepAwakeManualDuration == .untilOff)
         #expect(keepAwake.mode == .off)
         #expect(assertions.acquired == 0)
 
         preferences.keepAwakeDuringInput = true
-        let automatic = try JSONDecoder().decode(NativePreferences.self, from: JSONEncoder().encode(preferences))
-        keepAwake.applyAutomaticPreference(automatic.keepAwakeDuringInput)
+        let automatic = try decodeLegacy(preferences)
+        keepAwake.select(automatic.keepAwakeMode)
         #expect(keepAwake.mode == .duringInput)
         #expect(assertions.acquired == 0)
     }
@@ -102,10 +107,37 @@ struct NativeKeepAwakeTests {
         let data = try JSONEncoder().encode(NativePreferences())
         var old = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         old.removeValue(forKey: "keepAwakeDuringInput")
+        old.removeValue(forKey: "keepAwakeAlways")
         old.removeValue(forKey: "keepAwakeManualDuration")
         let decoded = try JSONDecoder().decode(NativePreferences.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(decoded.keepAwakeMode == .off)
         #expect(!decoded.keepAwakeDuringInput)
         #expect(decoded.keepAwakeManualDuration == .thirtyMinutes)
+    }
+
+    @Test func selectionsSurviveReopeningAndReplaceOneAnother() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let assertions = Assertions()
+        let keepAwake = makeController(assertions)
+        for mode in [NativeKeepAwake.Mode.manual(.untilOff), .duringInput, .manual(.untilOff), .off] {
+            let store = NativePreferencesStore(directory: directory)
+            var preferences = try await store.load()
+            preferences.keepAwakeMode = mode
+            try await store.save(preferences)
+            await store.close()
+
+            let reopened = NativePreferencesStore(directory: directory)
+            let restored = try await reopened.load(requiringPersisted: true)
+            await reopened.close()
+            #expect(restored.keepAwakeMode == mode)
+            #expect(restored.keepAwakeAlways == (mode == .manual(.untilOff)))
+            #expect(restored.keepAwakeDuringInput == (mode == .duringInput))
+            keepAwake.select(restored.keepAwakeMode)
+            #expect(keepAwake.mode == mode)
+            #expect(assertions.acquired - UInt32(assertions.released.count) == (mode == .manual(.untilOff) ? 1 : 0))
+        }
+        #expect(assertions.released == [1, 2])
     }
 
     private func makeController(_ assertions: Assertions, clock: ManualClock = ManualClock()) -> NativeKeepAwake {
