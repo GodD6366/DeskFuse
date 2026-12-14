@@ -1489,6 +1489,19 @@ final class HistoryPanelSystemQuickLook: NSObject, NSWindowDelegate {
         return .staged(artifact)
     }
 
+    /// A separate owner can preview a local file without exporting it through clipboard history.
+    func showLocalFile(_ url: URL, in window: NSPanel, on screen: NSScreen?, runtime: AppRuntime) {
+        close()
+        previewRuntime = runtime
+        currentEntryID = UUID()
+        currentItems = [HistoryPanelQLItem(url: url, title: url.lastPathComponent)]
+        window.delegate = self
+        window.isReleasedWhenClosed = false
+        HistoryPreviewLayout.position(window, on: screen)
+        panel = window
+        present()
+    }
+
     private func present() {
         guard let item = currentItems.first else { return }
         if panel == nil {

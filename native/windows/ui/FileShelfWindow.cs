@@ -12,11 +12,9 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
-using Windows.Storage;
-using Windows.Storage.FileProperties;
+using Windows.System;
 using WinRT.Interop;
 
 namespace DeskFuse.Windows;
@@ -138,7 +136,10 @@ internal sealed class FileShelfWindow : Window
     private readonly Action<double, double> onMoved;
     private readonly Border shell = new() { CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1) };
     private readonly Grid root = new() { AllowDrop = true, Padding = new Thickness(12), RowSpacing = 8 };
-    private readonly Grid body = new();
+    private readonly Grid body = new() { IsTabStop = true };
+    private readonly Dictionary<string, Border> tilesById = new();
+    private string? selectedId;
+    private FileShelfPreviewWindow? preview;
     private readonly StackPanel receiving = new() { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
     private readonly ProgressRing receivingSpinner = new() { Width = 16, Height = 16 };
     private readonly TextBlock receivingLabel = new() { FontSize = 12, TextWrapping = TextWrapping.Wrap };
@@ -169,7 +170,7 @@ internal sealed class FileShelfWindow : Window
         presenter.IsAlwaysOnTop = true;
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
-        SetWindowLongPtrW(hwnd, -20, (GetWindowLongPtrW(hwnd, -20) | 0x08000080) & ~0x40000);
+        SetWindowLongPtrW(hwnd, -20, (GetWindowLongPtrW(hwnd, -20) | 0x00000080) & ~0x40000);
         uint rounded = 2;
         DwmSetWindowAttribute(hwnd, 33, ref rounded, sizeof(uint));
         SystemBackdrop = new DesktopAcrylicBackdrop();
@@ -193,10 +194,35 @@ internal sealed class FileShelfWindow : Window
         Grid.SetRow(footer, 2); root.Children.Add(footer);
         root.DragOver += (_, args) => { args.AcceptedOperation = Accepts(args) ? DataPackageOperation.Copy : DataPackageOperation.None; args.Handled = true; };
         root.Drop += Drop;
+        body.PreviewKeyDown += (_, args) =>
+        {
+            if (Dragging || args.Key != VirtualKey.Space || !FileShelfPreviewWindow.PlainKey(args)) return;
+            if (preview != null) { preview.Close(); return; }
+            var item = snapshot.Items.FirstOrDefault(item => item.Id == selectedId);
+            if (item == null) return;
+            preview = new FileShelfPreviewWindow(item, currentDisplay ?? DisplayArea.Primary, FocusShelf);
+            preview.Closed += (_, _) => preview = null;
+            preview.Activate();
+        };
         shell.Child = root;
         Content = shell;
         ApplyTheme();
         AppWindow.Closing += (_, args) => { if (!closing) { args.Cancel = true; onLocalClose(); } };
+    }
+
+    private void FocusShelf()
+    {
+        Activate();
+        body.Focus(FocusState.Programmatic);
+    }
+
+    private void SelectItem(string? id)
+    {
+        if (selectedId == id) return;
+        preview?.Close();
+        if (selectedId != null && tilesById.TryGetValue(selectedId, out var previous)) previous.BorderBrush = null;
+        selectedId = id;
+        if (id != null && tilesById.TryGetValue(id, out var current)) current.BorderBrush = DFTheme.Brush("DFAccentBrush");
     }
 
     private void HighContrastChanged(global::Windows.UI.ViewManagement.AccessibilitySettings sender, object args)
@@ -344,6 +370,7 @@ internal sealed class FileShelfWindow : Window
 
     internal void HideFromCluster()
     {
+        SelectItem(null);
         if (Dragging) { pendingHide = true; return; }
         AppWindow.Hide();
     }
@@ -398,6 +425,9 @@ internal sealed class FileShelfWindow : Window
             if (items.Count == 0 || items.Any(item => string.IsNullOrWhiteSpace(item.Path))) { Notice("请拖入有本地路径的文件或文件夹。"); return; }
             if (closing || !engine.GetState().FileShelfEnabled) return;
             engine.ShelfAdd(items.Select(item => item.Path).ToArray());
+            Update(engine.GetState().Shelf);
+            SelectItem(snapshot.Items.LastOrDefault()?.Id);
+            FocusShelf();
             args.AcceptedOperation = DataPackageOperation.Copy; Notice("");
         }
         catch (Exception ex) { Notice($"未能加入暂存抽屉：{ex.Message}"); }
@@ -408,7 +438,9 @@ internal sealed class FileShelfWindow : Window
     {
         visuals.Cancel(); visuals.Dispose(); visuals = new();
         body.Children.Clear();
+        tilesById.Clear();
         var entries = snapshot.Items;
+        if (!expanded || !entries.Any(item => item.Id == selectedId)) SelectItem(entries.LastOrDefault()?.Id);
         bool pending = snapshot.ReceivingCount > 0;
         receiving.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
         receivingSpinner.IsActive = pending;
@@ -438,7 +470,10 @@ internal sealed class FileShelfWindow : Window
                 var tile = new StackPanel { Spacing = 4, Background = new SolidColorBrush(Colors.Transparent) };
                 tile.Children.Add(Icon(entry, 58)); tile.Children.Add(Label(entry.Name, 12));
                 AttachDrag(tile, [entry]); AutomationProperties.SetName(tile, entry.Name);
-                Grid.SetColumn(tile, index % 4); Grid.SetRow(tile, index / 4); tiles.Children.Add(tile); index++;
+                var border = new Border { Child = tile, BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(8) };
+                tilesById[entry.Id] = border;
+                if (entry.Id == selectedId) border.BorderBrush = DFTheme.Brush("DFAccentBrush");
+                Grid.SetColumn(border, index % 4); Grid.SetRow(border, index / 4); tiles.Children.Add(border); index++;
             }
             body.Children.Add(new ScrollViewer { Content = tiles, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
             return;
@@ -462,9 +497,10 @@ internal sealed class FileShelfWindow : Window
                 motion.Children.Add(settle); motion.Begin();
             }
         }
-        var caption = Label(entries.Count == 1 ? entries[0].Name : $"{entries.Count} 个项目 · 拖出全部", 14);
+        var caption = Label(entries.Count == 1 ? $"{entries[0].Name} · 空格预览" : $"{entries.Count} 项 · 拖出全部 · 空格预览", 12);
         caption.VerticalAlignment = VerticalAlignment.Bottom; stack.Children.Add(caption);
         if (!pending) AttachDrag(stack, entries.ToArray());
+        else stack.Tapped += (_, _) => FocusShelf();
         body.Children.Add(stack);
     }
 
@@ -483,12 +519,8 @@ internal sealed class FileShelfWindow : Window
         try
         {
             await thumbnailSlots.WaitAsync(token); acquired = true;
-            using var thumbnail = entry.Folder
-                ? await (await StorageFolder.GetFolderFromPathAsync(entry.Path).AsTask(token)).GetThumbnailAsync(ThumbnailMode.SingleItem, (uint)size).AsTask(token)
-                : await (await StorageFile.GetFileFromPathAsync(entry.Path).AsTask(token)).GetThumbnailAsync(ThumbnailMode.SingleItem, (uint)size).AsTask(token);
-            if (thumbnail == null) return;
-            var source = new BitmapImage(); await source.SetSourceAsync(thumbnail).AsTask(token);
-            if (token.IsCancellationRequested) return;
+            var source = await FileShelfPreviewWindow.LoadImageAsync(entry, size * 2, token, allowIcon: true);
+            if (source == null || token.IsCancellationRequested) return;
             icon.Children.Clear(); icon.Children.Add(new Image { Source = source, Stretch = Stretch.Uniform });
         }
         catch (Exception) { }
@@ -503,7 +535,13 @@ internal sealed class FileShelfWindow : Window
             var point = args.GetCurrentPoint(grip);
             if (point.Properties.IsLeftButtonPressed && grip.CapturePointer(args.Pointer)) start = point.Position;
         };
-        grip.PointerReleased += (_, _) => start = null;
+        grip.PointerReleased += (_, _) =>
+        {
+            if (start == null) return;
+            start = null;
+            SelectItem(selection[^1].Id);
+            FocusShelf();
+        };
         grip.PointerCaptureLost += (_, _) => start = null;
         grip.PointerMoved += (_, args) =>
         {
@@ -593,7 +631,7 @@ internal sealed class FileShelfWindow : Window
     }
 
     private void Notice(string message) { status.Text = message; status.Visibility = string.IsNullOrEmpty(message) ? Visibility.Collapsed : Visibility.Visible; }
-    internal void Shutdown() { closing = true; accessibility.HighContrastChanged -= HighContrastChanged; visuals.Cancel(); visuals.Dispose(); Close(); }
+    internal void Shutdown() { closing = true; preview?.Close(); accessibility.HighContrastChanged -= HighContrastChanged; visuals.Cancel(); visuals.Dispose(); Close(); }
 
     [DllImport("user32.dll")] private static extern nint GetWindowLongPtrW(nint hwnd, int index);
     [DllImport("user32.dll")] private static extern nint SetWindowLongPtrW(nint hwnd, int index, nint value);

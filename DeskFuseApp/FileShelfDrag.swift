@@ -3,12 +3,14 @@ import SwiftUI
 
 struct FileShelfDrag: NSViewRepresentable {
     let urls: [URL]
+    let onSelect: () -> Void
     let onSuccess: @MainActor @Sendable ([URL]) -> Void
     let onFailure: @MainActor @Sendable (String) -> Void
 
     func makeNSView(context: Context) -> FileShelfDragView { FileShelfDragView() }
     func updateNSView(_ view: FileShelfDragView, context: Context) {
         view.urls = urls
+        view.onSelect = onSelect
         view.onSuccess = onSuccess
         view.onFailure = onFailure
     }
@@ -16,12 +18,16 @@ struct FileShelfDrag: NSViewRepresentable {
 
 final class FileShelfDragView: NSView, NSDraggingSource {
     var urls: [URL] = []
+    var onSelect: () -> Void = {}
     var onSuccess: @MainActor @Sendable ([URL]) -> Void = { _ in }
     var onFailure: @MainActor @Sendable (String) -> Void = { _ in }
     private var promises: [FileShelfPromise] = []
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) {
+        onSelect()
+        window?.makeKey()
+    }
 
     override func mouseDragged(with event: NSEvent) {
         guard promises.isEmpty, !urls.isEmpty else { return }

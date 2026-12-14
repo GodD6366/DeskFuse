@@ -13,7 +13,10 @@ struct FileShelfView: View {
 
     static func surface(controller: FileShelfController, runtime: AppRuntime, rect: NSRect) -> NSView {
         let host = FileShelfDropView(rootView: Self(controller: controller, runtime: runtime, devices: runtime.devicesModel()))
-        host.onDrop = controller.add
+        host.onDrop = { urls in
+            controller.add(urls)
+            controller.select(controller.shelf.urls.last)
+        }
         host.registerForDraggedTypes([.fileURL])
         host.sizingOptions = []
         host.wantsLayer = true
@@ -98,11 +101,16 @@ struct FileShelfView: View {
                     stack
                     Text(controller.shelf.urls.last?.lastPathComponent ?? "")
                         .font(DFType.bodyMedium).lineLimit(1).truncationMode(.middle)
-                    Text(available.isEmpty ? "原文件不可用" : "\(available.count) 项 · 拖出全部")
+                    Text(available.isEmpty ? "原文件不可用" : "\(available.count) 项 · 拖出全部 · 空格预览")
                         .font(DFType.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay { FileShelfDrag(urls: available, onSuccess: controller.remove, onFailure: controller.report).accessibilityHidden(true) }
+                .overlay {
+                    FileShelfDrag(
+                        urls: available, onSelect: { controller.select(controller.shelf.urls.last) },
+                        onSuccess: controller.remove, onFailure: controller.report
+                    ).accessibilityHidden(true)
+                }
             }
             if controller.preparingCount > 0 {
                 Text("正在准备 \(controller.preparingCount) 项…").font(DFType.caption).foregroundStyle(.secondary)
@@ -173,7 +181,7 @@ struct FileShelfView: View {
             ForEach(Array(recent.enumerated()), id: \.element.url) { index, entry in
                 let depth = recent.count - index - 1
                 let angle: Double = depth == 0 ? 0 : (depth == 1 ? 12 : -13)
-                fileIcon(entry, size: DFMetrics.fileShelfStackIcon)
+                FileShelfThumbnail(entry: entry, size: DFMetrics.fileShelfStackIcon)
                     .rotationEffect(.degrees(angle))
                     .scaleEffect(1 - 0.075 * Double(depth))
                     .offset(x: depth == 0 ? 0 : (depth == 1 ? DFSpace.xl : -DFSpace.xl), y: -CGFloat(depth) * DFSpace.xs)
@@ -186,22 +194,26 @@ struct FileShelfView: View {
 
     private func tile(_ entry: NativeFileShelf.Entry) -> some View {
         VStack(spacing: DFSpace.xs) {
-            fileIcon(entry, size: DFMetrics.cardRowHeight)
+            FileShelfThumbnail(entry: entry, size: DFMetrics.cardRowHeight)
             Text(entry.url.lastPathComponent).font(DFType.caption).lineLimit(2).truncationMode(.middle)
             if !entry.isAvailable { Text("原文件不可用").font(DFType.tiny) }
         }
         .frame(maxWidth: .infinity)
         .padding(.top, DFSpace.m)
-        .overlay { FileShelfDrag(urls: entry.isAvailable ? [entry.url] : [], onSuccess: controller.remove, onFailure: controller.report).accessibilityHidden(true) }
+        .background {
+            if controller.selectedURL == entry.url {
+                RoundedRectangle(cornerRadius: DFRadius.row).fill(DFPalette.selection)
+            }
+        }
+        .overlay {
+            FileShelfDrag(
+                urls: entry.isAvailable ? [entry.url] : [], onSelect: { controller.select(entry.url) },
+                onSuccess: controller.remove, onFailure: controller.report
+            ).accessibilityHidden(true)
+        }
         .overlay(alignment: .topTrailing) {
             iconButton("minus.circle", label: "移除 \(entry.url.lastPathComponent)") { controller.remove([entry.url]) }
         }
-    }
-
-    private func fileIcon(_ entry: NativeFileShelf.Entry, size: CGFloat) -> some View {
-        Image(nsImage: NSWorkspace.shared.icon(forFile: entry.url.path))
-            .resizable().scaledToFit().frame(width: size, height: size)
-            .opacity(entry.isAvailable ? 1 : 0.5)
     }
 
     private func iconButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
@@ -226,6 +238,7 @@ private final class FileShelfDropView: NSHostingView<FileShelfView> {
               let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               !urls.isEmpty else { return false }
         onDrop(urls)
+        window?.makeKey()
         return true
     }
 }
