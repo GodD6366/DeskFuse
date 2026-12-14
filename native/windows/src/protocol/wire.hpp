@@ -18,6 +18,7 @@ constexpr std::uint32_t capBulk = 1u << 4;
 constexpr std::uint32_t capTransfer = 1u << 5;
 constexpr std::uint32_t capInputReceipts = 1u << 6;
 constexpr std::uint32_t capDataStreams = 1u << 11;
+constexpr std::uint32_t capClipboardFiles = 1u << 14;
 constexpr std::uint32_t capScreenLayoutSync = 1u << 15;
 constexpr std::uint32_t capWallpaperPull = 1u << 17;
 constexpr std::uint32_t capInputAppleFn = 1u << 18;

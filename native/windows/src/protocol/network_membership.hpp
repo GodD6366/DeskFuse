@@ -68,6 +68,7 @@ struct TrustedPeerRecord {
     std::string host;
     std::uint16_t mainPort = 0;
     bool clipboardEnabled = true;
+    bool clipboardFilesEnabled = false;
     bool inputAllowed = false;
     bool peerIncludedInLayout = true;
     bool hasPeerLayoutOffset = false;

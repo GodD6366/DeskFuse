@@ -80,6 +80,8 @@ DFW_API void dfw_shelf_hide(DfwHandle* handle);
 DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json);
 DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json);
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json);
+DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json);
+DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled);
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
 DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle);
 DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8);
