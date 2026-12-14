@@ -42,6 +42,19 @@ struct MacInputCaptureTests {
         }
     }
 
+    @Test func parkingPreservesPositionAlongStaggeredScreenEdges() {
+        let display = CGRect(x: 1512, y: -996, width: 1920, height: 1080)
+        for y: CGFloat in [-920, -456, -96] {
+            let parked = MacInputCapture.parkingPoint(near: CGPoint(x: display.minX, y: y), in: display)
+            #expect(parked.y == y)
+            #expect(parked.x > display.minX && parked.x < display.midX)
+        }
+        let top = MacInputCapture.parkingPoint(near: CGPoint(x: 3000, y: display.minY), in: display)
+        #expect(top.x == 3000 && top.y > display.minY)
+        let corner = MacInputCapture.parkingPoint(near: display.origin, in: display)
+        #expect(corner.x > display.minX && corner.y > display.minY)
+    }
+
     @Test func leaseClockSharesTheUptimeEpochUsedByTapsAndTransports() {
         // Leases, the tap thread and transports must compare one epoch; a process-relative clock expired every capture.
         let uptime = DispatchTime.now().uptimeNanoseconds / 1_000_000

@@ -1,13 +1,20 @@
 name: CI
 
 on:
-  # 站点与 cask 有独立的 Pages workflow，不占用自托管 runner。
+  # 站点与 cask 有独立的 Pages workflow。
   push:
     branches: [main]
     paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
   pull_request:
     paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'build 双端构建 · interop 加跑跨端互通 · full 完整验证（发版前）'
+        type: choice
+        required: true
+        default: full
+        options: [build, interop, full]
   workflow_call:
 
 permissions:
@@ -18,12 +25,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  untrusted-pr:
-    name: Fork PR static checks (GitHub-hosted)
-    if: >-
-      github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.full_name != github.repository ||
-       github.event.pull_request.user.login == 'dependabot[bot]')
+  static:
+    name: Workflow and repository checks
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -31,51 +36,69 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Select validation scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          REQUESTED_MODE: ${{ inputs.mode }}
+        run: ./scripts/ci-scope.sh "$BASE_SHA" "$GITHUB_EVENT_NAME" "$REQUESTED_MODE" >> "$GITHUB_OUTPUT"
       - name: Workflow lint and credential scan
+        env:
+          CI_SCAN_BASE: ${{ steps.scope.outputs.scan_base }}
         run: ./scripts/check-ci.sh
+      - name: UI token guard
+        run: ./scripts/check-ui-tokens.sh
 
   macos:
-    name: macOS arm64 checks
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
-    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
+    needs: static
+    # release.py accepts only the complete test job, never the daily build.
+    name: ${{ needs.static.outputs.mode == 'full' && 'macOS arm64 checks' || 'macOS arm64 build' }}
+    if: github.event_name != 'pull_request'
+    runs-on: xcode-27
     timeout-minutes: 90
     steps:
+      - name: Verify GitHub-hosted Apple Silicon toolchain
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swift --version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Workflow lint and credential scan
-        run: ./scripts/check-ci.sh
       - name: Repository and release tooling checks
         env:
           RETIRED_BRAND: ${{ vars.RETIRED_BRAND }}
         run: |
           python3 scripts/check-branding.py --forbidden "$RETIRED_BRAND"
-          python3 scripts/check-repository.py
           python3 -m unittest discover -s scripts/tests -v
-      - name: UI token guard
-        run: ./scripts/check-ui-tokens.sh
+      - name: Build Swift products
+        if: needs.static.outputs.mode != 'full'
+        run: swift build
       - name: Swift 6 tests
+        if: needs.static.outputs.mode == 'full'
         # Loopback TCP/QUIC suites own real sockets and deadlines; parallel test
         # runners oversubscribe the Mac and turn timing assertions into flakes.
         run: swift test --no-parallel
+      - name: Prepare Windows protocol test dependencies
+        if: needs.static.outputs.mode != 'build'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          brew list --versions openssl@3 >/dev/null || brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
       - name: Windows C++ core and Swift interoperability tests
-        # The self-hosted Mac needs CMake 3.25+ and discoverable OpenSSL.
+        if: needs.static.outputs.mode != 'build'
         # Run the protocol harness after Swift tests so the loopback suites
         # do not compete for CPU and sockets.
         run: ./native/windows/scripts/test-windows-protocol.sh
 
   # WinUI 3 界面由托管 Windows runner 执行与打包一致的 dotnet publish，
-  # 在合并前发现 macOS 上的 C++ 核心与互操作测试无法覆盖的界面编译错误。
+  # 合并前可从 Actions 选择 PR 分支手动运行。
   windows-ui:
     name: Windows UI build
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

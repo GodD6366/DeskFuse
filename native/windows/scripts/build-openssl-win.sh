@@ -20,9 +20,14 @@ command -v x86_64-w64-mingw32-g++ >/dev/null || {
 }
 mkdir -p "$WORK"
 if [[ ! -f "$ARCHIVE" ]]; then
-  curl -L --fail --silent --show-error \
+  curl -L --retry 3 --fail --silent --show-error \
     -o "$ARCHIVE" \
     "https://github.com/openssl/openssl/releases/download/openssl-$VERSION/openssl-$VERSION.tar.gz"
+fi
+# Verify the release input before running Configure, including on a cache hit.
+if [[ "$VERSION" == 3.5.4 ]]; then
+  digest=967311f84955316969bdb1d8d4b983718ef42338639c621ec4c34fddef355e99
+  printf '%s  %s\n' "$digest" "$ARCHIVE" | shasum -a 256 -c -
 fi
 rm -rf "$SOURCE"
 tar -xzf "$ARCHIVE" -C "$WORK"

@@ -5,7 +5,7 @@ import Testing
 @testable import DeskFuseCore
 
 private final class TargetSinkLog: Sendable {
-    struct State { var held: Set<InputControl> = []; var presses = 0; var releases = 0; var emergency = 0; var motion = MotionTotals.zero; var discreteScrolls: [(x: Double, y: Double)] = [] }
+    struct State { var anchor: InputAnchor?; var held: Set<InputControl> = []; var presses = 0; var releases = 0; var emergency = 0; var motion = MotionTotals.zero; var discreteScrolls: [(x: Double, y: Double)] = [] }
     let value = Mutex(State())
     let releaseGate = DispatchSemaphore(value: 0)
     let emergencyCleanupGate = DispatchSemaphore(value: 0)
@@ -26,6 +26,8 @@ private final class TargetSink: InputBatchSink {
     func apply(_ injections: [InputInjection]) throws {
         for injection in injections {
             switch injection {
+            case let .anchor(anchor):
+                log.value.withLock { $0.anchor = anchor }
             case let .semantic(.press(control)):
                 let isFirstPress = log.value.withLock {
                     $0.held.insert(control); $0.presses += 1
@@ -485,6 +487,53 @@ struct NativeInputTargetTests {
         #expect(source.captureDeadline != nil && source.canCapture)
         source.release(); try await f.wait { source.phase == .idle }
         #expect(source.captureDeadline == nil)
+        await target.close(); source.stop()
+    }
+
+    @Test(arguments: [NativeTransport.quic, .tcp], [-920.0, -456.0, -96.0])
+    func staggeredScreensKeepTheSameLayoutPointAcrossEnterAndReturn(transport: NativeTransport, y: Double) async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(transport: transport)
+        defer { client.close(); server.close() }
+        let log = TargetSinkLog(), target = try f.target(server, log: log), source = try NativeInputController(main: client)
+        client.onInputLease = { try source.receive($0) }
+        client.onClosed = { _ in source.stop() }
+        try target.setAllowed(true)
+
+        // Built-in below the peer, external to its right and 156 pt lower.
+        let controller = f.peer.deviceID, receiver = f.local.deviceID
+        let remoteBounds = try InputDisplayBounds(x: 0, y: 0, width: 2048, height: 1152)
+        let external = try ScreenLayoutDisplayKey(device: controller, displayID: "external")
+        let remote = try ScreenLayoutDisplayKey(device: receiver, displayID: "test-display")
+        let layout = try ScreenLayout(localDevice: controller, displays: [
+            .init(key: external, name: "External", role: .local,
+                  frame: .init(x: 2048, y: 156, width: 1920, height: 1080),
+                  nativeBounds: .init(x: 1512, y: -996, width: 1920, height: 1080)),
+            .init(key: .init(device: controller, displayID: "builtin"), name: "Built-in", role: .local,
+                  frame: .init(x: 536, y: 1152, width: 1512, height: 982),
+                  nativeBounds: .init(x: 0, y: 0, width: 1512, height: 982)),
+            .init(key: remote, name: "Remote", role: .remote,
+                  frame: .init(x: 0, y: 0, width: 2048, height: 1152), nativeBounds: remoteBounds)
+        ])
+        guard case let .cross(enter) = layout.decision(
+            active: external, previous: .init(x: 1518, y: y), current: .init(x: 1512, y: y),
+            pointerIsClamped: true
+        ) else { Issue.record("Missing external-to-remote seam"); return }
+        #expect(enter.targetKey == remote)
+        try await source.request(displayID: enter.targetKey.displayID, topologyGeneration: 1, bounds: remoteBounds)
+        try await f.wait { source.phase == .granted && client.inputChannelsReady && server.inputChannelsReady }
+        try source.begin(anchor: enter.entry)
+        try source.move(dx: -12)
+        try await f.wait { log.value.withLock { $0.motion.dx == -12 } }
+        #expect(log.value.withLock { $0.anchor } == InputAnchor(x: 2045, y: y + 1152))
+        #expect(source.currentAnchor.y == y + 1152)
+        guard case let .cross(back) = layout.decision(
+            active: remote, previous: source.currentAnchor, current: .init(x: 2050, y: source.currentAnchor.y),
+            pointerIsClamped: false
+        ) else { Issue.record("Missing return seam"); return }
+        #expect(back.targetKey == external)
+        #expect(back.entry.y == y)
+        source.release(); try await f.wait { source.phase == .idle }
         await target.close(); source.stop()
     }
 
