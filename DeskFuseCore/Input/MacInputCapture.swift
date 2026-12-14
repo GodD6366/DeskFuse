@@ -673,6 +673,9 @@ public final class MacInputCapture: Sendable {
                 guard let tap = installed, let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else {
                     completion.resume(throwing: MacCaptureError.tapUnavailable); return
                 }
+                // A new tap is enabled even before its run loop starts. Keep the
+                // local parking warp out of the remote motion queue.
+                CGEvent.tapEnable(tap: tap, enable: false)
                 // Dock swipes and pinch reach a session tap; a HID tap may not see them.
                 // Without it gestures simply stay local, as before.
                 let gestureTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
@@ -736,14 +739,21 @@ public final class MacInputCapture: Sendable {
         }
     }
     public func stop() { buffer.stop() }
-    /// Centre of the display under `point` (global, top-left origin), away from
-    /// every edge-triggered system UI.
     static func parkingPoint(near point: CGPoint) -> CGPoint {
         var display = CGMainDisplayID(), count: UInt32 = 0
         _ = CGGetDisplaysWithPoint(point, 1, &display, &count)
-        let bounds = CGDisplayBounds(count > 0 ? display : CGMainDisplayID())
-        return CGPoint(x: bounds.midX, y: bounds.midY)
+        return parkingPoint(near: point, in: CGDisplayBounds(count > 0 ? display : CGMainDisplayID()))
     }
+
+    /// Move only far enough to clear the Dock, menu bar and hot corners.
+    /// Avoid a mid-screen jump along the seam when capture starts.
+    static func parkingPoint(near point: CGPoint, in bounds: CGRect) -> CGPoint {
+        let margin = min(32, bounds.width / 2, bounds.height / 2)
+        let interior = bounds.insetBy(dx: margin, dy: margin)
+        return CGPoint(x: min(max(point.x, interior.minX), interior.maxX),
+                       y: min(max(point.y, interior.minY), interior.maxY))
+    }
+
     /// Re-couples hardware to the cursor after a warp and drops the ~250 ms of
     /// suppressed local motion macOS applies after one: the hitch on return.
     public static func recouple() {

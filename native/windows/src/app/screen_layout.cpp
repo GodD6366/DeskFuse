@@ -407,22 +407,22 @@ CrossingDecision ScreenLayoutEngine::decideCrossing(const std::string& activeDev
             case ScreenEdge::right:
                 distance = nb.x + nb.width - 1.0 - curX;
                 outward = curX - prevX;
-                alongFrac = (curY - nb.y) / std::max(1.0, nb.height - 1.0);
+                alongFrac = (curY - nb.y) / nb.height;
                 break;
             case ScreenEdge::left:
                 distance = curX - nb.x;
                 outward = prevX - curX;
-                alongFrac = (curY - nb.y) / std::max(1.0, nb.height - 1.0);
+                alongFrac = (curY - nb.y) / nb.height;
                 break;
             case ScreenEdge::above:
                 distance = curY - nb.y;
                 outward = prevY - curY;
-                alongFrac = (curX - nb.x) / std::max(1.0, nb.width - 1.0);
+                alongFrac = (curX - nb.x) / nb.width;
                 break;
             case ScreenEdge::below:
                 distance = nb.y + nb.height - 1.0 - curY;
                 outward = curY - prevY;
-                alongFrac = (curX - nb.x) / std::max(1.0, nb.width - 1.0);
+                alongFrac = (curX - nb.x) / nb.width;
                 break;
         }
 
@@ -461,7 +461,8 @@ CrossingDecision ScreenLayoutEngine::decideCrossing(const std::string& activeDev
     const auto* target = findDisplay(seam->targetDevice, seam->targetDisplayId);
     if (!target) return {};
 
-    // Map layoutAlong onto the target display's native coordinate space.
+    // Scale by full display extents in both directions. Clamp to the last
+    // addressable pixel only after mapping the shared layout coordinate.
     const double targetStart = isVerticalEdge(seam->targetEdge) ? target->frame.minY() : target->frame.minX();
     const double targetSpan = isVerticalEdge(seam->targetEdge) ? target->frame.height : target->frame.width;
     const double targetFrac = std::clamp((chosenEdge.layoutAlong - targetStart) / std::max(1.0, targetSpan), 0.0, 1.0);
@@ -471,12 +472,12 @@ CrossingDecision ScreenLayoutEngine::decideCrossing(const std::string& activeDev
     double entryX = tb.midX();
     double entryY = tb.midY();
     if (isVerticalEdge(seam->targetEdge)) {
-        entryY = tb.y + targetFrac * std::max(0.0, tb.height - 1.0);
+        entryY = tb.y + targetFrac * tb.height;
         entryX = (seam->targetEdge == ScreenEdge::left)
                      ? (tb.x + inset)
                      : (tb.x + tb.width - 1.0 - inset);
     } else {
-        entryX = tb.x + targetFrac * std::max(0.0, tb.width - 1.0);
+        entryX = tb.x + targetFrac * tb.width;
         entryY = (seam->targetEdge == ScreenEdge::above)
                      ? (tb.y + inset)
                      : (tb.y + tb.height - 1.0 - inset);
