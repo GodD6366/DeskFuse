@@ -69,6 +69,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private bool _allowRealClose;
 
     private NavPage _currentPage = NavPage.Clipboard;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _retentionTimer;
     private SettingsTab _settingsTab = SettingsTab.General;
     private bool _sidebarVisible = true;
     private bool _isNavigatingHistory;
@@ -143,6 +144,11 @@ public sealed partial class MainWindow : Window, IAppShell
         BuildPages();
         InitializeUpdater(isCaptureMode);
         NavigateInternal(NavPage.Clipboard, recordHistory: false);
+
+        _retentionTimer = DispatcherQueue.CreateTimer();
+        _retentionTimer.Interval = TimeSpan.FromHours(1);
+        _retentionTimer.Tick += (_, _) => _engine.ApplyHistoryRetention(HistoryDays, HistoryCapacityMiB);
+        if (!isCaptureMode) _retentionTimer.Start();
 
         _pollTimer = DispatcherQueue.CreateTimer();
         _pollTimer.Interval = TimeSpan.FromMilliseconds(250);
@@ -411,6 +417,9 @@ public sealed partial class MainWindow : Window, IAppShell
         _shelf?.Shutdown();
         _historyWindow?.Close();
         UnregisterHistoryHotkey();
+        if (_pages[NavPage.Files] is FilesPage files) files.StopMobileShare();
+        _retentionTimer.Stop();
+        _imageIndex.Dispose();
         _pollTimer.Stop();
         _remoteTimer.Stop();
         _toastTimer.Stop();
@@ -548,6 +557,7 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             CurrentHistory = _engine.GetHistory();
             _lastHistoryRevision = state.HistoryRevision;
+            if (_retentionTimer.IsRunning) RefreshHistoryPolicy();
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
 

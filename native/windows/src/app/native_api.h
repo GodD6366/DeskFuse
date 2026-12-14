@@ -94,6 +94,7 @@ DFW_API void dfw_delete_history_item(DfwHandle* handle, const char* item_id);
 DFW_API void dfw_delete_history_items(DfwHandle* handle, const char* item_ids_json_utf8,
                                       int include_protected);
 DFW_API void dfw_clear_history(DfwHandle* handle);
+DFW_API void dfw_apply_history_retention(DfwHandle* handle, std::uint32_t days, std::uint64_t capacity_bytes);
 DFW_API void dfw_clear_history_recent(DfwHandle* handle, int days);
 // A zero cutoff previews all eligible entries. Pass the returned revision and
 // clipboard serial when executing. Result is the count, -1 on failure, or -2

@@ -162,6 +162,7 @@ struct EngineCommand {
         toggleFavorite,
         deleteHistoryItem,
         deleteHistoryItems,
+        applyHistoryRetention,
         cleanupHistory,
         createList,
         renameList,
@@ -196,6 +197,7 @@ struct EngineCommand {
     std::string host;
     std::uint16_t port = 0;
     bool enabled = false;
+    std::uint64_t historyCapacityBytes = 0;
     std::uint32_t days = 0;
     CaptureEvent capture;
     EdgeSample edgeSample;

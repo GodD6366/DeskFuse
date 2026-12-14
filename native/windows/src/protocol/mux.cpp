@@ -223,6 +223,8 @@ std::optional<Frame> Mux::nextFrame(std::uint64_t now) {
             if (stream.channel != channel || stream.opening != Opening::active || stream.cancelling()) continue;
             if (!stream.queue.empty() && stream.sendCredit > 0) {
                 auto& chunk = stream.queue.front();
+                // A Motion sample maps to one QUIC datagram, including its length.
+                if (channel == Channel::motion && chunk.size() > stream.sendCredit) continue;
                 const auto count = std::min<std::size_t>(chunk.size(), stream.sendCredit);
                 Frame frame;
                 frame.channel = stream.channel;

@@ -2,7 +2,7 @@
 
 项目的双许可证仅适用于自有代码／文档；下列第三方材料按各自许可保留，不因放入本仓库而重新授权。
 
-`main` 是纯 Swift 的原生实现，运行时只链接 macOS 系统框架和仓库内固定版本的 libopus，没有 Rust crate、Go 模块、.NET 包或随包 RDP 库。v1 的这些组件及其完整第三方声明保留在 `v1-mygo` 分支的同一文件名下，历史已发布安装包继续按其原有声明分发。
+macOS 客户端使用 Swift 和系统框架，另链接仓库内固定版本的 libopus。Windows 客户端使用原生 C++ 核心与 WinUI 3，依赖声明见 `native/windows/ui/DeskFuse.Windows.csproj`。v1 的这些组件及其完整第三方声明保留在 `v1-mygo` 分支的同一文件名下，历史已发布安装包继续按其原有声明分发。
 
 ## libopus
 
@@ -15,9 +15,19 @@
 cd third-party/opus && shasum -a 256 -c SHA256SUMS
 ```
 
+## MsQuic
+
+Windows 使用 [Microsoft.Native.Quic.MsQuic.OpenSSL 2.6.4](https://www.nuget.org/packages/Microsoft.Native.Quic.MsQuic.OpenSSL/2.6.4)（MIT）。随应用分发的运行库重命名为 `dfw_msquic.dll`，原许可与依赖声明位于 `licenses/msquic/`。
+
 ## SQLite
 
 `CSQLite` 是 SwiftPM 的 system library，链接 macOS 自带的 `libsqlite3`。项目的 SQLite 属于公有领域，不随应用复制二进制，也不修改系统库。
+
+## Windows 图片文字识别和手机扫码传输
+
+- [TesseractOCR 5.5.8](https://www.nuget.org/packages/TesseractOCR/5.5.8)、[简体中文模型](https://www.nuget.org/packages/TesseractOCR.Languages.ChineseSimplified/1.0.0)和[英文模型](https://www.nuget.org/packages/TesseractOCR.Languages.English/1.0.0)采用 Apache-2.0。识别在本机运行，使用模型包提供的 `tessdata_fast` 数据。安装目录下的 `licenses` 保留上游 Tesseract 与 Leptonica 原生库许可。
+- [QRCoder 1.9.0](https://www.nuget.org/packages/QRCoder/1.9.0) 在本机生成二维码，采用 MIT 许可证。© 2013–2025 Raffael Herrmann，© 2024–2025 Shane Krueger。许可原文随安装包分发在 `licenses/QRCoder.txt`。
+- 局域网接收服务使用 [ASP.NET Core Kestrel](https://github.com/dotnet/aspnetcore)，由 Microsoft.AspNetCore.App 框架随 Windows 自包含发布包分发。
 
 ## 图标与图形
 

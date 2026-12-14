@@ -35,6 +35,10 @@ public interface IAppShell
     void SetFileShelfEnabled(bool enabled);
     void SetSettingsBreadcrumb(SettingsTab tab);
     void ShowToast(string message);
+    uint HistoryDays { get; }
+    uint HistoryCapacityMiB { get; }
+    bool ImageOcrEnabled { get; }
+    bool SetHistoryPolicy(uint days, uint capacityMiB, bool ocr);
     Task ConfirmHistoryCleanupAsync(XamlRoot? root, int? days = null);
     void OpenQuickPreview(ClipboardItem item);
     void OpenUpdateSheet();

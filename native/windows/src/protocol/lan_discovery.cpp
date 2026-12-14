@@ -1,4 +1,5 @@
 #include "protocol/lan_discovery.hpp"
+#include "protocol/mdns.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -381,6 +382,7 @@ bool LanDiscoveryService::start(const DeviceId& localId,
     beaconSock_ = openUdpSocket(beaconPort_, true);
     scannerSock_ = openUdpSocket(0, false);
     if (beaconSock_ == -1 && scannerSock_ == -1) return false;
+    refreshMdns();
 #endif
     running_ = true;
     lastRefreshMs_ = 0;
@@ -393,6 +395,9 @@ void LanDiscoveryService::stop() {
     cancelWakeup();
 #ifdef _WIN32
     closeUdpSocket(beaconSock_);
+    closeUdpSocket(mdnsSock_);
+    mdnsInterfaces_.clear();
+    lastMdnsReply_ = 0;
     closeUdpSocket(scannerSock_);
     closeUdpSocket(wakeupSock_);
 #endif
@@ -492,6 +497,9 @@ std::optional<LanDiscoveryService::WakeupResult> LanDiscoveryService::poll(std::
     if (!running_) return std::nullopt;
     pollBeaconSocket(nowMs);
     pollScannerSocket(nowMs);
+#ifdef _WIN32
+    pollMdns(nowMs);
+#endif
 
     // Handle active pairRequest wakeup
     std::optional<WakeupResult> wakeupOutcome;
@@ -662,6 +670,7 @@ void LanDiscoveryService::pollScannerSocket(std::uint64_t nowMs) {
 
 void LanDiscoveryService::sendBroadcastAdvertisements() {
 #ifdef _WIN32
+    sendMdns(false);
     if (beaconSock_ == -1) return;
     bool hasPairing = false;
     for (const auto& ad : ads_) {
@@ -695,6 +704,8 @@ void LanDiscoveryService::sendBroadcastAdvertisements() {
 void LanDiscoveryService::sendBroadcastAndArpQueries(std::uint64_t nowMs) {
     (void)nowMs;
 #ifdef _WIN32
+    refreshMdns();
+    sendMdns(true);
     if (scannerSock_ == -1) return;
     Bytes payload;
     try {
@@ -784,6 +795,79 @@ void LanDiscoveryService::sendUdp(std::intptr_t sock, const Bytes& payload,
     (void)port;
 #endif
 }
+
+#ifdef _WIN32
+void LanDiscoveryService::refreshMdns() {
+    auto interfaces = enumerateWin32IPv4Interfaces();
+    if (mdnsSock_ != -1 && sameLanInterfaces(mdnsInterfaces_, interfaces)) return;
+    closeUdpSocket(mdnsSock_);
+    mdnsInterfaces_.clear();
+    mdnsSock_ = openUdpSocket(mdns::port, true);
+    if (mdnsSock_ == -1) return; // UDP beacon discovery remains independent.
+    const SOCKET sock = static_cast<SOCKET>(mdnsSock_);
+    const DWORD ttl = 255;
+    setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+    for (const auto& iface : interfaces) {
+        ip_mreq membership{};
+        inet_pton(AF_INET, mdns::group, &membership.imr_multiaddr);
+        if (inet_pton(AF_INET, iface.address.c_str(), &membership.imr_interface) == 1 &&
+            setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                       reinterpret_cast<const char*>(&membership), sizeof(membership)) == 0)
+            mdnsInterfaces_.push_back(iface);
+    }
+}
+
+void LanDiscoveryService::sendMdns(bool query) {
+    if (mdnsSock_ == -1) return;
+    for (const auto& iface : mdnsInterfaces_) {
+        in_addr local{};
+        if (inet_pton(AF_INET, iface.address.c_str(), &local) != 1 ||
+            setsockopt(static_cast<SOCKET>(mdnsSock_), IPPROTO_IP, IP_MULTICAST_IF,
+                       reinterpret_cast<const char*>(&local), sizeof(local)) != 0) continue;
+        if (query) {
+            sendUdp(mdnsSock_, mdns::query(), mdns::group, mdns::port);
+            continue;
+        }
+        for (const auto& ad : ads_) {
+            if (!isValidDiscoveryDeviceName(ad.name)) continue;
+            sendUdp(mdnsSock_, mdns::announce(localId_, ad, ntohl(local.s_addr), beaconPort_),
+                    mdns::group, mdns::port);
+        }
+    }
+}
+
+void LanDiscoveryService::pollMdns(std::uint64_t nowMs) {
+    if (mdnsSock_ == -1) return;
+    std::uint8_t buffer[9000];
+    for (int count = 0; count < 8; ++count) {
+        sockaddr_in src{};
+        int size = sizeof(src);
+        const int n = ::recvfrom(static_cast<SOCKET>(mdnsSock_), reinterpret_cast<char*>(buffer),
+            sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&src), &size);
+        if (n <= 0) break;
+        const auto ip = ntohl(src.sin_addr.s_addr);
+        if (ntohs(src.sin_port) != mdns::port || isExcludedLanIPv4(ip)) continue;
+        const auto host = formatIPv4HostOrder(ip);
+        if (std::none_of(mdnsInterfaces_.begin(), mdnsInterfaces_.end(), [&](const auto& iface) {
+            auto addr = parseIPv4HostOrder(iface.address), mask = parseIPv4HostOrder(iface.netmask);
+            return addr && mask && *mask && ip != *addr && (ip & *mask) == (*addr & *mask);
+        })) continue;
+        try {
+            auto reply = mdns::parse({buffer, static_cast<std::size_t>(n)});
+            if (reply.requested && nowMs >= lastMdnsReply_ + 1000) {
+                lastMdnsReply_ = nowMs;
+                sendMdns(false);
+            }
+            for (const auto& p : reply.devices) {
+                if (p.sender == localId_ || p.sender == DeviceId{} ||
+                    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.name.c_str(), -1, nullptr, 0) <= 0) continue;
+                const auto key = deviceIdFingerprint(p.sender) + "|" + discoveryPurposeName(p.purpose);
+                if (entries_.size() < 256 || entries_.contains(key)) ingestAnnounce(p, host, nowMs);
+            }
+        } catch (const WireError&) { /* Ignore malformed multicast packets. */ }
+    }
+}
+#endif
 
 void LanDiscoveryService::ingestAnnounce(const LanDiscoveryPacket& pkt, const std::string& host,
                                          std::uint64_t nowMs) {
