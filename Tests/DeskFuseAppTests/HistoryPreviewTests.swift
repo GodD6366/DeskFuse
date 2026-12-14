@@ -67,12 +67,25 @@ struct HistoryPreviewTests {
         try await wait { displayedText() == "one.txt" }
         #expect(preview.close())
 
-        let size = NSSize(width: 800, height: 600)
-        let sample = NSImage(size: size, flipped: false) { rect in
-            NSColor.white.setFill(); rect.fill()
-            ("Preview 7429" as NSString).draw(at: NSPoint(x: 60, y: 300), withAttributes: [.font: NSFont.systemFont(ofSize: 72), .foregroundColor: NSColor.black])
-            return true
+        // Rasterize a document at a fixed resolution. A lazy NSImage drawing
+        // handler inherits the host screen's backing scale when encoded as TIFF.
+        let sample = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 1600, pixelsHigh: 1200,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        let context = try #require(NSGraphicsContext(bitmapImageRep: sample))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSColor.white.setFill()
+        NSRect(x: 0, y: 0, width: 1600, height: 1200).fill()
+        for (index, line) in ["Clipboard Preview", "Reference number 7429", "Select and copy the text."].enumerated() {
+            (line as NSString).draw(at: NSPoint(x: 140, y: 760 - index * 160), withAttributes: [
+                .font: NSFont(name: "Helvetica", size: 96) ?? NSFont.systemFont(ofSize: 96),
+                .foregroundColor: NSColor.black,
+            ])
         }
+        NSGraphicsContext.restoreGraphicsState()
         let imageID = try await session.insertImage(try #require(sample.tiffRepresentation))
         let images = try await session.rows(query: "", favorites: false)
         let imageRow = try #require(images.first { $0.id == imageID })
@@ -100,7 +113,8 @@ struct HistoryPreviewTests {
             }
             if ImageAnalyzer.isSupported {
                 try await wait("\(name) preview missing VisionKit analysis") { overlay.analysis != nil }
-                try #require(overlay.analysis?.transcript.contains("7429") == true, "Missing sample digits in \(name) preview")
+                let transcript = try #require(overlay.analysis?.transcript)
+                try #require(transcript.contains("7429"), "Missing sample digits in \(name) preview")
             }
         }
         preview.toggle(entry: imageRow, runtime: runtime, onError: fail)
