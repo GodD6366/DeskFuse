@@ -1296,7 +1296,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                     Fill = peerCopy.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFTertiaryTextBrush"),
                     VerticalAlignment = VerticalAlignment.Center,
                 });
-                row.Children.Add(new TextBlock
+                var peerLabel = new TextBlock
                 {
                     Text = peerCopy.DisplayName,
                     FontSize = FontCaption,
@@ -1304,10 +1304,12 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                     MaxLines = 1,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     VerticalAlignment = VerticalAlignment.Center,
-                });
-                row.Children.Add(DFIcons.Make(DFIconKind.ChevronRight, 11, DFTheme.Brush("DFSecondaryTextBrush")));
-                Grid.SetColumn(row.Children[1], 1);
-                Grid.SetColumn(row.Children[2], 2);
+                };
+                Grid.SetColumn(peerLabel, 1);
+                row.Children.Add(peerLabel);
+                var peerChevron = DFIcons.Make(DFIconKind.ChevronRight, 11, DFTheme.Brush("DFSecondaryTextBrush"));
+                Grid.SetColumn(peerChevron, 2);
+                row.Children.Add(peerChevron);
                 var rowButton = new Button
                 {
                     Content = row,
