@@ -27,15 +27,15 @@ python3 -m unittest discover -s scripts/tests -v
 
 ## CI 与 Actions 规则
 
-自托管 macOS runner 同时承担 Developer ID 签名与公证，因此 workflow 修改必须遵守：
+CI 和发布均运行在 GitHub 标准托管 runner 上。Developer ID 签名和公证只在发行任务中执行。
 
-- **可信边界**：自托管 macOS runner 只执行可信代码——push main、维护者手动 `workflow_dispatch`，以及同仓库分支且非 Dependabot 的 PR。fork PR 和 Dependabot PR 只在 GitHub-hosted runner 上跑静态检查（actionlint、Gitleaks、仓库边界）；维护者审阅代码后，把分支推到本仓库或手动触发 CI 完成完整验证。
+- **可信边界**：完整 CI 适用于 push main、维护者手动 `workflow_dispatch`，以及同仓库分支且非 Dependabot 的 PR。fork PR 和 Dependabot PR 只在 GitHub-hosted runner 上跑静态检查（actionlint、Gitleaks、仓库边界）；维护者审阅代码后，把分支推到本仓库或手动触发 CI 完成完整验证。
 - **禁止的触发器**：不得使用 `pull_request_target`、`workflow_run` 或 `issue_comment` 等以基础仓库权限运行 PR 代码的触发方式；不得把 `github.event.*` 中的 PR 标题、分支名等外部输入直接插入 `run:`，一律经 `env:` 传入并加引号。
 - **最小权限**：workflow 顶层固定 `permissions: contents: read`。写权限只在 job 级声明并说明理由（Pages deploy 的 `pages: write`、`id-token: write`）。Apple 签名／公证 secrets 只放在 `release` environment。
 - **凭据落盘**：`actions/checkout` 默认设置 `persist-credentials: false`；需要 `git push` 的 job 才例外。签名材料在 `always()` 步骤中清理。
 - **依赖固定**：第三方 action 一律使用完整 commit SHA 并在注释中标注版本，由 Dependabot 升级；CI 工具下载必须校验 SHA-256。
 - **构建缓存**：SwiftPM 的 `.build/` 与并行 worker 的 `.build-workers/` 都在仓库内且被忽略，按 job 或子目录隔离，不要在 runner 上共享同一个 scratch 目录。
-- **runner 标签**：新增自托管标签时同步 `.github/actionlint.yaml`；不要给自托管 runner 添加与 GitHub-hosted 镜像同名的标签。
+- **runner 标签**：macOS 使用 GitHub 托管的 `xcode-27`。更换镜像时同步更新 CI、发行工作流、`config/distribution.json` 和 actionlint 的标签配置。
 
 ## 结构和变更边界
 
