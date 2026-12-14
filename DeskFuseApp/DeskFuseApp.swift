@@ -72,6 +72,7 @@ final class MainRunLoopTerminationScheduler {
 final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    private let keepAwakeItem = NSMenuItem(title: "保持唤醒", action: nil, keyEquivalent: "")
     private var controller: HistoryWindowController?
     private lazy var audioComponents = AudioComponentsModel(mayStart: { [weak self] in
         guard let self else { return false }
@@ -268,9 +269,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         openShelf.target = self
         menu.addItem(openShelf)
         addRemoteMenus(to: menu)
-        let keepAwake = NSMenuItem(title: "保持唤醒", action: #selector(toggleKeepAwake), keyEquivalent: "")
-        keepAwake.target = self
-        menu.addItem(keepAwake)
+        keepAwakeItem.submenu = makeKeepAwakeMenu()
+        menu.addItem(keepAwakeItem)
         let appearanceItem = NSMenuItem(title: "外观", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "外观")
         for mode in NativeAppearanceMode.allCases {
@@ -302,15 +302,25 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             item.state = raw == current ? .on : .off
             return !maintenanceActive && runtime?.preferencesLoaded == true
         }
-        guard item.action == #selector(toggleKeepAwake) else { return true }
-        item.title = runtime?.keepAwake.unavailable == true ? "保持唤醒（未生效）" : "保持唤醒"
-        item.state = (runtime?.keepAwake.mode ?? .off) == .off ? .off : .on
+        guard item.action == #selector(selectKeepAwake(_:)) else { return true }
+        let mode = item.representedObject as? NativeKeepAwake.Mode
+        item.state = mode == (runtime?.keepAwake.mode ?? .off) ? .on : .off
         return !maintenanceActive && runtime?.canChangeKeepAwake == true
     }
 
-    @objc private func toggleKeepAwake() {
-        guard !maintenanceActive, let runtime else { return }
-        runtime.setKeepAwake(runtime.keepAwake.mode == .off ? .manual(runtime.preferences.keepAwakeManualDuration) : .off)
+    func makeKeepAwakeMenu() -> NSMenu {
+        let menu = NSMenu(title: "保持唤醒")
+        for option in KeepAwakeMenu.options {
+            let item = menu.addItem(withTitle: option.title, action: #selector(selectKeepAwake(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = option.value
+        }
+        return menu
+    }
+
+    @objc private func selectKeepAwake(_ sender: NSMenuItem) {
+        guard !maintenanceActive, let mode = sender.representedObject as? NativeKeepAwake.Mode else { return }
+        runtime?.setKeepAwake(mode)
     }
 
     @objc private func selectAppearance(_ sender: NSMenuItem) {
@@ -325,6 +335,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         let isRightClick = event?.type == .rightMouseUp
             || (event?.modifierFlags.contains(.control) == true)
         if isRightClick, let menu = statusMenu {
+            keepAwakeItem.title = runtime?.keepAwake.unavailable == true ? "保持唤醒（未生效）" : "保持唤醒"
             statusItem?.menu = menu
             sender.performClick(nil)
             statusItem?.menu = nil

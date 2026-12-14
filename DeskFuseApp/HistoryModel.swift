@@ -30,8 +30,8 @@ final class AppRuntime: ObservableObject {
     }
     @Published private(set) var preferences = NativePreferences() {
         didSet {
-            if preferences.keepAwakeDuringInput != oldValue.keepAwakeDuringInput {
-                keepAwake.applyAutomaticPreference(preferences.keepAwakeDuringInput)
+            if preferences.keepAwakeMode != oldValue.keepAwakeMode {
+                keepAwake.select(preferences.keepAwakeMode)
             }
         }
     }
@@ -354,11 +354,11 @@ final class AppRuntime: ObservableObject {
 
     func setKeepAwake(_ mode: NativeKeepAwake.Mode) {
         guard canChangeKeepAwake else { return }
-        keepAwake.select(mode)
-        var next = preferences
-        next.keepAwakeDuringInput = mode == .duringInput
-        if case let .manual(duration) = mode { next.keepAwakeManualDuration = duration }
-        if next != preferences { updatePreferences(next) }
+        if preferences.keepAwakeMode == mode {
+            keepAwake.select(mode) // Retry a failed assertion without rewriting preferences.
+        } else {
+            updatePreferences { $0.keepAwakeMode = mode }
+        }
     }
 
     func updatePreferences(_ mutate: (inout NativePreferences) -> Void) {
