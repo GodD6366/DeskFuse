@@ -541,7 +541,7 @@ public sealed partial class MainWindow : Window, IAppShell
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));
         var localAddrSig = string.Join(",", state.LocalAddresses.Select(a => $"{a.Label}:{a.Address}"));
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";
-        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.FileShelfEnabled}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
+        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.FileShelfEnabled}|{state.PeerFingerprint}|{state.ClipboardFilesEnabled}|{state.ClipboardNoticeRevision}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
 
         bool historyChanged = force || state.HistoryRevision != _lastHistoryRevision;
         if (historyChanged)
@@ -551,6 +551,8 @@ public sealed partial class MainWindow : Window, IAppShell
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
 
+        if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
+            ShowToast(state.ClipboardNotice);
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
             state.InputControllerName == CurrentState.InputControllerName) return;
         _lastStateSignature = stateSig;
@@ -1501,6 +1503,23 @@ public sealed partial class MainWindow : Window, IAppShell
         InitializeWithWindow.Initialize(picker, _hwnd);
         var file = await picker.PickSingleFileAsync();
         return file?.Path;
+    }
+
+    public async Task<string[]> PickOpenFilesAsync()
+    {
+        var picker = new FileOpenPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        var files = await picker.PickMultipleFilesAsync();
+        return files?.Select(file => file.Path).ToArray() ?? Array.Empty<string>();
+    }
+
+    public async Task<string?> PickFolderAsync()
+    {
+        var picker = new FolderPicker();
+        picker.FileTypeFilter.Add("*");
+        InitializeWithWindow.Initialize(picker, _hwnd);
+        return (await picker.PickSingleFolderAsync())?.Path;
     }
 
     public async Task<string?> PickSaveFileAsync(string suggestedFileName)

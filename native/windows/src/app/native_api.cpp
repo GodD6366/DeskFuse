@@ -229,6 +229,9 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
             }
             root["localAddresses"] = Json(std::move(addrs));
         }
+        root["clipboardFilesEnabled"] = Json(s.clipboardFilesEnabled);
+        root["clipboardNoticeRevision"] = Json(static_cast<std::int64_t>(s.clipboardNoticeRevision));
+        root["clipboardNotice"] = Json(s.clipboardNotice);
         root["fileShelfEnabled"] = Json(s.fileShelfEnabled);
         root["clipboardEnabled"] = Json(s.clipboardEnabled);
         root["inputAllowed"] = Json(s.inputAllowed);
@@ -659,13 +662,13 @@ DFW_API int dfw_pump_remote_desktop(DfwHandle* handle) {
     }
 }
 
-static void shelfCommand(DfwHandle* handle, EngineCommand::Kind kind, const char* array, const char* peer = nullptr) {
+static void fileCommand(DfwHandle* handle, EngineCommand::Kind kind, const char* array, const char* peer = nullptr) {
     if (!handle || !handle->engine) return;
     EngineCommand command{.kind = kind};
     if (peer) command.itemId = peer;
     if (array) {
         auto json = Json::parse(array);
-        if (!json || !json->isArray() || json->asArray().size() > 128) return;
+        if (!json || !json->isArray() || json->asArray().size() > (kind == EngineCommand::Kind::sendFile ? 4096u : 128u)) return;
         for (const auto& value : json->asArray()) {
             if (!value.isString() || value.asString().empty()) return;
             command.itemIds.push_back(value.asString());
@@ -673,7 +676,7 @@ static void shelfCommand(DfwHandle* handle, EngineCommand::Kind kind, const char
     }
     handle->engine->post(std::move(command));
 }
-DFW_API void dfw_shelf_reveal(DfwHandle* handle) { shelfCommand(handle, EngineCommand::Kind::shelfReveal, nullptr); }
+DFW_API void dfw_shelf_reveal(DfwHandle* handle) { fileCommand(handle, EngineCommand::Kind::shelfReveal, nullptr); }
 DFW_API void dfw_shelf_reveal_at(DfwHandle* handle, double anchor_x, double anchor_y) {
     if (!handle || !handle->engine) return;
     EngineCommand command;
@@ -683,11 +686,18 @@ DFW_API void dfw_shelf_reveal_at(DfwHandle* handle, double anchor_x, double anch
     command.dy = anchor_y;
     handle->engine->post(std::move(command));
 }
-DFW_API void dfw_shelf_hide(DfwHandle* handle) { shelfCommand(handle, EngineCommand::Kind::shelfHide, nullptr); }
-DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json) { shelfCommand(handle, EngineCommand::Kind::shelfAdd, paths_json); }
-DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json) { shelfCommand(handle, EngineCommand::Kind::shelfRemove, ids_json); }
+DFW_API void dfw_shelf_hide(DfwHandle* handle) { fileCommand(handle, EngineCommand::Kind::shelfHide, nullptr); }
+DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json) { fileCommand(handle, EngineCommand::Kind::shelfAdd, paths_json); }
+DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json) { fileCommand(handle, EngineCommand::Kind::shelfRemove, ids_json); }
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json) {
-    if (peer_key && *peer_key) shelfCommand(handle, EngineCommand::Kind::shelfSend, ids_json, peer_key);
+    if (peer_key && *peer_key) fileCommand(handle, EngineCommand::Kind::shelfSend, ids_json, peer_key);
+}
+DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json) {
+    if (paths_json) fileCommand(handle, EngineCommand::Kind::sendFile, paths_json);
+}
+DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled) {
+    if (handle && handle->engine && peer && *peer)
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setClipboardFiles, .enabled = enabled != 0, .itemId = peer});
 }
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8) {
     if (!handle || !handle->engine || !source_path_utf8 || !*source_path_utf8) return;

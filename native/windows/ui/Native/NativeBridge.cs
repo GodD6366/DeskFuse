@@ -282,6 +282,21 @@ public sealed class NativeBridge : IDisposable
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_remove(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string ids);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_send(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, [MarshalAs(UnmanagedType.LPUTF8Str)] string ids);
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_send_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_clipboard_files_enabled(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int enabled);
+
+    public void SendFiles(string[] paths)
+    {
+        if (_handle != IntPtr.Zero && paths.Length > 0) dfw_send_files(_handle, JsonSerializer.Serialize(paths));
+    }
+
+    public void SetClipboardFilesEnabled(string peer, bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_clipboard_files_enabled(_handle, peer, enabled ? 1 : 0);
+    }
+
     public void SendFile(string sourcePath)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(sourcePath)) return;

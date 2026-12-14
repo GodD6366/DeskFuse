@@ -20,6 +20,20 @@ public sealed class FilesPage : UserControl, IRefreshablePage
 
     private readonly StackPanel _rootStack = new() { Spacing = 14, MaxWidth = 1040 };
 
+    private void SendSelection(string[] paths)
+    {
+        if (paths.Length == 0) return;
+        if (!CanSendNow) { _shell.ShowToast("连接或传输状态已变化，请重新选择"); return; }
+        if (paths.Length > 4096 || paths.Any(string.IsNullOrWhiteSpace))
+        {
+            _shell.ShowToast("请选择有本地路径的文件或文件夹，最多 4096 项");
+            return;
+        }
+        _shell.Engine.SendFiles(paths);
+        _shell.ShowToast($"正在准备发送 {paths.Length} 个项目");
+        _shell.RefreshNow();
+    }
+
     public FilesPage(IAppShell shell)
     {
         _shell = shell;
@@ -256,15 +270,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             dropZone.BorderBrush = DFTheme.Brush("DFDashedBorderBrush");
             if (!CanSendNow || !e.DataView.Contains(StandardDataFormats.StorageItems)) return;
             var items = await e.DataView.GetStorageItemsAsync();
-            var file = items.OfType<StorageFile>().FirstOrDefault();
-            if (file is null)
-            {
-                _shell.ShowToast("当前版本仅支持发送单个普通文件");
-                return;
-            }
-            _shell.Engine.SendFile(file.Path);
-            _shell.ShowToast($"正在准备发送 {file.Name}");
-            _shell.RefreshNow();
+            SendSelection(items.Select(item => item.Path).ToArray());
         };
 
         var dropStack = new StackPanel
@@ -287,7 +293,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         dropStack.Children.Add(new TextBlock
         {
             Text = CanSendNow
-                ? $"把文件拖到这里，或点击选择发送给 {_state.DisplayPeerName}"
+                ? $"拖入文件或文件夹，发送给 {_state.DisplayPeerName}"
                 : (_state.Connected ? "当前有一条传输任务进行中，或对端版本不支持文件传输" : "连接已配对的 Mac 后即可直接拖拽收发文件"),
             FontSize = 13.5,
             FontWeight = FontWeights.Medium,
@@ -307,9 +313,11 @@ public sealed class FilesPage : UserControl, IRefreshablePage
 
         // Send footer bar
         var sendFooter = new Grid();
+        sendFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        sendFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         sendFooter.Children.Add(new TextBlock
         {
-            Text = "支持双向收发单个普通文件，发送过程隔离在独立数据流，不影响剪贴板与键鼠",
+            Text = "支持多选文件，也可拖入文件夹",
             FontSize = 12,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -328,15 +336,22 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         chooseBtn.Content = chooseContent;
         chooseBtn.Click += async (_, _) =>
         {
-            var path = await _shell.PickOpenFileAsync();
-            if (!string.IsNullOrWhiteSpace(path))
-            {
-                _shell.Engine.SendFile(path);
-                _shell.ShowToast($"正在准备发送 {System.IO.Path.GetFileName(path)}");
-                _shell.RefreshNow();
-            }
+            SendSelection(await _shell.PickOpenFilesAsync());
         };
-        sendFooter.Children.Add(chooseBtn);
+        var folderBtn = new Button
+        {
+            Style = DFTheme.Style("DFSecondaryButton"), Content = "选择文件夹…", IsEnabled = CanSendNow,
+        };
+        folderBtn.Click += async (_, _) =>
+        {
+            var path = await _shell.PickFolderAsync();
+            if (path is not null) SendSelection(new[] { path });
+        };
+        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        actions.Children.Add(folderBtn);
+        actions.Children.Add(chooseBtn);
+        Grid.SetColumn(actions, 1);
+        sendFooter.Children.Add(actions);
         sendSection.Children.Add(sendFooter);
 
         mainStack.Children.Add(sendSection);

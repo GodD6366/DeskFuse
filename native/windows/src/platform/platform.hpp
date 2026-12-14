@@ -19,6 +19,7 @@ struct ClipboardSnapshot {
     std::uint64_t serial = 0;
     std::map<std::string, Bytes> formats;
     bool isOwnPublication = false;
+    std::vector<std::filesystem::path> files;
 };
 
 enum class ClipboardReadStatus {
@@ -93,6 +94,9 @@ class Platform {
     virtual bool clipboardMayHaveChanged() { return true; }
     virtual std::uint64_t clipboardSerial() = 0;
     virtual ClipboardReadResult readClipboard() = 0;
+    virtual ClipboardReadResult readClipboardWithFiles() { return readClipboard(); }
+    virtual bool clipboardContainsFiles() { return false; }
+    virtual bool writeClipboardFiles(const std::vector<std::filesystem::path>&, std::uint64_t) { return false; }
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;
     virtual Bytes imagePixelHash(const Bytes& imageBytes, ImageShiftSignature* = nullptr) {
         (void)imageBytes;

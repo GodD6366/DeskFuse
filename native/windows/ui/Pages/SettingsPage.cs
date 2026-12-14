@@ -43,7 +43,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 _state.DisplayPeerName, _state.LocalDeviceName, _state.DataDirectory) !=
                 (state.FileShelfEnabled, state.ClipboardEnabled, state.InputRoleState, state.ScreenCrossingEnabled,
                 state.DisplayPeerName, state.LocalDeviceName, state.DataDirectory),
-            SettingsTab.Clipboard => !ReferenceEquals(_history, history) || _state.ClipboardEnabled != state.ClipboardEnabled,
+            SettingsTab.Clipboard => !ReferenceEquals(_history, history) || _state.ClipboardEnabled != state.ClipboardEnabled ||
+                _state.ClipboardFilesEnabled != state.ClipboardFilesEnabled || _state.PeerFingerprint != state.PeerFingerprint,
             SettingsTab.Logs => !_state.Log.SequenceEqual(state.Log),
             _ => false,
         };
@@ -242,6 +243,11 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             _shell.RefreshNow();
         });
 
+        var peer = _state.PeerFingerprint;
+        var filesToggle = MakeSwitch(_state.ClipboardFilesEnabled, on => _shell.Engine.SetClipboardFilesEnabled(peer, on));
+        filesToggle.IsEnabled = _state.ClipboardEnabled && !string.IsNullOrEmpty(peer);
+        AutomationProperties.SetName(filesToggle, "跨设备复制文件");
+
         var clearBtn = new Button { Style = DFTheme.Style("DFDangerButton"), Content = "清理剪贴板历史", MinHeight = 30 };
         clearBtn.Click += async (_, _) => await _shell.ConfirmHistoryCleanupAsync(XamlRoot);
 
@@ -300,7 +306,9 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _contentStack.Children.Add(MakeSection("剪贴板历史弹窗", shortcutRows.ToArray()));
         _contentStack.Children.Add(MakeSection("剪贴板同步与历史", new UIElement[]
         {
-            MakeSettingRow("跨设备同步文本与图片", "单次跨设备同步上限 1 MiB；本地历史记录仍会保留全部常规复制内容。", clipToggle),
+            MakeSettingRow("跨设备同步文本与图片", "超过 1 MiB 时通过当前设备的独立连接传输，单次最多 160 MiB。", clipToggle),
+            MakeSettingRow("跨设备复制文件", string.IsNullOrEmpty(peer) ? "请先配对设备。" :
+                $"开启剪贴板同步后，自动与 {_state.DisplayPeerName} 共享复制的本机文件和文件夹。接收完成后可粘贴，缓存上限 1 GiB。", filesToggle),
             MakeValueRow("历史记录总数", $"{_history.Counts.Total:N0} 条（文字 {_history.Counts.Text} · 图片 {_history.Counts.Image} · 链接 {_history.Counts.Link}）"),
             MakeValueRow("收藏与列表", $"已收藏 {_history.Counts.Favorite} 条 · 自定义列表 {_history.Lists.Count} 个"),
             MakeSettingRow("清理本地历史缓存", "释放历史磁盘空间，不会删除已收藏或列表中的条目。", clearBtn),
@@ -499,7 +507,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             MakeValueRow("传输与安全", "TLS 1.3 · 双向证书互信 · deskfuse/2-tcp"),
             MakeValueRow("已接入核心能力", "局域网自动发现与双向配对 · 剪贴板历史与同步 · 双向键鼠共享 · Mac 远程桌面 · 局域网文件传输"),
-            MakeValueRow("当前已知边界", "暂未包含 QUIC 传输、Windows 桌面反向串流与文件夹传输"),
+            MakeValueRow("当前已知边界", "Windows 作为被控端仅支持物理桌面。虚拟屏和独立应用窗口需连接支持这些功能的 Mac。"),
         }));
     }
 

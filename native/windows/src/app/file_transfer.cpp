@@ -236,12 +236,15 @@ struct FileTransfer::Impl {
     struct Pull { std::size_t file; std::uint64_t chunk; Uuid request; };
     std::deque<Pull> pulls;
     std::size_t fileIndex = 0;
-    std::filesystem::path sourceParent;
+    // Each manifest root may have a different local parent. Never put those paths on the wire.
+    std::map<std::string, std::filesystem::path> sourceParents;
+    bool clipboard = false;
     std::map<Uuid, std::size_t> serving;
 
     void openSource(std::size_t index) {
         source.close(); source.clear();
-        auto path = sourceParent;
+        const auto& name = file->entries[index].name;
+        auto path = sourceParents.at(name.substr(0, name.find('/')));
         for (const auto& part : portablePath(file->entries[index].name)) {
             path /= part;
 #ifdef _WIN32
@@ -276,7 +279,7 @@ struct FileTransfer::Impl {
         downloads = false; destination.clear(); file.reset(); shelfItem.reset(); stream = 0;
         input.clear(); inputOffset = 0;
         linkMode = false; requestActive = false;
-        pulls.clear(); serving.clear(); fileIndex = 0; sourceParent.clear(); outOfOrderChunks.clear();
+        pulls.clear(); serving.clear(); fileIndex = 0; sourceParents.clear(); clipboard = false; outOfOrderChunks.clear();
         nextExpectedChunk = nextPullChunk = hashed = 0;
         sourceOffset = 0; sourceOffsetValid = false;
     }
@@ -511,30 +514,45 @@ void FileTransfer::connect(Binding binding) { disconnect(); impl_->binding = bin
 void FileTransfer::disconnect() { impl_->clear(); impl_->binding.reset(); impl_->state = {}; }
 
 bool FileTransfer::send(std::filesystem::path path, std::optional<Uuid> shelfItem) {
+    return sendMany({std::move(path)}, false, shelfItem);
+}
+
+bool FileTransfer::sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard,
+                            std::optional<Uuid> shelfItem) {
     auto& job = *impl_;
-    if (!job.binding || job.file) return false;
+    if (!job.binding || job.file || paths.empty() || paths.size() > 4096) return false;
     try {
-        const auto utf8 = path.filename().u8string();
+        const auto utf8 = paths.front().filename().u8string();
         std::string name(utf8.begin(), utf8.end());
+        if (paths.size() > 1) name = std::to_string(paths.size()) + " 个项目";
+        job.clipboard = clipboard;
         job.state = {.phase = FileTransferPhase::preparing, .outgoing = true, .filename = name};
         job.linkMode = job.linkNegotiated();
         File manifest; manifest.id = randomUuid();
         manifest.chunk = job.linkMode && job.callbacks.largeChunks && job.callbacks.largeChunks() ? transferChunkLarge : transferChunkSmall;
-        job.sourceParent = path.parent_path();
+        std::filesystem::path parent;
         auto add = [&](const std::filesystem::path& entry) {
             const auto type = std::filesystem::symlink_status(entry);
 #ifdef _WIN32
             if (GetFileAttributesW(entry.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) throw WireError("不支持链接文件");
 #endif
             if ((!is_regular_file(type) && !is_directory(type)) || manifest.entries.size() >= 4096) throw WireError("只支持普通文件和最多 4096 项的文件夹");
-            auto relative = entry.lexically_relative(job.sourceParent).generic_u8string();
+            auto relative = entry.lexically_relative(parent).generic_u8string();
             manifest.entries.push_back({{relative.begin(), relative.end()}, is_directory(type), is_directory(type) ? 0 : std::filesystem::file_size(entry)});
         };
-        add(path);
-        if (manifest.entries.front().directory) {
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(path)) add(entry.path());
+        for (const auto& path : paths) {
+            if (!path.has_filename() || path.filename() == "." || path.filename() == "..")
+                throw WireError("请选择具体的文件或文件夹");
+            parent = path.parent_path();
+            add(path);
+            if (!job.sourceParents.emplace(manifest.entries.back().name, parent).second)
+                throw WireError("所选项目重名，请分开发送");
+            if (manifest.entries.back().directory) {
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(path)) add(entry.path());
+            }
         }
-        manifest.validate(); job.file = std::move(manifest);
+        manifest.validate();
+        job.file = std::move(manifest);
         job.source.rdbuf()->pubsetbuf(job.sourceBuf.data(), static_cast<std::streamsize>(job.sourceBuf.size()));
         job.shelfItem = shelfItem; job.state.offerId = job.file->id;
         job.state.totalBytes = job.file->size; job.activity = nowMs();
@@ -734,6 +752,7 @@ void FileTransfer::tick(std::uint64_t now) {
             if (job.fileIndex == job.file->entries.size()) {
                 job.file->hash = job.file->canonical();
                 auto offer = job.file->offer();
+                if (job.clipboard) offer[8] = 4;
                 if (job.shelfItem) { offer[8] = 7; offer.insert(offer.begin() + 9, job.shelfItem->begin(), job.shelfItem->end()); }
                 if (offer.size() > transferMaximumBody || !job.callbacks.sendControl(offer)) throw WireError("无法发送文件请求");
                 job.state.phase = FileTransferPhase::waitingForPeer;
