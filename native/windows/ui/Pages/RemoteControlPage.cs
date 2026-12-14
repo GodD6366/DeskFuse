@@ -460,7 +460,7 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
         display.PixelWidth > 0 && display.PixelHeight > 0 ? $"{display.PixelWidth} × {display.PixelHeight} px" :
         $"{display.Width} × {display.Height}";
 
-    private UIElement BuildLayout(List<RemoteDisplay> screens, Border details)
+    private Canvas BuildLayout(List<RemoteDisplay> screens, Border details)
     {
         var left = screens.Min(d => d.OriginX);
         var top = screens.Min(d => d.OriginY);
