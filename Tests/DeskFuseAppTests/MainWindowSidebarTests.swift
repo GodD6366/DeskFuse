@@ -32,7 +32,12 @@ struct MainWindowSidebarTests {
             let far = edge - Int(12 * scale)
             try #require(far >= 0)
             #expect(samples[near] > samples[far])
-            #expect(samples[far] <= 0.01)
+            // A rectangular clip replaces the fade with a hard edge (zero outside, or a
+            // full-strength line inside). Dark mode draws a 24 pt shadow at 0.34 opacity,
+            // so 12 pt out still holds ~3/255 alpha; compare against the near sample
+            // and allow that quantization instead of demanding exact transparency.
+            #expect(samples[far] < samples[near] * 0.35)
+            #expect(samples[far] <= 0.02)
         }
     }
 
