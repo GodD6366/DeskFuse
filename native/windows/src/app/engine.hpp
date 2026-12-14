@@ -51,6 +51,9 @@ struct TransferRecord {
     std::string savedPath;
     std::string error;
     std::uint64_t completedAtMs = 0;
+    // Only manual sends can be repeated. Source paths never leave the in-memory history.
+    std::string recipient;
+    std::shared_ptr<const std::vector<std::filesystem::path>> sources;
 };
 
 struct PendingPairRequest {
@@ -161,6 +164,9 @@ struct EngineCommand {
         sendFile,
         acceptFile,
         acceptToDownloads,
+        cancelTransfer,
+        resendTransfer,
+        removeTransferRecord,
         declineFile,
         copyHistoryItem,
         toggleFavorite,
@@ -593,6 +599,9 @@ class Engine {
     FileTransferPhase lastTransferPhase_ = FileTransferPhase::disconnected;
     Uuid lastTransferOfferId_{};
     std::deque<TransferRecord> transferHistory_;
+    Uuid manualOffer_{};
+    std::string manualRecipient_;
+    std::shared_ptr<const std::vector<std::filesystem::path>> manualSources_;
     std::vector<DisplayDescriptor> localDisplays_;
     std::uint64_t lastDisplayPoll_ = 0;
     std::int64_t pingRttMs_ = -1;

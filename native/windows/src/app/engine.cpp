@@ -1098,15 +1098,48 @@ void Engine::handleCommand(const EngineCommand& command) {
             shelfDirectIds_.assign(command.itemIds.begin(), command.itemIds.end());
             tickShelfDirect(); break;
         }
+        case EngineCommand::Kind::removeTransferRecord:
+            std::erase_if(transferHistory_, [&](const auto& record) { return record.id == command.itemId; });
+            break;
+        case EngineCommand::Kind::resendTransfer:
         case EngineCommand::Kind::sendFile:
+            // The active device can change while the picker or the command queue is open.
+            if (!command.itemId.empty() && (!config_.trusted || command.itemId != deviceIdFingerprint(config_.peer))) {
+                appendLog("发送目标已变化，已取消此次发送。请重新选择设备。");
+                break;
+            }
             if (supportsTransfer()) {
-                if (command.itemIds.empty()) {
+                if (!command.itemId.empty()) {
+                    std::shared_ptr<const std::vector<std::filesystem::path>> sources;
+                    if (command.kind == EngineCommand::Kind::resendTransfer) {
+                        const auto record = std::find_if(transferHistory_.begin(), transferHistory_.end(),
+                            [&](const auto& item) { return item.id == command.auxText && item.recipient == command.itemId; });
+                        if (record == transferHistory_.end() || !record->sources) break;
+                        sources = record->sources;
+                    } else {
+                        auto paths = std::make_shared<std::vector<std::filesystem::path>>();
+                        for (const auto& item : command.itemIds) paths->push_back(toPath(item));
+                        sources = std::move(paths);
+                    }
+                    if (transfer_.sendMany(*sources)) {
+                        manualOffer_ = transfer_.snapshot().offerId;
+                        manualRecipient_ = command.itemId;
+                        manualSources_ = std::move(sources);
+                    }
+                } else if (command.itemIds.empty()) {
                     if (!command.path.empty()) transfer_.send(command.path);
                 } else {
                     std::vector<std::filesystem::path> paths;
                     for (const auto& item : command.itemIds) paths.push_back(toPath(item));
                     transfer_.sendMany(paths);
                 }
+                if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            }
+            break;
+        case EngineCommand::Kind::cancelTransfer:
+            if (const auto task = transfer_.snapshot(); task.offerId == command.offerId &&
+                command.offerId != Uuid{} && (transfer_.isActiveTransfer() || task.phase == FileTransferPhase::waitingForPeer)) {
+                transfer_.cancel();
                 if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
             }
             break;
@@ -5557,7 +5590,7 @@ void Engine::observeTransferHistory() {
     if (terminal && (snap.phase != lastTransferPhase_ || snap.offerId != lastTransferOfferId_)) {
         if (!snap.filename.empty() || !snap.error.empty()) {
             TransferRecord rec;
-            rec.id = std::to_string(epochMs()) + "-" + std::to_string(transferHistory_.size());
+            rec.id = uuidString(randomUuid());
             rec.filename = snap.filename.empty() ? "文件传输" : snap.filename;
             rec.outgoing = snap.outgoing;
             rec.phase = snap.phase;
@@ -5565,10 +5598,15 @@ void Engine::observeTransferHistory() {
             rec.savedPath = pathUtf8(snap.savedPath);
             rec.error = snap.error;
             rec.completedAtMs = epochMs();
+            if (snap.outgoing && manualSources_ && snap.offerId == manualOffer_) {
+                rec.recipient = std::move(manualRecipient_);
+                rec.sources = std::move(manualSources_);
+            }
             transferHistory_.push_front(std::move(rec));
             while (transferHistory_.size() > 30) transferHistory_.pop_back();
         }
     }
+    if (manualSources_ && (terminal || snap.offerId != manualOffer_)) manualSources_.reset();
     lastTransferPhase_ = snap.phase;
     lastTransferOfferId_ = snap.offerId;
 }

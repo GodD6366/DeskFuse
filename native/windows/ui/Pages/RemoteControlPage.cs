@@ -12,142 +12,208 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
-using Windows.Foundation;
+using Microsoft.UI.Xaml.Automation;
 using Windows.UI;
 
 namespace DeskFuse.Windows;
 
-public sealed class RemoteControlPage : UserControl, IRefreshablePage
+public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
 {
     private readonly IAppShell _shell;
     private EngineState _state = new();
     private RemoteCatalog? _catalog;
     private bool _loading;
     private int _generation;
-    private string _search = "";
+    private uint? _selectedDisplay;
+    private string _category = "全部";
     private string? _draggedPeer;
     private List<string>? _peerOrder;
+    private TextBlock? _latency;
+    private readonly Dictionary<Button, TextBlock?> _tiles = new();
+    private static readonly string[] Categories = { "全部", "运行中", "效率", "开发", "社交", "创意", "工具", "其他" };
 
-    private readonly StackPanel _rootStack = new() { Spacing = 16, MaxWidth = 1040 };
+    private bool Available => _state.Trusted && _state.Connected && _state.RemoteViewAvailable;
+    private string Latency => _state.PingRttMs >= 0 ? $"{_state.PingRttMs} ms" : "在线";
 
     public RemoteControlPage(IAppShell shell)
     {
         _shell = shell;
-        Unloaded += (_, _) =>
+        InitializeComponent();
+        Refresh.Click += (_, _) => RefreshCatalog();
+        CloseAll.Click += (_, _) =>
         {
+            _shell.Engine.CloseRemoteDesktop();
             ++_generation;
-            _catalog = null;
             _loading = false;
-            _search = "";
-            _draggedPeer = null;
-            _rootStack.Children.Clear();
+            _shell.RefreshNow();
+            Rebuild();
         };
-        Loaded += (_, _) => Rebuild();
-        Content = new ScrollViewer
+        Search.TextChanged += (_, _) => FilterApplications();
+        AppTools.SizeChanged += (_, e) =>
         {
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            HorizontalScrollMode = ScrollMode.Disabled,
-            Padding = new Thickness(24, 16, 24, 24),
-            Content = _rootStack,
+            bool wide = e.NewSize.Width >= 920;
+            Grid.SetColumn(CategoryScroll, wide ? 2 : 0);
+            Grid.SetColumnSpan(CategoryScroll, wide ? 1 : 3);
+            Grid.SetRow(CategoryScroll, wide ? 0 : 1);
+            CategoryScroll.HorizontalAlignment = wide ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            AppTools.RowSpacing = wide ? 0 : 8;
         };
+        RegisterPropertyChangedCallback(VisibilityProperty, (_, _) =>
+        {
+            if (Visibility == Visibility.Collapsed) ResetCatalog();
+        });
+        Unloaded += (_, _) => ResetCatalog();
+    }
+
+    private void StopLoading()
+    {
+        ++_generation;
+        if (_loading) _shell.Engine.CancelRemoteCatalog();
+        _loading = false;
+    }
+
+    private void ResetCatalog()
+    {
+        StopLoading();
+        _catalog = null;
+        _selectedDisplay = null;
+        _draggedPeer = null;
+        _category = "全部";
+        Search.Text = "";
+        Stage.Child = null;
+        RunningApps.ItemsSource = InstalledApps.ItemsSource = null;
+        if (PageScroll.IsLoaded) PageScroll.ChangeView(null, 0, null, true);
     }
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
-        var changed = state.ActivePeerKey != _state.ActivePeerKey || state.RemoteViewAvailable != _state.RemoteViewAvailable;
-        if (changed)
-        {
-            ++_generation;
-            _loading = false;
-            _catalog = null;
-            _search = "";
-        }
-        // Keep focus, text selection and previews stable while ping and traffic counters update.
-        var redraw = changed || _state.Trusted != state.Trusted || _state.Connected != state.Connected ||
-            _state.RemoteViewOpen != state.RemoteViewOpen || _state.DisplayPeerName != state.DisplayPeerName ||
-            _state.LayoutRevision != state.LayoutRevision ||
-            !_state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))
-                .SequenceEqual(state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected)));
+        var changed = state.ActivePeerKey != _state.ActivePeerKey || state.RemoteViewAvailable != _state.RemoteViewAvailable ||
+            state.Connected != _state.Connected || state.Trusted != _state.Trusted;
+        var peersChanged = _state.DisplayPeerName != state.DisplayPeerName ||
+            !_state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected, p.IsPrimary))
+                .SequenceEqual(state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected, p.IsPrimary)));
+        var displaysChanged = _state.RemoteVirtualOpen != state.RemoteVirtualOpen ||
+            !_state.RemoteOpenDisplayIds.SequenceEqual(state.RemoteOpenDisplayIds);
+        var appsChanged = !_state.RemoteOpenAppIds.SequenceEqual(state.RemoteOpenAppIds);
         _state = state;
-        if (redraw || _rootStack.Children.Count == 0) Rebuild();
+        if (changed) ResetCatalog();
+        if (Visibility != Visibility.Visible) return;
+        if (Available && !_loading && _catalog == null)
+        {
+            RefreshCatalog();
+            return;
+        }
+        if (changed || Stage.Child == null) Rebuild();
+        else
+        {
+            // Keep search focus, selection and decoded previews across engine ticks.
+            if (peersChanged) PeerTrack.Child = BuildPeerTabs();
+            if (_latency != null) _latency.Text = Latency;
+            CloseAll.Visibility = Visible(state.RemoteViewOpen);
+            if (displaysChanged || peersChanged) BuildStage();
+            if (appsChanged)
+                foreach (var tile in _tiles.Keys) StyleTile(tile, (RemoteApplication)tile.Tag);
+        }
     }
 
-    public void OnThemeChanged() => Rebuild();
+    public void OnThemeChanged()
+    {
+        if (Visibility == Visibility.Visible) Rebuild();
+    }
+
+    private static Visibility Visible(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
     private void Rebuild()
     {
-        _rootStack.Children.Clear();
-
-        if (!_state.Trusted)
-        {
-            _rootStack.Children.Add(BuildUnpairedState());
-            return;
-        }
-
-        if (_state.Peers.Count > 1) _rootStack.Children.Add(BuildPeerTabs());
-        _rootStack.Children.Add(BuildPeerToolbar());
-
-        // Main Workstation Stage Card
-        _rootStack.Children.Add(BuildWorkstationCard());
-
-        if (_catalog?.Error is { Length: > 0 } error)
-            _rootStack.Children.Add(new TextBlock { Text = error, Foreground = DFTheme.Brush("DFWarningBrush"), TextWrapping = TextWrapping.Wrap });
-        if (_catalog?.Applications.Count > 0) _rootStack.Children.Add(BuildApplications(_catalog.Applications));
-
-        // Notes & Capabilities Card
-        _rootStack.Children.Add(BuildInfoCard());
+        Toolbar.Visibility = Visible(_state.Trusted);
+        CloseAll.Visibility = Visible(_state.RemoteViewOpen);
+        Refresh.IsEnabled = Available && !_loading;
+        Refresh.Content = _loading ? new ProgressRing { IsActive = true, Width = 16, Height = 16 }
+            : DFIcons.Make(DFIconKind.RefreshCw, 14, DFTheme.Brush("DFSecondaryTextBrush"));
+        PeerTrack.Child = _state.Trusted ? BuildPeerTabs() : null;
+        Notice.Text = _catalog?.Error ?? "";
+        Notice.Visibility = Visible(Notice.Text.Length > 0);
+        BuildStage();
+        Catalog.Visibility = Visible(Available);
+        if (Available) BuildApplications();
     }
 
-    private UIElement BuildUnpairedState()
+    private static StackPanel Row(double spacing = 6) => new()
     {
-        var card = new Border
+        Orientation = Orientation.Horizontal, Spacing = spacing, VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    private static TextBlock Label(string text, double size = 12, string brush = "DFSecondaryTextBrush", bool bold = false) => new()
+    {
+        Text = text, FontSize = size, Foreground = DFTheme.Brush(brush),
+        FontWeight = bold ? FontWeights.SemiBold : FontWeights.Normal,
+        VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
+    };
+
+    private static Ellipse Dot(string brush, double size = 7) => new()
+    {
+        Width = size, Height = size, Fill = DFTheme.Brush(brush), VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    private static Button ActionButton(string title, Action action, bool primary = false)
+    {
+        var button = new Button
         {
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(32, 56, 32, 56),
-            Margin = new Thickness(0, 24, 0, 0),
+            Content = title, Style = DFTheme.Style(primary ? "DFPrimaryCtaButton" : "DFGlassPillButton"),
+            Padding = new Thickness(12, 5, 12, 5), MinHeight = 30, FontSize = 13,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
         };
-        var stack = new StackPanel { Spacing = 12, HorizontalAlignment = HorizontalAlignment.Center, MaxWidth = 420 };
-        stack.Children.Add(new Border
+        button.Click += (_, _) => action();
+        return button;
+    }
+
+    private static void Describe(Button button, string name)
+    {
+        ToolTipService.SetToolTip(button, name);
+        AutomationProperties.SetName(button, name);
+    }
+
+    private static Border Heading(string title, string detail, bool active)
+    {
+        var row = Row();
+        row.Children.Add(Dot(active ? "DFSuccessBrush" : "DFTertiaryTextBrush"));
+        row.Children.Add(Label(title, 13, "DFPrimaryTextBrush", true));
+        if (detail.Length > 0) row.Children.Add(Label("·  " + detail));
+        return new Border
         {
-            Width = 56,
-            Height = 56,
-            CornerRadius = new CornerRadius(16),
-            Background = DFTheme.Brush("DFSubtleSurfaceBrush"),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Child = DFIcons.Make(DFIconKind.Monitor, 26, DFTheme.Brush("DFAccentBrush")),
-        });
-        stack.Children.Add(new TextBlock
-        {
-            Text = "还没有已配对的电脑",
-            FontSize = 17,
-            FontWeight = FontWeights.SemiBold,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-        });
-        stack.Children.Add(new TextBlock
-        {
-            Text = "先在设备页完成配对并连接另一台电脑，即可在这里打开远程桌面。",
-            FontSize = 13,
-            LineHeight = 20,
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-        });
-        var goBtn = new Button
-        {
-            Style = DFTheme.Style("DFPrimaryCtaButton"),
-            Content = "打开设备页配对",
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 8, 0, 0),
+            Background = DFTheme.Brush("DFGlassBlockFillBrush"), CornerRadius = new CornerRadius(15),
+            Padding = new Thickness(11, 5, 11, 5), Child = row,
         };
-        goBtn.Click += (_, _) => _shell.Navigate(NavPage.Devices);
-        stack.Children.Add(goBtn);
-        card.Child = stack;
-        return card;
+    }
+
+    private static StackPanel Status(string title, string description, bool loading = false, DFIconKind icon = DFIconKind.Monitor)
+    {
+        var stack = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 420, Spacing = 8,
+        };
+        stack.Children.Add(loading ? new ProgressRing { IsActive = true, Width = 24, Height = 24 }
+            : DFIcons.Make(icon, 26, DFTheme.Brush("DFTertiaryTextBrush")));
+        var text = Label(title, 15, "DFPrimaryTextBrush", true);
+        text.TextAlignment = TextAlignment.Center;
+        stack.Children.Add(text);
+        if (description.Length != 0)
+        {
+            var detail = Label(description, 13);
+            detail.TextWrapping = TextWrapping.Wrap;
+            detail.TextAlignment = TextAlignment.Center;
+            stack.Children.Add(detail);
+        }
+        return stack;
+    }
+
+    private static void Highlight(Button button, bool selected)
+    {
+        button.Background = selected ? DFTheme.Brush("DFGlassActivePillBrush") : new SolidColorBrush(Colors.Transparent);
+        button.BorderBrush = selected ? DFTheme.Brush("DFGlassBlockBorderBrush") : new SolidColorBrush(Colors.Transparent);
+        button.Foreground = DFTheme.Brush(selected ? "DFPrimaryTextBrush" : "DFSecondaryTextBrush");
+        button.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
     }
 
     private UIElement BuildPeerTabs()
@@ -163,15 +229,31 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
             int index = _peerOrder.IndexOf(p.DeviceKey);
             return index >= 0 ? index : int.MaxValue;
         }).ToList();
-        var tabs = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        if (peers.Count == 0)
+            peers.Add(new PeerStateInfo { Name = _state.DisplayPeerName, Connected = _state.Connected, IsPrimary = true });
+        _latency = null;
+        var tabs = Row(2);
         foreach (var peer in peers)
         {
+            var row = Row();
+            row.Children.Add(DFDeviceIcons.Create(peer.DisplayName, 20));
+            row.Children.Add(Dot(peer.Connected ? "DFSuccessBrush" : "DFTertiaryTextBrush"));
+            var name = Label(peer.DisplayName, 13, peer.IsPrimary ? "DFPrimaryTextBrush" : "DFSecondaryTextBrush", peer.IsPrimary);
+            name.MaxWidth = 180;
+            row.Children.Add(name);
+            if (!peer.Connected) row.Children.Add(Label("离线", 11));
+            else if (peers.Count == 1)
+            {
+                _latency = Label(Latency, 11);
+                row.Children.Add(_latency);
+            }
             var tab = new Button
             {
-                Content = peer.DisplayName + (peer.Connected ? "" : " · 离线"),
-                Style = DFTheme.Style(peer.IsPrimary ? "DFPrimaryCtaButton" : "DFSecondaryButton"),
-                AllowDrop = true, CanDrag = true,
+                Content = row, CornerRadius = new CornerRadius(15), Padding = new Thickness(10, 3, 10, 3),
+                AllowDrop = peers.Count > 1, CanDrag = peers.Count > 1,
             };
+            Highlight(tab, peer.IsPrimary);
+            Describe(tab, peer.DisplayName + (peer.Connected ? " · 在线" : " · 离线"));
             tab.Click += (_, _) =>
             {
                 if (peer.IsPrimary) return;
@@ -181,6 +263,13 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
                 {
                     _shell.ShowToast("请先关闭远程窗口、结束键鼠控制并完成文件传输，再切换设备。");
                     return;
+                }
+                if (_loading)
+                {
+                    // SelectPeer posts to the engine. The immediate poll can still describe the old peer.
+                    StopLoading();
+                    _catalog ??= new RemoteCatalog();
+                    Rebuild();
                 }
                 _shell.Engine.SelectPeer(peer.DeviceKey);
                 _shell.RefreshNow();
@@ -208,7 +297,7 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
                 try { File.WriteAllLines(path, keys); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 { _shell.ShowToast("设备顺序已调整，但未能保存。"); }
-                Rebuild();
+                PeerTrack.Child = BuildPeerTabs();
             };
             tabs.Children.Add(tab);
         }
@@ -221,11 +310,12 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
 
     private async void RefreshCatalog()
     {
-        if (_loading || !_state.RemoteViewAvailable) return;
+        if (_loading || !Available || Visibility != Visibility.Visible) return;
         var peer = _state.ActivePeerKey;
         if (!_shell.Engine.RequestRemoteCatalog(peer))
         {
-            _shell.ShowToast("请求失败，请检查对端连接。");
+            _catalog = new RemoteCatalog { Error = "请求失败，请检查设备连接后刷新。" };
+            Rebuild();
             return;
         }
         if (_shell is MainWindow window) window.StartRemotePump();
@@ -248,7 +338,7 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
             Rebuild();
             return;
         }
-        _loading = false;
+        StopLoading();
         _catalog = new RemoteCatalog { Error = "未收到远端回复，请检查连接并刷新。" };
         Rebuild();
     }
@@ -263,7 +353,7 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
         else _shell.ShowToast("无法打开远程窗口，请检查设备连接。最多同时打开 4 个窗口。");
     }
 
-    private static async void LoadPreview(Image image, string? data, int width)
+    private static async void LoadPreview(Image image, FrameworkElement fallback, string? data, int width)
     {
         if (string.IsNullOrWhiteSpace(data) || data.Length > 512 * 1024) return;
         try
@@ -277,423 +367,367 @@ public sealed class RemoteControlPage : UserControl, IRefreshablePage
             var bitmap = new BitmapImage { DecodePixelWidth = width };
             await bitmap.SetSourceAsync(stream);
             image.Source = bitmap;
+            fallback.Visibility = Visibility.Collapsed;
         }
         catch (Exception) { /* The text label remains usable when a preview is missing or corrupt. */ }
     }
 
-    private UIElement BuildLayout(List<RemoteDisplay> screens)
+    private void BuildStage()
+    {
+        Stage.MinHeight = 286;
+        if (!Available)
+        {
+            var status = !_state.Trusted
+                ? Status("还没有已配对的电脑", "在设备页配对另一台电脑后，就能打开它的桌面和应用。")
+                : !_state.Connected
+                    ? Status($"{_state.DisplayPeerName} 已离线", "连接设备后再查看远程桌面和应用。")
+                    : Status("对端未开放远程控制", "请在对端检查远程控制设置。");
+            var devices = ActionButton(!_state.Trusted ? "打开设备页配对" : "前往设备页",
+                () => _shell.Navigate(NavPage.Devices), true);
+            devices.HorizontalAlignment = HorizontalAlignment.Center;
+            status.Children.Add(devices);
+            Stage.Child = status;
+            return;
+        }
+
+        var screens = _catalog?.Displays;
+        var hasScreens = screens is { Count: > 0 };
+        var stage = new Grid { ColumnSpacing = 12 };
+        stage.ColumnDefinitions.Add(new ColumnDefinition());
+        stage.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        stage.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        stage.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var left = new Grid { Height = 260, RowSpacing = 8 };
+        left.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        left.RowDefinitions.Add(new RowDefinition());
+        var controls = Row(8);
+        controls.Children.Add(Heading("远程桌面", hasScreens ? $"{screens!.Count} 台显示器" :
+            _loading ? "正在读取" : "暂无预览", hasScreens));
+        var virtualTitle = _state.RemoteVirtualOpen ? "切到虚拟显示器" : "新建虚拟显示器";
+        var create = ActionButton(virtualTitle, () => OpenTarget(RemoteTargetKind.VirtualDesktop));
+        var createLabel = Row(4);
+        createLabel.Children.Add(DFIcons.Make(_state.RemoteVirtualOpen ? DFIconKind.ExternalLink : DFIconKind.Plus,
+            12, DFTheme.Brush("DFSecondaryTextBrush")));
+        createLabel.Children.Add(Label(virtualTitle, 12, "DFPrimaryTextBrush"));
+        create.Content = createLabel;
+        Describe(create, _state.RemoteVirtualOpen ? virtualTitle : "在支持虚拟显示器的 Mac 上打开虚拟桌面");
+        controls.Children.Add(create);
+        var hint = Label("点选查看，再点打开", 11, "DFTertiaryTextBrush");
+        controls.Children.Add(hint);
+        left.SizeChanged += (_, e) => hint.Visibility = Visible(hasScreens && e.NewSize.Width >= 440);
+        left.Children.Add(controls);
+        stage.Children.Add(left);
+        if (screens is { Count: > 0 })
+        {
+            var details = new Border
+            {
+                Background = DFTheme.Brush("DFGlassBlockFillBrush"), BorderBrush = DFTheme.Brush("DFGlassBlockBorderBrush"),
+                BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(13), Padding = new Thickness(14),
+            };
+            void ArrangeStage(double width)
+            {
+                var compact = width is > 0 and < 630;
+                Grid.SetColumn(details, compact ? 0 : 1);
+                Grid.SetRow(details, compact ? 1 : 0);
+                details.Width = compact ? double.NaN : 248;
+                stage.ColumnSpacing = compact ? 0 : 12;
+                stage.RowSpacing = compact ? 12 : 0;
+            }
+            ArrangeStage(Stage.ActualWidth - 26);
+            stage.SizeChanged += (_, e) => ArrangeStage(e.NewSize.Width);
+            stage.Children.Add(details);
+            var layout = BuildLayout(screens, details);
+            Grid.SetRow(layout, 1);
+            left.Children.Add(layout);
+        }
+        else
+        {
+            var status = _loading ? Status("正在读取屏幕…", _state.DisplayPeerName, true)
+                : Status("暂无可预览的屏幕", "可直接打开主屏，或在支持的 Mac 上新建虚拟显示器。");
+            var open = ActionButton("打开主屏", () => OpenTarget(RemoteTargetKind.DefaultDesktop), true);
+            open.HorizontalAlignment = HorizontalAlignment.Center;
+            status.Children.Add(open);
+            Grid.SetRow(status, 1);
+            left.Children.Add(status);
+        }
+        Stage.Child = stage;
+    }
+
+    private static string ScreenName(RemoteDisplay display) =>
+        string.IsNullOrWhiteSpace(display.Name) ? $"显示器 {display.DisplayID}" : display.Name;
+
+    private static string Resolution(RemoteDisplay display) =>
+        display.PixelWidth > 0 && display.PixelHeight > 0 ? $"{display.PixelWidth} × {display.PixelHeight} px" :
+        $"{display.Width} × {display.Height}";
+
+    private UIElement BuildLayout(List<RemoteDisplay> screens, Border details)
     {
         var left = screens.Min(d => d.OriginX);
         var top = screens.Min(d => d.OriginY);
         var width = screens.Max(d => d.OriginX + d.Width) - left;
         var height = screens.Max(d => d.OriginY + d.Height) - top;
-        var scale = Math.Min(800 / width, 265 / height);
-        var canvas = new Canvas { Width = width * scale, Height = height * scale };
+        var canvas = new Canvas { Margin = new Thickness(3) };
+        var buttons = new List<Button>();
+        void Select(RemoteDisplay selected)
+        {
+            _selectedDisplay = selected.DisplayID;
+            foreach (var button in buttons)
+            {
+                bool active = button.Tag == selected;
+                button.BorderBrush = DFTheme.Brush(active ? "DFAccentBrush" : "DFGlassBlockHoverBorderBrush");
+                Canvas.SetZIndex(button, active ? 1 : 0);
+            }
+            details.Child = DisplayDetails(selected);
+        }
         foreach (var display in screens)
         {
             var preview = new Image { Stretch = Stretch.Uniform };
-            LoadPreview(preview, display.PreviewJPEG, 480);
-            var name = (display.IsMain ? "主屏 · " : "") + display.Name;
-            var size = $"{display.PixelWidth} × {display.PixelHeight}";
-            var label = new Border
+            var fallback = DFIcons.Make(DFIconKind.Monitor, 30, new SolidColorBrush(Colors.White));
+            fallback.Opacity = 0.65;
+            LoadPreview(preview, fallback, display.PreviewJPEG, 720);
+            var name = (_state.RemoteOpenDisplayIds.Contains(display.DisplayID) ? "已打开 · " : "") +
+                (display.IsMain ? "主屏 · " : "") + ScreenName(display);
+            var caption = Label(name, 11);
+            caption.Foreground = new SolidColorBrush(Colors.White);
+            var badge = new Border
             {
-                Background = new SolidColorBrush(Color.FromArgb(165, 12, 16, 28)),
-                VerticalAlignment = VerticalAlignment.Bottom, Padding = new Thickness(6),
-                Child = new TextBlock { Text = $"{name}  {size}", Foreground = new SolidColorBrush(Colors.White),
-                    FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis },
+                Background = new SolidColorBrush(Color.FromArgb(178, 12, 16, 28)),
+                VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Left,
+                CornerRadius = new CornerRadius(7), Padding = new Thickness(7, 3, 7, 3),
+                Margin = new Thickness(6), Child = caption,
             };
-            var content = new Grid();
+            var content = new Grid
+            {
+                CornerRadius = new CornerRadius(6), Background = new SolidColorBrush(Color.FromArgb(255, 36, 46, 68)),
+            };
+            content.Children.Add(fallback);
             content.Children.Add(preview);
-            content.Children.Add(label);
+            content.Children.Add(badge);
             var button = new Button
             {
-                Content = content, Padding = new Thickness(0), Width = display.Width * scale,
-                Height = display.Height * scale, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                VerticalContentAlignment = VerticalAlignment.Stretch, BorderThickness = new Thickness(2),
-                BorderBrush = DFTheme.Brush(display.IsMain ? "DFAccentBrush" : "DFBorderBrush"),
+                Content = content, Tag = display, Padding = new Thickness(0), MinWidth = 0, MinHeight = 0,
+                CornerRadius = new CornerRadius(8), Background = content.Background,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch,
+                BorderThickness = new Thickness(2),
             };
-            ToolTipService.SetToolTip(button, $"打开 {name} · {size} · {display.RefreshHz:0.#} Hz");
-            button.Click += (_, _) => OpenTarget(RemoteTargetKind.Display, display.DisplayID);
-            Canvas.SetLeft(button, (display.OriginX - left) * scale);
-            Canvas.SetTop(button, (display.OriginY - top) * scale);
+            Describe(button, $"{name} · {Resolution(display)}");
+            button.SizeChanged += (_, e) => badge.Visibility = Visible(e.NewSize.Width >= 80 && e.NewSize.Height >= 56);
+            button.Click += (_, _) =>
+            {
+                if (_selectedDisplay == display.DisplayID) OpenTarget(RemoteTargetKind.Display, display.DisplayID);
+                else Select(display);
+            };
             canvas.Children.Add(button);
+            buttons.Add(button);
         }
-        return new Viewbox { Child = canvas, Stretch = Stretch.Uniform, Height = 265, Margin = new Thickness(12) };
-    }
-
-    private UIElement BuildApplications(List<RemoteApplication> applications)
-    {
-        var stack = new StackPanel { Spacing = 8 };
-        var search = new TextBox { PlaceholderText = "搜索远程应用，点击应用打开独立窗口", Text = _search };
-        var list = new StackPanel { Spacing = 5 };
-        int offset = 0;
-        void Reload()
+        // Fit real desktop coordinates to the available area, keeping all displays at the same scale.
+        canvas.SizeChanged += (_, e) =>
         {
-            list.Children.Clear();
-            var query = _search.Trim();
-            var apps = applications.Where(a => a.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
-                a.BundleIdentifier?.Contains(query, StringComparison.OrdinalIgnoreCase) == true).ToList();
-            foreach (var app in apps.Skip(offset).Take(10))
+            var bounds = e.NewSize;
+            var scale = Math.Min(bounds.Width / width, bounds.Height / height);
+            foreach (var button in buttons)
             {
-                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10 };
-                var icon = new Image { Width = 26, Height = 26 };
-                LoadPreview(icon, app.IconPNG, 52);
-                row.Children.Add(icon);
-                row.Children.Add(new TextBlock { Text = app.Name, VerticalAlignment = VerticalAlignment.Center });
-                if (app.ProcessID.HasValue)
-                    row.Children.Add(new TextBlock { Text = "运行中", Foreground = DFTheme.Brush("DFSuccessBrush"),
-                        VerticalAlignment = VerticalAlignment.Center });
-                var button = new Button { Content = row, HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Left, Style = DFTheme.Style("DFSecondaryButton") };
-                button.Click += (_, _) => OpenTarget(RemoteTargetKind.Application, app: app);
-                list.Children.Add(button);
+                var display = (RemoteDisplay)button.Tag;
+                button.Width = Math.Max(1, display.Width * scale - 4);
+                button.Height = Math.Max(1, display.Height * scale - 4);
+                Canvas.SetLeft(button, (bounds.Width - width * scale) / 2 + (display.OriginX - left) * scale + 2);
+                Canvas.SetTop(button, (bounds.Height - height * scale) / 2 + (display.OriginY - top) * scale + 2);
             }
-            var pager = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var previous = new Button { Content = "上一页", IsEnabled = offset > 0 };
-            previous.Click += (_, _) => { offset -= 10; Reload(); };
-            var next = new Button { Content = "下一页", IsEnabled = offset + 10 < apps.Count };
-            next.Click += (_, _) => { offset += 10; Reload(); };
-            pager.Children.Add(previous);
-            pager.Children.Add(new TextBlock { Text = apps.Count == 0 ? "没有匹配的应用" :
-                $"{offset + 1}–{Math.Min(offset + 10, apps.Count)} / {apps.Count}", VerticalAlignment = VerticalAlignment.Center });
-            pager.Children.Add(next);
-            list.Children.Add(pager);
-        }
-        search.TextChanged += (_, _) => { _search = search.Text; offset = 0; Reload(); };
-        stack.Children.Add(search);
-        stack.Children.Add(list);
-        Reload();
-        return stack;
+        };
+        Select(screens.FirstOrDefault(d => d.DisplayID == _selectedDisplay) ?? screens.FirstOrDefault(d => d.IsMain) ?? screens[0]);
+        return canvas;
     }
 
-    private UIElement BuildPeerToolbar()
+    private UIElement DisplayDetails(RemoteDisplay display)
     {
-        var bar = new Grid();
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        // Peer capsule track
-        var pillContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        pillContent.Children.Add(DFIcons.Make(DFIconKind.Laptop, 14, DFTheme.Brush("DFPrimaryTextBrush")));
-        pillContent.Children.Add(new Ellipse
+        var info = new StackPanel { Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var header = Row(10);
+        header.Children.Add(new Border
         {
-            Width = 7,
-            Height = 7,
-            Fill = _state.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFTertiaryTextBrush"),
+            Width = 38, Height = 38, CornerRadius = new CornerRadius(10), Background = DFTheme.Brush("DFAccentSoftBrush"),
+            Child = DFIcons.Make(DFIconKind.Monitor, 19, DFTheme.Brush("DFAccentBrush")),
         });
-        pillContent.Children.Add(new TextBlock
+        var names = new StackPanel { MaxWidth = 164 };
+        names.Children.Add(Label(ScreenName(display), 15, "DFPrimaryTextBrush", true));
+        names.Children.Add(Label(_state.DisplayPeerName, 12));
+        header.Children.Add(names);
+        info.Children.Add(header);
+        info.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
+        void AddLine(string name, string value)
         {
-            Text = _state.DisplayPeerName,
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-        });
-        var metaText = _state.Connected
-            ? (_state.PingRttMs >= 0 ? $"{_state.PingRttMs} ms" : "在线")
-            : "离线";
-        pillContent.Children.Add(new TextBlock
-        {
-            Text = metaText,
-            FontSize = 11.5,
-            Foreground = DFTheme.Brush("DFTertiaryTextBrush"),
-            VerticalAlignment = VerticalAlignment.Center,
-        });
-
-        var activePill = new Border
-        {
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(14, 6, 14, 6),
-            Child = pillContent,
-        };
-        var track = new Border
-        {
-            Background = DFTheme.Brush("DFSubtleSurfaceBrush"),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(3),
-            Child = activePill,
-        };
-        Grid.SetColumn(track, 0);
-        bar.Children.Add(track);
-
-        var rightPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        if (_state.RemoteViewOpen)
-        {
-            rightPanel.Children.Add(DFTheme.MakeStatusPill("远程窗口运行中", "DFSuccessBrush", "DFSuccessSoftBrush", "DFSuccessBrush"));
+            var line = new Grid();
+            line.Children.Add(Label(name));
+            var text = Label(value, 12, "DFPrimaryTextBrush", true);
+            text.HorizontalAlignment = HorizontalAlignment.Right;
+            line.Children.Add(text);
+            info.Children.Add(line);
         }
-        else if (_state.RemoteViewAvailable)
-        {
-            rightPanel.Children.Add(DFTheme.MakeStatusPill("可随时打开桌面", "DFAccentBrush", "DFAccentSoftBrush", "DFAccentBrush"));
-        }
-        else if (_state.Connected)
-        {
-            rightPanel.Children.Add(DFTheme.MakeStatusPill("对端未开放远程桌面能力", "DFWarningBrush", "DFWarningSoftBrush", "DFWarningBrush"));
-        }
-        Grid.SetColumn(rightPanel, 2);
-        bar.Children.Add(rightPanel);
-        return bar;
+        var scale = display.ScaleFactor > 0 ? $"{display.ScaleFactor:0.##}×" : "—";
+        var rate = display.RefreshHz > 0 ? $"{display.RefreshHz:0.#} Hz" : "—";
+        AddLine("分辨率", Resolution(display));
+        AddLine("缩放 · 刷新", $"{scale} · {rate}");
+        AddLine("类型", display.IsMain ? "物理显示器 · 主屏" : "物理显示器");
+        var isOpen = _state.RemoteOpenDisplayIds.Contains(display.DisplayID);
+        info.Children.Add(ActionButton(isOpen ? "切到窗口" : "打开远程桌面",
+            () => OpenTarget(RemoteTargetKind.Display, display.DisplayID), true));
+        info.Children.Add(ActionButton("全屏打开", () => OpenTarget(RemoteTargetKind.FullScreenDisplay, display.DisplayID)));
+        return info;
     }
 
-    private UIElement BuildWorkstationCard()
+    private static string Category(RemoteApplication app)
     {
-        var card = new Border
-        {
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(18),
-            Padding = new Thickness(20),
-        };
-        var stack = new StackPanel { Spacing = 18 };
-
-        // Mac Display Preview Stage (exact DFTokens remoteScreenPlaceholder gradient!)
-        var screenGradient = new LinearGradientBrush
-        {
-            StartPoint = new Point(0, 0),
-            EndPoint = new Point(0.3, 1),
-            GradientStops =
-            {
-                new GradientStop { Color = Color.FromArgb(255, 31, 37, 55), Offset = 0.0 },
-                new GradientStop { Color = Color.FromArgb(255, 38, 52, 84), Offset = 0.52 },
-                new GradientStop { Color = Color.FromArgb(255, 51, 79, 138), Offset = 1.0 },
-            },
-        };
-
-        var screenPreview = new Border
-        {
-            Height = 290,
-            CornerRadius = new CornerRadius(14),
-            Background = screenGradient,
-            BorderBrush = new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)),
-            BorderThickness = new Thickness(1),
-            Opacity = _state.Connected ? 1.0 : 0.72,
-        };
-
-        var screenGrid = new Grid { Padding = new Thickness(22) };
-
-        // Top badges inside preview screen
-        var topRow = new Grid { VerticalAlignment = VerticalAlignment.Top };
-        var peerDisp = _state.PeerDisplays.FirstOrDefault();
-        var dispLabel = peerDisp is not null
-            ? $"{(string.IsNullOrWhiteSpace(peerDisp.Name) ? "主显示器" : peerDisp.Name)} · {(int)peerDisp.Width} × {(int)peerDisp.Height}"
-            : $"{_state.DisplayPeerName} 物理显示器";
-
-        topRow.Children.Add(new Border
-        {
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Background = new SolidColorBrush(Color.FromArgb(110, 12, 16, 28)),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(12, 5, 12, 5),
-            Child = new TextBlock
-            {
-                Text = dispLabel,
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                Foreground = new SolidColorBrush(Colors.White),
-            },
-        });
-        topRow.Children.Add(new Border
-        {
-            HorizontalAlignment = HorizontalAlignment.Right,
-            Background = new SolidColorBrush(Color.FromArgb(110, 12, 16, 28)),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(10, 5, 10, 5),
-            Child = new TextBlock
-            {
-                Text = "H.264 · Media Foundation",
-                FontSize = 11.5,
-                Foreground = new SolidColorBrush(Color.FromArgb(220, 224, 234, 252)),
-            },
-        });
-        screenGrid.Children.Add(topRow);
-
-        // Center workstation launch prompt
-        var centerStack = new StackPanel
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Spacing = 12,
-        };
-        centerStack.Children.Add(new Border
-        {
-            Width = 58,
-            Height = 58,
-            CornerRadius = new CornerRadius(16),
-            Background = new SolidColorBrush(Color.FromArgb(44, 255, 255, 255)),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Child = DFIcons.Make(DFIconKind.Monitor, 28, new SolidColorBrush(Colors.White), 1.7),
-        });
-        centerStack.Children.Add(new TextBlock
-        {
-            Text = _state.RemoteViewOpen
-                ? $"已连接 {_state.DisplayPeerName}"
-                : (_state.RemoteViewAvailable
-                    ? $"查看并控制 {_state.DisplayPeerName}"
-                    : (_state.Connected ? "对端未开放远程桌面" : $"{_state.DisplayPeerName} 当前离线")),
-            FontSize = 16,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(Colors.White),
-            HorizontalAlignment = HorizontalAlignment.Center,
-        });
-        centerStack.Children.Add(new TextBlock
-        {
-            Text = _state.RemoteViewAvailable
-                ? "打开主屏或获取屏幕与应用列表，选择需要的远程窗口。"
-                : "请先连接已配对的设备并在对端开启远程控制。",
-            FontSize = 12.5,
-            Foreground = new SolidColorBrush(Color.FromArgb(205, 224, 234, 252)),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 440,
-        });
-        screenGrid.Children.Add(centerStack);
-
-        screenPreview.Child = _catalog?.Displays.Count > 0 ? BuildLayout(_catalog.Displays) : screenGrid;
-        stack.Children.Add(screenPreview);
-
-        // Action Bar below stage
-        var actionBar = new Grid();
-        actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        actionBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var hintStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        hintStack.Children.Add(new TextBlock
-        {
-            Text = _catalog?.Displays.Count > 0 ? "点选屏幕打开独立窗口" : "远程桌面",
-            FontSize = 14,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-        });
-        hintStack.Children.Add(new TextBlock
-        {
-            Text = "Alt+M 打开远控菜单",
-            TextWrapping = TextWrapping.Wrap,
-            FontSize = 12,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-        });
-        Grid.SetColumn(hintStack, 0);
-        actionBar.Children.Add(hintStack);
-
-        var btns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        if (_state.RemoteViewAvailable)
-        {
-            var refresh = new Button
-            {
-                Content = _loading ? "正在刷新…" : (_catalog == null ? "获取屏幕与应用" : "刷新列表"),
-                Style = DFTheme.Style("DFSecondaryButton"), IsEnabled = !_loading,
-            };
-            refresh.Click += (_, _) => RefreshCatalog();
-            btns.Children.Add(refresh);
-            var virtualScreen = new Button { Content = "打开虚拟屏", Style = DFTheme.Style("DFSecondaryButton") };
-            virtualScreen.Click += (_, _) => OpenTarget(RemoteTargetKind.VirtualDesktop);
-            btns.Children.Add(virtualScreen);
-        }
-        if (_state.RemoteViewOpen)
-        {
-            var closeBtn = new Button { Style = DFTheme.Style("DFDangerButton"), Content = "全部关闭" };
-            closeBtn.Click += (_, _) =>
-            {
-                _shell.Engine.CloseRemoteDesktop();
-                ++_generation;
-                _loading = false;
-                _shell.ShowToast("已关闭全部远程窗口");
-                _shell.RefreshNow();
-            };
-            btns.Children.Add(closeBtn);
-        }
-
-        if (_state.Connected)
-        {
-            var openBtn = new Button
-            {
-                Style = DFTheme.Style("DFPrimaryCtaButton"),
-                IsEnabled = _state.RemoteViewAvailable,
-                Padding = new Thickness(18, 8, 18, 8),
-            };
-            var bp = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            bp.Children.Add(DFIcons.Make(DFIconKind.Monitor, 14, DFTheme.Brush("DFPrimaryCtaFgBrush")));
-            bp.Children.Add(new TextBlock
-            {
-                Text = "打开主屏",
-                FontWeight = FontWeights.SemiBold,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            openBtn.Content = bp;
-            openBtn.Click += (_, _) => OpenTarget(RemoteTargetKind.DefaultDesktop);
-            btns.Children.Add(openBtn);
-        }
-        else
-        {
-            var reconnectBtn = new Button { Style = DFTheme.Style("DFPrimaryCtaButton"), Content = "前往设备重新连接" };
-            reconnectBtn.Click += (_, _) => _shell.Navigate(NavPage.Devices);
-            btns.Children.Add(reconnectBtn);
-        }
-
-        Grid.SetColumn(btns, 1);
-        actionBar.Children.Add(btns);
-        stack.Children.Add(actionBar);
-
-        card.Child = stack;
-        return card;
+        var raw = app.Category ?? "";
+        if (raw.Contains("developer")) return "开发";
+        if (raw.Contains("business") || raw.Contains("productivity") || raw.Contains("finance")) return "效率";
+        if (raw.Contains("utilities")) return "工具";
+        if (raw.Contains("social")) return "社交";
+        if (raw.Contains("graphics") || raw.Contains("design") || raw.Contains("photography") || raw.Contains("video")) return "创意";
+        return "其他";
     }
 
-    private UIElement BuildInfoCard()
+    private static bool Matches(RemoteApplication app, string category) => category switch
     {
-        var card = new Border
-        {
-            Background = DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(18, 14, 18, 14),
-        };
-        var grid = new Grid { ColumnSpacing = 20 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        "全部" => true,
+        "运行中" => app.ProcessID.HasValue,
+        _ => Category(app) == category,
+    };
 
-        var left = new StackPanel { Spacing = 4 };
-        left.Children.Add(new TextBlock
+    private void BuildApplications()
+    {
+        var apps = _catalog?.Applications ?? new List<RemoteApplication>();
+        var running = apps.Count(a => a.ProcessID.HasValue);
+        AppHeading.Child = Heading("远程应用", _loading && apps.Count == 0 ? "正在读取" : $"{running} 运行中", running > 0);
+        SearchGlyph.Child = DFIcons.Make(DFIconKind.Search, 14, DFTheme.Brush("DFSecondaryTextBrush"));
+        Search.IsEnabled = apps.Count > 0;
+        CategoryScroll.Visibility = Visible(apps.Count > 0);
+        Filters.Children.Clear();
+        foreach (var category in Categories)
         {
-            Text = "子通道故障隔离",
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-        });
-        left.Children.Add(new TextBlock
-        {
-            Text = "视频串流复用独立 Data Stream，任意异常或手动关闭窗口均不会影响主会话的剪贴板和键鼠共享。",
-            FontSize = 12,
-            LineHeight = 18,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-        });
-        Grid.SetColumn(left, 0);
-        grid.Children.Add(left);
+            var count = apps.Count(app => Matches(app, category));
+            var chip = new Button
+            {
+                Content = $"{category}  {count}", FontSize = 12, Padding = new Thickness(9, 4, 9, 4),
+                CornerRadius = new CornerRadius(14), Tag = category,
+            };
+            Highlight(chip, _category == category);
+            chip.Click += (_, _) =>
+            {
+                if (_category == category) return;
+                _category = category;
+                foreach (Button item in Filters.Children) Highlight(item, (string)item.Tag == category);
+                FilterApplications();
+            };
+            Filters.Children.Add(chip);
+        }
+        FilterApplications();
+    }
 
-        var right = new StackPanel { Spacing = 4 };
-        right.Children.Add(new TextBlock
+    private void FilterApplications()
+    {
+        var query = Search.Text.Trim();
+        var apps = _catalog?.Applications;
+        var matches = apps?.Where(app => Matches(app, _category) &&
+            (app.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+             app.BundleIdentifier?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).ToList() ?? new();
+        var running = matches.Where(app => app.ProcessID.HasValue).ToList();
+        var installed = matches.Where(app => !app.ProcessID.HasValue).ToList();
+        RunningTitle.Text = $"运行中   {running.Count}";
+        InstalledTitle.Text = $"已安装   {installed.Count}";
+        RunningApps.ItemsSource = running;
+        InstalledApps.ItemsSource = installed;
+        RunningTitle.Visibility = RunningApps.Visibility = Visible(running.Count > 0);
+        InstalledTitle.Visibility = InstalledApps.Visibility = Visible(installed.Count > 0);
+        AppStatus.Visibility = Visible(matches.Count == 0);
+        AppStatus.Child = null;
+        if (matches.Count > 0) return;
+        if (apps is { Count: > 0 })
         {
-            Text = "当前支持范围",
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
-        });
-        right.Children.Add(new TextBlock
-        {
-            Text = "Windows 和 Mac 可互控普通物理桌面。独立应用及虚拟屏需连接支持此能力的 Mac。切换设备前请关闭远程窗口。",
-            FontSize = 12,
-            LineHeight = 18,
-            TextWrapping = TextWrapping.Wrap,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-        });
-        Grid.SetColumn(right, 1);
-        grid.Children.Add(right);
+            var empty = Status("没有匹配的应用", "试试其他名称或分类。", icon: DFIconKind.Search);
+            empty.Children.Add(ActionButton("清除筛选", () =>
+            {
+                _category = "全部";
+                Search.Text = "";
+                BuildApplications();
+                Search.Focus(FocusState.Programmatic);
+            }));
+            AppStatus.Child = empty;
+        }
+        else if (_loading) AppStatus.Child = Status("正在读取应用列表…", _state.DisplayPeerName, true);
+        else AppStatus.Child = Status("暂无可打开的远程应用", "独立应用窗口需要对端 Mac 支持。可点击右上角刷新。", icon: DFIconKind.Grid);
+    }
 
-        card.Child = grid;
-        return card;
+    private void OpenApplication(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: RemoteApplication app }) OpenTarget(RemoteTargetKind.Application, app: app);
+    }
+
+    // Recycled buttons get a fresh image so an earlier async decode cannot paint over the next app.
+    private void PrepareTile(ItemsRepeater sender, ItemsRepeaterElementPreparedEventArgs args)
+    {
+        var tile = (Button)args.Element;
+        var app = ((List<RemoteApplication>)sender.ItemsSource)[args.Index];
+        tile.Tag = app;
+        var running = app.ProcessID.HasValue;
+        var body = new Grid { CornerRadius = new CornerRadius(10) };
+        TextBlock? badge = null;
+        if (running)
+        {
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(26) });
+            body.RowDefinitions.Add(new RowDefinition());
+            var title = new Grid
+            {
+                BorderThickness = new Thickness(0, 0, 0, 1), BorderBrush = DFTheme.Brush("DFDividerBrush"),
+                Padding = new Thickness(10, 0, 10, 0),
+            };
+            var dots = Row(4);
+            for (int i = 0; i < 3; i++) dots.Children.Add(Dot("DFGlassBlockHoverBorderBrush", 6));
+            title.Children.Add(dots);
+            badge = Label("", 11, "DFSuccessBrush", true);
+            badge.HorizontalAlignment = HorizontalAlignment.Right;
+            title.Children.Add(badge);
+            body.Children.Add(title);
+        }
+        var center = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(5, 0, 5, 0) };
+        var size = running ? 50 : 46;
+        var icon = new Grid { Width = size, Height = size };
+        var fallback = DFIcons.Make(DFIconKind.Grid, 30, DFTheme.Brush("DFTertiaryTextBrush"));
+        var image = new Image { Stretch = Stretch.Uniform };
+        icon.Children.Add(fallback);
+        icon.Children.Add(image);
+        LoadPreview(image, fallback, app.IconPNG, size * 2);
+        center.Children.Add(icon);
+        var name = Label(app.Name, running ? 13 : 12, "DFPrimaryTextBrush", running);
+        name.TextAlignment = TextAlignment.Center;
+        center.Children.Add(name);
+        Grid.SetRow(center, running ? 1 : 0);
+        body.Children.Add(center);
+        tile.Content = body;
+        _tiles[tile] = badge;
+        StyleTile(tile, app);
+    }
+
+    private void StyleTile(Button tile, RemoteApplication app)
+    {
+        var open = _state.RemoteOpenAppIds.Contains(app.Id, StringComparer.OrdinalIgnoreCase);
+        var running = app.ProcessID.HasValue;
+        tile.BorderThickness = new Thickness(open ? 2 : 1);
+        tile.BorderBrush = open ? DFTheme.Brush("DFAccentBrush") :
+            running ? DFTheme.Brush("DFGlassBlockBorderBrush") : new SolidColorBrush(Colors.Transparent);
+        tile.Background = running ? DFTheme.Brush("DFGlassBlockFillBrush") :
+            open ? DFTheme.Brush("DFSelectionWashBrush") : new SolidColorBrush(Colors.Transparent);
+        Describe(tile, (open ? "切到窗口 · " : "打开应用 · ") + app.Name);
+        if (_tiles[tile] is { } badge)
+        {
+            badge.Text = open ? "已打开" : "运行中";
+            badge.Foreground = DFTheme.Brush(open ? "DFAccentBrush" : "DFSuccessBrush");
+        }
+    }
+
+    private void ClearTile(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
+    {
+        var tile = (Button)args.Element;
+        _tiles.Remove(tile);
+        tile.Content = null;
+        tile.Tag = null;
     }
 }

@@ -210,10 +210,13 @@
             <Button.Flyout>
               <MenuFlyout Placement="BottomEdgeAlignedRight">
                 <MenuFlyoutItem x:Name="MenuToggleSidebar" Text="隐藏侧栏" Click="ToggleSidebar_Click" />
+                <MenuFlyoutSubItem x:Name="PageMenu" Text="前往" />
                 <MenuFlyoutItem Text="配对新设备…" Click="OpenPairDialogMenu_Click" />
                 <MenuFlyoutSeparator />
                 <MenuFlyoutItem Text="打开数据目录" Click="OpenDataDir_Click" />
-                <MenuFlyoutItem Text="复制诊断摘要" Click="CopyDiagnostics_Click" />
+                <MenuFlyoutItem Text="复制版本与环境信息" Click="CopyDiagnostics_Click" />
+                <MenuFlyoutItem Text="导出诊断日志…" Click="ExportLogs_Click" />
+                <MenuFlyoutItem Text="反馈问题…" Click="Feedback_Click" />
               </MenuFlyout>
             </Button.Flyout>
           </Button>
@@ -246,6 +249,7 @@
                      Margin="12,18,8,6" />
           <Button x:Name="NavDevices" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Devices" />
           <Button x:Name="NavSettings" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Settings" />
+          <StackPanel x:Name="SettingsNavigation" Visibility="Collapsed" Margin="12,0,0,0" Spacing="2" />
         </StackPanel>
       </ScrollViewer>
 
@@ -255,38 +259,51 @@
               Margin="10,0,10,8"
               Visibility="Collapsed" />
 
-      <!-- Sidebar Footer: Theme Toggle + Help -->
+      <!-- Keep status and help reachable when navigation scrolls. -->
       <Border Grid.Row="2"
               BorderBrush="{ThemeResource DFDividerBrush}"
               BorderThickness="0,1,0,0"
               Padding="10,10,10,12">
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
-          <Button x:Name="ThemeToggleButton"
+        <Grid ColumnSpacing="2">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <Button x:Name="HealthButton" Click="ShowHealth_Click" Padding="6,4" Background="Transparent"
+                  BorderThickness="0" CornerRadius="10" ToolTipService.ToolTip="查看运行状态与处理建议">
+            <StackPanel Orientation="Horizontal" Spacing="7">
+              <Ellipse x:Name="HealthDot" Width="7" Height="7" VerticalAlignment="Center" />
+              <TextBlock x:Name="HealthText" FontSize="12" Foreground="{ThemeResource DFSecondaryTextBrush}" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="ThemeToggleButton" Grid.Column="1"
                   Style="{StaticResource DFGhostIconButton}"
                   Click="ThemeToggle_Click"
-                  ToolTipService.ToolTip="切换浅色 / 深色外观" />
-          <Button x:Name="HelpButton"
+                  ToolTipService.ToolTip="外观模式" />
+          <Button x:Name="HelpButton" Grid.Column="2"
                   Style="{StaticResource DFGhostIconButton}"
-                  Click="HelpButton_Click"
-                  ToolTipService.ToolTip="快捷键与使用说明" />
-        </StackPanel>
+                  Click="HelpMenu_Click"
+                  ToolTipService.ToolTip="帮助与反馈" />
+        </Grid>
       </Border>
     </Grid>
 
-    <!-- Main Content Stage (flush to bottom-right; top-left 8px corner when sidebar is visible) -->
+    <!-- Opaque reading surface inside the window chrome. -->
     <Border x:Name="MainStageCard"
             Grid.Row="1"
             Grid.Column="1"
-            Margin="0"
-            CornerRadius="8,0,0,0"
+            Margin="0,0,8,8"
+            CornerRadius="18"
             Background="{ThemeResource DFStageBackgroundBrush}"
             BorderBrush="{ThemeResource DFStageBorderBrush}"
-            BorderThickness="1,1,0,0">
+            BorderThickness="1">
       <Grid x:Name="PageHost" />
     </Border>
 
     <!-- Full-Window Space Quick Preview Overlay -->
     <Grid x:Name="QuickPreviewOverlay"
+          TabFocusNavigation="Cycle"
           Grid.Row="0"
           Grid.RowSpan="2"
           Grid.Column="0"
@@ -297,11 +314,9 @@
       <Border x:Name="QuickPreviewCard"
               MaxWidth="940"
               MaxHeight="680"
-              MinWidth="460"
-              MinHeight="320"
-              Margin="40"
-              HorizontalAlignment="Center"
-              VerticalAlignment="Center"
+              Margin="32"
+              HorizontalAlignment="Stretch"
+              VerticalAlignment="Stretch"
               CornerRadius="18"
               Background="{ThemeResource DFCardBackgroundBrush}"
               BorderBrush="{ThemeResource DFBorderBrush}"
@@ -316,21 +331,25 @@
 
           <!-- Preview Header -->
           <Grid Grid.Row="0" Padding="20,14,14,12" BorderBrush="{ThemeResource DFDividerBrush}" BorderThickness="0,0,0,1">
-            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <TextBlock x:Name="QuickPreviewTitle" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DFPrimaryTextBrush}" />
-              <Border Background="{ThemeResource DFSubtleSurfaceBrush}" CornerRadius="6" Padding="7,2">
-                <TextBlock x:Name="QuickPreviewMeta" FontSize="11.5" Foreground="{ThemeResource DFSecondaryTextBrush}" />
+            <Grid Margin="0,0,36,0" ColumnSpacing="8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name="QuickPreviewTitle" VerticalAlignment="Center" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DFPrimaryTextBrush}" />
+              <Border Grid.Column="1" HorizontalAlignment="Left" VerticalAlignment="Center" Background="{ThemeResource DFSubtleSurfaceBrush}" CornerRadius="6" Padding="7,2">
+                <TextBlock x:Name="QuickPreviewMeta" TextTrimming="CharacterEllipsis" FontSize="11.5" Foreground="{ThemeResource DFSecondaryTextBrush}" />
               </Border>
-            </StackPanel>
-            <Button x:Name="QuickPreviewCloseBtn"
+            </Grid>
+            <Button x:Name="QuickPreviewCloseBtn" AutomationProperties.Name="关闭预览"
                     Style="{StaticResource DFGhostIconButton}"
                     HorizontalAlignment="Right"
                     Click="CloseQuickPreview_Click" />
           </Grid>
 
           <!-- Preview Body -->
-          <Grid Grid.Row="1" Padding="18">
-            <ScrollViewer x:Name="QuickPreviewTextScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+          <Grid Grid.Row="1">
+            <ScrollViewer x:Name="QuickPreviewTextScroll" Padding="20" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
               <TextBlock x:Name="QuickPreviewText"
                          FontSize="15"
                          LineHeight="24"
@@ -362,6 +381,7 @@
 
     <!-- Full-Window Release Notes & Standard Update Flow Overlay -->
     <Grid x:Name="UpdateReleaseOverlay"
+          TabFocusNavigation="Cycle"
           Grid.Row="0"
           Grid.RowSpan="2"
           Grid.Column="0"
@@ -371,9 +391,9 @@
           Tapped="UpdateOverlayBackdrop_Tapped">
       <Border x:Name="UpdateReleaseCard"
               Width="540"
-              MinHeight="420"
+              MinHeight="340"
               MaxHeight="580"
-              Margin="32"
+              Margin="24"
               HorizontalAlignment="Center"
               VerticalAlignment="Center"
               CornerRadius="18"
