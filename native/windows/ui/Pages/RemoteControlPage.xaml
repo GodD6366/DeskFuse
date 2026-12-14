@@ -1,0 +1,89 @@
+<UserControl
+    x:Class="DeskFuse.Windows.RemoteControlPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <DataTemplate x:Key="AppTile">
+            <Button HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                    Padding="0" CornerRadius="12" Click="OpenApplication" />
+        </DataTemplate>
+    </UserControl.Resources>
+    <Grid Padding="20,12,20,16" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Grid x:Name="Toolbar" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Border x:Name="PeerTrack" HorizontalAlignment="Left" CornerRadius="18" Padding="3"
+                    Background="{ThemeResource DFGlassPanelTrackBrush}" />
+            <Button x:Name="CloseAll" Grid.Column="1" Content="全部关闭" Style="{StaticResource DFDangerButton}"
+                    ToolTipService.ToolTip="关闭所有远程窗口" />
+            <Button x:Name="Refresh" Grid.Column="2" Style="{StaticResource DFCircleIconButton}"
+                    Width="32" Height="32" CornerRadius="16" AutomationProperties.Name="刷新屏幕与应用"
+                    ToolTipService.ToolTip="刷新屏幕与应用" />
+        </Grid>
+        <ScrollViewer x:Name="PageScroll" Grid.Row="1" HorizontalScrollMode="Disabled"
+                      HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="12" Padding="0,0,0,4">
+                <Border x:Name="Stage" CornerRadius="16" Padding="12" BorderThickness="1"
+                        Background="{ThemeResource DFGlassSurfaceOpaqueBrush}"
+                        BorderBrush="{ThemeResource DFGlassBlockBorderBrush}" />
+                <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{ThemeResource DFWarningBrush}" />
+                <StackPanel x:Name="Catalog" Spacing="12" CornerRadius="16" Padding="16,14,16,16"
+                            MinHeight="320" Background="{ThemeResource DFGlassSurfaceOpaqueBrush}"
+                            BorderThickness="1" BorderBrush="{ThemeResource DFGlassBlockBorderBrush}">
+                    <Grid x:Name="AppTools" ColumnSpacing="10">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Border x:Name="AppHeading" VerticalAlignment="Center" />
+                        <Grid x:Name="SearchBox" Grid.Column="1" MaxWidth="164" HorizontalAlignment="Left">
+                            <TextBox x:Name="Search" PlaceholderText="搜索应用…" Width="164"
+                                     Style="{StaticResource DFSearchTextBox}" Padding="30,4,4,4"
+                                     AutomationProperties.Name="搜索应用名称或标识符" />
+                            <Border x:Name="SearchGlyph" HorizontalAlignment="Left" Margin="10,0,0,0"
+                                    IsHitTestVisible="False" />
+                        </Grid>
+                        <ScrollViewer x:Name="CategoryScroll" Grid.Row="1" Grid.ColumnSpan="3"
+                                      HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
+                                      VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="Filters" Orientation="Horizontal" Spacing="2" Padding="3"
+                                        CornerRadius="17" Background="{ThemeResource DFGlassPanelTrackBrush}" />
+                        </ScrollViewer>
+                    </Grid>
+                    <Border x:Name="AppStatus" MinHeight="220" />
+                    <TextBlock x:Name="RunningTitle" FontSize="13" FontWeight="SemiBold"
+                               Foreground="{ThemeResource DFSecondaryTextBrush}" />
+                    <ItemsRepeater x:Name="RunningApps" ItemTemplate="{StaticResource AppTile}"
+                                   ElementPrepared="PrepareTile" ElementClearing="ClearTile">
+                        <ItemsRepeater.Layout>
+                            <UniformGridLayout Orientation="Horizontal" MinItemWidth="156" MinItemHeight="116"
+                                               MinRowSpacing="12" MinColumnSpacing="12" ItemsStretch="Fill" />
+                        </ItemsRepeater.Layout>
+                    </ItemsRepeater>
+                    <TextBlock x:Name="InstalledTitle" FontSize="13" FontWeight="SemiBold"
+                               Foreground="{ThemeResource DFSecondaryTextBrush}" />
+                    <ItemsRepeater x:Name="InstalledApps" ItemTemplate="{StaticResource AppTile}"
+                                   ElementPrepared="PrepareTile" ElementClearing="ClearTile">
+                        <ItemsRepeater.Layout>
+                            <UniformGridLayout Orientation="Horizontal" MinItemWidth="94" MinItemHeight="84"
+                                               MinRowSpacing="8" MinColumnSpacing="8" ItemsStretch="Fill" />
+                        </ItemsRepeater.Layout>
+                    </ItemsRepeater>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

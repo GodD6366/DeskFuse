@@ -18,8 +18,7 @@ public enum NavPage
 public enum SettingsTab
 {
     General,
-    Clipboard,
-    Logs,
+    Permissions,
     About,
 }
 
@@ -33,7 +32,8 @@ public interface IAppShell
 
     void Navigate(NavPage page);
     void SetFileShelfEnabled(bool enabled);
-    void SetSettingsBreadcrumb(SettingsTab tab);
+    void NavigateSettings(SettingsTab tab);
+    void ShowSupportLinks(FrameworkElement anchor);
     void ShowToast(string message);
     uint HistoryDays { get; }
     uint HistoryCapacityMiB { get; }

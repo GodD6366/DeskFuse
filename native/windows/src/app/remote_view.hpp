@@ -47,7 +47,7 @@ struct RemoteTarget {
     enum class Kind { desktop, virtualDesktop, application };
     Kind kind = Kind::desktop;
     std::optional<std::uint32_t> display;
-    std::string appID, bundleIdentifier, name;
+    std::string appID, bundleIdentifier, name, peerName;
 
     bool matches(const RemoteTarget& other) const {
         if (kind != other.kind) return false;
@@ -64,8 +64,10 @@ class RemoteViewWindow {
     RemoteViewWindow(const RemoteViewWindow&) = delete;
     RemoteViewWindow& operator=(const RemoteViewWindow&) = delete;
 
-    void show();
+    void show(bool enterFullScreen = false);
     bool alive() const;
+    const std::string& appID() const;
+    std::optional<std::uint32_t> displayID() const;
     bool matches(const RemoteTarget& target) const;
     void receive(const Bytes& framed);
     void disconnected();

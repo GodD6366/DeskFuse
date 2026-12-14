@@ -63,6 +63,7 @@ public sealed partial class MainWindow
         DispatcherQueue.TryEnqueue(() =>
         {
             _updateSnapshot = snapshot;
+            RefreshHealthIndicator();
             RefreshUpdateChrome();
             if (_updateOverlayOpen)
             {
@@ -77,17 +78,18 @@ public sealed partial class MainWindow
 
     public void OpenUpdateSheet()
     {
+        if (_quickPreviewItem != null) CloseQuickPreview();
         _updateSnapshot = _updates.GetSnapshot();
         _updateOverlayOpen = true;
         RebuildUpdateOverlay();
-        UpdateReleaseOverlay.Visibility = Visibility.Visible;
+        ShowOverlay(UpdateReleaseOverlay, UpdateOverlayCloseBtn);
     }
 
     private void CloseUpdateOverlay()
     {
         if (_updateSnapshot.Phase == WindowsUpdatePhase.LaunchingInstaller) return;
         _updateOverlayOpen = false;
-        UpdateReleaseOverlay.Visibility = Visibility.Collapsed;
+        HideOverlay(UpdateReleaseOverlay);
     }
 
     private void UpdateOverlayBackdrop_Tapped(object sender, TappedRoutedEventArgs e) => CloseUpdateOverlay();

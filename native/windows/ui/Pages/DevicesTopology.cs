@@ -14,6 +14,7 @@ public enum DeviceLinkMedium
     Wired,
     Wifi,
     Offline,
+    LocalNetwork,
 }
 
 public static class DeviceLinkMediumExtensions
@@ -23,6 +24,7 @@ public static class DeviceLinkMediumExtensions
         DeviceLinkMedium.Thunderbolt => "雷电",
         DeviceLinkMedium.Wired => "有线",
         DeviceLinkMedium.Wifi => "Wi-Fi",
+        DeviceLinkMedium.LocalNetwork => "局域网",
         _ => "离线",
     };
 
@@ -31,20 +33,17 @@ public static class DeviceLinkMediumExtensions
         DeviceLinkMedium.Thunderbolt => DFIconKind.Zap,
         DeviceLinkMedium.Wired => DFIconKind.Cable,
         DeviceLinkMedium.Wifi => DFIconKind.Wifi,
+        DeviceLinkMedium.LocalNetwork => DFIconKind.Link,
         _ => DFIconKind.Unlink,
     };
 
     public static bool IsActive(this DeviceLinkMedium medium) => medium != DeviceLinkMedium.Offline;
 
     /// <summary>
-    /// Windows has no route probing, so the medium comes from the adapter friendly name
-    /// (or a link-local Thunderbolt/USB4 peer address).
+    /// Identify the medium only when the adapter label exposes it. Link-local IPs alone are ambiguous.
     /// </summary>
-    public static DeviceLinkMedium Classify(string? interfaceLabel, string? peerAddress, bool active)
+    public static DeviceLinkMedium Classify(string? interfaceLabel)
     {
-        if (!active) return DeviceLinkMedium.Offline;
-        if (!string.IsNullOrEmpty(peerAddress) && peerAddress.StartsWith("169.254.", StringComparison.Ordinal))
-            return DeviceLinkMedium.Thunderbolt;
         var label = (interfaceLabel ?? "").ToLowerInvariant();
         if (label.Contains("wi-fi") || label.Contains("wifi") || label.Contains("wlan") || label.Contains("无线"))
             return DeviceLinkMedium.Wifi;
@@ -52,7 +51,7 @@ public static class DeviceLinkMediumExtensions
             return DeviceLinkMedium.Wired;
         if (label.Contains("thunderbolt") || label.Contains("雷电"))
             return DeviceLinkMedium.Thunderbolt;
-        return DeviceLinkMedium.Wifi;
+        return DeviceLinkMedium.LocalNetwork;
     }
 }
 

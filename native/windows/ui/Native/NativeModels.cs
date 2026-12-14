@@ -73,6 +73,7 @@ public sealed class TransferInfo
 
 public sealed class TransferHistoryRecord
 {
+    [JsonPropertyName("canResend")] public bool CanResend { get; set; }
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("filename")] public string Filename { get; set; } = "";
     [JsonPropertyName("outgoing")] public bool Outgoing { get; set; }
@@ -151,7 +152,7 @@ public sealed class ShelfSnapshot
     [JsonPropertyName("entries")] public List<ShelfEntry> Items { get; set; } = new();
 }
 
-public enum RemoteTargetKind { DefaultDesktop, Display, VirtualDesktop, Application }
+public enum RemoteTargetKind { DefaultDesktop, Display, VirtualDesktop, Application, FullScreenDisplay }
 
 public sealed class RemoteCatalog
 {
@@ -172,6 +173,7 @@ public sealed class RemoteDisplay
     public int Height { get; set; }
     public int PixelWidth { get; set; }
     public int PixelHeight { get; set; }
+    public double ScaleFactor { get; set; }
     public double RefreshHz { get; set; }
     public string? PreviewJPEG { get; set; }
 }
@@ -181,6 +183,7 @@ public sealed class RemoteApplication
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
     public string? BundleIdentifier { get; set; }
+    public string? Category { get; set; }
     public int? ProcessID { get; set; }
     public string? IconPNG { get; set; }
 }
@@ -228,6 +231,9 @@ public sealed class EngineState
     [JsonPropertyName("screenLayout")] public ScreenLayoutInfo ScreenLayout { get; set; } = new();
     [JsonPropertyName("remoteViewAvailable")] public bool RemoteViewAvailable { get; set; }
     [JsonPropertyName("remoteViewOpen")] public bool RemoteViewOpen { get; set; }
+    [JsonPropertyName("remoteVirtualOpen")] public bool RemoteVirtualOpen { get; set; }
+    [JsonPropertyName("remoteOpenAppIds")] public List<string> RemoteOpenAppIds { get; set; } = new();
+    [JsonPropertyName("remoteOpenDisplayIds")] public List<uint> RemoteOpenDisplayIds { get; set; } = new();
     [JsonPropertyName("transferAvailable")] public bool TransferAvailable { get; set; }
     [JsonPropertyName("pingRttMs")] public long PingRttMs { get; set; } = -1;
     [JsonPropertyName("mainCapabilities")] public long MainCapabilities { get; set; }
@@ -240,6 +246,8 @@ public sealed class EngineState
     [JsonPropertyName("peerDisplays")] public List<DisplayInfo> PeerDisplays { get; set; } = new();
     [JsonPropertyName("transfer")] public TransferInfo Transfer { get; set; } = new();
     [JsonPropertyName("transferHistory")] public List<TransferHistoryRecord> TransferHistory { get; set; } = new();
+    public bool HasTransferError => Transfer.Phase == "failed" && TransferHistory.Count > 0 &&
+        TransferHistory[0].Phase == "failed" && TransferHistory[0].Error == Transfer.Error;
     [JsonPropertyName("peers")] public List<PeerStateInfo> Peers { get; set; } = new();
     [JsonPropertyName("activePeerKey")] public string ActivePeerKey { get; set; } = "";
     [JsonPropertyName("onlinePeerCount")] public int OnlinePeerCount { get; set; }
