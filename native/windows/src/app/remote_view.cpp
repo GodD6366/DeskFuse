@@ -357,15 +357,19 @@ int modifiers() {
 }  // namespace
 
 struct RemoteViewWindow::Impl {
-    Impl(HWND windowOwner, std::function<void(Bytes)> send, std::function<void()> stop)
-        : owner(windowOwner), sendFramed(std::move(send)), stopStream(std::move(stop)) {}
+    Impl(HWND windowOwner, RemoteTarget remoteTarget, std::function<void(Bytes)> send)
+        : owner(windowOwner), target(std::move(remoteTarget)), sendFramed(std::move(send)) {}
 
     HWND owner, window = nullptr;
+    RemoteTarget target;
     std::function<void(Bytes)> sendFramed;
-    std::function<void()> stopStream;
+    bool application() const { return target.kind == RemoteTarget::Kind::application; }
+    bool virtualSurface() const { return target.kind != RemoteTarget::Kind::desktop; }
+    bool menuVisible = false;
+    bool paused = false;
+    std::vector<std::pair<std::uint32_t, std::wstring>> appWindows;
+    std::uint32_t activeWindow = 0;
     std::wstring status;
-    Bytes inbound;
-    std::size_t inboundOffset = 0;
     Bytes encodedBuffer;
     Decoder decoder;
     Uuid request{}, session{};
@@ -382,7 +386,7 @@ struct RemoteViewWindow::Impl {
     bool viewOnly = false;
     bool canControl() const { return tracking && allowed && !viewOnly; }
     std::vector<std::pair<std::uint32_t, std::wstring>> displays;
-    std::uint32_t activeDisplay = 0;
+    std::uint32_t activeDisplay = 0, mainDisplay = 0;
     struct Resolution { const char* wire; const wchar_t* title; };
     static constexpr std::array resolutions{
         Resolution{"uhd", L"3840 × 2160 (4K)"}, Resolution{"ultra", L"2560 × 1440"},
@@ -431,13 +435,14 @@ struct RemoteViewWindow::Impl {
     }
 
     void updateTitle() {
-        SetWindowTextW(window, canControl() ? L"DeskFuse · Mac 桌面 · Alt+M 菜单 · Alt+Enter 全屏"
-                                           : L"DeskFuse · Mac 桌面（仅查看）· Alt+M 菜单 · Alt+Enter 全屏");
+        auto label = application() ? wide(target.name) : virtualSurface() ? L"虚拟显示器" : L"远程桌面";
+        if (!canControl()) label += L"（仅查看）";
+        SetWindowTextW(window, (L"DeskFuse · " + label + L" · Alt+M 菜单 · Alt+Enter 全屏").c_str());
     }
 
     enum Command : UINT {
         enterFull = 1, disconnect, refresh, onlyView, lockScreen, nextDisplay,
-        adaptive, actual, fit, firstResolution, firstDisplay = firstResolution + resolutions.size()
+        toggleMenuBar, activateApplication, adaptive, actual, fit, firstResolution, firstDisplay = firstResolution + resolutions.size()
     };
 
     void showMenu() {
@@ -450,6 +455,16 @@ struct RemoteViewWindow::Impl {
         };
         const auto checked = [](bool value) { return value ? MF_CHECKED : MF_UNCHECKED; };
         const bool ready = tracking && receivedSurface;
+        if (ready && application()) {
+            const auto applications = submenu(L"应用窗口");
+            const auto disabled = canControl() ? MF_ENABLED : MF_GRAYED;
+            AppendMenuW(applications, disabled | checked(menuVisible), toggleMenuBar, L"显示远端菜单栏");
+            AppendMenuW(applications, disabled, activateApplication, L"激活或新建窗口");
+            for (UINT i = 0; i < appWindows.size(); ++i) {
+                AppendMenuW(applications, disabled | checked(appWindows[i].first == activeWindow),
+                            firstDisplay + i, appWindows[i].second.c_str());
+            }
+        }
         if (ready && !displays.empty()) {
             const auto screens = submenu(L"显示器");
             for (UINT i = 0; i < displays.size(); ++i) {
@@ -517,6 +532,12 @@ struct RemoteViewWindow::Impl {
             if (id == firstResolution && !supports4K) return;
             quality = id - firstResolution;
             send("updateQuality", {{"sessionID", uuidString(session)}, {"quality", resolutions[quality].wire}});
+        } else if (application() && canControl()) {
+            if (id == toggleMenuBar) send("setMenuBarVisible", {{"sessionID", uuidString(session)}, {"visible", !menuVisible}});
+            if (id == activateApplication) sessionCommand("activateOrNewWindow");
+            if (id >= firstDisplay && id - firstDisplay < appWindows.size()) {
+                send("focusAppWindow", {{"sessionID", uuidString(session)}, {"windowID", appWindows[id - firstDisplay].first}});
+            }
         } else if ((id == nextDisplay || id >= firstDisplay) && displays.size() > 1) {
             auto index = id - firstDisplay;
             if (id == nextDisplay) {
@@ -530,27 +551,59 @@ struct RemoteViewWindow::Impl {
         }
     }
 
+    Json::Object virtualGeometry(bool launchApp) const {
+        RECT area{};
+        if (launchApp) {
+            MONITORINFO monitor{sizeof(MONITORINFO)};
+            GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+            area = monitor.rcWork;
+        } else {
+            GetClientRect(window, &area);
+        }
+        const double dpiScale = std::clamp(double(GetDpiForWindow(window)) / 96, 1., 2.);
+        const int width = std::clamp(int((area.right - area.left) / dpiScale), 480, 3840);
+        const int height = std::clamp(int((area.bottom - area.top) / dpiScale), 320, 3840);
+        return {{"sessionID", uuidString(session)}, {"scaleFactor", dpiScale},
+                {launchApp ? "clientMaxWidth" : "width", width}, {launchApp ? "clientMaxHeight" : "height", height}};
+    }
+
     void begin() {
         displays.clear();
-        inbound.clear(); inboundOffset = 0; decoder.reset(); session = {}; request = randomUuid();
+        decoder.reset(); session = {}; request = randomUuid();
         allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
         lastKeyFrameRequestMs = 0; lastMouseMoveSentMs = 0;
-        status = L"正在连接 Mac 桌面…";
-        SetTimer(window, 1, 15000, nullptr);
+        paused = false;
+        status = application() ? L"正在打开远程应用…" : L"正在连接远程桌面…";
+        updateTitle();
+        SetTimer(window, 1, application() ? 30000 : 15000, nullptr);
         InvalidateRect(window, nullptr, FALSE);
-        send("listDisplays", {{"requestID", uuidString(request)}});
+        if (!virtualSurface()) {
+            send("listDisplays", {{"requestID", uuidString(request)}});
+            return;
+        }
+        session = randomUuid();
+        auto values = virtualGeometry(application());
+        values["quality"] = resolutions[quality].wire;
+        if (application()) {
+            values["appID"] = target.appID;
+            if (!target.bundleIdentifier.empty()) values["bundleIdentifier"] = target.bundleIdentifier;
+            values["showsMenuBar"] = menuVisible;
+            send("startApplication", std::move(values));
+        } else {
+            send("startVirtualDesktop", std::move(values));
+        }
     }
 
     void end(std::wstring message, bool notify) {
         if (tracking && notify) {
-            sessionCommand("releaseInput"); sessionCommand("stop"); stopStream();
+            sessionCommand("releaseInput"); sessionCommand("stop");
         }
         tracking = allowed = receivedSurface = supports4K = false; button = -1;
         if (quality == 0) quality = 1;
         if (GetCapture() == window) ReleaseCapture();
-        inbound.clear(); inboundOffset = 0; decoder.reset(); session = {};
+        decoder.reset(); session = {};
         status = std::move(message);
-        if (window) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
+        if (window) { KillTimer(window, 1); KillTimer(window, 2); InvalidateRect(window, nullptr, FALSE); }
     }
 
     void control(std::span<const std::uint8_t> body) {
@@ -564,20 +617,35 @@ struct RemoteViewWindow::Impl {
                 for (const auto& display : items->asArray()) {
                     const auto* id = display.find("displayID");
                     if (!id || !id->isInteger() || flag(display, "isVirtual")) continue;
-                    if (!selected || flag(display, "isMain")) selected = &display;
+                    if (flag(display, "isMain")) mainDisplay = id->asU32();
+                    if (target.display ? id->asU32() == *target.display : (!selected || flag(display, "isMain"))) selected = &display;
                     auto name = wide(field(display, "name"));
                     std::replace_if(name.begin(), name.end(), [](wchar_t c) { return c < 32 || c == L'&'; }, L' ');
                     displays.emplace_back(id->asU32(), L"显示器 " + std::to_wstring(displays.size() + 1) + L"  " + name);
                 }
             }
-            if (!selected) { end(L"Mac 没有可用显示器。", true); return; }
+            if (!selected) { end(L"所选显示器已不可用，请刷新屏幕列表。", true); return; }
             session = randomUuid();
             activeDisplay = selected->find("displayID")->asU32();
             send("startDesktop", {{"sessionID", uuidString(session)}, {"displayID", activeDisplay},
                                   {"quality", resolutions[quality].wire}});
         } else if (const auto* surface = json->find("surface")) {
             const auto* metadata = surface->find("_0");
-            if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == "desktop") {
+            if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == (application() ? "application" : "desktop")) {
+                if (application()) {
+                    menuVisible = flag(*metadata, "showsMenuBar");
+                    if (const auto* id = metadata->find("windowID"); id && id->isInteger()) activeWindow = id->asU32();
+                    if (const auto* windows = metadata->find("availableWindows"); windows && windows->isArray()) {
+                        appWindows.clear();
+                        for (const auto& item : windows->asArray()) {
+                            const auto* id = item.find("windowID");
+                            if (!id || !id->isInteger() || appWindows.size() >= 128) continue;
+                            auto title = wide(field(item, "title").substr(0, 256));
+                            std::replace_if(title.begin(), title.end(), [](wchar_t c) { return c < 32 || c == L'&'; }, L' ');
+                            appWindows.emplace_back(id->asU32(), title.empty() ? L"未命名窗口" : title);
+                        }
+                    }
+                }
                 const bool firstSurface = !receivedSurface;
                 supports4K = flag(*metadata, "supports4K");
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
@@ -585,14 +653,23 @@ struct RemoteViewWindow::Impl {
                 if (const auto* id = metadata->find("displayID"); id && id->isInteger()) activeDisplay = id->asU32();
                 updateTitle();
             }
+        } else if (const auto* dragged = json->find("appWindowDragged"); dragged && application() &&
+                   parseUuid(field(*dragged, "sessionID")) == session && canControl() &&
+                   !fullScreen && button == 0 && GetCapture() == window && (GetKeyState(VK_LBUTTON) < 0)) {
+            // The host has restored the app's position. Continue this left drag on the local window.
+            POINT pt{};
+            if (GetCursorPos(&pt)) {
+                ReleaseCapture();
+                PostMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
+            }
         } else if (const auto* failure = json->find("failure")) {
             const auto failed = parseUuid(field(*failure, "sessionID"));
             if (failed == request || failed == session) {
                 auto message = wide(field(*failure, "message"));
-                end(message.empty() ? L"Mac 无法开启远程桌面。" : std::move(message), true);
+                end(message.empty() ? L"对端无法开启远程窗口。" : std::move(message), true);
             }
         } else if (const auto* stopping = json->find("stop"); stopping && parseUuid(field(*stopping, "sessionID")) == session) {
-            end(L"Mac 已结束远程桌面。", true);
+            end(L"对端已结束会话，请从远程控制页重新打开。", true);
         }
     }
 
@@ -711,11 +788,34 @@ struct RemoteViewWindow::Impl {
                 return 0;
             case WM_COMMAND: handleMenu(LOWORD(key)); return 0;
             case WM_ERASEBKGND: return 1;
-            case WM_SIZE: panX = panY = 0; InvalidateRect(window, nullptr, FALSE); return 0;
+            case WM_SIZE:
+                panX = panY = 0;
+                if (tracking && receivedSurface) {
+                    if (paused != (key == SIZE_MINIMIZED)) {
+                        paused = !paused;
+                        if (paused) sessionCommand("releaseInput");
+                        send("setStreamPaused", {{"sessionID", uuidString(session)}, {"paused", paused}});
+                        if (!paused) sessionCommand("requestKeyFrame");
+                    }
+                    if (virtualSurface() && !paused) SetTimer(window, 2, 240, nullptr);
+                }
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            case WM_SETFOCUS:
+                if (application() && canControl()) sessionCommand("focusWindow");
+                break;
             case WM_DISPLAYCHANGE:
                 if (fullScreen && !coverMonitor()) toggleFullScreen();
                 break;
-            case WM_TIMER: end(L"Mac 未返回画面。请检查连接及 Mac 的屏幕录制权限。", true); return 0;
+            case WM_TIMER:
+                if (key == 2) {
+                    KillTimer(window, 2);
+                    if (tracking && receivedSurface && !paused && virtualSurface())
+                        send("resizeVirtualDisplay", virtualGeometry(false));
+                } else if (key == 1 && tracking && !decoder.hasFrame) {
+                    end(L"对端未返回画面，请检查连接及屏幕录制权限。", true);
+                }
+                return 0;
             case WM_CLOSE: end(L"", true); DestroyWindow(window); return 0;
             case WM_KILLFOCUS:
                 handlingFullScreenKey = false;
@@ -820,8 +920,8 @@ struct RemoteViewWindow::Impl {
     }
 };
 
-RemoteViewWindow::RemoteViewWindow(HWND owner, std::function<void(Bytes)> send, std::function<void()> stop)
-    : impl_(std::make_unique<Impl>(owner, std::move(send), std::move(stop))) {}
+RemoteViewWindow::RemoteViewWindow(HWND owner, RemoteTarget target, std::function<void(Bytes)> send)
+    : impl_(std::make_unique<Impl>(owner, std::move(target), std::move(send))) {}
 
 RemoteViewWindow::~RemoteViewWindow() {
     if (impl_->window) { impl_->end(L"", true); DestroyWindow(impl_->window); }
@@ -837,7 +937,7 @@ void RemoteViewWindow::show() {
         RegisterClassW(&cls);
         if (!CreateWindowExW(0, className, L"DeskFuse · Mac 桌面", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                              CW_USEDEFAULT, 1024, 640, view.owner, nullptr, instance, &view)) {
-            view.stopStream(); return;
+            return;
         }
         if (auto menu = GetSystemMenu(view.window, FALSE)) {
             InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, Impl::menuCommand, L"远控菜单\tAlt+M");
@@ -849,32 +949,25 @@ void RemoteViewWindow::show() {
     if (!view.tracking) view.begin();
 }
 
-void RemoteViewWindow::receive(Bytes bytes) {
+bool RemoteViewWindow::alive() const { return impl_->window != nullptr; }
+
+bool RemoteViewWindow::matches(const RemoteTarget& target) const {
+    if (target.kind == RemoteTarget::Kind::desktop && !impl_->virtualSurface() && impl_->receivedSurface) {
+        if (target.display) return *target.display == impl_->activeDisplay;
+        return impl_->activeDisplay == impl_->mainDisplay;
+    }
+    return impl_->target.matches(target);
+}
+
+// Engine::receiveLinkRemoteBytes emits one complete record. Check session before decoding
+// so unrelated windows never allocate a second copy of a video frame.
+void RemoteViewWindow::receive(const Bytes& framed) {
     auto& view = *impl_;
-    if (!view.tracking) return;
+    if (!view.tracking || framed.size() < 6 || framed.size() > maxRecord + 4 || loadLE32(framed.data()) != framed.size() - 4) return;
     try {
-        append(view.inbound, bytes);
-        while (view.inbound.size() - view.inboundOffset >= 4) {
-            const auto length = loadLE32(view.inbound.data() + view.inboundOffset);
-            if (length < 2 || length > maxRecord) throw WireError("远程桌面消息过大或损坏");
-            if (view.inbound.size() - view.inboundOffset < 4 + length) break;
-            const auto tag = view.inbound[view.inboundOffset + 4];
-            const auto bodySpan = std::span<const std::uint8_t>(
-                view.inbound.data() + view.inboundOffset + 5, length - 1);
-            view.inboundOffset += 4 + length;
-            if (tag == 1) view.control(bodySpan);
-            else if (tag == 2) view.video(bodySpan);
-            else throw WireError("未知桌面消息");
-            if (!view.tracking) return;
-        }
-        if (view.inboundOffset >= view.inbound.size()) {
-            view.inbound.clear();
-            view.inboundOffset = 0;
-        } else if (view.inboundOffset >= 256 * 1024) {
-            view.inbound.erase(view.inbound.begin(),
-                               view.inbound.begin() + static_cast<std::ptrdiff_t>(view.inboundOffset));
-            view.inboundOffset = 0;
-        }
+        const auto body = std::span<const std::uint8_t>(framed).subspan(5);
+        if (framed[4] == 1) view.control(body);
+        else if (framed[4] == 2) view.video(body);
     } catch (const std::exception& error) { view.end(wide(error.what()), true); }
 }
 

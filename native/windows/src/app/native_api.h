@@ -70,8 +70,15 @@ DFW_API void dfw_request_wallpapers(DfwHandle* handle);
 
 // Must be called on the Windows UI thread that owns owner_hwnd.
 DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd);
+// Target kind: 0 = default, 1 = selected display, 2 = virtual display, 3 = application.
+DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, const char* peer,
+                                   int kind, std::uint32_t display, const char* app_id,
+                                   const char* bundle, const char* name);
+// Catalog responses are one-shot UTF-8 JSON. The caller frees them with dfw_free_string.
+DFW_API int dfw_request_remote_catalog(DfwHandle* handle, const char* peer);
+DFW_API char* dfw_take_remote_catalog(DfwHandle* handle, const char* peer);
 DFW_API void dfw_close_remote_desktop(DfwHandle* handle);
-// Pump incoming remote video frames on the UI thread (~16ms timer). Returns 1 if window is open.
+// Pump incoming remote video frames on the UI thread (~16ms timer). Returns 1 while windows or queries remain.
 DFW_API int dfw_pump_remote_desktop(DfwHandle* handle);
 
 DFW_API void dfw_shelf_reveal(DfwHandle* handle);

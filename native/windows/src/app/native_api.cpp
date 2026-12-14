@@ -24,6 +24,7 @@
 
 #include "app/engine.hpp"
 #include "app/remote_view.hpp"
+#include "app/remote_host.hpp"
 #include "common/json.hpp"
 #include "platform/platform.hpp"
 
@@ -126,10 +127,48 @@ Json displaysToJson(const std::vector<DisplayDescriptor>& displays) {
 
 }  // namespace
 
+// At most one in-flight catalog per viewer. A response is accepted only for the
+// original request UUID, including the host's permission-denied failure response.
+struct RemoteCatalogQuery {
+    Uuid displays{}, apps{};
+    std::uint64_t deadline = 0;
+    Json::Object result;
+
+    bool pending() const { return apps != Uuid{} || displays != Uuid{}; }
+
+    bool consume(const Bytes& record) {
+        if (!pending() || record.size() < 6 || record[4] != 1) return false;
+        const auto packet = Json::parse(std::string(record.begin() + 5, record.end()));
+        if (!packet) return false;
+        for (const auto* key : {"displays", "applications", "failure"}) {
+            const auto* entry = packet->find(key);
+            if (!entry) continue;
+            const auto* field = entry->find(key == std::string_view("failure") ? "sessionID" : "requestID");
+            if (!field || !field->isString()) continue;
+            const auto id = parseUuid(field->asString());
+            if (!id || *id == Uuid{}) continue;
+            const bool screen = *id == displays;
+            if (!screen && *id != apps) continue;
+            if (key != std::string_view("failure") && screen != (key == std::string_view("displays"))) continue;
+            if (const auto* error = entry->find("message"); error && error->isString()) {
+                result["error"] = error->asString().size() <= 1024 ? error->asString() : "远端拒绝了目录请求。";
+            } else if (const auto* items = entry->find("items"); items && items->isArray()) {
+                result[screen ? "displays" : "applications"] = *items;
+            }
+            (screen ? displays : apps) = {};
+            return true;
+        }
+        return false;
+    }
+};
+
 struct DfwHandle {
     std::unique_ptr<Platform> platform;
     std::unique_ptr<Engine> engine;
-    std::unique_ptr<RemoteViewWindow> remoteView;
+    std::vector<std::unique_ptr<RemoteViewWindow>> remoteViews;
+    std::string remotePeer;
+    RemoteCatalogQuery catalog;
+    bool viewerActive = false;
     bool remoteOpen = false;
     std::uint64_t remoteDisconnects = 0;
     std::mutex offerMutex;
@@ -154,7 +193,7 @@ DFW_API DfwHandle* dfw_create(const char* data_dir_utf8) {
 DFW_API void dfw_destroy(DfwHandle* handle) {
     if (!handle) return;
     try {
-        handle->remoteView.reset();
+        handle->remoteViews.clear();
         handle->remoteOpen = false;
         if (handle->engine) {
             handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::quit});
@@ -583,43 +622,100 @@ DFW_API void dfw_request_wallpapers(DfwHandle* handle) {
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::requestWallpapers});
 }
 
-DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd) {
-    if (!handle || !handle->engine) return 0;
+static bool ensureRemoteViewer(DfwHandle* handle, const char* requestedPeer) {
+    const auto snapshot = handle->engine->snapshot();
+    if (!snapshot.remoteViewAvailable || snapshot.activePeerKey.empty() ||
+        (requestedPeer && requestedPeer != snapshot.activePeerKey)) return false;
+    if (handle->viewerActive) return handle->remotePeer == snapshot.activePeerKey;
+    if (handle->remotePeer != snapshot.activePeerKey) handle->catalog = {};
+    handle->remotePeer = snapshot.activePeerKey;
+    (void)handle->engine->takeRemoteData(handle->remoteDisconnects);
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::openRemote, .itemId = handle->remotePeer});
+    handle->viewerActive = true;
+    return true;
+}
+
+static void releaseIdleViewer(DfwHandle* handle) {
+    handle->remoteOpen = !handle->remoteViews.empty();
+    if (handle->viewerActive && !handle->remoteOpen && !handle->catalog.pending()) {
+        handle->viewerActive = false;
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
+    }
+}
+
+DFW_API int dfw_request_remote_catalog(DfwHandle* handle, const char* peer) {
+    if (!handle || !handle->engine || !peer) return 0;
     try {
-        if (handle->remoteOpen && handle->remoteView) {
-            handle->remoteView->show();
-            return 1;
-        }
-        const auto s = handle->engine->snapshot();
-        if (!s.remoteViewAvailable) return 0;
-        std::uint64_t disconnects = 0;
-        (void)handle->engine->takeRemoteData(disconnects);
-        handle->remoteDisconnects = disconnects;
-        handle->remoteView = std::make_unique<RemoteViewWindow>(
-            reinterpret_cast<HWND>(owner_hwnd),
-            [handle](Bytes bytes) {
-                if (handle->engine) {
-                    handle->engine->post(EngineCommand{
-                        .kind = EngineCommand::Kind::sendRemote,
-                        .data = std::move(bytes),
-                    });
-                }
-            },
-            [handle]() {
-                if (handle->remoteOpen) {
-                    handle->remoteOpen = false;
-                    if (handle->engine) {
-                        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
-                    }
-                }
-            });
-        handle->remoteOpen = true;
-        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::openRemote});
-        handle->remoteView->show();
+        if (!ensureRemoteViewer(handle, peer)) return 0;
+        handle->catalog = {randomUuid(), randomUuid(), GetTickCount64() + 15000, {}};
+        const auto query = [handle](const char* command, const Uuid& id) {
+            handle->engine->post(EngineCommand{
+                .kind = EngineCommand::Kind::sendRemote,
+                .data = makeRemoteControlPacket(command, {{"requestID", uuidString(id)}}),
+                .itemId = handle->remotePeer});
+        };
+        query("listDisplays", handle->catalog.displays);
+        query("listApplications", handle->catalog.apps);
         return 1;
     } catch (...) {
-        handle->remoteView.reset();
-        handle->remoteOpen = false;
+        handle->catalog = {};
+        releaseIdleViewer(handle);
+        return 0;
+    }
+}
+
+DFW_API char* dfw_take_remote_catalog(DfwHandle* handle, const char* peer) {
+    if (!handle || !peer || handle->remotePeer != peer || handle->catalog.pending()) return nullptr;
+    try {
+        auto& result = handle->catalog.result;
+        if (result.empty()) return nullptr;
+        auto* json = dupString(Json(std::move(result)).dump());
+        handle->catalog = {};
+        return json;
+    } catch (...) { return nullptr; }
+}
+
+DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd) {
+    return dfw_open_remote_target(handle, owner_hwnd, nullptr, 0, 0, nullptr, nullptr, nullptr);
+}
+
+DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, const char* peer,
+                                   int kind, std::uint32_t display, const char* app_id,
+                                   const char* bundle, const char* name) {
+    if (!handle || !handle->engine || kind < 0 || kind > 3) return 0;
+    try {
+        RemoteTarget target;
+        if (kind == 1) target.display = display;
+        if (kind == 2) target.kind = RemoteTarget::Kind::virtualDesktop;
+        if (kind == 3) {
+            if (!app_id || !parseUuid(app_id) || !name || !*name || std::strlen(name) > 1024 ||
+                (bundle && std::strlen(bundle) > 1024)) return 0;
+            target.kind = RemoteTarget::Kind::application;
+            target.appID = app_id;
+            target.name = name;
+            if (bundle) target.bundleIdentifier = bundle;
+        }
+        if (!ensureRemoteViewer(handle, peer)) return 0;
+        for (const auto& view : handle->remoteViews) {
+            if (view->alive() && view->matches(target)) {
+                view->show();
+                return 1;
+            }
+        }
+        if (handle->remoteViews.size() >= 4) return 0;
+        auto view = std::make_unique<RemoteViewWindow>(
+            reinterpret_cast<HWND>(owner_hwnd), std::move(target),
+            [handle, key = handle->remotePeer](Bytes bytes) {
+                if (handle->engine) handle->engine->post(EngineCommand{
+                    .kind = EngineCommand::Kind::sendRemote, .data = std::move(bytes), .itemId = key});
+            });
+        view->show();
+        if (view->alive()) handle->remoteViews.push_back(std::move(view));
+        else { releaseIdleViewer(handle); return 0; }
+        handle->remoteOpen = true;
+        return 1;
+    } catch (...) {
+        releaseIdleViewer(handle);
         return 0;
     }
 }
@@ -627,37 +723,36 @@ DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd)
 DFW_API void dfw_close_remote_desktop(DfwHandle* handle) {
     if (!handle) return;
     try {
-        const bool wasOpen = handle->remoteOpen;
-        handle->remoteOpen = false;
-        handle->remoteView.reset();
-        if (wasOpen && handle->engine) {
-            handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::closeRemote});
-        }
-    } catch (...) {
-    }
+        handle->remoteViews.clear();
+        handle->catalog = {};
+        releaseIdleViewer(handle);
+    } catch (...) {}
 }
 
 DFW_API int dfw_pump_remote_desktop(DfwHandle* handle) {
-    if (!handle || !handle->engine) return 0;
+    if (!handle || !handle->engine || !handle->viewerActive) return 0;
     try {
-        if (!handle->remoteOpen) {
-            handle->remoteView.reset();
-            return 0;
-        }
         std::uint64_t disconnects = 0;
         auto chunks = handle->engine->takeRemoteData(disconnects);
-        if (handle->remoteView) {
-            for (auto& chunk : chunks) {
-                if (!handle->remoteOpen) break;
-                handle->remoteView->receive(std::move(chunk));
-            }
-            if (handle->remoteOpen && disconnects != handle->remoteDisconnects) {
-                handle->remoteDisconnects = disconnects;
-                handle->remoteView->disconnected();
-            }
+        if (disconnects != handle->remoteDisconnects) {
+            for (const auto& view : handle->remoteViews) view->disconnected();
+            dfw_close_remote_desktop(handle);
+            return 0;
         }
-        return handle->remoteOpen ? 1 : 0;
+        for (const auto& chunk : chunks) {
+            if (handle->catalog.consume(chunk)) continue;
+            for (const auto& view : handle->remoteViews) view->receive(chunk);
+        }
+        auto& query = handle->catalog;
+        if (query.pending() && GetTickCount64() >= query.deadline) {
+            query.apps = query.displays = {};
+            query.result["error"] = "部分内容未返回，请刷新重试。";
+        }
+        std::erase_if(handle->remoteViews, [](const auto& view) { return !view->alive(); });
+        releaseIdleViewer(handle);
+        return handle->viewerActive ? 1 : 0;
     } catch (...) {
+        dfw_close_remote_desktop(handle);
         return 0;
     }
 }
