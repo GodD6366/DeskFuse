@@ -31,7 +31,7 @@ final class MouseProfilesModel: ObservableObject {
     private var generation: UInt64 = 0
     private let standardMapper = StandardMouseMapper()
     private var environmentMonitor: Task<Void, Never>?
-    private var featureAllowsMapping = true
+    private(set) var featureAllowsMapping = true
     var onMappingEnabled: ((Bool) -> Void)?
 
     var selected: MouseProfile? { profiles.first { $0.id == selection } }
@@ -78,6 +78,8 @@ final class MouseProfilesModel: ObservableObject {
         UserDefaults.standard.set(enabled, forKey: Self.smoothWheelKey)
         reconcileWheel()
     }
+
+    func stopLocalWheelGlide() { wheelEngine.stopGlide() }
 
     private func reconcileWheel() {
         let allowed = featureAllowsMapping && !closed

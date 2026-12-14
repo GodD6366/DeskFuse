@@ -142,6 +142,7 @@ public enum HIDPPManagerOperationKind: String, Sendable, Equatable {
     case divertArm
     case divertRestore
     case divertReassert
+    case wheelReconcile
     case buttonSpyStart
     case buttonSpyStop
 }
@@ -530,6 +531,50 @@ public final class HIDPPManager {
         return names
     }
 
+    private let wheelModes = WheelModeRecovery()
+    package var hasWheelSelection: Bool { wheelModes.hasSelection }
+
+    private func wheelDevice(_ endpoint: UUID, _ index: HIDPPDeviceIndex) -> WheelModeRecovery.Device {
+        let status = devices.first { $0.endpointID == endpoint && $0.deviceIndex == index }
+        return .init(endpoint: endpoint, index: index, unit: status?.identification?.identity.unitID,
+                     serial: endpoints.first { $0.id == endpoint }?.identity.serialNumber)
+    }
+
+    /// Serialize the read, decision and optional write with explicit user edits.
+    /// A true result requests a second sample once a SmartShift fling has settled.
+    package func reconcileWheelMode(_ address: MouseDeviceOption.Address) async throws -> Bool {
+        let expected = generation
+        return try await perform(kind: .wheelReconcile, target: "smartShift.reconcile",
+                                 endpointID: address.endpoint, deviceIndex: address.index,
+                                 describe: { $0 ? "confirm later" : "checked" }) {
+            let device = self.wheelDevice(address.endpoint, address.index)
+            let feature = try self.smartShiftFeature(endpointID: address.endpoint, deviceIndex: address.index)
+            let current = try await feature.current()
+            switch self.wheelModes.check(current, device: device) {
+            case .leave: return false
+            case .confirmLater: return true
+            case let .restore(mode):
+                let (session, capabilities) = try self.deviceSession(endpointID: address.endpoint, deviceIndex: address.index)
+                guard try await session.deviceName() == address.name else { throw HIDPPManagerError.deviceNameChanged }
+                // The receiver may remain connected while a slot changes owners.
+                if (1...6).contains(address.index.rawValue), device.persistentID != nil {
+                    guard let info = HIDPPDeviceInformationFeature(channel: session.channel, deviceIndex: address.index,
+                                                                  capabilities: capabilities) else { return false }
+                    let unit = try await info.deviceInfo().unitID
+                    guard device == WheelModeRecovery.Device(endpoint: address.endpoint, index: address.index,
+                                                           unit: unit, serial: nil) else { return false }
+                }
+                guard let patch = HIDPPSmartShiftPatch(wheelMode: mode) else { return false }
+                let result = try await feature.set(patch) {
+                    try await self.ensureRunning(expected, requiresWritePermission: true)
+                }
+                self.wheelModes.record(result.readback, device: device, explicit: false)
+                DFLog.info("mouse-hardware", "重新接管后已恢复滚轮模式 mode=\(mode)")
+                return false
+            }
+        }
+    }
+
     public func mouseWheelMode(endpointID: UUID, deviceIndex: HIDPPDeviceIndex, deviceName: String,
                                setting mode: HIDPPWheelMode? = nil) async throws -> HIDPPWheelMode? {
         let expected = generation
@@ -550,9 +595,12 @@ public final class HIDPPManager {
                 let result = try await wheel.set(patch) {
                     try await self.ensureRunning(expected, requiresWritePermission: true)
                 }
+                self.wheelModes.record(result.readback, device: self.wheelDevice(endpointID, deviceIndex), explicit: true)
                 return result.readback.wheelMode
             }
-            return try await wheel.current().wheelMode
+            let current = try await wheel.current()
+            self.wheelModes.record(current, device: self.wheelDevice(endpointID, deviceIndex), explicit: false)
+            return current.wheelMode
         }
     }
 
@@ -749,7 +797,9 @@ public final class HIDPPManager {
                 endpointID: endpointID,
                 deviceIndex: deviceIndex
             )
-            return try await feature.current()
+            let current = try await feature.current()
+            self.wheelModes.record(current, device: self.wheelDevice(endpointID, deviceIndex), explicit: false)
+            return current
         }
     }
 
@@ -773,9 +823,12 @@ public final class HIDPPManager {
                 endpointID: endpointID,
                 deviceIndex: deviceIndex
             )
-            return try await feature.set(patch) {
+            let result = try await feature.set(patch) {
                 try await self.ensureRunning(expected, requiresWritePermission: true)
             }
+            self.wheelModes.record(result.readback, device: self.wheelDevice(endpointID, deviceIndex),
+                                   explicit: patch.wheelMode != nil)
+            return result
         }
         return HIDPPManagerWriteReceipt(generation: expected, value: value)
     }
@@ -1711,6 +1764,7 @@ public final class HIDPPManager {
     }
 
     private func removeEndpoint(id: UUID) {
+        wheelModes.forget(endpoint: id)
         abandonDivertSessions(endpointID: id)
         abandonButtonSpySessions(endpointID: id)
         endpointObjects.removeValue(forKey: id)
@@ -1725,6 +1779,7 @@ public final class HIDPPManager {
     }
 
     private func clearRuntimeState() {
+        wheelModes.forget()
         divertSessions.removeAll(keepingCapacity: false)
         divertStatuses.removeAll(keepingCapacity: false)
         buttonSpySessions.removeAll(keepingCapacity: false)

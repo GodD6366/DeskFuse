@@ -324,7 +324,7 @@ final class DevicesModel: ObservableObject {
     func start() async {
         guard !stopping else { return }
         if !mouseProfilesModel.loaded { await mouseProfilesModel.refresh() }
-        mouseHardware.startBackground()
+        if mouseProfilesModel.featureAllowsMapping { mouseHardware.startBackground() }
         observeConnectionEnvironment()
         interfaceInventory.onInterfaces = { [weak self] interfaces in
             guard let self else { return }

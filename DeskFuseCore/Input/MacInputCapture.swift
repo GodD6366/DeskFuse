@@ -74,6 +74,27 @@ public final class MacCaptureBuffer: Sendable {
         var stopNotified = false
     }
     private let state: Mutex<State>
+    private let wheel = Mutex(MacWheelGlide())
+
+    func captureWheel(_ event: CGEvent, now: TimeInterval) -> Bool {
+        let enabled = MacWheelGlide.isEnabled
+        return wheel.withLock { glide in
+            if enabled, glide.add(event, reversed: MacScrollReversal.isEnabled, now: now) { return true }
+            // Do not inject the tail of a wheel glide into a phased trackpad gesture.
+            glide = MacWheelGlide()
+            return false
+        }
+    }
+
+    func flushWheel(now: TimeInterval, deadlineClock: UInt64) {
+        let delta = wheel.withLock { glide -> MotionTotals? in
+            guard glide.isActive else { return nil }
+            guard MacWheelGlide.isEnabled else { glide = MacWheelGlide(); return nil }
+            return glide.frame(now: now)
+        }
+        if let delta { append(.motion(delta), now: deadlineClock) }
+    }
+
     private let onReady: @Sendable () -> Void
     public init(deadline: UInt64, onReady: @escaping @Sendable () -> Void) {
         state = Mutex(State(deadline: deadline)); self.onReady = onReady
@@ -460,6 +481,7 @@ private final class MacTapContext {
             input = .button(button, down: type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown)
         case .scrollWheel:
             guard !synthetic, buffer.check(now: Self.now) else { return Unmanaged.passUnretained(event) }
+            if buffer.captureWheel(event, now: ProcessInfo.processInfo.systemUptime) { return nil }
             // Phase markers bracket the deltas so the receiver can rebuild a
             // phased trackpad scroll (rubber-banding, back/forward swipes).
             let phases = MacCaptureReducer.scrollPhases(of: event)
@@ -689,11 +711,13 @@ public final class MacInputCapture: Sendable {
                 let loop = CFRunLoopGetCurrent()
                 CFRunLoopAddSource(loop, source, .commonModes)
                 if let gestureSource { CFRunLoopAddSource(loop, gestureSource, .commonModes) }
-                let timer = Timer(timeInterval: 0.01, repeats: true) { _ in
+                let timer = Timer(timeInterval: 0.008, repeats: true) { _ in
                     if let blocker = MacInputEnvironment.cached().captureBlocker {
                         buffer.stop(blocker == .secureInput ? .secureInput : .permissionRevoked)
                     }
-                    if !buffer.check(now: MacTapContext.now) { CFRunLoopStop(CFRunLoopGetCurrent()) }
+                    let now = MacTapContext.now
+                    guard buffer.check(now: now) else { CFRunLoopStop(CFRunLoopGetCurrent()); return }
+                    buffer.flushWheel(now: ProcessInfo.processInfo.systemUptime, deadlineClock: now)
                 }
                 RunLoop.current.add(timer, forMode: .common)
                 CGEvent.tapEnable(tap: tap, enable: true)

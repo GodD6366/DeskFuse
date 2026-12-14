@@ -909,6 +909,7 @@ extension DevicesModel {
     }
 
     func prepareCapture(session: DevicesPeerSession) -> MacInputCapture {
+        mouseProfilesModel.stopLocalWheelGlide()
         let capture = MacInputCapture(deadline: NativePairingClock.milliseconds + 1_000, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable,
                                       forwardsTrackpad: session.inputTrackpadAvailable) { [weak self] in
             Task { @MainActor in self?.drainInputCapture() }
@@ -1117,6 +1118,11 @@ extension DevicesModel {
             for event in batch.events {
                 switch event {
                 case let .motion(totals):
+                    // Wheel-only frames cannot cross an edge or hand control back.
+                    if totals.dx == 0, totals.dy == 0 {
+                        try source.move(scrollX: totals.scrollX, scrollY: totals.scrollY)
+                        continue
+                    }
                     let activeDisplay = activeLayoutDisplay.flatMap { routingLayout?.display($0) }
                     let dx = totals.dx * (activeDisplay.map { layoutCaptureScale.x / $0.scaleX } ?? 1)
                     let dy = totals.dy * (activeDisplay.map { layoutCaptureScale.y / $0.scaleY } ?? 1)
