@@ -726,6 +726,12 @@ extension DevicesModel {
 
     func shouldAllowIncomingInput(from session: DevicesPeerSession, roleState: InputLocalRoleState? = nil) -> Bool {
         let state = roleState ?? inputRoleState
+        if !connectionBlocks.isEmpty {
+            guard connectionBlocks == [.lockedScreen],
+                  runtime?.preferences.isFeatureEnabled(.input) == true,
+                  case .controlled(let controller) = state else { return false }
+            return controller == session.peer.deviceID.fingerprint
+        }
         switch state {
         case .activeController, .controlledPaused:
             return false

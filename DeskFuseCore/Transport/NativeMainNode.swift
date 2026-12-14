@@ -62,7 +62,7 @@ public final class NativeMainNode {
     public var onViewReady: @MainActor () -> Void = {}
     public var onViewReadable: @MainActor () throws -> Void = {}
     public var onViewClosed: @MainActor () -> Void = {}
-    public var supportsRemoteView: Bool { isActive && socket?.supportsRemoteView == true }
+    public var supportsRemoteView: Bool { businessActive && socket?.supportsRemoteView == true }
     public var isViewOpen: Bool { isActive && socket?.isViewOpen == true }
     public func prepareView() throws {
         guard supportsRemoteView, let socket else { throw ControlProtocolError.unsupportedCapability }
@@ -75,10 +75,10 @@ public final class NativeMainNode {
         }
     }
     public func readView() throws -> Data {
-        guard isActive, let socket else { throw ControlProtocolError.notReady }; return try socket.readView()
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }; return try socket.readView()
     }
     public func writeView(_ bytes: Data) throws {
-        guard isActive, let socket else { throw ControlProtocolError.notReady }; try socket.writeView(bytes)
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }; try socket.writeView(bytes)
     }
     public func closeView() { socket?.closeView() }
     public var onAudioControl: @MainActor (AudioControlMessage) -> Void = { _ in }
@@ -102,39 +102,68 @@ public final class NativeMainNode {
     }
     public private(set) var transport: NativeTransport
     public var isActive: Bool { snapshot.phase == .active && socket?.isActive == true }
+    /// One-way restriction for the current authenticated binding. Unlocking
+    /// requires a new connection before any non-input owner can resume.
+    public private(set) var isInputOnly = false
+    private var businessActive: Bool { isActive && !isInputOnly }
+    public func restrictToIncomingInput() {
+        guard isActive, !isInputOnly, let socket else { return }
+        isInputOnly = true
+        closeView()
+        socket.onDeliveryProbe = { _ in }
+        socket.onClipboard = { _ in }
+        socket.onTransfer = { _ in }
+        socket.onBulk = { _ in }
+        socket.onMouseProfile = { _ in }
+        socket.onWorkflow = { _ in }
+        socket.onWorkflowRemote = { _ in }
+        socket.onUpdate = { _ in }
+        socket.onRouteEndpoints = { _ in }
+        socket.onNetworkMembership = { _ in }
+        socket.onClipboardCollections = { _ in }
+        socket.onAudio = { _ in }
+        socket.onAudioPacket = { _, _ in }
+        socket.onDataStream = { [weak self] event in self?.closeDataStream(event.streamID) }
+        socket.onInputLease = { [weak self] message in
+            switch message {
+            case .request, .renew, .release, .controllerPresence: try self?.onInputLease(message)
+            default: break
+            }
+        }
+    }
     public var isStopped: Bool { snapshot.phase == .closed }
     public var receivedPongs: Int { socket?.receivedPongs ?? finalPongs }
     /// Authenticated Control ping/pong, including local scheduling/queue delay.
     /// This is not a physical input delivery or one-way latency measurement.
     public var controlRoundTripMilliseconds: UInt64? { socket?.roundTripMilliseconds }
-    public var clipboardAvailable: Bool { isActive && socket?.clipboardAvailable == true }
-    public var sharedShelfAvailable: Bool { isActive && socket?.sharedShelfAvailable == true }
-    public var sharedShelfSyncAvailable: Bool { isActive && socket?.sharedShelfSyncAvailable == true }
-    public var clipboardFilesAvailable: Bool { isActive && socket?.clipboardFilesAvailable == true }
+    public var clipboardAvailable: Bool { businessActive && socket?.clipboardAvailable == true }
+    public var sharedShelfAvailable: Bool { businessActive && socket?.sharedShelfAvailable == true }
+    public var sharedShelfSyncAvailable: Bool { businessActive && socket?.sharedShelfSyncAvailable == true }
+    public var clipboardFilesAvailable: Bool { businessActive && socket?.clipboardFilesAvailable == true }
     public var inputReceiptsAvailable: Bool { isActive && socket?.inputReceiptsAvailable == true }
     public var inputAppleFnAvailable: Bool { isActive && socket?.inputAppleFnAvailable == true }
     public var inputMacAuxAvailable: Bool { isActive && socket?.inputMacAuxAvailable == true }
-    public var windowsRdpPort: UInt16? { isActive ? socket?.windowsRdpPort : nil }
+    public var windowsRdpPort: UInt16? { businessActive ? socket?.windowsRdpPort : nil }
     public var inputTrackpadAvailable: Bool { isActive && socket?.inputTrackpadAvailable == true }
-    public var screenLayoutSyncAvailable: Bool { isActive && socket?.screenLayoutSyncAvailable == true }
-    public var wallpaperPullAvailable: Bool { isActive && socket?.wallpaperPullAvailable == true }
+    public var screenLayoutSyncAvailable: Bool { businessActive && socket?.screenLayoutSyncAvailable == true }
+    public var wallpaperPullAvailable: Bool { businessActive && socket?.wallpaperPullAvailable == true }
     public var inputEnvironmentAvailable: Bool { isActive && socket?.inputEnvironmentAvailable == true }
-    public var mouseProfilesAvailable: Bool { isActive && socket?.mouseProfilesAvailable == true }
-    public var workflowsAvailable: Bool { isActive && socket?.workflowsAvailable == true }
-    public var workflowRemoteAvailable: Bool { isActive && socket?.workflowRemoteAvailable == true }
-    public var updatesAvailable: Bool { isActive && socket?.updatesAvailable == true }
-    public var routeProbeAvailable: Bool { isActive && socket?.routeProbeAvailable == true }
-    public var networkMembershipAvailable: Bool { isActive && socket?.networkMembershipAvailable == true }
-    public var clipboardCollectionsAvailable: Bool { isActive && socket?.clipboardCollectionsAvailable == true }
-    public var updateVersionAvailable: Bool { isActive && socket?.updateVersionAvailable == true }
-    public var updatePullAvailable: Bool { isActive && socket?.updatePullAvailable == true }
+    public var mouseProfilesAvailable: Bool { businessActive && socket?.mouseProfilesAvailable == true }
+    public var workflowsAvailable: Bool { businessActive && socket?.workflowsAvailable == true }
+    public var workflowRemoteAvailable: Bool { businessActive && socket?.workflowRemoteAvailable == true }
+    public var updatesAvailable: Bool { businessActive && socket?.updatesAvailable == true }
+    public var routeProbeAvailable: Bool { businessActive && socket?.routeProbeAvailable == true }
+    public var networkMembershipAvailable: Bool { businessActive && socket?.networkMembershipAvailable == true }
+    public var clipboardCollectionsAvailable: Bool { businessActive && socket?.clipboardCollectionsAvailable == true }
+    public var updateVersionAvailable: Bool { businessActive && socket?.updateVersionAvailable == true }
+    public var updatePullAvailable: Bool { businessActive && socket?.updatePullAvailable == true }
     public var updateSendChunkMaximum: Int { socket?.updateSendChunkMaximum ?? 0 }
     public var updateReceiveChunkMaximum: Int { socket?.updateReceiveChunkMaximum ?? 0 }
-    public var dataStreamsAvailable: Bool { isActive && socket?.dataStreamsAvailable == true }
-    public var largeTransferChunksAvailable: Bool { isActive && socket?.largeTransferChunksAvailable == true }
-    public var transferLinkAvailable: Bool { isActive && socket?.transferLinkAvailable == true }
+    public var dataStreamsAvailable: Bool { businessActive && socket?.dataStreamsAvailable == true }
+    public var largeTransferChunksAvailable: Bool { businessActive && socket?.largeTransferChunksAvailable == true }
+    public var transferLinkAvailable: Bool { businessActive && socket?.transferLinkAvailable == true }
     public var isMainInitiator: Bool { socket?.isMainInitiator == true }
-    public var audioAvailable: Bool { isActive && socket?.audioAvailable == true }
+    public var audioAvailable: Bool { businessActive && socket?.audioAvailable == true }
     public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
     public var audioMediaStatus: AudioMediaStatus { socket?.audioMediaStatus ?? AudioMediaStatus() }
     private var lastInputActivity: UInt64?
@@ -325,23 +354,23 @@ public final class NativeMainNode {
     /// Probe capability is opt-in for tests; the default product owner advertises
     /// heartbeat only. Each explicit send rechecks trust after suspension.
     public func sendDeliveryProbe(_ bytes: Data) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendDeliveryProbe(bytes)
     }
     public func sendClipboard(_ message: ClipboardWireMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard admitted() else { return }
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
         guard admitted() else { return }
-        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendClipboard(message)
     }
     /// Child resources stop synchronously with this main before persistent
     /// unpair. Observers are separate from the application's onClosed callback.
     public func observeClose(_ handler: @escaping @MainActor (String) -> Void) throws -> UUID {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         let token = UUID(); closeObservers[token] = handler; return token
     }
     public func removeCloseObserver(_ token: UUID) { closeObservers.removeValue(forKey: token) }
@@ -349,114 +378,114 @@ public final class NativeMainNode {
     /// 双方都协商了 `.transferLink` 才切换，因此两端对 Bulk 传输方式的判断一致。
     public var bulkTransport: NativeTransport { transferLinkAvailable ? .tcp : transport }
     public func bulkParameters() throws -> NWParameters {
-        guard isActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
         try socket.validateBulk(binding)
         let parameters = try NativeTLS.parameters(transport: bulkTransport, purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
         try interfaceBinding?.apply(to: parameters)
         return parameters
     }
     func bulkQUICParameters() throws -> nw_parameters_t {
-        guard isActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let binding = snapshot.binding, let socket else { throw ControlProtocolError.notReady }
         try socket.validateBulk(binding)
         let parameters = try NativeTLS.quicParameters(purpose: .bulk, identity: identity, peer: .pinned(trust.deviceID))
         try interfaceBinding?.apply(to: parameters)
         return parameters
     }
     public func sendTransfer(_ message: TransferControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted() else { throw ControlProtocolError.notReady }
         try socket.sendTransfer(message)
     }
     public func sendMouseProfile(_ message: MouseProfileWireMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted() else { throw ControlProtocolError.notReady }
         try socket.sendMouseProfile(message)
     }
     public func sendWorkflow(_ message: WorkflowSyncMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted() else { throw ControlProtocolError.notReady }
         try socket.sendWorkflow(message)
     }
     public func sendWorkflowRemote(_ message: WorkflowRemoteMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted() else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted() else { throw ControlProtocolError.notReady }
         try socket.sendWorkflowRemote(message)
     }
     public func sendUpdate(_ message: UpdateWireMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted(), socket.updatesAvailable else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted(), socket.updatesAvailable else { throw ControlProtocolError.notReady }
         try socket.sendUpdate(message)
     }
     public func sendRouteEndpoints(_ ad: PeerRouteAdvertisement, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted(), socket.routeProbeAvailable else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted(), socket.routeProbeAvailable else { throw ControlProtocolError.notReady }
         try socket.sendRouteEndpoints(ad)
     }
     public func sendNetworkMembership(_ message: NetworkMembershipMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted(), socket.networkMembershipAvailable else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted(), socket.networkMembershipAvailable else { throw ControlProtocolError.notReady }
         try socket.sendNetworkMembership(message)
     }
     public func sendClipboardCollections(_ message: ClipboardCollectionSyncMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted(), socket.clipboardCollectionsAvailable else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted(), socket.clipboardCollectionsAvailable else { throw ControlProtocolError.notReady }
         try socket.sendClipboardCollections(message)
     }
     /// Audio Control is carried on the same authenticated Control stream. The
     /// caller still owns the local `AudioAuthorization` grant; sending a
     /// request does not enable media by itself.
     public func sendAudioControl(_ message: AudioControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket, admitted(), socket.audioAvailable else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, admitted(), socket.audioAvailable else { throw ControlProtocolError.notReady }
         try socket.sendAudioControl(message)
     }
     /// Arms one direction after both the local grant and the authenticated main
     /// binding agree. The initiator opens the single `.audio` channel; the
     /// responder waits for it within a bounded deadline.
     public func armAudio(_ binding: AudioMediaBinding) throws {
-        guard isActive, let socket else { throw AudioMediaError.notActive }
+        guard businessActive, let socket else { throw AudioMediaError.notActive }
         try socket.armAudio(binding)
     }
     public func disarmAudio(direction: AudioDirection, reason: AudioClosureReason = .manualStop) {
         socket?.disarmAudio(direction: direction, reason: reason)
     }
     public func sendAudioPacket(_ bytes: Data) throws {
-        guard isActive, let socket else { throw AudioMediaError.channelUnavailable }
+        guard businessActive, let socket else { throw AudioMediaError.channelUnavailable }
         try socket.sendAudio(bytes)
     }
     public func sendBulk(_ message: BulkControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
-        guard isActive else { throw ControlProtocolError.notReady }
+        guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
-        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }
         guard admitted() else { throw ControlProtocolError.notReady }
         try socket.sendBulk(message)
     }
     /// Header construction is pinned to this main's current Ready binding.
     public func dataStreamHeader(transferID: UUID, manifestHash: Data, requestID: UUID,
                                  fileIndex: UInt32, role: MainDataStreamRole) throws -> MainDataStreamHeader {
-        guard isActive, let binding = snapshot.binding else { throw ControlProtocolError.notReady }
+        guard businessActive, let binding = snapshot.binding else { throw ControlProtocolError.notReady }
         return MainDataStreamHeader(binding: binding, transferID: transferID, manifestHash: manifestHash,
                                     requestID: requestID, fileIndex: fileIndex, role: role)
     }
     public func openDataStream(_ header: MainDataStreamHeader) throws -> UInt32 {
-        guard isActive, let socket, socket.dataStreamsAvailable else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket, socket.dataStreamsAvailable else { throw ControlProtocolError.notReady }
         return try socket.openDataStream(header)
     }
     public func sendDataStream(_ bytes: Data, on id: UInt32) throws {
-        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }
         try socket.sendDataStream(bytes, on: id)
     }
     public func consumeDataStream(_ id: UInt32, maximum: Int = TCPFrame.maximumPayload) throws -> Data {
-        guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard businessActive, let socket else { throw ControlProtocolError.notReady }
         return try socket.consumeDataStream(id, maximum: maximum)
     }
     public func closeDataStream(_ id: UInt32) {
@@ -468,12 +497,19 @@ public final class NativeMainNode {
         // external trust changes are caught by the 1 s refreshTrust timer, which closes the node.
         guard isActive, let socket else { throw ControlProtocolError.notReady }
         guard admitted() else { throw ControlProtocolError.notReady }
+        if isInputOnly {
+            switch message {
+            case .grant, .denied, .renewed, .revoked, .applied, .controllerPresence, .targets: break
+            default: return
+            }
+        }
         try socket.sendInputLease(message)
     }
     /// High-rate input never waits on trust-file IO. The application must bind
     /// a locally granted lease and stop it synchronously with this main owner.
     public func sendInput(_ packet: InputWirePacket) throws {
         guard isActive, let socket else { throw ControlProtocolError.notReady }
+        guard !isInputOnly else { throw ControlProtocolError.notReady }
         try socket.sendInput(packet)
         lastInputActivity = NativePairingClock.milliseconds
     }
@@ -519,11 +555,11 @@ public final class NativeMainNode {
     private func attach(_ peer: NativeControlPeer) {
         socket = peer
         peer.onViewReady = { [weak self, weak peer] in
-            guard let self, self.socket === peer, self.isActive else { return }
+            guard let self, self.socket === peer, self.businessActive else { return }
             self.onViewReady()
         }
         peer.onViewReadable = { [weak self, weak peer] in
-            guard let self, self.socket === peer, self.isActive else { return }; try self.onViewReadable()
+            guard let self, self.socket === peer, self.businessActive else { return }; try self.onViewReadable()
         }
         peer.onViewClosed = { [weak self, weak peer] in
             guard let self, self.socket === peer else { return }; self.onViewClosed()

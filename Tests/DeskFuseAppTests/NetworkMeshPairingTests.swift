@@ -1,3 +1,4 @@
+import AppKit
 import DeskFuseCore
 import Foundation
 import Network
@@ -69,6 +70,53 @@ struct NetworkMeshPairingTests {
         }
         await initiator.stopPairing()
         await acceptor.stopPairing()
+    }
+
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func lockKeepsOnlyElectedInputUntilSessionChanges(mode: MainTransportMode) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let boards = [NSPasteboard.withUniqueName(), NSPasteboard.withUniqueName()]
+        defer { boards.forEach { $0.releaseGlobally() } }
+        let apps = boards.enumerated().map { index, board in
+            AppRuntime(directory: root.appendingPathComponent(String(index)), board: board, ephemeral: true)
+        }
+        let models = apps.map { $0.devicesModel() }
+        do {
+            for app in apps { app.start() }
+            try await waitUntil("history ready") { apps.allSatisfy { $0.isReady } }
+            for model in models { model.mainTransport = mode; await model.start() }
+            let a = models[0], b = models[1]
+            try await pairAndConnect(initiator: a, acceptor: b, all: models)
+            let peer = try #require(b.sessions.first)
+            let source = try #require(a.sessions.first)
+            let controller = try #require(a.identity?.deviceID.fingerprint)
+            let binding = try #require(peer.mainSnapshot?.binding)
+            source.sendInputEnvironment(.controllerPresence(isController: true, ssid: nil,
+                preferredController: nil, claimedAtMs: 123, receiverPaused: false))
+            try await waitUntil("elected receiver", models: models) {
+                b.inputRoleState == .controlled(controller: controller) && peer.inputReceiving
+            }
+            b.connectionEnvironmentChanged([.lockedScreen])
+            #expect(peer.isLockScreenConnection && peer.mainActive && peer.inputReceiving)
+            #expect(peer.mainSnapshot?.binding == binding)
+            #expect(!b.shouldAllowIncomingInput(from: peer, roleState: .waitingForController))
+            #expect(!b.shouldAllowIncomingInput(from: peer, roleState: .controlled(controller: "other")))
+            if mode == .tcp {
+                b.connectionEnvironmentChanged([.lockedScreen, .inactiveSession])
+                #expect(!peer.mainActive)
+                b.connectionEnvironmentChanged([.lockedScreen])
+                #expect(!peer.mainActive)
+            }
+            b.connectionEnvironmentChanged([])
+            try await waitUntil("fresh connection after unlock", models: models) {
+                peer.mainActive && !peer.isLockScreenConnection && peer.mainSnapshot?.binding != binding
+            }
+        } catch {
+            for app in apps { try? await app.close() }
+            throw error
+        }
+        for app in apps { try await app.close() }
     }
 
     @Test(arguments: [MainTransportMode.automatic, .tcp])

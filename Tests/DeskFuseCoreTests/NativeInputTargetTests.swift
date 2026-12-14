@@ -57,13 +57,13 @@ private final class TargetSink: InputBatchSink {
 private struct TargetFixture {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-native-input-target-\(UUID())")
     let local = try! NativeIdentity.ephemeral(), peer = try! NativeIdentity.ephemeral()
-    func connect(transport: NativeTransport = .tcp) async throws -> (NativeMainNode, NativeMainNode) {
+    func connect(transport: NativeTransport = .tcp, capabilities: ControlCapabilities = [.heartbeat, .input]) async throws -> (NativeMainNode, NativeMainNode) {
         let clientDirectory = directory.appendingPathComponent("client"), serverDirectory = directory.appendingPathComponent("server")
         var first = try PeerTrustStore(directory: clientDirectory), second = try PeerTrustStore(directory: serverDirectory)
         try first.trust(.init(deviceID: local.deviceID, pairingContextID: Data(repeating: 1, count: 32), trustedAt: Date()))
         try second.trust(.init(deviceID: peer.deviceID, pairingContextID: Data(repeating: 1, count: 32), trustedAt: Date()))
-        let client = try await NativeMainNode.open(identity: peer, peer: local.deviceID, directory: clientDirectory, options: .init(capabilities: [.heartbeat, .input]), transport: transport)
-        let server = try await NativeMainNode.open(identity: local, peer: peer.deviceID, directory: serverDirectory, options: .init(capabilities: [.heartbeat, .input]), transport: transport)
+        let client = try await NativeMainNode.open(identity: peer, peer: local.deviceID, directory: clientDirectory, options: .init(capabilities: capabilities), transport: transport)
+        let server = try await NativeMainNode.open(identity: local, peer: peer.deviceID, directory: serverDirectory, options: .init(capabilities: capabilities), transport: transport)
         let port = try await server.startAccepting(bindHost: .ipv4(.loopback))
         try client.connect(host: .ipv4(.loopback), port: port)
         try await wait { client.isActive && server.isActive }
@@ -505,6 +505,43 @@ struct NativeInputTargetTests {
         #expect(log.value.withLock { $0.motion.dx == 48 && $0.motion.dy == -50 })
         source.release(); try await f.wait { source.phase == .idle }
         await target.close(); source.stop()
+    }
+
+    @Test(arguments: [NativeTransport.quic, .tcp])
+    func inputOnlyBindingRetiresOldLeaseAndAllowsFreshInput(transport: NativeTransport) async throws {
+        let f = TargetFixture(); defer { f.remove() }
+        let (client, server) = try await f.connect(transport: transport, capabilities: [.heartbeat, .input, .deliveryProbe])
+        defer { client.close(); server.close() }
+        let log = TargetSinkLog()
+        let target = try f.target(server, log: log)
+        var probes = 0
+        server.onDeliveryProbe = { _ in probes += 1 }
+        try await client.sendDeliveryProbe(Data([1]))
+        try await f.wait { probes == 1 }
+        var replies: [InputLeaseWireMessage] = []
+        client.onInputLease = { replies.append($0) }
+        try target.setAllowed(true)
+        try await f.request(client)
+        try await f.wait { target.lease != nil && replies.count == 1 }
+        let old = try #require(target.lease)
+        try f.press(client, target: target)
+        try await f.wait { log.value.withLock { $0.presses == 1 } }
+        try target.setAllowed(false)
+        server.restrictToIncomingInput()
+        try await f.wait { replies.count == 2 }
+        guard case .revoked(old.id, .permissionRevoked) = replies[1] else { throw TargetSinkError.failed }
+        #expect(log.value.withLock { $0.held.isEmpty && $0.releases == 1 })
+        try await client.sendDeliveryProbe(Data([2]))
+        await #expect(throws: ControlProtocolError.notReady) { try await server.sendDeliveryProbe(Data([3])) }
+        try target.setAllowed(true)
+        try await f.request(client)
+        try await f.wait { target.lease != nil && replies.count == 3 }
+        #expect(probes == 1)
+        #expect(target.lease?.id != old.id)
+        #expect(server.isActive && server.isInputOnly)
+        try f.press(client, target: target)
+        try await f.wait { log.value.withLock { $0.presses == 2 } }
+        await target.close()
     }
 
     @Test(arguments: [NativeTransport.quic, .tcp])

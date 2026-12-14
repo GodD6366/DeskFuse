@@ -769,6 +769,18 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         await begin(accepting: false, bindHost: nil, endpoint: nil, mode: mode, discoverOnly: true)
     }
 
+    var isLockScreenConnection: Bool { mainActive && main?.isInputOnly == true }
+
+    func retainLockScreenInput() {
+        guard let main, main.isActive, let inputTarget else { suspend(); return }
+        autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
+        cancelReconnect()
+        wallpaperAnnounceTask?.cancel()
+        main.restrictToIncomingInput()
+        stopBusinessOwners(keepingInput: true)
+        try? inputTarget.setAllowed(true)
+    }
+
     func suspend() {
         autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
         cancelReconnect()
@@ -2617,7 +2629,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             && coordinator?.inputCaptureActive == false
     }
 
-    private func stopBusinessOwners() {
+    private func stopBusinessOwners(keepingInput: Bool = false) {
         lastSentNetworkMembership = nil
         RemoteWindowManager.shared.closeWindows(for: id)
         remoteComputer?.disconnect(); remoteComputer = nil
@@ -2636,7 +2648,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         coordinator?.detachMouseProfiles(self)
         mouseProfiles?.close(); mouseProfiles = nil
         stopClipboard()
-        stopInputOwners()
+        if !keepingInput { stopInputOwners() }
     }
 
     private func stopInputOwners() {

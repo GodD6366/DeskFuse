@@ -3560,6 +3560,14 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 respond(denied);
                 return;
             }
+            if (!platform_.prepareIncomingInput()) {
+                InputLeaseMessage denied = message;
+                denied.kind = LeaseKind::denied;
+                denied.reason = 1;
+                respond(denied);
+                appendLog("当前桌面无法接收共享键鼠，已请求亮屏", "WARN", "input");
+                return;
+            }
             LeaseState lease;
             lease.peer = link.peerId;
             lease.binding = link.inputBinding;
@@ -3588,6 +3596,10 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             if (!ownsLease || message.leaseId != lease_->leaseId) return;
             if (nowMs() >= lease_->expiresAt) {
                 revokeLease(1);
+                return;
+            }
+            if (!platform_.inputDesktopAvailable()) {
+                revokeLease(3);
                 return;
             }
             lease_->ttl = message.ttl;
