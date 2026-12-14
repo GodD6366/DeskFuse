@@ -617,16 +617,17 @@ void Engine::run() {
             discoveredDevices_ = devices;
             const auto now = nowMs();
             if (identity_) {
-                if (config_.trusted && !mainActive_ && !mainLink_ &&
+                if (config_.trusted && !manuallyDisconnected_.contains(config_.peer) && !mainActive_ && !mainLink_ &&
                     phase_ != EnginePhase::pairing && !initialLink_ && !pinnedLink_) {
                     for (const auto& d : devices) {
+                        if (now > d.lastSeenMs + 1000) continue;
                         if (d.purpose == DiscoveryPurpose::main && d.deviceId == config_.peer &&
                             d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
                             !d.host.empty() && d.tcpPort > 0) {
                             const bool shouldDial =
                                 !mainListener_.isOpen() ||
                                 shouldDialMeshPeer(identity_->deviceId, config_.peer);
-                            if (shouldDial && now - lastAutoConnectDiscoveredAt_ >= 3000) {
+                            if (shouldDial && now >= lastAutoConnectDiscoveredAt_ + 1000) {
                                 lastAutoConnectDiscoveredAt_ = now;
                                 stopMainListener();
                                 appendLog("局域网发现已配对设备主连接端口 " + d.host + ":" +
@@ -643,14 +644,15 @@ void Engine::run() {
                         continue;
                     }
                     if (config_.trusted && d.deviceId == config_.peer) continue;
-                    if (!trustStore_.findTrusted(d.deviceId)) continue;
+                    if (now > d.lastSeenMs + 1000 || !trustStore_.findTrusted(d.deviceId) ||
+                        manuallyDisconnected_.contains(d.deviceId)) continue;
                     auto& session = meshSessions_[d.deviceId];
                     session.peerId = d.deviceId;
                     if (session.active || session.link) continue;
                     const bool shouldDial =
                         !session.listener.isOpen() ||
                         shouldDialMeshPeer(identity_->deviceId, d.deviceId);
-                    if (shouldDial && now - session.lastDialAttemptAt >= 3000) {
+                    if (shouldDial && now >= session.lastDialAttemptAt + 1000) {
                         session.lastDialAttemptAt = now;
                         session.listener.close();
                         syncDiscoveryAdvertisements();
@@ -727,7 +729,7 @@ void Engine::run() {
         }
         if (initialLink_ && initialLink_->failed) closeLink(initialLink_, "连接中断");
         if (pinnedLink_ && pinnedLink_->failed) closeLink(pinnedLink_, "连接中断");
-        if (mainLink_ && mainLink_->failed) closeLink(mainLink_, "连接中断");
+        if (mainLink_ && mainLink_->failed) recoverMainTransport();
         const auto now = nowMs();
         if (supportsTransfer() && transfer_.snapshot().phase == FileTransferPhase::preparing) {
             transfer_.tick(now);
@@ -801,6 +803,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             beginPairing(command.host, command.port);
             break;
         case EngineCommand::Kind::connect: {
+            manuallyDisconnected_.erase(config_.peer);
             if (!config_.trusted) {
                 setPhase(EnginePhase::error, "尚未配对，请先完成配对");
                 break;
@@ -828,6 +831,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         }
         case EngineCommand::Kind::disconnect:
+            manuallyDisconnected_.insert(config_.peer);
             disconnect(true);
             setPhase(EnginePhase::idle, "已断开");
             break;
@@ -1244,6 +1248,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             rejectPairing(command.auxText);
             break;
         case EngineCommand::Kind::waitForConnection:
+            manuallyDisconnected_.erase(config_.peer);
             beginWaitForMain();
             break;
         case EngineCommand::Kind::selectPeer: {
@@ -1256,6 +1261,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             auto target = parsePeerKey(command.itemId);
             if (!target && config_.trusted) target = config_.peer;
             if (!target || !trustStore_.findTrusted(*target)) break;
+            manuallyDisconnected_.erase(*target);
             if (!config_.trusted || *target != config_.peer) {
                 switchPrimaryPeer(*target);
             }
@@ -1288,6 +1294,7 @@ void Engine::handleCommand(const EngineCommand& command) {
         }
         case EngineCommand::Kind::disconnectPeer: {
             auto target = parsePeerKey(command.itemId);
+            manuallyDisconnected_.insert(target.value_or(config_.peer));
             if (!target || (config_.trusted && *target == config_.peer)) {
                 disconnect(true);
                 setPhase(EnginePhase::idle, "已断开");
@@ -1309,6 +1316,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         case EngineCommand::Kind::waitForPeerConnection: {
             auto target = parsePeerKey(command.itemId);
+            manuallyDisconnected_.erase(target.value_or(config_.peer));
             if (!target || (config_.trusted && *target == config_.peer)) {
                 beginWaitForMain();
             } else if (trustStore_.findTrusted(*target)) {
@@ -3392,6 +3400,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
 void Engine::activateMain() {
     if (mainActive_ || !mainHelloReceived_ || !mainReadyReceived_ || !mainReadySent_) return;
     mainActive_ = true;
+    manuallyDisconnected_.erase(config_.peer);
     primaryLastSentMembership_.clear();
     if (mainLink_ && !mainLink_->host.empty()) {
         config_.host = mainLink_->host;
@@ -4431,6 +4440,23 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
     }
 }
 
+void Engine::recoverMainTransport() {
+    const bool listener = !mainLink_->mux.isInitiator();
+    closeLink(mainLink_, "连接中断");
+    mainActive_ = false;
+    pendingHeartbeat_ = 0;
+    pingRttMs_ = -1;
+    primaryLastSentMembership_.clear();
+    peerTargets_.clear();
+    if (!config_.trusted || manuallyDisconnected_.contains(config_.peer) ||
+        phase_ == EnginePhase::pairing || stop_) return;
+    // Preserve the negotiated direction. Paired sessions need not follow mesh election.
+    if (listener) beginWaitForMain();
+    const auto now = nowMs();
+    discovery_.refreshNetwork(now, false);
+    networkRefreshAt_ = now + 700;
+}
+
 void Engine::tick(std::uint64_t now) {
     if (mainActive_ && mainLink_ && !mainLink_->failed &&
         mainLink_->remoteViewId == 0 && mainLink_->remoteViewReopenAt != 0 &&
@@ -4447,11 +4473,24 @@ void Engine::tick(std::uint64_t now) {
         lastDisplayPoll_ = now;
         refreshLocalDisplays();
     }
-    if (now - lastInterfacePoll_ >= 15000) {
+    if (now >= lastInterfacePoll_ + 800) {
         lastInterfacePoll_ = now;
-        localAddresses_ = discovery_.localInterfaces();
+        auto current = discovery_.localInterfaces();
+        if (!sameLanInterfaces(localAddresses_, current)) {
+            localAddresses_ = std::move(current);
+            lastAutoConnectDiscoveredAt_ = primaryLastDialWakeAt_ = 0;
+            for (auto& [id, session] : meshSessions_) {
+                session.lastDialAttemptAt = session.lastDialWakeAt = 0;
+            }
+            discovery_.refreshNetwork(now, true);
+            networkRefreshAt_ = now + 700;
+        }
     }
-    if (!autoConnectAttempted_ && config_.trusted && now >= autoConnectAt_) {
+    if (networkRefreshAt_ && now >= networkRefreshAt_) {
+        networkRefreshAt_ = 0;
+        discovery_.refreshNetwork(now, false);
+    }
+    if (!autoConnectAttempted_ && config_.trusted && !manuallyDisconnected_.contains(config_.peer) && now >= autoConnectAt_) {
         autoConnectAttempted_ = true;
         if (phase_ == EnginePhase::idle && !mainLink_ && !mainActive_) {
             if (identity_ && !shouldDialMeshPeer(identity_->deviceId, config_.peer) &&
@@ -4487,13 +4526,13 @@ void Engine::tick(std::uint64_t now) {
     }
     if (mainLink_) {
         if (!mainActive_ && now - phaseStarted_ > 6000) {
-            closeLink(mainLink_, "主会话握手超时");
             setPhase(EnginePhase::error, "主会话握手超时");
+            recoverMainTransport();
         }
         if (mainActive_) {
             if (pendingHeartbeat_ != 0 && now - pendingHeartbeatAt_ > 3000) {
-                closeLink(mainLink_, "心跳超时");
                 setPhase(EnginePhase::error, "与 Mac 的心跳中断");
+                recoverMainTransport();
             } else if (pendingHeartbeat_ == 0 &&
                        now - lastHeartbeat_ >= (now < fastProbeUntil_ ? BulkRateController::probeMs : 1000)) {
                 lastHeartbeat_ = now;
@@ -6130,7 +6169,7 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
 
 void Engine::ensureMeshSession(const DeviceId& peerId,
                                const std::vector<std::string>& hintAddresses) {
-    if (!identity_ || !trustStore_.findTrusted(peerId)) return;
+    if (!identity_ || !trustStore_.findTrusted(peerId) || manuallyDisconnected_.contains(peerId)) return;
     const auto now = nowMs();
     const auto sanitizedHints = sanitizeHintAddresses(hintAddresses);
     for (const auto& h : sanitizedHints) discovery_.probeHost(h, now, true);
@@ -6156,7 +6195,7 @@ void Engine::ensureMeshSession(const DeviceId& peerId,
                 if (d.purpose == DiscoveryPurpose::main && d.deviceId == peerId &&
                     d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
                     !d.host.empty() && d.tcpPort > 0) {
-                    if (now - lastAutoConnectDiscoveredAt_ >= 3000) {
+                    if (now >= lastAutoConnectDiscoveredAt_ + 1000) {
                         lastAutoConnectDiscoveredAt_ = now;
                         beginMain(d.host, d.tcpPort);
                     }
@@ -6198,7 +6237,7 @@ void Engine::ensureMeshSession(const DeviceId& peerId,
         if (d.purpose == DiscoveryPurpose::main && d.deviceId == peerId &&
             d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
             !d.host.empty() && d.tcpPort > 0) {
-            if (now - session.lastDialAttemptAt >= 3000) {
+            if (now >= session.lastDialAttemptAt + 1000) {
                 session.lastDialAttemptAt = now;
                 beginMeshDial(session, d.host, d.tcpPort);
             }
@@ -6543,7 +6582,7 @@ bool Engine::pollMeshSessions(std::uint64_t now) {
 void Engine::tickMeshSessions(std::uint64_t now) {
     if (!identity_) return;
     for (auto& [peerId, session] : meshSessions_) {
-        if (!trustStore_.findTrusted(peerId)) continue;
+        if (!trustStore_.findTrusted(peerId) || manuallyDisconnected_.contains(peerId)) continue;
         if (session.link) {
             if (!session.active && now - session.startedAt > 6000) {
                 session.lastError = "主会话握手超时";
@@ -6586,13 +6625,14 @@ void Engine::tickMeshSessions(std::uint64_t now) {
 }
 
 void Engine::handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host) {
-    if (!identity_ || !trustStore_.findTrusted(sender) || !isValidHintIPv4(host)) return;
+    if (!identity_ || !trustStore_.findTrusted(sender) || manuallyDisconnected_.contains(sender) ||
+        !isValidHintIPv4(host)) return;
     const auto now = nowMs();
     if (config_.trusted && sender == config_.peer) {
         std::vector<std::string> merged = {host};
         merged.insert(merged.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());
         primaryHintAddresses_ = sanitizeHintAddresses(merged);
-        if (!mainActive_ && !mainLink_ && now - primaryLastDialWakeAt_ >= 5000) {
+        if (!mainActive_ && !mainLink_ && now >= primaryLastDialWakeAt_ + 1000) {
             primaryLastDialWakeAt_ = now;
             discovery_.probeHost(host, now, true);
         }
@@ -6603,7 +6643,7 @@ void Engine::handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string&
     std::vector<std::string> merged = {host};
     merged.insert(merged.end(), session.hintAddresses.begin(), session.hintAddresses.end());
     session.hintAddresses = sanitizeHintAddresses(merged);
-    if (!session.active && !session.link && now - session.lastDialWakeAt >= 5000) {
+    if (!session.active && !session.link && now >= session.lastDialWakeAt + 1000) {
         session.lastDialWakeAt = now;
         discovery_.probeHost(host, now, true);
         if (!shouldDialMeshPeer(identity_->deviceId, sender) && session.listener.isOpen()) {

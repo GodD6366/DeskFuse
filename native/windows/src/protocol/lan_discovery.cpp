@@ -74,15 +74,6 @@ bool isVirtualAdapterName(const std::string& label) {
            lower.find("wireguard") != std::string::npos;
 }
 
-bool isExcludedLanIPv4(std::uint32_t ip) {
-    const std::uint8_t first = static_cast<std::uint8_t>((ip >> 24) & 0xFF);
-    const std::uint8_t second = static_cast<std::uint8_t>((ip >> 16) & 0xFF);
-    if (first == 0 || first == 127 || first >= 224) return true;
-    if (first == 169 && second == 254) return true;           // APIPA link-local
-    if ((ip & 0xFFFE0000u) == 0xC6120000u) return true;       // 198.18.0.0/15 (proxy/VPN fake-IP TUN)
-    return false;
-}
-
 std::vector<LocalIPv4Interface> enumerateWin32IPv4Interfaces() {
     std::vector<LocalIPv4Interface> out;
     ULONG bufSize = 16 * 1024;
@@ -431,6 +422,23 @@ void LanDiscoveryService::sendDirectAnnounce(const LanAdvertisement& ad, const s
     }
 }
 
+bool sameLanInterfaces(const std::vector<LocalIPv4Interface>& a,
+                       const std::vector<LocalIPv4Interface>& b) {
+    return std::is_permutation(a.begin(), a.end(), b.begin(), b.end());
+}
+
+void LanDiscoveryService::refreshNetwork(std::uint64_t nowMs, bool invalidateCache) {
+    if (!running_) return;
+    if (invalidateCache) {
+        entries_.clear();
+        sweepQueue_.clear();
+        emitDevices();
+    }
+    // Wake the peer even when it is the dialer. Never repeat a full subnet sweep here.
+    sendBroadcastAdvertisements();
+    sendBroadcastAndArpQueries(nowMs);
+}
+
 void LanDiscoveryService::triggerScan(std::uint64_t nowMs) {
     if (!running_ || scannerSock_ == -1) return;
     lastRefreshMs_ = nowMs;
@@ -726,7 +734,7 @@ void LanDiscoveryService::enqueueSubnetSweep() {
     for (const auto& iface : ifaces) {
         auto ipVal = parseIPv4HostOrder(iface.address);
         auto maskVal = parseIPv4HostOrder(iface.netmask);
-        if (!ipVal || !maskVal) continue;
+        if (!ipVal || !maskVal || (*ipVal >> 16) == 0xA9FEu) continue;
         const std::string key = std::to_string(*ipVal & *maskVal) + "/" + std::to_string(*maskVal);
         if (!seenSubnets.insert(key).second) continue;
         auto targets = subnetScanTargets(iface.address, iface.netmask, localIps, 512);
@@ -808,7 +816,9 @@ void LanDiscoveryService::ingestAnnounce(const LanDiscoveryPacket& pkt, const st
                          it->second.host != dev.host || it->second.tcpPort != dev.tcpPort ||
                          it->second.purpose != dev.purpose;
     entries_[key] = std::move(dev);
-    if (changed) emitDevices();
+    // A listener can reappear at exactly the same address before the cache expires.
+    // The engine rate-limits dials per trusted peer.
+    if (changed || pkt.purpose == DiscoveryPurpose::main) emitDevices();
 }
 
 void LanDiscoveryService::pruneExpired(std::uint64_t nowMs) {

@@ -12,6 +12,9 @@ public struct NativePeerConnectionPreference: Codable, Equatable, Sendable {
     public var transport: MainTransportMode
     public var automaticReconnect: Bool
     public var restoreOnLaunch: Bool
+    /// Addresses supplied by the pairing handshake are hints, not user-pinned hosts.
+    /// Absent on older bookmarks, which keep their existing address semantics.
+    public var automaticAddress: Bool?
 
     public init(endpoint: Endpoint, transport: MainTransportMode,
                 automaticReconnect: Bool = true, restoreOnLaunch: Bool = true) {

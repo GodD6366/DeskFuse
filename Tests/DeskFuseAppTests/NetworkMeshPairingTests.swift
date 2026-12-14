@@ -72,6 +72,54 @@ struct NetworkMeshPairingTests {
     }
 
     @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func networkReturnRestoresBothRolesWithoutManualConnect(mode: MainTransportMode) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
+        let b = DevicesModel(directory: root.appendingPathComponent("B"), ephemeral: true)
+        let models = [a, b]
+        for model in models {
+            model.mainTransport = mode
+            await model.start()
+        }
+        do {
+            try await pairAndConnect(initiator: a, acceptor: b, all: models)
+            let dialer = try #require(a.sessions.first)
+            let listener = try #require(b.sessions.first)
+            #expect(dialer.manualAddress == nil)
+            #expect(dialer.mainSnapshot?.transport == (mode == .tcp ? .tcp : .quic))
+            for model in models { model.connectionEnvironmentChanged([.sleep]) }
+            #expect(!dialer.mainActive && !listener.mainActive)
+            let start = ContinuousClock.now
+            for model in models { model.connectionEnvironmentChanged([]) }
+            try await waitUntil("automatic network return", timeout: .seconds(3), models: models) {
+                dialer.mainActive && listener.mainActive
+            }
+            print("Network return (\(mode)): \(start.duration(to: .now))")
+            #expect(dialer.mainSnapshot?.transport == (mode == .tcp ? .tcp : .quic))
+            // A second interface appearing must not tear down a live connection on speculation.
+            let binding = try #require(dialer.mainSnapshot?.binding)
+            dialer.networkInterfacesDidChange(a.networkInterfaces, networkRestored: true)
+            #expect(dialer.mainSnapshot?.binding == binding && dialer.mainActive)
+            let switchStart = ContinuousClock.now
+            let switched = await dialer.reconnectOnSelectedRoute(manual: false)
+            #expect(switched)
+            try await waitUntil("listener rearmed after route change", timeout: .seconds(3), models: models) {
+                dialer.mainActive && listener.mainActive && dialer.mainSnapshot?.binding != binding
+            }
+            print("Route redial (\(mode)): \(switchStart.duration(to: .now))")
+            dialer.disconnect()
+            dialer.networkInterfacesDidChange(a.networkInterfaces)
+            dialer.wakeDialerIfIdle()
+            #expect(!dialer.reconnecting && !dialer.hasMainAttempt)
+        } catch {
+            for model in models { await model.close() }
+            throw error
+        }
+        for model in models { await model.close() }
+    }
+
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
     func pairingABAndACAutomaticallyPairsAndConnectsBAndC(mode: MainTransportMode) async throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
