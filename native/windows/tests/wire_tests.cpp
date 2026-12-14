@@ -821,25 +821,25 @@ static void testScreenLayoutAndCrossing() {
 
     // Local Windows -> Mac crossing at bottom half of right edge (y=2880/2 + ... = 1898px -> 949pt, midpoint of Mac)
     const double midMacLogicalY = (1440.0 - 982.0) + 982.0 * 0.5;
-    const double winPhysicalY = (midMacLogicalY / 1440.0) * 2879.0;
+    const double winPhysicalY = midMacLogicalY * 2.0;
     auto enterMac = layout.decideCrossing("win-fp", "DISPLAY1", 5110, winPhysicalY, 5125, winPhysicalY, true);
     CHECK(enterMac.crossed);
     CHECK(!enterMac.targetIsLocal);
     CHECK(enterMac.targetDisplayId == "mac-main");
     CHECK(std::abs(enterMac.entryX - 2.0) < 0.1);
-    CHECK(std::abs(enterMac.entryY - 981.0 * 0.5) < 3.0);
+    CHECK(std::abs(enterMac.entryY - 982.0 * 0.5) < 0.001);
 
     // Pushing right above Mac's top (top half of Windows where Mac isn't touching) must NOT cross
     auto missTop = layout.decideCrossing("win-fp", "DISPLAY1", 5110, 100.0, 5125, 100.0, true);
     CHECK(!missTop.crossed);
 
     // Remote Mac -> Local Windows return crossing when overshooting Mac's left edge
-    auto backWin = layout.decideCrossing("mac-fp", "mac-main", 4.0, 490.5, -5.0, 490.5, false);
+    auto backWin = layout.decideCrossing("mac-fp", "mac-main", 4.0, enterMac.entryY, -5.0, enterMac.entryY, false);
     CHECK(backWin.crossed);
     CHECK(backWin.targetIsLocal);
     CHECK(backWin.targetDisplayId == "DISPLAY1");
     CHECK(std::abs(backWin.entryX - (5119.0 - 7.0)) < 0.1);
-    CHECK(std::abs(backWin.entryY - winPhysicalY) < 4.0);
+    CHECK(std::abs(backWin.entryY - winPhysicalY) < 0.001);
 
     // Drag peer to the LEFT side of Windows and commit -> magnetic snap flush left, zero overlap
     auto moved = layout.commitMovePeer(-(2560.0 + 1512.0), 0.0);
@@ -852,6 +852,24 @@ static void testScreenLayoutAndCrossing() {
     CHECK(enterLeft.crossed);
     CHECK(!enterLeft.targetIsLocal);
     CHECK(std::abs(enterLeft.entryX - (1511.0 - 2.0)) < 0.1);
+
+    // External display to the right of a higher peer, with a laptop below the peer.
+    ScreenLayoutEngine staggered;
+    staggered.rebuild("win-fp", {{"builtin", "Laptop", 0, 0, 1512, 982},
+                                 {"external", "External", 1512, -996, 1920, 1080}},
+                      1.0, "mac-fp", {{"remote", "Remote", 0, 0, 2048, 1152}},
+                      true, std::make_pair(-536.0, -156.0));
+    for (double y : {-920.0, -456.0, -96.0}) {
+        auto enter = staggered.decideCrossing("win-fp", "external", 1518, y, 1512, y, true);
+        CHECK(enter.crossed && enter.targetDisplayId == "remote");
+        CHECK(std::abs(enter.entryY - (y + 1152)) < 0.001);
+        auto back = staggered.decideCrossing("mac-fp", "remote", 2045, enter.entryY, 2050, enter.entryY, false);
+        CHECK(back.crossed && back.targetDisplayId == "external");
+        CHECK(std::abs(back.entryY - y) < 0.001);
+    }
+    auto up = staggered.decideCrossing("win-fp", "builtin", 1200, 6, 1200, 0, true);
+    CHECK(up.crossed && up.targetDisplayId == "remote");
+    CHECK(std::abs(up.entryX - 1736) < 0.001);
 
     // Per-monitor DPI logical-pt target conversion: 5120x2880 @ 250% (2.5x) -> 2048x1152 pt
     DisplayDescriptor win5k{"DISPLAY26", "DISPLAY26", 0, 0, 5120, 2880, 2.5};
