@@ -28,7 +28,7 @@
 3. 运行 `swift build` 与 `swift test --no-parallel`，确认工作树干净可构建。
 4. 删除仅用于新版本生成的旧 `release.json`，运行 `python3 scripts/release.py prepare` 分配新的 build number 与 release id（构建号账本在仓库外，见 `$HOME/Library/Application Support/DeskFuse-release/build-ledger`）。
 5. 运行 `python3 scripts/release.py validate`。
-6. 提交并推送 main，等待 main CI 通过。
+6. 提交并推送 main，等待 main CI 通过。变更 `VERSION` 或 `release.json` 会自动触发完整检查。如果随后补交了修复，在最新 main 上手动运行 CI，确认 `macOS arm64 checks` 成功。日常的 `macOS arm64 build` 不能用于发版。
 7. 只从包含上述全部版本文件的最新提交创建 `vX.Y.Z` tag 并推送。
 8. 等待发行 workflow 的 preflight、打包（macOS arm64 + x86_64、Windows x64）、公证、publish、cask 和 pages 全部成功；随后直接请求自定义域名的 `/api/releases.json` 与 `api/releases/vX.Y.Z/{SHA256SUMS,release.json,build-info.json}` 确认线上元数据已经更新。
 

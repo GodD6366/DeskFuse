@@ -18,12 +18,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  untrusted-pr:
-    name: Fork PR static checks (GitHub-hosted)
-    if: >-
-      github.event_name == 'pull_request' &&
-      (github.event.pull_request.head.repo.full_name != github.repository ||
-       github.event.pull_request.user.login == 'dependabot[bot]')
+  static:
+    name: Workflow and repository checks
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -31,11 +29,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Select validation scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: ./scripts/ci-scope.sh "$BASE_SHA" >> "$GITHUB_OUTPUT"
       - name: Workflow lint and credential scan
+        env:
+          CI_SCAN_BASE: ${{ steps.scope.outputs.scan_base }}
         run: ./scripts/check-ci.sh
 
   macos:
-    name: macOS arm64 checks
+    needs: static
+    # release.py accepts only the complete test job, never the daily build.
+    name: ${{ needs.static.outputs.mode == 'full' && 'macOS arm64 checks' || 'macOS arm64 build' }}
     if: >-
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
@@ -51,24 +58,25 @@ jobs:
           swift --version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Workflow lint and credential scan
-        run: ./scripts/check-ci.sh
       - name: Repository and release tooling checks
         env:
           RETIRED_BRAND: ${{ vars.RETIRED_BRAND }}
         run: |
           python3 scripts/check-branding.py --forbidden "$RETIRED_BRAND"
-          python3 scripts/check-repository.py
           python3 -m unittest discover -s scripts/tests -v
       - name: UI token guard
         run: ./scripts/check-ui-tokens.sh
+      - name: Build Swift products
+        if: needs.static.outputs.mode != 'full'
+        run: swift build
       - name: Swift 6 tests
+        if: needs.static.outputs.mode == 'full'
         # Loopback TCP/QUIC suites own real sockets and deadlines; parallel test
         # runners oversubscribe the Mac and turn timing assertions into flakes.
         run: swift test --no-parallel
       - name: Prepare Windows protocol test dependencies
+        if: needs.static.outputs.mode != 'build'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
@@ -76,6 +84,7 @@ jobs:
           brew list --versions openssl@3 >/dev/null || brew install openssl@3
           echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
       - name: Windows C++ core and Swift interoperability tests
+        if: needs.static.outputs.mode != 'build'
         # Run the protocol harness after Swift tests so the loopback suites
         # do not compete for CPU and sockets.
         run: ./native/windows/scripts/test-windows-protocol.sh

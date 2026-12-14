@@ -57,4 +57,10 @@ for name in sorted(source_files(worktree=True)):
     shutil.copyfile(path, dest)
 PY
 "$TEMP_DIR/gitleaks" dir "$TEMP_DIR/source" --redact --no-banner
-"$TEMP_DIR/gitleaks" git . --log-opts=--all --redact --no-banner
+# Always scan the complete checked-out tree. Daily CI also scans every new
+# commit, including content removed by a later commit in the same push.
+history=--all
+if [[ "${CI_SCAN_BASE:-}" =~ ^[0-9a-f]{40}$ ]]; then
+  history="$CI_SCAN_BASE..HEAD"
+fi
+"$TEMP_DIR/gitleaks" git . --log-opts="$history" --redact --no-banner
