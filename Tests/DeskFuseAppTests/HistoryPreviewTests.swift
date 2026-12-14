@@ -7,10 +7,11 @@ import Testing
 
 @MainActor
 struct HistoryPreviewTests {
-    private func wait(until ready: () -> Bool) async throws {
+    private func wait(_ details: @autoclosure () -> String = "", sourceLocation: SourceLocation = #_sourceLocation,
+                      until ready: () -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(10))
         while !ready(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        try #require(ready())
+        try #require(ready(), "\(details())", sourceLocation: sourceLocation)
     }
 
     @Test func selectionWhileOpeningAndReopenKeepTheRequestedItem() async throws {
@@ -82,20 +83,35 @@ struct HistoryPreviewTests {
             }
             return nil
         }
-        func verifyImage(_ window: @escaping () -> NSWindow?) async throws {
-            try await wait { overlay(in: window()?.contentView) != nil }
+        func verifyImage(_ name: String, window: () -> NSWindow?) async throws {
+            // swift test has no NSApplication.run() driving display passes. Flush the
+            // hosting view before checking its SwiftUI children and their geometry.
+            func layout() -> NSView? {
+                guard let panel = window() else { return nil }
+                panel.contentView?.layoutSubtreeIfNeeded()
+                panel.displayIfNeeded()
+                return panel.contentView
+            }
+            try await wait("\(name) preview missing overlay") { overlay(in: layout()) != nil }
             let overlay = try #require(overlay(in: window()?.contentView))
-            try await wait { overlay.bounds.height > 0 && abs(overlay.bounds.width - overlay.bounds.height * 4 / 3) < 2 }
+            try await wait("\(name) overlay bounds: \(overlay.bounds), content: \(String(describing: window()?.contentView?.bounds))") {
+                _ = layout()
+                return overlay.bounds.height > 0 && abs(overlay.bounds.width - overlay.bounds.height * 4 / 3) < 2
+            }
             if ImageAnalyzer.isSupported {
-                try await wait { overlay.analysis?.transcript.contains("7429") == true }
+                try await wait("\(name) preview missing VisionKit analysis") { overlay.analysis != nil }
+                try #require(overlay.analysis?.transcript.contains("7429") == true, "Missing sample digits in \(name) preview")
             }
         }
         preview.toggle(entry: imageRow, runtime: runtime, onError: fail)
-        try await verifyImage { preview.window }
+        try await verifyImage("main") { preview.window }
         if ImageAnalyzer.isSupported {
             let panel = try #require(preview.window)
             let accessory = try #require(panel.titlebarAccessoryViewControllers.first { ($0.view as? NSButton)?.title == "复制全部文字" })
-            try await wait { !accessory.isHidden && accessory.view.window === panel }
+            try await wait {
+                panel.displayIfNeeded()
+                return !accessory.isHidden && accessory.view.window === panel
+            }
             let liveText = try #require(overlay(in: panel.contentView))
             #expect(!liveText.isSupplementaryInterfaceHidden)
             #expect(!accessory.view.convert(accessory.view.bounds, to: nil).intersects(liveText.convert(liveText.bounds, to: nil)))
@@ -107,7 +123,7 @@ struct HistoryPreviewTests {
         let floating = HistoryPanelQuickPreviewController()
         defer { floating.close() }
         floating.toggle(entry: imageRow, runtime: runtime, isDockMode: false, navigate: { _ in }, onPaste: {}, onError: fail)
-        try await verifyImage { floating.window }
+        try await verifyImage("floating") { floating.window }
         try await runtime.close()
     }
 }
