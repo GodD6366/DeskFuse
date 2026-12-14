@@ -263,6 +263,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         let endpoint: NWEndpoint?
         let mode: MainTransportMode
         var port: UInt16?
+        let automaticAddress: Bool
     }
     private var reconnectPlan: ReconnectPlan?
     private var reconnectArmed = false
@@ -367,7 +368,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 restoredMode = savedConnection.transport
             }
             self.reconnectPlan = ReconnectPlan(accepting: accepting, bindHost: bindHost,
-                endpoint: endpoint, mode: restoredMode, port: port)
+                endpoint: endpoint, mode: restoredMode, port: port, automaticAddress: savedConnection.automaticAddress == true)
         }
         coordinatorObservation = objectWillChange.sink { [weak self] in self?.notifyCoordinator() }
     }
@@ -422,7 +423,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
               automaticReconnect, reconnectArmed,
               let plan = reconnectPlan, !plan.accepting else { return }
         let now = NativePairingClock.milliseconds
-        guard now &- lastDialWakeAt >= 5_000 else { return }
+        guard lastDialWakeAt == 0 || now &- lastDialWakeAt >= 1_000 else { return }
         lastDialWakeAt = now
         retryReconnectNow()
     }
@@ -435,7 +436,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func begin(accepting: Bool, bindHost: NWEndpoint.Host?, endpoint: NWEndpoint?, mode: MainTransportMode,
                listenPort: UInt16? = nil, isRecovery: Bool = false,
                interfaceBinding: NativeInterfaceBinding? = nil, discoverOnly: Bool = false,
-               discoverFirst: Bool = false, persistInitialPlan: Bool = false) async {
+               discoverFirst: Bool = false, persistInitialPlan: Bool = false, automaticAddress: Bool = false) async {
         await coordinator?.environmentSettled()
         guard coordinator?.connectionBlocksAreEmpty == true else {
             mainError = "请解锁并恢复当前用户会话后再连接。"
@@ -453,8 +454,13 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         do {
             var binding = try interfaceBinding ?? coordinator?.connectionBinding()
             try binding?.validate()
+            let hasSavedHost: Bool
+            if case .hostPort? = endpoint { hasSavedHost = true } else { hasSavedHost = false }
             let found = !accepting && (isRecovery || discoverOnly || discoverFirst)
-                ? await coordinator?.rediscoverEndpoint(for: id, hintHosts: meshHintAddresses) : nil
+                ? await coordinator?.rediscoverEndpoint(
+                    for: id, hintHosts: meshHintAddresses,
+                    hasFallback: !discoverOnly && (preferredDirectRoute != nil || hasSavedHost)
+                ) : nil
             let discovered = found?.endpoint
             guard operation == mainGeneration, !stopping, !Task.isCancelled else { return }
             routeInterface = binding?.name
@@ -475,14 +481,14 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     preferredNextInterface = nil
                 } else {
                     preferredNextInterface = nil
-                    let lowestLatencyNames = probedRoutes
+                    let preferredNames = probedRoutes
                         .filter { $0.reachable && $0.rttMilliseconds != nil }
-                        .sorted { ($0.rttMilliseconds ?? UInt64.max, $0.rank) < ($1.rttMilliseconds ?? UInt64.max, $1.rank) }
+                        .sorted { ($0.rank, $0.rttMilliseconds ?? UInt64.max) < ($1.rank, $1.rttMilliseconds ?? UInt64.max) }
                         .map(\.interfaceName)
                     if let route = coordinator.automaticRoute(
                         seenOn: found?.interfaces ?? coordinator.interfacesSeen(for: id),
-                        attempt: reconnectAttempts,
-                        preferredInterfaces: lowestLatencyNames
+                        attempt: max(0, reconnectAttempts - 1),
+                        preferredInterfaces: preferredNames
                     ) {
                         binding = route.binding; routeKind = route.kind; routeInterface = route.binding.name
                     }
@@ -538,7 +544,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             lastSentNetworkMembership = nil
             mainSnapshot = opened.snapshot
             reconnectPlan = ReconnectPlan(accepting: accepting, bindHost: bindHost,
-                                          endpoint: accepting ? nil : planEndpoint, mode: mode, port: listenPort)
+                                          endpoint: accepting ? nil : planEndpoint, mode: mode, port: listenPort,
+                                          automaticAddress: automaticAddress || discoverOnly ||
+                                              (isRecovery && reconnectPlan?.automaticAddress == true))
             if persistInitialPlan { persistConnection() }
             mainReadyAt = nil
             opened.onNetworkMembership = { [weak self, weak opened] message in
@@ -559,6 +567,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 self.stateChanged()
                 if let port = snapshot.listeningPort { self.reconnectPlan?.port = port; self.port = port; self.persistConnection() }
                 if snapshot.phase == .closed {
+                    let restoreListener = accepting && self.mainReadyAt != nil
                     if let ready = self.mainReadyAt, NativePairingClock.milliseconds - ready >= 30_000 {
                         self.reconnectAttempts = 0
                     }
@@ -566,7 +575,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     self.coordinator?.sessionWillCloseInput(self)
                     self.stopBusinessOwners()
                     self.coordinator?.sessionDidCloseMain(self)
-                    self.scheduleReconnect(reason: snapshot.reason ?? "")
+                    self.scheduleReconnect(reason: snapshot.reason ?? "", immediate: restoreListener)
                 }
                 if snapshot.phase == .active {
                     Task { await self.updateClipboardFileAvailability() }
@@ -657,7 +666,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         preferredDirectRoute = targetInterface.flatMap { name -> DirectRoute? in
             guard let probe = probedRoutes.first(where: { $0.interfaceName == name && $0.reachable }),
                   let host = probe.remoteAddress,
-                  let raw = main?.connectionRoute?.remoteEndpoint,
+                  let raw = activeRemoteEndpoint,
                   let portText = raw.split(separator: ":").last,
                   let port = UInt16(portText), port > 0 else { return nil }
             return DirectRoute(interfaceName: name, host: host, port: port)
@@ -706,8 +715,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             default: return nil
             }
         }
-        let value = NativePeerConnectionPreference(endpoint: endpoint, transport: plan.mode,
+        var value = NativePeerConnectionPreference(endpoint: endpoint, transport: plan.mode,
             automaticReconnect: automaticReconnect, restoreOnLaunch: restoreOnLaunch)
+        if plan.automaticAddress, case .hostPort = endpoint { value.automaticAddress = true }
         guard (try? value.validate()) != nil else { return nil }
         return value
     }
@@ -741,7 +751,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     var manualAddress: (host: String, port: String)? {
-        guard case let .hostPort(host, port) = reconnectPlan?.endpoint else { return nil }
+        guard reconnectPlan?.automaticAddress != true,
+              case let .hostPort(host, port) = reconnectPlan?.endpoint else { return nil }
         return (String(describing: host), String(port.rawValue))
     }
 
@@ -771,7 +782,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard automaticReconnect, reconnectArmed, reconnectPlan != nil, !hasMainAttempt,
               coordinator?.connectionBlocksAreEmpty == true else { return }
         restartReconnectWindow()
-        scheduleReconnect(reason: "transport:environment-resumed")
+        scheduleReconnect(reason: "transport:environment-resumed", immediate: true)
     }
 
     func environmentResumed() {
@@ -826,7 +837,14 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         return false
     }
 
-    func networkInterfacesDidChange(_ interfaces: [NativeNetworkInterface]) {
+    func networkInterfacesDidChange(_ interfaces: [NativeNetworkInterface],
+                                    lostInterfaces: Set<String> = [], networkRestored: Bool = false) {
+        // Discard only a pending dial on a vanished route, never a live session or a listener.
+        if automaticReconnect, reconnectArmed, reconnectPlan?.accepting == false,
+           main?.snapshot.phase == .connecting,
+           networkRestored || (routeInterface.map(lostInterfaces.contains) ?? !lostInterfaces.isEmpty) {
+            main?.close(reason: "transport:network-changed")
+        }
         attemptedAutoUpgradeRoutes = MainRouteUpgradePolicy.pruneAttemptedTokens(
             attemptedAutoUpgradeRoutes,
             availableInterfaces: interfaces
@@ -1017,9 +1035,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
         guard autoRouteUpgradeTask == nil else { return }
         autoRouteUpgradeTask = Task { @MainActor [weak self] in
-            defer { self?.autoRouteUpgradeTask = nil }
-            try? await Task.sleep(for: .milliseconds(1500))
-            guard !Task.isCancelled, let self, !self.stopping, let coordinator = self.coordinator else { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            // disconnect() cancels pending upgrade timers. Detach this fired timer before
+            // it starts the dial so it cannot cancel its own rediscovery.
+            self.autoRouteUpgradeTask = nil
+            guard !self.stopping, let coordinator = self.coordinator else { return }
             let latestActive = self.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
             let hasProbed = self.probedRoutes.contains(where: { $0.reachable && $0.rttMilliseconds != nil })
             let target: (name: String, index: Int, kind: String)? = {
@@ -1103,8 +1124,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             main?.close(reason: "transport:interface-binding-invalidated")
             return
         }
-        guard !busy, !hasMainAttempt else { return }
-        guard reconnectTask != nil else { resumeReconnectIfArmed(); return }
+        guard !busy, !hasMainAttempt, automaticReconnect, reconnectArmed,
+              coordinator?.connectionBlocksAreEmpty == true else { return }
         cancelReconnect()
         restartReconnectWindow()
         scheduleReconnect(reason: "transport:network-changed", immediate: true)

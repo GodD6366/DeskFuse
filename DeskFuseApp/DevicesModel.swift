@@ -26,6 +26,8 @@ final class DevicesModel: ObservableObject {
     }
     var discovery: NativeDiscovery?
     var lanBeacon: NativeLanBeacon?
+    private var networkAnnouncement: Task<Void, Never>?
+    private var networkRevision = 0
     var bonjourPresence: NativeBonjourPresence?
     var onPairingRequestPresented: (@MainActor () -> Void)?
     private var lastPairWakeGlobalAt: UInt64 = 0
@@ -326,12 +328,22 @@ final class DevicesModel: ObservableObject {
         observeConnectionEnvironment()
         interfaceInventory.onInterfaces = { [weak self] interfaces in
             guard let self else { return }
+            let previous = self.ipv4Interfaces
             self.networkInterfaces = interfaces
             self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: interfaces)
             self.wifiEnvironmentObserver?.refreshNow()
-            for session in self.sessions { session.networkInterfacesDidChange(interfaces) }
+            let currentIDs = Set(self.ipv4Interfaces.map(\.id))
+            let lostInterfaces = Set(previous.filter { !currentIDs.contains($0.id) }.map(\.name))
+            self.networkRevision &+= 1
+            for session in self.sessions {
+                session.networkInterfacesDidChange(
+                    interfaces, lostInterfaces: lostInterfaces,
+                    networkRestored: previous.isEmpty && !self.ipv4Interfaces.isEmpty
+                )
+            }
             self.tickInputEnvironment(broadcastNow: false)
             self.syncLanBeaconAdvertisements()
+            self.announceNetworkChange()
         }
         self.ipv4Interfaces = NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: [])
         interfaceInventory.start()
@@ -373,10 +385,14 @@ final class DevicesModel: ObservableObject {
             if left != right { return left }
             return $0.deviceID.fingerprint < $1.deviceID.fingerprint
         }
-        for peer in ordered where bookmarks[peer.deviceID.fingerprint]?.restoreOnLaunch == true {
-            guard !stopping else { return }
-            guard let session = pool.session(for: peer.deviceID) ?? createSession(peer) else { continue }
-            if session.restoreOnLaunch { await session.reconnect() }
+        // An offline peer's discovery timeout must not delay another peer's listener.
+        await withTaskGroup(of: Void.self) { group in
+            for peer in ordered where bookmarks[peer.deviceID.fingerprint]?.restoreOnLaunch == true {
+                guard !stopping else { group.cancelAll(); return }
+                guard let session = pool.session(for: peer.deviceID) ?? createSession(peer),
+                      session.restoreOnLaunch else { continue }
+                group.addTask { await session.reconnect() }
+            }
         }
         // Recover any network-introduced peers whose initial bookmark was not yet saved before exit.
         for peer in ordered where peer.isNetworkIntroduced && bookmarks[peer.deviceID.fingerprint] == nil {
@@ -588,7 +604,20 @@ final class DevicesModel: ObservableObject {
         syncLanBeaconAdvertisements()
     }
 
+    private func announceNetworkChange() {
+        networkAnnouncement?.cancel()
+        guard !stopping, connectionBlocks.isEmpty, !ipv4Interfaces.isEmpty, let lanBeacon else { return }
+        // The peer may be the dialer, asleep in backoff on a network that never changed.
+        lanBeacon.broadcastCurrentAdvertisements()
+        networkAnnouncement = Task { [weak lanBeacon] in
+            do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
+            lanBeacon?.broadcastCurrentAdvertisements()
+        }
+    }
+
     func stopPresenceAdvertising() {
+        networkAnnouncement?.cancel()
+        networkAnnouncement = nil
         lanBeacon?.stop(); lanBeacon = nil
         bonjourPresence?.stop(); bonjourPresence = nil
     }
@@ -660,7 +689,7 @@ final class DevicesModel: ObservableObject {
         }
     }
 
-    func rediscoverEndpoint(for peerID: DeviceID, hintHosts: [String] = []) async -> DiscoveredDevice? {
+    func rediscoverEndpoint(for peerID: DeviceID, hintHosts: [String] = [], hasFallback: Bool = false) async -> DiscoveredDevice? {
         guard let identity, !stopping else { return nil }
         interfaceInventory.refresh()
         let browser = NativeDiscovery(local: identity.deviceID)
@@ -676,10 +705,14 @@ final class DevicesModel: ObservableObject {
         defer { browser.stop() }
         let probes = NetworkMeshPlanner.sanitizeHintAddresses(hintHosts + (meshHintAddressesByPeer[peerID] ?? []))
         for host in probes { browser.probeHost(host, force: true) }
-        var nextHintProbeAt = ContinuousClock.now.advanced(by: .milliseconds(800))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        var revision = networkRevision
+        let start = ContinuousClock.now
+        var nextHintProbeAt = start.advanced(by: .milliseconds(400))
+        let deadline = start.advanced(by: hasFallback ? .milliseconds(900) : .seconds(4))
         while found == nil, !failed, !Task.isCancelled, !stopping, ContinuousClock.now < deadline {
-            if !probes.isEmpty, ContinuousClock.now >= nextHintProbeAt {
+            if revision != networkRevision || ContinuousClock.now >= nextHintProbeAt {
+                revision = networkRevision
+                browser.refreshReachability()
                 for host in probes { browser.probeHost(host, force: true) }
                 nextHintProbeAt = ContinuousClock.now.advanced(by: .milliseconds(800))
             }
@@ -692,18 +725,16 @@ final class DevicesModel: ObservableObject {
                 .filter { !NativeNetworkInterfaces.isSystemVirtualInterface($0.name) }
                 .sorted { ($0.rank, $0.name) < ($1.rank, $1.name) }
                 .first?.name
-            let collectDeadline = ContinuousClock.now.advanced(by: .milliseconds(800))
+            let collectDeadline = ContinuousClock.now.advanced(by: .milliseconds(200))
             while !Task.isCancelled, !stopping, ContinuousClock.now < collectDeadline {
-                if let preferredLocalName, found?.interfaces.contains(preferredLocalName) == true {
-                    break
-                }
+                guard let preferredLocalName, found?.interfaces.contains(preferredLocalName) != true else { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
         }
         return Task.isCancelled || stopping ? nil : found
     }
 
-    /// Automatic route: prefer lowest-latency probed interfaces first, then rank all
+    /// Automatic route: prefer verified interfaces by medium, then latency, then rank all
     /// candidate interfaces (including active Thunderbolt `bridge*` even when omitted
     /// by Bonjour), rotating on each retry with a system-route fallback slot.
     func automaticRoute(
@@ -811,7 +842,7 @@ final class DevicesModel: ObservableObject {
             guard let peer = peers.first(where: { $0.deviceID == current.advertisedIdentity }) else {
                 discoveryError = "这台设备尚未配对，请先在对端开启配对。"; return
             }
-            await openSession(peer, accepting: false, bindHost: nil, endpoint: current.endpoint, mode: mainTransport)
+            await openSession(peer, accepting: false, bindHost: nil, endpoint: current.endpoint, mode: mainTransport, automaticAddress: true)
         }
     }
 
@@ -923,7 +954,7 @@ final class DevicesModel: ObservableObject {
                     await self.openSession(
                         peer, accepting: false, bindHost: nil,
                         endpoint: .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!),
-                        keepPairing: true, mode: .automatic
+                        keepPairing: true, mode: self.mainTransport, automaticAddress: true
                     )
                 }
             }
@@ -1049,7 +1080,8 @@ final class DevicesModel: ObservableObject {
     @discardableResult
     func openSession(_ peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?,
                      endpoint: NWEndpoint?, keepPairing: Bool = false,
-                     mode: MainTransportMode? = nil, listenPort: UInt16? = nil) async -> DevicesPeerSession? {
+                     mode: MainTransportMode? = nil, listenPort: UInt16? = nil,
+                     automaticAddress: Bool = false) async -> DevicesPeerSession? {
         await environmentCleanup?.value
         guard connectionBlocks.isEmpty else {
             connectionError = "请解锁并恢复当前用户会话后再连接。"; return nil
@@ -1081,7 +1113,8 @@ final class DevicesModel: ObservableObject {
             endpoint: endpoint,
             mode: mode ?? mainTransport,
             listenPort: listenPort,
-            interfaceBinding: binding
+            interfaceBinding: binding,
+            automaticAddress: automaticAddress
         )
         refreshSessions()
         return session

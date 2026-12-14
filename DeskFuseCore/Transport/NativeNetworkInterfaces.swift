@@ -101,6 +101,8 @@ public final class NativeNetworkInterfaces {
     private var generation = 0
     private var lastRawUpdate: UInt64 = 0
     private var lastSupplementalCandidates: [SupplementalCandidate] = []
+    // Keep the published snapshot separate: refreshing a probe already mutates the scan cache.
+    private var publishedCandidates: [SupplementalCandidate] = []
     private var supplementalWatchTask: Task<Void, Never>?
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.interface-inventory")
     public init() {}
@@ -138,7 +140,7 @@ public final class NativeNetworkInterfaces {
         probeSupplementalInterfaces()
         supplementalWatchTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(2.5))
+                try? await Task.sleep(for: .milliseconds(800))
                 guard !Task.isCancelled, let self, self.generation == token else { break }
                 let current = Self.supplementalCandidates()
                 let monitorSwiftNames = Set(self.swiftInterfaces.map(\.name))
@@ -166,6 +168,7 @@ public final class NativeNetworkInterfaces {
         generation += 1
         supplementalWatchTask?.cancel(); supplementalWatchTask = nil
         lastSupplementalCandidates.removeAll()
+        publishedCandidates.removeAll()
         swiftMonitor?.cancel(); swiftMonitor = nil
         if let rawMonitor { nw_path_monitor_cancel(rawMonitor); self.rawMonitor = nil }
         cancelProbes()
@@ -282,7 +285,7 @@ public final class NativeNetworkInterfaces {
         return result.sorted { ($0.rank, $0.name, $0.address) < ($1.rank, $1.name, $1.address) }
     }
 
-    private struct SupplementalCandidate: Equatable {
+    struct SupplementalCandidate: Equatable {
         let name: String
         let index: UInt32
         let localAddress: String
@@ -465,6 +468,14 @@ public final class NativeNetworkInterfaces {
             }
             return NativeNetworkInterface(name: value.name, index: value.index, kind: kind, rank: rank)
         }.sorted { $0.name < $1.name }
-        if interfaces != values { interfaces = values; onInterfaces(values) }
+        publishIfChanged(values, candidates: lastSupplementalCandidates)
+    }
+
+    func publishIfChanged(_ values: [NativeNetworkInterface], candidates: [SupplementalCandidate]) {
+        // DHCP and Wi-Fi roaming can replace the address without changing the NWInterface.
+        guard interfaces != values || publishedCandidates != candidates else { return }
+        interfaces = values
+        publishedCandidates = candidates
+        onInterfaces(values)
     }
 }

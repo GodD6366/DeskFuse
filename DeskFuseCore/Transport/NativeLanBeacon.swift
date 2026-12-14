@@ -489,7 +489,7 @@ public final class NativeLanBeacon {
         }
     }
 
-    private func broadcastCurrentAdvertisements() {
+    public func broadcastCurrentAdvertisements() {
         guard isRunning, fd >= 0, bindAddress == "0.0.0.0" else { return }
         let publicAds = effectivePublicAdvertisements()
         guard !publicAds.isEmpty else { return }
@@ -715,7 +715,7 @@ public final class NativeLanScanner {
         try? LanDiscoveryPacket.query(sender: local, nonce: UInt64.random(in: 1...UInt64.max)).encoded()
     }
 
-    private func probeKnownAndBroadcast() {
+    func probeKnownAndBroadcast() {
         guard isRunning, fd >= 0, let payload = makeQueryPayload() else { return }
         let socketFD = fd
         let port = beaconPort

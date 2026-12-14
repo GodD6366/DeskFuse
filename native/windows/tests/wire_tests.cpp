@@ -1125,6 +1125,17 @@ static void testInputRoleMachineSceneProximityAndSsid() {
 }
 
 static void testLanDiscoveryWire() {
+    CHECK(!isExcludedLanIPv4(0xA9FE1234u));
+    CHECK(isExcludedLanIPv4(0x7F000001u));
+    CHECK(isExcludedLanIPv4(0xC6120001u));
+    CHECK(isExcludedLanIPv4(0xE0000001u));
+    const LocalIPv4Interface wifi{"Wi-Fi", "192.168.1.2", "255.255.255.0", "192.168.1.255"};
+    const LocalIPv4Interface bridge{"USB4", "169.254.12.3", "255.255.0.0", "169.254.255.255"};
+    CHECK(sameLanInterfaces({wifi, bridge}, {bridge, wifi}));
+    CHECK(!sameLanInterfaces({wifi}, {wifi, bridge}));
+    auto roamed = wifi;
+    roamed.address = "10.1.1.8";
+    CHECK(!sameLanInterfaces({wifi}, {roamed}));
     DeviceId sender{};
     DeviceId peer{};
     for (std::size_t i = 0; i < 32; ++i) {

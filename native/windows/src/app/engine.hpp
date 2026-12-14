@@ -400,6 +400,7 @@ class Engine {
     void receiveLinkRemoteBytes(Link& link, Bytes bytes);
     Link* findActiveLinkForPeer(const DeviceId& peer);
     void onLinkFailure(Link& link);
+    void recoverMainTransport();
     void handleBody(Link& link, Channel channel, const Bytes& body);
     void handlePairingBody(Link& link, const Bytes& body);
     void handleControlBody(Link& link, const Bytes& body);
@@ -599,6 +600,8 @@ class Engine {
     std::vector<DiscoveredDevice> discoveredDevices_;
     std::vector<LocalIPv4Interface> localAddresses_;
     std::uint64_t lastInterfacePoll_ = 0;
+    std::uint64_t networkRefreshAt_ = 0;
+    std::set<DeviceId> manuallyDisconnected_;
     bool pairingAsAcceptor_ = false;
     TlsListener pairingListener_;
     TlsListener pinnedListener_;

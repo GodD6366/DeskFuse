@@ -226,6 +226,27 @@ struct NativeDiscoveryTests {
     }
 
     @Test @MainActor
+    func roamingNotifiesOnceEvenWhenTheInterfaceKeepsItsNameAndIndex() {
+        let inventory = NativeNetworkInterfaces()
+        let wifi = NativeNetworkInterface(name: "en0", index: 4, kind: "Wi-Fi", rank: 2)
+        let office = NativeNetworkInterfaces.SupplementalCandidate(
+            name: "en0", index: 4, localAddress: "10.1.0.8", probeHost: "10.1.0.1")
+        let home = NativeNetworkInterfaces.SupplementalCandidate(
+            name: "en0", index: 4, localAddress: "192.168.1.8", probeHost: "192.168.1.1")
+        var notifications = 0
+        inventory.onInterfaces = { _ in notifications += 1 }
+        inventory.publishIfChanged([wifi], candidates: [office])
+        inventory.publishIfChanged([wifi], candidates: [home])
+        inventory.publishIfChanged([wifi], candidates: [home])
+        #expect(notifications == 2)
+        let bridge = NativeNetworkInterfaces.SupplementalCandidate(
+            name: "bridge0", index: 12, localAddress: "169.254.5.6", probeHost: "169.254.0.1")
+        inventory.publishIfChanged([wifi], candidates: [home, bridge])
+        inventory.publishIfChanged([wifi], candidates: [home])
+        #expect(notifications == 4)
+    }
+
+    @Test @MainActor
     func discoversActiveThunderboltBridgeAndFiltersAnri() async throws {
         #expect(NativeNetworkInterfaces.isSystemVirtualInterface("anri1"))
         #expect(NativeNetworkInterfaces.isSystemVirtualInterface("awdl0"))

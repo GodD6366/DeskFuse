@@ -232,6 +232,11 @@ public final class NativeDiscovery {
         }
     }
 
+    /// Repeat the discovery query without restarting Bonjour or another subnet sweep.
+    public func refreshReachability() {
+        lanScanner?.probeKnownAndBroadcast()
+    }
+
     public func probeHost(_ host: String, force: Bool = false) {
         lanScanner?.probeHost(host, force: force)
     }

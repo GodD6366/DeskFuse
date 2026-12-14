@@ -64,7 +64,17 @@ struct LocalIPv4Interface {
     std::string address;
     std::string netmask;
     std::string broadcast;
+    bool operator==(const LocalIPv4Interface&) const = default;
 };
+
+// IPs are in host byte order. Direct bridge links commonly use 169.254/16.
+constexpr bool isExcludedLanIPv4(std::uint32_t ip) {
+    const auto first = ip >> 24;
+    return first == 0 || first == 127 || first >= 224 || (ip & 0xFFFE0000u) == 0xC6120000u;
+}
+
+bool sameLanInterfaces(const std::vector<LocalIPv4Interface>& a,
+                       const std::vector<LocalIPv4Interface>& b);
 
 struct DiscoveredDevice {
     std::string id;
@@ -109,6 +119,7 @@ class LanDiscoveryService {
     void sendDirectAnnounce(const LanAdvertisement& ad, const std::string& host,
                             std::uint16_t port);
     void triggerScan(std::uint64_t nowMs);
+    void refreshNetwork(std::uint64_t nowMs, bool invalidateCache);
     void probeHost(const std::string& host, std::uint64_t nowMs, bool force = false);
 
     // Non-blocking pairRequest wakeup matching NativeLanScanner.requestPairingWindow.

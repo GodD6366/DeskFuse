@@ -252,7 +252,9 @@ public final class NativeMainNode {
                     guard !NativeConnectionRoute.isIPv6Host(bindHost) else { throw ControlProtocolError.incompatible }
                     parameters.requiredLocalEndpoint = .hostPort(host: bindHost, port: localPort)
                 }
-                let listener = try NWListener(using: parameters, on: localPort)
+                // A fixed port must be specified only once. Repeating the port in both
+                // requiredLocalEndpoint and NWListener(on:) fails with EINVAL on resume.
+                let listener = try NWListener(using: parameters, on: bindHost == nil ? localPort : .any)
                 if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: Host.current().localizedName ?? "Mac", purpose: .main, intendedPeer: trust.deviceID) }
                 self.listener = listener
                 let admission = admission
