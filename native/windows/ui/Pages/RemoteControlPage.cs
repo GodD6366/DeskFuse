@@ -43,10 +43,15 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
         CloseAll.Click += (_, _) =>
         {
             _shell.Engine.CloseRemoteDesktop();
-            ++_generation;
-            _loading = false;
+            if (_loading)
+            {
+                ++_generation;
+                _loading = false;
+                // Keep the cancelled request idle until manual refresh or a peer change.
+                _catalog ??= new RemoteCatalog();
+                Stage.Child = null;
+            }
             _shell.RefreshNow();
-            Rebuild();
         };
         Search.TextChanged += (_, _) => FilterApplications();
         AppTools.SizeChanged += (_, e) =>

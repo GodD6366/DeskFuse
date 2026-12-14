@@ -11,7 +11,7 @@ namespace DeskFuse.Windows;
 public sealed class FilesPage : UserControl, IRefreshablePage
 {
     private readonly MobileSharePanel _mobile;
-    internal void StopMobileShare() => _mobile.Stop();
+    internal void StopMobileShare() => _mobile.Shutdown();
 
     private readonly IAppShell _shell;
     private EngineState _state = new();
@@ -161,6 +161,13 @@ public sealed class FilesPage : UserControl, IRefreshablePage
     private bool CanSendNow =>
         _pendingPeer == null && !string.IsNullOrEmpty(_state.ActivePeerKey) && _state.TransferAvailable &&
         _state.Transfer.Phase is "idle" or "completed" or "declined" or "failed";
+
+    private void SetPendingPeer(string? key)
+    {
+        _pendingPeer = key;
+        _send.Child = BuildSendColumn();
+        BuildHistory();
+    }
 
     private void Rebuild()
     {
@@ -315,14 +322,12 @@ public sealed class FilesPage : UserControl, IRefreshablePage
                         _shell.ShowToast("请先结束键鼠控制、远程窗口和文件传输，再切换当前设备。");
                         return;
                     }
-                    _pendingPeer = peer.DeviceKey;
-                    _send.Child = BuildSendColumn();
+                    SetPendingPeer(peer.DeviceKey);
                     _shell.Engine.SelectPeer(peer.DeviceKey);
                     _shell.RefreshNow();
                     await System.Threading.Tasks.Task.Delay(3000);
                     if (_pendingPeer != peer.DeviceKey) return;
-                    _pendingPeer = null;
-                    _send.Child = BuildSendColumn();
+                    SetPendingPeer(null);
                     if (Visibility == Visibility.Visible) _shell.ShowToast("设备切换尚未完成，请核对发送目标。");
                 };
                 menu.Items.Add(option);

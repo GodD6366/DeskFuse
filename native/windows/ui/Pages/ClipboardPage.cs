@@ -1353,10 +1353,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     private void HistoryKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (_selectionMode || _filteredItems.Count == 0 || e.OriginalSource is Button) return;
+        var fromSearch = sender == _searchBox;
+        if (_selectionMode || (!fromSearch && _filteredItems.Count == 0) || e.OriginalSource is Button) return;
         if ((Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
             & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0) return;
-        var fromSearch = sender == _searchBox;
         if (!fromSearch && e.Key == VirtualKey.C &&
             (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
                 & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0)
