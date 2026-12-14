@@ -92,6 +92,69 @@ struct FileShelfGestureTests {
         #expect(files.allSatisfy { hits([$0]) })
     }
 
+    @Test func thumbnailAndSpaceFollowTheStackAndClickedTile() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        let controller = runtime.fileShelf
+        defer { controller.stop() }
+        let document = directory.appendingPathComponent("one.txt")
+        let picture = directory.appendingPathComponent("two.png")
+        try Data("hello".utf8).write(to: document)
+        let bitmap = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 320, pixelsHigh: 160,
+            bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        try #require(bitmap.representation(using: .png, properties: [:])).write(to: picture)
+        let thumbnail = await FileShelfThumbnail.load(picture, size: 80, scale: 2)
+        #expect(thumbnail != nil)
+        controller.add([document])
+        controller.addRemote([picture])
+        controller.show(runtime: runtime)
+        let panel = try #require(NSApp.windows.first { $0.title == "文件暂存抽屉" && $0.isVisible })
+        func press(_ window: NSWindow, _ code: UInt16 = 49, flags: NSEvent.ModifierFlags = [], repeated: Bool = false) throws {
+            let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ",
+                charactersIgnoringModifiers: " ", isARepeat: repeated, keyCode: code))
+            window.sendEvent(event)
+        }
+        try press(panel, flags: .shift)
+        #expect(!controller.preview.isVisible)
+        try press(panel)
+        let preview = try #require(controller.preview.window)
+        #expect(preview.title == picture.lastPathComponent)
+        try press(preview, repeated: true)
+        #expect(controller.preview.isVisible)
+        try press(preview)
+        #expect(!controller.preview.isVisible)
+        controller.toggleExpanded()
+        let surface = try #require(panel.contentView)
+        func tile(_ view: NSView) -> FileShelfDragView? {
+            if let drag = view as? FileShelfDragView, drag.urls == [document] { return drag }
+            return view.subviews.lazy.compactMap { tile($0) }.first
+        }
+        for _ in 0..<50 where tile(surface) == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let target = try #require(tile(surface))
+        let click = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+        target.mouseDown(with: click)
+        try press(panel)
+        #expect(controller.preview.window?.title == document.lastPathComponent)
+        try press(try #require(controller.preview.window), 53)
+        #expect(!controller.preview.isVisible)
+        try press(panel)
+        controller.removeRemote([document])
+        #expect(!controller.preview.isVisible)
+        try press(panel)
+        #expect(controller.preview.window?.title == picture.lastPathComponent)
+        controller.hideRemote()
+        #expect(!controller.preview.isVisible)
+        #expect(controller.shelf.urls == [picture])
+    }
+
     @Test func remoteShowIsIdempotentAndNeverEchoesAReveal() throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()

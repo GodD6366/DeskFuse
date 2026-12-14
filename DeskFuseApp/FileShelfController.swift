@@ -64,6 +64,8 @@ enum FileShelfPlacement {
 @MainActor @Observable
 final class FileShelfController: NSObject, NSWindowDelegate {
     private(set) var shelf = NativeFileShelf()
+    private(set) var selectedURL: URL?
+    @ObservationIgnored let preview = HistoryPanelSystemQuickLook()
     private(set) var sending = false
     private(set) var preparingCount = 0
     private(set) var expanded = false
@@ -139,7 +141,10 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     private func present(runtime: AppRuntime, anchor: ShelfAnchor) {
         boundRuntime = runtime
         currentAnchor = anchor
-        if panels.isEmpty { expanded = false }
+        if panels.isEmpty {
+            expanded = false
+            select(shelf.urls.last)
+        }
         let screens = NSScreen.screens.isEmpty ? [NSScreen.main].compactMap { $0 } : NSScreen.screens
         let traySize = expanded ? DFMetrics.fileShelfExpandedSize : DFMetrics.fileShelfSize
 
@@ -178,7 +183,10 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         let windowSize = NSSize(width: size.width + DFMetrics.fileShelfShadowPad * 2,
                                 height: size.height + DFMetrics.fileShelfShadowPad * 2)
         let rect = NSRect(origin: .zero, size: windowSize)
-        let window = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let window = FileShelfPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        window.onSpace = { [weak self, weak window] in
+            if let window { self?.togglePreview(from: window) }
+        }
         window.title = "文件暂存抽屉"
         window.isReleasedWhenClosed = false
         window.level = .floating
@@ -194,9 +202,40 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         return window
     }
 
+    func select(_ url: URL?) {
+        guard selectedURL != url else { return }
+        preview.close()
+        selectedURL = url
+    }
+
+    private func togglePreview(from source: NSPanel) {
+        if preview.close() { return }
+        guard let runtime = boundRuntime, let url = selectedURL,
+              shelf.urls.contains(url) else { return }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            report("原文件不可用，请确认位置后重新拖入。")
+            return
+        }
+        message = nil
+        let window = FileShelfPanel(
+            contentRect: .zero, styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        window.hidesOnDeactivate = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.onSpace = { [weak self, weak source] in
+            self?.preview.close()
+            source?.makeKey()
+        }
+        window.onEscape = window.onSpace
+        preview.showLocalFile(url, in: window, on: source.screen, runtime: runtime)
+    }
+
     func toggleExpanded() {
         guard !panels.isEmpty else { return }
         expanded.toggle()
+        select(shelf.urls.last)
         let traySize = expanded ? DFMetrics.fileShelfExpandedSize : DFMetrics.fileShelfSize
         let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let screens = NSScreen.screens
@@ -243,8 +282,9 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     func close() { closePanels(notifyLocal: true) }
 
     private func closePanels(notifyLocal: Bool) {
-        let hadPanels = !panels.isEmpty
-        guard hadPanels else { return }
+        preview.close()
+        selectedURL = nil
+        guard !panels.isEmpty else { return }
         let closing = panels
         panels.removeAll()
         suppressCloseCallback = true
@@ -256,6 +296,8 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard !suppressCloseCallback else { return }
         guard let closed = notification.object as? NSPanel else { return }
+        preview.close()
+        selectedURL = nil
         panels.removeAll { $0 === closed }
         if !panels.isEmpty {
             closePanels(notifyLocal: false)
@@ -269,7 +311,11 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         if shelf.urls.count > count { onLocalAdd?(Array(shelf.urls.dropFirst(count))) }
     }
 
-    func addRemote(_ urls: [URL]) { shelf.add(urls); message = nil }
+    func addRemote(_ urls: [URL]) {
+        shelf.add(urls)
+        if !expanded || selectedURL == nil { select(shelf.urls.last) }
+        message = nil
+    }
 
     func remove(_ urls: [URL]) {
         let old = shelf.urls
@@ -279,7 +325,10 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         if !removed.isEmpty { onLocalRemove?(removed) }
     }
 
-    func removeRemote(_ urls: [URL]) { shelf.remove(urls) }
+    func removeRemote(_ urls: [URL]) {
+        shelf.remove(urls)
+        if let selectedURL, !shelf.urls.contains(selectedURL) { select(shelf.urls.last) }
+    }
     func clear() { remove(shelf.urls) }
 
     func send(to session: DevicesPeerSession) async {
