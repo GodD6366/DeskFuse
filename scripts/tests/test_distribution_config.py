@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import runpy
 import tempfile
 import unittest
@@ -30,6 +31,22 @@ class DistributionConfigTests(unittest.TestCase):
         (self.directory / "deskfuse.json").write_text(json.dumps(self.product))
         (self.directory / "active.json").write_text(json.dumps(self.active))
         return MODULE["load"](self.root)
+
+    def test_hosted_macos_jobs_match_distribution(self):
+        root = Path(__file__).resolve().parents[2]
+        runner = MODULE["load"](root)["macos_runner"]
+        self.assertEqual(runner, ["xcode-27"])
+        for workflow, jobs in (("ci", ["macos"]), ("release", ["macos-arm64", "macos-x86_64", "windows-core"])):
+            text = (root / ".github/workflows" / f"{workflow}.yml").read_text()
+            self.assertNotIn("self-hosted", text)
+            for job in jobs:
+                with self.subTest(workflow=workflow, job=job):
+                    block = text.split(f"\n  {job}:\n", 1)[1]
+                    block = re.split(r"\n  [^ ]", block, maxsplit=1)[0]
+                    self.assertIn(f"    runs-on: {runner[0]}\n", block)
+                    self.assertIn("runner.environment", block)
+                    if job == "windows-core":
+                        self.assertLess(block.index("brew install mingw-w64"), block.index("build-openssl-win.sh"))
 
     def test_reads_active_repository_instead_of_target(self):
         self.product["target"] = {"release_repository": "future/another-repo"}

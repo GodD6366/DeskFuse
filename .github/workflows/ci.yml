@@ -1,7 +1,7 @@
 name: CI
 
 on:
-  # 站点与 cask 有独立的 Pages workflow，不占用自托管 runner。
+  # 站点与 cask 有独立的 Pages workflow。
   push:
     branches: [main]
     paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
@@ -40,9 +40,15 @@ jobs:
       github.event_name != 'pull_request' ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.pull_request.user.login != 'dependabot[bot]')
-    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
+    runs-on: xcode-27
     timeout-minutes: 90
     steps:
+      - name: Verify GitHub-hosted Apple Silicon toolchain
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swift --version
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -62,8 +68,14 @@ jobs:
         # Loopback TCP/QUIC suites own real sockets and deadlines; parallel test
         # runners oversubscribe the Mac and turn timing assertions into flakes.
         run: swift test --no-parallel
+      - name: Prepare Windows protocol test dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          brew list --versions openssl@3 >/dev/null || brew install openssl@3
+          echo "OPENSSL_ROOT_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
       - name: Windows C++ core and Swift interoperability tests
-        # The self-hosted Mac needs CMake 3.25+ and discoverable OpenSSL.
         # Run the protocol harness after Swift tests so the loopback suites
         # do not compete for CPU and sockets.
         run: ./native/windows/scripts/test-windows-protocol.sh
