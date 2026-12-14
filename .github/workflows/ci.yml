@@ -1,12 +1,12 @@
 name: CI
 
 on:
-  # 站点与 cask 有独立的 Pages workflow。
+  # 站点与 cask 的 main 推送由独立的 Pages workflow 处理。
   push:
     branches: [main]
     paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
+  # Every PR must publish the required check, even for a site-only change.
   pull_request:
-    paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
   workflow_dispatch:
     inputs:
       mode:

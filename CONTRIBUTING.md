@@ -29,7 +29,7 @@ python3 -m unittest discover -s scripts/tests -v
 
 CI 和发布均运行在 GitHub 标准托管 runner 上。Developer ID 签名和公证只在发行任务中执行。
 
-- **PR 默认只检查代码**。同仓库、fork 和 Dependabot 的 PR 统一在 Ubuntu 上检查工作流、仓库边界、凭据泄漏和 UI 令牌。仅变更 `web/`、`Casks/` 或 Pages 工作流时不触发 CI。
+- **PR 默认只检查代码**。同仓库、fork 和 Dependabot 的 PR 统一在 Ubuntu 上检查工作流、仓库边界、凭据泄漏和 UI 令牌。仅变更站点、Cask 或 Pages 工作流的 PR 也会提交 `Workflow and repository checks` 结果。
 - **手动验证**。在 [Actions → CI](https://github.com/GodD6366/DeskFuse/actions/workflows/ci.yml) 选择 Run workflow 和待测分支。`build` 编译 Swift 与 WinUI 3，`interop` 追加 C++ 和跨端互通，`full` 还运行全部 Swift 测试。外部 fork 的代码须先审阅，再放到本仓库分支运行。
 - **main 推送**。日常编译双端，修改核心、AppSupport、Windows 或互通测试时加跑互通。变更 `VERSION`、`release.json`、`Package.swift` 或 Swift 测试套件时执行完整验证。
 - **禁止的触发器**：不得使用 `pull_request_target`、`workflow_run` 或 `issue_comment` 等以基础仓库权限运行 PR 代码的触发方式；不得把 `github.event.*` 中的 PR 标题、分支名等外部输入直接插入 `run:`，一律经 `env:` 传入并加引号。
