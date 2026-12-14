@@ -187,6 +187,35 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("外观模式", "浅色与深色模式使用与 macOS DeskFuse 统一的设计令牌。", themeSeg),
         }));
 
+        var startup = LoginStartup.Read();
+        var loginSwitch = MakeSwitch(startup == true, enabled =>
+        {
+            if (LoginStartup.Set(enabled)) return;
+            _shell.ShowToast("无法保存登录启动设置，请检查系统启动项权限");
+            Rebuild();
+        });
+        loginSwitch.IsEnabled = startup.HasValue;
+        AutomationProperties.SetName(loginSwitch, "登录时启动");
+        var awake = new ComboBox
+        {
+            ItemsSource = new[] { "关闭", "控制时", "永久开启" },
+            SelectedIndex = _shell.KeepAwakeMode,
+            MinWidth = 116,
+        };
+        AutomationProperties.SetName(awake, "保持唤醒");
+        awake.SelectionChanged += (_, _) =>
+        {
+            if (awake.SelectedIndex < 0 || awake.SelectedIndex == _shell.KeepAwakeMode ||
+                _shell.SetKeepAwakeMode(awake.SelectedIndex)) return;
+            awake.SelectedIndex = _shell.KeepAwakeMode;
+            _shell.ShowToast("无法应用保持唤醒设置，已恢复原选项");
+        };
+        _contentStack.Children.Add(MakeSection("启动与电源", new UIElement[]
+        {
+            MakeSettingRow("登录时启动", startup.HasValue ? "当前用户登录 Windows 时自动打开 DeskFuse。" : "无法读取系统启动项。", loginSwitch),
+            MakeSettingRow("保持唤醒", "控制时包括共享键鼠的控制端和被控端。仅阻止自动休眠，退出应用即解除。", awake),
+        }));
+
         // Core feature toggles
         var clipToggle = MakeSwitch(_state.ClipboardEnabled, on =>
         {
@@ -499,7 +528,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             MakeValueRow("传输与安全", "TLS 1.3 · 双向证书互信 · deskfuse/2-tcp"),
             MakeValueRow("已接入核心能力", "局域网自动发现与双向配对 · 剪贴板历史与同步 · 双向键鼠共享 · Mac 远程桌面 · 局域网文件传输"),
-            MakeValueRow("当前已知边界", "暂未包含 QUIC 传输、Windows 桌面反向串流与文件夹传输"),
+            MakeValueRow("当前已知边界", "Windows 作为被控端仅支持物理桌面。虚拟屏和独立应用窗口需连接支持这些功能的 Mac。"),
         }));
     }
 

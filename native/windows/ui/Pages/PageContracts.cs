@@ -42,6 +42,8 @@ public interface IAppShell
     void OpenPairDialog();
     void ApplyThemePreference(string mode); // "system", "light", "dark"
     string ThemePreference { get; }
+    int KeepAwakeMode { get; }
+    bool SetKeepAwakeMode(int mode);
     bool HistoryHotkeyEnabled { get; }
     bool HistoryHotkeyRegistered { get; }
     bool HistoryHotkeyIsDefault { get; }

@@ -626,7 +626,10 @@ std::vector<RemoteHost::Display> enumerateDisplays() {
 
     for (std::size_t index = 0; index < search.values.size(); ++index) {
         auto& d = search.values[index];
-        d.id = static_cast<std::uint32_t>(index + 1);
+        // A layout change must not turn a previously selected monitor into another one.
+        // Use the GDI device path, independent of the main/left/top presentation order.
+        d.id = 2166136261u;
+        for (wchar_t c : d.deviceName) d.id = (d.id ^ static_cast<std::uint32_t>(c)) * 16777619u;
         if (d.name.empty()) {
             d.name = d.main ? "主显示器" : ("显示器 " + std::to_string(index + 1));
         }
@@ -1702,6 +1705,15 @@ void RemoteHost::listDisplays(const DeviceId& peer, const std::string& requestID
 
 void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID,
                               std::uint32_t displayID, const std::string& quality) {
+    const auto all = enumerateDisplays();
+    const auto matches = [displayID](const auto& item) { return item.id == displayID; };
+    if (std::count_if(all.begin(), all.end(), matches) != 1) {
+        stopSession(peer, sessionID, false);
+        sendFailure(peer, sessionID, "所选 Windows 显示器已不可用，请刷新后重新选择。");
+        return;
+    }
+    const Display selected = *std::find_if(all.begin(), all.end(), matches);
+
     // Cleanly stop any previous desktop session (notify prior peer if a different peer took over).
     {
         DeviceId prevPeer{};
@@ -1721,15 +1733,6 @@ void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID
         }
     }
 
-    const auto all = enumerateDisplays();
-    auto found = std::find_if(all.begin(), all.end(), [&](const auto& item) { return item.id == displayID; });
-    if (found == all.end() && !all.empty()) found = all.begin();
-    if (found == all.end()) {
-        sendFailure(peer, sessionID, "Windows 没有可用的显示器。");
-        return;
-    }
-
-    const Display selected = *found;
     const auto q = remoteQualityConfig(quality);
     const auto [targetWidth, targetHeight] = q.pixelSize(selected.width, selected.height);
     const double scale = (std::isfinite(selected.scale) && selected.scale >= 0.5) ? selected.scale : 1.0;

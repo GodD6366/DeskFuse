@@ -151,6 +151,40 @@ public sealed class ShelfSnapshot
     [JsonPropertyName("entries")] public List<ShelfEntry> Items { get; set; } = new();
 }
 
+public enum RemoteTargetKind { DefaultDesktop, Display, VirtualDesktop, Application }
+
+public sealed class RemoteCatalog
+{
+    public List<RemoteDisplay> Displays { get; set; } = new();
+    public List<RemoteApplication> Applications { get; set; } = new();
+    public string? Error { get; set; }
+}
+
+public sealed class RemoteDisplay
+{
+    public uint DisplayID { get; set; }
+    public string Name { get; set; } = "";
+    public bool IsMain { get; set; }
+    public bool IsVirtual { get; set; }
+    public double OriginX { get; set; }
+    public double OriginY { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public int PixelWidth { get; set; }
+    public int PixelHeight { get; set; }
+    public double RefreshHz { get; set; }
+    public string? PreviewJPEG { get; set; }
+}
+
+public sealed class RemoteApplication
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string? BundleIdentifier { get; set; }
+    public int? ProcessID { get; set; }
+    public string? IconPNG { get; set; }
+}
+
 public sealed class EngineState
 {
     public ShelfSnapshot Shelf { get; set; } = new();

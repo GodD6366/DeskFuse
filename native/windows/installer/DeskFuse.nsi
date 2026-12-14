@@ -93,6 +93,9 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${APP_NAME}"
   Delete "$DESKTOP\${APP_NAME}.lnk"
   DeleteRegKey HKCU "${UNINST_KEY}"
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DeskFuse"
+  StrCmp $0 '"$INSTDIR\${APP_EXE}"' 0 +2
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DeskFuse"
   DeleteRegValue HKCU "Software\DeskFuse" "InstallDir"
   ; %APPDATA%\DeskFuse (history, pairing, logs) is intentionally kept.
 SectionEnd

@@ -43,16 +43,31 @@ inline RemotePictureRect remotePictureRect(int width, int height, int videoWidth
 }
 
 #ifdef _WIN32
+struct RemoteTarget {
+    enum class Kind { desktop, virtualDesktop, application };
+    Kind kind = Kind::desktop;
+    std::optional<std::uint32_t> display;
+    std::string appID, bundleIdentifier, name;
+
+    bool matches(const RemoteTarget& other) const {
+        if (kind != other.kind) return false;
+        if (kind == Kind::application && !bundleIdentifier.empty()) return bundleIdentifier == other.bundleIdentifier;
+        return display == other.display && appID == other.appID;
+    }
+};
+
 class RemoteViewWindow {
   public:
-    RemoteViewWindow(HWND owner, std::function<void(Bytes)> sendFramed, std::function<void()> stop);
+    RemoteViewWindow(HWND owner, RemoteTarget target, std::function<void(Bytes)> sendFramed);
     ~RemoteViewWindow();
 
     RemoteViewWindow(const RemoteViewWindow&) = delete;
     RemoteViewWindow& operator=(const RemoteViewWindow&) = delete;
 
     void show();
-    void receive(Bytes framedOrChunk);
+    bool alive() const;
+    bool matches(const RemoteTarget& target) const;
+    void receive(const Bytes& framed);
     void disconnected();
 
   private:
