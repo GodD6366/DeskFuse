@@ -154,6 +154,9 @@ public sealed class ShelfSnapshot
 public sealed class EngineState
 {
     public ShelfSnapshot Shelf { get; set; } = new();
+    public bool ClipboardFilesEnabled { get; set; }
+    public long ClipboardNoticeRevision { get; set; }
+    public string ClipboardNotice { get; set; } = "";
     public bool FileShelfEnabled { get; set; } = true;
     [JsonPropertyName("phase")] public string Phase { get; set; } = "idle";
     [JsonPropertyName("status")] public string Status { get; set; } = "";

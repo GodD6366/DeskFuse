@@ -702,7 +702,10 @@ class Win32Platform final : public Platform {
 
     std::uint64_t clipboardSerial() override { return GetClipboardSequenceNumber(); }
 
-    ClipboardReadResult readClipboard() override {
+    ClipboardReadResult readClipboard() override { return readClipboardSnapshot(false); }
+    ClipboardReadResult readClipboardWithFiles() override { return readClipboardSnapshot(true); }
+
+    ClipboardReadResult readClipboardSnapshot(bool includeFiles) {
         ClipboardReadResult result;
         DWORD openError = 0;
         if (!openClipboard(&openError)) {
@@ -756,6 +759,32 @@ class Win32Platform final : public Platform {
             GlobalUnlock(handle);
             return out;
         };
+        // A file copy can also expose text or a preview bitmap. Never broadcast those
+        // instead of the original files when file sync is active.
+        if (includeFiles && IsClipboardFormatAvailable(CF_HDROP)) {
+            if (snapshot.isOwnPublication) return result;
+            const auto effect = readHandle(RegisterClipboardFormatW(L"Preferred DropEffect"), 64);
+            if (effect.bytes.size() >= sizeof(DWORD) && (loadLE32(effect.bytes.data()) & DROPEFFECT_MOVE)) return result;
+            auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+            if (!drop) return result;
+            const auto count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+            if (!count || count > 4096) return result;
+            std::vector<std::filesystem::path> paths;
+            for (UINT i = 0; i < count; ++i) {
+                const auto length = DragQueryFileW(drop, i, nullptr, 0);
+                if (!length || length > 32767) return result;
+                std::wstring text(length + 1, L'\0');
+                if (DragQueryFileW(drop, i, text.data(), length + 1) != length) return result;
+                text.resize(length);
+                std::filesystem::path path(text);
+                if (!path.is_absolute() || path.root_name().native().size() != 2 ||
+                    GetDriveTypeW(path.root_path().c_str()) != DRIVE_FIXED) return result;
+                paths.push_back(std::move(path));
+            }
+            snapshot.files = std::move(paths);
+            result.status = ClipboardReadStatus::ok;
+            return result;
+        }
         auto readText = [&](UINT format) -> std::string {
             if (!IsClipboardFormatAvailable(format)) return {};
             HANDLE handle = GetClipboardData(format);
@@ -765,7 +794,7 @@ class Win32Platform final : public Platform {
             }
             const SIZE_T byteSize = GlobalSize(handle);
             if (byteSize == 0) return {};
-            constexpr SIZE_T kMaxUnicodeTextBytes = 2 * 1024 * 1024;
+            constexpr SIZE_T kMaxUnicodeTextBytes = 16 * 1024 * 1024;
             if (byteSize > kMaxUnicodeTextBytes) {
                 diagnostics.push_back("CF_UNICODETEXT 超过读取上限 (" + std::to_string(byteSize) +
                                       " bytes / " + formatByteSizeMiB(byteSize) + " > " +
@@ -973,8 +1002,31 @@ class Win32Platform final : public Platform {
         return result;
     }
 
+    bool clipboardContainsFiles() override { return IsClipboardFormatAvailable(CF_HDROP) != FALSE; }
+
+    bool writeClipboardFiles(const std::vector<std::filesystem::path>& paths, std::uint64_t serial) override {
+        if (paths.empty() || !deskfuseOriginFormat_) return false;
+        DROPFILES header{};
+        header.pFiles = sizeof(header);
+        header.fWide = TRUE;
+        Bytes drop(sizeof(header));
+        std::memcpy(drop.data(), &header, sizeof(header));
+        for (const auto& path : paths) {
+            if (!path.is_absolute()) return false;
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(path.c_str());
+            drop.insert(drop.end(), bytes, bytes + (path.native().size() + 1) * sizeof(wchar_t));
+        }
+        drop.resize(drop.size() + sizeof(wchar_t));
+        return publishClipboard({}, &drop, serial);
+    }
+
     bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
+        return publishClipboard(formats, nullptr, 0);
+    }
+
+    bool publishClipboard(const std::map<std::string, Bytes>& formats, const Bytes* drop, std::uint64_t serial) {
         if (!openClipboard()) return false;
+        if (drop && clipboardSerial() != serial) { CloseClipboard(); return false; }
         if (!EmptyClipboard()) {
             CloseClipboard();
             return false;
@@ -997,6 +1049,10 @@ class Win32Platform final : public Platform {
             }
             return true;
         };
+        if (drop) {
+            if (!setBytes(deskfuseOriginFormat_, Bytes{'1'})) { CloseClipboard(); return false; }
+            wrote = setBytes(CF_HDROP, *drop);
+        }
         if (auto it = formats.find("public.utf8-plain-text"); it != formats.end()) {
             const auto wide = utf8ToWide(std::string(it->second.begin(), it->second.end()));
             Bytes bytes((wide.size() + 1) * sizeof(wchar_t));
@@ -1046,7 +1102,7 @@ class Win32Platform final : public Platform {
             }
         }
         if (wrote) {
-            if (deskfuseOriginFormat_) setBytes(deskfuseOriginFormat_, Bytes{'1'});
+            if (!drop && deskfuseOriginFormat_) setBytes(deskfuseOriginFormat_, Bytes{'1'});
             if (canUploadCloudFormat_) {
                 const std::uint32_t zero = 0;
                 Bytes flag(sizeof(zero));
@@ -1365,7 +1421,7 @@ class Win32Platform final : public Platform {
     bool openClipboard(DWORD* outError = nullptr) {
         DWORD lastError = 0;
         for (int attempt = 0; attempt < 8; ++attempt) {
-            if (OpenClipboard(nullptr)) return true;
+            if (OpenClipboard(clipboardWindow_)) return true;
             lastError = GetLastError();
             if (attempt + 1 < 8) Sleep(8);
         }
