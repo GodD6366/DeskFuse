@@ -48,6 +48,17 @@ class DistributionConfigTests(unittest.TestCase):
                     if job == "windows-core":
                         self.assertLess(block.index("brew install mingw-w64"), block.index("build-openssl-win.sh"))
 
+    def test_only_release_cask_checkout_uses_deploy_key(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/release.yml").read_text()
+        cask = workflow.split("\n  cask:\n", 1)[1].split("\n  pages:\n", 1)[0]
+        self.assertEqual(workflow.count("secrets.CASK_DEPLOY_KEY"), 1)
+        self.assertIn("    environment: release\n", cask)
+        self.assertIn("      contents: read\n", cask)
+        self.assertIn("          ssh-key: ${{ secrets.CASK_DEPLOY_KEY }}", cask)
+        self.assertIn("          ref: main\n", cask)
+        self.assertIn("git push origin HEAD:main", cask)
+
     def test_reads_active_repository_instead_of_target(self):
         self.product["target"] = {"release_repository": "future/another-repo"}
         self.assertEqual(self.load()["release_repository"], "owner/deskfuse-release")

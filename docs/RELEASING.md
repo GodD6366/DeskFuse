@@ -21,6 +21,12 @@
 
 约定由 `scripts/release.py`（`ASSETS`、`inventory`、`verify_inventory`、`publish`）、`scripts/distribution-config.py` 和 `DeskFuseCore/Update/NativeUpdateModels.swift` 共同实现；三处必须一起改。
 
+## main 分支与 Cask 写回
+
+普通贡献者通过 PR 合并到 `main`，须通过 GitHub Actions 的 `Workflow and repository checks` 并解决所有评审讨论。管理员和部署密钥可绕过这条合并规则，独立的禁止强推和删除规则没有例外。
+
+`cask` 任务使用本仓库可写的 SSH 部署密钥。私钥仅存放在限 `v*` 标签的 `release` 环境 Secret `CASK_DEPLOY_KEY` 中。GitHub 对部署密钥统一授权，新增可写部署密钥也会获得相同的绕过权限。轮换时先登记新公钥并更新环境 Secret，确认 SSH 可访问本仓库后移除旧公钥。不要将私钥放入仓库级 Secret 或提交到 Git。
+
 ## 版本发布顺序
 
 1. 修改根 `VERSION` 为 `X.Y.Z`。
