@@ -169,6 +169,8 @@ public sealed partial class MainWindow : Window, IAppShell
 
         Closed += OnWindowClosed;
         RootGrid.Loaded += OnRootLoaded;
+        _powerEnabled = !isCaptureMode;
+        if (!ApplyAwakeMode(KeepAwakeMode)) ShowToast("保持唤醒失败，请检查系统电源设置");
 
         PollEngine();
     }
@@ -409,6 +411,8 @@ public sealed partial class MainWindow : Window, IAppShell
         }
         _shake?.Dispose();
         _shelf?.Shutdown();
+        _powerEnabled = false;
+        ApplyAwakeMode(0);
         _historyWindow?.Close();
         UnregisterHistoryHotkey();
         _pollTimer.Stop();
@@ -552,9 +556,13 @@ public sealed partial class MainWindow : Window, IAppShell
         }
 
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
-            state.InputControllerName == CurrentState.InputControllerName) return;
+            state.InputControllerName == CurrentState.InputControllerName &&
+            state.ActivePeerKey == CurrentState.ActivePeerKey &&
+            state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))
+                .SequenceEqual(CurrentState.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected)))) return;
         _lastStateSignature = stateSig;
         CurrentState = state;
+        if (!ApplyAwakeMode(KeepAwakeMode)) ShowToast("无法更改保持唤醒状态，请检查系统电源设置");
         _historyWindow?.UpdateState(CurrentState);
 
         if (state.RemoteViewOpen && !_remoteTimer.IsRunning) _remoteTimer.Start();
