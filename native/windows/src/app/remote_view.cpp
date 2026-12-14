@@ -326,6 +326,12 @@ bool flag(const Json& json, const char* key) {
     return value && value->isBool() && value->asBool();
 }
 
+std::wstring caption(std::string_view text) {
+    auto value = wide(text.substr(0, 1024));
+    std::replace_if(value.begin(), value.end(), [](wchar_t c) { return c < 32; }, L' ');
+    return value;
+}
+
 std::optional<int> macKey(WPARAM key, LPARAM flags) {
     constexpr int letters[] = {0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6};
     constexpr int digits[] = {29, 18, 19, 20, 21, 23, 22, 26, 28, 25};
@@ -397,6 +403,176 @@ struct RemoteViewWindow::Impl {
     static constexpr UINT menuCommand = 0x1f10;
     bool handlingFullScreenKey = false;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
+    HWND menuButton = nullptr, fullButton = nullptr, statusButton = nullptr;
+    std::wstring surfaceTitle;
+    COLORREF titleTint = CLR_INVALID;
+    bool emptyWindows = false;
+    bool userSized = false, pinned = false, highContrast = false, dark = false;
+    static constexpr UINT_PTR hideControls = 3;
+
+    int px(int value) const { return MulDiv(value, GetDpiForWindow(window), 96); }
+
+    void applyTheme() {
+        HIGHCONTRASTW contrast{sizeof(HIGHCONTRASTW)};
+        highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0)
+            && (contrast.dwFlags & HCF_HIGHCONTRASTON);
+        DWORD light = 1, size = sizeof(light);
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+        // Match the remote application's titlebar where the compositor supports it.
+        const auto tint = highContrast ? CLR_INVALID : titleTint;
+        const auto linear = [](double c) {
+            c /= 255.;
+            return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+        };
+        const bool darkTint = 0.2126 * linear(GetRValue(tint)) + 0.7152 * linear(GetGValue(tint)) +
+                              0.0722 * linear(GetBValue(tint)) < 0.179;
+        dark = !highContrast && (!application() || (tint == CLR_INVALID ? !light : darkTint));
+        if (auto dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+            using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+            if (auto set = reinterpret_cast<SetAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
+                const BOOL immersiveDark = dark;
+                const auto text = tint == CLR_INVALID ? CLR_INVALID : dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
+                set(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &immersiveDark, sizeof(immersiveDark));
+                set(window, 35 /* DWMWA_CAPTION_COLOR */, &tint, sizeof(tint));
+                set(window, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
+            }
+            FreeLibrary(dwm);
+        }
+        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
+
+    void updateTint(const Json* color) {
+        COLORREF next = CLR_INVALID;
+        if (color) {
+            const auto channel = [color](const char* name) {
+                const auto* field = color->find(name);
+                if (!field || !field->isNumber()) return -1;
+                const auto value = field->asDouble();
+                return value >= 0 && value <= 1 ? int(std::lround(value * 255)) : -1;
+            };
+            const int r = channel("r"), g = channel("g"), b = channel("b");
+            if (r >= 0 && g >= 0 && b >= 0) next = RGB(r, g, b);
+        }
+        if (titleTint != next) {
+            titleTint = next;
+            applyTheme();
+        }
+    }
+
+    // Measure the real non-client frame so the remote image fills the initial client area.
+    void fitWindow(double width, double height) {
+        if (userSized || fullScreen || IsZoomed(window) || IsIconic(window) ||
+            !(width >= 1 && width <= 32768 && height >= 1 && height <= 32768)) return;
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        const auto& work = monitor.rcWork;
+        RECT outer{}, client{};
+        GetWindowRect(window, &outer);
+        GetClientRect(window, &client);
+        const int frameW = outer.right - outer.left - client.right;
+        const int frameH = outer.bottom - outer.top - client.bottom;
+        const double ratio = std::min({GetDpiForWindow(window) / 96.,
+            (0.92 * (work.right - work.left) - frameW) / width,
+            (0.92 * (work.bottom - work.top) - frameH) / height});
+        if (ratio <= 0) return;
+        const int w = int(std::lround(width * ratio)) + frameW;
+        const int h = int(std::lround(height * ratio)) + frameH;
+        SetWindowPos(window, nullptr, (work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2,
+                     w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    void drawText(HDC dc, const std::wstring& value, RECT rect, COLORREF color, int size, int weight,
+                  UINT format = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS) const {
+        const auto font = CreateFontW(-px(size), 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        const auto old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        DrawTextW(dc, value.c_str(), -1, &rect, format | DT_NOPREFIX);
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+
+    void drawStatus(HDC dc, const RECT& client) const {
+        const auto bg = highContrast ? GetSysColor(COLOR_WINDOW) : dark ? RGB(20, 21, 25) : RGB(250, 250, 252);
+        const auto fg = highContrast ? GetSysColor(COLOR_WINDOWTEXT) : dark ? RGB(246, 246, 249) : RGB(24, 26, 31);
+        const auto detail = highContrast ? fg : dark ? RGB(175, 180, 193) : RGB(89, 94, 106);
+        SetDCBrushColor(dc, bg);
+        FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        const int x = client.right / 2, y = client.bottom / 2 - (tracking && !emptyWindows ? 0 : px(24));
+        const int half = std::min(x - px(16), px(265));
+        if (auto icon = reinterpret_cast<HICON>(SendMessageW(window, WM_GETICON, ICON_BIG, 0)))
+            DrawIconEx(dc, x - px(24), y - px(62), icon, px(48), px(48), 0, nullptr, DI_NORMAL);
+        const auto title = application() ? caption(target.name) : virtualSurface() ? L"虚拟显示器" : L"远程桌面";
+        drawText(dc, title, {x - half, y, x + half, y + px(26)}, fg, 18, FW_SEMIBOLD);
+        drawText(dc, emptyWindows ? L"应用仍在远端运行，当前没有可见窗口。" : status,
+                 {x - half, y + px(32), x + half, y + px(88)}, detail, 14, FW_NORMAL,
+                 DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    void layoutControls() const {
+        RECT client{};
+        GetClientRect(window, &client);
+        const auto place = [this](HWND control, int x, int y, int w) {
+            if (!control) return;
+            const int h = px(34);
+            SetWindowPos(control, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            if (auto region = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h))
+                if (!SetWindowRgn(control, region, TRUE)) DeleteObject(region);
+        };
+        const int start = (client.right - px(304)) / 2;
+        place(menuButton, start, px(10), px(216));
+        place(fullButton, start + px(222), px(10), px(82));
+        place(statusButton, (client.right - px(144)) / 2, client.bottom / 2 + px(70), px(144));
+    }
+
+    void drawButton(const DRAWITEMSTRUCT& item) const {
+        const auto dc = item.hDC;
+        const int saved = SaveDC(dc);
+        const bool pressed = item.itemState & ODS_SELECTED;
+        const bool light = !dark && item.hwndItem != statusButton;
+        const auto bg = highContrast ? GetSysColor(pressed ? COLOR_HIGHLIGHT : COLOR_BTNFACE)
+            : light ? (pressed ? RGB(222, 226, 236) : RGB(250, 250, 252))
+                    : (pressed ? RGB(61, 65, 75) : RGB(32, 34, 41));
+        const auto fg = highContrast ? GetSysColor(pressed ? COLOR_HIGHLIGHTTEXT : COLOR_BTNTEXT)
+            : light ? RGB(24, 26, 31) : RGB(250, 250, 252);
+        auto r = item.rcItem;
+        SetDCBrushColor(dc, bg);
+        SetDCPenColor(dc, highContrast ? fg : light ? RGB(198, 202, 210) : RGB(90, 94, 104));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        RoundRect(dc, 0, 0, r.right, r.bottom, r.bottom, r.bottom);
+        if (item.hwndItem == menuButton) {
+            const auto dot = !tracking ? RGB(236, 112, 99) : !decoder.hasFrame ? RGB(86, 146, 255) :
+                             canControl() ? RGB(43, 188, 102) : RGB(234, 157, 46);
+            SetDCBrushColor(dc, highContrast ? fg : dot);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, px(14), px(13), px(22), px(21));
+            const auto label = receivedSurface && !canControl() ? L"仅查看" :
+                application() ? caption(target.name) : caption(target.peerName);
+            drawText(dc, label.empty() ? L"DeskFuse" : label, {px(30), 0, r.right - px(80), r.bottom},
+                     fg, 13, FW_SEMIBOLD, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            drawText(dc, L"菜单", {r.right - px(68), 0, r.right - px(31), r.bottom}, fg, 13, FW_NORMAL);
+            SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCPenColor(dc, fg);
+            const POINT chevron[] = {{r.right - px(24), px(15)}, {r.right - px(20), px(19)},
+                                     {r.right - px(16), px(15)}};
+            Polyline(dc, chevron, 3);
+        } else {
+            wchar_t title[32]{};
+            GetWindowTextW(item.hwndItem, title, 32);
+            drawText(dc, title, r, fg, 13, FW_SEMIBOLD);
+        }
+        RestoreDC(dc, saved);
+    }
+
+    void revealControls() const {
+        if (!menuButton || !fullButton) return;
+        ShowWindow(menuButton, SW_SHOWNOACTIVATE);
+        ShowWindow(fullButton, SW_SHOWNOACTIVATE);
+        if (decoder.hasFrame && !emptyWindows && !pinned) SetTimer(window, hideControls, 2400, nullptr);
+    }
 
     bool coverMonitor() {
         MONITORINFO monitor{sizeof(MONITORINFO)};
@@ -410,6 +586,7 @@ struct RemoteViewWindow::Impl {
         panX = panY = 0;
         if (!fullScreen) {
             if (!GetWindowPlacement(window, &windowedPlacement)) return;
+            if (windowedPlacement.showCmd == SW_HIDE) windowedPlacement.showCmd = SW_SHOWNORMAL;
             if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
             SetWindowLongPtrW(window, GWL_STYLE, (GetWindowLongPtrW(window, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
             fullScreen = true;
@@ -435,19 +612,30 @@ struct RemoteViewWindow::Impl {
     }
 
     void updateTitle() {
-        auto label = application() ? wide(target.name) : virtualSurface() ? L"虚拟显示器" : L"远程桌面";
-        if (!canControl()) label += L"（仅查看）";
-        SetWindowTextW(window, (L"DeskFuse · " + label + L" · Alt+M 菜单 · Alt+Enter 全屏").c_str());
+        auto label = surfaceTitle;
+        if (label.empty()) label = application() ? caption(target.name) : virtualSurface() ? L"虚拟显示器" : L"远程桌面";
+        auto peer = caption(target.peerName);
+        if (peer.empty()) peer = L"DeskFuse";
+        auto title = application() ? label + L" — " + peer : peer + L" — " + label;
+        if (receivedSurface && !canControl()) title += L"（仅查看）";
+        SetWindowTextW(window, title.c_str());
+        if (menuButton) InvalidateRect(menuButton, nullptr, FALSE);
+        if (statusButton) {
+            SetWindowTextW(statusButton, emptyWindows ? L"新建或唤起窗口" : L"重新连接");
+            ShowWindow(statusButton, !tracking || (emptyWindows && canControl()) ? SW_SHOWNOACTIVATE : SW_HIDE);
+        }
     }
 
     enum Command : UINT {
-        enterFull = 1, disconnect, refresh, onlyView, lockScreen, nextDisplay,
+        enterFull = 1, disconnect, refresh, onlyView, lockScreen, nextDisplay, pinControls, reconnect,
         toggleMenuBar, activateApplication, adaptive, actual, fit, firstResolution, firstDisplay = firstResolution + resolutions.size()
     };
 
     void showMenu() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
+        revealControls();
+        KillTimer(window, hideControls);
         const auto submenu = [menu](const wchar_t* title) {
             HMENU child = CreatePopupMenu();
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(child), title);
@@ -485,10 +673,12 @@ struct RemoteViewWindow::Impl {
                 AppendMenuW(picture, flags, firstResolution + i, resolutions[i].title);
             }
         }
-        const auto size = submenu(L"窗口");
+        const auto size = submenu(L"画面缩放");
         AppendMenuW(size, checked(scale() == RemoteViewScale::adaptive), adaptive, L"自适应");
         AppendMenuW(size, checked(scale() == RemoteViewScale::actualSize), actual, L"实际大小 1:1");
-        AppendMenuW(size, checked(scale() == RemoteViewScale::fit), fit, L"显示完整桌面");
+        AppendMenuW(size, checked(scale() == RemoteViewScale::fit), fit, L"显示完整画面");
+        if (scale() != RemoteViewScale::fit)
+            AppendMenuW(size, MF_GRAYED, 0, L"按住 Alt 滚动可平移画面");
         if (ready) {
             const auto security = submenu(L"安全");
             AppendMenuW(security, checked(!canControl()) | (allowed ? 0 : MF_GRAYED), onlyView, L"仅查看");
@@ -496,12 +686,14 @@ struct RemoteViewWindow::Impl {
             AppendMenuW(submenu(L"工具"), MF_STRING, refresh, L"刷新画面");
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, checked(pinned), pinControls, L"固定工具栏");
         AppendMenuW(menu, MF_STRING, enterFull, fullScreen ? L"退出全屏\tAlt+Enter" : L"进入全屏\tAlt+Enter");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        if (!tracking) AppendMenuW(menu, MF_STRING, reconnect, L"重新连接");
         AppendMenuW(menu, MF_STRING, disconnect, L"退出远控");
         RECT client{};
         GetClientRect(window, &client);
-        POINT anchor{client.right / 2, 0};
+        POINT anchor{client.right / 2, px(50)};
         ClientToScreen(window, &anchor);
         // Let Windows post WM_COMMAND after menu tracking ends, including on disconnect.
         TrackPopupMenu(menu, TPM_CENTERALIGN | TPM_RIGHTBUTTON, anchor.x, anchor.y, 0, window, nullptr);
@@ -510,7 +702,9 @@ struct RemoteViewWindow::Impl {
 
     void handleMenu(UINT id) {
         if (id == disconnect) { PostMessageW(window, WM_CLOSE, 0, 0); return; }
-        if (id == enterFull) { toggleFullScreen(); return; }
+        if (id == reconnect && !tracking) { begin(); return; }
+        if (id == pinControls) { pinned = !pinned; KillTimer(window, hideControls); revealControls(); return; }
+        if (id == enterFull) { toggleFullScreen(); revealControls(); return; }
         if (id >= adaptive && id <= fit) {
             auto& mode = fullScreen ? fullScale : windowScale;
             mode = id == adaptive ? RemoteViewScale::adaptive :
@@ -569,12 +763,15 @@ struct RemoteViewWindow::Impl {
 
     void begin() {
         displays.clear();
+        surfaceTitle.clear();
+        emptyWindows = false;
         decoder.reset(); session = {}; request = randomUuid();
         allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
         lastKeyFrameRequestMs = 0; lastMouseMoveSentMs = 0;
         paused = false;
-        status = application() ? L"正在打开远程应用…" : L"正在连接远程桌面…";
+        status = application() ? L"正在准备专属虚拟屏…" : L"正在连接远程桌面…";
         updateTitle();
+        revealControls();
         SetTimer(window, 1, application() ? 30000 : 15000, nullptr);
         InvalidateRect(window, nullptr, FALSE);
         if (!virtualSurface()) {
@@ -598,12 +795,22 @@ struct RemoteViewWindow::Impl {
         if (tracking && notify) {
             sessionCommand("releaseInput"); sessionCommand("stop");
         }
-        tracking = allowed = receivedSurface = supports4K = false; button = -1;
+        tracking = allowed = receivedSurface = supports4K = emptyWindows = false; button = -1;
         if (quality == 0) quality = 1;
         if (GetCapture() == window) ReleaseCapture();
         decoder.reset(); session = {};
         status = std::move(message);
-        if (window) { KillTimer(window, 1); KillTimer(window, 2); InvalidateRect(window, nullptr, FALSE); }
+        if (window) {
+            KillTimer(window, 1);
+            KillTimer(window, 2);
+            KillTimer(window, hideControls);
+            if (!status.empty()) {
+                updateTint(nullptr);
+                updateTitle();
+                revealControls();
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
     }
 
     void control(std::span<const std::uint8_t> body) {
@@ -633,7 +840,23 @@ struct RemoteViewWindow::Impl {
             const auto* metadata = surface->find("_0");
             if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == (application() ? "application" : "desktop")) {
                 if (application()) {
+                    updateTint(metadata->find("titlebarTint"));
                     menuVisible = flag(*metadata, "showsMenuBar");
+                    const bool empty = field(*metadata, "applicationState") == "emptyWindows";
+                    if (empty != emptyWindows) {
+                        emptyWindows = empty;
+                        if (empty) {
+                            sessionCommand("releaseInput");
+                            button = -1;
+                            if (GetCapture() == window) ReleaseCapture();
+                            KillTimer(window, 1);
+                            KillTimer(window, hideControls);
+                        } else if (!decoder.hasFrame) {
+                            SetTimer(window, 1, 30000, nullptr);
+                        }
+                        revealControls();
+                        InvalidateRect(window, nullptr, FALSE);
+                    }
                     if (const auto* id = metadata->find("windowID"); id && id->isInteger()) activeWindow = id->asU32();
                     if (const auto* windows = metadata->find("availableWindows"); windows && windows->isArray()) {
                         appWindows.clear();
@@ -647,6 +870,13 @@ struct RemoteViewWindow::Impl {
                     }
                 }
                 const bool firstSurface = !receivedSurface;
+                surfaceTitle = caption(field(*metadata, "title"));
+                if (firstSurface && (application() || !virtualSurface())) {
+                    const auto* width = metadata->find("logicalWidth");
+                    const auto* height = metadata->find("logicalHeight");
+                    if (width && height && width->isNumber() && height->isNumber())
+                        fitWindow(width->asDouble(), height->asDouble());
+                }
                 supports4K = flag(*metadata, "supports4K");
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
                 if (firstSurface) sessionCommand("requestKeyFrame");
@@ -669,7 +899,7 @@ struct RemoteViewWindow::Impl {
                 end(message.empty() ? L"对端无法开启远程窗口。" : std::move(message), true);
             }
         } else if (const auto* stopping = json->find("stop"); stopping && parseUuid(field(*stopping, "sessionID")) == session) {
-            end(L"对端已结束会话，请从远程控制页重新打开。", true);
+            end(L"对端已结束会话。", true);
         }
     }
 
@@ -716,8 +946,16 @@ struct RemoteViewWindow::Impl {
         if (encodedBuffer.empty()) return;
         const auto nanos = static_cast<std::int64_t>(loadLE64(data + 30));
         if (width != decoder.width || height != decoder.height) panX = panY = 0;
+        const bool waiting = !decoder.hasFrame;
         decoder.feed(encodedBuffer, width, height, key, std::max<std::int64_t>(nanos, 0) / 100);
-        if (decoder.hasFrame) { KillTimer(window, 1); InvalidateRect(window, nullptr, FALSE); }
+        if (decoder.hasFrame) {
+            if (waiting) {
+                KillTimer(window, 1);
+                revealControls();
+                if (menuButton) InvalidateRect(menuButton, nullptr, FALSE);
+            }
+            if (!emptyWindows) InvalidateRect(window, nullptr, FALSE);
+        }
     }
 
     RECT picture() const {
@@ -728,9 +966,16 @@ struct RemoteViewWindow::Impl {
     }
 
     void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
-        if (!tracking || !decoder.hasFrame) return;
+        if (!tracking || !decoder.hasFrame || emptyWindows) return;
+        // Wheel messages can be routed to the focused viewer even above a child button.
+        const bool scroll = message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL;
+        POINT point{GET_X_LPARAM(param), GET_Y_LPARAM(param)};
+        if (scroll) {
+            if (IsChild(window, WindowFromPoint(point))) return;
+            ScreenToClient(window, &point);
+        }
         // Panning is local and is also available in view-only sessions.
-        if (scale() != RemoteViewScale::fit && (message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL) && GetKeyState(VK_MENU) < 0) {
+        if (scale() != RemoteViewScale::fit && scroll && GetKeyState(VK_MENU) < 0) {
             RECT client{};
             GetClientRect(window, &client);
             const auto rect = picture();
@@ -751,9 +996,6 @@ struct RemoteViewWindow::Impl {
             if (now - lastMouseMoveSentMs < 8) return;
             lastMouseMoveSentMs = now;
         }
-        POINT point{GET_X_LPARAM(param), GET_Y_LPARAM(param)};
-        const bool scroll = message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL;
-        if (scroll) ScreenToClient(window, &point);
         const auto rect = picture();
         if (rect.right == rect.left || rect.bottom == rect.top || (button < 0 && !PtInRect(&rect, point))) return;
         const auto x = std::clamp(double(point.x - rect.left) / (rect.right - rect.left), 0.0, 1.0);
@@ -786,10 +1028,47 @@ struct RemoteViewWindow::Impl {
                 if (tracking) sessionCommand("releaseInput");
                 button = -1;
                 return 0;
-            case WM_COMMAND: handleMenu(LOWORD(key)); return 0;
+            case WM_EXITMENULOOP: revealControls(); return 0;
+            case WM_COMMAND:
+                if (param) {
+                    if (HIWORD(key) != BN_CLICKED) return 0;
+                    const auto control = reinterpret_cast<HWND>(param);
+                    SetFocus(window);
+                    if (control == menuButton) showMenu();
+                    else if (control == fullButton) handleMenu(enterFull);
+                    else if (control == statusButton) handleMenu(emptyWindows ? activateApplication : reconnect);
+                } else handleMenu(LOWORD(key));
+                return 0;
+            case WM_DRAWITEM: {
+                const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(param);
+                if (item.CtlType != ODT_BUTTON) break;
+                drawButton(item);
+                return TRUE;
+            }
+            case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_SYSCOLORCHANGE:
+                applyTheme();
+                break;
+            case WM_DPICHANGED: {
+                const auto& r = *reinterpret_cast<const RECT*>(param);
+                if (fullScreen) coverMonitor();
+                else SetWindowPos(window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                  SWP_NOZORDER | SWP_NOACTIVATE);
+                layoutControls();
+                return 0;
+            }
+            case WM_GETMINMAXINFO: {
+                auto& info = *reinterpret_cast<MINMAXINFO*>(param);
+                if (!fullScreen) info.ptMinTrackSize = {px(360), px(320)};
+                return 0;
+            }
+            case WM_ENTERSIZEMOVE: userSized = true; break;
             case WM_ERASEBKGND: return 1;
             case WM_SIZE:
                 panX = panY = 0;
+                if (key != SIZE_MINIMIZED) {
+                    layoutControls();
+                    if (fullButton) SetWindowTextW(fullButton, fullScreen ? L"退出全屏" : L"全屏");
+                }
                 if (tracking && receivedSurface) {
                     if (paused != (key == SIZE_MINIMIZED)) {
                         paused = !paused;
@@ -802,17 +1081,29 @@ struct RemoteViewWindow::Impl {
                 InvalidateRect(window, nullptr, FALSE);
                 return 0;
             case WM_SETFOCUS:
-                if (application() && canControl()) sessionCommand("focusWindow");
+                // Returning from a local toolbar button should not activate the app on the host.
+                if (application() && canControl() && !IsChild(window, reinterpret_cast<HWND>(key)))
+                    sessionCommand("focusWindow");
                 break;
             case WM_DISPLAYCHANGE:
                 if (fullScreen && !coverMonitor()) toggleFullScreen();
                 break;
             case WM_TIMER:
-                if (key == 2) {
+                if (key == hideControls) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    if (GetCapture() || IsChild(window, WindowFromPoint(pt))) return 0;
+                    KillTimer(window, hideControls);
+                    if (!pinned && decoder.hasFrame && !emptyWindows) {
+                        if (IsChild(window, GetFocus())) SetFocus(window);
+                        ShowWindow(menuButton, SW_HIDE);
+                        ShowWindow(fullButton, SW_HIDE);
+                    }
+                } else if (key == 2) {
                     KillTimer(window, 2);
                     if (tracking && receivedSurface && !paused && virtualSurface())
                         send("resizeVirtualDisplay", virtualGeometry(false));
-                } else if (key == 1 && tracking && !decoder.hasFrame) {
+                } else if (key == 1 && tracking && !decoder.hasFrame && !emptyWindows) {
                     end(L"对端未返回画面，请检查连接及屏幕录制权限。", true);
                 }
                 return 0;
@@ -832,10 +1123,8 @@ struct RemoteViewWindow::Impl {
                 auto dc = BeginPaint(window, &paint);
                 RECT client{}; GetClientRect(window, &client);
                 auto black = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
-                if (!decoder.hasFrame || !decoder.dibDc) {
-                    FillRect(dc, &client, black);
-                    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
-                    DrawTextW(dc, status.c_str(), -1, &client, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (!decoder.hasFrame || !decoder.dibDc || emptyWindows) {
+                    drawStatus(dc, client);
                 } else {
                     const auto rect = picture();
                     // Fill only letterbox/pillarbox margins outside the video rect (no full-screen flash).
@@ -867,7 +1156,11 @@ struct RemoteViewWindow::Impl {
                 }
                 EndPaint(window, &paint); return 0;
             }
-            case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+            case WM_MOUSEMOVE:
+                if (button < 0 && GET_Y_LPARAM(param) < px(8) && !IsWindowVisible(menuButton))
+                    revealControls();
+                [[fallthrough]];
+            case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
             case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_RBUTTONDBLCLK:
             case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
             case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: mouse(message, param, key); return 0;
@@ -879,7 +1172,7 @@ struct RemoteViewWindow::Impl {
                 if (key == VK_RETURN) {
                     if (message == WM_SYSKEYDOWN && (param & (1 << 29)) && !(param & (1 << 30))) {
                         handlingFullScreenKey = true;
-                        toggleFullScreen();
+                        handleMenu(enterFull);
                         return 0;
                     }
                     if (handlingFullScreenKey) {
@@ -888,7 +1181,7 @@ struct RemoteViewWindow::Impl {
                     }
                 }
                 if (key == VK_F4 && (param & (1 << 29))) break;
-                if (canControl() && decoder.hasFrame) {
+                if (canControl() && decoder.hasFrame && !emptyWindows) {
                     if (const auto code = macKey(key, param)) {
                         const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
                         const bool modifier = key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU ||
@@ -927,7 +1220,7 @@ RemoteViewWindow::~RemoteViewWindow() {
     if (impl_->window) { impl_->end(L"", true); DestroyWindow(impl_->window); }
 }
 
-void RemoteViewWindow::show() {
+void RemoteViewWindow::show(bool enterFullScreen) {
     auto& view = *impl_;
     if (!view.window) {
         const auto instance = GetModuleHandleW(nullptr);
@@ -935,21 +1228,48 @@ void RemoteViewWindow::show() {
         cls.style = CS_DBLCLKS; cls.lpfnWndProc = Impl::proc; cls.hInstance = instance;
         cls.hCursor = LoadCursorW(nullptr, IDC_ARROW); cls.lpszClassName = className;
         RegisterClassW(&cls);
-        if (!CreateWindowExW(0, className, L"DeskFuse · Mac 桌面", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
-                             CW_USEDEFAULT, 1024, 640, view.owner, nullptr, instance, &view)) {
+        RECT owner{};
+        GetWindowRect(view.owner, &owner);
+        if (!CreateWindowExW(0, className, L"DeskFuse", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                             owner.left, owner.top, 640, 400, view.owner, nullptr, instance, &view)) {
             return;
         }
+        for (const auto kind : {ICON_SMALL, ICON_BIG}) {
+            if (auto icon = SendMessageW(view.owner, WM_GETICON, kind, 0))
+                SendMessageW(view.window, WM_SETICON, kind, icon);
+        }
+        const auto button = [&](const wchar_t* title, UINT_PTR id) {
+            return CreateWindowExW(0, L"BUTTON", title, WS_CHILD | BS_OWNERDRAW, 0, 0, 1, 1,
+                                   view.window, reinterpret_cast<HMENU>(id), instance, nullptr);
+        };
+        view.menuButton = button(L"远控菜单 (Alt+M)", Impl::menuCommand);
+        view.fullButton = button(L"全屏", Impl::enterFull);
+        view.statusButton = button(L"重新连接", Impl::reconnect);
+        view.applyTheme();
+        view.fitWindow(1088, 680);
+        view.layoutControls();
         if (auto menu = GetSystemMenu(view.window, FALSE)) {
             InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, Impl::menuCommand, L"远控菜单\tAlt+M");
             InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
         }
     }
-    ShowWindow(view.window, IsIconic(view.window) ? SW_RESTORE : SW_SHOW);
+    if (IsIconic(view.window)) ShowWindow(view.window, SW_RESTORE);
+    if (enterFullScreen && !view.fullScreen) view.toggleFullScreen();
+    ShowWindow(view.window, SW_SHOW);
     SetForegroundWindow(view.window);
     if (!view.tracking) view.begin();
+    else view.revealControls();
 }
 
 bool RemoteViewWindow::alive() const { return impl_->window != nullptr; }
+
+const std::string& RemoteViewWindow::appID() const { return impl_->target.appID; }
+
+std::optional<std::uint32_t> RemoteViewWindow::displayID() const {
+    if (impl_->virtualSurface()) return {};
+    if (impl_->receivedSurface) return impl_->activeDisplay;
+    return impl_->target.display;
+}
 
 bool RemoteViewWindow::matches(const RemoteTarget& target) const {
     if (target.kind == RemoteTarget::Kind::desktop && !impl_->virtualSurface() && impl_->receivedSurface) {

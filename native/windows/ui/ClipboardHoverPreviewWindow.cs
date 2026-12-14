@@ -90,8 +90,6 @@ internal sealed class ClipboardHoverPreviewWindow : Window
         _previewImage = new Image
         {
             Stretch = Stretch.Uniform,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
         };
         _contentHost.Children.Add(_previewImage);
@@ -243,6 +241,11 @@ internal sealed class ClipboardHoverPreviewWindow : Window
         };
         Grid.SetColumn(_footerHint, 1);
         footerGrid.Children.Add(_footerHint);
+        footerGrid.SizeChanged += (_, e) =>
+        {
+            _footerHint.Visibility = e.NewSize.Width >= 380 ? Visibility.Visible : Visibility.Collapsed;
+            _footerLeft.Visibility = e.NewSize.Width >= 240 ? Visibility.Visible : Visibility.Collapsed;
+        };
 
         Grid.SetRow(footerGrid, 2);
         _root.Children.Add(footerGrid);
@@ -293,7 +296,6 @@ internal sealed class ClipboardHoverPreviewWindow : Window
     {
         _isDark = isDark;
         _themeApplied = true;
-        DFTheme.IsDark = isDark;
         _root.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
         _root.Background = DFTheme.Brush("DFStageBackgroundBrush");
         _footerDivider.Background = DFTheme.Brush("DFDividerBrush");
@@ -391,9 +393,16 @@ internal sealed class ClipboardHoverPreviewWindow : Window
                 try
                 {
                     var bmp = new BitmapImage();
-                    bmp.UriSource = new Uri(item.ImagePath);
+                    bmp.ImageFailed += (_, _) =>
+                    {
+                        if (_previewImage.Source != bmp) return;
+                        _previewImage.Source = null;
+                        _previewImage.Visibility = Visibility.Collapsed;
+                        ShowUnavailable("无法解码此图片预览");
+                    };
                     _previewImage.Source = bmp;
                     _previewImage.Visibility = Visibility.Visible;
+                    bmp.UriSource = new Uri(item.ImagePath);
                 }
                 catch
                 {
@@ -501,15 +510,15 @@ internal sealed class ClipboardHoverPreviewWindow : Window
             if (item.ImageWidth > 0 && item.ImageHeight > 0)
             {
                 double aspect = (double)item.ImageWidth / item.ImageHeight;
-                double fitW = Math.Min(maxImgW, item.ImageWidth);
+                double fitW = maxImgW;
                 double fitH = fitW / aspect;
                 if (fitH > maxImgH)
                 {
                     fitH = maxImgH;
                     fitW = fitH * aspect;
                 }
-                logicalW = ClampSafe(fitW, 260, maxImgW);
-                logicalH = ClampSafe(fitH + FooterHeightDip, 140, maxTotalH);
+                logicalW = ClampSafe(fitW, 120, maxImgW);
+                logicalH = ClampSafe(fitH + FooterHeightDip, 84, maxTotalH);
             }
             else
             {

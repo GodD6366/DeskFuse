@@ -19,7 +19,7 @@ typedef struct DfwHandle DfwHandle;
 DFW_API DfwHandle* dfw_create(const char* data_dir_utf8);
 DFW_API void dfw_destroy(DfwHandle* handle);
 
-// Monotonic state revision for zero-allocation idle polling; changes whenever engine state or remoteOpen updates.
+// Monotonic state revision for zero-allocation idle polling of engine and viewer state.
 DFW_API std::uint64_t dfw_get_state_revision(DfwHandle* handle);
 
 // Returned strings are UTF-8 heap allocations; release with dfw_free_string.
@@ -70,13 +70,14 @@ DFW_API void dfw_request_wallpapers(DfwHandle* handle);
 
 // Must be called on the Windows UI thread that owns owner_hwnd.
 DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd);
-// Target kind: 0 = default, 1 = selected display, 2 = virtual display, 3 = application.
+// Target kind: 0 = default, 1 = selected display, 2 = virtual display, 3 = application, 4 = selected display full screen.
 DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, const char* peer,
                                    int kind, std::uint32_t display, const char* app_id,
                                    const char* bundle, const char* name);
 // Catalog responses are one-shot UTF-8 JSON. The caller frees them with dfw_free_string.
 DFW_API int dfw_request_remote_catalog(DfwHandle* handle, const char* peer);
 DFW_API char* dfw_take_remote_catalog(DfwHandle* handle, const char* peer);
+DFW_API void dfw_cancel_remote_catalog(DfwHandle* handle);
 DFW_API void dfw_close_remote_desktop(DfwHandle* handle);
 // Pump incoming remote video frames on the UI thread (~16ms timer). Returns 1 while windows or queries remain.
 DFW_API int dfw_pump_remote_desktop(DfwHandle* handle);
@@ -88,8 +89,12 @@ DFW_API void dfw_shelf_add(DfwHandle* handle, const char* paths_json);
 DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json);
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json);
 DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json);
+DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const char* peer_key);
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled);
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
+DFW_API void dfw_resend_transfer(DfwHandle* handle, const char* record_id, const char* peer_key);
+DFW_API void dfw_remove_transfer_record(DfwHandle* handle, const char* record_id);
+DFW_API void dfw_cancel_transfer(DfwHandle* handle, const char* offer_id);
 DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle);
 DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8);
 DFW_API void dfw_decline_file(DfwHandle* handle);

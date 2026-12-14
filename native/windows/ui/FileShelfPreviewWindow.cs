@@ -70,7 +70,12 @@ internal sealed class FileShelfPreviewWindow : Window
                 var text = new TextBlock { Text = new string(buffer, 0, count), TextWrapping = TextWrapping.Wrap,
                     IsTextSelectionEnabled = true, FontSize = 16, Foreground = DFTheme.Brush("DFPrimaryTextBrush") };
                 stage.Children.Clear();
-                stage.Children.Add(new ScrollViewer { Content = text, Padding = new Thickness(24) });
+                stage.Children.Add(new ScrollViewer
+                {
+                    Content = text, Padding = new Thickness(32), MaxWidth = 960,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                });
                 if (count == buffer.Length) Title += " · 仅预览开头";
                 return;
             }
@@ -80,7 +85,7 @@ internal sealed class FileShelfPreviewWindow : Window
             if (image != null)
                 stage.Children.Add(new Image { Source = image, Stretch = Stretch.Uniform });
             else
-                Message(item.Name + (item.Folder ? "\n文件夹" : "\n此文件没有可用预览"));
+                Message(item.Name + (item.Folder ? "\n文件夹" : "\n此文件没有可用预览"), item.Folder ? DFIconKind.Folder : DFIconKind.File);
         }
         catch (Exception)
         {
@@ -88,11 +93,14 @@ internal sealed class FileShelfPreviewWindow : Window
         }
     }
 
-    private void Message(string text)
+    private void Message(string text, DFIconKind icon = DFIconKind.AlertCircle)
     {
         stage.Children.Clear();
-        stage.Children.Add(new TextBlock { Text = text, TextAlignment = TextAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center, Foreground = DFTheme.Brush("DFSecondaryTextBrush") });
+        var caption = new StackPanel { Spacing = 12, MaxWidth = 520, VerticalAlignment = VerticalAlignment.Center };
+        caption.Children.Add(DFIcons.Make(icon, 40, DFTheme.Brush("DFTertiaryTextBrush")));
+        caption.Children.Add(new TextBlock { Text = text, TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap, Foreground = DFTheme.Brush("DFSecondaryTextBrush") });
+        stage.Children.Add(caption);
     }
 
     internal static async Task<BitmapImage?> LoadImageAsync(ShelfEntry item, int pixels, CancellationToken token, bool allowIcon = false)

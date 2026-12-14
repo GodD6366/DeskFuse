@@ -29,7 +29,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private const double DockHeight = 320;
     private const double DockCardWidth = 252;
     private const double DockCardHeight = 234;
-    private const int MaxRenderedItems = 120;
+    private const int CardPageSize = 120;
+    private int _cardLimit = CardPageSize;
 
     private const int GwlExStyle = -20;
     private const nint WsExToolWindow = 0x00000080;
@@ -232,7 +233,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         var item = SelectedItem ?? _filteredItems.FirstOrDefault();
         if (item is null) return null;
-        EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: false);
+        EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDark, activateWindow: false);
         return _previewWindow!.CaptureRoot;
     }
 
@@ -261,9 +262,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
         {
             "dark" => true,
             "light" => false,
-            _ => Application.Current.RequestedTheme == ApplicationTheme.Dark,
+            _ => DFTheme.IsDark,
         };
-        DFTheme.IsDark = _isDark;
         Root.RequestedTheme = _isDark ? ElementTheme.Dark : ElementTheme.Light;
         Root.Background = _acrylicSupported
             ? DFTheme.Brush("DFGlassSurfaceScrimBrush")
@@ -358,7 +358,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (_previewWindow?.IsVisible == true)
         {
             if (SelectedItem is { } sel)
-                _previewWindow.FollowItem(sel, GetCurrentWindowRect(), _isDockMode);
+                _previewWindow.FollowItem(sel, GetCurrentWindowRect());
             else
                 _previewWindow.HidePreview();
         }
@@ -376,6 +376,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         if (_syncingSearch) return;
         DismissHoverPreview(suppressPointer: true);
+        _cardLimit = CardPageSize;
         _query = source.Text ?? "";
         SyncSearchBoxesFromQuery(except: source);
         UpdateSearchDecorations();
@@ -385,6 +386,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void SetQueryInternal(string value)
     {
+        _cardLimit = CardPageSize;
         _query = value;
         SyncSearchBoxesFromQuery();
         UpdateSearchDecorations();
@@ -469,7 +471,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         UpdatePasteButtonState();
         if (followPreview && _previewWindow?.IsVisible == true && SelectedItem is { } selected)
         {
-            _previewWindow.FollowItem(selected, GetCurrentWindowRect(), _isDockMode);
+            _previewWindow.FollowItem(selected, GetCurrentWindowRect());
         }
     }
 
@@ -529,7 +531,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
         else
         {
-            preview.ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: true);
+            preview.ShowItem(item, GetCurrentWindowRect(), _isDark, activateWindow: true);
         }
     }
 
@@ -537,7 +539,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         DismissHoverPreview(suppressPointer: true);
         SelectItem(item.Id, scrollIntoView: false, followPreview: false);
-        EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDockMode, _isDark, activateWindow: true);
+        EnsurePreviewWindow().ShowItem(item, GetCurrentWindowRect(), _isDark, activateWindow: true);
     }
 
     private bool CanShowDockHoverPreview() =>

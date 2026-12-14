@@ -4,6 +4,7 @@ using System.Linq;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
@@ -16,7 +17,7 @@ namespace DeskFuse.Windows;
 /// a liquid-glass stage with the local hub centred and paired peers on a ring (paginated
 /// above 8), curved links tinted by latency with the medium shown by icon, a floating
 /// latency badge per link, the 248 px inspector, and the same bottom selection strip
-/// (three local cards, or route + LAN-update cards for a peer).
+/// (three local cards, or route and sync status for a peer).
 /// </summary>
 public sealed class DevicesPage : UserControl, IRefreshablePage
 {
@@ -26,7 +27,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private string? _selectedPeerKey;
     private int _topologyPage;
 
-    private readonly StackPanel _rootStack = new() { Spacing = 12, MaxWidth = 1080 };
+    private readonly StackPanel _rootStack = new() { Spacing = 12 };
     private string _hostDraft = "";
     private string _portDraft = "";
     private string _draftForPeerKey = "";
@@ -38,7 +39,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private const double FontBody = 13;
     private const double FontSection = 12.5;
     private const double FontTitle = 15;
-    private const double FontHeroMetric = 36;
+    private const double FontHeroMetric = 40;
     private const double FontMetricSmall = 17;
 
     private List<PeerStateInfo> AllPeers()
@@ -266,16 +267,18 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Background = DFTheme.Brush("DFCanvasWellBrush"),
             BorderBrush = DFTheme.Brush("DFBorderBrush"),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(20),
+            CornerRadius = new CornerRadius(16),
             MinHeight = visible.Count > 6 || pageCount > 1 ? 420 : 340,
         };
 
         var outerGrid = new Grid();
         outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(248) });
+        outerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        outerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        outerGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // Left: dot lattice + curved links + ring nodes
-        var mapArea = new Grid();
+        var mapArea = new Grid { MinHeight = well.MinHeight };
         var dotCanvas = new Canvas { IsHitTestVisible = false };
         dotCanvas.SizeChanged += (_, e) => DFTheme.PopulateDotLattice(dotCanvas, e.NewSize.Width, e.NewSize.Height);
         mapArea.Children.Add(dotCanvas);
@@ -309,9 +312,19 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
         // Right inspector
         var inspector = BuildInspectorCard();
+        inspector.Width = 248;
         inspector.Margin = new Thickness(0, 12, 12, 12);
         Grid.SetColumn(inspector, 1);
         outerGrid.Children.Add(inspector);
+        outerGrid.SizeChanged += (_, e) =>
+        {
+            // Keep room for the complete ring when the window uses large text or a narrow split.
+            bool stacked = e.NewSize.Width < (visible.Count > 4 ? 744 : 644);
+            Grid.SetColumn(inspector, stacked ? 0 : 1);
+            Grid.SetRow(inspector, stacked ? 1 : 0);
+            inspector.Width = stacked ? double.NaN : 248;
+            inspector.Margin = stacked ? new Thickness(12, 0, 12, 12) : new Thickness(0, 12, 12, 12);
+        };
 
         well.Child = outerGrid;
         return well;
@@ -632,6 +645,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 AddTerminalNode(stage, segment.From, tint);
                 AddTerminalNode(stage, segment.To, tint);
                 break;
+            case DeviceLinkMedium.LocalNetwork:
             case DeviceLinkMedium.Wired:
                 stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.22 : 0.14), 5.2 * weight));
                 stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.84 : 0.78), 1.85 * weight));
@@ -783,6 +797,21 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         stage.Children.Add(stack);
     }
 
+    private static Button NodeButton(UIElement content, string name, Action select)
+    {
+        var button = new Button
+        {
+            Content = content,
+            Background = new SolidColorBrush(Colors.Transparent),
+            Padding = new Thickness(0), BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(12),
+        };
+        AutomationProperties.SetName(button, name);
+        ToolTipService.SetToolTip(button, name);
+        button.Click += (_, _) => select();
+        return button;
+    }
+
     private void AddHub(Canvas stage, TopologyPoint center)
     {
         var size = 96.0;
@@ -793,15 +822,15 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Background = new SolidColorBrush(Colors.Transparent),
         };
         host.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, DevicesTopologyPlanner.HubSize, preferWindows: true));
-        host.PointerPressed += (_, _) =>
+        var button = NodeButton(host, _state.LocalDeviceName + " · 本机", () =>
         {
             _selectPeer = false;
             _selectedPeerKey = null;
             Rebuild();
-        };
-        Canvas.SetLeft(host, center.X - size / 2);
-        Canvas.SetTop(host, center.Y - size / 2);
-        stage.Children.Add(host);
+        });
+        Canvas.SetLeft(button, center.X - size / 2);
+        Canvas.SetTop(button, center.Y - size / 2);
+        stage.Children.Add(button);
     }
 
     private void AddPeerNode(Canvas stage, PeerStateInfo peer, TopologyNode node, bool selected)
@@ -840,12 +869,12 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         stack.Children.Add(tileGrid);
         if (!node.LabelAbove) stack.Children.Add(name);
 
-        stack.PointerPressed += (_, _) => SelectPeer(peer);
+        var button = NodeButton(stack, peer.DisplayName + " · " + BadgeFor(peer), () => SelectPeer(peer));
         const double nameHeight = 18;
         var topOffset = (tile + 6) / 2 + (node.LabelAbove ? nameHeight + 6 : 0);
-        Canvas.SetLeft(stack, node.Center.X - DevicesTopologyPlanner.NodeWidth / 2);
-        Canvas.SetTop(stack, node.Center.Y - topOffset);
-        stage.Children.Add(stack);
+        Canvas.SetLeft(button, node.Center.X - DevicesTopologyPlanner.NodeWidth / 2);
+        Canvas.SetTop(button, node.Center.Y - topOffset);
+        stage.Children.Add(button);
     }
 
     private void AddAddNode(Canvas stage, TopologyPoint center)
@@ -881,14 +910,25 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
             HorizontalAlignment = HorizontalAlignment.Center,
         });
-        stack.PointerPressed += (_, _) => _shell.OpenPairDialog();
-        Canvas.SetLeft(stack, center.X - DevicesTopologyPlanner.NodeWidth / 2);
-        Canvas.SetTop(stack, center.Y - (DevicesTopologyPlanner.TileSize + 6) / 2 - 4);
-        stage.Children.Add(stack);
+        var button = NodeButton(stack, "添加电脑", _shell.OpenPairDialog);
+        Canvas.SetLeft(button, center.X - DevicesTopologyPlanner.NodeWidth / 2);
+        Canvas.SetTop(button, center.Y - (DevicesTopologyPlanner.TileSize + 6) / 2 - 4);
+        stage.Children.Add(button);
+    }
+
+    private bool CanSwitchTo(PeerStateInfo peer)
+    {
+        if (peer.IsPrimary) return true;
+        if (!_state.RemoteViewOpen && !_state.Controlling && !_state.ControlledByMac &&
+            _state.Transfer.Phase is not ("preparing" or "waitingForPeer" or "sending" or "receiving" or "offered"))
+            return true;
+        _shell.ShowToast("请先关闭远程窗口、结束键鼠控制并完成文件传输，再切换设备。");
+        return false;
     }
 
     private void SelectPeer(PeerStateInfo peer)
     {
+        if (!CanSwitchTo(peer)) return;
         _selectPeer = true;
         _selectedPeerKey = peer.DeviceKey;
         _draftForPeerKey = peer.DeviceKey;
@@ -957,7 +997,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                     ? "已配对 · 等待接入"
                     : "离线";
         var linkText = peer.Connected
-            ? $"{medium.Label()} · TCP"
+            ? $"{medium.Label()} · 已连接"
             : peer.Connecting
                 ? "正在尝试恢复链路"
                 : "未连接";
@@ -1006,7 +1046,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             FontSize = rtt is null ? FontMetricSmall : FontHeroMetric,
             FontWeight = FontWeights.SemiBold,
             FontFamily = new FontFamily("Cascadia Mono, Consolas, Segoe UI"),
-            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            Foreground = DFTheme.Brush(LinkLatency.TintBrushKey(LinkLatency.Level(rtt))),
         });
         if (rtt is not null)
         {
@@ -1037,12 +1077,10 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Margin = new Thickness(0, 6, 0, 0),
         });
 
-        actions.Children.Add(ActionButton("远程控制", primary: false, () =>
-        {
-            if (!peer.IsPrimary && !string.IsNullOrEmpty(peer.DeviceKey))
-                _shell.Engine.SelectPeer(peer.DeviceKey);
-            _shell.Navigate(NavPage.RemoteControl);
-        }, DFIconKind.Monitor));
+        var remote = ActionButton("远程控制", primary: false,
+            () => _shell.Navigate(NavPage.RemoteControl), DFIconKind.Monitor);
+        remote.IsEnabled = peer.IsPrimary && _state.RemoteViewAvailable;
+        actions.Children.Add(remote);
 
         if (peer.Connected)
         {
@@ -1247,7 +1285,10 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             foreach (var peer in peers)
             {
                 var peerCopy = peer;
-                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+                var row = new Grid { ColumnSpacing = 6, VerticalAlignment = VerticalAlignment.Center };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition());
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.Children.Add(new Ellipse
                 {
                     Width = 6,
@@ -1265,6 +1306,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                     VerticalAlignment = VerticalAlignment.Center,
                 });
                 row.Children.Add(DFIcons.Make(DFIconKind.ChevronRight, 11, DFTheme.Brush("DFSecondaryTextBrush")));
+                Grid.SetColumn(row.Children[1], 1);
+                Grid.SetColumn(row.Children[2], 2);
                 var rowButton = new Button
                 {
                     Content = row,
@@ -1272,8 +1315,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                     BorderThickness = new Thickness(0),
                     Padding = new Thickness(0, 2, 0, 2),
                     HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Left,
-                    MinHeight = 0,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    MinHeight = 26,
                 };
                 rowButton.Click += (_, _) => SelectPeer(peerCopy);
                 list.Children.Add(rowButton);
@@ -1342,7 +1385,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
             MaxLines = 1,
         });
-        var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        var chips = new StackPanel { Orientation = Orientation.Vertical, Spacing = 4, HorizontalAlignment = HorizontalAlignment.Left };
         var labels = _state.LocalAddresses
             .Select(a => a.Label)
             .Where(l => !string.IsNullOrWhiteSpace(l))
@@ -1422,6 +1465,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 FontWeight = FontWeights.Medium,
                 Foreground = fg,
                 MaxLines = 1,
+                TextTrimming = TextTrimming.CharacterEllipsis,
             },
         };
     }
@@ -1497,7 +1541,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 Title = string.IsNullOrWhiteSpace(address.Label) ? "局域网" : address.Label,
                 Subtitle = address.Address,
                 Badge = "本机 IPv4",
-                Medium = DeviceLinkMediumExtensions.Classify(address.Label, address.Address, true),
+                Medium = DeviceLinkMediumExtensions.Classify(address.Label),
             }));
         }
 
@@ -1622,40 +1666,35 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
     private UIElement BuildManualAddressSection(PeerStateInfo peer)
     {
-        var grid = new Grid { ColumnSpacing = 8 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var edit = ActionButton("更改地址…", false, () => EditAddress(peer), DFIconKind.Link);
+        edit.HorizontalAlignment = HorizontalAlignment.Left;
+        return edit;
+    }
 
-        var hostBox = new TextBox { Header = "对端 IPv4 或主机名", PlaceholderText = "例如 192.168.1.42", Text = _hostDraft };
-        hostBox.TextChanged += (_, _) => _hostDraft = hostBox.Text.Trim();
-        Grid.SetColumn(hostBox, 0);
-        grid.Children.Add(hostBox);
-
-        var portBox = new TextBox { Header = "端口", PlaceholderText = "端口", Text = _portDraft };
-        portBox.TextChanged += (_, _) => _portDraft = portBox.Text.Trim();
-        Grid.SetColumn(portBox, 1);
-        grid.Children.Add(portBox);
-
-        var connect = new Button
+    // The inspector updates on every RTT change. Keep the editor outside that visual tree.
+    private async void EditAddress(PeerStateInfo peer)
+    {
+        var host = new TextBox { Header = "对端 IPv4 或主机名", PlaceholderText = "例如 192.168.1.42", Text = _hostDraft };
+        var port = new TextBox { Header = "端口", PlaceholderText = "1–65535", Text = _portDraft };
+        var fields = new StackPanel { Spacing = 12 };
+        fields.Children.Add(host);
+        fields.Children.Add(port);
+        var dialog = new ContentDialog
         {
-            Style = DFTheme.Style("DFGlassPillButton"),
-            Content = "连接",
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Height = 32,
+            XamlRoot = XamlRoot, RequestedTheme = ActualTheme,
+            Title = $"连接「{peer.DisplayName}」", Content = fields,
+            PrimaryButtonText = "连接", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary,
         };
-        connect.Click += (_, _) => ConnectWithDraft(peer);
-        Grid.SetColumn(connect, 2);
-        grid.Children.Add(connect);
-
-        return new Expander
-        {
-            Header = "更改地址",
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            IsExpanded = false,
-            Content = grid,
-        };
+        void Validate() => dialog.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(host.Text)
+            && ushort.TryParse(port.Text.Trim(), out var number) && number > 0;
+        host.TextChanged += (_, _) => Validate();
+        port.TextChanged += (_, _) => Validate();
+        Validate();
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
+        _hostDraft = host.Text.Trim();
+        _portDraft = port.Text.Trim();
+        ConnectWithDraft(peer);
     }
 
     private Border BuildPeerSideCard(PeerStateInfo peer)
@@ -1664,24 +1703,33 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         outer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var updateStack = new StackPanel { Spacing = 4, Padding = new Thickness(14, 14, 14, 12) };
-        var updateHeader = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        updateHeader.Children.Add(DFIcons.Make(DFIconKind.Download, 12, DFTheme.Brush("DFSecondaryTextBrush")));
-        updateHeader.Children.Add(new TextBlock
+        var sync = new StackPanel { Spacing = 8, Padding = new Thickness(14, 14, 14, 12) };
+        sync.Children.Add(CardHeader(DFIconKind.Clipboard, "剪贴板同步"));
+        bool current = peer.IsPrimary && peer.DeviceKey == _state.ActivePeerKey;
+        var enabled = _state.ClipboardEnabled;
+        sync.Children.Add(new TextBlock
         {
-            Text = "局域网更新",
-            FontSize = FontSection,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-        });
-        updateStack.Children.Add(updateHeader);
-        updateStack.Children.Add(new TextBlock
-        {
-            Text = peer.Connected ? "已连接，等待版本信息同步。" : "连接建立后可直接在局域网内同步应用版本。",
-            FontSize = FontCaption,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            Text = !current ? "切换到此设备后查看同步状态" :
+                !enabled ? "同步已暂停" : peer.Connected ? "已开启同步" : "已开启，等待连接",
+            FontSize = FontBody, FontWeight = FontWeights.SemiBold,
+            Foreground = DFTheme.Brush(current && !enabled ? "DFWarningBrush" : "DFPrimaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
         });
+        if (current)
+        {
+            var action = ActionButton(enabled ? "查看剪贴板" : "恢复同步", false, () =>
+            {
+                if (_shell.CurrentState.ActivePeerKey != peer.DeviceKey) return;
+                if (enabled) _shell.Navigate(NavPage.Clipboard);
+                else
+                {
+                    _shell.Engine.SetClipboardSync(true);
+                    _shell.RefreshNow();
+                }
+            });
+            action.HorizontalAlignment = HorizontalAlignment.Left;
+            sync.Children.Add(action);
+        }
 
         var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(14, 12, 14, 14) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1713,9 +1761,9 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         footerHost.Children.Add(Divider(new Thickness(0)));
         footerHost.Children.Add(footer);
 
-        Grid.SetRow(updateStack, 0);
+        Grid.SetRow(sync, 0);
         Grid.SetRow(footerHost, 1);
-        outer.Children.Add(updateStack);
+        outer.Children.Add(sync);
         outer.Children.Add(footerHost);
 
         return new Border
@@ -1755,8 +1803,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             label = _state.LocalAddresses
                 .FirstOrDefault(a => !string.IsNullOrWhiteSpace(a.Address) && SameSubnet24(host, a.Address))?.Label;
         }
-        label ??= _state.LocalAddresses.FirstOrDefault()?.Label;
-        return DeviceLinkMediumExtensions.Classify(label, host, true);
+        return DeviceLinkMediumExtensions.Classify(label);
     }
 
     private long? RttFor(PeerStateInfo peer)

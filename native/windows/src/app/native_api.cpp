@@ -170,6 +170,7 @@ struct DfwHandle {
     RemoteCatalogQuery catalog;
     bool viewerActive = false;
     bool remoteOpen = false;
+    std::uint64_t remoteRevision = 0;
     std::uint64_t remoteDisconnects = 0;
     std::mutex offerMutex;
     Uuid displayedOffer{};
@@ -209,7 +210,7 @@ DFW_API void dfw_destroy(DfwHandle* handle) {
 DFW_API std::uint64_t dfw_get_state_revision(DfwHandle* handle) {
     if (!handle || !handle->engine) return 0;
     const auto rev = handle->engine->snapshotRevision();
-    return (rev << 1) | (handle->remoteOpen ? 1ULL : 0ULL);
+    return rev + handle->remoteRevision;
 }
 
 DFW_API char* dfw_get_state_json(DfwHandle* handle) {
@@ -295,6 +296,21 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["screenLayout"] = s.screenLayout;
         root["remoteViewAvailable"] = Json(s.remoteViewAvailable);
         root["remoteViewOpen"] = Json(handle->remoteOpen);
+        Json::Array openApps, openDisplays;
+        bool virtualOpen = false;
+        if (handle->viewerActive && handle->remotePeer == s.activePeerKey) {
+            RemoteTarget virtualDesktop;
+            virtualDesktop.kind = RemoteTarget::Kind::virtualDesktop;
+            for (const auto& view : handle->remoteViews) {
+                if (!view->alive()) continue;
+                if (view->matches(virtualDesktop)) virtualOpen = true;
+                if (!view->appID().empty()) openApps.emplace_back(view->appID());
+                if (auto id = view->displayID()) openDisplays.emplace_back(*id);
+            }
+        }
+        root["remoteVirtualOpen"] = virtualOpen;
+        root["remoteOpenAppIds"] = std::move(openApps);
+        root["remoteOpenDisplayIds"] = std::move(openDisplays);
         root["shelf"] = s.shelf;
         root["transferAvailable"] = Json(s.transferAvailable);
         root["pingRttMs"] = Json(s.pingRttMs);
@@ -329,6 +345,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
             item["savedPath"] = Json(rec.savedPath);
             item["error"] = Json(rec.error);
             item["completedAtMs"] = Json(static_cast<std::int64_t>(rec.completedAtMs));
+            item["canResend"] = Json(rec.sources && rec.recipient == s.activePeerKey);
             tHistory.emplace_back(std::move(item));
         }
         root["transferHistory"] = Json(std::move(tHistory));
@@ -622,10 +639,11 @@ DFW_API void dfw_request_wallpapers(DfwHandle* handle) {
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::requestWallpapers});
 }
 
-static bool ensureRemoteViewer(DfwHandle* handle, const char* requestedPeer) {
+static bool ensureRemoteViewer(DfwHandle* handle, const char* requestedPeer, RemoteTarget* target = nullptr) {
     const auto snapshot = handle->engine->snapshot();
     if (!snapshot.remoteViewAvailable || snapshot.activePeerKey.empty() ||
         (requestedPeer && requestedPeer != snapshot.activePeerKey)) return false;
+    if (target) target->peerName = snapshot.peerName;
     if (handle->viewerActive) return handle->remotePeer == snapshot.activePeerKey;
     if (handle->remotePeer != snapshot.activePeerKey) handle->catalog = {};
     handle->remotePeer = snapshot.activePeerKey;
@@ -664,6 +682,14 @@ DFW_API int dfw_request_remote_catalog(DfwHandle* handle, const char* peer) {
     }
 }
 
+DFW_API void dfw_cancel_remote_catalog(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    try {
+        handle->catalog = {};
+        releaseIdleViewer(handle);
+    } catch (...) {}
+}
+
 DFW_API char* dfw_take_remote_catalog(DfwHandle* handle, const char* peer) {
     if (!handle || !peer || handle->remotePeer != peer || handle->catalog.pending()) return nullptr;
     try {
@@ -682,10 +708,11 @@ DFW_API int dfw_open_remote_desktop(DfwHandle* handle, std::intptr_t owner_hwnd)
 DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, const char* peer,
                                    int kind, std::uint32_t display, const char* app_id,
                                    const char* bundle, const char* name) {
-    if (!handle || !handle->engine || kind < 0 || kind > 3) return 0;
+    if (!handle || !handle->engine || kind < 0 || kind > 4) return 0;
     try {
         RemoteTarget target;
-        if (kind == 1) target.display = display;
+        const bool fullScreen = kind == 4;
+        if (kind == 1 || fullScreen) target.display = display;
         if (kind == 2) target.kind = RemoteTarget::Kind::virtualDesktop;
         if (kind == 3) {
             if (!app_id || !parseUuid(app_id) || !name || !*name || std::strlen(name) > 1024 ||
@@ -695,10 +722,10 @@ DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, 
             target.name = name;
             if (bundle) target.bundleIdentifier = bundle;
         }
-        if (!ensureRemoteViewer(handle, peer)) return 0;
+        if (!ensureRemoteViewer(handle, peer, &target)) return 0;
         for (const auto& view : handle->remoteViews) {
             if (view->alive() && view->matches(target)) {
-                view->show();
+                view->show(fullScreen);
                 return 1;
             }
         }
@@ -709,9 +736,10 @@ DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, 
                 if (handle->engine) handle->engine->post(EngineCommand{
                     .kind = EngineCommand::Kind::sendRemote, .data = std::move(bytes), .itemId = key});
             });
-        view->show();
+        view->show(fullScreen);
         if (view->alive()) handle->remoteViews.push_back(std::move(view));
         else { releaseIdleViewer(handle); return 0; }
+        ++handle->remoteRevision;
         handle->remoteOpen = true;
         return 1;
     } catch (...) {
@@ -723,6 +751,7 @@ DFW_API int dfw_open_remote_target(DfwHandle* handle, std::intptr_t owner_hwnd, 
 DFW_API void dfw_close_remote_desktop(DfwHandle* handle) {
     if (!handle) return;
     try {
+        if (!handle->remoteViews.empty()) ++handle->remoteRevision;
         handle->remoteViews.clear();
         handle->catalog = {};
         releaseIdleViewer(handle);
@@ -741,14 +770,19 @@ DFW_API int dfw_pump_remote_desktop(DfwHandle* handle) {
         }
         for (const auto& chunk : chunks) {
             if (handle->catalog.consume(chunk)) continue;
-            for (const auto& view : handle->remoteViews) view->receive(chunk);
+            for (const auto& view : handle->remoteViews) {
+                const auto previous = view->displayID();
+                view->receive(chunk);
+                if (previous != view->displayID()) ++handle->remoteRevision;
+            }
         }
         auto& query = handle->catalog;
         if (query.pending() && GetTickCount64() >= query.deadline) {
             query.apps = query.displays = {};
             query.result["error"] = "部分内容未返回，请刷新重试。";
         }
-        std::erase_if(handle->remoteViews, [](const auto& view) { return !view->alive(); });
+        if (std::erase_if(handle->remoteViews, [](const auto& view) { return !view->alive(); }))
+            ++handle->remoteRevision;
         releaseIdleViewer(handle);
         return handle->viewerActive ? 1 : 0;
     } catch (...) {
@@ -790,6 +824,10 @@ DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char*
 DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json) {
     if (paths_json) fileCommand(handle, EngineCommand::Kind::sendFile, paths_json);
 }
+DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const char* peer_key) {
+    if (paths_json && peer_key && *peer_key)
+        fileCommand(handle, EngineCommand::Kind::sendFile, paths_json, peer_key);
+}
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled) {
     if (handle && handle->engine && peer && *peer)
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setClipboardFiles, .enabled = enabled != 0, .itemId = peer});
@@ -800,6 +838,23 @@ DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8) {
         .kind = EngineCommand::Kind::sendFile,
         .path = utf8ToPath(source_path_utf8),
     });
+}
+
+DFW_API void dfw_resend_transfer(DfwHandle* handle, const char* record_id, const char* peer_key) {
+    if (!handle || !handle->engine || !record_id || !peer_key || !*peer_key) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::resendTransfer,
+        .itemId = peer_key, .auxText = record_id});
+}
+
+DFW_API void dfw_remove_transfer_record(DfwHandle* handle, const char* record_id) {
+    if (!handle || !handle->engine || !record_id) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::removeTransferRecord, .itemId = record_id});
+}
+
+DFW_API void dfw_cancel_transfer(DfwHandle* handle, const char* offer_id) {
+    if (!handle || !handle->engine || !offer_id) return;
+    if (const auto id = parseUuid(offer_id); id && *id != Uuid{})
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::cancelTransfer, .offerId = *id});
 }
 
 DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle) {

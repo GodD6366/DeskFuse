@@ -360,8 +360,9 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildFooterAndPeerPills()
     {
-        int onlinePeers = _state.OnlinePeerCount > 0 ? _state.OnlinePeerCount : (_state.Connected ? 1 : 0);
-        string? primaryPeer = _state.Peers.FirstOrDefault(p => p.Connected)?.Name;
+        int onlinePeers = ClipboardPanelFormatting.SyncPeerCount(_state);
+        string? primaryPeer = _state.ClipboardEnabled
+            ? _state.Peers.FirstOrDefault(p => p.Connected && p.ClipboardEnabled)?.Name : null;
         if (string.IsNullOrWhiteSpace(primaryPeer) && onlinePeers > 0)
         {
             primaryPeer = _state.DisplayPeerName;
@@ -403,7 +404,7 @@ internal sealed partial class ClipboardHistoryWindow
         DockPeerHost.Children.Clear();
         if (!string.IsNullOrWhiteSpace(primaryPeer))
         {
-            DockPeerHost.Children.Add(BuildStatPill("已同步", primaryPeer!));
+            DockPeerHost.Children.Add(BuildStatPill("同步中", primaryPeer!));
         }
 
         UpdatePasteButtonState();
@@ -429,6 +430,8 @@ internal sealed partial class ClipboardHistoryWindow
         panel.Children.Add(new TextBlock
         {
             Text = value,
+            MaxWidth = 112,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
@@ -472,11 +475,14 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildCards(bool preserveSelection)
     {
+        if (!preserveSelection) _cardLimit = CardPageSize;
         var q = _query.Trim();
         _filteredItems = _history.Items
             .Where(item => _activeFilter.Matches(item) && MatchesQuery(item, q))
-            .Take(MaxRenderedItems)
+            .Take(_cardLimit + 1)
             .ToList();
+        bool hasMore = _filteredItems.Count > _cardLimit;
+        if (hasMore) _filteredItems.RemoveAt(_cardLimit);
 
         if (!preserveSelection || _selectedItemId is null || !_filteredItems.Any(i => i.Id == _selectedItemId))
         {
@@ -493,6 +499,30 @@ internal sealed partial class ClipboardHistoryWindow
         else
         {
             RenderVerticalCards();
+        }
+
+        if (hasMore)
+        {
+            var more = new Button
+            {
+                Content = "显示更多", Style = DFTheme.Style("DFGlassPillButton"), Margin = new Thickness(0, 10, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            };
+            more.Click += (_, _) =>
+            {
+                _cardLimit += CardPageSize;
+                RebuildCards(preserveSelection: true);
+                FocusPanelSink();
+            };
+            if (_isDockMode) DockCardsRow.Children.Add(more);
+            else
+            {
+                ColumnCardsHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                ColumnCardsHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                Grid.SetRow(more, 1);
+                Grid.SetColumnSpan(more, _isGridMode ? 2 : 1);
+                ColumnCardsHost.Children.Add(more);
+            }
         }
 
         if (_hoverMachine.ActiveItemId is { } activeHoverId &&
@@ -523,6 +553,7 @@ internal sealed partial class ClipboardHistoryWindow
     {
         ColumnCardsHost.Children.Clear();
         ColumnCardsHost.ColumnDefinitions.Clear();
+        ColumnCardsHost.RowDefinitions.Clear();
         ColumnEmptyHost.Children.Clear();
 
         if (_filteredItems.Count == 0)
@@ -1520,6 +1551,13 @@ internal sealed partial class ClipboardHistoryWindow
 /// </summary>
 internal static class ClipboardPanelFormatting
 {
+    public static int SyncPeerCount(EngineState state)
+    {
+        if (!state.ClipboardEnabled) return 0;
+        return state.Peers.Count > 0 ? state.Peers.Count(p => p.Connected && p.ClipboardEnabled)
+            : Math.Max(state.OnlinePeerCount, state.Connected ? 1 : 0);
+    }
+
     public static string EffectiveKind(ClipboardItem item)
     {
         if (item.Kind == "image") return "image";
@@ -1652,7 +1690,9 @@ internal static class ClipboardPanelFormatting
 
     public static double EstimatedGridHeight(ClipboardItem item)
     {
-        if (item.Kind == "image") return 128;
+        if (item.Kind == "image")
+            return item.ImageWidth > 0 && item.ImageHeight > 0
+                ? 48 + Math.Min(150, 150.0 * item.ImageHeight / item.ImageWidth) : 128;
         int lines = Math.Clamp(Math.Max(1, item.Preview.Length / 32), 1, 4);
         return 70 + lines * 18;
     }

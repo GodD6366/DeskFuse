@@ -48,6 +48,9 @@ public sealed class TrayIconController : IDisposable
     private const uint CmdSettings = 1005;
     private const uint CmdExit = 1006;
     private const uint CmdShelf = 1007;
+    private const uint CmdRemote = 1008;
+    private const uint CmdFiles = 1009;
+    private const uint CmdFeedback = 1010;
 
     private const uint HkeyCurrentUser = 0x80000001;
     private const uint RrfRtRegDword = 0x00000010;
@@ -55,6 +58,7 @@ public sealed class TrayIconController : IDisposable
     private readonly IntPtr _hwnd;
     private readonly Action _onOpen;
     private readonly Action<NavPage> _onNavigate;
+    private readonly Action _onFeedback;
     private readonly Action _onExit;
     private readonly Action _onShelf;
     internal bool FileShelfEnabled { get; set; } = true;
@@ -67,13 +71,14 @@ public sealed class TrayIconController : IDisposable
     private string _tooltip = "DeskFuse";
     private bool _lastLightTaskbar;
 
-    public TrayIconController(IntPtr hwnd, Action onOpen, Action<NavPage> onNavigate, Action<IntPtr> onClipboardHistory, Action onShelf, Action onExit)
+    public TrayIconController(IntPtr hwnd, Action onOpen, Action<NavPage> onNavigate, Action<IntPtr> onClipboardHistory, Action onShelf, Action onFeedback, Action onExit)
     {
         _hwnd = hwnd;
         _onOpen = onOpen;
         _onNavigate = onNavigate;
         _onExit = onExit;
         _onShelf = onShelf;
+        _onFeedback = onFeedback;
         _onClipboardHistory = onClipboardHistory;
         _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
         _lastLightTaskbar = IsSystemTaskbarLight();
@@ -206,7 +211,11 @@ public sealed class TrayIconController : IDisposable
             AppendMenuW(menu, MfString, (UIntPtr)CmdClipboard, "剪贴板历史");
             AppendMenuW(menu, FileShelfEnabled ? MfString : MfString | MfGrayed, (UIntPtr)CmdShelf, "文件暂存抽屉");
             AppendMenuW(menu, MfString, (UIntPtr)CmdInput, "键鼠共享");
+            AppendMenuW(menu, MfString, (UIntPtr)CmdRemote, "远程控制");
+            AppendMenuW(menu, MfString, (UIntPtr)CmdFiles, "局域网传输");
+            AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
             AppendMenuW(menu, MfString, (UIntPtr)CmdDevices, "设备");
+            AppendMenuW(menu, MfString, (UIntPtr)CmdFeedback, "反馈问题…");
             AppendMenuW(menu, MfString, (UIntPtr)CmdSettings, "设置…");
             AppendMenuW(menu, MfSeparator, UIntPtr.Zero, null);
             AppendMenuW(menu, MfString, (UIntPtr)CmdExit, "退出 DeskFuse");
@@ -237,6 +246,17 @@ public sealed class TrayIconController : IDisposable
                 case CmdInput:
                     _onOpen();
                     _onNavigate(NavPage.Input);
+                    break;
+                case CmdRemote:
+                    _onOpen();
+                    _onNavigate(NavPage.RemoteControl);
+                    break;
+                case CmdFiles:
+                    _onOpen();
+                    _onNavigate(NavPage.Files);
+                    break;
+                case CmdFeedback:
+                    _onFeedback();
                     break;
                 case CmdDevices:
                     _onOpen();
