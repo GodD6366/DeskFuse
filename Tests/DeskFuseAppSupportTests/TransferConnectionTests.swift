@@ -502,7 +502,10 @@ struct TransferConnectionTests {
         let sender = TransferConnection(main: client, bulk: sendingBulk, library: try await .open(directory: first.appendingPathComponent("cache")))
         let downloads = second.appendingPathComponent("Downloads")
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
-        let receiver = TransferConnection(main: server, bulk: receivingBulk, library: try await .open(directory: second.appendingPathComponent("cache")), downloadsDirectory: downloads)
+        let clock = Clock()
+        let receiver = TransferConnection(main: server, bulk: receivingBulk,
+            library: try await .open(directory: second.appendingPathComponent("cache")),
+            downloadsDirectory: downloads, now: { clock.time })
         defer { sender.stop(); receiver.stop() }
         try receiver.setReceiveAllowed(true)
         let source = root.appendingPathComponent("deskfuse-idle-\(UUID()).bin")
@@ -510,13 +513,22 @@ struct TransferConnectionTests {
         try payload.write(to: source)
         var statuses: [UUID: OutgoingTransferState] = [:]
         sender.onOutgoingStatus = { statuses = $0 }
+        // Drive the progress throttle past its 80 ms interval after each publication.
+        // Interrupt synchronously on the first durable chunk, before another can land.
+        var interruptedAt: UInt64?
+        receiver.onUpdate = { [weak receiver] items in
+            clock.time += 100
+            guard interruptedAt == nil, let bytes = items.first?.progress?.receivedBytes, bytes > 0 else { return }
+            interruptedAt = bytes
+            do {
+                try sender.bulkClosed()
+                try receiver?.bulkClosed()
+            } catch { Issue.record("Failed to interrupt transfer: \(error)") }
+        }
         try await sender.share([source])
-        // 正文传到一半时 Bulk 断开：接收端按已落盘进度自动续传，不留失败状态。
-        try await wait { (receiver.items.first?.progress?.receivedBytes ?? 0) > 0 }
-        let midway = receiver.items.first?.progress?.receivedBytes ?? 0
-        try #require(midway < UInt64(payload.count))
-        try sender.bulkClosed(); try receiver.bulkClosed()
         try await wait { statuses.values.contains(.receipt(.complete)) }
+        let midway = try #require(interruptedAt)
+        #expect(midway > 0 && midway < UInt64(payload.count))
         #expect(receiver.items.first?.failure == nil)
         // 双方都协商了大分块：正文按 1 MiB 大分块走独立传输链路（QUIC 与 TCP 主连接下都一样）。
         #expect(receiver.items.first?.manifest.chunkBytes == TransferManifest.largeChunkBytes)
