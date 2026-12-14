@@ -10,7 +10,7 @@ permissions:
   checks: read
 
 # 发行版与源码在同一个公开仓库。顶层 GITHUB_TOKEN 只读；只有 publish（创建 Release）、
-# cask（提交 Casks/ 与站点配置）和 pages（触发站点部署）三个 job 单独声明写权限。
+# 和 pages（触发站点部署）单独声明写权限。cask 用 release 环境的部署密钥写回 main。
 # 签名与发行凭据存放在 `release` environment，只对 `v*` tag 开放（tag 由 ruleset
 # 限定管理员创建）；读取 secrets 的 job 必须声明 environment: release。
 
@@ -341,12 +341,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           path: source
+          ssh-key: ${{ secrets.CASK_DEPLOY_KEY }}
+          persist-credentials: true
       - name: Download the published arm64 app package
         env:
           GH_TOKEN: ${{ github.token }}
