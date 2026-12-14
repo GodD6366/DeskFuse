@@ -151,6 +151,8 @@ public sealed partial class MainWindow
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(_uiPreferencesFile));
                 var root = doc.RootElement;
+                if (root.TryGetProperty("keepAwakeMode", out var awake) && awake.ValueKind == JsonValueKind.Number &&
+                    awake.TryGetInt32(out int awakeMode) && awakeMode is >= 0 and <= 2) KeepAwakeMode = awakeMode;
                 if (root.TryGetProperty("theme", out var theme) && theme.ValueKind == JsonValueKind.String &&
                     theme.GetString() is "light" or "dark" or "system") _themePreference = theme.GetString()!;
                 if (root.TryGetProperty("historyDays", out var days) && days.ValueKind == JsonValueKind.Number &&
@@ -207,6 +209,7 @@ public sealed partial class MainWindow
             File.WriteAllText(staged, JsonSerializer.Serialize(new
             {
                 theme = _themePreference,
+                keepAwakeMode = KeepAwakeMode,
                 historyHotkeyEnabled = _historyHotkeyEnabled,
                 historyModifiers = _historyModifiers,
                 historyKey = (uint)_historyKey,

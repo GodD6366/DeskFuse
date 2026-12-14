@@ -263,6 +263,23 @@ public sealed class NativeBridge : IDisposable
         return dfw_open_remote_desktop(_handle, ownerHwnd) != 0;
     }
 
+    public bool RequestRemoteCatalog(string peer) =>
+        _handle != IntPtr.Zero && dfw_request_remote_catalog(_handle, peer) != 0;
+
+    public RemoteCatalog? TakeRemoteCatalog(string peer)
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_take_remote_catalog(_handle, peer));
+        if (json.Length == 0) return null;
+        try { return JsonSerializer.Deserialize<RemoteCatalog>(json, JsonOpts); }
+        catch (JsonException) { return new RemoteCatalog { Error = "远端目录数据无效，请刷新重试。" }; }
+    }
+
+    public bool OpenRemoteTarget(IntPtr ownerHwnd, string peer, RemoteTargetKind kind,
+                                 uint display = 0, RemoteApplication? app = null) =>
+        _handle != IntPtr.Zero && dfw_open_remote_target(_handle, ownerHwnd, peer, kind, display,
+            app?.Id ?? "", app?.BundleIdentifier ?? "", app?.Name ?? "") != 0;
+
     public void CloseRemoteDesktop()
     {
         if (_handle != IntPtr.Zero) dfw_close_remote_desktop(_handle);
@@ -573,6 +590,18 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int dfw_open_remote_desktop(IntPtr handle, IntPtr ownerHwnd);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int dfw_request_remote_catalog(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_take_remote_catalog(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int dfw_open_remote_target(IntPtr handle, IntPtr ownerHwnd,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, RemoteTargetKind kind, uint display,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string appId, [MarshalAs(UnmanagedType.LPUTF8Str)] string bundle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_close_remote_desktop(IntPtr handle);

@@ -1018,7 +1018,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             return;
         }
         case EngineCommand::Kind::openRemote:
-            if (!supportsRemoteView()) {
+            if (!supportsRemoteView() || (!command.itemId.empty() && command.itemId != deviceIdFingerprint(config_.peer))) {
                 std::lock_guard lock(remoteMutex_);
                 ++remoteDisconnects_;
                 break;
@@ -1029,6 +1029,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             break;
         case EngineCommand::Kind::sendRemote:
+            // A queued viewer command must never follow a change of primary peer.
+            if (!command.itemId.empty() && command.itemId != deviceIdFingerprint(config_.peer)) return;
             if (mainLink_ && !mainLink_->failed && supportsRemoteView()) {
                 enqueueLinkRemotePacket(*mainLink_, std::move(command.data), false);
             }
