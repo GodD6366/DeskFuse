@@ -173,6 +173,10 @@ final class MouseHardwareModel: ObservableObject {
     private var mxInventory: Task<Void, Never>?
     private var mxRetryAt: ContinuousClock.Instant?
     private var mxReassertAt: ContinuousClock.Instant?
+    private enum WheelCheck {
+        case settled, retry(ContinuousClock.Instant)
+    }
+    private var wheelChecks: [MouseDeviceOption.Address: WheelCheck] = [:]
     private var mxActivity: NSObjectProtocol?
     private var g502Execution: MXButtonExecution?
     private var g502Sink: MacCGEventSink?
@@ -264,6 +268,7 @@ final class MouseHardwareModel: ObservableObject {
                 while !Task.isCancelled {
                     await self?.reconcileMXRemap()
                     await self?.reconcileG502Remap()
+                    await self?.reconcileWheelModes()
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
@@ -271,6 +276,36 @@ final class MouseHardwareModel: ObservableObject {
         if mxInventory == nil {
             let inventory = inventory
             mxInventory = Task { await inventory.refresh(using: self) }
+        }
+    }
+
+    private func reconcileWheelModes() async {
+        guard running, !busy, !helper.isRunning, mxArmTask == nil, mxStopTask == nil,
+              mxRecoveryManifest == nil, manager.hasWheelSelection else { return }
+        let addresses = Set(inventory.options.filter { $0.model != .g502Lightspeed }.compactMap(\.address))
+        wheelChecks = wheelChecks.filter { addresses.contains($0.key) }
+        for address in addresses {
+            switch wheelChecks[address] {
+            case .settled: continue
+            case .retry(let date) where date > .now: continue
+            default: break
+            }
+            guard !Task.isCancelled,
+                  manager.endpoints.contains(where: { $0.id == address.endpoint && $0.isOpen }) else { continue }
+            // Retry a sleeping mouse slowly. A native mode button remains under the
+            // user's control after the initial reconnect/rearm check.
+            do {
+                try await ensureMXDeviceAttached(address)
+                guard manager.devices.contains(where: {
+                    $0.endpointID == address.endpoint && $0.deviceIndex == address.index && $0.capabilities.smartShiftAvailable
+                }) else { wheelChecks[address] = .settled; continue }
+                let confirm = try await manager.reconcileWheelMode(address)
+                let diverted = mxRemapActive && mxDesired?.address == address && mxDesired?.controls.contains(0xC4) == true
+                wheelChecks[address] = confirm || diverted ? .retry(.now.advanced(by: .seconds(3))) : .settled
+            } catch {
+                wheelChecks[address] = .retry(.now.advanced(by: .seconds(15)))
+                if !Task.isCancelled { DFLog.warning("mouse-hardware", "滚轮模式核对未完成 slot=\(address.index.rawValue)") }
+            }
         }
     }
 
@@ -312,7 +347,11 @@ final class MouseHardwareModel: ObservableObject {
             // Forced takeover: re-divert whatever a reconnect or another mouse app cleared.
             if let sessionID = productionSessionID, mxReassertAt.map({ $0 <= .now }) ?? true {
                 mxReassertAt = .now.advanced(by: .seconds(3))
-                _ = try? await manager.reassertDivert(sessionID: sessionID)
+                if let retaken = try? await manager.reassertDivert(sessionID: sessionID),
+                   retaken.contains(where: { $0.rawValue == 0xC4 }) {
+                    DFLog.info("mouse-hardware", "滚轮模式键重新接管")
+                    wheelChecks[desired.address] = nil
+                }
             }
             return
         }
@@ -492,6 +531,7 @@ final class MouseHardwareModel: ObservableObject {
                 mxActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated, .latencyCritical], reason: "DeskFuse 鼠标实体键改键")
             }
+            wheelChecks[desired.address] = nil
             mxRemapNotice = "实体键改键已启用。"
         } catch {
             continuation.finish()
@@ -510,6 +550,9 @@ final class MouseHardwareModel: ObservableObject {
 
     private func receiveLocalMXIntent(_ armed: MouseIntentEvent) {
         guard mxSink != nil, mxExecution != nil, let current = mxDesired else { return }
+        if armed.controlID == 0xC4, armed.phase == .down {
+            DFLog.info("mouse-hardware", "收到已改键的滚轮模式键按下")
+        }
         // Route under the live controller state, not the one-second reconcile snapshot.
         if let (live, profile) = localMXConfiguration(), live != current, live.sameHardware(as: current) {
             rerouteMXRemap(to: live, profile: profile)
@@ -782,6 +825,7 @@ final class MouseHardwareModel: ObservableObject {
     func requestLocalMXStop() {
         guard mxToken != nil, mxStopTask == nil else { return }
         mxRemapActive = false
+        if let address = mxDesired?.address { wheelChecks[address] = .settled }
         let releases = remoteMXPresses.cancelAll()
         if let lease = mxDesired?.remoteLease, lease == remoteMXLease() {
             for release in releases { try? deliverIntent?(release) }
@@ -1254,6 +1298,7 @@ final class MouseHardwareModel: ObservableObject {
         mxBackground?.cancel(); mxBackground = nil
         mxInventory?.cancel(); mxInventory = nil
         inventory.stop()
+        wheelChecks.removeAll()
         await stopMXRemap()
         await stopG502Remap()
         if helper.phase != .inspecting,

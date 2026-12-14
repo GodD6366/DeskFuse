@@ -7,22 +7,20 @@ import Foundation
 /// applied its own preference.
 @MainActor
 public final class MacScrollWheelEngine {
-    private var smooth = false
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var retry: Task<Void, Never>?
 
-    private var smoother = ScrollSmoother()
+    private var smoother = MacWheelGlide()
     private var template: CGEvent?
     private var targetPID: pid_t = 0
     private var timer: DispatchSourceTimer?
-    private var lastFrame: CFAbsoluteTime = 0
 
     public init() {}
 
     public func configure(reverse: Bool, smooth: Bool) {
         MacScrollReversal.isEnabled = reverse
-        self.smooth = smooth
+        MacWheelGlide.isEnabled = smooth
         if !smooth { stopGlide() }
         retry?.cancel()
         retry = nil
@@ -46,39 +44,28 @@ public final class MacScrollWheelEngine {
         guard type == .scrollWheel,
               !MacSyntheticInput.isSynthetic(
                   userData: event.getIntegerValueField(.eventSourceUserData),
-                  sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID)),
-              MacScrollReversal.isMouseWheel(
+                  sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID))
+        else { return true }
+        guard MacScrollReversal.isMouseWheel(
                   scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
                   momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase))
-        else { return true }
+        else { stopGlide(); return true }
         if MacScrollReversal.isEnabled { MacScrollReversal.reverse(event) }
         // The annotated session tap knows the receiving app; without one, deliver the step unsmoothed.
         let pid = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
-        guard smooth, pid > 1, let copy = event.copy() else { return true }
-        smoother.add(y: Self.points(event, axis: 1), x: Self.points(event, axis: 2))
+        if targetPID != pid { stopGlide() }
+        guard MacWheelGlide.isEnabled, pid > 1, let copy = event.copy() else { return true }
+        guard smoother.add(event, reversed: false, now: ProcessInfo.processInfo.systemUptime) else { return true }
         template = copy
         targetPID = pid
         startGlide()
         return false
     }
 
-    /// Mos's reading order: point delta, then fixed-point lines, then whole lines.
-    private static func points(_ event: CGEvent, axis: Int) -> Double {
-        let (line, point, fixed): (CGEventField, CGEventField, CGEventField) = axis == 1
-            ? (.scrollWheelEventDeltaAxis1, .scrollWheelEventPointDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1)
-            : (.scrollWheelEventDeltaAxis2, .scrollWheelEventPointDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2)
-        let pointValue = event.getDoubleValueField(point)
-        if pointValue != 0 { return pointValue }
-        let fixedValue = event.getDoubleValueField(fixed)
-        if fixedValue != 0 { return fixedValue }
-        return Double(event.getIntegerValueField(line))
-    }
-
     private func startGlide() {
         guard timer == nil else { return }
-        lastFrame = CFAbsoluteTimeGetCurrent()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+        timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated { self?.postFrame() }
         }
@@ -87,24 +74,22 @@ public final class MacScrollWheelEngine {
     }
 
     private func postFrame() {
-        let now = CFAbsoluteTimeGetCurrent()
-        defer { lastFrame = now }
-        guard let delta = smoother.frame(elapsed: now - lastFrame),
-              let frame = template?.copy() else { return stopGlide() }
-        // Same fields Mos writes: a continuous pixel scroll aimed at the app the wheel was over.
-        frame.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: delta.y)
-        frame.setDoubleValueField(.scrollWheelEventPointDeltaAxis2, value: delta.x)
-        frame.setDoubleValueField(.scrollWheelEventIsContinuous, value: 1)
+        guard let delta = smoother.frame(now: ProcessInfo.processInfo.systemUptime) else {
+            if !smoother.isActive { stopGlide() }
+            return
+        }
+        guard let frame = template?.copy() else { return stopGlide() }
+        MacWheelGlide.write(delta, to: frame)
         frame.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)
         frame.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
         frame.postToPid(targetPID)
     }
 
-    private func stopGlide() {
+    package func stopGlide() {
         timer?.cancel()
         timer = nil
         template = nil
-        smoother = ScrollSmoother()
+        smoother = MacWheelGlide()
     }
 
     @discardableResult

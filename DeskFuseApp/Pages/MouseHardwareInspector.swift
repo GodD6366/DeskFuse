@@ -94,13 +94,11 @@ final class MouseHardwareLiveController: ObservableObject {
                    deviceName: address.name
                ),
                !Task.isCancelled, activeAddress == address, revision == expectedRevision, !writing {
-                if smartShift == nil {
-                    smartShift = try? HIDPPSmartShiftConfiguration(
-                        wheelMode: wheel,
-                        autoDisengage: 255,
-                        autoDisengageDefault: 255
-                    )
-                }
+                smartShift = try? HIDPPSmartShiftConfiguration(
+                    wheelMode: wheel,
+                    autoDisengage: 255,
+                    autoDisengageDefault: 255
+                )
             }
             return
         }
@@ -169,7 +167,7 @@ final class MouseHardwareLiveController: ObservableObject {
     }
 
     func setWheelMode(_ mode: HIDPPWheelMode, address: MouseDeviceOption.Address, manager: HIDPPManager) async {
-        guard !writing, smartShift?.wheelMode != mode else { return }
+        guard !writing, activeAddress == address else { return }
         revision += 1
         writing = true
         error = nil

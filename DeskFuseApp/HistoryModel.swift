@@ -441,6 +441,7 @@ final class AppRuntime: ObservableObject {
             devices?.mouseProfilesModel.setFeatureAllowsMapping(false)
         } else if !previous.isFeatureEnabled(.mouse), current.isFeatureEnabled(.mouse) {
             devicesModel().mouseProfilesModel.setFeatureAllowsMapping(true)
+            devicesModel().mouseHardware.startBackground()
         }
         let limitsChanged = previous.historyEntries != current.historyEntries
             || previous.historyPayloadBytes != current.historyPayloadBytes

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Network
 import Testing
@@ -527,6 +528,25 @@ struct NativeInputTargetTests {
         let scrolls = log.value.withLock { $0.discreteScrolls }
         #expect(scrolls[0].x == 0 && scrolls[0].y == -1)
         #expect(scrolls[1].x == 0 && scrolls[1].y == -0.125)
+
+        // Exercise the controller's actual smoothing path through both transports.
+        let previous = (MacWheelGlide.isEnabled, MacScrollReversal.isEnabled)
+        defer { MacWheelGlide.isEnabled = previous.0; MacScrollReversal.isEnabled = previous.1 }
+        MacWheelGlide.isEnabled = true
+        MacScrollReversal.isEnabled = true
+        let wheel = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                        wheel1: 1, wheel2: -1, wheel3: 0))
+        let buffer = MacCaptureBuffer(deadline: 1_000) {}
+        try #require(buffer.captureWheel(wheel, now: 0))
+        for i in 1...80 {
+            buffer.flushWheel(now: Double(i) * 0.008, deadlineClock: UInt64(i * 8))
+            for event in buffer.drain().events {
+                guard case let .motion(delta) = event else { Issue.record("Unexpected detent"); continue }
+                try source.move(scrollX: delta.scrollX, scrollY: delta.scrollY)
+            }
+        }
+        try await f.wait { log.value.withLock { $0.motion.scrollX == 4 + 59 && $0.motion.scrollY == -15 - 59 } }
+        #expect(log.value.withLock { $0.discreteScrolls.count } == 2)
         source.release(); try await f.wait { source.phase == .idle }
         await target.close(); source.stop()
     }
