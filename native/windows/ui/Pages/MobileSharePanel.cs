@@ -37,6 +37,10 @@ internal sealed class MobileSharePanel : UserControl
     private readonly DispatcherTimer _expiry = new() { Interval = TimeSpan.FromMinutes(15) };
     private MobileShareSession? _session;
     private bool _starting;
+    private bool _stopping;
+    private bool _refreshDialogOpen;
+    private bool _closed;
+    private bool CanToggle => !_closed && !_starting && !_stopping && _address.SelectedItem != null;
 
     public MobileSharePanel(IAppShell shell)
     {
@@ -110,13 +114,24 @@ internal sealed class MobileSharePanel : UserControl
         ToolTipService.SetToolTip(_refresh, "重新生成二维码，旧链接和共享内容将失效");
         _refresh.Click += async (_, _) =>
         {
-            if (_session == null || HasIncoming || _starting) return;
+            if (_session == null || HasIncoming || _starting || _refreshDialogOpen || XamlRoot is null) return;
             var session = _session;
-            var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "重新生成二维码？",
+            var dialog = new ContentDialog { XamlRoot = XamlRoot, RequestedTheme = ActualTheme, Title = "重新生成二维码？",
                 Content = "旧链接和本次分享会失效。", PrimaryButtonText = "重新生成", CloseButtonText = "取消" };
-            if (await dialog.ShowAsync() != ContentDialogResult.Primary || _session != session || HasIncoming) return;
-            Stop();
-            _toggle.IsOn = true;
+            _refreshDialogOpen = true;
+            try
+            {
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            }
+            catch (System.Runtime.InteropServices.COMException)
+            {
+                _shell.ShowToast("请先关闭其他对话框。");
+                return;
+            }
+            finally { _refreshDialogOpen = false; }
+            if (_session != session || HasIncoming || _address.SelectedItem is not string address) return;
+            if (await StopAsync() && CanToggle && (_address.SelectedItem as string) == address)
+                _toggle.IsOn = true;
         };
         controls.Children.Add(_refresh);
         info.Children.Add(controls);
@@ -147,10 +162,10 @@ internal sealed class MobileSharePanel : UserControl
         stack.Children.Add(_policy);
         _toggle.Toggled += async (_, _) =>
         {
-            if (!_toggle.IsOn) { if (_session != null) Stop(); }
+            if (!_toggle.IsOn) { if (_session != null) await StopAsync(); }
             else if (_session == null) await StartAsync();
         };
-        _expiry.Tick += (_, _) => Stop("扫码已过期，未保存的收件已清除。");
+        _expiry.Tick += async (_, _) => await StopAsync("扫码已过期，未保存的收件已清除。");
     }
 
     public void OnThemeChanged()
@@ -179,17 +194,17 @@ internal sealed class MobileSharePanel : UserControl
             .Where(a => IPAddress.TryParse(a, out var ip) && MobileShareSession.IsPrivate(ip))
             .Distinct().ToArray();
         var selected = _address.SelectedItem as string;
-        if (_session != null && (selected == null || !list.Contains(selected))) Stop("局域网地址已变更，请重新开启扫码。");
+        if (_session != null && (selected == null || !list.Contains(selected))) _ = StopAsync("局域网地址已变更，请重新开启扫码。");
         if (_address.ItemsSource is string[] previous && previous.SequenceEqual(list)) return;
         _address.ItemsSource = list;
         _address.SelectedItem = selected != null && list.Contains(selected) ? selected : list.FirstOrDefault();
         _instructions.Text = list.Length == 0 ? "请先连接可信局域网" : "选择地址，打开右上角开关即可扫码。";
-        _toggle.IsEnabled = list.Length > 0 && !_starting;
+        _toggle.IsEnabled = CanToggle;
     }
 
     private async Task StartAsync()
     {
-        if (_starting || _address.SelectedItem is not string address) return;
+        if (!CanToggle || _address.SelectedItem is not string address) return;
         _busy.IsActive = _starting = true;
         _toggle.IsEnabled = _address.IsEnabled = false;
         try
@@ -222,11 +237,11 @@ internal sealed class MobileSharePanel : UserControl
             Status("用手机相机扫码。离开此页后仍可传输，新分享会替换上一次的内容。");
             _expiry.Start();
         }
-        catch (Exception) { Stop("无法启动扫码，请确认所选地址仍然可用，并检查局域网访问权限。"); }
+        catch (Exception) { await StopAsync("无法启动扫码，请确认所选地址仍然可用，并检查局域网访问权限。"); }
         finally
         {
             _busy.IsActive = _starting = false;
-            _toggle.IsEnabled = _address.SelectedItem != null;
+            _toggle.IsEnabled = CanToggle;
         }
     }
 
@@ -300,8 +315,17 @@ internal sealed class MobileSharePanel : UserControl
         _shell.ShowToast("手机已发送内容，请在局域网传输页确认接收。");
     }
 
-    public async void Stop(string status = "")
+    public void Shutdown()
     {
+        _closed = true;
+        _ = StopAsync();
+    }
+
+    private async Task<bool> StopAsync(string status = "")
+    {
+        if (_stopping) return false;
+        _stopping = true;
+        _toggle.IsEnabled = false;
         var session = _session;
         _session = null;
         _expiry.Stop();
@@ -311,12 +335,24 @@ internal sealed class MobileSharePanel : UserControl
         _toggle.IsOn = false;
         _link = null;
         _idle.Visibility = Visibility.Visible;
-        _address.IsEnabled = true;
         _inbox.Children.Clear();
         UpdateInbox();
         Status(status);
-        if (session == null) return;
-        try { await session.DisposeAsync(); }
-        catch (Exception) { Status("扫码服务未正常退出，请重启 DeskFuse。"); }
+        try
+        {
+            if (session != null) await session.DisposeAsync();
+            return true;
+        }
+        catch (Exception)
+        {
+            Status("扫码服务未正常退出，请重启 DeskFuse。");
+            return false;
+        }
+        finally
+        {
+            _stopping = false;
+            _address.IsEnabled = true;
+            _toggle.IsEnabled = CanToggle;
+        }
     }
 }

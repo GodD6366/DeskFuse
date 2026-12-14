@@ -31,6 +31,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private string _hostDraft = "";
     private string _portDraft = "";
     private string _draftForPeerKey = "";
+    private bool _addressDialogOpen;
 
     // macOS DFType sizes (DFTokens.swift) so both platforms share one type scale.
     private const double FontTiny = 10;
@@ -1676,6 +1677,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     // The inspector updates on every RTT change. Keep the editor outside that visual tree.
     private async void EditAddress(PeerStateInfo peer)
     {
+        if (_addressDialogOpen || XamlRoot is null) return;
         var host = new TextBox { Header = "对端 IPv4 或主机名", PlaceholderText = "例如 192.168.1.42", Text = _hostDraft };
         var port = new TextBox { Header = "端口", PlaceholderText = "1–65535", Text = _portDraft };
         var fields = new StackPanel { Spacing = 12 };
@@ -1692,7 +1694,17 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         host.TextChanged += (_, _) => Validate();
         port.TextChanged += (_, _) => Validate();
         Validate();
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        _addressDialogOpen = true;
+        try
+        {
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            _shell.ShowToast("请先关闭其他对话框。");
+            return;
+        }
+        finally { _addressDialogOpen = false; }
         if (SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
         _hostDraft = host.Text.Trim();
         _portDraft = port.Text.Trim();
