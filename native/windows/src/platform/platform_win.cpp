@@ -1078,6 +1078,16 @@ class Win32Platform final : public Platform {
         return sha256(combined);
     }
 
+    void requestDisplayWake() override {
+        SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+    }
+
+    bool inputDesktopAvailable() override {
+        // GetCursorPos requires the calling thread to be on the input desktop.
+        POINT cursor{};
+        return GetCursorPos(&cursor) != FALSE;
+    }
+
     void applyInput(const InjectionBatch& batch) override {
         ensureFreshDisplayCache();
         RECT bounds{};

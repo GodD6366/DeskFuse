@@ -2522,6 +2522,10 @@ Bytes buildTestDib(std::uint32_t width, std::uint32_t height, std::uint32_t head
 class MockClipboardPlatform final : public Platform {
   public:
     explicit MockClipboardPlatform(std::string dir) : dir_(std::move(dir)) {}
+    int wakeRequests = 0;
+    bool desktopAvailable = true;
+    void requestDisplayWake() override { ++wakeRequests; }
+    bool inputDesktopAvailable() override { return desktopAvailable; }
 
     std::vector<DisplayDescriptor> displays() override { return {}; }
     bool clipboardMayHaveChanged() override {
@@ -3582,6 +3586,18 @@ static void testEngineHistoryCleanupPreviewAndResult() {
     CHECK(std::get<0>(request(1)) == -1);
 }
 
+static void testInputDesktopTransition() {
+    MockClipboardPlatform platform("");
+    platform.desktopAvailable = false;
+    CHECK(!platform.prepareIncomingInput());
+    CHECK(platform.wakeRequests == 1);
+    platform.desktopAvailable = true;
+    CHECK(platform.prepareIncomingInput());
+    platform.desktopAvailable = false;
+    CHECK(!platform.inputDesktopAvailable());
+    CHECK(platform.wakeRequests == 2);
+}
+
 static void testEngineFileShelfSetting() {
     const auto directory = std::filesystem::temp_directory_path() / ("dfw-shelf-setting-" + uuidString(randomUuid()));
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code error; std::filesystem::remove_all(path, error); } } cleanup{directory};
@@ -4042,6 +4058,7 @@ int main(int argc, char** argv) {
         testEngineReusesAutomaticClipboardFingerprint();
         return failures == 0 ? 0 : 1;
     }
+    testInputDesktopTransition();
     testRemoteDesktopFullScreen();
     testWindowsRemoteHostProtocolCodecAndInput();
     testClickMatchesMotionOnScaledSecondaryMonitor();

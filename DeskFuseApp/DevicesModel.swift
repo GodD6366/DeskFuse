@@ -5,6 +5,7 @@ import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
 import Network
+import IOKit.pwr_mgt
 
 struct PairingRequest: Identifiable {
     let contextID: Data
@@ -43,6 +44,7 @@ final class DevicesModel: ObservableObject {
     let interfaceInventory = NativeNetworkInterfaces()
     var connectionEnvironment: NativeConnectionEnvironmentObserver?
     var environmentCleanup: Task<Void, Never>?
+    private var displayActivityID: IOPMAssertionID = 0
     var connectionBlocks: Set<NativeConnectionEnvironmentObserver.Block> = []
     @Published var snapshot: PairingSnapshot?
     @Published var port: UInt16?
@@ -493,8 +495,15 @@ final class DevicesModel: ObservableObject {
         if !blocks.isEmpty {
             generation += 1
             stopPresenceAdvertising()
+            let receiver = sessions.first { session in
+                blocks == [.lockedScreen] && session.inputReceiving && session.mainActive &&
+                    shouldAllowIncomingInput(from: session)
+            }
             stopInput()
-            for session in sessions { session.suspend() }
+            for session in sessions {
+                if session === receiver { session.retainLockScreenInput() }
+                else { session.suspend() }
+            }
             let pairing = node
             pairing?.stop(reason: "environment:suspended")
             let previous = environmentCleanup
@@ -507,6 +516,10 @@ final class DevicesModel: ObservableObject {
                 self.decidedPairingContext = nil
             }
         } else if wasBlocked {
+            if sessions.contains(where: \.isLockScreenConnection) {
+                stopInput()
+                for session in sessions where session.isLockScreenConnection { session.suspend() }
+            }
             interfaceInventory.refresh()
             wifiEnvironmentObserver?.refreshNow()
             startPresenceAdvertising()
@@ -1579,6 +1592,8 @@ final class DevicesModel: ObservableObject {
         } catch { recordInput(error); return false }
         inputStackOwner = .receive(session.id)
         receiveOwner = session
+        IOPMAssertionDeclareUserActivity("DeskFuse keyboard and mouse" as CFString,
+                                         kIOPMUserActiveRemote, &displayActivityID)
         mouseHardware.refreshMXRemap()
         mouseHardware.requestLocalG502Stop()
         boundaryPoint = nil

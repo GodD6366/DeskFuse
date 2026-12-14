@@ -98,6 +98,14 @@ class Platform {
         (void)imageBytes;
         return {};
     }
+    // Call only after peer, role and display validation. Wake is a one-shot
+    // request, never a persistent power override or a desktop switch.
+    bool prepareIncomingInput() {
+        requestDisplayWake();
+        return inputDesktopAvailable();
+    }
+    virtual void requestDisplayWake() {}
+    virtual bool inputDesktopAvailable() { return true; }
     virtual void applyInput(const InjectionBatch& batch) = 0;
     virtual void releaseInput() = 0;
     virtual void setCursorPosition(double x, double y) {
