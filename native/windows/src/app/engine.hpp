@@ -498,6 +498,7 @@ class Engine {
     void broadcastNetworkMembership();
     void handleNetworkMembershipMessage(const DeviceId& sender, const std::string& senderName,
                                         const Bytes& payload);
+    std::optional<DeviceId> directPairingPeer() const;
     void ensureMeshSession(const DeviceId& peerId, const std::vector<std::string>& hintAddresses = {});
     void ensureAllMeshSessions();
     void beginMeshDial(MeshPeerSession& session, const std::string& host, std::uint16_t port);

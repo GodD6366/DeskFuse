@@ -97,7 +97,8 @@ std::vector<TrustedPeerRecord> planMeshTrustRecords(
     const NetworkMembershipMessage& message,
     const DeviceId& local,
     const DeviceId& sender,
-    std::int64_t nowEpochSeconds);
+    std::int64_t nowEpochSeconds,
+    std::optional<DeviceId> pairingPeer = std::nullopt);
 
 // Multi-peer trust store with introducedBy provenance and excludedPeers
 // tombstones (prevents single-peer unpair resurrection; clears tombstones on

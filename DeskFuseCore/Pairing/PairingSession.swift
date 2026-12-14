@@ -86,7 +86,9 @@ public actor PairingSession {
     /// or overwrite newly admitted peers with a stale trust-store snapshot.
     public func admitNetworkMembers(_ records: [TrustedPeer]) throws -> (all: [TrustedPeer], added: [TrustedPeer]) {
         guard !ended else { throw PairingError.windowClosed }
-        let added = try store.trustNetworkMembers(records)
+        // Authentication identifies the direct peer before Hello/approval. A
+        // concurrent introduction must not claim its trust slot in that gap.
+        let added = try store.trustNetworkMembers(records.filter { $0.deviceID != initialPeer })
         let all = store.peers.values
             .filter { $0.status == .trusted }
             .sorted { $0.deviceID.fingerprint < $1.deviceID.fingerprint }

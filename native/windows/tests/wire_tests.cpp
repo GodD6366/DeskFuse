@@ -1596,6 +1596,8 @@ static void testPeerTrustStoreMeshAndTombstones() {
         NetworkMemberDescriptor{devB, "SelfLocal", 1760000000, {}},
         NetworkMemberDescriptor{devC, "MacBook Pro", 1760000100, {"10.0.0.55"}},
     };
+    CHECK(planMeshTrustRecords(roster, devB, devA, 1760000200, devC).empty());
+    CHECK(planMeshTrustRecords(roster, devB, devA, 1760000200, devA).size() == 1);
     auto candidates = planMeshTrustRecords(roster, devB, devA, 1760000200);
     CHECK(candidates.size() == 1);
     CHECK(candidates[0].deviceId == devC);

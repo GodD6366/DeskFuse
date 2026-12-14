@@ -36,6 +36,18 @@ final class DevicesModel: ObservableObject {
     private var rejectedPairWakeCooldown: [DeviceID: UInt64] = [:]
     var meshAutoConnectEnabled = true
     private var pendingMeshDeliveries: [(sender: DeviceID, senderName: String, message: NetworkMembershipMessage)] = []
+    private enum TrustRemoval {
+        case peer(DeviceID)
+        case all
+
+        func includes(_ id: DeviceID) -> Bool {
+            switch self {
+            case .peer(let peer): peer == id
+            case .all: true
+            }
+        }
+    }
+    private var trustRemoval: TrustRemoval?
     private var meshSyncTask: Task<Void, Never>?
     private var meshHintAddressesByPeer: [DeviceID: [String]] = [:]
     @Published var networkInterfaces: [NativeNetworkInterface] = []
@@ -931,8 +943,10 @@ final class DevicesModel: ObservableObject {
                     self.port = nil
                 }
             }
+            var committedPeer: TrustedPeer?
             opened.onLocalTrustCommitted = { [weak self, weak opened] record in
                 guard let self, self.node === opened else { return }
+                committedPeer = record
                 if let index = self.peers.firstIndex(where: { $0.deviceID == record.deviceID }) {
                     self.peers[index] = record
                 } else {
@@ -953,21 +967,26 @@ final class DevicesModel: ObservableObject {
                     guard let self, self.node === opened, let opened, !opened.isStopped else { return }
                     guard let session = await self.openSession(
                         record, accepting: true, bindHost: bindHost, endpoint: nil,
-                        keepPairing: true, mode: .automatic
+                        origin: .pairing(opened), mode: .automatic
                     ) else { return }
-                    guard self.node === opened, let value = session.mainSnapshot?.listeningPort ?? session.port else { return }
+                    guard self.node === opened, !opened.isStopped, !session.mainActive else { return }
+                    guard session.hasMainAttempt, let value = session.mainSnapshot?.listeningPort else {
+                        DFLog.warning("devices", "配对后未能开启主监听：phase=\(session.mainSnapshot?.phase.rawValue ?? "-")")
+                        if session.mainError == nil { session.reportMainError("配对已保存，但未能开启主连接端口。请重新连接。") }
+                        return
+                    }
                     opened.announceMainListener(port: value)
                 }
             }
             opened.onMainEndpoint = { [weak self, weak opened] host, port in
-                guard let self, self.node === opened,
-                      let peer = self.peers.first(where: { $0.deviceID == opened?.snapshot.peer }) else { return }
+                guard let self, let opened, self.node === opened, let peer = committedPeer,
+                      peer.deviceID == opened.snapshot.peer else { return }
                 Task { [weak self, weak opened] in
-                    guard let self, self.node === opened else { return }
+                    guard let self, let opened, self.node === opened else { return }
                     await self.openSession(
                         peer, accepting: false, bindHost: nil,
                         endpoint: .hostPort(host: host, port: NWEndpoint.Port(rawValue: port)!),
-                        keepPairing: true, mode: self.mainTransport, automaticAddress: true
+                        origin: .pairing(opened), mode: self.mainTransport, automaticAddress: true
                     )
                 }
             }
@@ -1090,9 +1109,15 @@ final class DevicesModel: ObservableObject {
         return session
     }
 
+    enum SessionOrigin {
+        case manual
+        case mesh
+        case pairing(NativePairingNode)
+    }
+
     @discardableResult
     func openSession(_ peer: TrustedPeer, accepting: Bool, bindHost: NWEndpoint.Host?,
-                     endpoint: NWEndpoint?, keepPairing: Bool = false,
+                     endpoint: NWEndpoint?, origin: SessionOrigin = .manual,
                      mode: MainTransportMode? = nil, listenPort: UInt16? = nil,
                      automaticAddress: Bool = false) async -> DevicesPeerSession? {
         await environmentCleanup?.value
@@ -1100,8 +1125,24 @@ final class DevicesModel: ObservableObject {
             connectionError = "请解锁并恢复当前用户会话后再连接。"; return nil
         }
         guard !stopping, identity != nil else { return nil }
-        if !keepPairing, node != nil, snapshot?.peer == peer.deviceID {
-            await stopPairing()
+        switch origin {
+        case .manual:
+            if node != nil, snapshot?.peer == peer.deviceID { await stopPairing() }
+        case .mesh:
+            // Recheck after environment cleanup, which can outlive a leave/rejoin.
+            guard canStartMeshSession(for: peer) else { return nil }
+        case .pairing(let owner):
+            guard node === owner, !owner.isStopped, trustRemoval?.includes(peer.deviceID) != true,
+                  owner.snapshot.contextID == peer.pairingContextID, owner.snapshot.localTrustCommitted else { return nil }
+            // Direct pairing fixes the roles and endpoint. An earlier discovery or
+            // listener cannot service this handoff, even if it has the same ID.
+            if let stale = pool.session(for: peer.deviceID), !stale.mainActive {
+                await stale.retire(reason: "re-paired-direct")
+                guard node === owner, !owner.isStopped, !stopping, trustRemoval?.includes(peer.deviceID) != true,
+                      connectionBlocks.isEmpty, pool.session(for: peer.deviceID) === stale else { return nil }
+                _ = pool.remove(peer.deviceID)
+                refreshSessions()
+            }
         }
         let binding: NativeInterfaceBinding?
         do { binding = try interfaceInventory.binding(named: selectedNetworkInterface) }
@@ -1236,11 +1277,15 @@ final class DevicesModel: ObservableObject {
         guard !stopping, session.mainActive,
               peers.contains(where: { $0.deviceID == session.peer.deviceID }) else { return }
         pendingMeshDeliveries.append((sender: session.peer.deviceID, senderName: session.peer.name, message: message))
-        guard meshSyncTask == nil else { return }
+        processPendingMeshDeliveries()
+    }
+
+    private func processPendingMeshDeliveries() {
+        guard trustRemoval == nil, !pendingMeshDeliveries.isEmpty, meshSyncTask == nil else { return }
         meshSyncTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.meshSyncTask = nil }
-            while !self.stopping, !Task.isCancelled, !self.pendingMeshDeliveries.isEmpty {
+            while !self.stopping, self.trustRemoval == nil, !Task.isCancelled, !self.pendingMeshDeliveries.isEmpty {
                 let delivery = self.pendingMeshDeliveries.removeFirst()
                 await self.processNetworkMembership(
                     delivery.message,
@@ -1268,8 +1313,11 @@ final class DevicesModel: ObservableObject {
             do {
                 let result = try await admitNetworkMembersToStore(candidates)
                 guard !stopping else { return }
-                if peers != result.all { peers = result.all }
-                addedPeers = result.added
+                // A direct commit can reach the main actor while this admission
+                // is suspended. Never overwrite it with an older store snapshot.
+                let known = Set(peers.map(\.deviceID))
+                addedPeers = result.added.filter { !known.contains($0.deviceID) }
+                if !addedPeers.isEmpty { peers.append(contentsOf: addedPeers) }
             } catch {
                 recordDiagnostic(error)
                 DFLog.warning("devices", "同步网络成员写入失败：from=\(senderName) error=\(error)")
@@ -1300,6 +1348,7 @@ final class DevicesModel: ObservableObject {
                   let existingPeer = peers.first(where: { $0.deviceID == member.deviceID }) else { continue }
             let hints = meshHintAddressesByPeer[existingPeer.deviceID] ?? []
             if let existingSession = pool.session(for: existingPeer.deviceID) {
+                guard node == nil || snapshot?.peer != existingPeer.deviceID else { continue }
                 existingSession.wakeDialerIfIdle(hintAddresses: hints)
             } else if !hasRememberedConnection(existingPeer) {
                 Task { @MainActor [weak self] in
@@ -1327,13 +1376,13 @@ final class DevicesModel: ObservableObject {
         return try await PeerTrustAdministration.admitNetworkMembers(candidates, directory: directory)
     }
 
+    private func canStartMeshSession(for peer: TrustedPeer) -> Bool {
+        meshAutoConnectEnabled && !stopping && trustRemoval?.includes(peer.deviceID) != true && connectionBlocks.isEmpty &&
+            peers.contains(peer) && (node == nil || snapshot?.peer != peer.deviceID)
+    }
+
     func ensureMeshSession(for peer: TrustedPeer, hintAddresses: [String] = []) async {
-        guard meshAutoConnectEnabled, !stopping, connectionBlocks.isEmpty, let identity,
-              peers.contains(where: { $0.deviceID == peer.deviceID }) else { return }
-        // The pairing in progress opens this link itself: its initiator dials the acceptor. A mesh
-        // session opened first would listen (shouldDial follows device IDs), the pairing dial then
-        // finds a session already attempting, and both ends wait for each other.
-        guard node == nil || snapshot?.peer != peer.deviceID else { return }
+        guard canStartMeshSession(for: peer), let identity else { return }
         if let existing = pool.session(for: peer.deviceID) {
             existing.update(peer: peer)
             existing.wakeDialerIfIdle(hintAddresses: hintAddresses)
@@ -1359,7 +1408,7 @@ final class DevicesModel: ObservableObject {
                 accepting: true,
                 bindHost: nil,
                 endpoint: nil,
-                keepPairing: true,
+                origin: .mesh,
                 mode: mainTransport
             )
             return
@@ -1402,7 +1451,7 @@ final class DevicesModel: ObservableObject {
         if !updated.isEmpty {
             meshHintAddressesByPeer[sender] = updated
         }
-        if let session = pool.session(for: sender) {
+        if let session = pool.session(for: sender), node == nil || snapshot?.peer != sender {
             session.wakeDialerIfIdle(hintAddresses: updated)
         }
     }
@@ -1410,7 +1459,9 @@ final class DevicesModel: ObservableObject {
     func forget(_ peer: TrustedPeer) async {
         guard !busy else { return }
         busy = true
-        defer { busy = false }
+        trustRemoval = .peer(peer.deviceID)
+        defer { busy = false; trustRemoval = nil; processPendingMeshDeliveries() }
+        await meshSyncTask?.value
         meshHintAddressesByPeer.removeValue(forKey: peer.deviceID)
         if let session = pool.session(for: peer.deviceID) {
             await session.retire(reason: "local-unpaired")
@@ -1440,10 +1491,11 @@ final class DevicesModel: ObservableObject {
     func forgetAll() async {
         guard !busy else { return }
         busy = true
-        defer { busy = false }
+        trustRemoval = .all
+        defer { busy = false; trustRemoval = nil; pendingMeshDeliveries.removeAll() }
+        await meshSyncTask?.value
         let currentPeers = peers
         meshHintAddressesByPeer.removeAll()
-        pendingMeshDeliveries.removeAll()
         for peer in currentPeers {
             if let session = pool.session(for: peer.deviceID) {
                 await session.retire(reason: "local-unpaired")
@@ -1515,8 +1567,11 @@ final class DevicesModel: ObservableObject {
 
     func sessionDidActivate(_ session: DevicesPeerSession) {
         focus(session)
-        if node != nil, snapshot?.peer == session.peer.deviceID {
-            Task { await stopPairing() }
+        if let owner = node, snapshot?.peer == session.peer.deviceID, localTrustCommitted {
+            Task {
+                guard node === owner else { return }
+                await stopPairing()
+            }
         }
         broadcastNetworkMembership()
         tickInputEnvironment(broadcastNow: true)
