@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -99,6 +100,9 @@ struct EngineSnapshot {
     std::vector<LocalIPv4Interface> localAddresses;
     bool clipboardEnabled = true;
     bool fileShelfEnabled = true;
+    bool clipboardFilesEnabled = false;
+    std::uint64_t clipboardNoticeRevision = 0;
+    std::string clipboardNotice;
     bool inputAllowed = false;
     bool canControl = false;
     bool controlling = false;
@@ -153,7 +157,7 @@ struct EngineCommand {
         sendRemote,
         sendRemoteHost,
         closeRemote,
-        setFileShelf, shelfReveal, shelfHide, shelfAdd, shelfRemove, shelfSend,
+        setClipboardFiles, setFileShelf, shelfReveal, shelfHide, shelfAdd, shelfRemove, shelfSend,
         sendFile,
         acceptFile,
         acceptToDownloads,
@@ -224,6 +228,7 @@ struct StoredConfig {
     std::uint16_t mainPort = 0;
     bool clipboardEnabled = true;
     bool fileShelfEnabled = true;
+    bool clipboardFilesEnabled = false;
     bool inputAllowed = false;
     bool localControllerEnabled = false;
     std::uint64_t localClaimedAtMs = 0;
@@ -276,6 +281,10 @@ class Engine {
         std::uint64_t baseLocalSerial = 0;
         std::string sourceName;
         bool applied = false;
+        bool bulk = false;
+        bool persisted = false;
+        std::size_t requested = 0;
+        std::vector<Uuid> bulkReceipts;
     };
     struct CollectionSyncOutboundRound {
         std::string round;
@@ -324,6 +333,7 @@ class Engine {
     };
     struct MeshPeerSession {
         bool peerShelfParticipant = false;
+        bool peerClipboardFiles = false;
         DeviceId peerId{};
         std::unique_ptr<Link> link;
         TlsListener listener;
@@ -464,6 +474,8 @@ class Engine {
     void sendLocalClipboard(const std::map<std::string, Bytes>& formats,
                             const ClipboardFingerprint& fingerprint, bool force);
     void receiveClipboard(const ClipboardMessage& message);
+    void pumpClipboardBulk();
+    void receiveClipboardBulk(std::span<const std::uint8_t> payload);
     void startClipboardDownload(IncomingClip& job);
     void applyIncomingClipboard(IncomingClip& job);
     void sendControlOnLink(Link& link, const Bytes& body);
@@ -562,6 +574,16 @@ class Engine {
     void tickShelfDirect();
     FileTransferCallbacks transferCallbacks_;
     FileTransfer transfer_;
+    FileTransfer clipboardFiles_;
+    bool peerClipboardFiles_ = false;
+    std::uint64_t clipboardFilesSerial_ = 0;
+    std::filesystem::path clipboardFilesPending_;
+    void clipboardNotice(std::string message);
+    bool clipboardFilesAllowed() const;
+    void cancelClipboardFiles();
+    void announceClipboardFiles();
+    bool handleClipboardFiles(const Bytes& payload);
+    void tickClipboardFiles(std::uint64_t now);
     FileShelf shelf_;
     std::deque<std::string> shelfDirectIds_;
     std::optional<Uuid> shelfDirectOffer_;

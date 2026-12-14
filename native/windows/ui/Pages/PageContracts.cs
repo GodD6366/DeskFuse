@@ -51,6 +51,8 @@ public interface IAppShell
     string? ResetHistoryHotkey();
     void SetHistoryHotkeyRecording(bool recording);
     Task<string?> PickOpenFileAsync();
+    Task<string[]> PickOpenFilesAsync();
+    Task<string?> PickFolderAsync();
     Task<string?> PickSaveFileAsync(string suggestedFileName);
     void OpenFolderInExplorer(string path);
     void RefreshNow();

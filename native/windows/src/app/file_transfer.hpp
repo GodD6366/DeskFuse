@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include "protocol/wire.hpp"
 
@@ -49,6 +50,8 @@ class FileTransfer {
     void connect(Binding binding);
     void disconnect();
     bool send(std::filesystem::path source, std::optional<Uuid> shelfItem = {});
+    bool sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard = false,
+                  std::optional<Uuid> shelfItem = {});
     bool ownsBulk(const Bytes& payload) const;
     bool ownsStream(std::uint32_t stream) const;
     void cancel();

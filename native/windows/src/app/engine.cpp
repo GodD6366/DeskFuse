@@ -37,7 +37,7 @@ constexpr std::size_t bulkQueueLimit = 4 * 1024 * 1024;
 constexpr std::uint32_t transferCapabilities = capTransfer | capBulk | capDataStreams;
 constexpr std::uint32_t transferLinkCapabilities = capLargeTransferChunks | capTransferLink;
 constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInput |
-                                            transferCapabilities | capRemoteView |
+                                            transferCapabilities | capRemoteView | capClipboardFiles |
                                             capScreenLayoutSync | capWallpaperPull |
                                             capInputEnvironment | capNetworkMembership |
                                             capClipboardCollections | capInputTrackpad |
@@ -320,7 +320,22 @@ struct Engine::Link {
     explicit Link(bool initiator = true) : mux(initiator) {}
 };
 
+// ClipboardBulkMessage (DF2BLOB1): little-endian offsets and 16 KiB chunks.
+static Bytes blobMessage(std::uint8_t tag, const Uuid& id) {
+    Bytes message;
+    append(message, std::string_view("DF2BLOB1"));
+    message.push_back(tag);
+    append(message, id);
+    return message;
+}
+
 struct Engine::BulkLink {
+    struct BlobRead {
+        Uuid offer, blob;
+        std::size_t next = 0;
+    };
+    std::map<Uuid, BlobRead> reads;
+    std::deque<Bytes> blobQueue;
     Uuid ticket{};
     std::uint64_t lastActivity = 0;
     bool confirmed = false;
@@ -373,7 +388,7 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .ensureBulk = [this] { ensureBulk(); },
           .sendBulk = [this](const Bytes& payload) { return sendBulkBody(payload); },
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
-      }), transfer_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
+      }), transfer_(transferCallbacks_), clipboardFiles_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
     loadConfig();
 #ifdef _WIN32
     remoteHost_ = std::make_unique<RemoteHost>(
@@ -391,6 +406,7 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
         });
 #endif
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
+    snapshot_.clipboardFilesEnabled = config_.clipboardFilesEnabled;
     snapshot_.shelf = shelf_.snapshot();
     snapshot_.status = "未连接";
     snapshot_.phase = EnginePhase::idle;
@@ -838,8 +854,24 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::forgetPairing:
             if (config_.trusted) forgetSinglePeer(config_.peer);
             break;
+        case EngineCommand::Kind::setClipboardFiles:
+            if (!config_.trusted || command.itemId != deviceIdFingerprint(config_.peer)) break;
+            config_.clipboardFilesEnabled = command.enabled;
+            announceClipboardFiles();
+            saveConfig();
+            break;
         case EngineCommand::Kind::setClipboard:
             config_.clipboardEnabled = command.enabled;
+            announceClipboardFiles();
+            if (!command.enabled) {
+                incomingClip_.reset();
+                outgoingClip_.reset();
+                lastOfferedHash_.clear();
+                if (bulk_) {
+                    bulk_->blobQueue.clear();
+                    bulk_->reads.clear();
+                }
+            }
             saveConfig();
             appendLog(command.enabled ? "剪贴板同步已开启" : "剪贴板同步已关闭");
             if (command.enabled) {
@@ -1062,7 +1094,13 @@ void Engine::handleCommand(const EngineCommand& command) {
         }
         case EngineCommand::Kind::sendFile:
             if (supportsTransfer()) {
-                transfer_.send(command.path);
+                if (command.itemIds.empty()) {
+                    if (!command.path.empty()) transfer_.send(command.path);
+                } else {
+                    std::vector<std::filesystem::path> paths;
+                    for (const auto& item : command.itemIds) paths.push_back(toPath(item));
+                    transfer_.sendMany(paths);
+                }
                 if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
             }
             break;
@@ -1883,6 +1921,8 @@ void Engine::loadConfig() {
                 rec.mainPort = static_cast<std::uint16_t>(p->asInt());
             if (auto cb = item.find("clipboardEnabled"); cb && cb->isBool())
                 rec.clipboardEnabled = cb->asBool();
+            if (auto files = item.find("clipboardFilesEnabled"); files && files->isBool())
+                rec.clipboardFilesEnabled = files->asBool();
             if (auto in = item.find("inputAllowed"); in && in->isBool())
                 rec.inputAllowed = in->asBool();
             if (auto pi = item.find("peerIncludedInLayout"); pi && pi->isBool())
@@ -2021,6 +2061,7 @@ void Engine::saveConfig() {
             obj["host"] = Json(rec.host);
             obj["mainPort"] = Json(static_cast<std::int64_t>(rec.mainPort));
             obj["clipboardEnabled"] = Json(rec.clipboardEnabled);
+            obj["clipboardFilesEnabled"] = Json(rec.clipboardFilesEnabled);
             obj["inputAllowed"] = Json(rec.inputAllowed);
             obj["peerIncludedInLayout"] = Json(rec.peerIncludedInLayout);
             obj["hasPeerLayoutOffset"] = Json(rec.hasPeerLayoutOffset);
@@ -2701,6 +2742,12 @@ void Engine::closeMainFeatures() {
     if (!shelfDirectIds_.empty()) shelf_.error("连接已断开，未发送的文件仍在暂存区");
     shelfDirectIds_.clear(); shelfDirectOffer_.reset();
     transfer_.disconnect();
+    clipboardFiles_.disconnect();
+    cancelClipboardFiles();
+    peerClipboardFiles_ = false;
+    incomingClip_.reset();
+    outgoingClip_.reset();
+    lastOfferedHash_.clear();
     primaryCollectionSync_.reset();
     stopControlMac(false);
     roleMachine_.setPeerDisconnected();
@@ -2724,7 +2771,17 @@ void Engine::resetBulk(bool notifyTransfer) {
     const bool had = bulk_ != nullptr;
     bulk_.reset();
     bulkListener_.close();
-    if (had && notifyTransfer) { shelf_.onBulkClosed(); transfer_.onBulkClosed(); }
+    if (had && notifyTransfer) {
+        shelf_.onBulkClosed();
+        transfer_.onBulkClosed();
+        clipboardFiles_.onBulkClosed();
+        if (incomingClip_ && incomingClip_->bulk) {
+            incomingClip_->requested = 0;
+            incomingClip_->currentBytes.clear();
+            incomingClip_->requestId = randomUuid();
+            incomingClip_->bulkReceipts.clear();
+        }
+    }
 }
 
 // 本机监听并向对端发出 offer，对端拨入后完成 hello/confirmed/ready 握手（与 macOS ClipboardBulkTransport.ensureActive 对称）。
@@ -2929,9 +2986,12 @@ bool Engine::pollBulk(std::uint64_t now) {
                     bulk.active = true;
                     becameActive = true;
                 } else if (bulk.active && *start == 3 && length >= 2 && length <= payloadLimit) {
-                    if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0) {
+                    if (length >= 9 && std::memcmp(&*(start + 1), "DF2BLOB1", 8) == 0) {
+                        receiveClipboardBulk(std::span<const std::uint8_t>(&*(start + 1), length - 1));
+                    } else if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0) {
                         Bytes payload(start + 1, start + length);
-                        if (!shelf_.onBulk(payload)) transfer_.onBulk(payload);
+                        if (clipboardFiles_.ownsBulk(payload)) clipboardFiles_.onBulk(payload);
+                        else if (!shelf_.onBulk(payload)) transfer_.onBulk(payload);
                     }
                 } else {
                     throw WireError("unexpected bulk message");
@@ -2942,8 +3002,10 @@ bool Engine::pollBulk(std::uint64_t now) {
             bulk.incoming.erase(bulk.incoming.begin(), bulk.incoming.begin() + static_cast<std::ptrdiff_t>(offset));
         }
         if (becameActive) appendLog(std::string("传输连接已建立（") + (bulk.accepting ? "本机监听" : "本机拨出") + "，TLS over TCP）");
+        if (bulk.active) pumpClipboardBulk();
         if (becameActive || wrote) {
             // 握手完成立即拉取，发送队列腾出空间继续泵出分块，不必等 20 ms 的 tick。
+            clipboardFiles_.onBulkWritable();
             transfer_.onBulkWritable(); shelf_.onBulkWritable();
         }
     } catch (const std::exception& error) {
@@ -3364,7 +3426,8 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         case 9:
             if (supportsTransfer()) {
                 syncShelfParticipation();
-                if (!shelf_.onControl(envelope.payload)) transfer_.onControl(std::move(envelope.payload));
+                if (!handleClipboardFiles(envelope.payload) && !shelf_.onControl(envelope.payload))
+                    transfer_.onControl(std::move(envelope.payload));
             }
             break;
         case 16: {
@@ -3409,7 +3472,11 @@ void Engine::activateMain() {
         primaryHintAddresses_ = sanitizeHintAddresses(hints);
         saveConfig();
     }
-    if (supportsTransfer()) transfer_.connect(mainBinding_);
+    if (supportsTransfer()) {
+        transfer_.connect(mainBinding_);
+        clipboardFiles_.connect(mainBinding_);
+        announceClipboardFiles();
+    }
     setPhase(EnginePhase::active,
              "已连接 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
     appendLog("主会话激活");
@@ -3978,6 +4045,126 @@ bool Engine::anyClipboardPeerReady() const {
     return false;
 }
 
+void Engine::clipboardNotice(std::string message) {
+    appendLog(message, "INFO", "clipboard");
+    std::lock_guard lock(snapshotMutex_);
+    snapshot_.clipboardNotice = std::move(message);
+    ++snapshot_.clipboardNoticeRevision;
+}
+
+bool Engine::clipboardFilesAllowed() const {
+    return config_.clipboardEnabled && config_.clipboardFilesEnabled && peerClipboardFiles_ &&
+           transferLinkNegotiated() && (mainCapabilities_ & capClipboardFiles) && (mainCapabilities_ & capClipboard);
+}
+
+void Engine::cancelClipboardFiles() {
+    clipboardFiles_.cancel();
+    if (!clipboardFilesPending_.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove_all(clipboardFilesPending_, ignored);
+        clipboardFilesPending_.clear();
+    }
+}
+
+void Engine::announceClipboardFiles() {
+    const bool enabled = config_.clipboardEnabled && config_.clipboardFilesEnabled;
+    if (!enabled) cancelClipboardFiles();
+    if (!transferLinkNegotiated() || !(mainCapabilities_ & capClipboardFiles) || !(mainCapabilities_ & capClipboard)) return;
+    Bytes announcement;
+    append(announcement, std::string_view("DF2XFER1"));
+    announcement.push_back(5);
+    announcement.push_back(enabled ? 1 : 0);
+    try { transferCallbacks_.sendControl(announcement); }
+    catch (const std::exception&) { appendLog("无法发送文件剪贴板状态", "WARN", "clipboard"); }
+}
+
+bool Engine::handleClipboardFiles(const Bytes& payload) {
+    if (payload.size() < 9 || std::memcmp(payload.data(), "DF2XFER1", 8) != 0) return false;
+    const auto tag = payload[8];
+    if (tag == 5) {
+        if (payload.size() != 10 || payload[9] > 1 || !(mainCapabilities_ & capClipboardFiles)) return true;
+        peerClipboardFiles_ = payload[9] != 0;
+        if (!peerClipboardFiles_) cancelClipboardFiles();
+        return true;
+    }
+    if (tag == 2 || tag == 3) {
+        const auto id = clipboardFiles_.snapshot().offerId;
+        if (payload.size() < 25 || id == Uuid{} || !std::equal(id.begin(), id.end(), payload.begin() + 9)) return false;
+        clipboardFiles_.onControl(payload);
+        return true;
+    }
+    if (tag != 4) return false;
+    if (!clipboardFilesAllowed()) return true;
+    // Do not let a previous, unrequested copy block the other direction for five minutes.
+    if (clipboardFiles_.snapshot().phase == FileTransferPhase::waitingForPeer) cancelClipboardFiles();
+    // Reuse the transfer manifest validator, never publish remote paths directly.
+    auto offer = payload;
+    offer[8] = 1;
+    clipboardFiles_.onControl(std::move(offer));
+    const auto state = clipboardFiles_.snapshot();
+    if (state.phase != FileTransferPhase::offered) return true;
+    try {
+        clipboardFilesSerial_ = platform_.clipboardSerial();
+        const auto cache = toPath(directory_) / "ClipboardFiles";
+        std::filesystem::create_directories(cache);
+        constexpr std::uintmax_t limit = 1024ULL * 1024 * 1024;
+        auto bytes = state.totalBytes;
+        std::size_t count = 0;
+        const auto expired = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+        const bool canPrune = !platform_.clipboardContainsFiles();
+        for (const auto& entry : std::filesystem::directory_iterator(cache)) {
+            if (!entry.is_directory() || entry.is_symlink() || !parseUuid(pathUtf8(entry.path().filename()))) continue;
+            if (canPrune && entry.last_write_time() < expired && platform_.clipboardSerial() == clipboardFilesSerial_) {
+                std::error_code error;
+                std::filesystem::remove_all(entry.path(), error);
+                if (!error) continue;
+            }
+            if (++count >= 128) throw WireError("文件剪贴板缓存项目过多");
+            for (const auto& item : std::filesystem::recursive_directory_iterator(entry.path())) {
+                if (!item.is_symlink() && item.is_regular_file()) {
+                    const auto size = item.file_size();
+                    if (size > limit || bytes > limit - size) throw WireError("文件剪贴板缓存已满");
+                    bytes += size;
+                }
+            }
+        }
+        if (bytes > limit) throw WireError("文件剪贴板缓存已满");
+        const auto directory = cache / uuidString(randomUuid());
+        if (!std::filesystem::create_directory(directory)) throw WireError("无法建立文件剪贴板缓存");
+        clipboardFilesPending_ = directory;
+        if (!clipboardFiles_.acceptToDownloads(directory)) throw WireError("无法接收剪贴板文件");
+    } catch (const std::exception&) {
+        clipboardFiles_.decline();
+        clipboardNotice("未能接收复制的文件，请检查文件大小及缓存空间，或改用文件传输。");
+    }
+    return true;
+}
+
+void Engine::tickClipboardFiles(std::uint64_t now) {
+    clipboardFiles_.tick(now);
+    if (clipboardFilesPending_.empty()) return;
+    const auto state = clipboardFiles_.snapshot();
+    if (state.phase == FileTransferPhase::receiving) return;
+    auto directory = std::move(clipboardFilesPending_);
+    clipboardFilesPending_.clear();
+    if (clipboardFilesAllowed() && state.phase == FileTransferPhase::completed) {
+        std::vector<std::filesystem::path> roots;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error))
+            roots.push_back(it->path());
+        if (!error && platform_.writeClipboardFiles(roots, clipboardFilesSerial_)) {
+            clipboardSerialSeen_ = clipboardAppliedSerial_ = platform_.clipboardSerial();
+            clipboardNotice("文件已下载，可以粘贴到本机");
+            return;
+        }
+        clipboardNotice("剪贴板已变化或被占用，未覆盖本机内容");
+    } else if (state.phase == FileTransferPhase::failed) {
+        clipboardNotice("剪贴板文件接收失败，请重新复制。");
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+}
+
 void Engine::clipboardTick(std::uint64_t now) {
     if (clipboardPollAt_ != 0 && now >= clipboardPollAt_ && now - clipboardPollAt_ < 200) return;
     clipboardPollAt_ = now;
@@ -4000,7 +4187,7 @@ void Engine::clipboardTick(std::uint64_t now) {
             clipboardSerialSeen_ = serial;
             resetClipboardRetry();
         } else {
-            auto readResult = platform_.readClipboard();
+            auto readResult = clipboardFilesAllowed() ? platform_.readClipboardWithFiles() : platform_.readClipboard();
             if (readResult.status == ClipboardReadStatus::openFailed) {
                 clipboardRetrySerial_ = serial;
                 ++clipboardRetryAttempts_;
@@ -4027,7 +4214,13 @@ void Engine::clipboardTick(std::uint64_t now) {
                         : serial;
                 clipboardSerialSeen_ = effectiveSerial;
                 resetClipboardRetry();
-                if (readResult.hasSnapshot()) {
+                if (!readResult.snapshot.files.empty()) {
+                    if (!readResult.snapshot.isOwnPublication && clipboardFilesAllowed()) {
+                        cancelClipboardFiles();
+                        if (!clipboardFiles_.sendMany(readResult.snapshot.files, true))
+                            clipboardNotice("无法共享复制的文件，请检查文件位置和大小");
+                    }
+                } else if (readResult.hasSnapshot()) {
                     if (previousAttempts > 0) {
                         appendLog("剪贴板占用已解除，第 " + std::to_string(previousAttempts) +
                                   " 次补读成功（serial=" + std::to_string(effectiveSerial) + "）");
@@ -4081,6 +4274,7 @@ void Engine::clipboardTick(std::uint64_t now) {
     }
     if (mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0) {
         if (outgoingClip_ && now >= outgoingClip_->deadline) {
+            if (bulk_) bulk_->reads.clear();
             ClipboardMessage withdraw;
             withdraw.kind = ClipboardKind::withdraw;
             withdraw.offerId = outgoingClip_->offer.entryId;
@@ -4089,6 +4283,7 @@ void Engine::clipboardTick(std::uint64_t now) {
             lastOfferedHash_.clear();
         }
         if (incomingClip_ && now >= incomingClip_->deadline) incomingClip_.reset();
+        if (incomingClip_ && incomingClip_->bulk && !bulkReady()) ensureBulk();
     }
     for (auto& [_, s] : meshSessions_) {
         if (!s.active || !s.link || (s.capabilities & capClipboard) == 0) continue;
@@ -4146,9 +4341,9 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         total += usable[type].size();
     }
     if (usable.empty()) return;
-    if (total > clipboardMainBlobMaximum) {
-        appendLog("剪贴板内容超过 1 MiB 主通道同步上限（" + std::to_string(total) + " bytes / " +
-                  formatByteSizeMiB(total) + "），已保留在本地历史，本版本未通过主通道发送");
+    const bool large = total > clipboardMainBlobMaximum;
+    if (total > kClipboardHistoryMaxBlobBytes || (large && (!primaryReady || !transferLinkNegotiated()))) {
+        clipboardNotice("剪贴板超过同步上限或当前连接不支持大内容（" + formatByteSizeMiB(total) + "）");
         return;
     }
     try {
@@ -4157,7 +4352,7 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         offer.source = identity_->deviceId;
         offer.retentionMilliseconds = 600000;
         std::map<Uuid, Bytes> blobs;
-        for (const auto& [type, bytes] : usable) {
+        for (auto& [type, bytes] : usable) {
             ClipboardRepresentation representation;
             representation.type = type;
             representation.blobId = randomUuid();
@@ -4167,13 +4362,15 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
                 representation.inlineBytes = bytes;
                 representation.hasInline = true;
             }
-            blobs[representation.blobId] = bytes;
+            if (large) blobs[representation.blobId] = std::move(bytes);
+            else blobs[representation.blobId] = bytes;
             offer.representations.push_back(std::move(representation));
         }
         offer.contentHash = computeClipboardContentHash(offer);
         bool sentAny = false;
         if (primaryReady && (force || lastOfferedHash_.empty() || offer.contentHash != lastOfferedHash_)) {
             if (outgoingClip_) {
+                if (bulk_) bulk_->reads.clear();
                 ClipboardMessage withdraw;
                 withdraw.kind = ClipboardKind::withdraw;
                 withdraw.offerId = outgoingClip_->offer.entryId;
@@ -4181,7 +4378,8 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
             }
             OutgoingClip outgoing;
             outgoing.offer = offer;
-            outgoing.blobs = blobs;
+            if (large) outgoing.blobs = std::move(blobs);
+            else outgoing.blobs = blobs;
             outgoing.deadline = nowMs() + offer.retentionMilliseconds;
             outgoingClip_ = std::move(outgoing);
             lastOfferedHash_ = offer.contentHash;
@@ -4193,7 +4391,7 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         }
         for (auto& [_, s] : meshSessions_) {
             if (!s.active || !s.link || (s.capabilities & capClipboard) == 0) continue;
-            if (sendMeshClipboardOffer(s, usable, offer, blobs, force)) {
+            if (!large && sendMeshClipboardOffer(s, usable, offer, blobs, force)) {
                 sentAny = true;
             }
         }
@@ -4201,6 +4399,105 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
     } catch (const std::exception& e) {
         appendLog(std::string("发送剪贴板失败: ") + e.what(), "ERROR", "clipboard");
     }
+}
+
+void Engine::pumpClipboardBulk() {
+    if (!config_.clipboardEnabled) return;
+    if (!bulkReady()) {
+        if (incomingClip_ && incomingClip_->bulk) ensureBulk();
+        return;
+    }
+    while (!bulk_->blobQueue.empty()) {
+        const auto& frame = bulk_->blobQueue.front();
+        if (!reserveBulk(frame.size()) || !sendBulkBody(frame)) return;
+        bulk_->blobQueue.pop_front();
+    }
+    if (!incomingClip_ || !incomingClip_->bulk) return;
+    auto& job = *incomingClip_;
+    const auto& representations = job.offer.representations;
+    const auto rep = std::find_if(representations.begin(), representations.end(),
+                                  [&](const auto& r) { return job.currentType == r.type; });
+    if (rep == representations.end() || nowMs() >= job.deadline) return;
+    constexpr auto window = 8 * clipboardChunkMaximum;
+    while ((job.requested < rep->byteCount || (!rep->byteCount && !job.requested)) &&
+           job.requested < job.currentBytes.size() + window) {
+        auto pull = blobMessage(1, job.offer.entryId);
+        append(pull, rep->blobId);
+        append(pull, job.requestId);
+        storeLE64(pull, job.requested);
+        if (!sendBulkBody(pull)) return;
+        job.requested += clipboardChunkMaximum;
+    }
+}
+
+void Engine::receiveClipboardBulk(std::span<const std::uint8_t> payload) {
+    if (!config_.clipboardEnabled || !(mainCapabilities_ & capClipboard) || !transferLinkNegotiated()) return;
+    Reader reader(payload.subspan(8));
+    const auto kind = reader.byte();
+    if (kind == 1) {
+        const auto offer = reader.uuid();
+        const auto blob = reader.uuid();
+        const auto request = reader.uuid();
+        const auto offset = reader.u64();
+        reader.end();
+        if (bulk_->blobQueue.size() >= 32) throw WireError("剪贴板分块队列已满");
+        if (!outgoingClip_ || outgoingClip_->offer.entryId != offer || !outgoingClip_->blobs.contains(blob) ||
+            nowMs() >= outgoingClip_->deadline) {
+            auto rejected = blobMessage(5, request);
+            rejected.push_back(static_cast<std::uint8_t>(ClipboardStatus::unavailable));
+            bulk_->blobQueue.push_back(std::move(rejected));
+            return;
+        }
+        const auto& source = outgoingClip_->blobs.at(blob);
+        auto& reads = bulk_->reads;
+        if (!reads.contains(request) && reads.size() >= 4) throw WireError("剪贴板请求数超限");
+        auto& read = reads.try_emplace(request, BulkLink::BlobRead{offer, blob}).first->second;
+        if (read.offer != offer || read.blob != blob || offset != read.next || offset > source.size() ||
+            (offset && offset == source.size())) throw WireError("剪贴板请求位置无效");
+        const auto length = std::min<std::size_t>(clipboardChunkMaximum, source.size() - read.next);
+        auto chunk = blobMessage(2, request);
+        storeLE64(chunk, offset);
+        chunk.push_back(read.next + length == source.size() ? 1 : 0);
+        append(chunk, std::span<const std::uint8_t>(source).subspan(read.next, length));
+        read.next += length;
+        bulk_->blobQueue.push_back(std::move(chunk));
+        return;
+    }
+    const auto request = reader.uuid();
+    if (kind == 3 || kind == 4) {
+        reader.end();
+        bulk_->reads.erase(request);
+        return;
+    }
+    if (!incomingClip_ || !incomingClip_->bulk || request != incomingClip_->requestId) return;
+    auto& job = *incomingClip_;
+    if (kind == 5 || nowMs() >= job.deadline) {
+        incomingClip_.reset();
+        clipboardNotice("对端剪贴板内容已不可用");
+        return;
+    }
+    if (kind != 2) throw WireError("剪贴板分块类型无效");
+    const auto offset = reader.u64();
+    const auto final = reader.byte();
+    const auto bytes = reader.take(reader.remaining());
+    const auto& representations = job.offer.representations;
+    const auto rep = std::find_if(representations.begin(), representations.end(),
+                                  [&](const auto& r) { return r.type == job.currentType; });
+    if (rep == representations.end() || final > 1 || offset != job.currentBytes.size() || offset >= job.requested ||
+        offset > rep->byteCount || bytes.size() != std::min<std::uint64_t>(clipboardChunkMaximum, rep->byteCount - offset) ||
+        (final != 0) != (offset + bytes.size() == rep->byteCount)) {
+        incomingClip_.reset();
+        throw WireError("剪贴板分块长度或位置无效");
+    }
+    append(job.currentBytes, bytes);
+    if (!final) return;
+    if (sha256(job.currentBytes) != rep->sha256) {
+        incomingClip_.reset();
+        throw WireError("剪贴板分块校验失败");
+    }
+    job.bulkReceipts.push_back(request);
+    job.downloaded[job.currentType] = std::move(job.currentBytes);
+    startClipboardDownload(job);
 }
 
 void Engine::receiveClipboard(const ClipboardMessage& message) {
@@ -4225,13 +4522,16 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
                 if (!supportedClipboardType(representation.type)) supported = false;
                 total += representation.byteCount;
             }
-            if (!supported || total > clipboardMainBlobMaximum) {
+            const bool large = total > clipboardMainBlobMaximum;
+            const auto bulkCount = std::count_if(offer.representations.begin(), offer.representations.end(),
+                                                 [](const auto& r) { return !r.hasInline; });
+            if (!supported || total > kClipboardHistoryMaxBlobBytes || (large && (!transferLinkNegotiated() || bulkCount > 4))) {
                 ClipboardMessage receipt;
                 receipt.kind = ClipboardKind::receipt;
                 receipt.offerId = offer.entryId;
                 receipt.status = ClipboardStatus::unavailable;
                 sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(receipt)));
-                appendLog("对端剪贴板格式或大小不受支持");
+                clipboardNotice("对端剪贴板格式或大小不受支持");
                 return;
             }
             ClipboardMessage receipt;
@@ -4241,6 +4541,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(receipt)));
             IncomingClip job;
             job.offer = offer;
+            job.bulk = large;
             job.deadline = nowMs() + offer.retentionMilliseconds;
             job.baseLocalSerial = platform_.clipboardSerial();
             job.sourceName = config_.peerName.empty() ? std::string("Mac") : config_.peerName;
@@ -4274,7 +4575,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
                 sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(unavailable)));
                 return;
             }
-            if (message.offset > it->second.size()) return;
+            if (message.offset > it->second.size() || it->second.size() > clipboardMainBlobMaximum) return;
             const auto end = std::min<std::size_t>(message.offset + clipboardChunkMaximum, it->second.size());
             ClipboardMessage chunk;
             chunk.kind = ClipboardKind::chunk;
@@ -4287,7 +4588,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             break;
         }
         case ClipboardKind::chunk: {
-            if (!incomingClip_ || message.requestId != incomingClip_->requestId) return;
+            if (!incomingClip_ || incomingClip_->bulk || message.requestId != incomingClip_->requestId) return;
             if (message.offset != incomingClip_->currentBytes.size()) {
                 appendLog("剪贴板分块偏移不连续");
                 incomingClip_.reset();
@@ -4361,6 +4662,11 @@ void Engine::startClipboardDownload(IncomingClip& job) {
         job.currentType = representation.type;
         job.requestId = randomUuid();
         job.currentBytes.clear();
+        if (job.bulk) {
+            job.requested = 0;
+            pumpClipboardBulk();
+            return;
+        }
         ClipboardMessage pull;
         pull.kind = ClipboardKind::pull;
         pull.offerId = job.offer.entryId;
@@ -4376,6 +4682,10 @@ void Engine::startClipboardDownload(IncomingClip& job) {
         return;
     }
     applyIncomingClipboard(job);
+    if (job.bulk && bulkReady()) {
+        for (const auto& request : job.bulkReceipts)
+            bulk_->blobQueue.push_back(blobMessage(job.persisted ? 3 : 4, request));
+    }
     if (incomingClip_ && incomingClip_->offer.entryId == job.offer.entryId) {
         incomingClip_.reset();
     }
@@ -4410,6 +4720,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
                                          hex(incomingFp.semanticHash),
                                          currentHistoryItemId(platform_.clipboardSerial()));
         }
+        job.persisted = recordedId.has_value();
         const auto currentSerial = platform_.clipboardSerial();
         if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&
             currentSerial != clipboardAppliedSerial_) {
@@ -4476,7 +4787,10 @@ void Engine::tick(std::uint64_t now) {
         (mainCapabilities_ & capRemoteView) != 0) {
         openLinkRemoteView(*mainLink_, mainBinding_);
     }
-    if (supportsTransfer()) transfer_.tick(now);
+    if (supportsTransfer()) {
+        transfer_.tick(now);
+        tickClipboardFiles(now);
+    }
     observeTransferHistory();
     syncShelfParticipation(); shelf_.tick(now); tickShelfDirect();
     clipboardTick(now);
@@ -5202,6 +5516,7 @@ bool Engine::hasSnapshotChanges() {
     std::lock_guard lock(snapshotMutex_);
     if (snapshot_.phase != phase_ || snapshot_.connected != mainActive_ ||
         snapshot_.fileShelfEnabled != config_.fileShelfEnabled ||
+        snapshot_.clipboardFilesEnabled != config_.clipboardFilesEnabled ||
         snapshot_.shelfRevision != shelf_.revision() ||
         snapshot_.historyRevision != histRev || snapshot_.pingRttMs != currentPing ||
         snapshot_.wallpaperRevision != wallpaperRevision_ ||
@@ -5343,6 +5658,7 @@ void Engine::updateSnapshot() {
     snapshot_.localDisplays = localDisplays_;
     snapshot_.peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
+    snapshot_.clipboardFilesEnabled = config_.clipboardFilesEnabled;
     snapshot_.shelf = shelf_.snapshot(); snapshot_.shelfRevision = shelf_.revision();
     snapshot_.transfer = transfer_.snapshot();
     snapshot_.transferHistory.assign(transferHistory_.begin(), transferHistory_.end());
@@ -6282,7 +6598,7 @@ void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
     session.readySent = false;
     session.active = false;
     session.capabilities = 0;
-    session.peerShelfParticipant = false;
+    session.peerShelfParticipant = session.peerClipboardFiles = false;
     session.pendingHeartbeat = 0;
     session.lastError.clear();
     session.startedAt = nowMs();
@@ -6349,7 +6665,7 @@ void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) 
     session.readyReceived = false;
     session.readySent = false;
     session.capabilities = 0;
-    session.peerShelfParticipant = false;
+    session.peerShelfParticipant = session.peerClipboardFiles = false;
     session.pendingHeartbeat = 0;
     session.pingRttMs = -1;
     session.lastSentNetworkMembershipPayload.clear();
@@ -6476,6 +6792,9 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             if (session.active && (session.capabilities & capSharedShelf) && envelope.payload.size() == 10 &&
                 std::memcmp(envelope.payload.data(), "DF2XFER1", 8) == 0 && envelope.payload[8] == 10 && envelope.payload[9] <= 1)
                 session.peerShelfParticipant = envelope.payload[9] != 0;
+            if (session.active && (session.capabilities & capClipboardFiles) && envelope.payload.size() == 10 &&
+                std::memcmp(envelope.payload.data(), "DF2XFER1", 8) == 0 && envelope.payload[8] == 5 && envelope.payload[9] <= 1)
+                session.peerClipboardFiles = envelope.payload[9] != 0;
             break;
         case 16: {
             if (!session.active || (session.capabilities & capNetworkMembership) == 0) {
@@ -6568,7 +6887,7 @@ bool Engine::pollMeshSessions(std::uint64_t now) {
                 session.readySent = false;
                 session.active = false;
                 session.capabilities = 0;
-                session.peerShelfParticipant = false;
+                session.peerShelfParticipant = session.peerClipboardFiles = false;
                 session.pendingHeartbeat = 0;
                 session.lastError.clear();
                 session.startedAt = now;
@@ -6673,6 +6992,7 @@ void Engine::syncPrimaryToTrustStore() {
         rec->host = config_.host;
         rec->mainPort = config_.mainPort;
         rec->clipboardEnabled = config_.clipboardEnabled;
+        rec->clipboardFilesEnabled = config_.clipboardFilesEnabled;
         rec->inputAllowed = config_.inputAllowed;
         rec->peerIncludedInLayout = config_.peerIncludedInLayout;
         rec->hasPeerLayoutOffset = config_.hasPeerLayoutOffset;
@@ -6691,6 +7011,7 @@ void Engine::loadPrimaryFromTrustStore(const DeviceId& peerId) {
         config_.peerName.clear();
         config_.host.clear();
         config_.mainPort = 0;
+        config_.clipboardFilesEnabled = false;
         config_.cachedPeerDisplays.clear();
         return;
     }
@@ -6701,6 +7022,7 @@ void Engine::loadPrimaryFromTrustStore(const DeviceId& peerId) {
     config_.host = rec->host;
     config_.mainPort = rec->mainPort;
     config_.clipboardEnabled = rec->clipboardEnabled;
+    config_.clipboardFilesEnabled = rec->clipboardFilesEnabled;
     config_.inputAllowed = rec->inputAllowed;
     config_.peerIncludedInLayout = rec->peerIncludedInLayout;
     config_.hasPeerLayoutOffset = rec->hasPeerLayoutOffset;
@@ -6714,10 +7036,20 @@ void Engine::demotePrimaryPeer() {
     syncPrimaryToTrustStore();
     const DeviceId oldPrimary = config_.peer;
     const bool shelfParticipant = shelf_.peerParticipates();
+    const bool clipboardParticipant = peerClipboardFiles_;
+    if (config_.clipboardFilesEnabled && config_.clipboardEnabled && transferLinkNegotiated() &&
+        (mainCapabilities_ & capClipboardFiles) && (mainCapabilities_ & capClipboard)) {
+        Bytes unavailable;
+        append(unavailable, std::string_view("DF2XFER1"));
+        unavailable.insert(unavailable.end(), {5, 0});
+        try { transferCallbacks_.sendControl(unavailable); }
+        catch (const std::exception&) { appendLog("无法暂停对端文件剪贴板", "WARN", "clipboard"); }
+    }
     closeMainFeatures();
     auto& demoted = meshSessions_[oldPrimary];
     demoted.peerId = oldPrimary;
     demoted.peerShelfParticipant = shelfParticipant;
+    demoted.peerClipboardFiles = clipboardParticipant;
     if (mainLink_) {
         demoted.link = std::move(mainLink_);
         demoted.link->label = "mesh";
@@ -6776,6 +7108,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
     if (auto it = meshSessions_.find(targetPeer); it != meshSessions_.end()) {
         auto& promoted = it->second;
         peerShelfParticipant = promoted.peerShelfParticipant;
+        peerClipboardFiles_ = promoted.peerClipboardFiles;
         promoted.listener.close();
         if (promoted.link) {
             mainLink_ = std::move(promoted.link);
@@ -6799,7 +7132,11 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         primaryHintAddresses_ = std::move(promoted.hintAddresses);
         meshSessions_.erase(it);
         if (mainActive_) {
-            if (supportsTransfer()) transfer_.connect(mainBinding_);
+            if (supportsTransfer()) {
+                transfer_.connect(mainBinding_);
+                clipboardFiles_.connect(mainBinding_);
+                announceClipboardFiles();
+            }
             setPhase(EnginePhase::active,
                      "已连接 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
             if (mainCapabilities_ & capInput) {
@@ -6861,6 +7198,7 @@ void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
         config_.peerName.clear();
         config_.host.clear();
         config_.mainPort = 0;
+        config_.clipboardFilesEnabled = false;
         config_.cachedPeerDisplays.clear();
         remoteWallpapers_.clear();
         ++wallpaperRevision_;
@@ -6908,6 +7246,7 @@ void Engine::forgetAllTrustedPeers() {
     meshSessions_.clear();
     trustStore_.forgetAll();
     config_.trusted = false;
+    config_.clipboardFilesEnabled = false;
     config_.peer = DeviceId{};
     config_.pairingContext.clear();
     config_.peerName.clear();
