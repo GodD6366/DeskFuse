@@ -171,6 +171,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         return bmp;
     }
 
+    internal void RefreshOcrSearch()
+    {
+        if (!string.IsNullOrWhiteSpace(_searchQuery)) RefreshAll();
+    }
+
     public void FocusSearch() => _searchBox.Focus(FocusState.Programmatic);
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
@@ -1071,6 +1076,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             var term = _searchQuery;
             q = q.Where(i =>
                 i.Title.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                i.OcrText.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 i.Preview.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 i.Source.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 i.FormatLabel.Contains(term, StringComparison.OrdinalIgnoreCase));

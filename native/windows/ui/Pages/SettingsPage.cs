@@ -251,6 +251,12 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var clearBtn = new Button { Style = DFTheme.Style("DFDangerButton"), Content = "清理剪贴板历史", MinHeight = 30 };
         clearBtn.Click += async (_, _) => await _shell.ConfirmHistoryCleanupAsync(XamlRoot);
 
+        var policy = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "管理…" };
+        policy.Click += ShowHistoryPolicy;
+        var days = _shell.HistoryDays == 0 ? "不限天数" : $"保留 {_shell.HistoryDays} 天";
+        var capacity = _shell.HistoryCapacityMiB == 0 ? "不限容量" : $"{_shell.HistoryCapacityMiB} MiB";
+        var ocr = _shell.ImageOcrEnabled ? "已开启图片文字搜索" : "未开启图片文字搜索";
+
         var shortcutError = new TextBlock
         {
             Foreground = DFTheme.Brush("DFWarningBrush"),
@@ -311,8 +317,54 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 $"开启剪贴板同步后，自动与 {_state.DisplayPeerName} 共享复制的本机文件和文件夹。接收完成后可粘贴，缓存上限 1 GiB。", filesToggle),
             MakeValueRow("历史记录总数", $"{_history.Counts.Total:N0} 条（文字 {_history.Counts.Text} · 图片 {_history.Counts.Image} · 链接 {_history.Counts.Link}）"),
             MakeValueRow("收藏与列表", $"已收藏 {_history.Counts.Favorite} 条 · 自定义列表 {_history.Lists.Count} 个"),
+            MakeSettingRow("历史保留与图片识别", $"{days} · {capacity} · {ocr}", policy),
             MakeSettingRow("清理本地历史缓存", "释放历史磁盘空间，不会删除已收藏或列表中的条目。", clearBtn),
         }));
+    }
+
+    private async void ShowHistoryPolicy(object sender, RoutedEventArgs args)
+    {
+        uint[] days = { 0, 7, 14, 30, 90, 180, 365 };
+        uint[] capacity = { 0, 256, 512, 1024, 2048, 4096 };
+        var age = new ComboBox
+        {
+            Header = "保留时间",
+            ItemsSource = days.Select(d => d == 0 ? "不限时间" : $"{d} 天").ToArray(),
+            SelectedIndex = Array.IndexOf(days, _shell.HistoryDays),
+        };
+        var size = new ComboBox
+        {
+            Header = "普通记录容量",
+            ItemsSource = capacity.Select(n => n == 0 ? "不限容量" : $"{n} MiB").ToArray(),
+            SelectedIndex = Array.IndexOf(capacity, _shell.HistoryCapacityMiB),
+        };
+        var ocr = new ToggleSwitch { Header = "本机识别图片文字并加入搜索", IsOn = _shell.ImageOcrEnabled };
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(ocr);
+        content.Children.Add(new TextBlock
+        {
+            Text = "识别不超过 1600 万像素的图片中的简体中文和英文。索引只在本机内存中保留，关闭后清除。",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        content.Children.Add(age);
+        content.Children.Add(size);
+        content.Children.Add(new TextBlock
+        {
+            Text = "应用后立即从最早的记录开始清理，无法撤销。普通记录最多保留 500 条。收藏、命名、列表、待同步和正在使用的记录不参与自动清理。",
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var dialog = new ContentDialog
+        {
+            Title = "历史保留与图片识别", XamlRoot = XamlRoot, Content = content,
+            PrimaryButtonText = "应用", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close,
+        };
+        try
+        {
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && age.SelectedIndex >= 0 && size.SelectedIndex >= 0 &&
+                _shell.SetHistoryPolicy(days[age.SelectedIndex], capacity[size.SelectedIndex], ocr.IsOn))
+                Rebuild();
+        }
+        catch (System.Runtime.InteropServices.COMException) { _shell.ShowToast("请先关闭其他对话框。"); }
     }
 
     private async System.Threading.Tasks.Task<string?> RecordHistoryHotkeyAsync()
@@ -505,7 +557,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
         _contentStack.Children.Add(MakeSection("协议与当前范围", new UIElement[]
         {
-            MakeValueRow("传输与安全", "TLS 1.3 · 双向证书互信 · deskfuse/2-tcp"),
+            MakeValueRow("传输与安全", "TLS 1.3 · 双向证书互信 · 主动连接优先 QUIC，可回退 TCP"),
             MakeValueRow("已接入核心能力", "局域网自动发现与双向配对 · 剪贴板历史与同步 · 双向键鼠共享 · Mac 远程桌面 · 局域网文件传输"),
             MakeValueRow("当前已知边界", "Windows 作为被控端仅支持物理桌面。虚拟屏和独立应用窗口需连接支持这些功能的 Mac。"),
         }));

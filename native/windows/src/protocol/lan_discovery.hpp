@@ -154,6 +154,14 @@ class LanDiscoveryService {
 
     void pollBeaconSocket(std::uint64_t nowMs);
     void pollScannerSocket(std::uint64_t nowMs);
+#ifdef _WIN32
+    void refreshMdns();
+    void sendMdns(bool query);
+    void pollMdns(std::uint64_t nowMs);
+    std::intptr_t mdnsSock_ = -1;
+    std::vector<LocalIPv4Interface> mdnsInterfaces_;
+    std::uint64_t lastMdnsReply_ = 0;
+#endif
     void sendBroadcastAdvertisements();
     void sendBroadcastAndArpQueries(std::uint64_t nowMs);
     void enqueueSubnetSweep();

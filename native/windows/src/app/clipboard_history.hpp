@@ -95,6 +95,9 @@ class ClipboardHistoryStore {
                             std::uint64_t nowEpochMs = 0,
                             std::string_view currentHistoryId = {});
     std::size_t clearNonProtected(std::string_view currentHistoryId = {});
+    // Applies local limits to ordinary entries only. Zero disables a limit.
+    std::size_t applyRetention(std::uint64_t cutoffMs, std::uint64_t capacityBytes,
+                               std::string_view currentHistoryId);
     // Counts and deletes unprotected history inside a recent window.
     // Automatic cleanup leaves collection-sync state intact.
     std::size_t countRecent(std::uint64_t sinceEpochMs,

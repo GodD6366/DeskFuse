@@ -238,8 +238,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     public void UpdateHistory(ClipboardHistoryData history)
     {
-        if (_history.Revision == history.Revision) return;
+        var changed = _history.Revision != history.Revision;
         _history = history;
+        if (!changed) return;
         if (!_visible) return;
         ValidateActiveFilter();
         RebuildFilterTabs();

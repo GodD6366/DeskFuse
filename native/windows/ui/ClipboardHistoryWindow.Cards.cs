@@ -504,10 +504,16 @@ internal sealed partial class ClipboardHistoryWindow
         UpdatePasteButtonState();
     }
 
+    internal void RefreshOcrSearch()
+    {
+        if (_visible && !string.IsNullOrWhiteSpace(_query)) RebuildCards(preserveSelection: true);
+    }
+
     private static bool MatchesQuery(ClipboardItem item, string query)
     {
         if (string.IsNullOrEmpty(query)) return true;
         return item.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || item.OcrText.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.Preview.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.FormatLabel.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.Source.Contains(query, StringComparison.OrdinalIgnoreCase);
