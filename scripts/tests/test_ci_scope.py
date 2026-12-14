@@ -28,8 +28,18 @@ class CIScopeTests(unittest.TestCase):
         self.git("commit", "-qm", name)
         return self.git("rev-parse", "HEAD")
 
-    def scope(self, base):
-        return subprocess.check_output([SCOPE, base], cwd=self.root, text=True).splitlines()
+    def scope(self, base, *args):
+        return subprocess.check_output([SCOPE, base, *args], cwd=self.root, text=True).splitlines()
+
+    def test_pr_checks_only_source_even_for_release_changes(self):
+        self.commit("VERSION")
+        self.assertEqual(self.scope(self.base, "pull_request"), ["mode=static", f"scan_base={self.base}"])
+        self.assertEqual(self.scope(self.base, "push"), ["mode=full"])
+
+    def test_manual_run_uses_selected_scope_and_defaults_to_full(self):
+        self.assertEqual(self.scope("", "workflow_dispatch"), ["mode=full"])
+        for mode in ("build", "interop", "full"):
+            self.assertEqual(self.scope("", "workflow_dispatch", mode), [f"mode={mode}"])
 
     def test_multiple_commits_use_the_entire_push(self):
         self.commit("DeskFuseApp/Window.swift")

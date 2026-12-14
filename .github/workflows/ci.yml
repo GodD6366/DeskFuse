@@ -8,6 +8,13 @@ on:
   pull_request:
     paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'build 双端构建 · interop 加跑跨端互通 · full 完整验证（发版前）'
+        type: choice
+        required: true
+        default: full
+        options: [build, interop, full]
   workflow_call:
 
 permissions:
@@ -33,20 +40,20 @@ jobs:
         id: scope
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: ./scripts/ci-scope.sh "$BASE_SHA" >> "$GITHUB_OUTPUT"
+          REQUESTED_MODE: ${{ inputs.mode }}
+        run: ./scripts/ci-scope.sh "$BASE_SHA" "$GITHUB_EVENT_NAME" "$REQUESTED_MODE" >> "$GITHUB_OUTPUT"
       - name: Workflow lint and credential scan
         env:
           CI_SCAN_BASE: ${{ steps.scope.outputs.scan_base }}
         run: ./scripts/check-ci.sh
+      - name: UI token guard
+        run: ./scripts/check-ui-tokens.sh
 
   macos:
     needs: static
     # release.py accepts only the complete test job, never the daily build.
     name: ${{ needs.static.outputs.mode == 'full' && 'macOS arm64 checks' || 'macOS arm64 build' }}
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
+    if: github.event_name != 'pull_request'
     runs-on: xcode-27
     timeout-minutes: 90
     steps:
@@ -65,8 +72,6 @@ jobs:
         run: |
           python3 scripts/check-branding.py --forbidden "$RETIRED_BRAND"
           python3 -m unittest discover -s scripts/tests -v
-      - name: UI token guard
-        run: ./scripts/check-ui-tokens.sh
       - name: Build Swift products
         if: needs.static.outputs.mode != 'full'
         run: swift build
@@ -90,13 +95,10 @@ jobs:
         run: ./native/windows/scripts/test-windows-protocol.sh
 
   # WinUI 3 界面由托管 Windows runner 执行与打包一致的 dotnet publish，
-  # 在合并前发现 macOS 上的 C++ 核心与互操作测试无法覆盖的界面编译错误。
+  # 合并前可从 Actions 选择 PR 分支手动运行。
   windows-ui:
     name: Windows UI build
-    if: >-
-      github.event_name != 'pull_request' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.event.pull_request.user.login != 'dependabot[bot]')
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:

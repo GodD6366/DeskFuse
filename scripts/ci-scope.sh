@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
-# Compare the entire push or PR against its base. A missing base (manual run,
-# new branch or rewritten history) must never downgrade release validation.
+# PRs only scan source. Manual runs select a tier. A missing or rewritten
+# push base must never downgrade release validation.
 set -euo pipefail
 base="${1:-}"
+event="${2:-push}"
+if [[ "$event" == workflow_dispatch ]]; then
+  case "${3:-full}" in
+    build|interop|full) echo "mode=${3:-full}" ;;
+    *) echo "Unknown CI mode" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
 mode=full
-if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+if [[ "$event" == pull_request ]]; then
+  mode=static
+elif [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
   if git diff --quiet "$base" HEAD -- VERSION release.json Package.swift 'Tests/DeskFuse*Tests/**'; then
     mode=build
     if ! git diff --quiet "$base" HEAD -- DeskFuseCore DeskFuseAppSupport Tests/WindowsInteropHarness native/windows; then
@@ -13,6 +23,6 @@ if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$base" HEAD 
   fi
 fi
 echo "mode=$mode"
-if [[ "$mode" != full ]]; then
+if [[ "$mode" != full && "$base" =~ ^[0-9a-f]{40}$ ]]; then
   echo "scan_base=$base"
 fi
