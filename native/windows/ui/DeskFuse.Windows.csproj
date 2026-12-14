@@ -20,11 +20,24 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageDownload Include="Microsoft.Native.Quic.MsQuic.OpenSSL" Version="[2.6.4]" />
+    <Content Include="$(NuGetPackageRoot)microsoft.native.quic.msquic.openssl\2.6.4\build\native\bin\x64\msquic.dll"
+             Link="dfw_msquic.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="$(NuGetPackageRoot)microsoft.native.quic.msquic.openssl\2.6.4\LICENSE;$(NuGetPackageRoot)microsoft.native.quic.msquic.openssl\2.6.4\THIRD-PARTY-NOTICES"
+             Link="licenses\msquic\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="QRCoder" Version="1.9.0" GeneratePathProperty="true" />
+    <PackageReference Include="TesseractOCR" Version="5.5.8" GeneratePathProperty="true" />
+    <PackageReference Include="TesseractOCR.Languages.ChineseSimplified" Version="1.0.0" />
+    <PackageReference Include="TesseractOCR.Languages.English" Version="1.0.0" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\..\..\THIRD_PARTY_NOTICES.md" Link="THIRD_PARTY_NOTICES.md" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgQRCoder)\LICENSE.txt" Link="licenses\QRCoder.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgTesseractOCR)\native-licenses\*.txt" Link="licenses\%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\DeskFuse.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\DeskFuse-tray-light.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\DeskFuse-tray-dark.ico" CopyToOutputDirectory="PreserveNewest" />

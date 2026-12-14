@@ -1400,6 +1400,25 @@ bool ClipboardHistoryStore::isProtectedFromCleanup(const ClipboardHistoryItem& i
            entrySyncs_.contains(item.contentHashHex);
 }
 
+std::size_t ClipboardHistoryStore::applyRetention(std::uint64_t cutoffMs, std::uint64_t capacityBytes,
+                                                  std::string_view currentHistoryId) {
+    std::vector<std::string> targets;
+    auto remaining = capacityBytes;
+    // The history is newest first. Never sacrifice a newer item to fit an older one.
+    for (const auto& item : items_) {
+        if (isProtectedFromCleanup(item, currentHistoryId)) continue;
+        if (cutoffMs && item.createdAtMs < cutoffMs) {
+            targets.push_back(item.id);
+        } else if (capacityBytes && item.byteCount > remaining) {
+            remaining = 0;
+            targets.push_back(item.id);
+        } else if (capacityBytes) {
+            remaining -= item.byteCount;
+        }
+    }
+    return deleteItems(targets, false, 0, currentHistoryId);
+}
+
 std::size_t ClipboardHistoryStore::countRecent(std::uint64_t sinceEpochMs,
                                                std::string_view currentHistoryId) const {
     if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");

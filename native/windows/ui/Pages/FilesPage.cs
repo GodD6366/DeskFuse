@@ -14,6 +14,9 @@ namespace DeskFuse.Windows;
 
 public sealed class FilesPage : UserControl, IRefreshablePage
 {
+    private readonly MobileSharePanel _mobile;
+    internal void StopMobileShare() => _mobile.Stop();
+
     private readonly IAppShell _shell;
     private EngineState _state = new();
     private bool _dragHighlighted;
@@ -23,19 +26,24 @@ public sealed class FilesPage : UserControl, IRefreshablePage
     public FilesPage(IAppShell shell)
     {
         _shell = shell;
+        _mobile = new MobileSharePanel(shell);
+        var sections = new StackPanel { Spacing = 14, MaxWidth = 1040 };
+        sections.Children.Add(_rootStack);
+        sections.Children.Add(_mobile);
         Content = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             HorizontalScrollMode = ScrollMode.Disabled,
             Padding = new Thickness(24, 16, 24, 24),
-            Content = _rootStack,
+            Content = sections,
         };
     }
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
         _state = state;
+        _mobile.UpdateAddresses(state);
         Rebuild();
     }
 
