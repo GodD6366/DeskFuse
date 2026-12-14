@@ -1,6 +1,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include "common/quic_client.hpp"
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -296,6 +297,9 @@ struct Engine::Link {
     DeviceId peerId{};
     bool isMesh = false;
     TlsLink tls;
+#ifdef _WIN32
+    std::unique_ptr<QuicClient> quic;
+#endif
     Mux mux;
     FrameDecoder decoder;
     Bytes out;
@@ -1185,6 +1189,19 @@ void Engine::handleCommand(const EngineCommand& command) {
                 appendLog("未能删除剪贴板记录，请检查数据目录后重试", "ERROR", "clipboard");
             }
             if (removed > 0) triggerCollectionSyncNow();
+            break;
+        }
+        case EngineCommand::Kind::applyHistoryRetention: {
+            const auto now = epochMs();
+            const auto span = command.days * 86'400'000ULL;
+            const auto currentId = currentHistoryItemId(platform_.clipboardSerial());
+            try {
+                std::lock_guard lock(historyMutex_);
+                history_.applyRetention(span && now > span ? now - span : 0,
+                                        command.historyCapacityBytes, currentId);
+            } catch (const std::exception&) {
+                appendLog("未能按保留策略清理剪贴板历史，请检查数据目录", "ERROR", "clipboard");
+            }
             break;
         }
         case EngineCommand::Kind::cleanupHistory: {
@@ -2111,6 +2128,24 @@ std::unique_ptr<Engine::Link> Engine::makeLink(const std::string& host, std::uin
     link->label = label;
     link->host = host;
     std::string error;
+#ifdef _WIN32
+    if (alpn == mainAlpn && expectedPin) {
+        auto quic = std::make_unique<QuicClient>();
+        switch (quic->connect(*identity_, *expectedPin, host, port)) {
+            case QuicClient::Result::ready:
+                link->quic = std::move(quic);
+                link->controlId = link->mux.open(Channel::control);
+                appendLog(label + " QUIC 已连接");
+                return link;
+            case QuicClient::Result::identityRejected:
+                appendLog(label + " QUIC 身份校验失败，已拒绝连接", "ERROR", "network");
+                return nullptr;
+            case QuicClient::Result::unavailable:
+                appendLog(label + " QUIC 不可用，尝试 TLS over TCP");
+                break;
+        }
+    }
+#endif
     if (!link->tls.connect(host, port, *identity_, alpn, expectedPin, &error, 6000)) {
         appendLog(label + " TLS 失败: " + error, "ERROR", "network");
         return nullptr;
@@ -2156,6 +2191,25 @@ bool Engine::pollLink(Link& link) {
             anyProgress = true;
         }
         if (link.failed) return anyProgress;
+#ifdef _WIN32
+        if (link.quic) {
+            try {
+                for (int reads = 0; reads < 16; ++reads) {
+                    auto frame = link.quic->receive();
+                    if (!frame) break;
+                    progress = anyProgress = true;
+                    if (!link.mux.contains(frame->streamId)) continue;
+                    for (const auto& event : link.mux.receive(*frame, nowMs())) handleFrame(link, event);
+                    if (link.failed) return anyProgress;
+                }
+            } catch (const std::exception& error) {
+                appendLog(link.label + " QUIC 接收失败: " + error.what(), "ERROR", "network");
+                onLinkFailure(link);
+                return anyProgress;
+            }
+            continue;
+        }
+#endif
         if (!link.tls.hasBufferedInput() && !link.tls.wait(false, 0)) break;
         std::uint8_t buffer[64 * 1024];
         for (int reads = 0; reads < 16; ++reads) {
@@ -2193,6 +2247,22 @@ bool Engine::pollLink(Link& link) {
 bool Engine::pumpWrites(Link& link) {
     if (link.failed) return false;
     bool wroteAny = false;
+#ifdef _WIN32
+    if (link.quic) {
+        try {
+            for (int count = 0; count < 64; ++count) {
+                auto frame = link.mux.nextFrame(nowMs());
+                if (!frame) break;
+                link.quic->submit(std::move(*frame));
+                wroteAny = true;
+            }
+        } catch (const std::exception& error) {
+            appendLog(link.label + " QUIC 发送失败: " + error.what(), "ERROR", "network");
+            onLinkFailure(link);
+        }
+        return wroteAny;
+    }
+#endif
     constexpr std::size_t kCoalesceWriteTarget = 128 * 1024;
     while (true) {
         if (link.outOffset >= link.out.size()) {

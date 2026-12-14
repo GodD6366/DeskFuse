@@ -43,6 +43,39 @@ public sealed partial class MainWindow
     private bool _historyPanelGridMode;
     private bool _clipboardActionPending;
 
+    public uint HistoryDays { get; private set; }
+    public uint HistoryCapacityMiB { get; private set; }
+    public bool ImageOcrEnabled { get; private set; }
+    private readonly ClipboardOcrIndex _imageIndex = new();
+
+    public bool SetHistoryPolicy(uint days, uint capacityMiB, bool ocr)
+    {
+        var previous = (HistoryDays, HistoryCapacityMiB, ImageOcrEnabled);
+        (HistoryDays, HistoryCapacityMiB, ImageOcrEnabled) = (days, capacityMiB, ocr);
+        if (!SaveUiPreferences())
+        {
+            (HistoryDays, HistoryCapacityMiB, ImageOcrEnabled) = previous;
+            ShowToast("无法保存历史设置，请检查数据目录。");
+            return false;
+        }
+        RefreshHistoryPolicy();
+        if (!ocr) RefreshOcrSearch();
+        return true;
+    }
+
+    private void RefreshHistoryPolicy()
+    {
+        _engine.ApplyHistoryRetention(HistoryDays, HistoryCapacityMiB);
+        _imageIndex.Update(CurrentHistory, ImageOcrEnabled, RefreshOcrSearch, ShowToast);
+    }
+
+    private void RefreshOcrSearch()
+    {
+        if (_pages[NavPage.Clipboard] is ClipboardPage page)
+            page.RefreshOcrSearch();
+        _historyWindow?.RefreshOcrSearch();
+    }
+
     public bool HistoryHotkeyEnabled => _historyHotkeyEnabled;
     public bool HistoryHotkeyRegistered => _historyHotkeyRegistered;
     public string HistoryHotkeyLabel => DescribeHistoryHotkey(_historyModifiers, _historyKey);
@@ -120,6 +153,13 @@ public sealed partial class MainWindow
                 var root = doc.RootElement;
                 if (root.TryGetProperty("theme", out var theme) && theme.ValueKind == JsonValueKind.String &&
                     theme.GetString() is "light" or "dark" or "system") _themePreference = theme.GetString()!;
+                if (root.TryGetProperty("historyDays", out var days) && days.ValueKind == JsonValueKind.Number &&
+                    days.TryGetUInt32(out var dayCount) && dayCount is 7 or 14 or 30 or 90 or 180 or 365)
+                    HistoryDays = dayCount;
+                if (root.TryGetProperty("historyCapacityMiB", out var cap) && cap.ValueKind == JsonValueKind.Number &&
+                    cap.TryGetUInt32(out var capacity) && capacity is 256 or 512 or 1024 or 2048 or 4096)
+                    HistoryCapacityMiB = capacity;
+                ImageOcrEnabled = root.TryGetProperty("imageOcr", out var ocr) && ocr.ValueKind == JsonValueKind.True;
                 if (root.TryGetProperty("historyHotkeyEnabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     _historyHotkeyEnabled = enabled.GetBoolean();
                 if (root.TryGetProperty("historyModifiers", out var mods) && mods.ValueKind == JsonValueKind.Number && mods.TryGetUInt32(out var modifiers) &&
@@ -170,6 +210,9 @@ public sealed partial class MainWindow
                 historyHotkeyEnabled = _historyHotkeyEnabled,
                 historyModifiers = _historyModifiers,
                 historyKey = (uint)_historyKey,
+                historyDays = HistoryDays,
+                historyCapacityMiB = HistoryCapacityMiB,
+                imageOcr = ImageOcrEnabled,
                 historyPanelHorizontal = _historyPanelHorizontal,
                 historyPanelDisplayMode = _historyPanelGridMode ? "grid" : "list",
             }));

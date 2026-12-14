@@ -796,6 +796,15 @@ DFW_API void dfw_clear_history(DfwHandle* handle) {
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::cleanupHistory, .enabled = true});
 }
 
+DFW_API void dfw_apply_history_retention(DfwHandle* handle, std::uint32_t days, std::uint64_t capacity_bytes) {
+    if (!handle || !handle->engine || (!days && !capacity_bytes)) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::applyHistoryRetention,
+        .historyCapacityBytes = capacity_bytes,
+        .days = days,
+    });
+}
+
 DFW_API void dfw_clear_history_recent(DfwHandle* handle, int days) {
     if (!handle || !handle->engine || days <= 0) return;
     EngineCommand cmd;

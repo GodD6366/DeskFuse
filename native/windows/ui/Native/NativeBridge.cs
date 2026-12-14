@@ -70,6 +70,15 @@ public sealed class NativeBridge : IDisposable
         }
     }
 
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_apply_history_retention(IntPtr handle, uint days, ulong capacityBytes);
+
+    public void ApplyHistoryRetention(uint days, uint capacityMiB)
+    {
+        if (_handle != IntPtr.Zero && (days != 0 || capacityMiB != 0))
+            dfw_apply_history_retention(_handle, days, (ulong)capacityMiB << 20);
+    }
+
     public string GetHistoryText(string itemId)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return "";
