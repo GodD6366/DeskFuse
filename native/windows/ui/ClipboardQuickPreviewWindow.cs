@@ -87,8 +87,6 @@ internal sealed class ClipboardQuickPreviewWindow : Window
         _previewImage = new Image
         {
             Stretch = Stretch.Uniform,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
         };
         _contentHost.Children.Add(_previewImage);
@@ -114,7 +112,8 @@ internal sealed class ClipboardQuickPreviewWindow : Window
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Padding = new Thickness(20, 18, 20, 18),
+            Padding = new Thickness(24),
+            MaxWidth = 960,
             Content = _codeContainer,
             Visibility = Visibility.Collapsed,
         };
@@ -175,6 +174,11 @@ internal sealed class ClipboardQuickPreviewWindow : Window
         _pasteButton.Click += (_, _) => _onCommit(true);
         Grid.SetColumn(_pasteButton, 1);
         footerGrid.Children.Add(_pasteButton);
+        footerGrid.SizeChanged += (_, e) =>
+        {
+            _footerLeft.Visibility = e.NewSize.Width >= 510 ? Visibility.Visible : Visibility.Collapsed;
+            _pasteButton.Visibility = e.NewSize.Width >= 110 ? Visibility.Visible : Visibility.Collapsed;
+        };
 
         Grid.SetRow(footerGrid, 2);
         _root.Children.Add(footerGrid);
@@ -227,7 +231,6 @@ internal sealed class ClipboardQuickPreviewWindow : Window
     public void ApplyTheme(bool isDark)
     {
         _isDark = isDark;
-        DFTheme.IsDark = isDark;
         _root.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
         _root.Background = DFTheme.Brush("DFStageBackgroundBrush");
         _footerDivider.Background = DFTheme.Brush("DFDividerBrush");
@@ -244,11 +247,11 @@ internal sealed class ClipboardQuickPreviewWindow : Window
         }
     }
 
-    public void ShowItem(ClipboardItem item, RectInt32 anchorPanelRect, bool isDockMode, bool isDark, bool activateWindow = true)
+    public void ShowItem(ClipboardItem item, RectInt32 anchorPanelRect, bool isDark, bool activateWindow = true)
     {
         _currentItem = item;
         ApplyTheme(isDark);
-        PositionNearPanel(item, anchorPanelRect, isDockMode);
+        PositionPreview(item, anchorPanelRect);
         _visible = true;
         AppWindow.Show();
         if (activateWindow)
@@ -257,12 +260,12 @@ internal sealed class ClipboardQuickPreviewWindow : Window
         }
     }
 
-    public void FollowItem(ClipboardItem item, RectInt32 anchorPanelRect, bool isDockMode)
+    public void FollowItem(ClipboardItem item, RectInt32 anchorPanelRect)
     {
         if (!_visible) return;
         _currentItem = item;
         RenderItem(item);
-        PositionNearPanel(item, anchorPanelRect, isDockMode);
+        PositionPreview(item, anchorPanelRect);
     }
 
     public void HidePreview()
@@ -323,9 +326,16 @@ internal sealed class ClipboardQuickPreviewWindow : Window
                 try
                 {
                     var bmp = new BitmapImage();
-                    bmp.UriSource = new Uri(item.ImagePath);
+                    bmp.ImageFailed += (_, _) =>
+                    {
+                        if (_previewImage.Source != bmp) return;
+                        _previewImage.Source = null;
+                        _previewImage.Visibility = Visibility.Collapsed;
+                        ShowUnavailable("无法解码此图片预览");
+                    };
                     _previewImage.Source = bmp;
                     _previewImage.Visibility = Visibility.Visible;
+                    bmp.UriSource = new Uri(item.ImagePath);
                 }
                 catch
                 {
@@ -429,67 +439,27 @@ internal sealed class ClipboardQuickPreviewWindow : Window
         };
     }
 
-    private void PositionNearPanel(ClipboardItem item, RectInt32 anchorRect, bool isDockMode)
+    private void PositionPreview(ClipboardItem item, RectInt32 anchorRect)
     {
         var centerPoint = new PointInt32(
             anchorRect.X + anchorRect.Width / 2,
             anchorRect.Y + anchorRect.Height / 2);
         var area = DisplayArea.GetFromPoint(centerPoint, DisplayAreaFallback.Nearest).WorkArea;
         var dpiScale = Math.Max(1.0, GetDpiForWindow(_hwnd) / 96.0);
-        var gap = (int)Math.Round(12 * dpiScale);
-        var margin = (int)Math.Round(12 * dpiScale);
 
-        double logicalW = 600;
-        double logicalH = 440;
+        // Match the Mac quick-look panel's 6% inset and center it on the owner's display.
+        int width = Math.Max(1, (int)Math.Round(area.Width * .88));
+        int height = Math.Max(1, (int)Math.Round(area.Height * .88));
         if (item.Kind == "image" && item.ImageWidth > 0 && item.ImageHeight > 0)
         {
-            double maxImgW = Math.Min(760, (area.Width / dpiScale) - 48);
-            double maxImgH = Math.Min(540, (area.Height / dpiScale) - (isDockMode ? 380 : 80));
-            maxImgW = Math.Max(400, maxImgW);
-            maxImgH = Math.Max(280, maxImgH);
-
-            double aspect = (double)item.ImageWidth / item.ImageHeight;
-            double fitW = Math.Min(maxImgW, item.ImageWidth);
-            double fitH = fitW / aspect;
-            if (fitH > maxImgH)
-            {
-                fitH = maxImgH;
-                fitW = fitH * aspect;
-            }
-            logicalW = Math.Clamp(fitW, 400, maxImgW);
-            logicalH = Math.Clamp(fitH + 48, 300, maxImgH + 48);
+            int footer = (int)Math.Round(49 * dpiScale);
+            double fit = Math.Min((double)width / item.ImageWidth, (double)Math.Max(1, height - footer) / item.ImageHeight);
+            // Keep the paste action usable for narrow screenshots, even at high DPI.
+            width = Math.Min(width, Math.Max((int)Math.Round(154 * dpiScale), (int)Math.Round(item.ImageWidth * fit)));
+            height = Math.Min(height, Math.Max(1, (int)Math.Round(item.ImageHeight * fit)) + footer);
         }
-
-        int width = Math.Min((int)Math.Round(logicalW * dpiScale), Math.Max(320, area.Width - margin * 2));
-        int height = Math.Min((int)Math.Round(logicalH * dpiScale), Math.Max(240, area.Height - margin * 2));
-
-        int x, y;
-        if (isDockMode)
-        {
-            x = area.X + (area.Width - width) / 2;
-            y = anchorRect.Y - height - gap;
-            if (y < area.Y + margin) y = area.Y + margin;
-        }
-        else
-        {
-            // Prefer left of vertical panel; if not enough space, place to the right; else center.
-            if (anchorRect.X - gap - width >= area.X + margin)
-            {
-                x = anchorRect.X - gap - width;
-            }
-            else if (anchorRect.X + anchorRect.Width + gap + width <= area.X + area.Width - margin)
-            {
-                x = anchorRect.X + anchorRect.Width + gap;
-            }
-            else
-            {
-                x = area.X + (area.Width - width) / 2;
-            }
-            y = anchorRect.Y + (anchorRect.Height - height) / 2;
-        }
-
-        x = Math.Clamp(x, area.X + margin, Math.Max(area.X + margin, area.X + area.Width - width - margin));
-        y = Math.Clamp(y, area.Y + margin, Math.Max(area.Y + margin, area.Y + area.Height - height - margin));
+        var x = area.X + (area.Width - width) / 2;
+        var y = area.Y + (area.Height - height) / 2;
         AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
     }
 

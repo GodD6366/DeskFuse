@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.UI;
@@ -52,8 +51,9 @@ public sealed partial class MainWindow : Window, IAppShell
     private readonly string? _captureDir;
     private readonly string? _capturePanelDir;
     private readonly Dictionary<NavPage, FrameworkElement> _pages = new();
-    private readonly List<NavPage> _backStack = new();
-    private readonly List<NavPage> _forwardStack = new();
+    private readonly Dictionary<NavPage, (bool Active, bool Dark, string? Detail)> _navAppearance = new();
+    private readonly List<(NavPage Page, SettingsTab Tab)> _backStack = new();
+    private readonly List<(NavPage Page, SettingsTab Tab)> _forwardStack = new();
 
     private WndProcDelegate? _wndProcDelegate;
     private IntPtr _prevWndProc = IntPtr.Zero;
@@ -73,11 +73,12 @@ public sealed partial class MainWindow : Window, IAppShell
     private SettingsTab _settingsTab = SettingsTab.General;
     private bool _sidebarVisible = true;
     private bool _isNavigatingHistory;
-    private string _themePreference = "light"; // Default matches macOS clean light look
+    private string _themePreference = "system";
     private ulong _lastStateRevision;
     private string _lastStateSignature = "";
     private long _lastHistoryRevision = -1;
     private ClipboardItem? _quickPreviewItem;
+    private Control? _beforeOverlay;
     private Action<EngineState>? _pairDialogStateListener;
     private ContentDialog? _activePairDialog;
     private bool _incomingPairDialogOpen;
@@ -132,6 +133,7 @@ public sealed partial class MainWindow : Window, IAppShell
                 onNavigate: page => DispatcherQueue.TryEnqueue(() => Navigate(page)),
                 onClipboardHistory: previous => DispatcherQueue.TryEnqueue(() => ToggleClipboardHistory(previous)),
                 onShelf: () => DispatcherQueue.TryEnqueue(RevealLocalShelf),
+                onFeedback: () => DispatcherQueue.TryEnqueue(() => DeskFuseSupport.OpenFeedback(this)),
                 onExit: () => DispatcherQueue.TryEnqueue(RequestExit));
         }
 
@@ -140,8 +142,8 @@ public sealed partial class MainWindow : Window, IAppShell
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
-        RebuildShellIcons();
         BuildPages();
+        BuildPageMenus();
         InitializeUpdater(isCaptureMode);
         NavigateInternal(NavPage.Clipboard, recordHistory: false);
 
@@ -173,6 +175,7 @@ public sealed partial class MainWindow : Window, IAppShell
             ToastBanner.Visibility = Visibility.Collapsed;
         };
 
+        RootGrid.ActualThemeChanged += RootThemeChanged;
         Closed += OnWindowClosed;
         RootGrid.Loaded += OnRootLoaded;
         _powerEnabled = !isCaptureMode;
@@ -347,7 +350,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
         var minW = (int)Math.Round(MinWindowLogicalWidth * scale);
         var minH = (int)Math.Round(MinWindowLogicalHeight * scale);
-        var targetW = (int)Math.Round(1220 * scale);
+        var targetW = (int)Math.Round(1180 * scale);
         var targetH = (int)Math.Round(820 * scale);
         var marginPx = (int)Math.Round(48 * scale);
         var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
@@ -415,6 +418,7 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot.Changed -= OnXamlRootChanged;
             _trackedXamlRoot = null;
         }
+        RootGrid.ActualThemeChanged -= RootThemeChanged;
         _shake?.Dispose();
         _shelf?.Shutdown();
         _powerEnabled = false;
@@ -472,15 +476,24 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public void Navigate(NavPage page) => NavigateInternal(page, recordHistory: true);
 
-    private void NavigateInternal(NavPage page, bool recordHistory)
+    public void NavigateSettings(SettingsTab tab) => NavigateInternal(NavPage.Settings, true, tab);
+
+    private void NavigateInternal(NavPage page, bool recordHistory, SettingsTab? tab = null)
     {
-        if (recordHistory && !_isNavigatingHistory && page != _currentPage)
+        var destination = tab ?? _settingsTab;
+        if (recordHistory && !_isNavigatingHistory &&
+            (page != _currentPage || (page == NavPage.Settings && destination != _settingsTab)))
         {
-            _backStack.Add(_currentPage);
+            _backStack.Add((_currentPage, _settingsTab));
             if (_backStack.Count > 50) _backStack.RemoveAt(0);
             _forwardStack.Clear();
         }
         _currentPage = page;
+        if (page == NavPage.Settings)
+        {
+            _settingsTab = destination;
+            ((SettingsPage)_pages[page]).SelectTab(destination, !_sidebarVisible);
+        }
         foreach (var kv in _pages)
         {
             kv.Value.Visibility = kv.Key == page ? Visibility.Visible : Visibility.Collapsed;
@@ -491,12 +504,6 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             rp.UpdateState(CurrentState, CurrentHistory);
         }
-    }
-
-    public void SetSettingsBreadcrumb(SettingsTab tab)
-    {
-        _settingsTab = tab;
-        UpdateTopBarVisuals();
     }
 
     public void RefreshNow() => PollEngine(force: true);
@@ -570,6 +577,10 @@ public sealed partial class MainWindow : Window, IAppShell
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
             state.InputControllerName == CurrentState.InputControllerName &&
             state.ActivePeerKey == CurrentState.ActivePeerKey &&
+            state.TransferHistory.FirstOrDefault()?.Id == CurrentState.TransferHistory.FirstOrDefault()?.Id &&
+            state.RemoteVirtualOpen == CurrentState.RemoteVirtualOpen &&
+            state.RemoteOpenAppIds.SequenceEqual(CurrentState.RemoteOpenAppIds) &&
+            state.RemoteOpenDisplayIds.SequenceEqual(CurrentState.RemoteOpenDisplayIds) &&
             state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))
                 .SequenceEqual(CurrentState.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected)))) return;
         _lastStateSignature = stateSig;
@@ -657,6 +668,7 @@ public sealed partial class MainWindow : Window, IAppShell
             TopBarStatusPill.BorderBrush = DFTheme.Brush("DFBorderBrush");
         }
 
+        RefreshHealthIndicator();
         if (TopBarStatusText.Text != prevText)
         {
             ScheduleRefreshTitleBarRegions();
@@ -670,7 +682,10 @@ public sealed partial class MainWindow : Window, IAppShell
         BackButton.Content = DFIcons.Make(DFIconKind.ChevronLeft, 13.5, secondary);
         ForwardButton.Content = DFIcons.Make(DFIconKind.ChevronRight, 13.5, secondary);
         OverflowMenuButton.Content = DFIcons.Make(DFIconKind.MoreHorizontal, 14, secondary);
-        ThemeToggleButton.Content = DFIcons.Make(DFTheme.IsDark ? DFIconKind.Sun : DFIconKind.Moon, 15, secondary);
+        ThemeToggleButton.Content = DFIcons.Make(_themePreference switch
+        {
+            "light" => DFIconKind.Sun, "dark" => DFIconKind.Moon, _ => DFIconKind.Monitor,
+        }, 15, secondary);
         HelpButton.Content = DFIcons.Make(DFIconKind.HelpCircle, 15, secondary);
         QuickPreviewCloseBtn.Content = DFIcons.Make(DFIconKind.X, 15, secondary);
         TopBarChevronHost.Content = DFIcons.Make(DFIconKind.ChevronRight, 11.5, DFTheme.Brush("DFTertiaryTextBrush"));
@@ -683,7 +698,7 @@ public sealed partial class MainWindow : Window, IAppShell
             : (CurrentState.Trusted ? 1 : 0);
         string? devicesTrail = totalPeers > 0
             ? $"{totalPeers} 台"
-            : (CurrentState.NearbyDevices.Count > 0 ? $"发现 {CurrentState.NearbyDevices.Count} 台" : null);
+            : (CurrentState.NearbyDevices.Count > 0 ? $"发现 {CurrentState.NearbyDevices.Count} 台" : "未添加");
 
         string? inputTrail = CurrentState.Controlling
             ? "控制中"
@@ -701,10 +716,28 @@ public sealed partial class MainWindow : Window, IAppShell
         ConfigureNavButton(NavRemoteControl, NavPage.RemoteControl, DFIconKind.Monitor, "远程控制",
             CurrentState.RemoteViewOpen ? "运行中" : null);
         ConfigureNavButton(NavFiles, NavPage.Files, DFIconKind.ArrowUpDown, "局域网传输",
-            CurrentState.Transfer.Phase == "offered" ? "待接收" : null);
+            CurrentState.Transfer.Phase switch
+            {
+                "offered" => "待接收",
+                "preparing" or "waitingForPeer" => "等待中",
+                "sending" or "receiving" => "传输中",
+                _ => null,
+            });
         ConfigureNavButton(NavDevices, NavPage.Devices, DFIconKind.Laptop, "设备", devicesTrail);
         ConfigureNavButton(NavSettings, NavPage.Settings, DFIconKind.Settings, "设置", null);
 
+        SettingsNavigation.Visibility = _currentPage == NavPage.Settings ? Visibility.Visible : Visibility.Collapsed;
+        if (_currentPage == NavPage.Settings)
+        {
+            foreach (Button item in SettingsNavigation.Children)
+            {
+                var active = (SettingsTab)item.Tag == _settingsTab;
+                item.Background = active ? DFTheme.Brush("DFSidebarActiveBgBrush") : new SolidColorBrush(Colors.Transparent);
+                item.BorderBrush = active ? DFTheme.Brush("DFGlassBlockBorderBrush") : new SolidColorBrush(Colors.Transparent);
+                item.Foreground = DFTheme.Brush(active ? "DFPrimaryTextBrush" : "DFSecondaryTextBrush");
+                item.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+            }
+        }
         BackButton.IsEnabled = _backStack.Count > 0;
         ForwardButton.IsEnabled = _forwardStack.Count > 0;
     }
@@ -712,6 +745,9 @@ public sealed partial class MainWindow : Window, IAppShell
     private void ConfigureNavButton(Button btn, NavPage page, DFIconKind icon, string label, string? trailing)
     {
         var active = _currentPage == page;
+        var appearance = (active, DFTheme.IsDark, trailing);
+        if (_navAppearance.TryGetValue(page, out var previous) && previous == appearance) return;
+        _navAppearance[page] = appearance;
         btn.Background = active ? DFTheme.Brush("DFSidebarActiveBgBrush") : new SolidColorBrush(Colors.Transparent);
         btn.BorderBrush = active ? DFTheme.Brush("DFBorderBrush") : new SolidColorBrush(Colors.Transparent);
 
@@ -742,7 +778,7 @@ public sealed partial class MainWindow : Window, IAppShell
             {
                 Text = trailing,
                 FontSize = 11.5,
-                Foreground = trailing is "1 台在线" or "控制中" or "跨屏就绪" or "运行中" or "待接收"
+                Foreground = trailing is "传输中" or "控制中" or "跨屏就绪" or "运行中" or "待接收"
                     ? DFTheme.Brush("DFAccentBrush")
                     : DFTheme.Brush("DFTertiaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -776,14 +812,7 @@ public sealed partial class MainWindow : Window, IAppShell
             TopBarTitleColumn.Width = GridLength.Auto;
             TopBarSubColumn.Width = new GridLength(1, GridUnitType.Star);
             TopBarSubPanel.Visibility = Visibility.Visible;
-            TopBarSubtitle.Text = _settingsTab switch
-            {
-                SettingsTab.General => "通用",
-                SettingsTab.Clipboard => "剪贴板",
-                SettingsTab.Logs => "诊断日志",
-                SettingsTab.About => "关于",
-                _ => "通用",
-            };
+            TopBarSubtitle.Text = SettingsPage.TabTitle(_settingsTab);
         }
         else
         {
@@ -833,16 +862,23 @@ public sealed partial class MainWindow : Window, IAppShell
         ApplyThemeVisuals();
     }
 
+    private void RootThemeChanged(FrameworkElement sender, object args)
+    {
+        if (_themePreference == "system" && (sender.ActualTheme == ElementTheme.Dark) != DFTheme.IsDark)
+            ApplyThemeVisuals();
+    }
+
     private void ApplyThemeVisuals()
     {
-        bool useDark = _themePreference switch
+        RootGrid.RequestedTheme = _themePreference switch
         {
-            "dark" => true,
-            "light" => false,
-            _ => Application.Current.RequestedTheme == ApplicationTheme.Dark,
+            "dark" => ElementTheme.Dark,
+            "light" => ElementTheme.Light,
+            _ => ElementTheme.Default,
         };
+        bool useDark = RootGrid.RequestedTheme == ElementTheme.Dark ||
+            (RootGrid.RequestedTheme == ElementTheme.Default && RootGrid.ActualTheme == ElementTheme.Dark);
         DFTheme.IsDark = useDark;
-        RootGrid.RequestedTheme = useDark ? ElementTheme.Dark : ElementTheme.Light;
         _shelf?.ApplyTheme();
         _historyWindow?.ApplyTheme(_themePreference);
         BrandMarkImage.Source = new BitmapImage(
@@ -877,8 +913,24 @@ public sealed partial class MainWindow : Window, IAppShell
 
     // MARK: - Quick Preview (Space)
 
+    private void ShowOverlay(Grid overlay, Control initialFocus)
+    {
+        if (overlay.Visibility != Visibility.Visible)
+            _beforeOverlay = FocusManager.GetFocusedElement(RootGrid.XamlRoot) as Control;
+        overlay.Visibility = Visibility.Visible;
+        initialFocus.Focus(FocusState.Programmatic);
+    }
+
+    private void HideOverlay(Grid overlay)
+    {
+        overlay.Visibility = Visibility.Collapsed;
+        if (_beforeOverlay is { IsLoaded: true, IsEnabled: true }) _beforeOverlay.Focus(FocusState.Programmatic);
+        _beforeOverlay = null;
+    }
+
     public void OpenQuickPreview(ClipboardItem item)
     {
+        if (_updateOverlayOpen) return;
         _quickPreviewItem = item;
         QuickPreviewTitle.Text = item.Kind == "image"
             ? (item.ImageWidth > 0 ? $"图片 · {item.ImageWidth} × {item.ImageHeight}" : "图片预览")
@@ -889,8 +941,7 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             QuickPreviewTextScroll.Visibility = Visibility.Collapsed;
             QuickPreviewImage.Visibility = Visibility.Visible;
-            var bmp = new BitmapImage();
-            bmp.UriSource = new Uri(item.ImagePath);
+            var bmp = new BitmapImage(new Uri(item.ImagePath));
             QuickPreviewImage.Source = bmp;
         }
         else
@@ -902,7 +953,8 @@ public sealed partial class MainWindow : Window, IAppShell
         }
 
         UpdateQuickPreviewButtons();
-        QuickPreviewOverlay.Visibility = Visibility.Visible;
+        ShowOverlay(QuickPreviewOverlay, QuickPreviewCloseBtn);
+        QuickPreviewTextScroll.ChangeView(null, 0, null, true);
     }
 
     private void UpdateQuickPreviewButtons()
@@ -932,8 +984,9 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void CloseQuickPreview()
     {
-        QuickPreviewOverlay.Visibility = Visibility.Collapsed;
+        HideOverlay(QuickPreviewOverlay);
         QuickPreviewImage.Source = null;
+        QuickPreviewText.Text = "";
         _quickPreviewItem = null;
     }
 
@@ -962,7 +1015,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public async void OpenPairDialog()
     {
-        if (_activePairDialog is not null) return;
+        if (_activePairDialog is not null || _incomingPairDialogOpen || _historyCleanupOpen) return;
 
         // Opening "添加电脑" opens a local pairing window AND triggers active LAN discovery (matches macOS AddDeviceSheet).
         _engine.StartPairingWindow();
@@ -1089,7 +1142,7 @@ public sealed partial class MainWindow : Window, IAppShell
             Child = nearbyHost,
         };
 
-        var rootPanel = new StackPanel { Spacing = 12, Width = 480 };
+        var rootPanel = new StackPanel { Spacing = 12, MaxWidth = 480 };
         rootPanel.Children.Add(subtitle);
         rootPanel.Children.Add(statusBar);
         rootPanel.Children.Add(incomingRequestHost);
@@ -1101,7 +1154,8 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            MaxHeight = 520,
+            MaxHeight = Math.Clamp(RootGrid.ActualHeight - 200, 200, 520),
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Content = rootPanel,
         };
 
@@ -1481,7 +1535,7 @@ public sealed partial class MainWindow : Window, IAppShell
             var dialog = new ContentDialog
             {
                 XamlRoot = RootGrid.XamlRoot,
-                Title = $"「{request.PeerName}」请求加入网络",
+                Title = "允许新电脑加入网络？",
                 Content = $"“{request.PeerName}”请求加入设备网络。允许后，同一网络内已配对的设备会自动互联。",
                 PrimaryButtonText = "允许",
                 CloseButtonText = "拒绝",
@@ -1657,9 +1711,9 @@ public sealed partial class MainWindow : Window, IAppShell
         if (_backStack.Count == 0) return;
         var target = _backStack[^1];
         _backStack.RemoveAt(_backStack.Count - 1);
-        _forwardStack.Add(_currentPage);
+        _forwardStack.Add((_currentPage, _settingsTab));
         _isNavigatingHistory = true;
-        try { NavigateInternal(target, recordHistory: false); }
+        try { NavigateInternal(target.Page, false, target.Tab); }
         finally { _isNavigatingHistory = false; }
     }
 
@@ -1668,9 +1722,9 @@ public sealed partial class MainWindow : Window, IAppShell
         if (_forwardStack.Count == 0) return;
         var target = _forwardStack[^1];
         _forwardStack.RemoveAt(_forwardStack.Count - 1);
-        _backStack.Add(_currentPage);
+        _backStack.Add((_currentPage, _settingsTab));
         _isNavigatingHistory = true;
-        try { NavigateInternal(target, recordHistory: false); }
+        try { NavigateInternal(target.Page, false, target.Tab); }
         finally { _isNavigatingHistory = false; }
     }
 
@@ -1680,17 +1734,12 @@ public sealed partial class MainWindow : Window, IAppShell
         SidebarColumn.Width = _sidebarVisible ? new GridLength(212) : new GridLength(0);
         SidebarContainer.Visibility = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
         TitleBarLeftBrandHost.Width = _sidebarVisible ? 198 : double.NaN;
-        MainStageCard.CornerRadius = _sidebarVisible ? new CornerRadius(8, 0, 0, 0) : new CornerRadius(0);
-        MainStageCard.BorderThickness = _sidebarVisible ? new Thickness(1, 1, 0, 0) : new Thickness(0, 1, 0, 0);
+        MainStageCard.Margin = new Thickness(_sidebarVisible ? 0 : 8, 0, 8, 8);
+        if (_currentPage == NavPage.Settings) ((SettingsPage)_pages[NavPage.Settings]).SelectTab(_settingsTab, !_sidebarVisible);
         ToolTipService.SetToolTip(SidebarToggleButton, _sidebarVisible ? "收起侧栏" : "显示侧栏");
         MenuToggleSidebar.Text = _sidebarVisible ? "隐藏侧栏" : "显示侧栏";
         RefreshUpdateChrome();
         ScheduleRefreshTitleBarRegions();
-    }
-
-    private void ThemeToggle_Click(object sender, RoutedEventArgs e)
-    {
-        ApplyThemePreference(DFTheme.IsDark ? "light" : "dark");
     }
 
     private void StatusPill_Click(object sender, RoutedEventArgs e) => Navigate(NavPage.Devices);
@@ -1704,30 +1753,15 @@ public sealed partial class MainWindow : Window, IAppShell
         }
     }
 
-    private void CopyDiagnostics_Click(object sender, RoutedEventArgs e)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine($"DeskFuse for Windows (Native v2)");
-        sb.AppendLine($"Device: {CurrentState.LocalDeviceName}");
-        sb.AppendLine($"Fingerprint: {CurrentState.LocalFingerprint}");
-        sb.AppendLine($"Phase: {CurrentState.Phase} ({CurrentState.Status})");
-        sb.AppendLine($"Peer: {CurrentState.PeerName} ({CurrentState.Host}:{CurrentState.MainPort})");
-        sb.AppendLine($"RTT: {(CurrentState.PingRttMs >= 0 ? CurrentState.PingRttMs + " ms" : "N/A")}");
-        sb.AppendLine("--- Recent Logs ---");
-        foreach (var line in CurrentState.Log.TakeLast(40)) sb.AppendLine(line);
-
-        var pkg = new DataPackage();
-        pkg.SetText(sb.ToString());
-        Clipboard.SetContent(pkg);
-        ShowToast("已复制诊断摘要");
-    }
-
-    private async void HelpButton_Click(object sender, RoutedEventArgs e)
+    private async void ShowShortcutHelp()
     {
         var rows = new (string Keys, string Desc)[]
         {
             ("Ctrl + 1 ~ 6", "快速切换 剪贴板 / 键鼠共享 / 远程控制 / 局域网传输 / 设备 / 设置"),
-            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 剪贴板）"),
+            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 通用 → 常用工具）"),
+            ("Alt + ← / →", "后退或前进，也可在设置分类间切换"),
+            ("Alt + M", "在远程窗口打开控制菜单"),
+            ("Alt + Enter", "在远程窗口切换全屏"),
             ("Ctrl + F", "在剪贴板页面快速聚焦搜索框"),
             ("Space", "快速预览选中的剪贴板文字或原比例图片"),
             ("Ctrl + Alt + F11", "全局切换将本机键鼠共享到 Mac"),
@@ -1793,6 +1827,16 @@ public sealed partial class MainWindow : Window, IAppShell
 
         var ctrlDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
             & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+
+        var altDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
+            & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        if (altDown && !ctrlDown && e.Key is VirtualKey.Left or VirtualKey.Right)
+        {
+            if (e.Key == VirtualKey.Left) BackButton_Click(BackButton, e);
+            else ForwardButton_Click(ForwardButton, e);
+            e.Handled = true;
+            return;
+        }
 
         if (ctrlDown)
         {

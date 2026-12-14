@@ -266,6 +266,11 @@ public sealed class NativeBridge : IDisposable
     public bool RequestRemoteCatalog(string peer) =>
         _handle != IntPtr.Zero && dfw_request_remote_catalog(_handle, peer) != 0;
 
+    public void CancelRemoteCatalog()
+    {
+        if (_handle != IntPtr.Zero) dfw_cancel_remote_catalog(_handle);
+    }
+
     public RemoteCatalog? TakeRemoteCatalog(string peer)
     {
         if (_handle == IntPtr.Zero) return null;
@@ -309,13 +314,41 @@ public sealed class NativeBridge : IDisposable
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_shelf_send(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, [MarshalAs(UnmanagedType.LPUTF8Str)] string ids);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_send_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths);
+    private static extern void dfw_send_files_to(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_files_enabled(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int enabled);
 
-    public void SendFiles(string[] paths)
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_resend_transfer(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string record,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_remove_transfer_record(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string record);
+
+    public void ResendTransfer(string record, string peer)
     {
-        if (_handle != IntPtr.Zero && paths.Length > 0) dfw_send_files(_handle, JsonSerializer.Serialize(paths));
+        if (_handle != IntPtr.Zero) dfw_resend_transfer(_handle, record, peer);
+    }
+
+    public void RemoveTransferRecord(string record)
+    {
+        if (_handle != IntPtr.Zero) dfw_remove_transfer_record(_handle, record);
+    }
+
+    public void CancelTransfer(string offerId)
+    {
+        if (_handle != IntPtr.Zero && Guid.TryParse(offerId, out var id) && id != Guid.Empty)
+            dfw_cancel_transfer(_handle, offerId);
+    }
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_cancel_transfer(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string offerId);
+
+    public void SendFiles(string[] paths, string expectedPeerKey)
+    {
+        if (_handle != IntPtr.Zero && paths.Length > 0 && !string.IsNullOrEmpty(expectedPeerKey))
+            dfw_send_files_to(_handle, JsonSerializer.Serialize(paths), expectedPeerKey);
     }
 
     public void SetClipboardFilesEnabled(string peer, bool enabled)
@@ -596,6 +629,9 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr dfw_take_remote_catalog(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_cancel_remote_catalog(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int dfw_open_remote_target(IntPtr handle, IntPtr ownerHwnd,

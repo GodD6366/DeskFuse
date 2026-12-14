@@ -38,6 +38,8 @@ public sealed class InputPage : Grid, IRefreshablePage
     private Canvas? _activeScreenCanvas;
     private Canvas? _activeGuideCanvas;
     private Canvas? _activeSeamCanvas;
+    private TextBlock? _sessionBadge;
+    private Border? _dragStatus;
 
     public InputPage(IAppShell shell)
     {
@@ -47,7 +49,24 @@ public sealed class InputPage : Grid, IRefreshablePage
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
+        var previous = _state;
         _state = state;
+        // Keep open popovers, keyboard focus and the wallpaper canvas intact on each ping.
+        if (previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
+            previous.InputControllerName == state.InputControllerName && previous.DisplayPeerName == state.DisplayPeerName &&
+            previous.LocalDeviceName == state.LocalDeviceName && previous.Trusted == state.Trusted &&
+            previous.Connected == state.Connected && previous.Controlling == state.Controlling &&
+            previous.ControlledByMac == state.ControlledByMac && previous.PeerIncludedInLayout == state.PeerIncludedInLayout &&
+            previous.PeerReceiverPaused == state.PeerReceiverPaused && previous.ScreenCrossingEnabled == state.ScreenCrossingEnabled &&
+            previous.LayoutRevision == state.LayoutRevision && previous.WallpaperRevision == state.WallpaperRevision &&
+            previous.ActiveRemoteDisplayId == state.ActiveRemoteDisplayId && previous.PeerDisplays.Count == state.PeerDisplays.Count &&
+            previous.LocalDisplays.Count == state.LocalDisplays.Count &&
+            previous.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))
+                .SequenceEqual(state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))))
+        {
+            if (_sessionBadge != null) _sessionBadge.Text = SessionSummary();
+            return;
+        }
         if (_isDragging)
         {
             _pendingRebuildAfterDrag = true;
@@ -59,6 +78,7 @@ public sealed class InputPage : Grid, IRefreshablePage
     public void OnThemeChanged()
     {
         if (!_isDragging) Rebuild();
+        else _pendingRebuildAfterDrag = true;
     }
 
     private void Rebuild()
@@ -68,6 +88,8 @@ public sealed class InputPage : Grid, IRefreshablePage
         _activeScreenCanvas = null;
         _activeGuideCanvas = null;
         _activeSeamCanvas = null;
+        _sessionBadge = null;
+        _dragStatus = null;
 
         if (_state.InputRoleState == "activeController")
         {
@@ -92,7 +114,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         var cardStack = new StackPanel
         {
-            Spacing = 22,
+            Spacing = 16,
             HorizontalAlignment = HorizontalAlignment.Center,
         };
 
@@ -163,9 +185,8 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         var glassCard = new Border
         {
-            MaxWidth = 560,
-            MinWidth = 460,
-            Padding = new Thickness(36, 32, 36, 32),
+            MaxWidth = 580,
+            Padding = new Thickness(32, 24, 32, 24),
             CornerRadius = new CornerRadius(18),
             Background = DFTheme.Brush("DFCardBackgroundBrush"),
             BorderBrush = DFTheme.Brush("DFBorderBrush"),
@@ -177,11 +198,20 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         var outer = new Grid
         {
-            Padding = new Thickness(24),
+            Padding = new Thickness(20, 8, 20, 16),
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
         };
-        outer.Children.Add(glassCard);
+        outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        outer.RowDefinitions.Add(new RowDefinition());
+        outer.Children.Add(BuildNetworkPill());
+        var scroll = new ScrollViewer
+        {
+            Content = glassCard, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetRow(scroll, 1);
+        outer.Children.Add(scroll);
         return outer;
     }
 
@@ -456,8 +486,8 @@ public sealed class InputPage : Grid, IRefreshablePage
     {
         var root = new Grid
         {
-            Padding = new Thickness(22, 10, 22, 20),
-            RowSpacing = 14,
+            Padding = new Thickness(20, 4, 20, 20),
+            RowSpacing = 16,
         };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -543,6 +573,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             _shell.RefreshNow();
         };
         actions.Children.Add(stopBtn);
+        actions.Children.Add(BuildNetworkPill());
 
         // "+ 添加屏幕" Primary pill with Flyout popover
         var addContent = new StackPanel
@@ -576,6 +607,78 @@ public sealed class InputPage : Grid, IRefreshablePage
         header.Children.Add(actions);
 
         return header;
+    }
+
+    private Button BuildNetworkPill()
+    {
+        var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        row.Children.Add(DFIcons.Make(DFIconKind.Laptop, 14, DFTheme.Brush("DFSecondaryTextBrush")));
+        var online = _state.Peers.Count(p => p.Connected);
+        var count = _state.Peers.Count;
+        row.Children.Add(new TextBlock
+        {
+            Text = count > 0 ? $"{online} / {count} 在线" : _state.Connected ? "已连接" : "设备状态",
+            FontSize = 12, VerticalAlignment = VerticalAlignment.Center,
+        });
+        var pill = new Button
+        {
+            Content = row, Flyout = flyout, Style = DFTheme.Style("DFGlassPillButton"),
+            HorizontalAlignment = HorizontalAlignment.Right, Padding = new Thickness(12, 4, 12, 4),
+        };
+        ToolTipService.SetToolTip(pill, "查看本机网络与已配对的电脑");
+        var scroll = new ScrollViewer { MaxHeight = 390, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        flyout.Content = scroll;
+        flyout.Opening += (_, _) =>
+        {
+            var panel = new StackPanel { Spacing = 10, Width = 304, RequestedTheme = ActualTheme };
+            panel.Children.Add(new TextBlock { Text = "本机网络", FontSize = 13, FontWeight = FontWeights.SemiBold });
+            var addresses = _state.LocalAddresses.Select(a => $"{a.Label}  {a.Address}".Trim()).ToList();
+            panel.Children.Add(new TextBlock
+            {
+                Text = addresses.Count > 0 ? string.Join("\n", addresses) : "暂无可用的局域网地址",
+                FontSize = 12, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
+            });
+            panel.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
+            panel.Children.Add(new TextBlock { Text = "已配对的电脑", FontSize = 13, FontWeight = FontWeights.SemiBold });
+            if (_state.Peers.Count == 0)
+                panel.Children.Add(new TextBlock { Text = "还没有已配对的电脑", FontSize = 12 });
+            foreach (var peer in _state.Peers.OrderByDescending(p => p.IsPrimary))
+            {
+                var entry = new Grid { ColumnSpacing = 8 };
+                entry.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                entry.ColumnDefinitions.Add(new ColumnDefinition());
+                entry.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                entry.Children.Add(DFDeviceIcons.Create(peer.DisplayName, 28));
+                var name = new TextBlock
+                {
+                    Text = peer.DisplayName, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(name, 1);
+                entry.Children.Add(name);
+                var detail = !peer.Connected ? "离线" : peer.IsPrimary && _state.PeerIncludedInLayout
+                    ? (_state.PeerReceiverPaused ? "已暂停接收" : "已加入排布") : "在线";
+                var status = new TextBlock
+                {
+                    Text = detail, FontSize = 11, VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = DFTheme.Brush(peer.Connected ? "DFSuccessBrush" : "DFSecondaryTextBrush"),
+                };
+                Grid.SetColumn(status, 2);
+                entry.Children.Add(status);
+                panel.Children.Add(entry);
+            }
+            var devices = new Button
+            {
+                Style = DFTheme.Style("DFGlassPillButton"), Content = "管理设备",
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            devices.Click += (_, _) => { flyout.Hide(); _shell.Navigate(NavPage.Devices); };
+            panel.Children.Add(devices);
+            scroll.Content = panel;
+        };
+        return pill;
     }
 
     private Flyout BuildAddScreenFlyout()
@@ -695,7 +798,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         var footerRow = new Grid();
         footerRow.Children.Add(new TextBlock
         {
-            Text = "需要配对新的 Mac？",
+            Text = "需要配对新电脑？",
             FontSize = 11.5,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -867,9 +970,8 @@ public sealed class InputPage : Grid, IRefreshablePage
                 VerticalAlignment = VerticalAlignment.Center,
             });
 
-            var detailDotColor = _state.Controlling
-                ? DFTheme.Brush("DFAccentBrush")
-                : DFTheme.Brush("DFSuccessBrush");
+            var detailDotColor = DFTheme.Brush(_state.Controlling ? "DFAccentBrush" :
+                _state.PeerReceiverPaused || !_state.ScreenCrossingEnabled ? "DFWarningBrush" : "DFSuccessBrush");
             var detailRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -879,7 +981,10 @@ public sealed class InputPage : Grid, IRefreshablePage
             detailRow.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = detailDotColor });
             detailRow.Children.Add(new TextBlock
             {
-                Text = _state.Controlling ? _state.DisplayPeerName : "TCP · 就绪",
+                Text = _state.Controlling ? _state.DisplayPeerName :
+                    _state.PeerReceiverPaused ? "对端已暂停" : _state.ScreenCrossingEnabled ? "跨屏已开启" : "跨屏已关闭",
+                MaxWidth = 154,
+                TextTrimming = TextTrimming.CharacterEllipsis,
                 FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
                 Foreground = detailDotColor,
@@ -917,6 +1022,20 @@ public sealed class InputPage : Grid, IRefreshablePage
             Child = pillContent,
         };
         row.Children.Add(leftPill);
+        var hint = new Border
+        {
+            Padding = new Thickness(12, 6, 12, 6), CornerRadius = new CornerRadius(14),
+            HorizontalAlignment = HorizontalAlignment.Right, Background = DFTheme.Brush("DFControlPillBgBrush"),
+            BorderThickness = new Thickness(1), BorderBrush = DFTheme.Brush("DFBorderBrush"),
+            Child = new TextBlock
+            {
+                Text = "拖动远端屏幕以匹配实际摆放位置", FontSize = 11,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            },
+        };
+        row.Children.Add(hint);
+        row.SizeChanged += (_, e) => hint.Visibility = hasOnlinePeer && e.NewSize.Width >= 570
+            ? Visibility.Visible : Visibility.Collapsed;
 
         return row;
     }
@@ -932,13 +1051,13 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         if (!_state.Trusted)
         {
-            message = "还没有已配对的电脑，先配对另一台 Mac 后即可添加屏幕";
+            message = "还没有已配对的电脑，配对后即可添加屏幕";
             actionText = "前往设备";
             action = () => _shell.Navigate(NavPage.Devices);
         }
         else if (!_state.PeerIncludedInLayout)
         {
-            message = "尚未添加远端屏幕，点击「添加屏幕」将 Mac 加入排布（其余设备仅同步剪贴板）";
+            message = $"将「{_state.DisplayPeerName}」加入屏幕排布";
             actionText = "添加屏幕";
             action = () =>
             {
@@ -948,7 +1067,8 @@ public sealed class InputPage : Grid, IRefreshablePage
         }
         else
         {
-            message = $"已加入的 {_state.DisplayPeerName} 目前离线，上线后自动启用无缝跨屏";
+            message = _state.Connected ? $"正在等待「{_state.DisplayPeerName}」的屏幕信息" :
+                $"「{_state.DisplayPeerName}」目前离线，连接后将显示屏幕";
             actionText = "前往设备";
             action = () => _shell.Navigate(NavPage.Devices);
         }
@@ -963,6 +1083,8 @@ public sealed class InputPage : Grid, IRefreshablePage
         row.Children.Add(new TextBlock
         {
             Text = message,
+            MaxWidth = 340,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             FontSize = 12,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -990,6 +1112,9 @@ public sealed class InputPage : Grid, IRefreshablePage
         };
     }
 
+    private string SessionSummary() => !_state.Connected ? (_state.Trusted ? "未连接" : "未配对") :
+        _state.PingRttMs < 0 ? "会话就绪" : _state.PingRttMs == 0 ? "会话就绪 · <1 ms" : $"会话就绪 · {_state.PingRttMs} ms";
+
     private FrameworkElement BuildCanvasFooter()
     {
         var footer = new Grid
@@ -1016,10 +1141,6 @@ public sealed class InputPage : Grid, IRefreshablePage
         });
         footer.Children.Add(left);
 
-        string badgeText = _state.Connected
-            ? (_state.PingRttMs >= 0 ? $"TCP · 会话就绪 · {_state.PingRttMs} ms" : "TCP · 会话就绪")
-            : (_state.Trusted ? "未连接" : "未配对");
-
         var badge = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Right,
@@ -1027,9 +1148,9 @@ public sealed class InputPage : Grid, IRefreshablePage
             Padding = new Thickness(9, 4, 9, 4),
             CornerRadius = new CornerRadius(10),
             Background = _state.Connected ? DFTheme.Brush("DFSuccessSoftBrush") : DFTheme.Brush("DFSubtleSurfaceBrush"),
-            Child = new TextBlock
+            Child = _sessionBadge = new TextBlock
             {
-                Text = badgeText,
+                Text = SessionSummary(),
                 FontSize = 11,
                 FontWeight = FontWeights.Medium,
                 Foreground = _state.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
@@ -1441,11 +1562,14 @@ public sealed class InputPage : Grid, IRefreshablePage
             menu.Items.Add(removeItem);
             outer.ContextFlyout = menu;
 
+            var peerKey = _state.ActivePeerKey;
+            var layoutRevision = _state.LayoutRevision;
             outer.PointerPressed += (sender, e) =>
             {
                 var pt = e.GetCurrentPoint(outer);
                 if (!pt.Properties.IsLeftButtonPressed || _activeScreenCanvas is null) return;
 
+                if (_isDragging || !outer.CapturePointer(e.Pointer)) return;
                 _isDragging = true;
                 _pendingRebuildAfterDrag = false;
                 _dragCaptureElement = outer;
@@ -1457,7 +1581,6 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _dragLastRawDy = 0;
                 _dragSnap = new SnapPreviewResult();
 
-                outer.CapturePointer(e.Pointer);
                 Canvas.SetZIndex(outer, 20);
                 if (_activeSeamCanvas is not null) _activeSeamCanvas.Visibility = Visibility.Collapsed;
                 e.Handled = true;
@@ -1491,29 +1614,28 @@ public sealed class InputPage : Grid, IRefreshablePage
             void FinishDrag(PointerRoutedEventArgs e, bool commit)
             {
                 if (!_isDragging || !ReferenceEquals(_dragCaptureElement, outer)) return;
-                outer.ReleasePointerCapture(e.Pointer);
                 _isDragging = false;
                 _dragCaptureElement = null;
+                outer.ReleasePointerCapture(e.Pointer);
+                _dragStatus = null;
                 if (_activeGuideCanvas is not null) _activeGuideCanvas.Children.Clear();
                 if (_activeSeamCanvas is not null) _activeSeamCanvas.Visibility = Visibility.Visible;
 
                 double movedPx = double.Hypot(_dragLastRawDx * _dragScale, _dragLastRawDy * _dragScale);
-                if (commit && movedPx >= 3.0)
+                if (commit && movedPx >= 3.0 && _state.ActivePeerKey == peerKey &&
+                    _state.LayoutRevision == layoutRevision && _state.InputRoleState == "activeController")
                 {
                     double finalDx = _dragSnap.Snapped ? _dragSnap.Dx : _dragLastRawDx;
                     double finalDy = _dragSnap.Snapped ? _dragSnap.Dy : _dragLastRawDy;
                     _shell.Engine.MovePeerLayout(finalDx, finalDy);
                     _shell.RefreshNow();
+                    if (_pendingRebuildAfterDrag) Rebuild();
                 }
                 else
                 {
                     Rebuild();
                 }
-                if (_pendingRebuildAfterDrag)
-                {
-                    _pendingRebuildAfterDrag = false;
-                    Rebuild();
-                }
+                _pendingRebuildAfterDrag = false;
                 e.Handled = true;
             }
 
@@ -1529,6 +1651,18 @@ public sealed class InputPage : Grid, IRefreshablePage
     {
         if (_activeGuideCanvas is null || _activeScreenCanvas is null) return;
         _activeGuideCanvas.Children.Clear();
+        var message = snap.Snapped ? "已贴合边缘 · 松手保存位置" : "松手后自动贴合最近边缘";
+        if (_dragStatus == null || (string)_dragStatus.Tag != message)
+        {
+            _dragStatus = DFTheme.MakeStatusPill(message, snap.Snapped ? "DFAccentBrush" : "DFWarningBrush",
+                "DFControlPillBgBrush", "DFPrimaryTextBrush");
+            _dragStatus.Tag = message;
+            _dragStatus.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        }
+        Canvas.SetLeft(_dragStatus, (_activeScreenCanvas.ActualWidth - _dragStatus.DesiredSize.Width) / 2);
+        Canvas.SetTop(_dragStatus, _activeScreenCanvas.ActualHeight - _dragStatus.DesiredSize.Height - 14);
+        Canvas.SetZIndex(_dragStatus, 1);
+        _activeGuideCanvas.Children.Add(_dragStatus);
         if (!snap.Snapped) return;
 
         double w = _activeScreenCanvas.ActualWidth;

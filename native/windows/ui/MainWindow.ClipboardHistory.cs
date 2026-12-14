@@ -239,7 +239,11 @@ public sealed partial class MainWindow
     {
         _recordingHistoryHotkey = recording;
         if (recording) UnregisterHistoryHotkey();
-        else ApplyHistoryHotkey();
+        else
+        {
+            ApplyHistoryHotkey();
+            RefreshHealthIndicator();
+        }
     }
 
     public string? SetHistoryHotkeyEnabled(bool enabled) => ChangeHistoryHotkey(enabled, _historyModifiers, _historyKey);
@@ -253,10 +257,15 @@ public sealed partial class MainWindow
         UnregisterHistoryHotkey();
         (_historyHotkeyEnabled, _historyModifiers, _historyKey) = (enabled, modifiers, key);
         var registered = ApplyHistoryHotkey();
-        if (registered && SaveUiPreferences()) return null;
+        if (registered && SaveUiPreferences())
+        {
+            RefreshHealthIndicator();
+            return null;
+        }
         UnregisterHistoryHotkey();
         (_historyHotkeyEnabled, _historyModifiers, _historyKey) = previous;
         ApplyHistoryHotkey();
+        RefreshHealthIndicator();
         return registered ? "快捷键设置未保存，请重试。" : "此快捷键无法使用，请换一个组合。";
     }
 
@@ -275,7 +284,7 @@ public sealed partial class MainWindow
                 OpenSettings = () =>
                 {
                     BringToFront();
-                    Navigate(NavPage.Settings);
+                    NavigateSettings(SettingsTab.General);
                 },
                 SetTheme = ApplyThemePreference,
                 GetTheme = () => _themePreference,

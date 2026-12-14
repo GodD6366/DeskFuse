@@ -179,15 +179,21 @@ internal sealed class FileShelfWindow : Window
         root.RowDefinitions.Add(new RowDefinition());
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var header = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
-        AttachWindowMove(header);
-        var hide = Tool("收起暂存抽屉", "\uE711", () => onLocalClose());
-        hide.HorizontalAlignment = HorizontalAlignment.Left;
-        header.Children.Add(hide);
+        var title = new TextBlock { Text = "暂存抽屉", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        var grip = new Border { Background = new SolidColorBrush(Colors.Transparent), Child = title };
+        AttachWindowMove(grip);
+        header.ColumnDefinitions.Add(new ColumnDefinition());
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.Children.Add(grip);
+        var hide = Tool("关闭抽屉", "\uE711", () => onLocalClose());
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 4 };
         send = Tool("发送到设备", "\uE724", OpenSendMenu);
         expand = Tool("展开或收起文件列表", "\uE740", () => onExpandedChanged(!expanded));
         clear = Tool("清空暂存抽屉", "\uE74D", ClearShelf);
-        actions.Children.Add(send); actions.Children.Add(expand); actions.Children.Add(clear); header.Children.Add(actions);
+        actions.Children.Add(send); actions.Children.Add(expand); actions.Children.Add(clear); actions.Children.Add(hide);
+        Grid.SetColumn(actions, 1);
+        header.Children.Add(actions);
         root.Children.Add(header); Grid.SetRow(body, 1); root.Children.Add(body);
         receiving.Children.Add(receivingSpinner); receiving.Children.Add(receivingLabel);
         var footer = new StackPanel { Spacing = 4 }; footer.Children.Add(receiving); footer.Children.Add(status);
@@ -220,9 +226,9 @@ internal sealed class FileShelfWindow : Window
     {
         if (selectedId == id) return;
         preview?.Close();
-        if (selectedId != null && tilesById.TryGetValue(selectedId, out var previous)) previous.BorderBrush = null;
+        if (selectedId != null && tilesById.TryGetValue(selectedId, out var previous)) previous.Background = null;
         selectedId = id;
-        if (id != null && tilesById.TryGetValue(id, out var current)) current.BorderBrush = DFTheme.Brush("DFAccentBrush");
+        if (id != null && tilesById.TryGetValue(id, out var current)) current.Background = DFTheme.Brush("DFSelectionWashBrush");
     }
 
     private void HighContrastChanged(global::Windows.UI.ViewManagement.AccessibilitySettings sender, object args)
@@ -445,6 +451,10 @@ internal sealed class FileShelfWindow : Window
         receiving.Visibility = pending ? Visibility.Visible : Visibility.Collapsed;
         receivingSpinner.IsActive = pending;
         receivingLabel.Text = pending ? $"正在接收 {snapshot.ReceivingCount} 项…" : "";
+        send.Visibility = clear.Visibility = entries.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+        expand.Visibility = entries.Count == 0 && !expanded ? Visibility.Collapsed : Visibility.Visible;
+        ToolTipService.SetToolTip(expand, expanded ? "收起" : "展开全部");
+        AutomationProperties.SetName(expand, expanded ? "收起" : "展开全部");
         send.IsEnabled = !pending && entries.Count > 0;
         expand.IsEnabled = expanded || entries.Count > 0;
         clear.IsEnabled = entries.Count > 0;
@@ -467,25 +477,38 @@ internal sealed class FileShelfWindow : Window
             foreach (var entry in entries.AsEnumerable().Reverse())
             {
                 if (index % 4 == 0) tiles.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                var tile = new StackPanel { Spacing = 4, Background = new SolidColorBrush(Colors.Transparent) };
-                tile.Children.Add(Icon(entry, 58)); tile.Children.Add(Label(entry.Name, 12));
+                var tile = new StackPanel { Spacing = 4, Padding = new Thickness(4, 12, 4, 4), Background = new SolidColorBrush(Colors.Transparent) };
+                tile.Children.Add(Icon(entry, 48)); tile.Children.Add(Label(entry.Name, 11));
                 AttachDrag(tile, [entry]); AutomationProperties.SetName(tile, entry.Name);
-                var border = new Border { Child = tile, BorderThickness = new Thickness(2), CornerRadius = new CornerRadius(8) };
+                var remove = Tool($"从暂存抽屉移除 {entry.Name}", "\uE738", () => engine.ShelfRemove([entry.Id]));
+                remove.HorizontalAlignment = HorizontalAlignment.Right;
+                remove.VerticalAlignment = VerticalAlignment.Top;
+                var cell = new Grid();
+                cell.Children.Add(tile);
+                cell.Children.Add(remove);
+                var border = new Border { Child = cell, CornerRadius = new CornerRadius(9) };
                 tilesById[entry.Id] = border;
-                if (entry.Id == selectedId) border.BorderBrush = DFTheme.Brush("DFAccentBrush");
+                if (entry.Id == selectedId) border.Background = DFTheme.Brush("DFSelectionWashBrush");
                 Grid.SetColumn(border, index % 4); Grid.SetRow(border, index / 4); tiles.Children.Add(border); index++;
             }
             body.Children.Add(new ScrollViewer { Content = tiles, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
             return;
         }
         var stack = new Grid { Background = new SolidColorBrush(Colors.Transparent) };
+        stack.RowDefinitions.Add(new RowDefinition());
+        stack.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var face = entries.TakeLast(3).ToArray();
         for (int index = 0; index < face.Length; index++)
         {
             var image = Icon(face[index], 84);
             int depth = face.Length - 1 - index;
             image.RenderTransformOrigin = new global::Windows.Foundation.Point(.5, .7);
-            image.RenderTransform = new CompositeTransform { Rotation = -7 * depth, TranslateX = -7 * depth, TranslateY = -10 - 2 * depth };
+            image.RenderTransform = new CompositeTransform
+            {
+                Rotation = depth == 0 ? 0 : depth == 1 ? 12 : -13,
+                TranslateX = depth == 0 ? 0 : depth == 1 ? 24 : -24,
+                TranslateY = -4 * depth, ScaleX = 1 - .075 * depth, ScaleY = 1 - .075 * depth,
+            };
             stack.Children.Add(image);
             if (animateAddition)
             {
@@ -497,8 +520,17 @@ internal sealed class FileShelfWindow : Window
                 motion.Children.Add(settle); motion.Begin();
             }
         }
-        var caption = Label(entries.Count == 1 ? $"{entries[0].Name} · 空格预览" : $"{entries.Count} 项 · 拖出全部 · 空格预览", 12);
-        caption.VerticalAlignment = VerticalAlignment.Bottom; stack.Children.Add(caption);
+        var caption = new StackPanel { Spacing = 4 };
+        var name = Label(entries[^1].Name, 13);
+        name.MaxLines = 1;
+        name.FontWeight = Microsoft.UI.Text.FontWeights.Medium;
+        ToolTipService.SetToolTip(name, entries[^1].Name);
+        caption.Children.Add(name);
+        var hint = Label(pending ? "接收完成后即可拖出" : $"{entries.Count} 项 · 拖出全部 · 空格预览", 11);
+        hint.Opacity = .75;
+        caption.Children.Add(hint);
+        Grid.SetRow(caption, 1);
+        stack.Children.Add(caption);
         if (!pending) AttachDrag(stack, entries.ToArray());
         else stack.Tapped += (_, _) => FocusShelf();
         body.Children.Add(stack);
