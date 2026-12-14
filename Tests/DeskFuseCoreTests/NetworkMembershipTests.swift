@@ -264,6 +264,26 @@ struct NetworkMembershipTests {
         #expect(disk.trusted(deviceC)?.introducedBy == deviceA)
     }
 
+    @Test func meshIntroductionBetweenAuthenticationAndHelloCannotPreemptDirectPairing() async throws {
+        let temp = try MeshTestStore()
+        defer { temp.remove() }
+        let session = try await PairingSession.open(local: deviceB, role: .acceptor, directory: temp.directory,
+                                                    approval: .receiverConfirmation)
+        let connection = UUID()
+        _ = await session.authenticatedInitial(peer: deviceC, connection: connection)
+        let candidates = NetworkMeshPlanner.trustRecords(from: .init(members: [
+            .init(deviceID: deviceC, displayName: "C", trustedAtEpochSeconds: 1)
+        ]), local: deviceB, sender: deviceA)
+        try #require(candidates.count == 1)
+        let result = try await session.admitNetworkMembers(candidates)
+        #expect(result.added.isEmpty)
+        let hello = await session.receive(.hello(device: deviceC, role: .initiator, nonce: Data(repeating: 1, count: 32)),
+                                          peer: deviceC, connection: connection)
+        #expect(hello.snapshot.phase == .peerObserved)
+        #expect(try PeerTrustStore(directory: temp.directory).trusted(deviceC) == nil)
+        _ = await session.close()
+    }
+
     @Test func mainBonjourServiceNamesAreDistinctPerIntendedPeer() throws {
         let nameForB = NativeDiscovery.serviceName(identity: deviceA, purpose: .main, intendedPeer: deviceB)
         let nameForC = NativeDiscovery.serviceName(identity: deviceA, purpose: .main, intendedPeer: deviceC)

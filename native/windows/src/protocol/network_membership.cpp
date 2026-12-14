@@ -320,11 +320,12 @@ std::vector<TrustedPeerRecord> planMeshTrustRecords(
     const NetworkMembershipMessage& message,
     const DeviceId& local,
     const DeviceId& sender,
-    std::int64_t nowEpochSeconds) {
+    std::int64_t nowEpochSeconds,
+    std::optional<DeviceId> pairingPeer) {
     std::vector<TrustedPeerRecord> out;
     out.reserve(message.members.size());
     for (const auto& member : message.members) {
-        if (member.deviceId == local || member.deviceId == sender) continue;
+        if (member.deviceId == local || member.deviceId == sender || member.deviceId == pairingPeer) continue;
         TrustedPeerRecord rec;
         rec.deviceId = member.deviceId;
         rec.pairingContext = networkPairingContextId(local, member.deviceId, sender);

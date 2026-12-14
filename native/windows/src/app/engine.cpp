@@ -643,7 +643,7 @@ void Engine::run() {
                         *d.intendedPeer != identity_->deviceId || d.host.empty() || d.tcpPort == 0) {
                         continue;
                     }
-                    if (config_.trusted && d.deviceId == config_.peer) continue;
+                    if ((config_.trusted && d.deviceId == config_.peer) || d.deviceId == directPairingPeer()) continue;
                     if (now > d.lastSeenMs + 1000 || !trustStore_.findTrusted(d.deviceId) ||
                         manuallyDisconnected_.contains(d.deviceId)) continue;
                     auto& session = meshSessions_[d.deviceId];
@@ -3439,15 +3439,17 @@ void Engine::activateMain() {
     clipboardSuppressedUntil_ = 0;
     lastOfferedHash_.clear();
     peerTargets_.clear();
-    // Pairing sockets and listeners have no further purpose once the main is mutually ready.
-    pairingAsAcceptor_ = false;
-    pendingPairRequest_.reset();
-    pairingListener_.close();
-    pinnedListener_.close();
+    // A reconnect to another peer must not cancel an ongoing pairing.
+    if (pairCommitted_ && config_.peer == pairingPeer_) {
+        pairingAsAcceptor_ = false;
+        pendingPairRequest_.reset();
+        pairingListener_.close();
+        pinnedListener_.close();
+        closeLink(pinnedLink_, "main active");
+        closeLink(initialLink_, "main active");
+    }
     mainListener_.close();
     syncDiscoveryAdvertisements();
-    closeLink(pinnedLink_, "main active");
-    closeLink(initialLink_, "main active");
     peerTopology_ = 0;
     controllerLeaseId_ = Uuid{};
     controllerRequesting_ = false;
@@ -6133,7 +6135,7 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
     }
 
     const auto nowSec = static_cast<std::int64_t>(epochMs() / 1000);
-    const auto candidates = planMeshTrustRecords(msg, identity_->deviceId, sender, nowSec);
+    const auto candidates = planMeshTrustRecords(msg, identity_->deviceId, sender, nowSec, directPairingPeer());
     const auto added = trustStore_.trustNetworkMembers(candidates);
 
     // Record hint addresses for any currently trusted peer mentioned in roster.
@@ -6179,9 +6181,18 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
     updateSnapshot();
 }
 
+// A direct pairing has already chosen who listens. Mesh election must not
+// replace that listener between the endpoint announcement and mutual Ready.
+std::optional<DeviceId> Engine::directPairingPeer() const {
+    if (initialLink_) return initialLink_->tls.peerPin();
+    if (pinnedLink_) return pinnedLink_->tls.peerPin();
+    return std::nullopt;
+}
+
 void Engine::ensureMeshSession(const DeviceId& peerId,
                                const std::vector<std::string>& hintAddresses) {
-    if (!identity_ || !trustStore_.findTrusted(peerId) || manuallyDisconnected_.contains(peerId)) return;
+    if (!identity_ || !trustStore_.findTrusted(peerId) || manuallyDisconnected_.contains(peerId) ||
+        peerId == directPairingPeer()) return;
     const auto now = nowMs();
     const auto sanitizedHints = sanitizeHintAddresses(hintAddresses);
     for (const auto& h : sanitizedHints) discovery_.probeHost(h, now, true);
@@ -6621,6 +6632,7 @@ void Engine::tickMeshSessions(std::uint64_t now) {
                 }
             }
         } else {
+            if (peerId == directPairingPeer()) continue;
             // Re-arm mesh connection according to deterministic role election.
             if (!shouldDialMeshPeer(identity_->deviceId, peerId)) {
                 if (!session.listener.isOpen()) beginMeshListen(session);

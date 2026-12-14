@@ -40,10 +40,12 @@ struct NetworkMeshPairingTests {
         return models.enumerated().map { index, model in
             let peers = model.peers.map { peer in
                 let session = model.pool.session(for: peer.deviceID)
-                let state = session.map { $0.mainActive ? "active" : "session" } ?? "none"
+                let state = session.map {
+                    "phase=\($0.mainSnapshot?.phase.rawValue ?? "-") port=\($0.port ?? 0) reason=\($0.mainSnapshot?.reason ?? "-") error=\($0.mainError ?? "-")"
+                } ?? "none"
                 return "\(names[peer.deviceID] ?? "?")=\(state)"
             }
-            return "\(model.identity.flatMap { names[$0.deviceID] } ?? "\(index)"): peers[\(peers.joined(separator: " "))] pairingRequest=\(model.pairingRequest != nil)"
+            return "\(model.identity.flatMap { names[$0.deviceID] } ?? "\(index)"): peers[\(peers.joined(separator: " "))] pairing=\(String(describing: model.snapshot?.phase)) request=\(model.pairingRequest != nil) stop=\(model.node?.stopReason ?? "-") error=\(model.diagnosticError ?? "-")"
         }.joined(separator: "\n")
     }
 
@@ -300,16 +302,82 @@ struct NetworkMeshPairingTests {
         await modelC.close()
     }
 
-    @Test func leavingNetworkCompletelyAndRejoiningReAdmitsOtherMeshPeers() async throws {
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func directPairingTakesOverStaleMeshAttempts(mode: MainTransportMode) async throws {
+        let root = try makeTempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
+        let c = DevicesModel(directory: root.appendingPathComponent("C"), ephemeral: true)
+        let models = [a, c]
+        for model in models { model.mainTransport = mode; await model.start() }
+        do {
+            try await pairAndConnect(initiator: a, acceptor: c, all: models)
+            let oldA = try #require(c.peers.first)
+            let oldC = try #require(a.peers.first)
+            await c.forgetAll()
+            await a.forgetAll()
+            await c.beginAccepting(bindHost: .ipv4(.loopback))
+            a.remotePort = String(try #require(c.port))
+            await a.beginConnecting()
+            try await waitUntil("re-pair request", models: models) { c.pairingRequest != nil }
+
+            // Reproduce a late Mesh dial still discovering A when C must start listening.
+            let staleDialer = try #require(c.createSession(oldA))
+            let dial = Task {
+                await staleDialer.begin(accepting: false, bindHost: nil, endpoint: nil,
+                                        mode: mode, discoverOnly: true)
+            }
+            defer { dial.cancel() }
+            try await waitUntil("mesh discovery started", models: models) { staleDialer.busy }
+
+            // Hold the real endpoint until a competing listener has claimed A's slot.
+            let pairing = try #require(a.node)
+            let deliver = pairing.onMainEndpoint
+            var announced: (NWEndpoint.Host, UInt16)?
+            pairing.onMainEndpoint = { announced = ($0, $1) }
+            c.approvePairing(try #require(c.pairingRequest))
+            try await waitUntil("listener announced", models: models) { announced != nil }
+            let (host, port) = try #require(announced)
+            let peer = try #require(a.peers.first)
+            let listener = try #require(a.createSession(peer))
+            await listener.begin(accepting: true, bindHost: .ipv4(.loopback), endpoint: nil, mode: mode)
+            try #require(listener.mainSnapshot?.phase == .waiting)
+            deliver(host, port)
+            try await waitUntil("direct main ready", models: models) {
+                a.pool.session(for: oldC.deviceID)?.mainActive == true &&
+                c.pool.session(for: oldA.deviceID)?.mainActive == true
+            }
+            #expect(!listener.hasMainAttempt)
+            #expect(!staleDialer.hasMainAttempt)
+            dial.cancel()
+            await dial.value
+            await c.stopPairing()
+
+            // A queued task from before leave must not replace the live peer's new context.
+            let active = try #require(c.pool.session(for: oldA.deviceID))
+            let newContext = active.peer.pairingContextID
+            try #require(newContext != oldA.pairingContextID)
+            await c.ensureMeshSession(for: oldA)
+            #expect(active.peer.pairingContextID == newContext)
+            #expect(active.mainActive)
+        } catch {
+            for model in models { await model.close() }
+            throw error
+        }
+        for model in models { await model.close() }
+    }
+
+    @Test(arguments: [MainTransportMode.automatic, .tcp])
+    func leavingNetworkCompletelyAndRejoiningReAdmitsOtherMeshPeers(mode: MainTransportMode) async throws {
         let root = try makeTempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
 
         let modelA = DevicesModel(directory: root.appendingPathComponent("A"), ephemeral: true)
         let modelB = DevicesModel(directory: root.appendingPathComponent("B"), ephemeral: true)
         let modelC = DevicesModel(directory: root.appendingPathComponent("C"), ephemeral: true)
-        modelA.mainTransport = .automatic
-        modelB.mainTransport = .automatic
-        modelC.mainTransport = .automatic
+        modelA.mainTransport = mode
+        modelB.mainTransport = mode
+        modelC.mainTransport = mode
 
         await modelA.start()
         await modelB.start()
