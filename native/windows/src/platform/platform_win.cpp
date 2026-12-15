@@ -4,6 +4,9 @@
 #include <objbase.h>
 #include <combaseapi.h>
 #include <windows.h>
+#include <physicalmonitorenumerationapi.h>
+#include <highlevelmonitorconfigurationapi.h>
+#include <wbemidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <wincodec.h>
@@ -14,6 +17,7 @@
 #include <future>
 #include <thread>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -397,6 +401,155 @@ std::string displayIdFor(const std::wstring& device) {
     if (slash != std::wstring::npos) shortened = shortened.substr(slash + 1);
     return wideToUtf8(shortened.empty() ? device : shortened);
 }
+
+// Both backends use the display selected by the input lease, never a default panel.
+DWORD steppedBrightness(DWORD low, DWORD current, DWORD high, int steps) {
+    const double delta = std::max(1.0, (high - low) / 16.0) * steps;
+    return static_cast<DWORD>(std::clamp(std::round(current + delta), double(low), double(high)));
+}
+
+auto bstr(const wchar_t* value) {
+    return std::unique_ptr<OLECHAR, decltype(&SysFreeString)>(SysAllocString(value), SysFreeString);
+}
+
+struct WmiValue : VARIANT {
+    WmiValue() { VariantInit(this); }
+    ~WmiValue() { VariantClear(this); }
+};
+
+// Laptop panels typically expose WMI brightness instead of DDC/CI.
+bool adjustPanel(const wchar_t* device, int steps, const std::atomic<unsigned>& epoch, unsigned request) {
+    DISPLAY_DEVICEW panel{};
+    panel.cb = sizeof(panel);
+    if (!EnumDisplayDevicesW(device, 0, &panel, EDD_GET_DEVICE_INTERFACE_NAME)) return false;
+    // \\?\DISPLAY#model#instance#{GUID} -> DISPLAY\model\instance_N (WMI).
+    std::wstring prefix(panel.DeviceID);
+    const auto suffix = prefix.rfind(L"#{");
+    if (!prefix.starts_with(L"\\\\?\\") || suffix == std::wstring::npos || suffix <= 4) return false;
+    prefix = prefix.substr(4, suffix - 4) + L"_";
+    std::replace(prefix.begin(), prefix.end(), L'#', L'\\');
+
+    ComPtr<IWbemLocator> locator;
+    ComPtr<IWbemServices> services;
+    if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IWbemLocator, reinterpret_cast<void**>(locator.put()))) ||
+        FAILED(locator->ConnectServer(bstr(L"ROOT\\WMI").get(), nullptr, nullptr, nullptr,
+                                      WBEM_FLAG_CONNECT_USE_MAX_WAIT, nullptr, nullptr, services.put())) ||
+        FAILED(CoSetProxyBlanket(services.get(), RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                                 RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE))) return false;
+    ComPtr<IEnumWbemClassObject> rows;
+    if (FAILED(services->ExecQuery(bstr(L"WQL").get(),
+            bstr(L"SELECT * FROM WmiMonitorBrightness WHERE Active = TRUE").get(),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, rows.put()))) return false;
+    while (epoch == request) {
+        ComPtr<IWbemClassObject> row;
+        ULONG count = 0;
+        if (rows->Next(1000, 1, row.put(), &count) != S_OK || count != 1) break;
+        WmiValue name, current, path;
+        if (FAILED(row->Get(L"InstanceName", 0, &name, nullptr, nullptr)) || name.vt != VT_BSTR || !name.bstrVal ||
+            _wcsnicmp(name.bstrVal, prefix.c_str(), prefix.size()) != 0 ||
+            FAILED(row->Get(L"CurrentBrightness", 0, &current, nullptr, nullptr)) || current.vt != VT_UI1 ||
+            FAILED(row->Get(L"__RELPATH", 0, &path, nullptr, nullptr)) || path.vt != VT_BSTR || !path.bstrVal) continue;
+        // Reuse WMI's escaped instance key for the corresponding methods object.
+        const std::wstring instance(path.bstrVal);
+        const auto dot = instance.find(L'.');
+        if (dot == std::wstring::npos) return false;
+        const auto target = L"WmiMonitorBrightnessMethods" + instance.substr(dot);
+        const auto method = bstr(L"WmiSetBrightness");
+        ComPtr<IWbemClassObject> type, signature, args, result;
+        WmiValue timeout, value, status;
+        timeout.vt = VT_I4;
+        timeout.lVal = 0;
+        value.vt = VT_UI1;
+        value.bVal = static_cast<BYTE>(steppedBrightness(0, current.bVal, 100, steps));
+        return SUCCEEDED(services->GetObject(bstr(L"WmiMonitorBrightnessMethods").get(), 0, nullptr, type.put(), nullptr)) &&
+               SUCCEEDED(type->GetMethod(method.get(), 0, signature.put(), nullptr)) &&
+               SUCCEEDED(signature->SpawnInstance(0, args.put())) &&
+               SUCCEEDED(args->Put(L"Timeout", 0, &timeout, 0)) &&
+               SUCCEEDED(args->Put(L"Brightness", 0, &value, 0)) && epoch == request &&
+               SUCCEEDED(services->ExecMethod(bstr(target.c_str()).get(), method.get(), 0, nullptr,
+                                              args.get(), result.put(), nullptr)) && result &&
+               SUCCEEDED(result->Get(L"ReturnValue", 0, &status, nullptr, nullptr)) &&
+               status.vt == VT_I4 && status.lVal == 0;
+    }
+    return false;
+}
+
+// Monitor calls can take longer than an input tick. Coalesce held-key repeats
+// on one worker and discard pending changes when the lease is released.
+class BrightnessWorker {
+  public:
+    ~BrightnessWorker() {
+        {
+            std::lock_guard lock(mutex_);
+            ++epoch_;
+            stopping_ = true;
+        }
+        ready_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void cancel() {
+        std::lock_guard lock(mutex_);
+        ++epoch_;
+        steps_ = 0;
+    }
+
+    void enqueue(const std::string& display, const RECT& bounds, int step) {
+        std::lock_guard lock(mutex_);
+        if (!worker_.joinable()) worker_ = std::thread([this] { run(); });
+        display_ = display;
+        point_ = {bounds.left, bounds.top};
+        steps_ = std::clamp(steps_ + step, -16, 16);
+        ready_.notify_one();
+    }
+
+  private:
+    void run() {
+        const auto com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        for (;;) {
+            std::unique_lock lock(mutex_);
+            ready_.wait(lock, [&] { return stopping_ || steps_ != 0; });
+            if (stopping_) break;
+            const auto display = display_;
+            const auto point = point_;
+            const auto steps = std::exchange(steps_, 0);
+            const auto request = epoch_.load();
+            lock.unlock();
+            try {
+                const auto monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONULL);
+                MONITORINFOEXW info{};
+                info.cbSize = sizeof(info);
+                if (!monitor || !GetMonitorInfoW(monitor, &info) || displayIdFor(info.szDevice) != display) continue;
+                PHYSICAL_MONITOR physical{};
+                DWORD count = 0;
+                bool adjusted = false;
+                if (GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &count) && count == 1 &&
+                    GetPhysicalMonitorsFromHMONITOR(monitor, 1, &physical)) {
+                    DWORD low = 0, current = 0, high = 0;
+                    const auto handle = physical.hPhysicalMonitor;
+                    if (GetMonitorBrightness(handle, &low, &current, &high) && low < high && epoch_ == request)
+                        adjusted = SetMonitorBrightness(handle, steppedBrightness(low, current, high, steps)) != FALSE;
+                    DestroyPhysicalMonitor(handle);
+                }
+                if (!adjusted && SUCCEEDED(com) && epoch_ == request)
+                    adjustPanel(info.szDevice, steps, epoch_, request);
+            } catch (...) {
+                // A monitor disappearing must not interrupt keyboard and mouse input.
+            }
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::thread worker_;
+    std::atomic<unsigned> epoch_{0};
+    bool stopping_ = false;
+    std::string display_;
+    POINT point_{};
+    int steps_ = 0;
+};
 
 double monitorDpiScale(HMONITOR monitor) {
     using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
@@ -1237,6 +1390,15 @@ class Win32Platform final : public Platform {
                 case InjectionEvent::Kind::keyUp:
                 case InjectionEvent::Kind::keyRepeat: {
                     if (event.control.type != InputControl::Type::key) break;
+                    if (event.control.page == macAuxPage) {
+                        // NX_KEYTYPE_BRIGHTNESS_UP / DOWN. Other auxiliary usages
+                        // must never alias ordinary page-7 keys (e.g. Caps -> A).
+                        const auto key = event.control.usage;
+                        if (haveBounds && event.kind != InjectionEvent::Kind::keyUp && (key == 2 || key == 3))
+                            brightness_.enqueue(batch.displayId, bounds, key == 2 ? 1 : -1);
+                        break;
+                    }
+                    if (event.control.page != 7) break;
                     const auto it = hidScans().find(event.control.usage);
                     if (it == hidScans().end()) break;
                     INPUT input{};
@@ -1283,6 +1445,7 @@ class Win32Platform final : public Platform {
     }
 
     void releaseInput() override {
+        brightness_.cancel();
         std::vector<INPUT> inputs;
         for (auto key : pressedKeys_) {
             INPUT input{};
@@ -1475,6 +1638,7 @@ class Win32Platform final : public Platform {
         if (captureCallback_) captureCallback_(event);
     }
 
+    BrightnessWorker brightness_;
     std::thread captureThread_;
     std::atomic<bool> captureActive_{false};
     std::function<void(const CaptureEvent&)> captureCallback_;
