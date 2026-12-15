@@ -232,6 +232,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         let root = HistoryPanelView(
             model: model,
             onCopy: { [weak self] id in self?.requestCopy(id, paste: false, plainText: false) },
+            onCommitSelection: { [weak self] in self?.commitSelection(paste: true) },
             onPaste: { [weak self] id in self?.requestCopy(id, paste: true, plainText: false) },
             onPastePlainText: { [weak self] id in self?.requestCopy(id, paste: true, plainText: true) },
             onSave: { [weak self] entry in self?.saveEntry(entry) },
@@ -712,8 +713,8 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                 if editingText, (fieldEditor?.selectedRange.length ?? 0) > 0 {
                     return false
                 }
-                if let entry = model.selectedEntry {
-                    requestCopy(entry.id, paste: false, plainText: false)
+                if model.selectedEntry != nil {
+                    commitSelection(paste: false)
                     return true
                 }
             }
@@ -743,14 +744,14 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
         // Return pastes; Option+Return copies without pasting.
         if event.keyCode == 36 || event.keyCode == 76 {
-            if modifiers.isEmpty, let entry = model.selectedEntry {
-                requestCopy(entry.id, paste: true, plainText: false)
+            if modifiers.isEmpty || modifiers == .option {
+                commitSelection(paste: modifiers.isEmpty)
                 return true
             }
-            if modifiers == .option, let entry = model.selectedEntry {
-                requestCopy(entry.id, paste: false, plainText: false)
-                return true
-            }
+        }
+        if event.keyCode == 49, modifiers.isEmpty, !editingText, model.batchMode {
+            if let id = model.selection { model.click(id) }
+            return true
         }
 
         // 未聚焦搜索框时敲击可打印字符，自动聚焦搜索框并把本次按键输入进去。
@@ -780,7 +781,9 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             if model.dismissBubblePreview() {
                 return true
             }
-            if !model.query.isEmpty {
+            if model.batchMode {
+                model.toggleBatchMode()
+            } else if !model.query.isEmpty {
                 model.query = ""
             } else if model.listID != nil || model.favoritesOnly || model.selectedKind != nil {
                 model.selectFilter()
@@ -839,7 +842,14 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
     // MARK: - Copy & Paste (含纯文本粘贴与跨设备按需拉取)
 
-    private func requestCopy(_ id: UUID, paste: Bool, plainText: Bool) {
+    private func commitSelection(paste: Bool) {
+        guard !model.copying else { return }
+        let ids = model.batchMode ? model.batch.ids : []
+        guard let id = model.batchMode ? ids.first : model.selection else { return }
+        requestCopy(id, paste: paste, plainText: false, batch: ids)
+    }
+
+    private func requestCopy(_ id: UUID, paste: Bool, plainText: Bool, batch: [UUID] = []) {
         model.dismissDockHoverPreview(suppressPointer: true)
         guard model.actionGeneration(for: id) != nil else { return }
         actionTask?.cancel()
@@ -847,7 +857,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         actionToken = token
         actionTask = Task { [weak self] in
             guard let self else { return }
-            await self.copy(id, paste: paste, plainText: plainText, token: token)
+            await self.copy(id, paste: paste, plainText: plainText, token: token, batch: batch)
             if self.actionToken == token { self.actionTask = nil }
         }
     }
@@ -879,7 +889,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func copy(_ id: UUID, paste: Bool, plainText: Bool, token: UUID) async {
+    private func copy(_ id: UUID, paste: Bool, plainText: Bool, token: UUID, batch: [UUID]) async {
         guard isActionAdmitted(token) else { return }
         guard !runtime.isStopping else {
             model.showStatus("DeskFuse 正在退出，未复制。", error: true)
@@ -892,7 +902,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             }
         }
         do {
-            if plainText {
+            if batch.count > 1 {
+                try await runtime.copyOrdered(batch) {
+                    self.isActionAdmitted(token) && self.model.batch.ids == batch
+                }
+            } else if plainText {
                 let materialized = try await ensureLocalMaterialized(id, token: token)
                 guard isActionAdmitted(token) else { return }
                 let text = materialized.bytes["public.utf8-plain-text"]
@@ -910,6 +924,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                 }
             }
         } catch is CancellationError {
+            return
+        } catch let failure as OrderedClipboardError {
+            guard isActionAdmitted(token) else { return }
+            model.showStatus(failure.message, error: true)
             return
         } catch let failure as HistoryPanelActionFailure {
             guard actionToken == token else { return }
