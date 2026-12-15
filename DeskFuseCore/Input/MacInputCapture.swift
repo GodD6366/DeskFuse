@@ -676,10 +676,14 @@ public final class MacInputCapture: Sendable {
                 // A new tap is enabled even before its run loop starts. Keep the
                 // local parking warp out of the remote motion queue.
                 CGEvent.tapEnable(tap: tap, enable: false)
-                // Dock swipes and pinch reach a session tap; a HID tap may not see them.
-                // Without it gestures simply stay local, as before.
+                // Also catch auxiliary keys synthesized after the HID tap. Keys
+                // already consumed at HID never reach this session tap.
+                var sessionMask = MacGestureField.tapMask
+                if forwardsAux && !sessionFallback {
+                    sessionMask |= CGEventMask(1) << MacAuxiliaryKey.type.rawValue
+                }
                 let gestureTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-                                                   eventsOfInterest: MacGestureField.tapMask, callback: callback, userInfo: userInfo)
+                                                   eventsOfInterest: sessionMask, callback: callback, userInfo: userInfo)
                 let gestureSource = gestureTap.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
                 if gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
                 MacEventSuppression.clear()

@@ -375,7 +375,7 @@ InputControl InputControl::mouseButton(std::uint8_t index) {
 bool InputControl::valid() const {
     if (type == Type::key) {
         if (page == 0xFF && usage == 3) return true;
-        if (page == 0xFF01 && usage <= 23) return true;
+        if (page == macAuxPage && usage <= 23) return true;
         return page == 7 && usage >= 0x04 && usage <= 0xE7;
     }
     return button < 32;

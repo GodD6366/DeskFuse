@@ -439,11 +439,14 @@ public final class MacCGEventSink: InputBatchSink {
     private var submittedHeld: Set<InputControl> = []
     private let destination: MacInputDestination
     private let tracksCursor: Bool
+    private let displayID: CGDirectDisplayID?
+    private var brightness = MacDisplayBrightness()
     public init(bounds: CGRect, initialLocation: CGPoint, destination: MacInputDestination = .hid,
-                tracksCursor: Bool = false) throws {
+                tracksCursor: Bool = false, displayID: CGDirectDisplayID? = nil) throws {
         builder = try MacInputEventBuilder(bounds: bounds, initialLocation: initialLocation)
         self.destination = destination
         self.tracksCursor = tracksCursor
+        self.displayID = displayID
     }
     public func apply(_ injections: [InputInjection]) throws {
         guard !injections.isEmpty else { return }
@@ -491,6 +494,7 @@ public final class MacCGEventSink: InputBatchSink {
             return
         }
         if case .hid = destination {
+            if let displayID, brightness.handle(prepared.mutation, on: displayID) { return }
             if let latched = prepared.capsLockState, !MacCapsLockState.set(latched) { throw MacInputError.capsDeliveryFailed }
             let specialty = InputControl.key(page: InputControl.macAuxPage, usage: 4)
             switch prepared.mutation {

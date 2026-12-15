@@ -2517,7 +2517,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             return (display.id, {
                 let sink = try MacCGEventSink(
                     bounds: CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height),
-                    initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y)
+                    initialLocation: CGPoint(x: bounds.center.x, y: bounds.center.y),
+                    displayID: CGDirectDisplayID(display.id)
                 )
                 if let mouseContext { return MouseIntentBatchSink(sink: sink, context: mouseContext) }
                 return sink
