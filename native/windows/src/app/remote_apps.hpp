@@ -28,6 +28,6 @@ std::vector<AppWindow> windowsForApp(const WindowsApp& app);
 bool launchWindowsApp(const WindowsApp& app);
 bool activateAppWindow(const AppWindow& window);
 bool refreshAppWindow(AppWindow& window);
-bool appOwnsInput(const AppWindow& window, int x, int y, bool pointer);
+bool appOwnsInput(const AppWindow& window, int x, int y, bool pointer, bool mouseDown);
 
 }  // namespace dfw

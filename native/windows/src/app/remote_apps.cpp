@@ -179,9 +179,11 @@ bool refreshAppWindow(AppWindow& window) {
     return window.width > 0 && window.height > 0;
 }
 
-bool appOwnsInput(const AppWindow& window, int x, int y, bool pointer) {
+bool appOwnsInput(const AppWindow& window, int x, int y, bool pointer, bool mouseDown) {
     const HWND hwnd = reinterpret_cast<HWND>(static_cast<std::uintptr_t>(window.id));
-    if (GetForegroundWindow() != hwnd || !IsWindowEnabled(hwnd)) return false;
+    // Windows can deny SetForegroundWindow. A real button press on an exposed
+    // part of this window can still activate it. Never bypass the hit test.
+    if (!IsWindowEnabled(hwnd) || (GetForegroundWindow() != hwnd && !(pointer && mouseDown))) return false;
     return !pointer || GetAncestor(WindowFromPoint(POINT{x, y}), GA_ROOT) == hwnd;
 }
 }  // namespace dfw

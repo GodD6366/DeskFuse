@@ -138,7 +138,7 @@ class RemoteHost {
     void startApp(const DeviceId& peer, const std::string& sessionID, WindowsApp app,
                   std::uint32_t windowID, const std::string& quality);
     void beginSession(const DeviceId& peer, const std::string& sessionID, const std::string& quality);
-    bool resolveInputTarget(RemotePixelPoint* point = nullptr, double x = 0, double y = 0);
+    bool resolveInputTarget(RemotePixelPoint* point = nullptr, double x = 0, double y = 0, bool mouseDown = false);
     void startDesktop(const DeviceId& peer, const std::string& sessionID,
                       std::uint32_t displayID, const std::string& quality);
     void switchDisplay(const DeviceId& peer, const std::string& sessionID,
@@ -157,6 +157,7 @@ class RemoteHost {
     void handleKey(const Json& request);
     void handleText(const Json& request);
     void handleSystemShortcut(const Json& request);
+    void suspendAppInput();
     void releaseInput();
     bool matchesActivePeerAndSession(const DeviceId& peer, const std::string& sessionID) const;
 
@@ -172,6 +173,7 @@ class RemoteHost {
     std::thread listWorker_;
     std::thread appListWorker_;
 
+    std::mutex inputMutex_;
     mutable std::mutex stateMutex_;
     DeviceId activePeer_{};
     bool hasActivePeer_ = false;
