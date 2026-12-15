@@ -371,6 +371,7 @@ class Engine {
     struct LeaseState {
         DeviceId peer{};
         Binding binding;
+        bool macAux = false;
         Uuid leaseId{};
         std::string displayId;
         std::uint64_t topology = 0;
