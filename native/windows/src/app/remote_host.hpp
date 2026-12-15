@@ -12,6 +12,8 @@
 #include "common/json.hpp"
 
 #ifdef _WIN32
+#include "app/native_api.h"
+#include "app/remote_apps.hpp"
 #include <atomic>
 #include <functional>
 #include <mutex>
@@ -105,6 +107,8 @@ class RemoteHost {
     using InputAllowed = std::function<bool()>;
     using Log = std::function<void(const std::string&, const char*, const char*)>;
 
+    inline static std::atomic<DfwWindowCapture> windowCapture{nullptr};
+
     RemoteHost(Send send, InputAllowed inputAllowed, Log log);
     ~RemoteHost();
 
@@ -130,6 +134,11 @@ class RemoteHost {
 
   private:
     void listDisplays(const DeviceId& peer, const std::string& requestID);
+    void listApplications(const DeviceId& peer, const std::string& requestID);
+    void startApp(const DeviceId& peer, const std::string& sessionID, WindowsApp app,
+                  std::uint32_t windowID, const std::string& quality);
+    void beginSession(const DeviceId& peer, const std::string& sessionID, const std::string& quality);
+    bool resolveInputTarget(RemotePixelPoint* point = nullptr, double x = 0, double y = 0);
     void startDesktop(const DeviceId& peer, const std::string& sessionID,
                       std::uint32_t displayID, const std::string& quality);
     void switchDisplay(const DeviceId& peer, const std::string& sessionID,
@@ -161,6 +170,7 @@ class RemoteHost {
     std::thread captureThread_;
     std::mutex listWorkerMutex_;
     std::thread listWorker_;
+    std::thread appListWorker_;
 
     mutable std::mutex stateMutex_;
     DeviceId activePeer_{};
@@ -168,6 +178,9 @@ class RemoteHost {
     std::string sessionID_;
     std::string quality_ = "balanced";
     Display display_;
+    std::map<DeviceId, WindowsCatalog> catalogs_;
+    std::optional<WindowsApp> app_;
+    AppWindow window_;
     bool inputPermitted_ = true;
     double scrollRemainderX_ = 0.0;
     double scrollRemainderY_ = 0.0;
