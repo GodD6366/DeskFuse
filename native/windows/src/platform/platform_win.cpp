@@ -1705,19 +1705,68 @@ class Win32Platform final : public Platform {
 Win32Platform* Win32Platform::captureOwner_ = nullptr;
 Win32Platform* Win32Platform::edgeOwner_ = nullptr;
 
+// ShowCursor is tied to an input queue. Own only the parked pixel so another
+// application's WM_SETCURSOR cannot expose the local pointer during capture.
+class CaptureCursor {
+  public:
+    bool park(POINT& frozen) {
+        if (!GetCursorPos(&origin_)) return false;
+        WNDCLASSW cls{};
+        cls.hInstance = instance_;
+        cls.lpszClassName = className_;
+        cls.lpfnWndProc = windowProc;
+        cls.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        registered_ = RegisterClassW(&cls) != 0;
+        if (!registered_) return false;
+
+        const int x = GetSystemMetrics(SM_CXSCREEN) / 2;
+        const int y = GetSystemMetrics(SM_CYSCREEN) / 2;
+        window_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST,
+                                  className_, L"", WS_POPUP, x, y, 1, 1, nullptr, nullptr, instance_, nullptr);
+        // Alpha zero would let hit testing through to the window underneath.
+        if (!window_ || !SetLayeredWindowAttributes(window_, 0, 1, LWA_ALPHA)) return false;
+        if (!SetCursorPos(x, y)) return false;
+        moved_ = true;
+        // Clipping and DPI conversion can change the actual parking point.
+        if (!GetCursorPos(&frozen) ||
+            !SetWindowPos(window_, HWND_TOPMOST, frozen.x, frozen.y, 1, 1, SWP_NOACTIVATE | SWP_SHOWWINDOW))
+            return false;
+        SetCursor(nullptr);
+        return true;
+    }
+
+    ~CaptureCursor() {
+        if (window_) DestroyWindow(window_);
+        if (registered_) UnregisterClassW(className_, instance_);
+        if (moved_) SetCursorPos(origin_.x, origin_.y);
+    }
+
+  private:
+    static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+        if (message == WM_SETCURSOR) {
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+    static constexpr auto className_ = L"DeskFuse.CaptureCursor";
+    HINSTANCE instance_ = GetModuleHandleW(nullptr);
+    HWND window_ = nullptr;
+    POINT origin_{};
+    bool registered_ = false;
+    bool moved_ = false;
+};
+
 void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& started) {
     captureThreadId_ = GetCurrentThreadId();
+    // Park before installing WH_MOUSE_LL. Restore after unhooking on all exits.
+    CaptureCursor cursor;
+    if (!cursor.park(freezePoint_)) {
+        started->set_value(false);
+        return;
+    }
     captureOwner_ = this;
-    // Warp the OS cursor to the primary monitor center BEFORE installing WH_MOUSE_LL
-    // so suppressed WM_MOUSEMOVE events report clean deltas relative to freezePoint_
-    // without being clipped by any screen edge.
-    const int cx = std::max(1, GetSystemMetrics(SM_CXSCREEN)) / 2;
-    const int cy = std::max(1, GetSystemMetrics(SM_CYSCREEN)) / 2;
-    SetCursorPos(cx, cy);
-    freezePoint_.x = cx;
-    freezePoint_.y = cy;
-    POINT actual{};
-    if (GetCursorPos(&actual)) freezePoint_ = actual;
 
     HINSTANCE instance = GetModuleHandleW(nullptr);
     keyboardHandle_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, instance, 0);

@@ -8,8 +8,16 @@ import Foundation
 /// WindowServer background cursor opt-in so a background DeskFuse process can
 /// hide/restore the local pointer during remote control without stealing focus.
 enum MacBackgroundCursor {
+    // Disassociation and the hide count belong to the process, not to a tap.
+    // A retiring capture must finish its return warp before the next one parks.
+    static let ownership = NSLock()
     private typealias DefaultConnectionFn = @convention(c) () -> Int32
     private typealias SetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    // Swift no longer exposes this query. Position recovery works without it.
+    private typealias VisibilityFn = @convention(c) () -> boolean_t
+    private static let visibility = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGCursorIsVisible")
+        .map { unsafeBitCast($0, to: VisibilityFn.self) }
+    static var isVisible: Bool? { visibility.map { $0() != 0 } }
 
     private static let api: (connection: DefaultConnectionFn, setProperty: SetConnectionPropertyFn)? = {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -39,6 +47,56 @@ enum MacBackgroundCursor {
     static func hideForCapture(enableBackground: () -> Bool = enable,
                                hide: () -> Bool = { CGDisplayHideCursor(CGMainDisplayID()) == .success }) throws {
         guard enableBackground(), hide() else { throw MacCaptureError.cursorUnavailable }
+    }
+}
+
+/// Used only by the capture thread and its own run-loop timer.
+private final class MacParkedCursor: @unchecked Sendable {
+    private let point: CGPoint
+    private var hidden = false
+    private var lastCheck: UInt64 = 0
+    private var wasVisible = false
+
+    init(near origin: CGPoint) throws {
+        point = MacInputCapture.parkingPoint(near: origin)
+        try MacBackgroundCursor.parkAndHide(
+            disassociate: { CGAssociateMouseAndMouseCursorPosition(0) == .success },
+            park: { CGWarpMouseCursorPosition(self.point) == .success },
+            hide: { try MacBackgroundCursor.hideForCapture() }
+        )
+        hidden = true
+    }
+
+    func maintain(now: UInt64) -> Bool {
+        guard now >= lastCheck + 150 else { return true }
+        lastCheck = now
+        // Full-screen transitions and tap resets can move a disassociated
+        // pointer back into the Dock or menu bar, which can draw its own cursor.
+        let displaced = CGEvent(source: nil).map { event in
+            abs(event.location.x - point.x) > 1 || abs(event.location.y - point.y) > 1
+        } ?? false
+        if displaced {
+            guard CGAssociateMouseAndMouseCursorPosition(0) == .success,
+                  CGWarpMouseCursorPosition(point) == .success else { return false }
+        }
+        // Treat the legacy visibility query as a hint only. Refresh once per
+        // visible interval and balance our previous hide before taking another.
+        let visible = MacBackgroundCursor.isVisible ?? displaced
+        defer { wasVisible = visible }
+        guard visible, !wasVisible else { return true }
+        guard restoreVisibility() else { return false }
+        do {
+            try MacBackgroundCursor.hideForCapture()
+            hidden = true
+            return true
+        } catch { return false }
+    }
+
+    func restoreVisibility() -> Bool {
+        guard hidden else { return true }
+        guard CGDisplayShowCursor(CGMainDisplayID()) == .success else { return false }
+        hidden = false
+        return true
     }
 }
 
@@ -633,6 +691,13 @@ public final class MacInputCapture: Sendable {
         let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn, forwardsAux = forwardsAux, forwardsTrackpad = forwardsTrackpad
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             let thread = Thread {
+                guard MacBackgroundCursor.ownership.lock(before: Date(timeIntervalSinceNow: 0.05)) else {
+                    lifetime.state.withLock { $0.finished = true }
+                    buffer.stop()
+                    completion.resume(throwing: MacCaptureError.cursorUnavailable)
+                    return
+                }
+                defer { MacBackgroundCursor.ownership.unlock() }
                 defer {
                     buffer.stop()
                     // An early exit never hid the cursor; still honour a registered return point.
@@ -688,13 +753,10 @@ public final class MacInputCapture: Sendable {
                 if gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
                 MacEventSuppression.clear()
                 let origin = CGEvent(source: nil)?.location
+                let cursor: MacParkedCursor
                 do {
                     guard let origin else { throw MacCaptureError.cursorUnavailable }
-                    try MacBackgroundCursor.parkAndHide(
-                        disassociate: { CGAssociateMouseAndMouseCursorPosition(0) == .success },
-                        park: { CGWarpMouseCursorPosition(Self.parkingPoint(near: origin)) == .success },
-                        hide: { try MacBackgroundCursor.hideForCapture() }
-                    )
+                    cursor = try MacParkedCursor(near: origin)
                 } catch {
                     if let origin { _ = CGWarpMouseCursorPosition(origin) }
                     Self.recouple()
@@ -708,7 +770,7 @@ public final class MacInputCapture: Sendable {
                     let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
                     if let point { _ = CGWarpMouseCursorPosition(point) }
                     Self.recouple()
-                    if CGDisplayShowCursor(CGMainDisplayID()) == .success {
+                    if cursor.restoreVisibility() {
                         DFLog.info("input", "跨屏捕获结束，已恢复本机光标")
                     } else {
                         DFLog.warning("input", "跨屏捕获结束，系统未能恢复本机光标")
@@ -724,6 +786,12 @@ public final class MacInputCapture: Sendable {
                     }
                     let now = MacTapContext.now
                     guard buffer.check(now: now) else { CFRunLoopStop(CFRunLoopGetCurrent()); return }
+                    guard cursor.maintain(now: now) else {
+                        DFLog.warning("input", "无法维持本机光标隐藏，已停止跨屏捕获")
+                        buffer.stop(.tapDisabled)
+                        CFRunLoopStop(CFRunLoopGetCurrent())
+                        return
+                    }
                     buffer.flushWheel(now: ProcessInfo.processInfo.systemUptime, deadlineClock: now)
                 }
                 RunLoop.current.add(timer, forMode: .common)
@@ -752,10 +820,16 @@ public final class MacInputCapture: Sendable {
     /// Move only far enough to clear the Dock, menu bar and hot corners.
     /// Avoid a mid-screen jump along the seam when capture starts.
     static func parkingPoint(near point: CGPoint, in bounds: CGRect) -> CGPoint {
-        let margin = min(32, bounds.width / 2, bounds.height / 2)
-        let interior = bounds.insetBy(dx: margin, dy: margin)
-        return CGPoint(x: min(max(point.x, interior.minX), interior.maxX),
-                       y: min(max(point.y, interior.minY), interior.maxY))
+        // Clear an expanded Dock or full-screen toolbar without moving along
+        // the seam unless the pointer is also close to a corner.
+        func inset(_ value: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
+            let margin = min(144, (high - low) / 2)
+            if value - low < min(64, margin) { return low + margin }
+            if high - value < min(64, margin) { return high - margin }
+            return value
+        }
+        return CGPoint(x: inset(point.x, bounds.minX, bounds.maxX),
+                       y: inset(point.y, bounds.minY, bounds.maxY))
     }
 
     /// Re-couples hardware to the cursor after a warp and drops the ~250 ms of
