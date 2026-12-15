@@ -501,6 +501,12 @@ internal sealed partial class ClipboardHistoryWindow
             RenderVerticalCards();
         }
 
+        if (!preserveSelection)
+        {
+            var scroll = _isDockMode ? DockRailScroll : ColumnScroll;
+            scroll.ChangeView(0, 0, null, disableAnimation: true);
+        }
+
         if (hasMore)
         {
             var more = new Button
@@ -569,7 +575,7 @@ internal sealed partial class ClipboardHistoryWindow
 
         if (_isGridMode)
         {
-            ColumnCardsHost.ColumnSpacing = 9;
+            ColumnCardsHost.ColumnSpacing = ClipboardPanelFormatting.PanelSpacing;
             ColumnCardsHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             ColumnCardsHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
@@ -579,7 +585,7 @@ internal sealed partial class ClipboardHistoryWindow
             _masonryColumns = ClipboardPanelFormatting.BuildMasonryColumns(_filteredItems, 2);
             for (int col = 0; col < 2; col++)
             {
-                var stack = new StackPanel { Spacing = 9 };
+                var stack = new StackPanel { Spacing = ClipboardPanelFormatting.PanelSpacing };
                 foreach (var item in _masonryColumns[col])
                 {
                     int idx = indexLookup[item.Id];
@@ -1551,6 +1557,8 @@ internal sealed partial class ClipboardHistoryWindow
 /// </summary>
 internal static class ClipboardPanelFormatting
 {
+    public const double PanelSpacing = 9;
+
     public static int SyncPeerCount(EngineState state)
     {
         if (!state.ClipboardEnabled) return 0;
@@ -1697,7 +1705,7 @@ internal static class ClipboardPanelFormatting
         return 70 + lines * 18;
     }
 
-    public static List<ClipboardItem>[] BuildMasonryColumns(IReadOnlyList<ClipboardItem> items, int columnCount)
+    public static List<ClipboardItem>[] BuildMasonryColumns(IReadOnlyList<ClipboardItem> items, int columnCount, double spacing = PanelSpacing)
     {
         int count = Math.Max(1, columnCount);
         var cols = new List<ClipboardItem>[count];
@@ -1712,12 +1720,12 @@ internal static class ClipboardPanelFormatting
                 if (heights[c] < heights[target]) target = c;
             }
             cols[target].Add(item);
-            heights[target] += EstimatedGridHeight(item) + 12;
+            heights[target] += EstimatedGridHeight(item) + spacing;
         }
         return cols;
     }
 
-    public static string? NavigateMasonry(List<ClipboardItem>[] cols, string? selectedId, VirtualKey direction)
+    public static string? NavigateMasonry(List<ClipboardItem>[] cols, string? selectedId, VirtualKey direction, double spacing = PanelSpacing)
     {
         if (cols.Length == 0) return null;
         if (string.IsNullOrEmpty(selectedId))
@@ -1738,7 +1746,7 @@ internal static class ClipboardPanelFormatting
                 var entry = (cols[c][r].Id, c, r, y + h / 2.0);
                 positions.Add(entry);
                 if (cols[c][r].Id == selectedId) current = entry;
-                y += h + 12;
+                y += h + spacing;
             }
         }
 

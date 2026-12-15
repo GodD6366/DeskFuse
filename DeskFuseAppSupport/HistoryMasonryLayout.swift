@@ -238,8 +238,10 @@ public enum HistoryMasonryLayout {
         return date.formatted(.dateTime.locale(Locale(identifier: "zh_CN")).month().day())
     }
 
-    /// Shortest-column-first balancer for the floating panel's 2-column grid,
-    /// matching v1 `ClipboardMasonryLayout` (`spacing: 12`, image `128`, 1-4 text lines).
+    /// Shared by the floating panel's grid, column balancing and arrow navigation.
+    public static let panelSpacing = 9.0
+
+    /// Shortest-column-first balancer for the floating panel's 2-column grid.
     public static func panelColumns(for entries: [HistoryEntry], columnCount: Int) -> [[HistoryEntry]] {
         let count = max(1, columnCount)
         return LayoutCache.shared.lookup(panel: true, entries: entries, columnCount: count) {
@@ -252,7 +254,7 @@ public enum HistoryMasonryLayout {
                     return heights[lhs] < heights[rhs]
                 } ?? 0
                 cols[target].append(entry)
-                heights[target] += panelEstimatedHeight(entry) + 12
+                heights[target] += panelEstimatedHeight(entry) + panelSpacing
             }
             return cols
         }
@@ -376,7 +378,7 @@ public enum HistoryMasonryNavigation {
             for entry in column {
                 let height = HistoryMasonryLayout.panelEstimatedHeight(entry)
                 allPositions.append(Position(id: entry.id, column: columnIndex, centerY: currentY + height / 2))
-                currentY += height + 12
+                currentY += height + HistoryMasonryLayout.panelSpacing
             }
         }
         guard let selected, let current = allPositions.first(where: { $0.id == selected }) else {
