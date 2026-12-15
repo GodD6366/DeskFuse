@@ -28,6 +28,7 @@ public sealed class NativeBridge : IDisposable
         _clipboardCopyCallback = serial => Interlocked.Exchange(ref _clipboardCopy, null)?.TrySetResult(serial);
         _historyCleanupCallback = (count, revision, serial) =>
             Interlocked.Exchange(ref _historyCleanup, null)?.TrySetResult((count, revision, serial));
+        RemoteWindowCapture.Register();
         _handle = InvokeWithUtf8(dataDir, ptr => dfw_create(ptr));
         if (_handle == IntPtr.Zero)
         {

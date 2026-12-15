@@ -178,6 +178,10 @@ struct DfwHandle {
 
 extern "C" {
 
+DFW_API void dfw_set_window_capture(DfwWindowCapture callback) {
+    RemoteHost::windowCapture.store(callback);
+}
+
 DFW_API DfwHandle* dfw_create(const char* data_dir_utf8) {
     try {
         std::string dir = (data_dir_utf8 && *data_dir_utf8) ? std::string(data_dir_utf8) : defaultAppDataDir();

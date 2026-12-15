@@ -13,6 +13,7 @@ final class RemoteProxyWindow: NSWindow {
 
 @MainActor
 final class RemoteAppWindowModel: ObservableObject {
+    let isWindowsHost: Bool
     @Published var appName: String
     @Published var windowTitle: String
     @Published var peerName: String
@@ -59,7 +60,8 @@ final class RemoteAppWindowModel: ObservableObject {
     var onCapsuleHoverChanged: ((Bool) -> Void)?
     private static let chromeModeDefaultsKey = "df.native.remoteApp.seamlessChrome"
 
-    init(app: RemoteAppInfo, peerName: String) {
+    init(app: RemoteAppInfo, peerName: String, isWindowsHost: Bool) {
+        self.isWindowsHost = isWindowsHost
         self.appName = app.name
         self.windowTitle = app.name
         self.peerName = peerName
@@ -116,7 +118,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         self.appKey = app.appKey
         self.peerID = session.peerID
         self.computerSession = session
-        self.model = RemoteAppWindowModel(app: app, peerName: session.peerName)
+        self.model = RemoteAppWindowModel(app: app, peerName: session.peerName, isWindowsHost: session.isWindowsHost)
 
         let screen = NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 120, y: 120, width: 1440, height: 900)
@@ -551,7 +553,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     }
 
     private func scheduleDebouncedVirtualResize() {
-        guard !closed, hasSyncedInitialSize else { return }
+        guard !closed, hasSyncedInitialSize, !model.isWindowsHost else { return }
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
@@ -704,7 +706,7 @@ private struct RemoteAppWindowOverlayView: View {
                 HStack(spacing: DFSpace.xs) {
                     Image(systemName: "hand.raised")
                         .font(DFType.caption)
-                    Text("被控 Mac 未授予辅助功能权限，当前仅可观看")
+                    Text("对端未允许输入，当前仅可观看")
                         .font(DFType.caption)
                 }
                 .foregroundStyle(.primary)
@@ -735,7 +737,7 @@ private struct RemoteAppWindowOverlayView: View {
             if model.isConnecting {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在为 \(model.appName) 准备专属虚拟屏…")
+                Text("正在为 \(model.appName) 准备远程窗口…")
                     .font(DFType.bodyMedium)
                 Text("来自 \(model.peerName)")
                     .font(DFType.caption)
@@ -925,15 +927,17 @@ private struct RemoteAppWindowOverlayView: View {
                     Button("刷新画面（重新同步关键帧）", action: onRefreshKeyFrame)
                 }
 
-                Section("清晰度") {
-                    ForEach(RemoteAppClarity.allCases) { option in
-                        Button {
-                            model.clarity = option
-                        } label: {
-                            if option == model.clarity {
-                                Label(option.title, systemImage: "checkmark")
-                            } else {
-                                Text(option.title)
+                if !model.isWindowsHost {
+                    Section("清晰度") {
+                        ForEach(RemoteAppClarity.allCases) { option in
+                            Button {
+                                model.clarity = option
+                            } label: {
+                                if option == model.clarity {
+                                    Label(option.title, systemImage: "checkmark")
+                                } else {
+                                    Text(option.title)
+                                }
                             }
                         }
                     }
