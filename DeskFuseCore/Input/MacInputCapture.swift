@@ -13,6 +13,11 @@ enum MacBackgroundCursor {
     static let ownership = NSLock()
     private typealias DefaultConnectionFn = @convention(c) () -> Int32
     private typealias SetConnectionPropertyFn = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+    // Swift no longer exposes this query. Position recovery works without it.
+    private typealias VisibilityFn = @convention(c) () -> boolean_t
+    private static let visibility = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGCursorIsVisible")
+        .map { unsafeBitCast($0, to: VisibilityFn.self) }
+    static var isVisible: Bool? { visibility.map { $0() != 0 } }
 
     private static let api: (connection: DefaultConnectionFn, setProperty: SetConnectionPropertyFn)? = {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -67,14 +72,16 @@ private final class MacParkedCursor: @unchecked Sendable {
         lastCheck = now
         // Full-screen transitions and tap resets can move a disassociated
         // pointer back into the Dock or menu bar, which can draw its own cursor.
-        if let live = CGEvent(source: nil)?.location,
-           abs(live.x - point.x) > 1 || abs(live.y - point.y) > 1 {
+        let displaced = CGEvent(source: nil).map { event in
+            abs(event.location.x - point.x) > 1 || abs(event.location.y - point.y) > 1
+        } ?? false
+        if displaced {
             guard CGAssociateMouseAndMouseCursorPosition(0) == .success,
                   CGWarpMouseCursorPosition(point) == .success else { return false }
         }
         // Treat the legacy visibility query as a hint only. Refresh once per
         // visible interval and balance our previous hide before taking another.
-        let visible = CGCursorIsVisible() != 0
+        let visible = MacBackgroundCursor.isVisible ?? displaced
         defer { wasVisible = visible }
         guard visible, !wasVisible else { return true }
         guard restoreVisibility() else { return false }
