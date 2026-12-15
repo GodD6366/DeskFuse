@@ -3931,13 +3931,22 @@ void Engine::handleInputBody(Link& link, Channel channel, const Bytes& body) {
 }
 
 void Engine::handleIncomingPacket(const InputPacket& packet) {
-    auto settle = [&](const MotionSample& sample, InjectionBatch& batch) {
+    auto settle = [&](const MotionSample& sample, InjectionBatch& batch, bool anchored = false) {
+        // The final sample and absolute anchor describe one endpoint. Position
+        // once before any pending scroll or button, even if motion was lost.
+        if (anchored) {
+            InjectionEvent anchor;
+            anchor.kind = InjectionEvent::Kind::anchor;
+            anchor.x = packet.anchorX;
+            anchor.y = packet.anchorY;
+            batch.events.push_back(anchor);
+        }
         if (sample.sequence == 0 || sample.sequence <= motionSequence_) return;
         const double dx = sample.dx - appliedDx_;
         const double dy = sample.dy - appliedDy_;
         const double sx = sample.scrollX - appliedScrollX_;
         const double sy = sample.scrollY - appliedScrollY_;
-        if (dx != 0 || dy != 0) {
+        if (!anchored && (dx != 0 || dy != 0)) {
             InjectionEvent event;
             event.kind = InjectionEvent::Kind::move;
             event.x = dx;
@@ -4039,12 +4048,7 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
             controlSequence_ = packet.controlSequence;
             InjectionBatch batch;
             batch.displayId = lease_ ? lease_->displayId : "";
-            settle(packet.finalSample, batch);
-            InjectionEvent anchor;
-            anchor.kind = InjectionEvent::Kind::anchor;
-            anchor.x = packet.anchorX;
-            anchor.y = packet.anchorY;
-            batch.events.push_back(anchor);
+            settle(packet.finalSample, batch, true);
             InjectionEvent semantic;
             semantic.control = packet.semantic.control;
             switch (packet.semantic.kind) {
@@ -4098,12 +4102,7 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
             controlSequence_ = packet.controlSequence;
             InjectionBatch batch;
             batch.displayId = lease_ ? lease_->displayId : "";
-            settle(packet.finalSample, batch);
-            InjectionEvent anchor;
-            anchor.kind = InjectionEvent::Kind::anchor;
-            anchor.x = packet.anchorX;
-            anchor.y = packet.anchorY;
-            batch.events.push_back(anchor);
+            settle(packet.finalSample, batch, true);
             commit(batch);
             revokeLease(11);
             break;
@@ -5323,14 +5322,16 @@ void Engine::handleCapture(const CaptureEvent& event) {
                 }
             }
 
-            controllerDx_ += dx;
-            controllerDy_ += dy;
             controllerAnchorX_ = std::clamp(rawNextX,
                                             controllerBoundsX_,
                                             controllerBoundsX_ + std::max(0.0, controllerBoundsW_ - 1.0));
             controllerAnchorY_ = std::clamp(rawNextY,
                                             controllerBoundsY_,
                                             controllerBoundsY_ + std::max(0.0, controllerBoundsH_ - 1.0));
+            // The motion stream and the next button anchor must describe the
+            // same displacement, including reversals within one send interval.
+            controllerDx_ += controllerAnchorX_ - prevX;
+            controllerDy_ += controllerAnchorY_ - prevY;
             controllerMotionDirty_ = true;
             if (nowMs() - controllerLastMotionAt_ >= 16) {
                 controllerLastMotionAt_ = nowMs();
