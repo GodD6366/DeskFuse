@@ -41,7 +41,7 @@ constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInp
                                             transferCapabilities | capRemoteView | capClipboardFiles |
                                             capScreenLayoutSync | capWallpaperPull |
                                             capInputEnvironment | capNetworkMembership |
-                                            capClipboardCollections | capInputTrackpad |
+                                            capClipboardCollections | capInputTrackpad | capInputMacAux |
                                             transferLinkCapabilities | capSharedShelf |
                                             capSharedShelfSync;
 
@@ -3745,6 +3745,12 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             LeaseState lease;
             lease.peer = link.peerId;
             lease.binding = link.inputBinding;
+            if (link.isMesh) {
+                const auto peer = meshSessions_.find(link.peerId);
+                lease.macAux = peer != meshSessions_.end() && (peer->second.capabilities & capInputMacAux);
+            } else {
+                lease.macAux = (mainCapabilities_ & capInputMacAux) != 0;
+            }
             lease.leaseId = randomUuid();
             lease.displayId = message.displayId;
             lease.topology = message.topologyGeneration;
@@ -3959,6 +3965,11 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
         settle(sample, batch);
     };
     auto commit = [&](InjectionBatch& batch) {
+        if (!lease_ || !lease_->macAux) {
+            std::erase_if(batch.events, [](const InjectionEvent& event) {
+                return event.control.type == InputControl::Type::key && event.control.page == macAuxPage;
+            });
+        }
         if (batch.events.empty()) return;
         try {
             platform_.applyInput(batch);

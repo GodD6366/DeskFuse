@@ -185,6 +185,8 @@ struct InputLeaseMessage {
 Bytes encodeInputLease(const InputLeaseMessage& message);
 InputLeaseMessage decodeInputLease(std::span<const std::uint8_t> body);
 
+constexpr std::uint16_t macAuxPage = 0xFF01;
+
 struct InputControl {
     enum class Type : std::uint8_t { key = 1, button = 2 };
     Type type = Type::key;
