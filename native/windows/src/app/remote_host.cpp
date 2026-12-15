@@ -534,7 +534,9 @@ void addAppIcons(Json::Array& items, const WindowsCatalog& catalog) {
         auto png = base64Encode({data.data(), static_cast<std::size_t>(length.QuadPart)});
         if (png.size() > budget) continue;
         budget -= png.size();
-        item.asObject()["iconPNG"] = std::move(png);
+        auto fields = item.asObject();
+        fields.emplace("iconPNG", std::move(png));
+        item = Json(std::move(fields));
     }
 }
 
