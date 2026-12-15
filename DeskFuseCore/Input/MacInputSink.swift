@@ -149,6 +149,7 @@ public final class MacInputEventBuilder {
             events.append(MacPreparedEvent(event: event, mutation: mutation, capsLockState: capsLockState))
         }
         func move(to destination: CGPoint) throws {
+            guard destination.x.isFinite, destination.y.isFinite else { throw MacInputError.invalidCoordinates }
             let button = controls.compactMap { control -> UInt8? in if case let .button(value) = control { value } else { nil } }.min()
             let next = clamped(destination)
             if button != nil, next == point { return }
@@ -274,6 +275,7 @@ public final class MacInputEventBuilder {
                 case .ended, .momentumEnded:
                     scrollGesture = .idle
                     let close = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0)
+                    close?.location = point
                     close?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                     if phase == .ended { close?.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4) }
                     else { close?.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 3) }
@@ -283,21 +285,34 @@ public final class MacInputEventBuilder {
             case .swipe(.left): try chord([224, 79])
             case .swipe(.right): try chord([224, 80])
             case .threeFingerTap: try chord([224, 227, 7])  // Look Up: Control-Command-D
-            case .smartMagnify: try append(MacGestureEvent.make(source: source, hidType: MacGestureEvent.zoomToggle))
+            case .smartMagnify:
+                let event = MacGestureEvent.make(source: source, hidType: MacGestureEvent.zoomToggle)
+                event?.location = point
+                try append(event)
             case let .magnify(phase, delta):
-                try append(MacGestureEvent.make(source: source, hidType: MacGestureEvent.zoom, phase: phase, value: delta))
+                let event = MacGestureEvent.make(source: source, hidType: MacGestureEvent.zoom, phase: phase, value: delta)
+                event?.location = point
+                try append(event)
             // macOS has no API or default shortcut that opens Notification Center.
             case .swipeFromRightEdge, .swipe, .spread, .pinch: break
             }
         }
-        for injection in injections {
+        var remaining = injections[...]
+        while let injection = remaining.popFirst() {
             switch injection {
             case let .anchor(anchor):
-                guard anchor.x.isFinite, anchor.y.isFinite else { throw MacInputError.invalidCoordinates }
                 try move(to: CGPoint(x: anchor.x, y: anchor.y))
             case let .motion(totals):
                 guard totals.dx.isFinite, totals.dy.isFinite else { throw MacInputError.invalidCoordinates }
-                if totals.dx != 0 || totals.dy != 0 { try move(to: CGPoint(x: point.x + totals.dx, y: point.y + totals.dy)) }
+                // Transition/Leave may settle a missing motion sample immediately
+                // before its absolute endpoint. Never post an intermediate drag
+                // or scroll at an extrapolated position before the actual click.
+                if case let .anchor(anchor)? = remaining.first {
+                    remaining.removeFirst()
+                    try move(to: CGPoint(x: anchor.x, y: anchor.y))
+                } else if totals.dx != 0 || totals.dy != 0 {
+                    try move(to: CGPoint(x: point.x + totals.dx, y: point.y + totals.dy))
+                }
                 if totals.scrollX != 0 || totals.scrollY != 0 { try scroll(totals.scrollX, totals.scrollY, continuous: true) }
             case let .semantic(semantic):
                 if case let .discreteScroll(x, y) = semantic { try scroll(x, y, continuous: false); continue }
