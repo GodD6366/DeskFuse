@@ -10,6 +10,7 @@ final class HistoryPanelModel: ObservableObject {
     @Published var query = "" {
         didSet {
             if query != oldValue {
+                pendingMoves.removeAll()
                 dismissDockHoverPreview(suppressPointer: true)
                 reload(immediate: false)
             }
@@ -64,6 +65,7 @@ final class HistoryPanelModel: ObservableObject {
     private var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
     private var loadedPages = 0
+    private var pendingMoves: [(direction: HistoryMasonryNavigation.Direction, mode: ClipboardPresentation)] = []
     private var lastPanelEndedAt: Date?
     private var released = false
 
@@ -128,6 +130,10 @@ final class HistoryPanelModel: ObservableObject {
         self.pasteTargetName = pasteTargetName
         loadedSearch = nil
         loadedPages = 0
+        // A new scroll view starts at the leading edge, even when the model is reused.
+        selection = nil
+        scrollRequestID = nil
+        pendingMoves.removeAll()
         if let ended = lastPanelEndedAt, Date().timeIntervalSince(ended) >= Self.idleResetInterval {
             query = ""
             favoritesOnly = false
@@ -155,6 +161,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func selectFilter(favorites: Bool = false, kind: HistoryKind? = nil, listID: String? = nil) {
+        pendingMoves.removeAll()
         dismissDockHoverPreview(suppressPointer: true)
         self.favoritesOnly = favorites
         self.selectedKind = kind
@@ -357,6 +364,13 @@ final class HistoryPanelModel: ObservableObject {
                 } else {
                     self.selection = found.first?.id
                 }
+                if !self.pendingMoves.isEmpty {
+                    let moves = self.pendingMoves
+                    self.pendingMoves.removeAll()
+                    for move in moves {
+                        self.move(move.direction, displayMode: move.mode)
+                    }
+                }
                 self.status = found.isEmpty
                     ? (filters.text.isEmpty ? "还没有历史记录" : "没有匹配的历史")
                     : "\(found.count) 条历史"
@@ -372,6 +386,7 @@ final class HistoryPanelModel: ObservableObject {
                 self.rows = []
                 self.totalCount = 0
                 self.selection = nil
+                self.pendingMoves.removeAll()
                 let message = HistoryPresentation.recovery(error)
                 self.error = message
                 self.status = message
@@ -404,6 +419,8 @@ final class HistoryPanelModel: ObservableObject {
     // MARK: - 卡片选中、预取、四向导航与增删改
 
     func select(_ id: UUID, followPreview: Bool = true) {
+        pendingMoves.removeAll()
+        if scrollRequestID != id { scrollRequestID = nil }
         selection = id
         if error != nil, !copying {
             error = nil
@@ -450,6 +467,11 @@ final class HistoryPanelModel: ObservableObject {
 
     func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation) {
         dismissDockHoverPreview(suppressPointer: true)
+        // Resolve early key presses against the new first page, never the previous session's rows.
+        if loadedSearch == nil && loading {
+            pendingMoves.append((direction, displayMode))
+            return
+        }
         guard !rows.isEmpty else { return }
         let base = followID ?? previewingID ?? selection
         let targetID: UUID?
@@ -978,6 +1000,7 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
+        pendingMoves.removeAll()
         search.begin()
         pagination.reset()
         searchTask?.cancel()
@@ -1276,12 +1299,14 @@ struct HistoryPanelView: View {
                     .scrollIndicators(.never)
                 }
             }
+            .id(model.sessionID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                if let id = model.selection { proxy.scrollTo(id) }
+            }
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, !model.isDockMode else { return }
-                withMotion(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(id, anchor: .center)
-                }
+                proxy.scrollTo(id)
             }
         }
     }
@@ -1452,11 +1477,12 @@ struct HistoryPanelView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                if let id = model.selection { proxy.scrollTo(id) }
+            }
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, model.isDockMode else { return }
-                withMotion(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(id, anchor: .center)
-                }
+                proxy.scrollTo(id)
             }
         }
     }
@@ -2001,9 +2027,9 @@ private struct HistoryPanelMasonryGrid<Card: View>: View {
 
     var body: some View {
         let columns = HistoryMasonryLayout.panelColumns(for: entries, columnCount: columnCount)
-        HStack(alignment: .top, spacing: 9) {
+        HStack(alignment: .top, spacing: HistoryMasonryLayout.panelSpacing) {
             ForEach(columns.indices, id: \.self) { index in
-                LazyVStack(spacing: 9) {
+                LazyVStack(spacing: HistoryMasonryLayout.panelSpacing) {
                     ForEach(columns[index], id: \.id) { entry in
                         card(entry)
                             .id(entry.id)

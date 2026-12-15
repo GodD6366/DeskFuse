@@ -19,7 +19,7 @@ struct ClipboardPageView: View {
     /// Gallery-only override so `--ui-gallery` can capture both list and masonry modes.
     static var galleryPresentationOverride: ClipboardPresentation?
 
-    @AppStorage("deskfuse.clipboard.textDisplayMode") private var textPresentationRaw = ClipboardPresentation.list.rawValue
+    @AppStorage("deskfuse.clipboard.textDisplayMode") private var textPresentationRaw = ClipboardPresentation.grid.rawValue
     @AppStorage("deskfuse.clipboard.imageDisplayMode") private var imagePresentationRaw = ClipboardPresentation.grid.rawValue
     @State private var pendingListDelete: HistoryList?
     @State private var listEditor: ListEditor?
@@ -37,7 +37,7 @@ struct ClipboardPageView: View {
     private var presentation: ClipboardPresentation {
         if let override = Self.galleryPresentationOverride { return override }
         let raw = model.kind == .image ? imagePresentationRaw : textPresentationRaw
-        return ClipboardPresentation(rawValue: raw) ?? (model.kind == .image ? .grid : .list)
+        return ClipboardPresentation(rawValue: raw) ?? .grid
     }
 
     private func setPresentation(_ value: ClipboardPresentation) {

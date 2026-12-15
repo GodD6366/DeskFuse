@@ -330,6 +330,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             PositionWindow(atPointer: false);
             Activate();
             FocusPanelSink();
+            if (_selectedItemId is { } id) SelectItem(id, scrollIntoView: true, followPreview: false);
         }
         finally
         {
@@ -345,6 +346,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         RebuildToolClusters();
         RebuildCards(preserveSelection: true);
         FocusPanelSink();
+        if (_selectedItemId is { } id) SelectItem(id, scrollIntoView: true, followPreview: false);
     }
 
     private void SelectFilter(Filter next)
@@ -459,12 +461,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             ApplyCardSelectionVisual(nextHandle, selected: true);
             if (scrollIntoView)
             {
-                nextHandle.CardBorder.StartBringIntoView(new BringIntoViewOptions
-                {
-                    AnimationDesired = false,
-                    VerticalAlignmentRatio = 0.5,
-                    HorizontalAlignmentRatio = 0.5,
-                });
+                nextHandle.CardBorder.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
             }
         }
 
@@ -964,7 +961,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
         if (_isDockMode)
         {
-            int dockW = Math.Max((int)Math.Round(360 * dpiScale), area.Width - margin * 2);
+            int dockW = Math.Max(1, area.Width - margin * 2);
             int dockH = Math.Min((int)Math.Round(DockHeight * dpiScale), Math.Max(220, area.Height - margin * 2));
             int x = area.X + (area.Width - dockW) / 2;
             int y = area.Y + area.Height - dockH - margin;
@@ -972,7 +969,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             return;
         }
 
-        int width = Math.Min((int)Math.Round(VerticalWidth * dpiScale), Math.Max(320, area.Width - margin * 2));
+        int width = Math.Min((int)Math.Round(VerticalWidth * dpiScale), Math.Max(1, area.Width - margin * 2));
         double logicalWorkH = area.Height / dpiScale;
         double logicalHeight = Math.Min(VerticalMaxHeight, Math.Max(VerticalMinHeight, logicalWorkH - 40));
         int height = Math.Min((int)Math.Round(logicalHeight * dpiScale), Math.Max(280, area.Height - margin * 2));

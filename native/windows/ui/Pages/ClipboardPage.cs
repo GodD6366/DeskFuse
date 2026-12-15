@@ -29,8 +29,9 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private string? _listFilterId;
     private string _searchQuery = "";
     private bool _imageGrid = true;
-    private bool _textGrid;
+    private bool _textGrid = true;
     private bool GridMode => _kindFilter == "image" ? _imageGrid : _textGrid;
+    private double CardSpacing => GridMode ? 10 : 7;
     private readonly ColumnDefinition _railColumn = new() { Width = new GridLength(196) };
     private readonly ColumnDefinition _historyColumn = new() { Width = new GridLength(330) };
     private readonly Flyout _groupsFlyout = new();
@@ -1294,13 +1295,13 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         var selectedIndex = _filteredItems.FindIndex(item => item.Id == _selectedItemId);
         _renderLimit = Math.Max(_renderLimit, selectedIndex + 1);
         var items = _filteredItems.Take(_renderLimit).ToList();
-        _masonry = ClipboardPanelFormatting.BuildMasonryColumns(items, GridMode ? 2 : 1);
+        _masonry = ClipboardPanelFormatting.BuildMasonryColumns(items, GridMode ? 2 : 1, CardSpacing);
         _cardsHost.ColumnSpacing = 10;
         _cardsHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         for (int column = 0; column < _masonry.Length; column++)
         {
             _cardsHost.ColumnDefinitions.Add(new ColumnDefinition());
-            var stack = new StackPanel { Spacing = GridMode ? 10 : 7 };
+            var stack = new StackPanel { Spacing = CardSpacing };
             foreach (var item in _masonry[column])
             {
                 var card = GridMode ? BuildGridCard(item) : BuildListCard(item);
@@ -1377,12 +1378,12 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         }
         else
         {
-            var id = ClipboardPanelFormatting.NavigateMasonry(_masonry, _selectedItemId, e.Key);
+            var id = ClipboardPanelFormatting.NavigateMasonry(_masonry, _selectedItemId, e.Key, CardSpacing);
             if (id == _selectedItemId && e.Key == VirtualKey.Down && _renderLimit < _filteredItems.Count)
             {
                 _renderLimit += PageSize;
                 RenderHistoryCards();
-                id = ClipboardPanelFormatting.NavigateMasonry(_masonry, _selectedItemId, e.Key);
+                id = ClipboardPanelFormatting.NavigateMasonry(_masonry, _selectedItemId, e.Key, CardSpacing);
             }
             if (_filteredItems.FirstOrDefault(i => i.Id == id) is { } target) SelectCard(target);
         }

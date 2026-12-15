@@ -458,7 +458,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         }
 
         let visible = area.insetBy(dx: 8, dy: 8)
-        let width = Self.verticalWidth
+        let width = min(Self.verticalWidth, visible.width)
         let height = min(780, max(360, visible.height - 40))
 
         let origin: NSPoint
@@ -486,7 +486,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     private func applyVerticalInPlaceFrame(screen: NSScreen) {
         guard let panel = window else { return }
         let area = screen.visibleFrame
-        let width = Self.verticalWidth
+        let width = min(Self.verticalWidth, area.width - 16)
         let height = min(780, max(360, area.height - 40))
         let frame = NSRect(
             x: area.maxX - width - 8,
