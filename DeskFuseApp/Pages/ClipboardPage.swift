@@ -566,7 +566,7 @@ struct ClipboardPageView: View {
                                 selected: model.selection == entry.id,
                                 session: runtime.session,
                                 selectionMode: model.isSelecting,
-                                checked: model.selectedIDs.contains(entry.id),
+                                order: model.batch.number(entry.id),
                                 onSelect: {
                                     resignTextEditorFocus()
                                     let modifiers = NSApp.currentEvent?.modifierFlags ?? []
@@ -690,6 +690,10 @@ struct ClipboardPageView: View {
 
                 Spacer(minLength: 4)
 
+                Button("按序复制") { Task { await model.copySelection() } }
+                    .buttonStyle(.df(.primary, compact: true))
+                    .disabled(count == 0 || model.actionBusy)
+
                 Button {
                     model.requestDeleteSelected()
                 } label: {
@@ -782,7 +786,7 @@ struct ClipboardPageView: View {
         return ClipboardHistoryRowView(
             entry: entry,
             selected: selected,
-            checked: checked,
+            order: model.batch.number(entry.id),
             isSelecting: model.isSelecting,
             onTap: {
                 resignTextEditorFocus()
@@ -1335,6 +1339,12 @@ struct ClipboardPageView: View {
             }
         }
 
+        if modifiers == .command, isMainWindow, model.isSelecting, !model.selectedIDs.isEmpty,
+           event.charactersIgnoringModifiers?.lowercased() == "c" {
+            Task { await model.copySelection() }
+            return true
+        }
+
         if modifiers == .command, isMainWindow,
            event.charactersIgnoringModifiers?.lowercased() == "a" {
             guard !model.rows.isEmpty else { return false }
@@ -1608,7 +1618,7 @@ private struct ClipboardWindowAccessor: NSViewRepresentable {
 private struct ClipboardHistoryRowView<MenuContent: View>: View {
     let entry: HistoryEntry
     let selected: Bool
-    let checked: Bool
+    let order: Int?
     let isSelecting: Bool
     let onTap: () -> Void
     let onDelete: () -> Void
@@ -1625,7 +1635,7 @@ private struct ClipboardHistoryRowView<MenuContent: View>: View {
         Button(action: onTap) {
             HStack(alignment: .top, spacing: DFSpace.s + 2) {
                 if isSelecting {
-                    ClipboardSelectionIndicator(checked: checked)
+                    ClipboardSelectionIndicator(order: order)
                         .padding(.top, 4)
                 }
                 DFIcon(HistoryDisplay.icon(kind), size: 13)

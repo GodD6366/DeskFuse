@@ -104,7 +104,7 @@ internal sealed partial class ClipboardHistoryWindow
         };
         panel.Children.Add(new TextBlock
         {
-            Text = "粘贴",
+            Text = _batchMode ? $"按序粘贴 · {_batch.Count}" : "粘贴",
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryCtaFgBrush"),
@@ -452,7 +452,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void UpdatePasteButtonState()
     {
-        bool enabled = SelectedItem is not null;
+        bool enabled = _batchMode ? _batch.Count > 0 : SelectedItem is not null;
         ColumnPasteButton.IsEnabled = enabled;
         DockPasteButton.IsEnabled = enabled;
     }
@@ -537,7 +537,12 @@ internal sealed partial class ClipboardHistoryWindow
             DismissHoverPreview(suppressPointer: false);
         }
 
-        UpdatePasteButtonState();
+        if (_batch.Count > 0)
+        {
+            var visible = _filteredItems.Select(item => item.Id).ToHashSet();
+            _batch.RemoveWhere(id => !visible.Contains(id));
+        }
+        RefreshBatch();
     }
 
     internal void RefreshOcrSearch()
@@ -1197,8 +1202,22 @@ internal sealed partial class ClipboardHistoryWindow
         bool isDockCard = false)
     {
         var itemCopy = item;
+        var order = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
+            CornerRadius = new CornerRadius(10), MinWidth = 20, Height = 20, Margin = new Thickness(6),
+            BorderThickness = new Thickness(1), BorderBrush = DFTheme.Brush("DFBorderBrush"),
+            IsHitTestVisible = false, Visibility = Visibility.Collapsed,
+            Child = new TextBlock
+            {
+                FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(Colors.White),
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+            },
+        };
+        ((Grid)card.Child).Children.Add(order);
         var handle = new CardVisualHandle
         {
+            OrderBadge = order,
             CardBorder = card,
             SelectionWash = wash,
             ShortcutBadge = shortcutBadge,
@@ -1242,9 +1261,11 @@ internal sealed partial class ClipboardHistoryWindow
             if (!e.GetCurrentPoint(card).Properties.IsLeftButtonPressed) return;
             FocusPanelSink();
             SelectItem(itemCopy.Id, scrollIntoView: false, followPreview: true);
+            if (_batchMode || IsKeyDown(VirtualKey.Control)) ToggleChecked(itemCopy.Id);
         };
         card.DoubleTapped += (_, e) =>
         {
+            if (_batchMode) { e.Handled = true; return; }
             SelectItem(itemCopy.Id, scrollIntoView: false, followPreview: false);
             CommitItem(itemCopy, paste: true, plainText: false);
             e.Handled = true;

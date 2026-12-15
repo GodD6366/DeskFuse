@@ -36,7 +36,7 @@ struct ClipboardMasonryCard: View {
     let selected: Bool
     let session: HistorySession?
     var selectionMode: Bool = false
-    var checked: Bool = false
+    var order: Int? = nil
     var shortcutIndex: Int? = nil
     var showShortcut: Bool = false
     let onSelect: () -> Void
@@ -61,7 +61,7 @@ struct ClipboardMasonryCard: View {
 
     var body: some View {
         let cardShape = RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
-        let visuallySelected = selectionMode ? checked : selected
+        let visuallySelected = selectionMode ? order != nil : selected
         VStack(alignment: .leading, spacing: 0) {
             if let customTitle {
                 HStack(spacing: DFSpace.xs) {
@@ -98,7 +98,7 @@ struct ClipboardMasonryCard: View {
         .onHover { over in withMotion(DFMotion.snappy) { hovering = over } }
         .overlay(alignment: .topTrailing) {
             if selectionMode {
-                ClipboardSelectionIndicator(checked: checked)
+                ClipboardSelectionIndicator(order: order)
                     .padding(8)
                     .allowsHitTesting(false)
             } else {
@@ -319,15 +319,19 @@ private struct ClipboardHoverActionButton: View {
 }
 
 struct ClipboardSelectionIndicator: View {
-    let checked: Bool
+    let order: Int?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(checked ? DFPalette.systemAccent : DFPalette.glassBlockFill(scheme))
-            if checked {
-                DFIcon(.check, size: 11, lineWidth: 2.3)
+                .fill(order != nil ? DFPalette.systemAccent : DFPalette.glassBlockFill(scheme))
+            if let order {
+                Text(String(order))
+                    .font(DFType.tiny.weight(.bold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                     .foregroundStyle(Color.white)
             } else {
                 Circle()
