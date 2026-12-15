@@ -19,6 +19,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <codecapi.h>
+#include <shellapi.h>
 #include <wincodec.h>
 #include <wmcodecdsp.h>
 #endif
@@ -498,6 +499,44 @@ struct Com {
         ptr = nullptr;
     }
 };
+
+// Reuse the catalog's iconPNG field and keep a slow icon provider or a large
+// Start menu from exhausting the viewer's request deadline or packet budget.
+void addAppIcons(Json::Array& items, const WindowsCatalog& catalog) {
+    Com<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.put())))) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::size_t budget = 1024 * 1024;
+    for (auto& item : items) {
+        if (budget < 4096 || std::chrono::steady_clock::now() >= deadline) break;
+        const auto& path = catalog.at(item.asObject().at("id").asString()).executable;
+        if (path.size() < 3 || path[1] != L':' || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED) continue;
+        HICON icon = nullptr;
+        if (ExtractIconExW(path.c_str(), 0, &icon, nullptr, 1) != 1 || !icon) continue;
+        Com<IWICBitmap> bitmap;
+        const HRESULT result = factory->CreateBitmapFromHICON(icon, bitmap.put());
+        DestroyIcon(icon);
+        if (FAILED(result)) continue;
+
+        std::array<BYTE, 16384> data{};
+        Com<IWICStream> stream;
+        Com<IWICBitmapEncoder> encoder;
+        Com<IWICBitmapFrameEncode> frame;
+        ULARGE_INTEGER length{};
+        if (FAILED(factory->CreateStream(stream.put())) ||
+            FAILED(stream->InitializeFromMemory(data.data(), static_cast<DWORD>(data.size()))) ||
+            FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) ||
+            FAILED(encoder->Initialize(stream.ptr, WICBitmapEncoderNoCache)) ||
+            FAILED(encoder->CreateNewFrame(frame.put(), nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+            FAILED(frame->WriteSource(bitmap.ptr, nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit()) ||
+            FAILED(stream->Seek({}, STREAM_SEEK_CUR, &length)) || !length.QuadPart || length.QuadPart > data.size()) continue;
+        auto png = base64Encode({data.data(), static_cast<std::size_t>(length.QuadPart)});
+        if (png.size() > budget) continue;
+        budget -= png.size();
+        item.asObject()["iconPNG"] = std::move(png);
+    }
+}
 
 void checked(HRESULT result, const char* message) {
     if (FAILED(result)) {
@@ -1807,16 +1846,25 @@ void RemoteHost::listApplications(const DeviceId& peer, const std::string& reque
     }
     std::lock_guard lock(listWorkerMutex_);
     if (appListWorker_.joinable()) appListWorker_.join();
+    {
+        std::lock_guard state(stateMutex_);
+        catalogs_.try_emplace(peer);
+    }
     appListWorker_ = std::thread([this, peer, requestID] {
         const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         try {
             WindowsCatalog catalog;
             auto items = listWindowsApps(catalog);
+            addAppIcons(items, catalog);
+            bool connected = false;
             {
                 std::lock_guard lock(stateMutex_);
-                catalogs_[peer] = std::move(catalog);
+                if (auto it = catalogs_.find(peer); it != catalogs_.end()) {
+                    it->second = std::move(catalog);
+                    connected = true;
+                }
             }
-            sendControl(peer, "applications", {{"requestID", requestID}, {"items", std::move(items)}});
+            if (connected) sendControl(peer, "applications", {{"requestID", requestID}, {"items", std::move(items)}});
         } catch (...) {
             sendFailure(peer, requestID, "无法读取 Windows 应用列表，请刷新后重试。");
         }
@@ -2109,11 +2157,7 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
                 const auto status = dxgi.acquireWindow(nv12);
                 if (status == CaptureStatus::failed) throw WireError("窗口采集已中断，请重新打开。");
                 if (status == CaptureStatus::resized) {
-                    {
-                        std::lock_guard lock(stateMutex_);
-                        inputPermitted_ = false;
-                    }
-                    releaseInput();
+                    suspendAppInput();
                     openWindow();
                     encoder.configure(targetWidth, targetHeight, targetFPS, targetBitrate);
                     sps.clear();
@@ -2234,13 +2278,23 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
             sendFailure(peer, sessionID, std::string(app ? "Windows 远程应用：" : "Windows 桌面采集或编码失败：") + error.what());
         }
     }
-    if (app) releaseInput();
+    if (app) suspendAppInput();
     MFShutdown();
     if (comInit) CoUninitialize();
     active_ = false;
 }
 
-bool RemoteHost::resolveInputTarget(RemotePixelPoint* point, double x, double y) {
+// Do not release held buttons between a successful target check and SendInput.
+void RemoteHost::suspendAppInput() {
+    std::lock_guard input(inputMutex_);
+    {
+        std::lock_guard lock(stateMutex_);
+        inputPermitted_ = false;
+    }
+    releaseInput();
+}
+
+bool RemoteHost::resolveInputTarget(RemotePixelPoint* point, double x, double y, bool mouseDown) {
     AppWindow window;
     {
         std::lock_guard lock(stateMutex_);
@@ -2255,7 +2309,7 @@ bool RemoteHost::resolveInputTarget(RemotePixelPoint* point, double x, double y)
     const auto previous = window;
     if (refreshAppWindow(window) && window.width == previous.width && window.height == previous.height) {
         if (point) *point = mapNormalizedToDisplayPixel(x, y, window.x, window.y, window.width, window.height);
-        if (appOwnsInput(window, point ? point->x : 0, point ? point->y : 0, point != nullptr)) return true;
+        if (appOwnsInput(window, point ? point->x : 0, point ? point->y : 0, point != nullptr, mouseDown)) return true;
     }
     // A covered or unfocused application must never type into another window.
     releaseInput();
@@ -2270,8 +2324,9 @@ void RemoteHost::handleMouse(const Json& request) {
     const auto button = uintField(value, "button").value_or(0);
     if (!x || !y || !action || button >= 3) return;
 
+    std::lock_guard inputLock(inputMutex_);
     RemotePixelPoint pt;
-    if (!resolveInputTarget(&pt, *x, *y)) return;
+    if (!resolveInputTarget(&pt, *x, *y, *action == 1)) return;
     std::vector<INPUT> inputs;
     inputs.reserve(2);
     inputs.push_back(makeAbsoluteMouseMove(pt.x, pt.y));
@@ -2306,14 +2361,15 @@ void RemoteHost::handleScroll(const Json& request) {
     if (!x || !y || !dx || !dy) return;
     const bool continuous = boolField(value, "continuous").value_or(false);
 
+    std::lock_guard inputLock(inputMutex_);
+    RemotePixelPoint pt;
+    if (!resolveInputTarget(&pt, *x, *y)) return;
     ScrollWheelDelta wheel{};
     {
         std::lock_guard lock(stateMutex_);
         wheel = computeRemoteScrollDeltas(*dx, *dy, continuous, scrollRemainderX_, scrollRemainderY_);
     }
 
-    RemotePixelPoint pt;
-    if (!resolveInputTarget(&pt, *x, *y)) return;
     std::vector<INPUT> inputs;
     inputs.reserve(3);
     inputs.push_back(makeAbsoluteMouseMove(pt.x, pt.y));
@@ -2335,6 +2391,7 @@ void RemoteHost::handleScroll(const Json& request) {
 }
 
 void RemoteHost::handleKey(const Json& request) {
+    std::lock_guard inputLock(inputMutex_);
     if (!resolveInputTarget()) return;
 
     const Json& value = request.find("event") ? *request.find("event") : request;
@@ -2382,6 +2439,7 @@ void RemoteHost::handleKey(const Json& request) {
 }
 
 void RemoteHost::handleText(const Json& request) {
+    std::lock_guard inputLock(inputMutex_);
     if (!resolveInputTarget()) return;
     const auto text = stringField(request, "text");
     if (!text || text->empty()) return;
