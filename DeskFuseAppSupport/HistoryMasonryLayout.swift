@@ -369,16 +369,19 @@ public enum HistoryMasonryNavigation {
         entries: [HistoryEntry],
         selected: UUID?,
         columnCount: Int,
-        direction: Direction
+        direction: Direction,
+        panel: Bool = true
     ) -> UUID? {
-        let cols = HistoryMasonryLayout.panelColumns(for: entries, columnCount: columnCount)
+        let cols = panel
+            ? HistoryMasonryLayout.panelColumns(for: entries, columnCount: columnCount)
+            : HistoryMasonryLayout.columns(for: entries, columnCount: columnCount)
         var allPositions: [Position] = []
         for (columnIndex, column) in cols.enumerated() {
             var currentY = 0.0
             for entry in column {
-                let height = HistoryMasonryLayout.panelEstimatedHeight(entry)
+                let height = panel ? HistoryMasonryLayout.panelEstimatedHeight(entry) : HistoryMasonryLayout.estimatedHeight(entry)
                 allPositions.append(Position(id: entry.id, column: columnIndex, centerY: currentY + height / 2))
-                currentY += height + HistoryMasonryLayout.panelSpacing
+                currentY += height + (panel ? HistoryMasonryLayout.panelSpacing : 10)
             }
         }
         guard let selected, let current = allPositions.first(where: { $0.id == selected }) else {

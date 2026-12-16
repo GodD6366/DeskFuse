@@ -83,9 +83,14 @@ struct ClipboardPageView: View {
                                 .frame(maxHeight: .infinity)
                             DFGlassVerticalDivider()
                         }
-                        historyPane(compact: compact, paneWidth: paneWidth)
-                            .frame(width: paneWidth)
-                            .frame(maxHeight: .infinity)
+                        ScrollViewReader { scroll in
+                            historyPane(compact: compact, paneWidth: paneWidth)
+                                .frame(width: paneWidth)
+                                .frame(maxHeight: .infinity)
+                                .onChange(of: model.selection) { _, id in
+                                    if model.isSelecting, let id { scroll.scrollTo(id) }
+                                }
+                        }
                         DFGlassVerticalDivider()
                         // Give the preview an exact width: with only maxWidth its content's
                         // ideal width (image, OCR card, footer) pushed it past the window's
@@ -1337,6 +1342,24 @@ struct ClipboardPageView: View {
                textView.isEditable || textView.hasMarkedText() {
                 return false
             }
+        }
+
+        if modifiers == .shift, isMainWindow {
+            let direction: HistoryMasonryNavigation.Direction
+            switch event.keyCode {
+            case 123 where presentation == .grid: direction = .left
+            case 124 where presentation == .grid: direction = .right
+            case 125: direction = .down
+            case 126: direction = .up
+            default: return false
+            }
+            if let id = HistoryMasonryNavigation.target(
+                entries: model.rows, selected: model.selection, columnCount: presentation == .grid ? 2 : 1,
+                direction: direction, panel: false
+            ) {
+                model.selectRange(to: id)
+            }
+            return true
         }
 
         if modifiers == .command, isMainWindow, model.isSelecting, !model.selectedIDs.isEmpty,

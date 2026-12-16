@@ -12,12 +12,36 @@ internal sealed class OrderedHistorySelection
     private readonly List<string> _ids = new();
     private readonly HashSet<string> _members = new();
 
+    // Keep existing checks ahead of the adjustable Shift range.
+    private string? _rangeAnchor;
+    private int _prefixCount;
+
+    public void EndRange() => _rangeAnchor = null;
+
+    public void Extend(List<ClipboardItem> visible, string? focus, string target)
+    {
+        int end = visible.FindIndex(item => item.Id == target);
+        if (end < 0) return;
+        int start = visible.FindIndex(item => item.Id == (_rangeAnchor ?? focus));
+        if (start < 0) start = end;
+        if (_rangeAnchor is null) _prefixCount = _ids.Count;
+        while (_ids.Count > _prefixCount)
+        {
+            _members.Remove(_ids[^1]);
+            _ids.RemoveAt(_ids.Count - 1);
+        }
+        int step = start <= end ? 1 : -1;
+        for (int i = start; i != end + step; i += step) Add(visible[i].Id);
+        _rangeAnchor = visible[start].Id;
+    }
+
     public int Count => _ids.Count;
     public bool Contains(string id) => _members.Contains(id);
     public int Number(string id) => Contains(id) ? _ids.IndexOf(id) + 1 : 0;
 
     public bool Add(string id)
     {
+        EndRange();
         if (!_members.Add(id)) return false;
         _ids.Add(id);
         return true;
@@ -25,17 +49,20 @@ internal sealed class OrderedHistorySelection
 
     public void Remove(string id)
     {
+        EndRange();
         if (_members.Remove(id)) _ids.Remove(id);
     }
 
     public void RemoveWhere(Predicate<string> predicate)
     {
-        _members.RemoveWhere(predicate);
+        if (_members.RemoveWhere(predicate) == 0) return;
+        EndRange();
         _ids.RemoveAll(id => !_members.Contains(id));
     }
 
     public void Clear()
     {
+        EndRange();
         _ids.Clear();
         _members.Clear();
     }

@@ -34,9 +34,10 @@ final class HistoryPanelModel: ObservableObject {
         dismissDockHoverPreview(suppressPointer: true)
     }
 
-    func click(_ id: UUID) {
-        select(id)
-        if batchMode || NSEvent.modifierFlags.contains(.command) {
+    func click(_ id: UUID, modifiers: NSEvent.ModifierFlags = []) {
+        let extending = modifiers.contains(.shift)
+        select(id, extending: extending)
+        if !extending && (batchMode || modifiers.contains(.command)) {
             batchMode = true
             batch.toggle(id)
         }
@@ -82,7 +83,7 @@ final class HistoryPanelModel: ObservableObject {
     private var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
     private var loadedPages = 0
-    private var pendingMoves: [(direction: HistoryMasonryNavigation.Direction, mode: ClipboardPresentation)] = []
+    private var pendingMoves: [(direction: HistoryMasonryNavigation.Direction, mode: ClipboardPresentation, extending: Bool)] = []
     private var lastPanelEndedAt: Date?
     private var released = false
 
@@ -389,7 +390,7 @@ final class HistoryPanelModel: ObservableObject {
                     let moves = self.pendingMoves
                     self.pendingMoves.removeAll()
                     for move in moves {
-                        self.move(move.direction, displayMode: move.mode)
+                        self.move(move.direction, displayMode: move.mode, extending: move.extending)
                     }
                 }
                 self.status = found.isEmpty
@@ -439,7 +440,13 @@ final class HistoryPanelModel: ObservableObject {
 
     // MARK: - 卡片选中、预取、四向导航与增删改
 
-    func select(_ id: UUID, followPreview: Bool = true) {
+    func select(_ id: UUID, followPreview: Bool = true, extending: Bool = false) {
+        if extending {
+            batch.extend(in: rows.map(\.id), from: selection, to: id)
+            batchMode = true
+        } else if batchMode {
+            batch.endRange()
+        }
         pendingMoves.removeAll()
         if scrollRequestID != id { scrollRequestID = nil }
         selection = id
@@ -486,11 +493,11 @@ final class HistoryPanelModel: ObservableObject {
         }
     }
 
-    func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation) {
+    func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation, extending: Bool = false) {
         dismissDockHoverPreview(suppressPointer: true)
         // Resolve early key presses against the new first page, never the previous session's rows.
         if loadedSearch == nil && loading {
-            pendingMoves.append((direction, displayMode))
+            pendingMoves.append((direction, displayMode, extending))
             return
         }
         guard !rows.isEmpty else { return }
@@ -516,7 +523,7 @@ final class HistoryPanelModel: ObservableObject {
         }
         guard let targetID else { return }
         scrollRequestID = targetID
-        select(targetID, followPreview: true)
+        select(targetID, followPreview: true, extending: extending)
     }
 
     func toggleFavorite(_ entry: HistoryEntry) {
@@ -1262,7 +1269,7 @@ struct HistoryPanelView: View {
                                 menuContext: menuContext(for: entry, gridMode: true),
                                 onSelect: {
                                     searchFocused = false
-                                    model.click(entry.id)
+                                    model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                 },
                                 onPaste: {
                                     guard !model.batchMode else { return }
@@ -1301,7 +1308,7 @@ struct HistoryPanelView: View {
                                     menuContext: menuContext(for: entry, gridMode: false),
                                     onSelect: {
                                         searchFocused = false
-                                        model.click(entry.id)
+                                        model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
                                     onPaste: {
                                         guard !model.batchMode else { return }
@@ -1470,7 +1477,7 @@ struct HistoryPanelView: View {
                                     menuContext: menuContext(for: entry, gridMode: true),
                                     onSelect: {
                                         searchFocused = false
-                                        model.click(entry.id)
+                                        model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
                                     onPaste: {
                                         guard !model.batchMode else { return }

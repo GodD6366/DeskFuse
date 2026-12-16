@@ -456,9 +456,16 @@ internal sealed partial class ClipboardHistoryWindow : Window
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusPanelSink);
     }
 
-    private void SelectItem(string itemId, bool scrollIntoView = false, bool followPreview = true)
+    private void SelectItem(string itemId, bool scrollIntoView = false, bool followPreview = true, bool extending = false)
     {
         var previousId = _selectedItemId;
+        if (extending)
+        {
+            _batch.Extend(_filteredItems, previousId, itemId);
+            _batchMode = true;
+            RefreshBatch();
+        }
+        else _batch.EndRange();
         _selectedItemId = itemId;
 
         if (previousId is not null && previousId != itemId && _cardHandles.TryGetValue(previousId, out var prevHandle))
@@ -844,6 +851,12 @@ internal sealed partial class ClipboardHistoryWindow : Window
             return;
         }
 
+        if (shift && !ctrl && !alt && !inSearch &&
+            e.Key is (VirtualKey.Up or VirtualKey.Down or VirtualKey.Left or VirtualKey.Right))
+        {
+            e.Handled = HandleNavigationKey(e.Key, extending: true);
+            return;
+        }
         if (ctrl || alt || shift) return;
 
         // Space toggles Quick Preview when search isn't focused
@@ -942,7 +955,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         e.Handled = true;
     }
 
-    private bool HandleNavigationKey(VirtualKey key)
+    private bool HandleNavigationKey(VirtualKey key, bool extending = false)
     {
         if (_filteredItems.Count == 0) return false;
         DismissHoverPreview(suppressPointer: true);
@@ -952,7 +965,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             if (key is not (VirtualKey.Left or VirtualKey.Right)) return false;
             int idx = _filteredItems.FindIndex(i => i.Id == _selectedItemId);
             int next = idx < 0 ? 0 : Math.Clamp(idx + (key == VirtualKey.Right ? 1 : -1), 0, _filteredItems.Count - 1);
-            SelectItem(_filteredItems[next].Id, scrollIntoView: true, followPreview: true);
+            SelectItem(_filteredItems[next].Id, scrollIntoView: true, extending: extending);
             return true;
         }
 
@@ -961,7 +974,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             var nextId = ClipboardPanelFormatting.NavigateMasonry(_masonryColumns, _selectedItemId, key);
             if (nextId is not null)
             {
-                SelectItem(nextId, scrollIntoView: true, followPreview: true);
+                SelectItem(nextId, scrollIntoView: true, extending: extending);
                 return true;
             }
             return false;
@@ -970,7 +983,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (key is not (VirtualKey.Up or VirtualKey.Down)) return false;
         int cur = _filteredItems.FindIndex(i => i.Id == _selectedItemId);
         int targetIdx = cur < 0 ? 0 : Math.Clamp(cur + (key == VirtualKey.Down ? 1 : -1), 0, _filteredItems.Count - 1);
-        SelectItem(_filteredItems[targetIdx].Id, scrollIntoView: true, followPreview: true);
+        SelectItem(_filteredItems[targetIdx].Id, scrollIntoView: true, extending: extending);
         return true;
     }
 
