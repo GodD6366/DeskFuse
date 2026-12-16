@@ -372,6 +372,7 @@ struct RemoteViewWindow::Impl {
     bool application() const { return target.kind == RemoteTarget::Kind::application; }
     bool virtualSurface() const { return target.kind != RemoteTarget::Kind::desktop; }
     bool menuVisible = false;
+    bool windowOnly = false;
     bool paused = false;
     std::vector<std::pair<std::uint32_t, std::wstring>> appWindows;
     std::uint32_t activeWindow = 0;
@@ -646,8 +647,8 @@ struct RemoteViewWindow::Impl {
         if (ready && application()) {
             const auto applications = submenu(L"应用窗口");
             const auto disabled = canControl() ? MF_ENABLED : MF_GRAYED;
-            AppendMenuW(applications, disabled | checked(menuVisible), toggleMenuBar, L"显示远端菜单栏");
-            AppendMenuW(applications, disabled, activateApplication, L"激活或新建窗口");
+            if (!windowOnly) AppendMenuW(applications, disabled | checked(menuVisible), toggleMenuBar, L"显示远端菜单栏");
+            AppendMenuW(applications, disabled, activateApplication, windowOnly ? L"激活应用窗口" : L"激活或新建窗口");
             for (UINT i = 0; i < appWindows.size(); ++i) {
                 AppendMenuW(applications, disabled | checked(appWindows[i].first == activeWindow),
                             firstDisplay + i, appWindows[i].second.c_str());
@@ -769,7 +770,7 @@ struct RemoteViewWindow::Impl {
         allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
         lastKeyFrameRequestMs = 0; lastMouseMoveSentMs = 0;
         paused = false;
-        status = application() ? L"正在准备专属虚拟屏…" : L"正在连接远程桌面…";
+        status = application() ? L"正在准备远程应用窗口…" : L"正在连接远程桌面…";
         updateTitle();
         revealControls();
         SetTimer(window, 1, application() ? 30000 : 15000, nullptr);
@@ -841,6 +842,7 @@ struct RemoteViewWindow::Impl {
             if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == (application() ? "application" : "desktop")) {
                 if (application()) {
                     updateTint(metadata->find("titlebarTint"));
+                    windowOnly = !flag(*metadata, "isVirtualDisplay") && !flag(*metadata, "hasMenuBar");
                     menuVisible = flag(*metadata, "showsMenuBar");
                     const bool empty = field(*metadata, "applicationState") == "emptyWindows";
                     if (empty != emptyWindows) {

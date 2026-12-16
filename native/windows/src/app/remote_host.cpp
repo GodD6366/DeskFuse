@@ -19,6 +19,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <codecapi.h>
+#include <shellapi.h>
 #include <wincodec.h>
 #include <wmcodecdsp.h>
 #endif
@@ -499,6 +500,46 @@ struct Com {
     }
 };
 
+// Reuse the catalog's iconPNG field and keep a slow icon provider or a large
+// Start menu from exhausting the viewer's request deadline or packet budget.
+void addAppIcons(Json::Array& items, const WindowsCatalog& catalog) {
+    Com<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.put())))) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    std::size_t budget = 1024 * 1024;
+    for (auto& item : items) {
+        if (budget < 4096 || std::chrono::steady_clock::now() >= deadline) break;
+        const auto& path = catalog.at(item.asObject().at("id").asString()).executable;
+        if (path.size() < 3 || path[1] != L':' || GetDriveTypeW(path.substr(0, 3).c_str()) != DRIVE_FIXED) continue;
+        HICON icon = nullptr;
+        if (ExtractIconExW(path.c_str(), 0, &icon, nullptr, 1) != 1 || !icon) continue;
+        Com<IWICBitmap> bitmap;
+        const HRESULT result = factory->CreateBitmapFromHICON(icon, bitmap.put());
+        DestroyIcon(icon);
+        if (FAILED(result)) continue;
+
+        std::array<BYTE, 16384> data{};
+        Com<IWICStream> stream;
+        Com<IWICBitmapEncoder> encoder;
+        Com<IWICBitmapFrameEncode> frame;
+        ULARGE_INTEGER length{};
+        if (FAILED(factory->CreateStream(stream.put())) ||
+            FAILED(stream->InitializeFromMemory(data.data(), static_cast<DWORD>(data.size()))) ||
+            FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put())) ||
+            FAILED(encoder->Initialize(stream.ptr, WICBitmapEncoderNoCache)) ||
+            FAILED(encoder->CreateNewFrame(frame.put(), nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+            FAILED(frame->WriteSource(bitmap.ptr, nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit()) ||
+            FAILED(stream->Seek({}, STREAM_SEEK_CUR, &length)) || !length.QuadPart || length.QuadPart > data.size()) continue;
+        auto png = base64Encode({data.data(), static_cast<std::size_t>(length.QuadPart)});
+        if (png.size() > budget) continue;
+        budget -= png.size();
+        auto fields = item.asObject();
+        fields.emplace("iconPNG", std::move(png));
+        item = Json(std::move(fields));
+    }
+}
+
 void checked(HRESULT result, const char* message) {
     if (FAILED(result)) {
         char buf[32]{};
@@ -812,7 +853,7 @@ void convertBgraToNv12BT709(const std::uint32_t* bgra, int width, int height,
     }
 }
 
-enum class CaptureStatus { updated, unchanged, failed };
+enum class CaptureStatus { updated, unchanged, resized, failed };
 
 // Persistent GDI StretchBlt fallback (single reused target-size DIB, zero per-frame allocation).
 class GdiDisplayCapturer {
@@ -954,6 +995,34 @@ class DxgiDisplayCapturer {
             return false;
         }
 
+        return configureProcessor();
+    }
+
+    bool openWindow(std::uint32_t id, const RemoteQualityConfig& quality,
+                    int& width, int& height, int& targetWidth, int& targetHeight) {
+        reset();
+        callback_ = RemoteHost::windowCapture.load();
+        if (!callback_) return false;
+        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0,
+                                     D3D11_SDK_VERSION, device_.put(), nullptr, context_.put()))) return false;
+        Com<ID3D10Multithread> mt;
+        if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(mt.put())))) mt->SetMultithreadProtected(TRUE);
+        Com<IDXGIDevice> dxgi;
+        if (FAILED(device_->QueryInterface(IID_PPV_ARGS(dxgi.put())))) return false;
+        void* unused = nullptr;
+        if (callback_(0, reinterpret_cast<void*>(static_cast<std::uintptr_t>(id)), dxgi.ptr,
+                      &capture_, &unused, &width, &height) != 1 || !capture_ ||
+            width < 2 || height < 2 || width > 16384 || height > 16384) return false;
+        srcWidth_ = width;
+        srcHeight_ = height;
+        const auto size = quality.pixelSize(width, height);
+        dstWidth_ = targetWidth = size.first;
+        dstHeight_ = targetHeight = size.second;
+        return configureProcessor();
+    }
+
+    bool configureProcessor() {
         if (FAILED(device_->QueryInterface(IID_PPV_ARGS(videoDevice_.put()))) ||
             FAILED(context_->QueryInterface(IID_PPV_ARGS(videoContext_.put())))) {
             reset();
@@ -1075,6 +1144,27 @@ class DxgiDisplayCapturer {
         duplication_->ReleaseFrame();
         if (!gotTex) return CaptureStatus::failed;
 
+        return convertFrame(nv12Out);
+    }
+
+    CaptureStatus acquireWindow(Bytes& nv12Out) {
+        void* raw = nullptr;
+        int width = 0, height = 0;
+        const int result = callback_(1, nullptr, nullptr, &capture_, &raw, &width, &height);
+        Com<ID3D11Texture2D> texture;
+        texture.ptr = static_cast<ID3D11Texture2D*>(raw);
+        if (result == 0) return CaptureStatus::unchanged;
+        if (result < 0 || !texture) return CaptureStatus::failed;
+        if (width != srcWidth_ || height != srcHeight_) return CaptureStatus::resized;
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (desc.Width != static_cast<UINT>(width) || desc.Height != static_cast<UINT>(height) ||
+            desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) return CaptureStatus::failed;
+        context_->CopyResource(inputCopy_.ptr, texture.ptr);
+        return convertFrame(nv12Out);
+    }
+
+    CaptureStatus convertFrame(Bytes& nv12Out) {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = inputView_.ptr;
@@ -1107,6 +1197,12 @@ class DxgiDisplayCapturer {
     }
 
     void reset() {
+        if (capture_) {
+            void* unused = nullptr;
+            int width = 0, height = 0;
+            callback_(2, nullptr, nullptr, &capture_, &unused, &width, &height);
+            capture_ = nullptr;
+        }
         nv12Staging_.reset();
         outputView_.reset();
         nv12Output_.reset();
@@ -1124,6 +1220,8 @@ class DxgiDisplayCapturer {
     bool ready() const { return static_cast<bool>(duplication_); }
 
   private:
+    DfwWindowCapture callback_ = nullptr;
+    void* capture_ = nullptr;
     int srcWidth_ = 0;
     int srcHeight_ = 0;
     int dstWidth_ = 0;
@@ -1568,6 +1666,7 @@ RemoteHost::~RemoteHost() {
     stop();
     std::lock_guard lock(listWorkerMutex_);
     if (listWorker_.joinable()) listWorker_.join();
+    if (appListWorker_.joinable()) appListWorker_.join();
 }
 
 std::string RemoteHost::activeSessionId() const {
@@ -1582,6 +1681,7 @@ void RemoteHost::requestKeyFrame() {
 void RemoteHost::stopForPeer(const DeviceId& peer) {
     {
         std::lock_guard lock(stateMutex_);
+        catalogs_.erase(peer);
         if (!hasActivePeer_ || activePeer_ != peer) return;
     }
     stop();
@@ -1596,6 +1696,8 @@ void RemoteHost::stop() {
     keyFrameRequested_ = true;
     std::lock_guard lock(stateMutex_);
     sessionID_.clear();
+    app_.reset();
+    window_ = {};
     hasActivePeer_ = false;
     scrollRemainderX_ = 0.0;
     scrollRemainderY_ = 0.0;
@@ -1625,7 +1727,7 @@ void RemoteHost::receiveControlJson(const DeviceId& peer, const std::string& tex
         if (const auto id = stringField(*request, "requestID")) listDisplays(peer, *id);
     } else if (const auto* request = json->find("listApplications")) {
         if (const auto id = stringField(*request, "requestID")) {
-            sendControl(peer, "applications", {{"requestID", *id}, {"items", Json(Json::Array{})}});
+            listApplications(peer, *id);
         }
     } else if (const auto* request = json->find("startDesktop")) {
         const auto session = stringField(*request, "sessionID");
@@ -1639,10 +1741,46 @@ void RemoteHost::receiveControlJson(const DeviceId& peer, const std::string& tex
                         "virtualDisplayUnavailable");
         }
     } else if (const auto* request = json->find("startApplication")) {
-        if (const auto session = stringField(*request, "sessionID")) {
-            sendFailure(peer, *session, "Windows 端暂不支持独立远程应用窗口，请直接打开远程桌面。",
-                        "virtualDisplayUnavailable");
+        const auto session = stringField(*request, "sessionID");
+        const auto id = parseUuid(stringField(*request, "appID").value_or(""));
+        if (!session || !parseUuid(*session)) return;
+        std::optional<WindowsApp> app;
+        {
+            std::lock_guard lock(stateMutex_);
+            const auto catalog = catalogs_.find(peer);
+            if (id && catalog != catalogs_.end()) {
+                auto it = catalog->second.find(uuidString(*id));
+                if (it != catalog->second.end()) app = it->second;
+            }
         }
+        if (!app) {
+            sendFailure(peer, *session, "应用不在当前 Windows 目录中，请刷新应用列表。");
+            return;
+        }
+        startApp(peer, *session, *app, 0, stringField(*request, "quality").value_or("balanced"));
+    } else if (const auto* request = json->find("focusAppWindow")) {
+        const auto session = stringField(*request, "sessionID");
+        const auto id = uintField(*request, "windowID");
+        if (!session || !id || !*id || !matchesActivePeerAndSession(peer, *session)) return;
+        std::optional<WindowsApp> app;
+        std::string quality;
+        {
+            std::lock_guard lock(stateMutex_);
+            app = app_;
+            quality = quality_;
+        }
+        if (app) startApp(peer, *session, *app, *id, quality);
+    } else if (json->find("focusWindow") || json->find("activateOrNewWindow")) {
+        const Json* request = json->find("focusWindow");
+        if (!request) request = json->find("activateOrNewWindow");
+        const auto session = stringField(*request, "sessionID");
+        if (!session || !matchesActivePeerAndSession(peer, *session)) return;
+        AppWindow window;
+        {
+            std::lock_guard lock(stateMutex_);
+            window = window_;
+        }
+        if (window.id) activateAppWindow(window);
     } else if (const auto* request = json->find("switchDisplay")) {
         const auto session = stringField(*request, "sessionID");
         const auto display = uintField(*request, "displayID");
@@ -1656,10 +1794,10 @@ void RemoteHost::receiveControlJson(const DeviceId& peer, const std::string& tex
         if (const auto session = stringField(*request, "sessionID")) stopSession(peer, *session, true);
     } else if (const auto* request = json->find("releaseInput")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) releaseInput();
+        if (session && matchesActivePeerAndSession(peer, *session)) releaseInput();
     } else if (const auto* request = json->find("setStreamPaused")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) {
+        if (session && matchesActivePeerAndSession(peer, *session)) {
             if (const auto paused = boolField(*request, "paused")) {
                 paused_ = *paused;
                 if (!*paused) keyFrameRequested_ = true;
@@ -1667,22 +1805,22 @@ void RemoteHost::receiveControlJson(const DeviceId& peer, const std::string& tex
         }
     } else if (const auto* request = json->find("requestKeyFrame")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) keyFrameRequested_ = true;
+        if (session && matchesActivePeerAndSession(peer, *session)) keyFrameRequested_ = true;
     } else if (const auto* request = json->find("mouse")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) handleMouse(*request);
+        if (session && matchesActivePeerAndSession(peer, *session)) handleMouse(*request);
     } else if (const auto* request = json->find("scroll")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) handleScroll(*request);
+        if (session && matchesActivePeerAndSession(peer, *session)) handleScroll(*request);
     } else if (const auto* request = json->find("key")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) handleKey(*request);
+        if (session && matchesActivePeerAndSession(peer, *session)) handleKey(*request);
     } else if (const auto* request = json->find("textCommit")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) handleText(*request);
+        if (session && matchesActivePeerAndSession(peer, *session)) handleText(*request);
     } else if (const auto* request = json->find("systemShortcut")) {
         const auto session = stringField(*request, "sessionID");
-        if (!session || matchesActivePeerAndSession(peer, *session)) handleSystemShortcut(*request);
+        if (session && matchesActivePeerAndSession(peer, *session)) handleSystemShortcut(*request);
     }
 }
 
@@ -1703,18 +1841,41 @@ void RemoteHost::listDisplays(const DeviceId& peer, const std::string& requestID
     });
 }
 
-void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID,
-                              std::uint32_t displayID, const std::string& quality) {
-    const auto all = enumerateDisplays();
-    const auto matches = [displayID](const auto& item) { return item.id == displayID; };
-    if (std::count_if(all.begin(), all.end(), matches) != 1) {
-        stopSession(peer, sessionID, false);
-        sendFailure(peer, sessionID, "所选 Windows 显示器已不可用，请刷新后重新选择。");
+void RemoteHost::listApplications(const DeviceId& peer, const std::string& requestID) {
+    if (!windowCapture.load()) {
+        sendFailure(peer, requestID, "这台 Windows 电脑不支持独立窗口采集。");
         return;
     }
-    const Display selected = *std::find_if(all.begin(), all.end(), matches);
+    std::lock_guard lock(listWorkerMutex_);
+    if (appListWorker_.joinable()) appListWorker_.join();
+    {
+        std::lock_guard state(stateMutex_);
+        catalogs_.try_emplace(peer);
+    }
+    appListWorker_ = std::thread([this, peer, requestID] {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        try {
+            WindowsCatalog catalog;
+            auto items = listWindowsApps(catalog);
+            addAppIcons(items, catalog);
+            bool connected = false;
+            {
+                std::lock_guard lock(stateMutex_);
+                if (auto it = catalogs_.find(peer); it != catalogs_.end()) {
+                    it->second = std::move(catalog);
+                    connected = true;
+                }
+            }
+            if (connected) sendControl(peer, "applications", {{"requestID", requestID}, {"items", std::move(items)}});
+        } catch (...) {
+            sendFailure(peer, requestID, "无法读取 Windows 应用列表，请刷新后重试。");
+        }
+        if (SUCCEEDED(com)) CoUninitialize();
+    });
+}
 
-    // Cleanly stop any previous desktop session (notify prior peer if a different peer took over).
+void RemoteHost::beginSession(const DeviceId& peer, const std::string& sessionID, const std::string& quality) {
+    // Cleanly stop any previous stream (notify prior peer if a different peer took over).
     {
         DeviceId prevPeer{};
         std::string prevSession;
@@ -1733,6 +1894,46 @@ void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID
         }
     }
 
+    std::lock_guard lock(stateMutex_);
+    activePeer_ = peer;
+    hasActivePeer_ = true;
+    sessionID_ = sessionID;
+    quality_ = quality;
+}
+
+void RemoteHost::startApp(const DeviceId& peer, const std::string& sessionID, WindowsApp app,
+                          std::uint32_t windowID, const std::string& quality) {
+    if (!windowCapture.load()) {
+        sendFailure(peer, sessionID, "Windows 窗口采集不可用。");
+        return;
+    }
+    beginSession(peer, sessionID, quality);
+    {
+        std::lock_guard lock(stateMutex_);
+        app_ = app;
+        window_.id = windowID;
+        inputPermitted_ = false;
+    }
+    stopRequested_ = false;
+    active_ = true;
+    captureThread_ = std::thread([this, peer, sessionID, quality] {
+        const auto q = remoteQualityConfig(quality);
+        captureLoop(peer, {}, sessionID, quality, 0, 0, q.targetFps, q.targetBitrate);
+    });
+}
+
+void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID,
+                              std::uint32_t displayID, const std::string& quality) {
+    const auto all = enumerateDisplays();
+    const auto matches = [displayID](const auto& item) { return item.id == displayID; };
+    if (std::count_if(all.begin(), all.end(), matches) != 1) {
+        stopSession(peer, sessionID, false);
+        sendFailure(peer, sessionID, "所选 Windows 显示器已不可用，请刷新后重新选择。");
+        return;
+    }
+    const Display selected = *std::find_if(all.begin(), all.end(), matches);
+
+    beginSession(peer, sessionID, quality);
     const auto q = remoteQualityConfig(quality);
     const auto [targetWidth, targetHeight] = q.pixelSize(selected.width, selected.height);
     const double scale = (std::isfinite(selected.scale) && selected.scale >= 0.5) ? selected.scale : 1.0;
@@ -1740,10 +1941,6 @@ void RemoteHost::startDesktop(const DeviceId& peer, const std::string& sessionID
 
     {
         std::lock_guard lock(stateMutex_);
-        activePeer_ = peer;
-        hasActivePeer_ = true;
-        sessionID_ = sessionID;
-        quality_ = quality;
         display_ = selected;
         inputPermitted_ = permitted;
         scrollRemainderX_ = 0.0;
@@ -1787,6 +1984,7 @@ void RemoteHost::switchDisplay(const DeviceId& peer, const std::string& sessionI
     std::string currentQuality;
     {
         std::lock_guard lock(stateMutex_);
+        if (app_) return;
         currentQuality = quality_;
     }
     startDesktop(peer, sessionID, displayID, currentQuality);
@@ -1797,16 +1995,21 @@ void RemoteHost::updateQuality(const DeviceId& peer, const std::string& sessionI
     if (!matchesActivePeerAndSession(peer, sessionID)) return;
     std::uint32_t currentDisplayId = 0;
     std::string prevQuality;
+    std::optional<WindowsApp> app;
+    std::uint32_t windowID = 0;
     {
         std::lock_guard lock(stateMutex_);
         currentDisplayId = display_.id;
         prevQuality = quality_;
+        app = app_;
+        windowID = window_.id;
     }
     if (prevQuality == quality) {
         keyFrameRequested_ = true;
         return;
     }
-    startDesktop(peer, sessionID, currentDisplayId, quality);
+    if (app) startApp(peer, sessionID, *app, windowID, quality);
+    else startDesktop(peer, sessionID, currentDisplayId, quality);
 }
 
 void RemoteHost::stopSession(const DeviceId& peer, const std::string& sessionID, bool notify) {
@@ -1818,7 +2021,13 @@ void RemoteHost::stopSession(const DeviceId& peer, const std::string& sessionID,
 void RemoteHost::captureLoop(DeviceId peer, Display display, std::string sessionID,
                              std::string quality, int targetWidth, int targetHeight,
                              int targetFPS, int targetBitrate) {
-    (void)quality;
+    std::optional<WindowsApp> app;
+    AppWindow window;
+    {
+        std::lock_guard lock(stateMutex_);
+        app = app_;
+        window = window_;
+    }
     const auto sessionUuidOpt = parseUuid(sessionID);
     if (!sessionUuidOpt) {
         sendFailure(peer, sessionID, "无效的远程会话 ID。");
@@ -1827,8 +2036,8 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
     }
     const Uuid sessionUuid = *sessionUuidOpt;
     const double scale = (std::isfinite(display.scale) && display.scale >= 0.5) ? display.scale : 1.0;
-    const float logicalWidth = static_cast<float>(std::max(1.0, std::round(display.width / scale)));
-    const float logicalHeight = static_cast<float>(std::max(1.0, std::round(display.height / scale)));
+    float logicalWidth = static_cast<float>(std::max(1.0, std::round(display.width / scale)));
+    float logicalHeight = static_cast<float>(std::max(1.0, std::round(display.height / scale)));
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(com);
@@ -1842,13 +2051,62 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
     try {
         DxgiDisplayCapturer dxgi;
         GdiDisplayCapturer gdi;
-        bool useDxgi = dxgi.configure(display, targetWidth, targetHeight);
-        if (!useDxgi) {
+        const auto openWindow = [&] {
+            if (!refreshAppWindow(window) ||
+                !dxgi.openWindow(window.id, remoteQualityConfig(quality), display.width, display.height,
+                                 targetWidth, targetHeight)) {
+                throw WireError("无法采集所选窗口，请确认窗口可见且支持 Windows 图形捕获。");
+            }
+            logicalWidth = static_cast<float>(std::max(1.0, std::round(display.width / window.scale)));
+            logicalHeight = static_cast<float>(std::max(1.0, std::round(display.height / window.scale)));
+            Json::Array choices;
+            for (const auto& item : windowsForApp(*app)) {
+                choices.emplace_back(Json::Object{{"windowID", item.id}, {"title", item.title},
+                    {"width", item.width / item.scale}, {"height", item.height / item.scale}});
+            }
+            const bool permitted = !inputAllowed_ || inputAllowed_();
+            {
+                std::lock_guard lock(stateMutex_);
+                window_ = window;
+                inputPermitted_ = permitted;
+            }
+            sendControl(peer, "surface", {{"_0", Json::Object{
+                {"sessionID", sessionID}, {"kind", "application"}, {"title", window.title},
+                {"appName", app->name}, {"bundleIdentifier", "windows." + app->id},
+                {"windowID", window.id}, {"availableWindows", std::move(choices)},
+                {"logicalWidth", static_cast<double>(logicalWidth)}, {"logicalHeight", static_cast<double>(logicalHeight)},
+                {"pixelWidth", targetWidth}, {"pixelHeight", targetHeight}, {"scaleFactor", window.scale},
+                {"inputPermitted", permitted}, {"supports4K", true}, {"isVirtualDisplay", false},
+                {"showsMenuBar", false}, {"hasMenuBar", false}, {"applicationState", "active"}
+            }}});
+        };
+        // Never route an application through desktop duplication, even on
+        // first-frame timeout or device loss. Only WGC owns its pixels.
+        bool useDxgi = !app && dxgi.configure(display, targetWidth, targetHeight);
+        if (app) {
+            auto choices = windowsForApp(*app);
+            if (choices.empty() && !window.id && !stopRequested_ && launchWindowsApp(*app)) {
+                for (int n = 0; n < 100 && choices.empty() && !stopRequested_; ++n) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    choices = windowsForApp(*app);
+                }
+            }
+            auto selected = std::find_if(choices.begin(), choices.end(), [&](const auto& w) {
+                return !window.id || w.id == window.id;
+            });
+            if (selected == choices.end() || stopRequested_) throw WireError("未找到应用窗口，请在 Windows 打开应用后刷新。");
+            window = *selected;
+            activateAppWindow(window);
+            for (int n = 0; n < 20 && !stopRequested_ && !refreshAppWindow(window); ++n)
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            if (stopRequested_) throw WireError("会话已结束");
+            openWindow();
+        } else if (!useDxgi) {
             gdi.configure(display, targetWidth, targetHeight);
         }
         if (log_) {
             log_(std::string("Windows 远程桌面采集启动: ") +
-                     (useDxgi ? "DXGI+D3D11" : "GDI") + " " +
+                     (app ? "WGC" : useDxgi ? "DXGI+D3D11" : "GDI") + " " +
                      std::to_string(display.width) + "x" + std::to_string(display.height) +
                      " -> " + std::to_string(targetWidth) + "x" + std::to_string(targetHeight) +
                      " @" + std::to_string(targetFPS) + "fps",
@@ -1872,6 +2130,7 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
         const auto frameInterval = std::chrono::microseconds(1'000'000 / std::max(1, targetFPS));
         auto nextFrame = streamStart;
         auto lastCursorCheck = streamStart;
+        auto windowOpened = streamStart;
         std::string lastCursor = "arrow";
         bool triedSoftwareFallback = !encoder.isHardware();
 
@@ -1895,7 +2154,27 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
             const bool forceKey = keyFrameRequested_.exchange(false) || sequence == 0;
             bool shouldEncode = false;
 
-            if (useDxgi) {
+            if (app) {
+                if (!refreshAppWindow(window)) throw WireError("窗口已关闭、隐藏或最小化。");
+                const auto status = dxgi.acquireWindow(nv12);
+                if (status == CaptureStatus::failed) throw WireError("窗口采集已中断，请重新打开。");
+                if (status == CaptureStatus::resized) {
+                    suspendAppInput();
+                    openWindow();
+                    encoder.configure(targetWidth, targetHeight, targetFPS, targetBitrate);
+                    sps.clear();
+                    pps.clear();
+                    hasCachedFrame = false;
+                    triedSoftwareFallback = !encoder.isHardware();
+                    keyFrameRequested_ = true;
+                    windowOpened = now;
+                    continue;
+                }
+                if (status == CaptureStatus::updated) hasCachedFrame = true;
+                if (!hasCachedFrame && now - windowOpened > std::chrono::seconds(8))
+                    throw WireError("未收到应用画面，请检查 Windows 窗口状态。");
+                shouldEncode = hasCachedFrame && (status == CaptureStatus::updated || forceKey);
+            } else if (useDxgi) {
                 const UINT waitMs = static_cast<UINT>(std::clamp<int>(1000 / std::max(1, targetFPS), 8, 33));
                 const CaptureStatus st = dxgi.acquire(waitMs, nv12);
                 if (st == CaptureStatus::updated) {
@@ -1998,25 +2277,48 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
     } catch (const std::exception& error) {
         if (log_) log_(std::string("Windows 远程桌面失败: ") + error.what(), "ERROR", "remote-host");
         if (!stopRequested_.load()) {
-            sendFailure(peer, sessionID, std::string("Windows 桌面采集或编码失败：") + error.what(), "generic");
+            sendFailure(peer, sessionID, std::string(app ? "Windows 远程应用：" : "Windows 桌面采集或编码失败：") + error.what());
         }
     }
+    if (app) suspendAppInput();
     MFShutdown();
     if (comInit) CoUninitialize();
     active_ = false;
 }
 
-void RemoteHost::handleMouse(const Json& request) {
-    if (!active_.load()) return;
-    Display disp{};
-    bool permitted = false;
+// Do not release held buttons between a successful target check and SendInput.
+void RemoteHost::suspendAppInput() {
+    std::lock_guard input(inputMutex_);
     {
         std::lock_guard lock(stateMutex_);
-        disp = display_;
-        permitted = inputPermitted_;
+        inputPermitted_ = false;
     }
-    if (!permitted) return;
+    releaseInput();
+}
 
+bool RemoteHost::resolveInputTarget(RemotePixelPoint* point, double x, double y, bool mouseDown) {
+    AppWindow window;
+    {
+        std::lock_guard lock(stateMutex_);
+        if (!active_ || !inputPermitted_) return false;
+        if (!app_) {
+            const auto& display = display_;
+            if (point) *point = mapNormalizedToDisplayPixel(x, y, display.x, display.y, display.width, display.height);
+            return true;
+        }
+        window = window_;
+    }
+    const auto previous = window;
+    if (refreshAppWindow(window) && window.width == previous.width && window.height == previous.height) {
+        if (point) *point = mapNormalizedToDisplayPixel(x, y, window.x, window.y, window.width, window.height);
+        if (appOwnsInput(window, point ? point->x : 0, point ? point->y : 0, point != nullptr, mouseDown)) return true;
+    }
+    // A covered or unfocused application must never type into another window.
+    releaseInput();
+    return false;
+}
+
+void RemoteHost::handleMouse(const Json& request) {
     const Json& value = request.find("event") ? *request.find("event") : request;
     const auto x = numberField(value, "x");
     const auto y = numberField(value, "y");
@@ -2024,7 +2326,9 @@ void RemoteHost::handleMouse(const Json& request) {
     const auto button = uintField(value, "button").value_or(0);
     if (!x || !y || !action || button >= 3) return;
 
-    const auto pt = mapNormalizedToDisplayPixel(*x, *y, disp.x, disp.y, disp.width, disp.height);
+    std::lock_guard inputLock(inputMutex_);
+    RemotePixelPoint pt;
+    if (!resolveInputTarget(&pt, *x, *y, *action == 1)) return;
     std::vector<INPUT> inputs;
     inputs.reserve(2);
     inputs.push_back(makeAbsoluteMouseMove(pt.x, pt.y));
@@ -2051,16 +2355,6 @@ void RemoteHost::handleMouse(const Json& request) {
 }
 
 void RemoteHost::handleScroll(const Json& request) {
-    if (!active_.load()) return;
-    Display disp{};
-    bool permitted = false;
-    {
-        std::lock_guard lock(stateMutex_);
-        disp = display_;
-        permitted = inputPermitted_;
-    }
-    if (!permitted) return;
-
     const Json& value = request.find("event") ? *request.find("event") : request;
     const auto x = numberField(value, "x");
     const auto y = numberField(value, "y");
@@ -2069,13 +2363,15 @@ void RemoteHost::handleScroll(const Json& request) {
     if (!x || !y || !dx || !dy) return;
     const bool continuous = boolField(value, "continuous").value_or(false);
 
+    std::lock_guard inputLock(inputMutex_);
+    RemotePixelPoint pt;
+    if (!resolveInputTarget(&pt, *x, *y)) return;
     ScrollWheelDelta wheel{};
     {
         std::lock_guard lock(stateMutex_);
         wheel = computeRemoteScrollDeltas(*dx, *dy, continuous, scrollRemainderX_, scrollRemainderY_);
     }
 
-    const auto pt = mapNormalizedToDisplayPixel(*x, *y, disp.x, disp.y, disp.width, disp.height);
     std::vector<INPUT> inputs;
     inputs.reserve(3);
     inputs.push_back(makeAbsoluteMouseMove(pt.x, pt.y));
@@ -2097,11 +2393,8 @@ void RemoteHost::handleScroll(const Json& request) {
 }
 
 void RemoteHost::handleKey(const Json& request) {
-    if (!active_.load()) return;
-    {
-        std::lock_guard lock(stateMutex_);
-        if (!inputPermitted_) return;
-    }
+    std::lock_guard inputLock(inputMutex_);
+    if (!resolveInputTarget()) return;
 
     const Json& value = request.find("event") ? *request.find("event") : request;
     const auto code = uintField(value, "keyCode");
@@ -2148,11 +2441,8 @@ void RemoteHost::handleKey(const Json& request) {
 }
 
 void RemoteHost::handleText(const Json& request) {
-    if (!active_.load()) return;
-    {
-        std::lock_guard lock(stateMutex_);
-        if (!inputPermitted_) return;
-    }
+    std::lock_guard inputLock(inputMutex_);
+    if (!resolveInputTarget()) return;
     const auto text = stringField(request, "text");
     if (!text || text->empty()) return;
     const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text->data(),
@@ -2182,7 +2472,7 @@ void RemoteHost::handleSystemShortcut(const Json& request) {
     if (!active_.load()) return;
     {
         std::lock_guard lock(stateMutex_);
-        if (!inputPermitted_) return;
+        if (!inputPermitted_ || app_) return;
     }
     const auto shortcut = stringField(request, "shortcut");
     if (!shortcut) return;

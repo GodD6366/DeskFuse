@@ -16,6 +16,11 @@ extern "C" {
 
 typedef struct DfwHandle DfwHandle;
 
+// 0 opens WGC, 1 polls a frame, 2 releases the context on its capture thread.
+typedef int (*DfwWindowCapture)(int operation, void* hwnd, void* dxgiDevice, void** context,
+                                void** texture, int* width, int* height);
+DFW_API void dfw_set_window_capture(DfwWindowCapture callback);
+
 DFW_API DfwHandle* dfw_create(const char* data_dir_utf8);
 DFW_API void dfw_destroy(DfwHandle* handle);
 
