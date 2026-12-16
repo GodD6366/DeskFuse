@@ -454,6 +454,13 @@ private final class MacTapContext {
     let buffer: MacCaptureBuffer
     var reducer: MacCaptureReducer
     private var gestures = MacTrackpadGestureTracker()
+    private lazy var brightnessKeys: MacBrightnessKeys = MacBrightnessKeys { [weak self] key, down in
+        guard let self, MacInputEnvironment.cached().canCapture else { return }
+        _ = self.reducer.append(.auxiliary(key, down: down, repeating: false),
+                                synthetic: false, to: self.buffer, now: MacTapContext.now)
+    }
+    func startBrightnessKeys() { brightnessKeys.start() }
+    func stopBrightnessKeys() { brightnessKeys.stop() }
     private var gestureTap: CFMachPort?
     private var restoreLocalCaps: ((Bool) -> Bool)?
     private var currentLocalCaps: (() -> Bool?)?
@@ -500,6 +507,8 @@ private final class MacTapContext {
         switch type {
         case MacAuxiliaryKey.type:
             guard let auxiliary = MacAuxiliaryKey.decode(event) else { return Unmanaged.passUnretained(event) }
+            if !synthetic, case let .auxiliary(key, true, false) = auxiliary,
+               brightnessKeys.isDuplicate(key, hid: false, now: Self.now) { return nil }
             input = auxiliary
         case .keyDown, .keyUp:
             let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
@@ -785,10 +794,12 @@ public final class MacInputCapture: Sendable {
                     buffer.flushWheel(now: ProcessInfo.processInfo.systemUptime, deadlineClock: now)
                 }
                 RunLoop.current.add(timer, forMode: .common)
+                if forwardsAux { context.startBrightnessKeys() }
                 CGEvent.tapEnable(tap: tap, enable: true)
                 if let gestureTap, gestureSource != nil { CGEvent.tapEnable(tap: gestureTap, enable: true) }
                 completion.resume()
                 withExtendedLifetime(context) { CFRunLoopRun() }
+                if forwardsAux { context.stopBrightnessKeys() }
                 CGEvent.tapEnable(tap: tap, enable: false)
                 timer.invalidate(); CFRunLoopRemoveSource(loop, source, .commonModes); CFMachPortInvalidate(tap)
                 if let gestureTap {
