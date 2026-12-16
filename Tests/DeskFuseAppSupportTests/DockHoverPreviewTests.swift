@@ -236,4 +236,109 @@ struct DockHoverPreviewTests {
         #expect(invalid.width == 280)
         #expect(invalid.height == 160)
     }
+
+    @Test func enteringNonPreviewCardCancelsPendingHidesVisibleAndPreservesWarmWindow() {
+        var sm = DockHoverPreviewStateMachine<String>()
+        let point = DockHoverPoint(x: 200, y: 120)
+
+        // From idle, hovering a fully-displayed text card does nothing.
+        #expect(sm.pointerEnteredNonPreviewCard(nowMs: 500) == .none)
+        #expect(sm.phase == .idle)
+
+        // From pendingOpen, moving onto a fully-displayed text card cancels the open timer.
+        #expect(sm.pointerEnteredCard("A", at: point, nowMs: 1_000) == .scheduleTimer(afterMs: 420))
+        #expect(sm.pointerEnteredNonPreviewCard(nowMs: 1_100) == .cancelTimer)
+        #expect(sm.phase == .idle)
+        #expect(sm.activeEntryID == nil)
+
+        // From visible, moving onto a fully-displayed text card hides immediately and keeps the warm window.
+        #expect(sm.pointerEnteredCard("A", at: point, nowMs: 2_000) == .scheduleTimer(afterMs: 420))
+        #expect(sm.timerFired(nowMs: 2_420) == .show(id: "A"))
+        #expect(sm.pointerEnteredNonPreviewCard(nowMs: 2_600) == .hide)
+        #expect(sm.phase == .idle)
+        #expect(sm.activeEntryID == nil)
+
+        // Sliding across a short text card to another previewable card within warmWindowMs reopens immediately.
+        #expect(sm.pointerEnteredCard("C", at: DockHoverPoint(x: 700, y: 120), nowMs: 2_850) == .show(id: "C"))
+        #expect(sm.phase == .visible(id: "C"))
+
+        // From pendingClose, entering a non-preview card also hides immediately without waiting for closeGraceMs.
+        #expect(sm.pointerExitedCard("C", nowMs: 3_000) == .scheduleTimer(afterMs: 180))
+        #expect(sm.pointerEnteredNonPreviewCard(nowMs: 3_050) == .hide)
+        #expect(sm.phase == .idle)
+
+        // After warmWindowMs expires, next previewable card uses cold delay again.
+        #expect(sm.pointerEnteredCard("D", at: DockHoverPoint(x: 960, y: 120), nowMs: 3_500) == .scheduleTimer(afterMs: 420))
+    }
+
+    @Test func dockRailScrollPolicyShowsJumpToStartOnlyWhenScrolledPastThreshold() {
+        #expect(!DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: 0, hasItems: true))
+        #expect(!DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: -18, hasItems: true))
+        #expect(!DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: 12, hasItems: true))
+        #expect(DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: 12.5, hasItems: true))
+        #expect(DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: 260, hasItems: true))
+        #expect(!DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: 260, hasItems: false))
+        #expect(!DockRailScrollPolicy.shouldShowJumpToStart(horizontalOffset: .nan, hasItems: true))
+    }
+
+    @Test func dockHoverTextPolicyHandlesCompleteAndTruncatedTexts() {
+        // Non-text cards (image/link/file) always allow hover preview.
+        #expect(DockHoverPreviewTextPolicy.shouldAllowHoverPreview(
+            isTextCard: false,
+            isDefinitelyTruncated: false,
+            isVisuallyTruncated: false
+        ))
+
+        // Short text fitting inside 6 lines is not definitely truncated; hover is suppressed when not visually truncated.
+        let shortText = "brew install deskfuse"
+        let shortDefTrunc = DockHoverPreviewTextPolicy.isDefinitelyTruncated(
+            preview: shortText,
+            textByteCount: shortText.utf8.count,
+            maxLines: 6
+        )
+        #expect(!shortDefTrunc)
+        #expect(!DockHoverPreviewTextPolicy.shouldAllowHoverPreview(
+            isTextCard: true,
+            isDefinitelyTruncated: shortDefTrunc,
+            isVisuallyTruncated: false
+        ))
+        // If layout reports visual wrapping truncation (e.g. narrow box or long wrapped line), hover is enabled.
+        #expect(DockHoverPreviewTextPolicy.shouldAllowHoverPreview(
+            isTextCard: true,
+            isDefinitelyTruncated: shortDefTrunc,
+            isVisuallyTruncated: true
+        ))
+
+        // Exactly 6 lines with a trailing newline still delegates to visual measurement (not definitely truncated).
+        let sixLinesTrailingNewline = "1\n2\n3\n4\n5\n6\n"
+        #expect(!DockHoverPreviewTextPolicy.explicitLineCountExceeds(sixLinesTrailingNewline, maxLines: 6))
+        #expect(DockHoverPreviewTextPolicy.trimmingTrailingNewlines(sixLinesTrailingNewline) == "1\n2\n3\n4\n5\n6")
+
+        // 7 lines exceeds 6-line card; 6 lines exceeds 5-line custom-title card.
+        #expect(DockHoverPreviewTextPolicy.explicitLineCountExceeds("1\n2\n3\n4\n5\n6\n7", maxLines: 6))
+        #expect(DockHoverPreviewTextPolicy.explicitLineCountExceeds("1\n2\n3\n4\n5\n6", maxLines: 5))
+        #expect(DockHoverPreviewTextPolicy.explicitLineCountExceeds("1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7", maxLines: 6))
+
+        // Stored preview shorter than full textByteCount is definitely truncated.
+        #expect(DockHoverPreviewTextPolicy.isDefinitelyTruncated(
+            preview: shortText,
+            textByteCount: shortText.utf8.count + 20,
+            maxLines: 6
+        ))
+
+        // Over byte upper bound or empty/remote-unknown text is definitely truncated.
+        let longText = String(repeating: "a", count: DockHoverPreviewTextPolicy.maxInlineMeasurementUTF8Bytes + 1)
+        #expect(DockHoverPreviewTextPolicy.isDefinitelyTruncated(
+            preview: longText,
+            textByteCount: longText.utf8.count,
+            maxLines: 6
+        ))
+        #expect(DockHoverPreviewTextPolicy.isDefinitelyTruncated(preview: "   ", textByteCount: 0, maxLines: 6))
+        #expect(DockHoverPreviewTextPolicy.isDefinitelyTruncated(
+            preview: shortText,
+            textByteCount: 0,
+            maxLines: 6,
+            isLocal: false
+        ))
+    }
 }

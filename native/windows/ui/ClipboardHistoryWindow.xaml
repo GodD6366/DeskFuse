@@ -248,21 +248,22 @@
 
             <!-- Dock Horizontal Card Rail -->
             <Grid Grid.Row="1">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                </Grid.ColumnDefinitions>
-                <Border x:Name="DockStartHost" VerticalAlignment="Center" Margin="8,4,0,14" />
                 <ScrollViewer x:Name="DockRailScroll"
-                              Grid.Column="1"
                               HorizontalScrollMode="Auto"
                               HorizontalScrollBarVisibility="Hidden"
                               VerticalScrollMode="Disabled"
                               VerticalScrollBarVisibility="Disabled"
-                              Padding="6,4,14,14">
+                              Padding="14,4,14,14">
                     <StackPanel x:Name="DockCardsRow" Orientation="Horizontal" Spacing="10" VerticalAlignment="Top" />
                 </ScrollViewer>
-                <Grid x:Name="DockEmptyHost" Grid.ColumnSpan="2" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="20" />
+                <Border x:Name="DockStartHost"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Top"
+                        Margin="14,102,0,0"
+                        CornerRadius="18"
+                        BorderThickness="1" />
+                <Grid x:Name="DockEmptyHost" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="20" />
             </Grid>
         </Grid>
 
