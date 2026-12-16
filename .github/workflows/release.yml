@@ -13,6 +13,7 @@ permissions:
 # 和 pages（触发站点部署）单独声明写权限。cask 用 release 环境的部署密钥写回 main。
 # 签名与发行凭据存放在 `release` environment，只对 `v*` tag 开放（tag 由 ruleset
 # 限定管理员创建）；读取 secrets 的 job 必须声明 environment: release。
+# 自托管 macOS runner 仅执行受 tag ruleset 保护的 v* 发行提交。
 
 concurrency:
   group: prerelease-${{ github.ref }}
@@ -66,7 +67,7 @@ jobs:
       ARM64_ZIP: ${{ needs.preflight.outputs.arm64_zip }}
     if: needs.preflight.outputs.exists != 'true'
     name: macOS arm64 package
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,7 +75,7 @@ jobs:
           persist-credentials: false
       - name: Verify Apple Silicon Swift toolchain
         run: |
-          test "${{ runner.environment }}" = github-hosted
+          test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = arm64
           swift --version
           xcodebuild -version
@@ -126,7 +127,7 @@ jobs:
       X86_64_ZIP: ${{ needs.preflight.outputs.x86_64_zip }}
     if: needs.preflight.outputs.exists != 'true'
     name: macOS Intel x86_64 package
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,7 +135,7 @@ jobs:
           persist-credentials: false
       - name: Verify Swift toolchain for Intel cross-compilation
         run: |
-          test "${{ runner.environment }}" = github-hosted
+          test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = arm64
           swift --version
           xcodebuild -version
@@ -181,7 +182,7 @@ jobs:
     needs: [preflight]
     if: needs.preflight.outputs.exists != 'true'
     name: Windows native core cross-build
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -191,7 +192,7 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          test "${{ runner.environment }}" = github-hosted
+          test "${{ runner.environment }}" = self-hosted
           command -v cmake >/dev/null || brew install cmake
           command -v x86_64-w64-mingw32-g++ >/dev/null || brew install mingw-w64
           x86_64-w64-mingw32-g++ --version
