@@ -857,7 +857,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
     private func requestCopy(_ id: UUID, paste: Bool, plainText: Bool, batch: [UUID] = []) {
         model.dismissDockHoverPreview(suppressPointer: true)
-        guard model.actionGeneration(for: id) != nil else { return }
+        guard model.actionGeneration(for: id) != nil else {
+            model.showStatus("剪贴板记录正在更新，请稍后重新选择。", error: true)
+            return
+        }
         actionTask?.cancel()
         let token = UUID()
         actionToken = token
@@ -973,15 +976,15 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         model.dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         window?.orderOut(nil)
-        guard activate(target) else {
-            closingForPaste = false
-            model.showStatus("原应用已退出或身份发生变化。内容已复制，请手动粘贴。", error: true)
-            restorePanel()
-            return
-        }
-
+        // A nonactivating panel can own keyboard focus while the target is
+        // already frontmost. Allow focus to return before posting Command-V.
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(600))
         var failure = NativeWorkflowPasteController.preflight(target)
+        if failure == .targetNotFrontmost {
+            _ = activate(target)
+        } else if failure == nil, !batch.isEmpty {
+            try? await Task.sleep(for: .milliseconds(30))
+        }
         while failure == .targetNotFrontmost,
               actionToken == token,
               !Task.isCancelled,
@@ -1011,6 +1014,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         }
         closingForPaste = false
         if let failure {
+            DFLog.warning("clipboard", "panel paste not sent reason=\(failure)")
             if failure == .accessibilityDenied, !runtime.ephemeral {
                 closePanel()
                 PermissionCoordinator.shared.ensurePermissions(.clipboardAutoPaste, preferInWindow: false)
@@ -1020,6 +1024,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             restorePanel()
             return
         }
+        DFLog.info("clipboard", "panel paste shortcut posted count=\(max(1, batch.count))")
         closePanel()
     }
 
