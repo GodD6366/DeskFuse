@@ -645,11 +645,13 @@ final class HistoryPanelModel: ObservableObject {
         let options: HistoryRemovalOptions = includeProtected ? .explicitForce : .explicitUnprotected
         Task { [weak self] in
             do {
-                try await session.remove(id, options: options)
+                let result = try await session.remove([id], options: options.union(.includeFoldedText))
+                if result.skippedProtectedIDs.contains(id) { throw HistoryError.protectedEntry }
+                if result.missingIDs.contains(id) { throw HistoryError.missingEntry }
                 if wasSelected {
                     self?.selection = fallbackID
                 }
-                self?.runtime.handleHistoryRemoved([id])
+                self?.runtime.handleHistoryRemoved(Set(result.removedIDs))
             } catch HistoryError.protectedEntry where !includeProtected {
                 self?.reload(immediate: true)
                 if let entry = self?.rows.first(where: { $0.id == id }) {

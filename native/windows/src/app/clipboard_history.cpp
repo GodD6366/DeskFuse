@@ -1376,7 +1376,20 @@ std::size_t ClipboardHistoryStore::deleteItems(const std::vector<std::string>& i
                                                std::string_view currentHistoryId) {
     if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");
     if (itemIds.empty()) return 0;
-    const std::set<std::string> targets(itemIds.begin(), itemIds.end());
+    std::set<std::string> targets(itemIds.begin(), itemIds.end());
+    for (const auto& [plainId, rich] : textPairs()) {
+        if (targets.contains(rich->id) && rich->id != currentHistoryId &&
+            (includeProtected || !hasCollectionProtection(*rich))) {
+            targets.insert(plainId);
+        }
+    }
+    return eraseItems(targets, includeProtected, nowEpochMs, currentHistoryId);
+}
+
+std::size_t ClipboardHistoryStore::eraseItems(const std::set<std::string>& targets,
+                                              bool includeProtected, std::uint64_t nowEpochMs,
+                                              std::string_view currentHistoryId) {
+    if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");
     const auto removed = std::erase_if(items_, [&](const ClipboardHistoryItem& item) {
         if (item.id == currentHistoryId || !targets.contains(item.id)) return false;
         const bool inCollection = hasCollectionProtection(item);
@@ -1416,7 +1429,7 @@ std::size_t ClipboardHistoryStore::applyRetention(std::uint64_t cutoffMs, std::u
             remaining -= item.byteCount;
         }
     }
-    return deleteItems(targets, false, 0, currentHistoryId);
+    return eraseItems(std::set<std::string>(targets.begin(), targets.end()), false, 0, currentHistoryId);
 }
 
 std::size_t ClipboardHistoryStore::countRecent(std::uint64_t sinceEpochMs,
@@ -1445,7 +1458,7 @@ std::size_t ClipboardHistoryStore::clearUnprotectedSince(std::uint64_t sinceEpoc
             targets.push_back(item.id);
         }
     }
-    return deleteItems(targets, false, 0, currentHistoryId);
+    return eraseItems(std::set<std::string>(targets.begin(), targets.end()), false, 0, currentHistoryId);
 }
 
 std::string ClipboardHistoryStore::createList(const std::string& name, std::uint64_t nowEpochMs) {
@@ -2137,9 +2150,38 @@ std::vector<std::string> ClipboardHistoryStore::pruneIfNeeded(std::string_view c
     return evicted;
 }
 
+// Keep the wire identities separate. Match the entire UTF-8 blob, never
+// the preview. Only a complete, local rich item can replace a plain card.
+std::map<std::string, const ClipboardHistoryItem*> ClipboardHistoryStore::textPairs() const {
+    std::map<std::string, const ClipboardHistoryItem*> richByText;
+    for (const auto& item : items_) {
+        if (item.textBlobFile.empty() || !item.imageBlobFile.empty() ||
+            (item.rtfBlobFile.empty() && item.htmlBlobFile.empty())) continue;
+        if ((!item.rtfBlobFile.empty() && !itemHasLocalFormat(item, "public.rtf")) ||
+            (!item.htmlBlobFile.empty() && !itemHasLocalFormat(item, "public.html")) ||
+            std::any_of(item.expectedFormats.begin(), item.expectedFormats.end(),
+                        [&](const auto& f) { return !itemHasLocalFormat(item, f.type); })) continue;
+        if (auto meta = getBlobMeta(item.textBlobFile); meta && meta->byteCount) {
+            richByText.try_emplace(meta->sha256Hex, &item); // Newest first.
+        }
+    }
+    std::map<std::string, const ClipboardHistoryItem*> pairs;
+    if (richByText.empty()) return pairs;
+    for (const auto& item : items_) {
+        if (item.textBlobFile.empty() || !item.imageBlobFile.empty() || !item.rtfBlobFile.empty() ||
+            !item.htmlBlobFile.empty() || hasCollectionProtection(item) || item.expectedFormats.size() > 1) continue;
+        if (auto meta = getBlobMeta(item.textBlobFile)) {
+            auto it = richByText.find(meta->sha256Hex);
+            if (it != richByText.end()) pairs.emplace(item.id, it->second);
+        }
+    }
+    return pairs;
+}
+
 Json ClipboardHistoryStore::toJson() const {
     const auto blobs = blobsDir();
-    std::int64_t totalCount = static_cast<std::int64_t>(items_.size());
+    const auto pairs = textPairs();
+    std::set<std::string> emitted;
     std::int64_t textCount = 0;
     std::int64_t imageCount = 0;
     std::int64_t richCount = 0;
@@ -2149,7 +2191,10 @@ Json ClipboardHistoryStore::toJson() const {
 
     Json::Array itemsJson;
     itemsJson.reserve(items_.size());
-    for (const auto& item : items_) {
+    for (const auto& row : items_) {
+        auto pair = pairs.find(row.id);
+        const auto& item = pair == pairs.end() ? row : *pair->second;
+        if (!pairs.empty() && !emitted.insert(item.id).second) continue;
         if (item.kind == "text") ++textCount;
         else if (item.kind == "image") ++imageCount;
         else if (item.kind == "rich") ++richCount;
@@ -2167,7 +2212,7 @@ Json ClipboardHistoryStore::toJson() const {
         obj["source"] = Json(item.source);
         obj["isRemote"] = Json(item.isRemote);
         obj["byteCount"] = Json(static_cast<std::int64_t>(item.byteCount));
-        obj["createdAtMs"] = Json(static_cast<std::int64_t>(item.createdAtMs));
+        obj["createdAtMs"] = Json(static_cast<std::int64_t>(row.createdAtMs));
         obj["favorite"] = Json(item.favorite);
         obj["imageWidth"] = Json(static_cast<std::int64_t>(item.imageWidth));
         obj["imageHeight"] = Json(static_cast<std::int64_t>(item.imageHeight));
@@ -2193,7 +2238,7 @@ Json ClipboardHistoryStore::toJson() const {
     }
 
     Json::Object counts;
-    counts["total"] = Json(totalCount);
+    counts["total"] = Json(static_cast<std::int64_t>(itemsJson.size()));
     counts["text"] = Json(textCount);
     counts["image"] = Json(imageCount);
     counts["rich"] = Json(richCount);

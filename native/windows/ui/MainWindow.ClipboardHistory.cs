@@ -378,9 +378,8 @@ public sealed partial class MainWindow
             uint serial;
             if (plainText && item.Kind != "image")
             {
-                var fullText = _engine.GetHistoryText(item.Id);
-                if (string.IsNullOrEmpty(fullText)) fullText = item.Preview;
-                serial = WritePlainTextClipboard(fullText);
+                // Read the full text blob and mark this as our own write.
+                serial = await CopyOrderedAsync(_hwnd, new[] { item });
             }
             else
             {
@@ -403,52 +402,6 @@ public sealed partial class MainWindow
         if (target == IntPtr.Zero || !IsWindow(target) || GetForegroundWindow() != target || PasteKeysHeld() ||
             GetClipboardSequenceNumber() != serial || !SendClipboardPaste())
             NotifyClipboardAction("未自动粘贴，请回到原窗口按 Ctrl + V。");
-    }
-
-    private static uint WritePlainTextClipboard(string text)
-    {
-        if (text is null) return 0;
-        for (var attempt = 0; attempt < 8; attempt++)
-        {
-            if (!OpenClipboard(IntPtr.Zero))
-            {
-                System.Threading.Thread.Sleep(10);
-                continue;
-            }
-            try
-            {
-                EmptyClipboard();
-                var byteLen = (UIntPtr)((text.Length + 1) * sizeof(char));
-                var hMem = GlobalAlloc(GmemMoveable, byteLen);
-                if (hMem == IntPtr.Zero) return 0;
-                var ptr = GlobalLock(hMem);
-                if (ptr == IntPtr.Zero)
-                {
-                    GlobalFree(hMem);
-                    return 0;
-                }
-                try
-                {
-                    Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
-                    Marshal.WriteInt16(ptr, text.Length * sizeof(char), 0);
-                }
-                finally
-                {
-                    GlobalUnlock(hMem);
-                }
-                if (SetClipboardData(CfUnicodeText, hMem) == IntPtr.Zero)
-                {
-                    GlobalFree(hMem);
-                    return 0;
-                }
-                return GetClipboardSequenceNumber();
-            }
-            finally
-            {
-                CloseClipboard();
-            }
-        }
-        return 0;
     }
 
     private void NotifyClipboardAction(string message)

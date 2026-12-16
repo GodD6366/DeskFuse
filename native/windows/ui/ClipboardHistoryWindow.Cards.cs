@@ -1349,9 +1349,9 @@ internal sealed partial class ClipboardHistoryWindow
         pasteItem.Click += (_, _) => CommitItem(itemCopy, paste: true, plainText: false);
         flyout.Items.Add(pasteItem);
 
-        if (!isImage)
+        if (!isImage && !string.IsNullOrEmpty(itemCopy.TextPath))
         {
-            var pastePlain = new MenuFlyoutItem { Text = "粘贴为纯文本" };
+            var pastePlain = new MenuFlyoutItem { Text = "粘贴为纯文本", KeyboardAcceleratorTextOverride = "Shift+Enter" };
             pastePlain.Click += (_, _) => CommitItem(itemCopy, paste: true, plainText: true);
             flyout.Items.Add(pastePlain);
         }
