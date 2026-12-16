@@ -141,6 +141,15 @@ public final class NativeWorkflowRemoteSender {
     }
 
     private func publish(_ value: State) {
+        switch value {
+        case .idle: break
+        case .sending: DFLog.info("workflows", "remote requested")
+        case .accepted: DFLog.info("workflows", "remote accepted")
+        case .result: DFLog.info("workflows", "remote result received")
+        case .cancelling, .cancelled: DFLog.info("workflows", "remote cancellation")
+        case .unknown, .unavailable: DFLog.warning("workflows", "remote unavailable or timed out")
+        case let .failed(_, code, _): DFLog.warning("workflows", "remote failed code=\(code)")
+        }
         state = value
         onState(value)
     }

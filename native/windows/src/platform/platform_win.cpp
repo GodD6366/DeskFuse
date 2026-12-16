@@ -13,6 +13,7 @@
 #include <wlanapi.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <future>
 #include <thread>
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -31,6 +33,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -726,9 +729,22 @@ class Win32Platform final : public Platform {
         pruneExpiredLogs();
         const auto existingSize = std::filesystem::file_size(logFilePath_, ec);
         if (!ec) logBytes_ = static_cast<std::uint64_t>(existingSize);
+        logPruneTimer_ = CreateThreadpoolTimer(pruneTimerCallback, this, nullptr);
+        if (logPruneTimer_) {
+            constexpr DWORD intervalMs = 15 * 60 * 1000;
+            LARGE_INTEGER delay{};
+            delay.QuadPart = -10'000LL * intervalMs;
+            FILETIME due{delay.LowPart, static_cast<DWORD>(delay.HighPart)};
+            SetThreadpoolTimer(logPruneTimer_, &due, intervalMs, 0);
+        }
     }
 
     ~Win32Platform() override {
+        if (logPruneTimer_) {
+            SetThreadpoolTimer(logPruneTimer_, nullptr, 0, 0);
+            WaitForThreadpoolTimerCallbacks(logPruneTimer_, TRUE);
+            CloseThreadpoolTimer(logPruneTimer_);
+        }
         stopCapture();
         stopEdgeMonitor();
         std::lock_guard lock(logMutex_);
@@ -1561,11 +1577,11 @@ class Win32Platform final : public Platform {
                 logStream_.close();
             }
             std::error_code ec;
-            pruneExpiredLogs();
-            std::filesystem::remove(logPath(11), ec);
-            for (int index = 10; index >= 0; --index) {
-                if (std::filesystem::exists(logPath(index), ec))
-                    std::filesystem::rename(logPath(index), logPath(index + 1), ec);
+            std::filesystem::remove(logPath(logFileCount - 1), ec);
+            for (int index = logFileCount - 2; index >= 0; --index) {
+                if (!std::filesystem::exists(logPath(index), ec)) continue;
+                std::filesystem::rename(logPath(index), logPath(index + 1), ec);
+                if (!ec) oldestLogStamp_[index + 1] = std::exchange(oldestLogStamp_[index], {});
             }
             if (!std::filesystem::exists(logFilePath_, ec)) logBytes_ = 0;
         }
@@ -1576,6 +1592,8 @@ class Win32Platform final : public Platform {
             logStream_.write(line.data(), static_cast<std::streamsize>(line.size()));
             logStream_.put('\n');
             logStream_.flush();
+            if (line.size() >= stampSize && (logBytes_ == 0 || line.compare(0, stampSize, oldestLogStamp_[0]) < 0))
+                oldestLogStamp_[0] = line.substr(0, stampSize);
             logBytes_ += static_cast<std::uint64_t>(line.size() + 1);
         }
     }
@@ -1668,13 +1686,88 @@ class Win32Platform final : public Platform {
         if (index) path += "." + std::to_string(index);
         return path;
     }
-    void pruneExpiredLogs() const {
-        const auto oldest = std::filesystem::file_time_type::clock::now() - std::chrono::days(7);
-        for (int index = 0; index <= 11; ++index) {
-            std::error_code error;
+    static constexpr int logFileCount = 12;
+    static constexpr std::size_t stampSize = 24;
+    std::array<std::string, logFileCount> oldestLogStamp_;
+    PTP_TIMER logPruneTimer_ = nullptr;
+
+    static void CALLBACK pruneTimerCallback(PTP_CALLBACK_INSTANCE, void* context, PTP_TIMER) {
+        try {
+            static_cast<Win32Platform*>(context)->pruneExpiredLogs();
+        } catch (...) {
+            // A failed cleanup must not terminate the native host.
+        }
+    }
+
+    static bool replaceLog(const std::filesystem::path& path, const std::string& contents) {
+        if (contents.empty()) return DeleteFileW(path.c_str()) != FALSE;
+        auto temporary = path;
+        temporary += L".prune-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+        HANDLE output = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const bool ok = WriteFile(output, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr) &&
+                        written == contents.size() && FlushFileBuffers(output);
+        CloseHandle(output);
+        if (ok && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        DeleteFileW(temporary.c_str());
+        return false;
+    }
+
+    void pruneExpiredLogs() {
+        using namespace std::chrono;
+        const auto cutoff = floor<milliseconds>(system_clock::now() - days(7));
+        const auto whole = floor<seconds>(cutoff);
+        const auto value = system_clock::to_time_t(whole);
+        std::tm utc{};
+        char stamp[stampSize + 1]{};
+        if (gmtime_s(&utc, &value) != 0 || !std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &utc)) return;
+        std::snprintf(stamp + 19, 6, ".%03dZ", static_cast<int>((cutoff - whole).count()));
+
+        for (int index = 0; index < logFileCount; ++index) {
+            // Release between files. Recent logs need no disk I/O until their oldest
+            // entry expires, including files moved to another slot by rotation.
+            std::lock_guard lock(logMutex_);
+            auto& oldest = oldestLogStamp_[index];
+            if (oldest >= stamp) continue;
             const auto path = logPath(index);
-            const auto modified = std::filesystem::last_write_time(path, error);
-            if (!error && modified < oldest) std::filesystem::remove(path, error);
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) continue;
+            std::ifstream input(path, std::ios::binary);
+            if (!input) continue;
+
+            // Engine records start with fixed-width UTC timestamps. A continuation
+            // line inherits the decision for the preceding record.
+            bool keep = true, expired = false;
+            std::string retained, line, earliest;
+            while (std::getline(input, line)) {
+                if (line.size() > stampSize && line[4] == '-' && line[7] == '-' && line[10] == 'T' &&
+                    line[13] == ':' && line[16] == ':' && line[19] == '.' && line[23] == 'Z' && line[24] == ' ') {
+                    const std::string_view date(line.data(), stampSize);
+                    keep = date >= stamp;
+                    if (!keep) expired = true;
+                    else if (earliest.empty() || date < earliest) earliest = date;
+                }
+                if (keep) {
+                    retained += line;
+                    if (!input.eof()) retained += '\n';
+                }
+            }
+            if (input.bad() || !input.eof()) continue;
+            input.close();
+            // Legacy files without recognizable records still age out by file time.
+            if (earliest.empty() && !expired) {
+                const auto modified = std::filesystem::last_write_time(path, ec);
+                if (ec || modified >= std::filesystem::file_time_type::clock::now() - days(7)) continue;
+                expired = true;
+                retained.clear();
+            }
+            if (expired) {
+                if (index == 0 && logStream_.is_open()) logStream_.close();
+                if (!replaceLog(path, retained)) continue;
+                if (index == 0) logBytes_ = retained.size();
+            }
+            oldest = std::move(earliest);
         }
     }
     std::ofstream logStream_;

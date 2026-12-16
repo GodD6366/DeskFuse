@@ -20,6 +20,8 @@ public enum NativeDiagnosticBundle {
         case feedback
         /// Manual export from the Help menu: every retained log file.
         case export
+        /// Manual export restricted to the selected window, without raw files or crash reports.
+        case interval
     }
 
     public struct Request: Sendable {
@@ -85,24 +87,41 @@ public enum NativeDiagnosticBundle {
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: workspace) }
 
-        let since = now.addingTimeInterval(-request.recentWindow)
-        let recent = DiagnosticLogReader.entries(in: logDirectory, since: since, maxBytes: request.maxRecentLogBytes)
+        let cutoff = now.addingTimeInterval(-DiagnosticLogLimits().retention)
+        let since = max(cutoff, now.addingTimeInterval(-request.recentWindow))
+        let limited = request.kind == .interval
+        let recent = DiagnosticLogReader.entries(in: logDirectory, since: since, through: limited ? now : nil,
+                                                 maxBytes: limited ? .max : request.maxRecentLogBytes)
         let minutes = Int(request.recentWindow / 60)
-        var recentText = "# DeskFuse 最近 \(minutes) 分钟日志（\(Self.stamp(since)) 至 \(Self.stamp(now))）\n"
+        let title = limited ? "诊断日志" : "最近 \(minutes) 分钟日志"
+        var recentText = "# DeskFuse \(title)（\(Self.stamp(since)) 至 \(Self.stamp(now))）\n"
         recentText += recent.entries.isEmpty && recent.truncatedCount == 0
             ? "（该时间段内没有日志）\n"
             : DiagnosticLogReader.render(recent.entries, truncatedCount: recent.truncatedCount)
         try Data(recentText.utf8).write(to: staging.appendingPathComponent(recentLogsFileName))
 
+        let categories: Set<String> = ["peer", "devices", "network", "transport", "input"]
+        var events = limited ? recent.entries.filter { categories.contains($0.category) } : []
         if request.kind == .export {
             let raw = staging.appendingPathComponent("logs", isDirectory: true)
             try fileManager.createDirectory(at: raw, withIntermediateDirectories: true)
             for file in DiagnosticLogReader.logFiles(in: logDirectory) {
-                try? fileManager.copyItem(at: file, to: raw.appendingPathComponent(file.lastPathComponent))
+                // The maintenance timer may not have run since an entry expired.
+                guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { continue }
+                let entries = DiagnosticLogReader.parse(String(decoding: data, as: UTF8.self))
+                    .filter { $0.date >= cutoff && $0.date <= now }
+                events.append(contentsOf: entries.filter { categories.contains($0.category) })
+                try Data(DiagnosticLogReader.render(entries).utf8).write(to: raw.appendingPathComponent(file.lastPathComponent))
             }
         }
 
-        let crashes = crashReports(in: crashDirectories, since: now.addingTimeInterval(-request.crashWindow))
+        if request.kind != .feedback {
+            if !limited { events.sort { $0.date < $1.date } }
+            let timeline = events.isEmpty ? "（该时间段内没有连接或键鼠事件）\n" : DiagnosticLogReader.render(events)
+            try Data(timeline.utf8).write(to: staging.appendingPathComponent("connection-input.txt"))
+        }
+
+        let crashes = limited ? [] : crashReports(in: crashDirectories, since: now.addingTimeInterval(-request.crashWindow))
         if !crashes.isEmpty {
             let target = staging.appendingPathComponent("crash-reports", isDirectory: true)
             try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
@@ -117,6 +136,8 @@ public enum NativeDiagnosticBundle {
 
         bundle_kind=\(request.kind.rawValue)
         generated_at=\(Self.stamp(now))
+        recent_from=\(Self.stamp(since))
+        time_zone=\(TimeZone.current.identifier)
         recent_window_minutes=\(minutes)
         recent_entries=\(recent.entries.count)
         recent_entries_truncated=\(recent.truncatedCount)
@@ -126,22 +147,35 @@ public enum NativeDiagnosticBundle {
         try Data(summary.utf8).write(to: staging.appendingPathComponent(summaryFileName))
 
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: destination.path) { try fileManager.removeItem(at: destination) }
-        try zip(staging, to: destination)
+        let archive = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).zip")
+        defer { try? fileManager.removeItem(at: archive) }
+        try zip(staging, to: archive)
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: archive)
+        } else {
+            try fileManager.moveItem(at: archive, to: destination)
+        }
         return Result(archive: destination, recentEntryCount: recent.entries.count,
                       crashReports: crashes.map(\.lastPathComponent))
     }
 
-    /// Keeps only the newest `keep` zip archives in `directory`.
-    public static func prune(directory: URL, keep: Int) {
+    /// Keep at most the newest `keep` feedback archives within the log retention window.
+    public static func prune(directory: URL, keep: Int, prefix: String = "") {
         let urls = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
-            .filter { $0.pathExtension == "zip" }
+            .filter { $0.pathExtension == "zip" && $0.lastPathComponent.hasPrefix(prefix) }
             .sorted {
                 let lhs = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let rhs = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return lhs > rhs
             }
-        for url in urls.dropFirst(max(0, keep)) { try? FileManager.default.removeItem(at: url) }
+        let cutoff = Date().addingTimeInterval(-DiagnosticLogLimits().retention)
+        for (index, url) in urls.enumerated() {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true else { continue }
+            if index >= keep || (values.contentModificationDate ?? .distantFuture) < cutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     public static func archiveName(kind: Kind, now: Date = Date()) -> String {
@@ -154,7 +188,7 @@ public enum NativeDiagnosticBundle {
     private static func stamp(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZZZZZ"
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ"
         return formatter.string(from: date)
     }
 

@@ -1142,6 +1142,7 @@ public actor NativeLanWebServer {
             }
 
             beginTask(id: id, name: name, totalBytes: UInt64(size))
+            DFLog.info("lan-web", "upload queued bytes=\(size)")
             let previous = commitTail
             let task = Task {
                 _ = await previous?.value
@@ -1171,6 +1172,7 @@ public actor NativeLanWebServer {
                 $0.message = "正在加入列表"
             }
             let outcome = try await commit()
+            DFLog.info("lan-web", "upload committed clipboardWritten=\(outcome.clipboardWritten)")
             let response = try HTTPResponse.json(encodeCommitResponse(taskID: id, outcome: outcome))
             taskResults[id] = UploadReceipt(fingerprint: fingerprint, response: response)
             updateTask(id: id) {
@@ -1181,12 +1183,14 @@ public actor NativeLanWebServer {
             return response
         } catch is CancellationError {
             taskResults[id] = UploadReceipt(fingerprint: fingerprint, response: nil)
+            DFLog.info("lan-web", "upload cancelled")
             updateTask(id: id) {
                 $0.state = "cancelled"
                 $0.message = "上传已取消，可重新发送"
             }
             return cancelled
         } catch {
+            DFLog.warning("lan-web", "upload failed errorType=\(type(of: error))")
             let message = error.localizedDescription
             let response = HTTPResponse.jsonError(status: 400, reason: "Bad Request", message: message)
             taskResults[id] = UploadReceipt(fingerprint: fingerprint, response: nil)

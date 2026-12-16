@@ -100,11 +100,13 @@ final class AIIntegrationModel: ObservableObject {
         actionError = nil
         do {
             _ = try manager.installSkill(for: target)
+            DFLog.info("cli", "skill installed target=\(target.rawValue)")
             if !enabled {
                 setServiceEnabled(true, persist: true)
             }
             refreshStatus()
         } catch {
+            DFLog.warning("cli", "skill install failed target=\(target.rawValue) type=\(type(of: error))")
             actionError = error.localizedDescription
             refreshStatus()
         }
@@ -114,8 +116,10 @@ final class AIIntegrationModel: ObservableObject {
         actionError = nil
         do {
             try manager.uninstallSkill(for: target)
+            DFLog.info("cli", "skill removed target=\(target.rawValue)")
             refreshStatus()
         } catch {
+            DFLog.warning("cli", "skill uninstall failed target=\(target.rawValue) type=\(type(of: error))")
             actionError = error.localizedDescription
             refreshStatus()
         }
@@ -177,6 +181,10 @@ final class AIIntegrationModel: ObservableObject {
     }
 
     func recordCall(_ record: CLICallRecord) {
+        if !record.ok {
+            DFLog.warning("cli", "request failed source=\(record.source.rawValue) category=\(record.category.rawValue) "
+                + "durationMs=\(record.durationMs) code=\(record.errorCode?.rawValue ?? "unknown")")
+        }
         callTimeline.insert(record, at: 0)
         if callTimeline.count > NativeCLITimelineStore.defaultMaxRecords {
             callTimeline.removeLast(callTimeline.count - NativeCLITimelineStore.defaultMaxRecords)
@@ -260,17 +268,18 @@ final class AIIntegrationModel: ObservableObject {
             if endpointDirectory.standardizedFileURL != dataDirectory.standardizedFileURL {
                 NativeAIEndpointStore.removeEndpoint(in: dataDirectory)
             }
-            DFLog.info("cli", "本地 MCP/CLI HTTP 服务已启动：\(info.mcpURL)")
+            DFLog.info("cli", "本地 MCP/CLI HTTP 服务已启动")
         } catch {
             httpServer.stop()
             server = nil
             serviceRunning = false
             serviceError = error.localizedDescription
-            DFLog.warning("cli", "本地 MCP/CLI HTTP 服务启动失败：\(error.localizedDescription)")
+            DFLog.warning("cli", "本地 MCP/CLI HTTP 服务启动失败 type=\(type(of: error))")
         }
     }
 
     private func stopServer() {
+        if serviceRunning { DFLog.info("cli", "本地 MCP/CLI HTTP 服务停止") }
         serverTask?.cancel()
         serverTask = nil
         server?.stop()

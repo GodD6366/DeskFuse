@@ -66,6 +66,14 @@ public final class NativeInputController {
         session = InputSession(id: binding.sessionID, generation: binding.generation, controller: main.localDeviceID, target: main.snapshot.peer)
     }
 
+    private var logTag: String { "peer#\(DFLog.tag(session.target.spkiSHA256)) controller" }
+
+    private var leaseContext: String {
+        let tag = lease.map { DFLog.tag($0.id.uuidString) } ?? "none"
+        return "phase=\(phase.rawValue) lease=\(tag) ttlMs=\(ttl) renewalPending=\(renewal != nil) "
+            + "held=\(hasHeldControls) mainActive=\(main.isActive)"
+    }
+
     private func startTimer() {
         timer = Task { [weak self] in
             while !Task.isCancelled {
@@ -90,7 +98,7 @@ public final class NativeInputController {
             try await main.sendInputLease(message) { self.phase == .requesting && self.requestID == id && self.clock() < self.deadline }
         } catch {
             if let protocolError = error as? ControlProtocolError, protocolError == .backpressure {
-                if requestID == id { expire() }
+                if requestID == id { expire(reason: "request-backpressure") }
                 throw InputControllerError.expired
             }
             if expiredRequests.contains(id) { throw InputControllerError.expired }
@@ -114,6 +122,7 @@ public final class NativeInputController {
                 receiptTimes.removeAll(); appliedSequence = 0
                 inputRoundTripMilliseconds = nil; inputRoundTripMaximumMilliseconds = 0; inputReceiptSamples = 0
                 phase = .granted
+                DFLog.info("input", "\(logTag) granted lease=\(DFLog.tag(leaseID.uuidString)) ttlMs=\(ttl) topology=\(topology)")
             case let .denied(request, reason):
                 if expiredRequests.remove(request) != nil { return }
                 guard phase == .requesting, requestID == request else { throw InputControllerError.invalidReply }
@@ -149,6 +158,9 @@ public final class NativeInputController {
             default: throw InputControllerError.invalidReply
             }
             onChanged()
+            if case let .revoked(leaseID, reason) = message {
+                DFLog.info("input", "\(logTag) revoked reason=\(reason.rawValue) lease=\(DFLog.tag(leaseID.uuidString))")
+            }
         } catch { fail(error); throw error }
     }
     public func begin(anchor: InputAnchor, held: Set<InputControl> = []) throws {
@@ -213,7 +225,9 @@ public final class NativeInputController {
         sending = Task { [weak self] in
             guard let self, !self.isStopped else { return }
             do { try await self.main.sendInputLease(.release(leaseID: lease.id)) { self.phase == .releasing && self.lease == lease } }
-            catch { if self.phase == .releasing && self.lease == lease { self.expire() } }
+            catch {
+                if self.phase == .releasing && self.lease == lease { self.expire(reason: "release-send-failed") }
+            }
         }
     }
 
@@ -229,10 +243,12 @@ public final class NativeInputController {
     /// while leaving a remotely granted lease active is not an allowed API.
     public func stop() {
         guard !isStopped else { return }
+        let context = phase != .idle || failure != nil ? leaseContext : nil
         phase = .closed; lease = nil; requestID = nil; renewal = nil; held.removeAll(); mouseIntents = MouseIntentState(); deadline = 0
         receiptTimes.removeAll()
         timer?.cancel(); timer = nil; sending?.cancel(); sending = nil
         onChanged(); main.close(reason: "input-controller-stopped")
+        if let context { DFLog.info("input", "\(logTag) stopped failed=\(failure != nil) \(context)") }
     }
     private func clearLease() {
         if let lease { retiredLeases.insert(lease.id) }
@@ -242,7 +258,8 @@ public final class NativeInputController {
         sending?.cancel(); sending = nil
     }
 
-    private func expire() {
+    private func expire(reason: String = "deadline") {
+        let context = leaseContext
         if let requestID { expiredRequests.insert(requestID) }
         let leaseID = lease?.id
         let shouldRelease = phase != .releasing
@@ -250,6 +267,7 @@ public final class NativeInputController {
         clearLease()
         if shouldRelease, let leaseID { releaseExpired(leaseID) }
         onChanged()
+        DFLog.warning("input", "\(logTag) expired reason=\(reason) \(context)")
     }
 
     private func releaseExpired(_ id: UUID) {
@@ -289,7 +307,9 @@ public final class NativeInputController {
                         (self.phase == .granted || self.phase == .controlling) && self.lease == lease && self.renewal?.sent == sent && self.clock() < self.deadline
                     }
                 } catch {
-                    if self.lease == lease, self.phase == .granted || self.phase == .controlling { self.expire() }
+                    if self.lease == lease, self.phase == .granted || self.phase == .controlling {
+                        self.expire(reason: "renewal-send-failed")
+                    }
                 }
             }
         }

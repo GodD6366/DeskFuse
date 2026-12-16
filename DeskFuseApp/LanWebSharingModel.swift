@@ -191,7 +191,9 @@ private final class AppRuntimeLanWebBackend: NativeLanWebBackend, @unchecked Sen
 @MainActor
 final class LanWebSharingModel: ObservableObject {
     @Published private(set) var enabled = false
-    @Published private(set) var running = false
+    @Published private(set) var running = false {
+        didSet { if running != oldValue { DFLog.info("lan-web", "running=\(running)") } }
+    }
     @Published private(set) var configuring = false
     @Published private(set) var addresses: [String] = []
     @Published var selectedAddress = "" {
@@ -292,6 +294,7 @@ final class LanWebSharingModel: ObservableObject {
         defer { configuring = false }
         do {
             let snapshot = try await server.regenerateAccess()
+            DFLog.info("lan-web", "sharing access renewed")
             guard self.server === server, running else { return }
             error = nil
             apply(snapshot)
@@ -332,6 +335,7 @@ final class LanWebSharingModel: ObservableObject {
             apply(snapshot)
             startAddressPolling()
         } catch {
+            DFLog.warning("lan-web", "start failed errorType=\(type(of: error))")
             self.error = error.localizedDescription
             self.running = false
             self.addresses = []

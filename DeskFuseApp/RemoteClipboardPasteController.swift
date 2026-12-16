@@ -83,6 +83,7 @@ final class RemoteClipboardPasteController: ObservableObject {
         guard let generation = RemoteClipboardPasteMarker.writePlaceholder(payload: payload, to: board) else {
             return nil
         }
+        DFLog.info("clipboard", "waiting for remote payload offer=\(DFLog.tag(offer.offerID.uuidString))")
         dismissTask?.cancel()
         dismissTask = nil
         let marker = RemoteClipboardPasteMarker(
@@ -123,6 +124,7 @@ final class RemoteClipboardPasteController: ObservableObject {
         guard placeholder?.offer.offerID == offerID else { return }
         let target = pendingPasteTarget
         let shouldPaste = active && target != nil
+        DFLog.info("clipboard", "remote payload ready offer=\(DFLog.tag(offerID.uuidString)) autoPaste=\(shouldPaste)")
         placeholder = nil
         pendingPasteTarget = nil
         active = false
@@ -139,6 +141,7 @@ final class RemoteClipboardPasteController: ObservableObject {
             pasteboard: board
         )
         guard let failure else { return }
+        DFLog.warning("clipboard", "remote paste skipped offer=\(DFLog.tag(offerID.uuidString)) reason=\(failure)")
         switch failure {
         case .clipboardChanged:
             return
@@ -180,6 +183,7 @@ final class RemoteClipboardPasteController: ObservableObject {
     private func finish(offerID: UUID, message: String, isFailure: Bool) {
         guard placeholder?.offer.offerID == offerID else { return }
         let wasActive = active
+        DFLog.info("clipboard", "remote paste finished offer=\(DFLog.tag(offerID.uuidString)) failed=\(isFailure)")
         placeholder = nil
         pendingPasteTarget = nil
         active = false
@@ -228,6 +232,7 @@ final class RemoteClipboardPasteController: ObservableObject {
         stopTap()
         dismissPanel()
         if let currentOffer {
+            DFLog.info("clipboard", "remote download cancelled offer=\(DFLog.tag(currentOffer.offerID.uuidString))")
             Task { await currentOffer.cancelDownload() }
         }
     }

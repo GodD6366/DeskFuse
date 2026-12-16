@@ -2222,12 +2222,11 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
                 std::optional<EncodedH264Payload> encoded;
                 try {
                     encoded = encoder.encode(nv12, elapsedNs / 100, forceKey, stopRequested_);
-                } catch (const std::exception& encErr) {
+                } catch (const std::exception&) {
                     if (!triedSoftwareFallback) {
                         triedSoftwareFallback = true;
                         if (log_) {
-                            log_(std::string("硬件编码器异常，回退到软件 H.264: ") + encErr.what(),
-                                 "WARN", "remote-host");
+                            log_("硬件编码器异常，回退到软件 H.264", "WARN", "remote-host");
                         }
                         encoder.reset();
                         encoder.configure(targetWidth, targetHeight, targetFPS, targetBitrate, false);
@@ -2275,11 +2274,12 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
             }
         }
     } catch (const std::exception& error) {
-        if (log_) log_(std::string("Windows 远程桌面失败: ") + error.what(), "ERROR", "remote-host");
         if (!stopRequested_.load()) {
+            if (log_) log_(app ? "远程应用采集或编码失败" : "远程桌面采集或编码失败", "ERROR", "remote-host");
             sendFailure(peer, sessionID, std::string(app ? "Windows 远程应用：" : "Windows 桌面采集或编码失败：") + error.what());
         }
     }
+    if (log_) log_(app ? "远程应用会话结束" : "远程桌面会话结束", "INFO", "remote-host");
     if (app) suspendAppInput();
     MFShutdown();
     if (comInit) CoUninitialize();

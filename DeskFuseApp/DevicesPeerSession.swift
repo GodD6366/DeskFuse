@@ -293,6 +293,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private struct DirectRoute { let interfaceName: String; let host: String; let port: UInt16 }
     private var preferredDirectRoute: DirectRoute?
     private var mainReadyAt: UInt64?
+    private var loggedMainActiveSince: UInt64?
     private var mainPreparing: Task<NativeMainNode, any Error>?
     private var main: NativeMainNode?
     @Published private(set) var remoteComputer: RemoteComputerSession?
@@ -450,6 +451,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         busy = true; mainError = nil
         mainGeneration += 1
         let operation = mainGeneration
+        DFLog.info("peer", "\(logTag) main start generation=\(operation) mode=\(mode.rawValue) "
+            + "accepting=\(accepting) recovery=\(isRecovery) attempt=\(reconnectAttempts)")
         defer { busy = false; mainPreparing = nil; stateChanged() }
         do {
             var binding = try interfaceBinding ?? coordinator?.connectionBinding()
@@ -513,7 +516,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 return NWEndpoint.hostPort(host: NWEndpoint.Host(direct.host), port: port)
             } ?? resolvedEndpoint
             preferredDirectRoute = nil
-            DFLog.info("peer", "\(logTag) dialing via \(routeInterface ?? "system-route") attempt=\(reconnectAttempts) direct=\(dialEndpoint.map { "\($0)" } ?? "none")")
+            DFLog.info("peer", "\(logTag) route generation=\(operation) interface=\(routeInterface ?? "system-route") "
+                + "discovered=\(discovered != nil) endpointAvailable=\(dialEndpoint != nil)")
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
@@ -561,6 +565,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             opened.onSnapshot = { [weak self, weak opened] snapshot in
                 guard let self, let opened, self.main === opened else { return }
                 if snapshot.phase == .active, self.mainSnapshot?.phase != .active {
+                    if isRecovery {
+                        let elapsed = self.reconnectFailingSince.map { NativePairingClock.milliseconds - $0 }
+                        DFLog.info("peer", "\(self.logTag) reconnect succeeded generation=\(operation) attempt=\(self.reconnectAttempts) "
+                            + "retryWindowMs=\(elapsed.map { String($0) } ?? "manual")")
+                    }
                     self.clipboardSyncBaseline = self.runtime?.board.changeCount
                 }
                 self.mainSnapshot = snapshot
@@ -632,6 +641,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard operation == mainGeneration, !stopping else { opened.close(); return }
         } catch {
             if operation == mainGeneration {
+                DFLog.warning("peer", "\(logTag) main start failed generation=\(operation) recovery=\(isRecovery) "
+                    + "attempt=\(reconnectAttempts) errorType=\(type(of: error))")
                 if error as? PairingError == .incomplete {
                     reconnectArmed = false
                 }
@@ -644,6 +655,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func disconnect(reason: String = "local-disconnected") {
+        DFLog.info("peer", "\(logTag) disconnect requested generation=\(mainGeneration) "
+            + "control=\(controlPhase.rawValue) receiving=\(inputLeaseActive) reconnecting=\(reconnecting)")
         autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
         if reason == "local-disconnected" { attemptedAutoUpgradeRoutes.removeAll() }
         reconnectArmed = false; recoveryMessage = nil; cancelReconnect()
@@ -829,6 +842,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         reconnectGeneration += 1; reconnecting = false
         if let task = reconnectTask {
             reconnectTask = nil; task.cancel()
+            DFLog.info("peer", "\(logTag) reconnect cancelled attempt=\(reconnectAttempts)")
             let previous = reconnectCleanup
             reconnectCleanup = Task { await previous?.value; await task.value }
         }
@@ -1149,9 +1163,14 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func scheduleReconnect(reason: String, immediate: Bool = false) {
+        let retryable = MainReconnectPolicy.shouldReconnect(forReason: reason)
         guard coordinator?.connectionBlocksAreEmpty == true, automaticReconnect, reconnectArmed, !stopping,
-              reconnectTask == nil, let plan = reconnectPlan,
-              MainReconnectPolicy.shouldReconnect(forReason: reason) else { return }
+              reconnectTask == nil, let plan = reconnectPlan, retryable else {
+            DFLog.info("peer", "\(logTag) reconnect skipped automatic=\(automaticReconnect) armed=\(reconnectArmed) "
+                + "stopping=\(stopping) pending=\(reconnectTask != nil) hasPlan=\(reconnectPlan != nil) "
+                + "environmentReady=\(coordinator?.connectionBlocksAreEmpty == true) retryable=\(retryable)")
+            return
+        }
         let now = NativePairingClock.milliseconds
         let failingSince = reconnectFailingSince ?? now
         reconnectFailingSince = failingSince
@@ -1172,6 +1191,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             attempts: reconnectAttempts,
             lastReason: reason
         ) ? nil : plan.port
+        let trigger = switch reason {
+        case "transport:network-changed", "transport:environment-resumed", "transport:retry-failed", "transport:reconnect-failed": reason
+        default: "main-closed"
+        }
+        DFLog.info("peer", "\(logTag) reconnect scheduled trigger=\(trigger) attempt=\(reconnectAttempts) delaySeconds=\(delay) "
+            + "retryWindowMs=\(now - failingSince) accepting=\(plan.accepting) ephemeralPort=\(plan.accepting && listenPort == nil)")
         reconnectTask = Task { [weak self] in
             guard let self else { return }
             var mainBeforeAttempt: NativeMainNode?
@@ -1357,15 +1382,20 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             for effect in effects {
                 switch effect {
-                case .received: self.runtime?.historyChanged()
-                case let .receipt(_, status):
+                case let .received(_, offerID, available):
+                    DFLog.info("clipboard", "\(self.logTag) received offer=\(DFLog.tag(offerID.uuidString)) available=\(available)")
+                    self.runtime?.historyChanged()
+                case let .receipt(offerID, status):
+                    DFLog.info("clipboard", "\(self.logTag) receipt offer=\(DFLog.tag(offerID.uuidString)) status=\(status)")
                     self.clipboardStatus = status == .accepted ? "对端已接收内容引用" : "对端未接收：\(Self.clipboardRecovery(status))"
                 case let .failed(offerID, status):
+                    DFLog.warning("clipboard", "\(self.logTag) failed offer=\(DFLog.tag(offerID.uuidString)) status=\(status)")
                     self.failedClipboardOffer = offerID
                     let message = Self.clipboardRecovery(status)
                     self.clipboardError = message
                     self.runtime?.remoteClipboardPaste.didFail(offerID: offerID, message: message)
                 case let .rejected(offerID, reason):
+                    DFLog.warning("clipboard", "\(self.logTag) rejected offer=\(DFLog.tag(offerID.uuidString)) reason=\(reason)")
                     self.failedClipboardOffer = offerID
                     let message = switch reason {
                     case .unsupportedFormat: "这条内容的格式不支持同步。请复制为普通文本或图片后重试。"
@@ -1510,6 +1540,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard clipboard === bridge, clipboardConfiguration == configuration else { return }
             receiveClipboard = bridge.receiveAllowed
             automaticClipboardSync = automatically && receiveClipboard
+            DFLog.info("clipboard", "\(logTag) receiving=\(receiveClipboard) automatic=\(automaticClipboardSync)")
             if automaticClipboardSync {
                 clipboardSyncBaseline = runtime?.board.changeCount
                 clipboardError = nil
@@ -1939,7 +1970,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             connection.onChanged = { [weak self, weak connection] state in
                 guard let self, self.clipboardCollectionSync === connection else { return }
-                if case let .failed(reason) = state {
+                switch state {
+                case .synchronized: DFLog.info("collections", "\(self.logTag) synchronized")
+                case .unavailable: DFLog.warning("collections", "\(self.logTag) unavailable")
+                case .checking, .closed, .synchronizing: break
+                case let .failed(reason):
+                    DFLog.warning("collections", "\(self.logTag) sync failed")
                     self.coordinator?.recordDiagnostic("clipboard-collections: \(reason)")
                 }
             }
@@ -1963,9 +1999,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             switch state {
             case .checking: self.workflowSyncStatus = "工作流：正在核对"
             case .synchronizing: self.workflowSyncStatus = "工作流：正在同步"
-            case .synchronized: self.workflowSyncStatus = "工作流：两端目录已确认一致"
+            case .synchronized:
+                DFLog.info("workflows", "\(self.logTag) catalog synchronized")
+                self.workflowSyncStatus = "工作流：两端目录已确认一致"
             case .unavailable: self.workflowSyncStatus = "工作流：暂不可用，稍后重试"
             case let .failed(reason):
+                DFLog.warning("workflows", "\(self.logTag) catalog sync failed")
                 self.workflowSyncStatus = "工作流同步未完成，请重连后重试"
                 self.coordinator?.recordDiagnostic(reason)
             case .closed: self.workflowSyncStatus = ""
@@ -2361,7 +2400,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 self.inputRemoteTopology = generation
                 self.inputRemoteDisplays = displays
-                DFLog.info("input", "收到 \(self.peer.name) 的屏幕信息：\(displays.count) 台")
+                DFLog.info("input", "\(self.logTag) received topology displays=\(displays.count)")
                 self.restoringScreenLayout = true
                 if let saved = self.runtime?.preferences.screenLayouts[self.peer.deviceID.fingerprint] {
                     if displays.contains(where: { $0.id == saved.remoteDisplayID }) {
@@ -2699,11 +2738,20 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     private func logMainTransition(from old: MainConnectionSnapshot?, to new: MainConnectionSnapshot?) {
         guard old?.phase != new?.phase || old?.transport != new?.transport || old?.reason != new?.reason else { return }
+        if new?.phase == .active, old?.phase != .active {
+            loggedMainActiveSince = NativePairingClock.milliseconds
+        } else if new == nil || new?.phase == .prepared {
+            loggedMainActiveSince = nil
+        }
         guard let new else {
             if old != nil { DFLog.info("peer", "\(logTag) main session released") }
             return
         }
         var message = "\(logTag) main \(old?.phase.rawValue ?? "none")→\(new.phase.rawValue) transport=\(new.transport.rawValue)"
+        if new.phase == .closed {
+            let uptime = loggedMainActiveSince.map { NativePairingClock.milliseconds - $0 } ?? 0
+            message += " uptimeMs=\(uptime) control=\(controlPhase.rawValue) receiving=\(inputLeaseActive) reconnectArmed=\(reconnectArmed)"
+        }
         if let port = new.listeningPort { message += " port=\(port)" }
         if let reason = new.reason { message += " reason=\(reason)" }
         let level: DiagnosticLevel = new.phase == .closed && new.reason != nil ? .warning : .info
