@@ -122,15 +122,18 @@
                             Orientation="Horizontal"
                             Spacing="8"
                             VerticalAlignment="Center" />
-                <Button x:Name="ColumnPasteButton"
-                        Grid.Column="1"
-                        Style="{StaticResource DFPrimaryCtaButton}"
-                        Height="30"
-                        MinHeight="30"
-                        CornerRadius="15"
-                        Padding="14,0,14,0"
-                        VerticalAlignment="Center"
-                        AutomationProperties.Name="粘贴选中内容" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="ColumnBatchButton" Content="多选" Style="{StaticResource DFGlassPillButton}"
+                            Height="30" MinHeight="30" Padding="10,0" CornerRadius="15" />
+                    <Button x:Name="ColumnPasteButton"
+                            Style="{StaticResource DFPrimaryCtaButton}"
+                            Height="30"
+                            MinHeight="30"
+                            CornerRadius="15"
+                            Padding="14,0,14,0"
+                            VerticalAlignment="Center"
+                            AutomationProperties.Name="粘贴选中内容" />
+                </StackPanel>
             </Grid>
         </Grid>
 
@@ -229,15 +232,18 @@
                 </Border>
 
                 <!-- Dock Primary Paste CTA -->
-                <Button x:Name="DockPasteButton"
-                        Grid.Column="4"
-                        Style="{StaticResource DFPrimaryCtaButton}"
-                        Height="30"
-                        MinHeight="30"
-                        CornerRadius="15"
-                        Padding="14,0,14,0"
-                        VerticalAlignment="Center"
-                        AutomationProperties.Name="粘贴选中内容" />
+                <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="DockBatchButton" Content="多选" Style="{StaticResource DFGlassPillButton}"
+                            Height="30" MinHeight="30" Padding="10,0" CornerRadius="15" />
+                    <Button x:Name="DockPasteButton"
+                            Style="{StaticResource DFPrimaryCtaButton}"
+                            Height="30"
+                            MinHeight="30"
+                            CornerRadius="15"
+                            Padding="14,0,14,0"
+                            VerticalAlignment="Center"
+                            AutomationProperties.Name="粘贴选中内容" />
+                </StackPanel>
             </Grid>
 
             <!-- Dock Horizontal Card Rail -->

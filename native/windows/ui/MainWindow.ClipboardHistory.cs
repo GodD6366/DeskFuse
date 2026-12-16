@@ -10,6 +10,7 @@ namespace DeskFuse.Windows;
 internal sealed class ClipboardHistoryHost
 {
     public required Action<ClipboardItem, bool, bool, IntPtr> Commit { get; init; }
+    public required Action<ClipboardItem[], bool, IntPtr> CommitBatch { get; init; }
     public required Action OpenMainWindow { get; init; }
     public required Action OpenSettings { get; init; }
     public required Action<string> SetTheme { get; init; }
@@ -276,6 +277,7 @@ public sealed partial class MainWindow
             new ClipboardHistoryHost
             {
                 Commit = CommitClipboardHistory,
+                CommitBatch = CommitClipboardBatch,
                 OpenMainWindow = () =>
                 {
                     BringToFront();
@@ -310,6 +312,61 @@ public sealed partial class MainWindow
         EnsureHistoryWindow().Toggle(CurrentHistory, CurrentState, _themePreference, previous);
     }
 
+    private async void CommitClipboardBatch(ClipboardItem[] items, bool paste, IntPtr target)
+    {
+        if (_clipboardActionPending) return;
+        _clipboardActionPending = true;
+        try
+        {
+            if (paste && target != IntPtr.Zero && IsWindow(target)) SetForegroundWindow(target);
+            uint serial = await CopyOrderedAsync(_hwnd, items);
+            if (serial == 0)
+            {
+                NotifyClipboardAction("未能按序复制，请检查内容是否已下载、总计不超过 32 MB，且剪贴板未变化。");
+                return;
+            }
+            if (paste) await PasteHistoryAsync(target, serial);
+        }
+        finally { _clipboardActionPending = false; }
+    }
+
+    internal static async Task<uint> CopyOrderedAsync(IntPtr owner, ClipboardItem[] items)
+    {
+        if (items.Length == 0) return 0;
+        uint expected = GetClipboardSequenceNumber();
+        try
+        {
+            var (data, rich) = await Task.Run(() => OrderedClipboard.Prepare(items));
+            uint format = rich ? RegisterClipboardFormatW("Rich Text Format") : CfUnicodeText;
+            uint origin = RegisterClipboardFormatW("cc.godd.deskfuse.origin");
+            if (format == 0 || origin == 0 || !IsWindow(owner) || !OpenClipboard(owner)) return 0;
+            try
+            {
+                if (GetClipboardSequenceNumber() != expected) return 0;
+                if (!EmptyClipboard() || !PutClipboardBytes(origin, new byte[] { 1 }) ||
+                    !PutClipboardBytes(format, data)) return 0;
+                return GetClipboardSequenceNumber();
+            }
+            finally { CloseClipboard(); }
+        }
+        catch (Exception) { return 0; }
+    }
+
+    private static bool PutClipboardBytes(uint format, byte[] bytes)
+    {
+        var memory = GlobalAlloc(GmemMoveable, (UIntPtr)bytes.Length);
+        if (memory == IntPtr.Zero) return false;
+        var ptr = GlobalLock(memory);
+        if (ptr != IntPtr.Zero)
+        {
+            try { Marshal.Copy(bytes, 0, ptr, bytes.Length); }
+            finally { GlobalUnlock(memory); }
+            if (SetClipboardData(format, memory) != IntPtr.Zero) return true;
+        }
+        GlobalFree(memory);
+        return false;
+    }
+
     private async void CommitClipboardHistory(ClipboardItem item, bool paste, bool plainText, IntPtr target)
     {
         if (_clipboardActionPending) return;
@@ -335,14 +392,17 @@ public sealed partial class MainWindow
                 NotifyClipboardAction("此条记录无法复制，请从历史记录重试。");
                 return;
             }
-            if (!paste) return;
-
-            for (var i = 0; i < 25 && PasteKeysHeld(); i++) await Task.Delay(20);
-            if (target == IntPtr.Zero || !IsWindow(target) || GetForegroundWindow() != target || PasteKeysHeld() ||
-                GetClipboardSequenceNumber() != serial || !SendClipboardPaste())
-                NotifyClipboardAction("未自动粘贴，请回到原窗口按 Ctrl + V。");
+            if (paste) await PasteHistoryAsync(target, serial);
         }
         finally { _clipboardActionPending = false; }
+    }
+
+    private async Task PasteHistoryAsync(IntPtr target, uint serial)
+    {
+        for (var i = 0; i < 25 && PasteKeysHeld(); i++) await Task.Delay(20);
+        if (target == IntPtr.Zero || !IsWindow(target) || GetForegroundWindow() != target || PasteKeysHeld() ||
+            GetClipboardSequenceNumber() != serial || !SendClipboardPaste())
+            NotifyClipboardAction("未自动粘贴，请回到原窗口按 Ctrl + V。");
     }
 
     private static uint WritePlainTextClipboard(string text)
@@ -440,6 +500,8 @@ public sealed partial class MainWindow
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint RegisterClipboardFormatW(string name);
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] input, int size);
     [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hWndNewOwner);

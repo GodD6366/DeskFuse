@@ -62,6 +62,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private Filter _activeFilter = AllFilter;
     private string _query = "";
     private string? _selectedItemId;
+    private bool _batchMode;
+    private readonly OrderedHistorySelection _batch = new();
     private bool _isDockMode;
     private bool _isGridMode;
     private bool _isDark;
@@ -158,6 +160,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
         ColumnSearchClearBtn.Click += (_, _) => ClearSearch();
         DockSearchClearBtn.Click += (_, _) => ClearSearch();
 
+        ColumnBatchButton.Click += (_, _) => ToggleBatchMode();
+        DockBatchButton.Click += (_, _) => ToggleBatchMode();
         ColumnPasteButton.Click += (_, _) => CommitSelected(paste: true, plainText: false);
         DockPasteButton.Click += (_, _) => CommitSelected(paste: true, plainText: false);
 
@@ -176,6 +180,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
 
         _captureMode = false;
+        _batchMode = false;
+        _batch.Clear();
         DismissHoverPreview(suppressPointer: false);
         _pasteTarget = target != IntPtr.Zero ? target : GetForegroundWindow();
         if (_pasteTarget == _hwnd) _pasteTarget = IntPtr.Zero;
@@ -353,6 +359,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         if (_activeFilter.Key == next.Key) return;
         DismissHoverPreview(suppressPointer: true);
+        _batch.Clear();
         _activeFilter = next;
         RebuildFilterTabs();
         RebuildCards(preserveSelection: false);
@@ -379,6 +386,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (_syncingSearch) return;
         DismissHoverPreview(suppressPointer: true);
         _cardLimit = CardPageSize;
+        _batch.Clear();
         _query = source.Text ?? "";
         SyncSearchBoxesFromQuery(except: source);
         UpdateSearchDecorations();
@@ -389,6 +397,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void SetQueryInternal(string value)
     {
         _cardLimit = CardPageSize;
+        _batch.Clear();
         _query = value;
         SyncSearchBoxesFromQuery();
         UpdateSearchDecorations();
@@ -447,9 +456,16 @@ internal sealed partial class ClipboardHistoryWindow : Window
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FocusPanelSink);
     }
 
-    private void SelectItem(string itemId, bool scrollIntoView = false, bool followPreview = true)
+    private void SelectItem(string itemId, bool scrollIntoView = false, bool followPreview = true, bool extending = false)
     {
         var previousId = _selectedItemId;
+        if (extending)
+        {
+            _batch.Extend(_filteredItems, previousId, itemId);
+            _batchMode = true;
+            RefreshBatch();
+        }
+        else _batch.EndRange();
         _selectedItemId = itemId;
 
         if (previousId is not null && previousId != itemId && _cardHandles.TryGetValue(previousId, out var prevHandle))
@@ -472,9 +488,49 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
     }
 
+    private void ToggleBatchMode()
+    {
+        _batchMode = !_batchMode;
+        _batch.Clear();
+        DismissHoverPreview(suppressPointer: true);
+        FocusPanelSink();
+        RefreshBatch();
+    }
+
+    private void ToggleChecked(string id)
+    {
+        _batchMode = true;
+        if (!_batch.Add(id)) _batch.Remove(id);
+        RefreshBatch();
+    }
+
+    private void RefreshBatch()
+    {
+        foreach (var (id, handle) in _cardHandles)
+        {
+            int number = _batch.Number(id);
+            handle.OrderBadge.Visibility = _batchMode ? Visibility.Visible : Visibility.Collapsed;
+            handle.OrderBadge.Background = DFTheme.Brush(number > 0 ? "DFAccentBrush" : "DFCardBackgroundBrush");
+            ((TextBlock)handle.OrderBadge.Child).Text = number > 0 ? number.ToString() : "";
+        }
+        ColumnBatchButton.Content = DockBatchButton.Content = _batchMode ? "取消" : "多选";
+        ColumnPasteButton.Content = BuildPrimaryPasteContent();
+        DockPasteButton.Content = BuildPrimaryPasteContent();
+        UpdatePasteButtonState();
+    }
+
     private void CommitSelected(bool paste, bool plainText)
     {
-        var item = SelectedItem;
+        if (_batchMode && _batch.Count == 0) return;
+        if (_batchMode && _batch.Count > 1)
+        {
+            var items = _batch.Resolve(_filteredItems);
+            var target = _pasteTarget;
+            Dismiss();
+            _host.CommitBatch(items, paste, target);
+            return;
+        }
+        var item = _batchMode ? _batch.Resolve(_filteredItems)[0] : SelectedItem;
         if (item is null) return;
         CommitItem(item, paste, plainText);
     }
@@ -795,13 +851,20 @@ internal sealed partial class ClipboardHistoryWindow : Window
             return;
         }
 
+        if (shift && !ctrl && !alt && !inSearch &&
+            e.Key is (VirtualKey.Up or VirtualKey.Down or VirtualKey.Left or VirtualKey.Right))
+        {
+            e.Handled = HandleNavigationKey(e.Key, extending: true);
+            return;
+        }
         if (ctrl || alt || shift) return;
 
         // Space toggles Quick Preview when search isn't focused
         if (e.Key == VirtualKey.Space)
         {
             if (inSearch) return;
-            ToggleQuickPreview();
+            if (_batchMode && SelectedItem is { } current) ToggleChecked(current.Id);
+            else ToggleQuickPreview();
             e.Handled = true;
             return;
         }
@@ -818,6 +881,10 @@ internal sealed partial class ClipboardHistoryWindow : Window
             {
                 DismissHoverPreview(suppressPointer: true);
                 FocusPanelSink();
+            }
+            else if (_batchMode)
+            {
+                ToggleBatchMode();
             }
             else if (!string.IsNullOrEmpty(_query))
             {
@@ -888,7 +955,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         e.Handled = true;
     }
 
-    private bool HandleNavigationKey(VirtualKey key)
+    private bool HandleNavigationKey(VirtualKey key, bool extending = false)
     {
         if (_filteredItems.Count == 0) return false;
         DismissHoverPreview(suppressPointer: true);
@@ -898,7 +965,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             if (key is not (VirtualKey.Left or VirtualKey.Right)) return false;
             int idx = _filteredItems.FindIndex(i => i.Id == _selectedItemId);
             int next = idx < 0 ? 0 : Math.Clamp(idx + (key == VirtualKey.Right ? 1 : -1), 0, _filteredItems.Count - 1);
-            SelectItem(_filteredItems[next].Id, scrollIntoView: true, followPreview: true);
+            SelectItem(_filteredItems[next].Id, scrollIntoView: true, extending: extending);
             return true;
         }
 
@@ -907,7 +974,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             var nextId = ClipboardPanelFormatting.NavigateMasonry(_masonryColumns, _selectedItemId, key);
             if (nextId is not null)
             {
-                SelectItem(nextId, scrollIntoView: true, followPreview: true);
+                SelectItem(nextId, scrollIntoView: true, extending: extending);
                 return true;
             }
             return false;
@@ -916,7 +983,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (key is not (VirtualKey.Up or VirtualKey.Down)) return false;
         int cur = _filteredItems.FindIndex(i => i.Id == _selectedItemId);
         int targetIdx = cur < 0 ? 0 : Math.Clamp(cur + (key == VirtualKey.Down ? 1 : -1), 0, _filteredItems.Count - 1);
-        SelectItem(_filteredItems[targetIdx].Id, scrollIntoView: true, followPreview: true);
+        SelectItem(_filteredItems[targetIdx].Id, scrollIntoView: true, extending: extending);
         return true;
     }
 
@@ -1048,6 +1115,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         public required Border CardBorder { get; init; }
         public required Border SelectionWash { get; init; }
+        public required Border OrderBadge { get; init; }
         public Border? ShortcutBadge { get; init; }
         public TextBlock? ShortcutText { get; init; }
         public bool IsHovering { get; set; }

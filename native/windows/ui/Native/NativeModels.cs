@@ -290,6 +290,7 @@ public sealed class ClipboardItem
     [JsonPropertyName("imageWidth")] public int ImageWidth { get; set; }
     [JsonPropertyName("imageHeight")] public int ImageHeight { get; set; }
     [JsonIgnore] public string OcrText { get; set; } = "";
+    [JsonPropertyName("textPath")] public string TextPath { get; set; } = "";
     [JsonPropertyName("imagePath")] public string ImagePath { get; set; } = "";
     [JsonPropertyName("listIds")] public List<string> ListIds { get; set; } = new();
 }
