@@ -392,6 +392,12 @@ final class AppRuntime: ObservableObject {
     }
 
     private func applyFeatureTransitions(from previous: NativePreferences, to current: NativePreferences) {
+        if previous.automaticHistory != current.automaticHistory {
+            DFLog.info("settings", "automatic history=\(current.automaticHistory)")
+        }
+        for feature in NativeFeature.allCases where previous.isFeatureEnabled(feature) != current.isFeatureEnabled(feature) {
+            DFLog.info("settings", "feature=\(feature.rawValue) enabled=\(current.isFeatureEnabled(feature))")
+        }
         if previous.isFeatureEnabled(.clipboard), !current.isFeatureEnabled(.clipboard) {
             pendingHistoryInput = nil
         }
@@ -726,6 +732,7 @@ final class AppRuntime: ObservableObject {
         board.prepareLocalContents()
         guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
         publication?.cancel()
+        DFLog.info("clipboard", "ordered copy count=\(ids.count)")
         publication = nil
         publishedHistoryID = nil
         if let currentProtection { retiredProtections.insert(currentProtection); self.currentProtection = nil }
@@ -747,6 +754,7 @@ final class AppRuntime: ObservableObject {
         publishedHistoryID = nil
         ownedGeneration = board.changeCount
         monitorOwnership()
+        DFLog.info("clipboard", "plain text copied")
         try? await session?.markUsed(historyID)
         historyChanged()
     }
@@ -822,6 +830,7 @@ final class AppRuntime: ObservableObject {
             }
             if !isUserInitiated { await session.noteRemoteApply(payload) }
             let next = try NativeClipboardPublication(materialized: payload, pasteboard: board)
+            DFLog.info("clipboard", "published userInitiated=\(isUserInitiated) formats=\(payload.offer.representations.count)")
             let old = publication
             publication = next
             publishedHistoryID = id

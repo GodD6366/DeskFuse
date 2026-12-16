@@ -10,9 +10,7 @@ final class LegacyCleanupModel: ObservableObject {
     @Published private(set) var loading = true
     @Published private(set) var removing: NativeLegacyCleanupItem?
     @Published private(set) var released: Int64?
-    @Published private(set) var error: String? {
-        didSet { DFLog.change("legacy-cleanup", "error", from: oldValue, to: error, level: .warning) }
-    }
+    @Published private(set) var error: String?
 
     var context: (() -> NativeLegacyCleanup.Context)?
     private let service = NativeLegacyCleanup()
@@ -47,8 +45,13 @@ final class LegacyCleanupModel: ObservableObject {
         removing = item
         released = nil
         error = nil
-        do { released = try await service.remove(item, context: state) }
-        catch { self.error = error.localizedDescription }
+        do {
+            released = try await service.remove(item, context: state)
+            DFLog.info("legacy-cleanup", "removed item=\(item)")
+        } catch {
+            DFLog.warning("legacy-cleanup", "remove failed item=\(item) type=\(type(of: error))")
+            self.error = error.localizedDescription
+        }
         await refreshSizes()
         removing = nil
         await refreshBlockage()

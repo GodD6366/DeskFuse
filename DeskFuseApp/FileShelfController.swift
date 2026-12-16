@@ -313,6 +313,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
 
     func addRemote(_ urls: [URL]) {
         shelf.add(urls)
+        DFLog.info("shelf", "add requested=\(urls.count) total=\(shelf.urls.count)")
         if !expanded || selectedURL == nil { select(shelf.urls.last) }
         message = nil
     }
@@ -327,6 +328,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
 
     func removeRemote(_ urls: [URL]) {
         shelf.remove(urls)
+        DFLog.info("shelf", "remove requested=\(urls.count) total=\(shelf.urls.count)")
         if let selectedURL, !shelf.urls.contains(selectedURL) { select(shelf.urls.last) }
     }
     func clear() { remove(shelf.urls) }

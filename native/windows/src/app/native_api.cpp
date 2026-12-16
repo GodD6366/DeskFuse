@@ -544,6 +544,18 @@ DFW_API void dfw_set_file_shelf_enabled(DfwHandle* handle, int enabled) {
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = enabled != 0});
 }
 
+DFW_API void dfw_log_event(DfwHandle* handle, const char* category, const char* event_name, int failed) {
+    if (!handle || !handle->engine) return;
+    const auto code = [](const char* value) {
+        if (!value || !*value) return false;
+        const auto length = std::strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-");
+        return length <= 48 && value[length] == 0;
+    };
+    if (!code(category) || !code(event_name)) return;
+    try { handle->engine->postDiagnostic(category, event_name, failed ? "ERROR" : "INFO"); }
+    catch (...) { /* Logging must not interrupt the UI action. */ }
+}
+
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{

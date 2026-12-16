@@ -202,6 +202,7 @@ struct EngineCommand {
         forgetAllPeers,
         waitForPeerConnection,
         createListWithItem,
+        diagnostic,
     };
     Kind kind = Kind::disconnect;
     std::string host;
@@ -220,6 +221,7 @@ struct EngineCommand {
     std::string itemId;
     std::vector<std::string> itemIds;
     std::string auxText;
+    std::string diagnosticLevel;
     std::function<void(std::uint32_t)> clipboardCopyResult;
     std::uint64_t historyCutoffMs = 0;
     std::uint64_t historyRevision = 0;
@@ -260,6 +262,7 @@ class Engine {
     void start();
     void stop();
     void post(EngineCommand command);
+    void postDiagnostic(const char* category, const std::string& event, const char* level);
     EngineSnapshot snapshot();
     std::uint64_t snapshotRevision() const {
         return snapshotRevision_.load(std::memory_order_acquire);
@@ -388,7 +391,7 @@ class Engine {
     void approvePairing(const std::string& contextHex);
     void rejectPairing(const std::string& contextHex);
     void pairDiscovered(const std::string& fingerprint);
-    void beginMain(const std::string& host, std::uint16_t port);
+    void beginMain(const std::string& host, std::uint16_t port, const char* trigger);
     void beginWaitForMain();
     void stopMainListener();
     void startAcceptorMainAfterPairing();
@@ -419,6 +422,7 @@ class Engine {
     void receiveLinkRemoteBytes(Link& link, Bytes bytes);
     Link* findActiveLinkForPeer(const DeviceId& peer);
     void onLinkFailure(Link& link);
+    void logMainDisconnect(const char* reason);
     void recoverMainTransport();
     void handleBody(Link& link, Channel channel, const Bytes& body);
     void handlePairingBody(Link& link, const Bytes& body);
@@ -456,7 +460,7 @@ class Engine {
     void toggleControlMac();
     void startControlMac(const std::string& displayId = {},
                          std::optional<std::pair<double, double>> entryPoint = std::nullopt);
-    void stopControlMac(bool notifyPeer);
+    void stopControlMac(bool notifyPeer, const char* reason);
     void beginControllerGrant(const InputLeaseMessage& grant);
     void handleCapture(const CaptureEvent& event);
     void handleEdgeSample(const EdgeSample& sample);
@@ -740,6 +744,7 @@ class Engine {
     double controllerLastSentScrollY_ = 0;
     std::set<InputControl> controllerHeld_;
     bool controllerRequesting_ = false;
+    bool controllerRequestDelayLogged_ = false;
     bool controllerCapturing_ = false;
     bool controllerMotionDirty_ = false;
     std::uint64_t controllerLastMotionAt_ = 0;
@@ -756,6 +761,8 @@ class Engine {
     std::optional<std::string> localSsid_;
     std::uint64_t lastWifiSsidPoll_ = 0;
     bool edgeMonitorRunning_ = false;
+    bool edgeStartFailureLogged_ = false;
+    InputRoleState loggedInputRole_ = InputRoleState::waitingForController;
     bool screenCrossingEnabled_ = true;
     std::string localWallpaperPath_;
     Bytes localWallpaperBytes_;
@@ -763,6 +770,7 @@ class Engine {
     std::uint64_t wallpaperRevision_ = 0;
 
     std::deque<std::string> log_;
+    std::uint64_t nextLogPrune_ = 0;
     std::string lastSnapshotSignature_;
 };
 

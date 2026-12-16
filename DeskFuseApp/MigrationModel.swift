@@ -8,7 +8,9 @@ final class MigrationModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var report = "选择旧数据源创建计划，或打开已有计划。没有操作会在打开窗口时自动执行。"
     @Published private(set) var error: String? {
-        didSet { DFLog.change("migration", "error", from: oldValue, to: error, level: .warning) }
+        didSet {
+            if error != nil, error != oldValue { DFLog.warning("migration", "migration operation failed") }
+        }
     }
     @Published private(set) var bundle: URL?
     @Published private(set) var snapshot: NativeMigrationAppSnapshot?
@@ -49,6 +51,7 @@ final class MigrationModel: ObservableObject {
         busy = true; error = nil; quickStatus = "正在从旧版 DeskFuse 导入剪贴板历史与设置…"
         defer { busy = false }
         var suspended = false
+        DFLog.info("migration", "quick import started")
         do {
             let prepared = try await NativeMigrationAppService.prepareAutomaticMigration(
                 base: base,
@@ -68,6 +71,7 @@ final class MigrationModel: ObservableObject {
             let summary = prepared.settingsMigrated
                 ? "已完成一键导入（\(countText) 条剪贴板历史及设置），原旧版数据保留未改动。"
                 : "已完成一键导入（\(countText) 条剪贴板历史），原旧版数据保留未改动。"
+            DFLog.info("migration", "quick import completed entries=\(prepared.importedEntries) settings=\(prepared.settingsMigrated)")
             quickStatus = summary
             report = summary
         } catch {
@@ -149,6 +153,7 @@ final class MigrationModel: ObservableObject {
         }
         busy = true; error = nil
         defer { busy = false }
+        DFLog.info("migration", "action=\(action.rawValue) started")
         let selectedOptions = options
         var suspended = false
         do {
@@ -175,7 +180,9 @@ final class MigrationModel: ObservableObject {
                     self.snapshot = read; report = read.text
                 }
             }
+            DFLog.info("migration", "action=\(action.rawValue) completed")
         } catch {
+            DFLog.warning("migration", "action=\(action.rawValue) failed type=\(type(of: error))")
             self.snapshot = nil
             self.error = "操作未确认成功：\(error.localizedDescription)。请重新读取计划状态后选择续接或撤回；不要重复创建计划覆盖现场。"
         }

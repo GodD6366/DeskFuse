@@ -62,6 +62,14 @@ public sealed partial class MainWindow
     {
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (_updateSnapshot.Phase != snapshot.Phase ||
+                _updateSnapshot.IsBackgroundChecking != snapshot.IsBackgroundChecking)
+            {
+                var failed = snapshot.Phase == WindowsUpdatePhase.Failed || !string.IsNullOrEmpty(snapshot.ErrorMessage);
+                var stage = snapshot.IsBackgroundChecking ? "background-check" :
+                    snapshot.Phase == WindowsUpdatePhase.Idle && snapshot.HasAvailableUpdate ? "available" : snapshot.Phase.ToString();
+                _engine.LogEvent("update", stage, failed);
+            }
             _updateSnapshot = snapshot;
             RefreshHealthIndicator();
             RefreshUpdateChrome();

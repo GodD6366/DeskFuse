@@ -487,7 +487,7 @@ public final class TransferConnection {
                 guard !isStopped else { break }
                 if pending.completion == nil {
                     let reason = Self.recovery(error)
-                    DFLog.warning("transfer", "work failed: \(String(describing: error))")
+                    DFLog.warning("transfer", "work failed reason=\(Self.failureCode(error))")
                     onError(reason)
                     switch pending.work {
                     case .start, .control(.shelfOffer, _): break
@@ -523,6 +523,7 @@ public final class TransferConnection {
         case let .shelfParticipation(enabled, remote, version):
             if enabled, version != (remote ? remoteShelfRevocations : localShelfRevocations) { return }
             if remote { remoteShelf = enabled } else { localShelf = enabled }
+            DFLog.info("shelf", "participation remote=\(remote) enabled=\(enabled)")
             if !enabled { await resetShelf() }
             if remote { onShelfEvent(.participation(enabled)) }
             else {
@@ -538,6 +539,7 @@ public final class TransferConnection {
             do {
                 try await sendShelf(.shelfOffer(item, manifest), version: version)
                 shelfOffers[item] = manifest
+                DFLog.info("shelf", "offered transfer=\(DFLog.tag(manifest.transferID.uuidString)) bytes=\(manifest.totalBytes)")
             } catch { try? await cache.source.remove(manifest.transferID); throw error }
         case let .shelfAction(message, version):
             switch message {
@@ -682,6 +684,7 @@ public final class TransferConnection {
     }
     private func updateOutgoingStatus(_ status: OutgoingTransferState, for id: UUID) {
         guard !outgoingClipboard.contains(id), outgoingStatus[id] != status else { return }
+        DFLog.info("transfer", "outgoing transfer=\(DFLog.tag(id.uuidString)) status=\(status)")
         outgoingStatus[id] = status; onOutgoingStatus(outgoingStatus)
     }
     private func controlReceived(_ message: TransferControlMessage, clipboardGeneration generation: Int?) async throws {
@@ -690,6 +693,7 @@ public final class TransferConnection {
         case let .shelfShow(anchor): if shelfActive { onShelfEvent(.show(anchor)) }
         case .shelfHide: if shelfActive { onShelfEvent(.hide) }
         case let .shelfOffer(item, manifest):
+            DFLog.info("shelf", "incoming transfer=\(DFLog.tag(manifest.transferID.uuidString))")
             let version = shelfEpoch
             guard shelfActive, receiveAllowed,
                   shelfOffers[item] == nil, !items.contains(where: { $0.id == manifest.transferID || $0.shelfItem == item }),
@@ -736,6 +740,7 @@ public final class TransferConnection {
                     status = .accepted
                 }
             }
+            DFLog.info("transfer", "incoming transfer=\(DFLog.tag(id.uuidString)) clipboard=\(fromClipboard) status=\(status)")
             try await control(.receipt(transferID: id, manifestHash: manifest.sha256, status: status))
             if !fromClipboard, status == .accepted, receiving?.transfer != id, let index = items.firstIndex(where: { $0.id == id }) {
                 items[index].awaitingAutomaticDownload = true
@@ -747,6 +752,7 @@ public final class TransferConnection {
         case let .receipt(id, hash, status):
             if let offer = shelfOffers.first(where: { $0.value.transferID == id }) {
                 guard offer.value.sha256 == hash else { return }
+                DFLog.info("shelf", "receipt transfer=\(DFLog.tag(id.uuidString)) status=\(status)")
                 if [.denied, .unavailable, .cancelled, .failed].contains(status) {
                     try await removeShelfOffer(offer.key)
                     if shelfActive { onShelfEvent(.failed(offer.key, "对端未能接收暂存文件，请重新放入。")) }
@@ -782,7 +788,14 @@ public final class TransferConnection {
         for id in Set(delivered).union(orphaned) { try await perform(.removeSource(id)) }
         return !delivered.isEmpty || !orphaned.isEmpty
     }
+    private static func failureCode(_ error: any Error) -> String {
+        guard let transfer = error as? TransferError else { return String(describing: type(of: error)) }
+        if case .nameConflict = transfer { return "nameConflict" }
+        return String(describing: transfer)
+    }
+
     private func recordDownloadFailure(_ id: UUID, error: any Error) async throws {
+        DFLog.warning("transfer", "download failed transfer=\(DFLog.tag(id.uuidString)) reason=\(Self.failureCode(error))")
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].failure = Self.recovery(error)
         if items[index].isOffered, Self.isCapacityFailure(error) {
@@ -795,6 +808,8 @@ public final class TransferConnection {
         let generation = epoch, manifest = items[index].manifest
         let shelfVersion = shelfEpoch
         let fromClipboard = items[index].isClipboard
+        DFLog.info("transfer", "download transfer=\(DFLog.tag(id.uuidString)) bytes=\(manifest.totalBytes) "
+            + "shelf=\(items[index].shelfItem != nil) clipboard=\(fromClipboard)")
         items[index].awaitingAutomaticDownload = false
         let receiver = try receiveStore(for: id)
         let progress = try await receiver.admit(manifest, source: main.peer)
@@ -956,6 +971,7 @@ public final class TransferConnection {
                 guard result.roots.count == 1, let root = result.roots.first else { throw TransferError.invalidManifest }
                 onShelfEvent(.ready(item, root))
             } catch {
+                DFLog.warning("shelf", "materialize failed transfer=\(DFLog.tag(manifest.transferID.uuidString)) reason=\(Self.failureCode(error))")
                 await failShelfEntry(items[index], reason: Self.recovery(error))
                 return
             }
@@ -966,12 +982,14 @@ public final class TransferConnection {
             do {
                 items[index].progress = try await library.receiver.saveToDownloads(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256, directory: downloadsDirectory)
             } catch {
+                DFLog.warning("transfer", "save failed transfer=\(DFLog.tag(manifest.transferID.uuidString)) reason=\(Self.failureCode(error))")
                 items[index].failure = "未能保存到下载文件夹。请检查文件夹权限和可用空间后重试。"
                 try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .failed))
                 return
             }
             try receiveLive(generation)
         }
+        DFLog.info("transfer", "download complete transfer=\(DFLog.tag(manifest.transferID.uuidString))")
         try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .complete))
     }
     private func missingPage(_ job: Receiving, manifest: TransferManifest, file: Int, start: UInt64,
@@ -1185,6 +1203,7 @@ public final class TransferConnection {
     }
     private func cancelReceiving(reason: String) async throws {
         guard let job = receiving else { return }
+        DFLog.info("transfer", "download cancelled transfer=\(DFLog.tag(job.transfer.uuidString))")
         receiving = nil
         for channel in job.files.values {
             markUsed(channel.request)

@@ -575,6 +575,7 @@ public sealed partial class MainWindow : Window, IAppShell
         if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
             ShowToast(state.ClipboardNotice);
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
+            state.Log.LastOrDefault() == CurrentState.Log.LastOrDefault() &&
             state.InputControllerName == CurrentState.InputControllerName &&
             state.ActivePeerKey == CurrentState.ActivePeerKey &&
             state.TransferHistory.FirstOrDefault()?.Id == CurrentState.TransferHistory.FirstOrDefault()?.Id &&

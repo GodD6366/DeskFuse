@@ -94,9 +94,9 @@ void appendWindowsRdpPort(ControlHello& hello, Platform& platform) {
     }
 }
 
-std::string timestamp() {
+std::string timestamp(std::chrono::system_clock::time_point at = std::chrono::system_clock::now()) {
     using namespace std::chrono;
-    const auto now = floor<milliseconds>(system_clock::now());
+    const auto now = floor<milliseconds>(at);
     const auto secondsPart = floor<seconds>(now);
     const auto value = system_clock::to_time_t(secondsPart);
     std::tm utc{};
@@ -392,6 +392,9 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .ensureBulk = [this] { ensureBulk(); },
           .sendBulk = [this](const Bytes& payload) { return sendBulkBody(payload); },
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
+          .log = [this](const std::string& message, const char* level, const char* category) {
+              appendLog(message, level, category);
+          },
       }), transfer_(transferCallbacks_), clipboardFiles_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
     loadConfig();
 #ifdef _WIN32
@@ -406,7 +409,7 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
         },
         [] { return true; },
         [this](const std::string& line, const char* level, const char* category) {
-            appendLog(line, level, category);
+            postDiagnostic(category, line, level);
         });
 #endif
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
@@ -437,6 +440,12 @@ void Engine::stop() {
         s.listener.close();
         if (s.link) s.link->tls.close();
     }
+}
+
+// Keep the log ring and snapshot flags confined to the engine thread.
+void Engine::postDiagnostic(const char* category, const std::string& event, const char* level) {
+    post(EngineCommand{.kind = EngineCommand::Kind::diagnostic, .itemId = category,
+                       .auxText = event, .diagnosticLevel = level});
 }
 
 void Engine::post(EngineCommand command) {
@@ -534,9 +543,11 @@ std::optional<std::string> Engine::recordLocalHistoryWithDiagnostics(
 
 void Engine::run() {
     platformNetworkInit();
+    appendLog("引擎启动", "INFO", "app");
     std::string error;
     identity_ = Identity::loadOrCreate(directory_ + "/identity", &error);
     if (!identity_) {
+        appendLog("本机身份不可用", "ERROR", "app");
         setPhase(EnginePhase::error, "本机身份不可用: " + error);
         updateSnapshot();
         return;
@@ -624,7 +635,7 @@ void Engine::run() {
             if (lastPairWakeGlobalAt_ != 0 && now - lastPairWakeGlobalAt_ < 4000) return;
             lastPairWakeGlobalAt_ = now;
             lastPairWakeBySender_[sender] = now;
-            appendLog("收到来自 " + remoteHost + " 的局域网配对唤醒请求，已临时开启配对窗口");
+            appendLog("收到局域网配对唤醒请求，临时开启配对窗口", "INFO", "pairing");
             beginAcceptingPairing(60000);
             if (pairingListener_.isOpen()) {
                 discovery_.sendDirectAnnounce(
@@ -650,9 +661,7 @@ void Engine::run() {
                             if (shouldDial && now >= lastAutoConnectDiscoveredAt_ + 1000) {
                                 lastAutoConnectDiscoveredAt_ = now;
                                 stopMainListener();
-                                appendLog("局域网发现已配对设备主连接端口 " + d.host + ":" +
-                                          std::to_string(d.tcpPort));
-                                beginMain(d.host, d.tcpPort);
+                                beginMain(d.host, d.tcpPort, "discovery");
                             }
                             break;
                         }
@@ -701,6 +710,7 @@ void Engine::run() {
                  "已配对 " + (config_.peerName.empty() ? "Mac" : config_.peerName) +
                      "，正在局域网寻找对端…");
         autoConnectAt_ = nowMs() + 800;
+        appendLog("主连接自动发现 delayMs=800", "INFO", "network");
     }
     updateSnapshot();
 
@@ -729,8 +739,7 @@ void Engine::run() {
         if (auto wake = discovery_.poll(loopNow); wake.has_value()) {
             ioProgress = true;
             if (wake->status == LanDiscoveryService::WakeupResult::Status::ready) {
-                appendLog("对方已开启配对窗口 " + wake->host + ":" +
-                          std::to_string(wake->pairingPort));
+                appendLog("对方已开启配对窗口", "INFO", "pairing");
                 beginPairing(wake->host, wake->pairingPort);
             } else if (wake->status == LanDiscoveryService::WakeupResult::Status::timedOut) {
                 if (phase_ == EnginePhase::pairing && !initialLink_ && !pairingAsAcceptor_) {
@@ -812,13 +821,17 @@ void Engine::run() {
 #endif
     if (bulkDial_.valid()) {
         try { bulkDial_.get().reset(); }
-        catch (const std::exception& error) { appendLog(error.what(), "ERROR", "engine"); }
+        catch (const std::exception&) { appendLog("关闭传输连接失败", "ERROR", "transfer"); }
     }
+    appendLog("引擎关闭", "INFO", "app");
     platformNetworkShutdown();
 }
 
 void Engine::handleCommand(const EngineCommand& command) {
     switch (command.kind) {
+        case EngineCommand::Kind::diagnostic:
+            appendLog(command.auxText, command.diagnosticLevel.c_str(), command.itemId.c_str());
+            return;
         case EngineCommand::Kind::pair:
             beginPairing(command.host, command.port);
             break;
@@ -840,10 +853,10 @@ void Engine::handleCommand(const EngineCommand& command) {
                 }
             }
             if (discoveredMain) {
-                beginMain(discoveredMain->host, discoveredMain->tcpPort);
+                beginMain(discoveredMain->host, discoveredMain->tcpPort, "manual-discovery");
             } else if (!config_.host.empty() && config_.mainPort > 0) {
                 discovery_.triggerScan(nowMs());
-                beginMain(config_.host, config_.mainPort);
+                beginMain(config_.host, config_.mainPort, "manual-cache");
             } else {
                 discovery_.triggerScan(nowMs());
                 beginWaitForMain();
@@ -860,6 +873,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         case EngineCommand::Kind::setClipboardFiles:
             if (!config_.trusted || command.itemId != deviceIdFingerprint(config_.peer)) break;
+            appendLog(command.enabled ? "文件剪贴板已开启" : "文件剪贴板已关闭", "INFO", "clipboard");
             config_.clipboardFilesEnabled = command.enabled;
             announceClipboardFiles();
             saveConfig();
@@ -877,7 +891,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 }
             }
             saveConfig();
-            appendLog(command.enabled ? "剪贴板同步已开启" : "剪贴板同步已关闭");
+            appendLog(command.enabled ? "剪贴板同步已开启" : "剪贴板同步已关闭", "INFO", "clipboard");
             if (command.enabled) {
                 triggerCollectionSyncNow();
             } else {
@@ -903,7 +917,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                     if (session.active && session.link && (session.capabilities & capInput)) announceTargets(*session.link);
                 }
             }
-            appendLog(command.enabled ? "已允许远程键鼠控制" : "已停止远程键鼠控制");
+            appendLog(command.enabled ? "已允许远程键鼠控制" : "已停止远程键鼠控制", "INFO", "input");
             break;
         case EngineCommand::Kind::enableLocalController: {
             if (!identity_) break;
@@ -917,31 +931,31 @@ void Engine::handleCommand(const EngineCommand& command) {
             for (const auto& m : msgs) sendEnvironmentLease(m);
             rebuildScreenLayout();
             syncEdgeMonitor();
-            appendLog("已在此 Windows 启用键鼠主控");
+            appendLog("已在此 Windows 启用键鼠主控", "INFO", "input");
             break;
         }
         case EngineCommand::Kind::stopLocalController: {
-            stopControlMac(true);
+            stopControlMac(true, "controller-disabled");
             const auto msgs = roleMachine_.stopLocalController(nowMs());
             config_.localControllerEnabled = false;
             config_.localClaimedAtMs = 0;
             saveConfig();
             for (const auto& m : msgs) sendEnvironmentLease(m);
             syncEdgeMonitor();
-            appendLog("已结束本机主控");
+            appendLog("已结束本机主控", "INFO", "input");
             break;
         }
         case EngineCommand::Kind::closeIncomingControl: {
             if (lease_) revokeLease(3);
             const auto msg = roleMachine_.closeIncomingControl();
             sendEnvironmentLease(msg);
-            appendLog("已关闭远程控制");
+            appendLog("已关闭远程控制", "INFO", "input");
             break;
         }
         case EngineCommand::Kind::resumeIncomingControl: {
             const auto msg = roleMachine_.resumeIncomingControl();
             sendEnvironmentLease(msg);
-            appendLog("已恢复接受远程控制");
+            appendLog("已恢复接受远程控制", "INFO", "input");
             break;
         }
         case EngineCommand::Kind::setScreenCrossing:
@@ -949,29 +963,29 @@ void Engine::handleCommand(const EngineCommand& command) {
             config_.screenCrossingEnabled = command.enabled;
             saveConfig();
             if (!screenCrossingEnabled_ && (controllerCapturing_ || controllerRequesting_)) {
-                stopControlMac(true);
+                stopControlMac(true, "crossing-disabled");
             }
             syncEdgeMonitor();
-            appendLog(screenCrossingEnabled_ ? "已开启边缘跨屏" : "已暂停边缘跨屏");
+            appendLog(screenCrossingEnabled_ ? "已开启边缘跨屏" : "已暂停边缘跨屏", "INFO", "input");
             break;
         case EngineCommand::Kind::returnToLocal:
             if (controllerCapturing_ || controllerRequesting_) {
                 boundaryCooldownUntil_ = nowMs() + 250;
-                stopControlMac(true);
+                stopControlMac(true, "return-to-local");
             }
             syncEdgeMonitor();
             break;
         case EngineCommand::Kind::setPeerInLayout:
             config_.peerIncludedInLayout = command.enabled;
             if (!command.enabled && (controllerCapturing_ || controllerRequesting_)) {
-                stopControlMac(true);
+                stopControlMac(true, "layout-excluded");
             }
             syncPeerLinkContext();
             roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
             saveConfig();
             rebuildScreenLayout();
             syncEdgeMonitor();
-            appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布");
+            appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布", "INFO", "input");
             break;
         case EngineCommand::Kind::movePeerLayout: {
             std::optional<std::pair<double, double>> updated;
@@ -1019,10 +1033,12 @@ void Engine::handleCommand(const EngineCommand& command) {
         }
         case EngineCommand::Kind::openRemote:
             if (!supportsRemoteView() || (!command.itemId.empty() && command.itemId != deviceIdFingerprint(config_.peer))) {
+                appendLog("远程画面不可用或设备已切换", "WARN", "remote");
                 std::lock_guard lock(remoteMutex_);
                 ++remoteDisconnects_;
                 break;
             }
+            if (!remoteViewerActive_) appendLog("远程查看开始", "INFO", "remote");
             remoteViewerActive_ = true;
             if (mainLink_ && mainLink_->remoteViewId == 0 && mainLink_->mux.isInitiator()) {
                 openLinkRemoteView(*mainLink_, mainBinding_);
@@ -1043,6 +1059,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             return;
         case EngineCommand::Kind::closeRemote:
+            if (remoteViewerActive_) appendLog("远程查看结束", "INFO", "remote");
             remoteViewerActive_ = false;
             {
                 std::lock_guard lock(remoteMutex_);
@@ -1054,6 +1071,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             break;
         case EngineCommand::Kind::setFileShelf:
+            if (config_.fileShelfEnabled != command.enabled)
+                appendLog(command.enabled ? "启用暂存区" : "关闭暂存区", "INFO", "shelf");
             config_.fileShelfEnabled = command.enabled;
             if (!command.enabled) {
                 if (shelfDirectOffer_ && transfer_.snapshot().offerId == *shelfDirectOffer_) transfer_.cancel();
@@ -1105,7 +1124,7 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::sendFile:
             // The active device can change while the picker or the command queue is open.
             if (!command.itemId.empty() && (!config_.trusted || command.itemId != deviceIdFingerprint(config_.peer))) {
-                appendLog("发送目标已变化，已取消此次发送。请重新选择设备。");
+                appendLog("发送目标已变化，已取消此次发送。请重新选择设备。", "WARN", "transfer");
                 break;
             }
             if (supportsTransfer()) {
@@ -1114,7 +1133,10 @@ void Engine::handleCommand(const EngineCommand& command) {
                     if (command.kind == EngineCommand::Kind::resendTransfer) {
                         const auto record = std::find_if(transferHistory_.begin(), transferHistory_.end(),
                             [&](const auto& item) { return item.id == command.auxText && item.recipient == command.itemId; });
-                        if (record == transferHistory_.end() || !record->sources) break;
+                        if (record == transferHistory_.end() || !record->sources) {
+                            appendLog("重发失败 reason=missing-source", "WARN", "transfer");
+                            break;
+                        }
                         sources = record->sources;
                     } else {
                         auto paths = std::make_shared<std::vector<std::filesystem::path>>();
@@ -1184,7 +1206,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                     clipboardSuppressedUntil_ = nowMs() + 800;
                     copiedSerial = static_cast<std::uint32_t>(clipboardAppliedSerial_);
                     if (copiedSerial != 0 && command.clipboardCopyResult) command.clipboardCopyResult(copiedSerial);
-                    appendLog("已从历史记录复制到剪贴板");
+                    appendLog("已从历史记录复制到剪贴板", "INFO", "history");
                     if (config_.clipboardEnabled && anyClipboardPeerReady()) {
                         sendLocalClipboard(*formats, formatsFp, true);
                     }
@@ -1192,6 +1214,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                     appendLog("写入剪贴板失败", "ERROR", "clipboard");
                 }
             }
+            if (!formats || formats->empty()) appendLog("复制历史记录失败 reason=missing-formats", "WARN", "clipboard");
             if (copiedSerial == 0 && command.clipboardCopyResult) command.clipboardCopyResult(0);
             break;
         }
@@ -1201,6 +1224,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 std::lock_guard lock(historyMutex_);
                 changed = history_.toggleFavorite(command.itemId, epochMs());
             }
+            appendLog(changed ? "切换收藏已完成" : "切换收藏未生效", "INFO", "history");
             if (changed) triggerCollectionSyncNow();
             break;
         }
@@ -1212,6 +1236,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             } catch (const std::exception&) {
                 appendLog("未能删除剪贴板记录，请检查数据目录后重试", "ERROR", "clipboard");
             }
+            appendLog(changed ? "删除记录已完成" : "删除记录未生效", "INFO", "history");
             if (changed) triggerCollectionSyncNow();
             break;
         }
@@ -1223,6 +1248,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             } catch (const std::exception&) {
                 appendLog("未能删除剪贴板记录，请检查数据目录后重试", "ERROR", "clipboard");
             }
+            appendLog("批量删除 requested=" + std::to_string(command.itemIds.size()) +
+                      " removed=" + std::to_string(removed), "INFO", "history");
             if (removed > 0) triggerCollectionSyncNow();
             break;
         }
@@ -1268,7 +1295,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             if (command.historyCleanupResult) command.historyCleanupResult(result, revision, serial);
             if (command.enabled && result >= 0) {
-                appendLog("已清理 " + std::to_string(result) + " 条历史记录");
+                appendLog("已清理 " + std::to_string(result) + " 条历史记录", "INFO", "history");
             }
             break;
         }
@@ -1278,6 +1305,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 std::lock_guard lock(historyMutex_);
                 createdId = history_.createList(command.auxText, epochMs());
             }
+            appendLog(!createdId.empty() ? "创建列表已完成" : "创建列表未生效", "INFO", "history");
             if (!createdId.empty()) triggerCollectionSyncNow();
             break;
         }
@@ -1287,6 +1315,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 std::lock_guard lock(historyMutex_);
                 createdId = history_.createListWithItem(command.auxText, command.itemId, epochMs());
             }
+            appendLog(!createdId.empty() ? "从记录创建列表已完成" : "从记录创建列表未生效", "INFO", "history");
             if (!createdId.empty()) triggerCollectionSyncNow();
             break;
         }
@@ -1296,6 +1325,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 std::lock_guard lock(historyMutex_);
                 changed = history_.renameList(command.itemId, command.auxText, epochMs());
             }
+            appendLog(changed ? "重命名列表已完成" : "重命名列表未生效", "INFO", "history");
             if (changed) triggerCollectionSyncNow();
             break;
         }
@@ -1305,6 +1335,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 std::lock_guard lock(historyMutex_);
                 changed = history_.deleteList(command.itemId, epochMs());
             }
+            appendLog(changed ? "删除列表已完成" : "删除列表未生效", "INFO", "history");
             if (changed) triggerCollectionSyncNow();
             break;
         }
@@ -1314,6 +1345,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 std::lock_guard lock(historyMutex_);
                 changed = history_.toggleItemInList(command.itemId, command.auxText, epochMs());
             }
+            appendLog(changed ? "切换列表成员已完成" : "切换列表成员未生效", "INFO", "history");
             if (changed) triggerCollectionSyncNow();
             break;
         }
@@ -1370,12 +1402,12 @@ void Engine::handleCommand(const EngineCommand& command) {
                 }
             }
             if (!command.host.empty() && command.port > 0) {
-                beginMain(command.host, command.port);
+                beginMain(command.host, command.port, "manual-endpoint");
             } else if (discoveredMain) {
-                beginMain(discoveredMain->host, discoveredMain->tcpPort);
+                beginMain(discoveredMain->host, discoveredMain->tcpPort, "manual-discovery");
             } else if (!config_.host.empty() && config_.mainPort > 0) {
                 discovery_.triggerScan(nowMs());
-                beginMain(config_.host, config_.mainPort);
+                beginMain(config_.host, config_.mainPort, "manual-cache");
             } else {
                 discovery_.triggerScan(nowMs());
                 beginWaitForMain();
@@ -1424,6 +1456,7 @@ void Engine::handleCommand(const EngineCommand& command) {
 }
 
 void Engine::beginPairing(const std::string& host, std::uint16_t port) {
+    appendLog("发起配对", "INFO", "pairing");
     if (!identity_ || host.empty() || port == 0) {
         setPhase(EnginePhase::error, "配对地址或端口无效");
         return;
@@ -1511,7 +1544,7 @@ void Engine::beginAcceptingPairing(std::uint64_t durationMs) {
     if (!pairingListener_.listen(0, &err)) {
         pairingAsAcceptor_ = false;
         syncDiscoveryAdvertisements();
-        appendLog("无法开启配对监听端口: " + err);
+        appendLog("无法开启配对监听端口", "ERROR", "pairing");
         setPhase(EnginePhase::error, "无法开启本机配对端口: " + err);
         return;
     }
@@ -1590,8 +1623,7 @@ void Engine::approvePairing(const std::string& contextHex) {
         sendPairing(*initialLink_, pinnedEp);
         pairPinnedDeadline_ = nowMs() + 15000;
         setPhase(EnginePhase::pairing, "已允许配对，正在确认双向信任…");
-        appendLog("已允许来自「" + pairingPeerName_ + "」的配对请求 (确认端口 " +
-                  std::to_string(pinnedListener_.port()) + ")");
+        appendLog("已允许配对请求", "INFO", "pairing");
     } catch (const std::exception& e) {
         failPairing(std::string("发送配对允许失败: ") + e.what());
     }
@@ -1603,7 +1635,7 @@ void Engine::rejectPairing(const std::string& contextHex) {
     if (pairingPeer_ != DeviceId{}) {
         rejectedPairWakeCooldown_[pairingPeer_] = nowMs() + 60000;
     }
-    appendLog("已拒绝来自「" + pendingPairRequest_->peerName + "」的配对请求");
+    appendLog("已拒绝配对请求", "INFO", "pairing");
     stopPairingWindow("local-rejected");
     if (!mainActive_ && !mainLink_) {
         setPhase(EnginePhase::idle, "已拒绝配对请求");
@@ -1640,7 +1672,7 @@ void Engine::pairDiscovered(const std::string& fingerprint) {
     if (!mainActive_) {
         setPhase(EnginePhase::pairing, "正在请求 " + chosen.name + " 开启配对…");
     }
-    appendLog("向 " + chosen.name + " (" + chosen.host + ") 发送局域网配对唤醒");
+    appendLog("发送局域网配对唤醒", "INFO", "pairing");
     discovery_.startWakeup(chosen.deviceId, chosen.host, chosen.beaconPort, phaseStarted_);
 }
 
@@ -1664,7 +1696,7 @@ void Engine::beginWaitForMain() {
     syncDiscoveryAdvertisements();
     setPhase(EnginePhase::idle,
              "正在等待 " + (config_.peerName.empty() ? "Mac" : config_.peerName) + " 连接…");
-    appendLog("主会话等待端口已开启 (TCP " + std::to_string(mainListener_.port()) + ")");
+    appendLog("主会话等待端口已开启 (TCP " + std::to_string(mainListener_.port()) + ")", "INFO", "network");
 }
 
 void Engine::stopMainListener() {
@@ -1741,10 +1773,10 @@ void Engine::pollListeners(std::uint64_t now) {
                 pairPendingPeerHost_ = tls->remoteHost();
                 initialLink_ = acceptLink(std::move(tls), "pair");
                 phaseStarted_ = now;
-                appendLog("已接受来自 " + initialLink_->host + " 的配对连接");
+                appendLog("已接受配对连接", "INFO", "pairing");
             }
         } else if (!err.empty()) {
-            appendLog("配对入站 TLS 握手失败: " + err, "ERROR", "pairing");
+            appendLog("配对入站 TLS 握手失败", "ERROR", "pairing");
         }
     }
     if (pinnedListener_.isOpen() && !pinnedLink_ && pairingAsAcceptor_ && pairLocalApproved_) {
@@ -1757,7 +1789,7 @@ void Engine::pollListeners(std::uint64_t now) {
             phaseStarted_ = now;
             appendLog("已接受配对双向证书确认连接");
         } else if (!err.empty()) {
-            appendLog("配对确认入站 TLS 失败: " + err, "ERROR", "pairing");
+            appendLog("配对确认入站 TLS 失败", "ERROR", "pairing");
         }
     }
     if (mainListener_.isOpen() && !mainLink_ && config_.trusted) {
@@ -1781,7 +1813,7 @@ void Engine::pollListeners(std::uint64_t now) {
             pendingHeartbeat_ = 0;
             phaseStarted_ = now;
             setPhase(EnginePhase::connecting, "已收到主会话连接，正在协商会话…");
-            appendLog("已接受来自 " + mainLink_->host + " 的主连接");
+            appendLog("已接受主连接 direction=inbound", "INFO", "network");
         } else if (!err.empty()) {
             appendLog("主会话入站 TLS 失败: " + err, "ERROR", "network");
         }
@@ -1789,6 +1821,9 @@ void Engine::pollListeners(std::uint64_t now) {
 }
 
 void Engine::failPairing(const std::string& statusMessage) {
+    appendLog(std::string("配对失败 direction=") + (pairingAsAcceptor_ ? "inbound" : "outbound") +
+              " approved=" + std::to_string(pairLocalApproved_) +
+              " confirming=" + std::to_string(pinnedLink_ != nullptr), "WARN", "pairing");
     discovery_.cancelWakeup();
     pairingListener_.close();
     pinnedListener_.close();
@@ -1805,7 +1840,8 @@ void Engine::failPairing(const std::string& statusMessage) {
     setPhase(EnginePhase::error, statusMessage);
 }
 
-void Engine::beginMain(const std::string& host, std::uint16_t port) {
+void Engine::beginMain(const std::string& host, std::uint16_t port, const char* trigger) {
+    appendLog(std::string("主连接发起 trigger=") + trigger, "INFO", "network");
     if (!identity_ || !config_.trusted || host.empty() || port == 0) {
         setPhase(EnginePhase::error, "主连接参数无效");
         return;
@@ -1841,11 +1877,13 @@ void Engine::beginMain(const std::string& host, std::uint16_t port) {
     config_.host = host;
     config_.mainPort = port;
     saveConfig();
-    appendLog("主连接 TLS 已建立，正在协商会话");
+    appendLog("主连接已建立，正在协商会话", "INFO", "network");
 }
 
 void Engine::disconnect(bool keepTrust) {
-    (void)keepTrust;
+    if (mainLink_ || mainListener_.isOpen()) {
+        logMainDisconnect(keepTrust ? "user" : (stop_ ? "shutdown" : "unpair"));
+    }
     discovery_.cancelWakeup();
     pairingListener_.close();
     pinnedListener_.close();
@@ -1857,13 +1895,15 @@ void Engine::disconnect(bool keepTrust) {
     pairPinnedCompleteSent_ = false;
     pairPendingMainPort_ = 0;
     pairDeadline_ = 0;
-    stopControlMac(false);
+    stopControlMac(false, "disconnect");
     if (edgeMonitorRunning_) {
         platform_.stopEdgeMonitor();
         edgeMonitorRunning_ = false;
     }
     if (lease_) {
         platform_.releaseInput();
+        appendLog("远程键鼠已释放 role=target reason=disconnect held=" + std::to_string(held_.size()),
+                  "INFO", "input");
         lease_.reset();
         held_.clear();
         motionGate_ = false;
@@ -2170,13 +2210,13 @@ std::unique_ptr<Engine::Link> Engine::makeLink(const std::string& host, std::uin
             case QuicClient::Result::ready:
                 link->quic = std::move(quic);
                 link->controlId = link->mux.open(Channel::control);
-                appendLog(label + " QUIC 已连接");
+                appendLog(label + " QUIC 已连接", "INFO", "network");
                 return link;
             case QuicClient::Result::identityRejected:
                 appendLog(label + " QUIC 身份校验失败，已拒绝连接", "ERROR", "network");
                 return nullptr;
             case QuicClient::Result::unavailable:
-                appendLog(label + " QUIC 不可用，尝试 TLS over TCP");
+                appendLog(label + " QUIC 不可用，尝试 TLS over TCP", "INFO", "network");
                 break;
         }
     }
@@ -2186,7 +2226,7 @@ std::unique_ptr<Engine::Link> Engine::makeLink(const std::string& host, std::uin
         return nullptr;
     }
     link->controlId = link->mux.open(Channel::control);
-    appendLog(label + " TLS 已连接: " + link->tls.peerName());
+    appendLog(label + " TLS 已连接", "INFO", "network");
     return link;
 }
 
@@ -2196,14 +2236,14 @@ std::unique_ptr<Engine::Link> Engine::acceptLink(std::unique_ptr<TlsLink> tls,
     link->label = label;
     link->host = tls->remoteHost();
     link->tls = std::move(*tls);
-    appendLog(label + " TLS 已接受: " + link->tls.peerName());
+    appendLog(label + " TLS 已接受", "INFO", "network");
     return link;
 }
 
 void Engine::closeLink(std::unique_ptr<Link>& link, const std::string& reason) {
     if (!link) return;
     if (link.get() == mainLink_.get()) closeMainFeatures();
-    appendLog(link->label + " 关闭: " + reason);
+    appendLog(link->label + " 关闭: " + reason, "INFO", "network");
     link->mux.close();
     link->tls.close();
     link.reset();
@@ -2356,8 +2396,9 @@ void Engine::onLinkFailure(Link& link) {
     const bool wasInitial = initialLink_.get() == &link;
     const bool wasPinned = pinnedLink_.get() == &link;
     if (wasMain) {
+        logMainDisconnect(link.tls.lastError().empty() ? "link-failed" : "tls-error");
         closeMainFeatures();
-        stopControlMac(false);
+        stopControlMac(false, "link-failed");
         mainActive_ = false;
         pingRttMs_ = -1;
         primaryLastSentMembership_.clear();
@@ -2467,8 +2508,8 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                         name.name = localDeviceName_;
                         sendPairing(link, name);
                         appendLog("配对控制流已建立，等待对方设备信息");
-                    } catch (const std::exception& e) {
-                        appendLog(std::string("发送配对握手失败: ") + e.what(), "ERROR", "pairing");
+                    } catch (const std::exception&) {
+                        appendLog("发送配对握手失败", "ERROR", "pairing");
                         link.failed = true;
                         onLinkFailure(link);
                     }
@@ -2484,8 +2525,8 @@ void Engine::handleFrame(Link& link, const MuxEvent& event) {
                             commitPairing();
                             startAcceptorMainAfterPairing();
                         }
-                    } catch (const std::exception& e) {
-                        appendLog(std::string("发送配对完成失败: ") + e.what(), "ERROR", "pairing");
+                    } catch (const std::exception&) {
+                        appendLog("发送配对完成失败", "ERROR", "pairing");
                         link.failed = true;
                         onLinkFailure(link);
                     }
@@ -2525,8 +2566,8 @@ void Engine::openLinkRemoteView(Link& link, const Binding& binding) {
         link.remoteInboundOffset = 0;
         pumpLinkRemoteOutbox(link);
         pumpWrites(link);
-    } catch (const std::exception& error) {
-        appendLog(std::string("打开远程画面通道失败: ") + error.what(), "WARN", "remote");
+    } catch (const std::exception&) {
+        appendLog("打开远程画面通道失败", "WARN", "remote");
         link.remoteViewId = 0;
     }
 }
@@ -2685,9 +2726,8 @@ void Engine::receiveLinkRemoteBytes(Link& link, Bytes bytes) {
                 if (remoteHost_) {
                     try {
                         remoteHost_->receiveControlJson(peerId, jsonText);
-                    } catch (const std::exception& error) {
-                        appendLog(std::string("Windows 远程桌面控制包错误: ") + error.what(),
-                                  "ERROR", "remote-host");
+                    } catch (const std::exception&) {
+                        appendLog("Windows 远程桌面控制包错误", "ERROR", "remote-host");
                         closeLinkRemoteView(link, !link.isMesh, true);
                         return;
                     }
@@ -2854,7 +2894,7 @@ void Engine::closeMainFeatures() {
     outgoingClip_.reset();
     lastOfferedHash_.clear();
     primaryCollectionSync_.reset();
-    stopControlMac(false);
+    stopControlMac(false, "main-closed");
     roleMachine_.setPeerDisconnected();
     syncEdgeMonitor();
     rebuildScreenLayout();
@@ -2897,7 +2937,7 @@ void Engine::ensureBulk() {
     bulkEnsureAt_ = now;
     std::string error;
     if (!bulkListener_.isOpen() && !bulkListener_.listen(0, &error)) {
-        appendLog("无法开启传输连接监听: " + error);
+        appendLog("无法开启传输连接监听", "ERROR", "transfer");
         return;
     }
     bulk_ = std::make_unique<BulkLink>();
@@ -2911,8 +2951,8 @@ void Engine::ensureBulk() {
     offer.push_back(static_cast<std::uint8_t>(port >> 8));
     try {
         sendControl(encodeControlBulk(mainBinding_, offer));
-    } catch (const std::exception& e) {
-        appendLog(e.what(), "ERROR", "engine");
+    } catch (const std::exception&) {
+        appendLog("发送传输连接请求失败", "ERROR", "transfer");
         resetBulk(false);
     }
 }
@@ -2948,9 +2988,9 @@ void Engine::handleBulkControl(Link& link, const Bytes& bytes) {
             if (!tls->connect(host, port, *identity, std::string(mainAlpn), pin, nullptr, 3000)) return {};
             return tls;
         });
-    } catch (const std::exception& error) {
+    } catch (const std::exception&) {
         bulk_.reset();
-        appendLog(error.what(), "ERROR", "engine");
+        appendLog("传输通道连接失败", "ERROR", "transfer");
     }
 }
 
@@ -3113,9 +3153,9 @@ bool Engine::pollBulk(std::uint64_t now) {
             clipboardFiles_.onBulkWritable();
             transfer_.onBulkWritable(); shelf_.onBulkWritable();
         }
-    } catch (const std::exception& error) {
+    } catch (const std::exception&) {
         resetBulk(true);
-        appendLog(error.what(), "ERROR", "engine");
+        appendLog("传输通道中断", "ERROR", "transfer");
     }
     return progress;
 }
@@ -3166,8 +3206,8 @@ void Engine::handlePairingBody(Link& link, const Bytes& body) {
     PairingMessage message;
     try {
         message = decodePairing(body);
-    } catch (const std::exception& e) {
-        appendLog(std::string("配对消息无效: ") + e.what(), "ERROR", "pairing");
+    } catch (const std::exception&) {
+        appendLog("配对消息无效", "ERROR", "pairing");
         link.failed = true;
         onLinkFailure(link);
         return;
@@ -3253,7 +3293,7 @@ void Engine::handlePairingBody(Link& link, const Bytes& body) {
                         pairPendingMainPort_ = 0;
                         saveConfig();
                         setPhase(EnginePhase::connecting, "正在建立主会话…");
-                        beginMain(config_.host, config_.mainPort);
+                        beginMain(config_.host, config_.mainPort, "pairing");
                     }
                 }
                 break;
@@ -3267,7 +3307,7 @@ void Engine::handlePairingBody(Link& link, const Bytes& body) {
                     pairPendingMainPort_ = 0;
                     saveConfig();
                     setPhase(EnginePhase::connecting, "正在建立主会话…");
-                    beginMain(config_.host, config_.mainPort);
+                    beginMain(config_.host, config_.mainPort, "pairing");
                 }
                 break;
             }
@@ -3307,7 +3347,7 @@ void Engine::handlePairingBody(Link& link, const Bytes& body) {
                         .peerFingerprint = deviceIdFingerprint(pairingPeer_),
                     };
                     setPhase(EnginePhase::pairing, "「" + pairingPeerName_ + "」请求配对");
-                    appendLog("收到来自「" + pairingPeerName_ + "」的配对请求，等待本机允许");
+                    appendLog("收到配对请求，等待本机允许", "INFO", "pairing");
                 }
                 break;
             }
@@ -3322,7 +3362,7 @@ void Engine::handlePairingBody(Link& link, const Bytes& body) {
                         .peerFingerprint = deviceIdFingerprint(pairingPeer_),
                     };
                     setPhase(EnginePhase::pairing, "「" + pairingPeerName_ + "」请求配对");
-                    appendLog("收到来自「" + pairingPeerName_ + "」的配对请求，等待本机允许");
+                    appendLog("收到配对请求，等待本机允许", "INFO", "pairing");
                 }
                 break;
             }
@@ -3389,7 +3429,7 @@ void Engine::commitPairing() {
     rec.inputAllowed = config_.inputAllowed;
     std::string trustErr;
     if (!trustStore_.trustDirect(rec, &trustErr)) {
-        appendLog("保存配对信任冲突: " + trustErr);
+        appendLog("保存配对信任冲突", "ERROR", "pairing");
     }
     loadPrimaryFromTrustStore(pairingPeer_);
     if (!resolvedHost.empty()) {
@@ -3398,7 +3438,7 @@ void Engine::commitPairing() {
     }
     saveConfig();
     syncDiscoveryAdvertisements();
-    appendLog("配对已保存: " + (config_.peerName.empty() ? "Mac" : config_.peerName));
+    appendLog("配对已保存", "INFO", "pairing");
     broadcastNetworkMembership();
     updateSnapshot();
 }
@@ -3425,7 +3465,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             if (hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 hello.binding != mainBinding_ || (hello.required & ~hello.capabilities) != 0 ||
                 (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
-                appendLog("主会话握手不匹配");
+                appendLog("主会话握手不匹配", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
                 return;
@@ -3441,7 +3481,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             if (!hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 (hello.required & ~hello.capabilities) != 0 ||
                 (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
-                appendLog("入站主会话握手不匹配");
+                appendLog("入站主会话握手不匹配", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
                 return;
@@ -3470,7 +3510,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         return;
     }
     if (envelope.binding != mainBinding_) {
-        appendLog("控制消息绑定不匹配");
+        appendLog("控制消息绑定不匹配", "WARN", "network");
         link.failed = true;
         onLinkFailure(link);
         return;
@@ -3478,7 +3518,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
     switch (envelope.tag) {
         case 2:
             if (!envelope.readyTrusted || !*envelope.readyTrusted) {
-                appendLog("对端未确认可信");
+                appendLog("对端未确认可信", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
                 return;
@@ -3507,14 +3547,14 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             try {
                 auto message = decodeClipboardMessage(envelope.payload);
                 receiveClipboard(message);
-            } catch (const std::exception& e) {
-                appendLog(std::string("忽略无法解析的剪贴板消息（前向兼容）: ") + e.what(), "WARN", "clipboard");
+            } catch (const std::exception&) {
+                appendLog("忽略无法解析的剪贴板消息（前向兼容）", "WARN", "clipboard");
             }
             break;
         }
         case 7: {
             if (!mainActive_ || (mainCapabilities_ & capInput) == 0) {
-                appendLog("忽略未协商的输入租约消息");
+                appendLog("忽略未协商的输入租约消息", "WARN", "input");
                 return;
             }
             try {
@@ -3556,7 +3596,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         }
         default:
             if (!mainActive_) {
-                appendLog("未激活主会话收到业务帧，关闭连接");
+                appendLog("未激活主会话收到业务帧，关闭连接", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
                 return;
@@ -3584,7 +3624,8 @@ void Engine::activateMain() {
     }
     setPhase(EnginePhase::active,
              "已连接 " + (config_.peerName.empty() ? "Mac" : config_.peerName));
-    appendLog("主会话激活");
+    appendLog("主会话激活 handshakeMs=" + std::to_string(nowMs() - phaseStarted_) +
+              " capabilities=" + std::to_string(mainCapabilities_), "INFO", "network");
     phaseStarted_ = nowMs();
     lastHeartbeat_ = nowMs();
     roleMachine_.configure(
@@ -3658,7 +3699,7 @@ void Engine::announceTargets(Link& link) {
     } catch (...) {
     }
     if (displays.empty()) {
-        appendLog("没有可用显示器，无法声明输入目标");
+        appendLog("没有可用显示器，无法声明输入目标", "WARN", "input");
         return;
     }
     const double fallbackScale = platform_.displayScale();
@@ -3682,7 +3723,7 @@ void Engine::announceTargets(Link& link) {
     try {
         sendControlOnLink(link, encodeControlInputLease(link.inputBinding, encodeInputLease(message)));
         appendLog("已声明本机显示器（" + std::to_string(message.displays.size()) + " 台 · " +
-                  summary + "）");
+                  summary + "） topology=" + std::to_string(message.generation), "INFO", "input");
     } catch (const std::exception& e) {
         appendLog(std::string("声明显示器失败: ") + e.what(), "ERROR", "input");
     }
@@ -3701,6 +3742,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 denied.kind = LeaseKind::denied;
                 denied.reason = 2;  // busy
                 respond(denied);
+                appendLog("拒绝远程控制请求 reason=target-busy", "WARN", "input");
                 return;
             }
             if (controllerCapturing_ || controllerRequesting_) {
@@ -3708,6 +3750,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 denied.kind = LeaseKind::denied;
                 denied.reason = 2;  // busy (this side is currently controlling the peer)
                 respond(denied);
+                appendLog("拒绝远程控制请求 reason=controller-busy", "WARN", "input");
                 return;
             }
             roleMachine_.tick(nowMs(), mainActive_, false);
@@ -3732,6 +3775,9 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 denied.kind = LeaseKind::denied;
                 denied.reason = 3;  // wrongTarget
                 respond(denied);
+                appendLog("拒绝远程控制请求 reason=wrong-target requestedTopology=" +
+                          std::to_string(message.topologyGeneration) + " localTopology=" +
+                          std::to_string(link.localTopology), "WARN", "input");
                 return;
             }
             if (!platform_.prepareIncomingInput()) {
@@ -3768,8 +3814,10 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             granted.kind = LeaseKind::grant;
             granted.leaseId = lease.leaseId;
             respond(granted);
-            appendLog("已进入被控屏幕 " + found->id + " " + std::to_string(found->width) + "×" +
-                      std::to_string(found->height) + " scale=" + std::to_string(found->scale), "INFO", "input");
+            appendLog("已进入被控屏幕 role=target ttlMs=" + std::to_string(lease.ttl) +
+                      " topology=" + std::to_string(lease.topology) + " mesh=" + std::to_string(link.isMesh) +
+                      " size=" + std::to_string(found->width) + "×" + std::to_string(found->height) +
+                      " scale=" + std::to_string(found->scale), "INFO", "input");
             break;
         }
         case LeaseKind::renew: {
@@ -3779,6 +3827,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 return;
             }
             if (!platform_.inputDesktopAvailable()) {
+                appendLog("被控桌面不可用，无法续租", "WARN", "input");
                 revokeLease(3);
                 return;
             }
@@ -3810,8 +3859,9 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 config_.cachedPeerDisplays = peerTargets_;
                 saveConfig();
                 appendLog("Mac 可控制显示器: " +
-                          std::to_string(peerTargets_.size()) + " 台");
-                if (controllerCapturing_) stopControlMac(true);
+                          std::to_string(peerTargets_.size()) + " 台 topology=" +
+                          std::to_string(peerTopology_), "INFO", "input");
+                if (controllerCapturing_) stopControlMac(true, "topology-changed");
                 rebuildScreenLayout();
                 requestPeerWallpapers();
                 syncEdgeMonitor();
@@ -3826,7 +3876,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 controllerRequesting_ = false;
                 pendingCrossEntry_.reset();
                 appendLog("Mac 拒绝了键鼠控制请求（原因 " +
-                          std::to_string(message.reason) + "）");
+                          std::to_string(message.reason) + "）", "WARN", "input");
                 syncEdgeMonitor();
             }
             break;
@@ -3839,8 +3889,8 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             break;
         case LeaseKind::revoked:
             if (controllerCapturing_ && message.leaseId == controllerLeaseId_) {
-                appendLog("Mac 撤回了键鼠控制（原因 " + std::to_string(message.reason) + "）");
-                stopControlMac(false);
+                appendLog("Mac 撤回了键鼠控制（原因 " + std::to_string(message.reason) + "）", "WARN", "input");
+                stopControlMac(false, "peer-revoked");
             }
             break;
         case LeaseKind::layoutSync:
@@ -3894,7 +3944,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             if ((controllerCapturing_ || controllerRequesting_) &&
                 roleMachine_.roleState(mainActive_, lease_.has_value()) !=
                     InputRoleState::activeController) {
-                stopControlMac(true);
+                stopControlMac(true, "peer-presence");
             }
             syncEdgeMonitor();
             break;
@@ -3906,7 +3956,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             if ((controllerCapturing_ || controllerRequesting_) &&
                 roleMachine_.roleState(mainActive_, lease_.has_value()) !=
                     InputRoleState::activeController) {
-                stopControlMac(true);
+                stopControlMac(true, "controller-selection");
             }
             broadcastControllerPresence(true);
             syncEdgeMonitor();
@@ -4117,6 +4167,8 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
 void Engine::revokeLease(std::uint8_t reason) {
     if (!lease_) return;
     const auto owner = *lease_;
+    const auto heldCount = held_.size();
+    const auto buffered = futureMotion_.size();
     lease_.reset();
     held_.clear();
     motionGate_ = false;
@@ -4136,7 +4188,9 @@ void Engine::revokeLease(std::uint8_t reason) {
     }
     static constexpr const char* reasons[]{"未知", "租约到期", "连接断开", "权限撤销", "输入代理异常", "紧急停止",
         "路径变化", "屏幕布局变化", "队列溢出", "协议异常", "重置", "移回本机", "时钟回退", "安全输入"};
-    appendLog(std::string("远程键鼠已释放：") + (reason < std::size(reasons) ? reasons[reason] : "未知"),
+    appendLog(std::string("远程键鼠已释放：") + (reason < std::size(reasons) ? reasons[reason] : "未知") +
+              " role=target reason=" + std::to_string(reason) + " ttlMs=" + std::to_string(owner.ttl) +
+              " held=" + std::to_string(heldCount) + " bufferedMotion=" + std::to_string(buffered),
               reason == 11 ? "INFO" : "WARN", "input");
 }
 
@@ -4513,8 +4567,8 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
             }
         }
         if (sentAny) appendLog("已发送剪贴板: " + joinTypes(usable));
-    } catch (const std::exception& e) {
-        appendLog(std::string("发送剪贴板失败: ") + e.what(), "ERROR", "clipboard");
+    } catch (const std::exception&) {
+        appendLog("发送剪贴板失败", "ERROR", "clipboard");
     }
 }
 
@@ -4792,8 +4846,8 @@ void Engine::startClipboardDownload(IncomingClip& job) {
         pull.offset = 0;
         try {
             sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(pull)));
-        } catch (const std::exception& e) {
-            appendLog(std::string("请求剪贴板内容失败: ") + e.what(), "ERROR", "clipboard");
+        } catch (const std::exception&) {
+            appendLog("请求剪贴板内容失败", "ERROR", "clipboard");
             incomingClip_.reset();
         }
         return;
@@ -4841,8 +4895,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         const auto currentSerial = platform_.clipboardSerial();
         if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&
             currentSerial != clipboardAppliedSerial_) {
-            appendLog("远端剪贴板传输完成（来自 " + sourceName +
-                      "）。你刚复制的内容已保留。" +
+            appendLog(std::string("远端剪贴板传输完成。你刚复制的内容已保留。") +
                       (recordedId ? "这份内容可在剪贴板历史中取用。"
                                   : "无法保存到剪贴板历史，请让对方重新复制。"),
                       recordedId ? "INFO" : "ERROR", "clipboard");
@@ -4867,7 +4920,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             clipboardSerialSeen_ = clipboardAppliedSerial_;
             resetClipboardRetry();
             clipboardSuppressedUntil_ = nowMs() + 1000;
-            appendLog("已应用来自 " + sourceName + " 的剪贴板: " + joinTypes(job.downloaded) +
+            appendLog("已应用到本机剪贴板: " + joinTypes(job.downloaded) +
                       (recordedId ? "" : "（无法保存到剪贴板历史）"),
                       recordedId ? "INFO" : "ERROR", "clipboard");
         } else {
@@ -4875,9 +4928,17 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
                                  : "写入本机剪贴板失败，内容也无法保存到历史，请让对方重新复制",
                       "ERROR", "clipboard");
         }
-    } catch (const std::exception& e) {
-        appendLog(std::string("应用剪贴板失败: ") + e.what(), "ERROR", "clipboard");
+    } catch (const std::exception&) {
+        appendLog("应用剪贴板失败", "ERROR", "clipboard");
     }
+}
+
+void Engine::logMainDisconnect(const char* reason) {
+    appendLog(std::string("主连接断开 reason=") + reason + " active=" + std::to_string(mainActive_) +
+              " rttMs=" + std::to_string(pingRttMs_) +
+              " requesting=" + std::to_string(controllerRequesting_) +
+              " capturing=" + std::to_string(controllerCapturing_) +
+              " targetLease=" + std::to_string(lease_.has_value()), "INFO", "network");
 }
 
 void Engine::recoverMainTransport() {
@@ -4889,7 +4950,15 @@ void Engine::recoverMainTransport() {
     primaryLastSentMembership_.clear();
     peerTargets_.clear();
     if (!config_.trusted || manuallyDisconnected_.contains(config_.peer) ||
-        phase_ == EnginePhase::pairing || stop_) return;
+        phase_ == EnginePhase::pairing || stop_) {
+        appendLog("跳过重连 trusted=" + std::to_string(config_.trusted) +
+                  " manual=" + std::to_string(manuallyDisconnected_.contains(config_.peer)) +
+                  " pairing=" + std::to_string(phase_ == EnginePhase::pairing) +
+                  " stopping=" + std::to_string(stop_.load()), "INFO", "network");
+        return;
+    }
+    appendLog(std::string("主连接重连 mode=") + (listener ? "listen" : "discover") +
+              " refreshMs=700", "INFO", "network");
     // Preserve the negotiated direction. Paired sessions need not follow mesh election.
     if (listener) beginWaitForMain();
     const auto now = nowMs();
@@ -4898,6 +4967,13 @@ void Engine::recoverMainTransport() {
 }
 
 void Engine::tick(std::uint64_t now) {
+    if (now >= nextLogPrune_ && !log_.empty()) {
+        nextLogPrune_ = now + 60000;
+        // UTC headers have fixed width, so even an idle client's in-memory
+        // history can expire without parsing payloads or waiting for new writes.
+        const auto cutoff = timestamp(std::chrono::system_clock::now() - std::chrono::days(7));
+        if (std::erase_if(log_, [&](const auto& entry) { return entry < cutoff; })) snapshotDirty_ = true;
+    }
     if (mainActive_ && mainLink_ && !mainLink_->failed &&
         mainLink_->remoteViewId == 0 && mainLink_->remoteViewReopenAt != 0 &&
         now >= mainLink_->remoteViewReopenAt && mainLink_->mux.isInitiator() &&
@@ -4920,6 +4996,7 @@ void Engine::tick(std::uint64_t now) {
         lastInterfacePoll_ = now;
         auto current = discovery_.localInterfaces();
         if (!sameLanInterfaces(localAddresses_, current)) {
+            appendLog("网络接口变化，刷新发现并重置重试计时", "INFO", "network");
             localAddresses_ = std::move(current);
             lastAutoConnectDiscoveredAt_ = primaryLastDialWakeAt_ = 0;
             for (auto& [id, session] : meshSessions_) {
@@ -4941,7 +5018,7 @@ void Engine::tick(std::uint64_t now) {
                 beginWaitForMain();
             } else if (!config_.host.empty() && config_.mainPort != 0) {
                 discovery_.probeHost(config_.host, now, true);
-                beginMain(config_.host, config_.mainPort);
+                beginMain(config_.host, config_.mainPort, "startup-cache");
             } else {
                 if (!config_.host.empty()) discovery_.probeHost(config_.host, now, true);
                 if (identity_ && !shouldDialMeshPeer(identity_->deviceId, config_.peer)) {
@@ -4969,11 +5046,13 @@ void Engine::tick(std::uint64_t now) {
     }
     if (mainLink_) {
         if (!mainActive_ && now - phaseStarted_ > 6000) {
+            logMainDisconnect("handshake-timeout");
             setPhase(EnginePhase::error, "主会话握手超时");
             recoverMainTransport();
         }
         if (mainActive_) {
             if (pendingHeartbeat_ != 0 && now - pendingHeartbeatAt_ > 3000) {
+                logMainDisconnect("heartbeat-timeout");
                 setPhase(EnginePhase::error, "与 Mac 的心跳中断");
                 recoverMainTransport();
             } else if (pendingHeartbeat_ == 0 &&
@@ -4988,10 +5067,14 @@ void Engine::tick(std::uint64_t now) {
             }
         }
     }
+    if (controllerRequesting_ && !controllerRequestDelayLogged_ && now >= controllerExpiry_) {
+        controllerRequestDelayLogged_ = true;
+        appendLog("仍在等待键鼠授权 ttlMs=" + std::to_string(controllerTtl_), "WARN", "input");
+    }
     if (controllerCapturing_) {
         if (now >= controllerExpiry_) {
-            appendLog("Mac 键鼠租约已到期");
-            stopControlMac(false);
+            appendLog("Mac 键鼠租约已到期", "WARN", "input");
+            stopControlMac(false, "lease-expired");
         } else {
             if (now - controllerLastMotionAt_ >= 16) {
                 controllerLastMotionAt_ = now;
@@ -5028,14 +5111,14 @@ void Engine::tick(std::uint64_t now) {
     if ((controllerCapturing_ || controllerRequesting_) &&
         roleMachine_.roleState(mainActive_, lease_.has_value()) !=
             InputRoleState::activeController) {
-        stopControlMac(true);
+        stopControlMac(true, "role-lost");
     }
     syncEdgeMonitor();
 }
 
 void Engine::toggleControlMac() {
     if (controllerCapturing_ || controllerRequesting_) {
-        stopControlMac(true);
+        stopControlMac(true, "toggle");
     } else {
         startControlMac();
     }
@@ -5044,15 +5127,15 @@ void Engine::toggleControlMac() {
 void Engine::startControlMac(const std::string& displayId,
                              std::optional<std::pair<double, double>> entryPoint) {
     if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capInput) == 0) {
-        appendLog("主会话尚未支持键鼠输入");
+        appendLog("主会话尚未支持键鼠输入", "WARN", "input");
         return;
     }
     if (lease_) {
-        appendLog("本机正在被 Mac 控制，暂不能反向控制");
+        appendLog("本机正在被 Mac 控制，暂不能反向控制", "WARN", "input");
         return;
     }
     if (peerTargets_.empty()) {
-        appendLog("尚未收到 Mac 的显示器信息");
+        appendLog("尚未收到 Mac 的显示器信息", "WARN", "input");
         return;
     }
     if (controllerRequesting_ || controllerCapturing_) return;
@@ -5070,6 +5153,7 @@ void Engine::startControlMac(const std::string& displayId,
     controllerTtl_ = 1200;
     controllerExpiry_ = nowMs() + controllerTtl_;
     controllerRequesting_ = true;
+    controllerRequestDelayLogged_ = false;
     pendingCrossEntry_ = entryPoint;
     syncEdgeMonitor();
     InputLeaseMessage request;
@@ -5079,14 +5163,16 @@ void Engine::startControlMac(const std::string& displayId,
     request.topologyGeneration = peerTopology_;
     request.ttl = controllerTtl_;
     sendLease(request);
-    appendLog("请求控制 Mac 显示器 " + target->id);
+    appendLog("请求控制 Mac 显示器 role=source topology=" + std::to_string(peerTopology_) +
+              " crossing=" + std::to_string(entryPoint.has_value()) + " ttlMs=" +
+              std::to_string(controllerTtl_), "INFO", "input");
 }
 
 void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
     controllerRequesting_ = false;
     if (grant.topologyGeneration != peerTopology_) {
         pendingCrossEntry_.reset();
-        appendLog("Mac 的显示器布局已变化，请重新跨屏");
+        appendLog("Mac 的显示器布局已变化，请重新跨屏", "WARN", "input");
         InputLeaseMessage release;
         release.kind = LeaseKind::release;
         release.leaseId = grant.leaseId;
@@ -5100,7 +5186,7 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
                                       });
     if (display == peerTargets_.end()) {
         pendingCrossEntry_.reset();
-        appendLog("Mac 授予了未知显示器的控制权");
+        appendLog("Mac 授予了未知显示器的控制权", "WARN", "input");
         syncEdgeMonitor();
         return;
     }
@@ -5139,7 +5225,7 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
             command.capture = event;
             post(std::move(command));
         })) {
-        appendLog("本机键鼠捕获不可用");
+        appendLog("本机键鼠捕获不可用", "WARN", "input");
         InputLeaseMessage release;
         release.kind = LeaseKind::release;
         release.leaseId = grant.leaseId;
@@ -5151,7 +5237,8 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
     controllerCapturing_ = true;
     syncEdgeMonitor();
     sendControllerEnter();
-    appendLog("已进入 Mac 屏幕（边缘移回或 Ctrl+Alt+Esc 返回本机）");
+    appendLog("已进入 Mac 屏幕（边缘移回或 Ctrl+Alt+Esc 返回本机） role=source ttlMs=" +
+              std::to_string(grant.ttl) + " topology=" + std::to_string(grant.topologyGeneration), "INFO", "input");
 }
 
 void Engine::sendControllerEnter() {
@@ -5242,9 +5329,10 @@ void Engine::sendControllerTransition(std::optional<SemanticInput> semantic, boo
     sendInputPacket(packet);
 }
 
-void Engine::stopControlMac(bool notifyPeer) {
+void Engine::stopControlMac(bool notifyPeer, const char* reason) {
     if (!controllerCapturing_ && !controllerRequesting_) return;
     const bool wasCapturing = controllerCapturing_;
+    const auto heldCount = controllerHeld_.size();
     if (wasCapturing && notifyPeer) sendControllerTransition(std::nullopt, true);
     controllerCapturing_ = false;
     controllerRequesting_ = false;
@@ -5258,14 +5346,17 @@ void Engine::stopControlMac(bool notifyPeer) {
     controllerLastSentScrollX_ = controllerLastSentScrollY_ = 0;
     controllerMotionDirty_ = false;
     syncEdgeMonitor();
-    appendLog("已返回本机");
+    appendLog(std::string("已返回本机 role=source reason=") + reason +
+              " previous=" + (wasCapturing ? "capturing" : "requesting") +
+              " held=" + std::to_string(heldCount) + " notify=" + std::to_string(wasCapturing && notifyPeer),
+              "INFO", "input");
 }
 
 void Engine::handleCapture(const CaptureEvent& event) {
     if (!controllerCapturing_ || !mainLink_) return;
     if (event.kind == CaptureEvent::Kind::emergency) {
         boundaryCooldownUntil_ = nowMs() + 250;
-        stopControlMac(true);
+        stopControlMac(true, "emergency");
         return;
     }
     switch (event.kind) {
@@ -5308,14 +5399,14 @@ void Engine::handleCapture(const CaptureEvent& event) {
             if (cross.crossed) {
                 if (cross.targetIsLocal) {
                     boundaryCooldownUntil_ = nowMs() + 100;
-                    stopControlMac(true);
+                    stopControlMac(true, "crossed-back");
                     platform_.setCursorPosition(cross.entryX, cross.entryY);
                     syncEdgeMonitor();
                     return;
                 }
                 if (cross.targetDisplayId != controllerDisplayId_) {
                     boundaryCooldownUntil_ = nowMs() + 100;
-                    stopControlMac(true);
+                    stopControlMac(true, "display-switch");
                     startControlMac(cross.targetDisplayId,
                                     std::make_pair(cross.entryX, cross.entryY));
                     return;
@@ -5378,9 +5469,16 @@ void Engine::handleEdgeSample(const EdgeSample& sample) {
 }
 
 void Engine::syncEdgeMonitor() {
+    const auto role = roleMachine_.roleState(mainActive_, lease_.has_value());
+    if (role != loggedInputRole_) {
+        appendLog(std::string("键鼠角色 ") + roleStateName(loggedInputRole_) + " -> " + roleStateName(role) +
+                  " active=" + std::to_string(mainActive_) + " peerPaused=" +
+                  std::to_string(roleMachine_.peerReceiverPaused()) + " targets=" +
+                  std::to_string(peerTargets_.size()), "INFO", "input");
+        loggedInputRole_ = role;
+    }
     const bool shouldRun =
-        mainActive_ && (mainCapabilities_ & capInput) != 0 &&
-        roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController &&
+        mainActive_ && (mainCapabilities_ & capInput) != 0 && role == InputRoleState::activeController &&
         screenCrossingEnabled_ && config_.peerIncludedInLayout && !peerTargets_.empty() &&
         !controllerCapturing_ && !controllerRequesting_ && !lease_.has_value();
     if (shouldRun && !edgeMonitorRunning_) {
@@ -5390,6 +5488,12 @@ void Engine::syncEdgeMonitor() {
             cmd.edgeSample = s;
             post(std::move(cmd));
         });
+        if (!edgeMonitorRunning_ && !edgeStartFailureLogged_) {
+            appendLog("跨屏边缘监听启动失败", "WARN", "input");
+        } else if (edgeMonitorRunning_ && edgeStartFailureLogged_) {
+            appendLog("跨屏边缘监听已恢复", "INFO", "input");
+        }
+        edgeStartFailureLogged_ = !edgeMonitorRunning_;
     } else if (!shouldRun && edgeMonitorRunning_) {
         platform_.stopEdgeMonitor();
         edgeMonitorRunning_ = false;
@@ -5866,8 +5970,8 @@ bool Engine::sendMeshClipboardOffer(MeshPeerSession& session,
         sendControlOnLink(*session.link,
                           encodeControlClipboard(session.binding, encodeClipboardMessage(msg)));
         return true;
-    } catch (const std::exception& e) {
-        appendLog(std::string("发送网内设备剪贴板失败: ") + e.what(), "ERROR", "clipboard");
+    } catch (const std::exception&) {
+        appendLog("发送网内设备剪贴板失败", "ERROR", "clipboard");
         return false;
     }
 }
@@ -6063,8 +6167,8 @@ bool Engine::sendCollectionSyncOnLink(Link& link, const Binding& binding,
         }
         sendControlOnLink(link, body);
         return true;
-    } catch (const std::exception& e) {
-        appendLog(std::string("发送收藏与列表同步消息失败: ") + e.what(), "ERROR", "clipboard");
+    } catch (const std::exception&) {
+        appendLog("发送收藏与列表同步消息失败", "ERROR", "clipboard");
         return false;
     }
 }
@@ -6077,8 +6181,8 @@ void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
     ClipboardCollectionSyncMessage msg;
     try {
         msg = decodeClipboardCollectionSyncMessage(payload);
-    } catch (const std::exception& e) {
-        appendLog(std::string("忽略无效的收藏与列表同步消息: ") + e.what(), "WARN", "clipboard");
+    } catch (const std::exception&) {
+        appendLog("忽略无效的收藏与列表同步消息", "WARN", "clipboard");
         state.inbound.reset();
         state.activeBlobFetch.reset();
         return;
@@ -6173,6 +6277,7 @@ void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
                     (state.inbound->digest && *state.inbound->digest != msg.digest) ||
                     state.inbound->count + msg.entries.size() > kClipboardCollectionsMaxEntries ||
                     now >= state.inbound->expiresMs) {
+                    appendLog("收藏列表同步中断 reason=stale-or-invalid-page", "WARN", "collection");
                     state.inbound.reset();
                     return;
                 }
@@ -6183,6 +6288,8 @@ void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
                                                            epochMs());
                 }
                 if (outcome.changed) {
+                    appendLog("合并收藏列表变更 lists=" + std::to_string(msg.lists.size()) +
+                              " entries=" + std::to_string(msg.entries.size()), "INFO", "collection");
                     updateSnapshot();
                     triggerCollectionSyncNow(peerId);
                 }
@@ -6320,8 +6427,8 @@ void Engine::handleCollectionSyncMessage(Link& link, const Binding& binding,
                 break;
             }
         }
-    } catch (const std::exception& e) {
-        appendLog(std::string("收藏与列表同步处理失败: ") + e.what(), "ERROR", "clipboard");
+    } catch (const std::exception&) {
+        appendLog("收藏与列表同步处理失败", "ERROR", "clipboard");
         state.inbound.reset();
         state.activeBlobFetch.reset();
     }
@@ -6561,7 +6668,7 @@ void Engine::broadcastNetworkMembership() {
 }
 
 void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
-                                            const std::string& senderName,
+                                            const std::string& /*senderName*/,
                                             const Bytes& payload) {
     if (!identity_ || !trustStore_.findTrusted(sender)) return;
     NetworkMembershipMessage msg;
@@ -6595,12 +6702,7 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
     }
 
     if (!added.empty()) {
-        std::string names;
-        for (const auto& rec : added) {
-            if (!names.empty()) names += "、";
-            names += rec.name();
-        }
-        appendLog("经由「" + senderName + "」自动加入网络设备：" + names);
+        appendLog("自动加入网络设备 count=" + std::to_string(added.size()), "INFO", "network");
         saveConfig();
         broadcastNetworkMembership();
     }
@@ -6658,7 +6760,7 @@ void Engine::ensureMeshSession(const DeviceId& peerId,
                     !d.host.empty() && d.tcpPort > 0) {
                     if (now >= lastAutoConnectDiscoveredAt_ + 1000) {
                         lastAutoConnectDiscoveredAt_ = now;
-                        beginMain(d.host, d.tcpPort);
+                        beginMain(d.host, d.tcpPort, "mesh-discovery");
                     }
                     break;
                 }
@@ -6676,11 +6778,9 @@ void Engine::ensureMeshSession(const DeviceId& peerId,
     }
     if (session.active || session.link) return;
 
-    const auto* rec = trustStore_.findTrusted(peerId);
-    const std::string peerName = rec ? rec->name() : std::string("Mac");
     if (!shouldDialMeshPeer(identity_->deviceId, peerId)) {
         if (!session.listener.isOpen()) {
-            appendLog("网络设备「" + peerName + "」自动建连（本机监听等待）");
+            appendLog("网络设备自动建连（本机监听等待）", "INFO", "network");
             beginMeshListen(session);
         }
         if (session.listener.isOpen()) {
@@ -6762,9 +6862,7 @@ void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
         rec->mainPort = port;
         saveConfig();
     }
-    const auto* rec = trustStore_.findTrusted(session.peerId);
-    appendLog("已向网络设备「" + (rec ? rec->name() : std::string("Mac")) + "」发起直连 " + host +
-              ":" + std::to_string(port));
+    appendLog("网内设备直连发起 direction=outbound", "INFO", "network");
 }
 
 void Engine::beginMeshListen(MeshPeerSession& session) {
@@ -6789,6 +6887,8 @@ void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) 
     if (remoteHost_) remoteHost_->stopForPeer(session.peerId);
 #endif
     if (session.link) {
+        appendLog("网内设备直连断开 reason=" + reason + " rttMs=" + std::to_string(session.pingRttMs),
+                  "INFO", "network");
         session.link->mux.close();
         session.link->tls.close();
         session.link.reset();
@@ -6805,7 +6905,6 @@ void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) 
     session.outgoingClip.reset();
     session.incomingClip.reset();
     session.collectionSync.reset();
-    (void)reason;
 }
 
 void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const Bytes& body) {
@@ -6902,8 +7001,8 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             try {
                 auto message = decodeClipboardMessage(envelope.payload);
                 receiveMeshClipboard(session, message);
-            } catch (const std::exception& e) {
-                appendLog(std::string("忽略无法解析的网内剪贴板消息（前向兼容）: ") + e.what(), "WARN", "clipboard");
+            } catch (const std::exception&) {
+                appendLog("忽略无法解析的网内剪贴板消息（前向兼容）", "WARN", "clipboard");
             }
             break;
         }
@@ -6987,7 +7086,7 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
     }
     syncDiscoveryAdvertisements();
     const auto* rec = trustStore_.findTrusted(session.peerId);
-    appendLog("网内设备「" + (rec ? rec->name() : std::string("Mac")) + "」直连主会话已激活");
+    appendLog("网内设备直连主会话已激活", "INFO", "network");
     if (session.link && (session.capabilities & capInput)) startInputLink(*session.link, session.binding);
     broadcastNetworkMembership();
     broadcastControllerPresence(true);
@@ -7028,9 +7127,7 @@ bool Engine::pollMeshSessions(std::uint64_t now) {
                 link->peerId = peerId;
                 link->isMesh = true;
                 session.link = std::move(link);
-                const auto* rec = trustStore_.findTrusted(peerId);
-                appendLog("已接受网内设备「" + (rec ? rec->name() : std::string("Mac")) +
-                          "」的入站主连接 (" + session.link->host + ")");
+                appendLog("已接受网内设备直连 direction=inbound", "INFO", "network");
             }
         }
         if (session.link) {
@@ -7310,8 +7407,6 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
 
 void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
     if (!identity_) return;
-    const auto* existing = trustStore_.findTrusted(targetPeer);
-    const std::string peerName = existing ? existing->name() : std::string("Mac");
     const bool wasPrimary = config_.trusted && config_.peer == targetPeer;
 
     if (wasPrimary) {
@@ -7323,7 +7418,7 @@ void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
     }
 
     trustStore_.forgetPeer(targetPeer, static_cast<std::int64_t>(epochMs() / 1000));
-    appendLog("已解除设备「" + peerName + "」的配对");
+    appendLog("已解除设备配对", "INFO", "pairing");
 
     if (wasPrimary) {
         config_.trusted = false;

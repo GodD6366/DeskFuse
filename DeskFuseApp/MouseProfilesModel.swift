@@ -15,11 +15,15 @@ final class MouseProfilesModel: ObservableObject {
     @Published private(set) var profiles: [MouseProfile] = []
     @Published private(set) var busy = false
     @Published private(set) var loaded = false
-    @Published private(set) var error: String? {
-        didSet { DFLog.change("mouse-profiles", "error", from: oldValue, to: error, level: .warning) }
-    }
+    @Published private(set) var error: String?
     @Published private(set) var status = ""
-    @Published private(set) var selectionAcknowledged = false
+    @Published private(set) var selectionAcknowledged = false {
+        didSet {
+            if oldValue != selectionAcknowledged {
+                DFLog.info("mouse-profiles", "selection acknowledged=\(selectionAcknowledged)")
+            }
+        }
+    }
     @Published private(set) var standardEnabled = false
     @Published private(set) var standardState: StandardMouseMappingState = .disabled
     var standardActive: Bool { standardState == .active }
@@ -193,6 +197,7 @@ final class MouseProfilesModel: ObservableObject {
             guard !closed else { return false }
             apply(values)
             if let selected { publish(selected) }
+            DFLog.info("mouse-profiles", "saved globalMappings=\(global.count) applications=\(applications.count)")
             return true
         } catch { report(error); return false }
     }
@@ -295,6 +300,7 @@ final class MouseProfilesModel: ObservableObject {
 
     private func report(_ failure: any Error) {
         guard !closed else { return }
+        DFLog.warning("mouse-profiles", "operation failed type=\(type(of: failure)) conflict=\(failure as? MouseProfileError == .versionConflict)")
         if failure as? MouseProfileError == .versionConflict {
             error = "配置已变化，请重新读取后再保存或发布。"
         } else {
