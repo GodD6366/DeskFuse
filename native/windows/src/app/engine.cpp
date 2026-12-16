@@ -4920,7 +4920,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             clipboardSerialSeen_ = clipboardAppliedSerial_;
             resetClipboardRetry();
             clipboardSuppressedUntil_ = nowMs() + 1000;
-            appendLog("已应用远端剪贴板: " + joinTypes(job.downloaded) +
+            appendLog("已应用到本机剪贴板: " + joinTypes(job.downloaded) +
                       (recordedId ? "" : "（无法保存到剪贴板历史）"),
                       recordedId ? "INFO" : "ERROR", "clipboard");
         } else {
