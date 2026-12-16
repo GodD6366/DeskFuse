@@ -341,11 +341,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         guard isPresented, let screen = currentPanelScreen() else { return }
         if nextDock {
             applyLayoutFrame(dockMode: true, screen: screen, atPointer: false, statusButton: nil)
-            installDockWheelMonitor()
         } else {
-            removeDockWheelMonitor()
             applyVerticalInPlaceFrame(screen: screen)
         }
+        installDockWheelMonitor()
         window?.hasShadow = true
         window?.orderFrontRegardless()
         window?.makeKey()
@@ -554,16 +553,14 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             }
             return handled ? nil : event
         }
-        if dockMode {
-            installDockWheelMonitor()
-        }
+        installDockWheelMonitor()
     }
 
     private func installDockWheelMonitor() {
         removeDockWheelMonitor()
         dockWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             let consumed = MainActor.assumeIsolated { () -> Bool in
-                guard let self, self.isPresented, self.model.isDockMode,
+                guard let self, self.isPresented,
                       let panel = self.window, event.window === panel else {
                     return false
                 }
@@ -623,10 +620,16 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             rawY = pointY != 0 ? CGFloat(pointY) : CGFloat(lineY)
         }
 
+        guard let contentView = panel.contentView else { return false }
+        let location = contentView.convert(event.locationInWindow, from: nil)
+        let scrollView = findHorizontalScrollView(at: location, in: contentView)
+            ?? (model.isDockMode ? findWidestHorizontalScrollView(in: contentView) : nil)
+        guard let scrollView, let documentView = scrollView.documentView else { return false }
+
         let deltaY = rawY * scale
         let deltaX = rawX * scale
 
-        if abs(deltaY) > 0.1 || abs(deltaX) > 0.1 {
+        if model.isDockMode, abs(deltaY) > 0.1 || abs(deltaX) > 0.1 {
             model.dismissDockHoverPreview(suppressPointer: true)
         }
 
@@ -643,12 +646,6 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         } else {
             return false
         }
-
-        guard let contentView = panel.contentView else { return false }
-        let location = contentView.convert(event.locationInWindow, from: nil)
-        let scrollView = findHorizontalScrollView(at: location, in: contentView)
-            ?? findWidestHorizontalScrollView(in: contentView)
-        guard let scrollView, let documentView = scrollView.documentView else { return false }
 
         let clipBounds = scrollView.contentView.bounds
         let maxX = max(0, documentView.frame.width - clipBounds.width)

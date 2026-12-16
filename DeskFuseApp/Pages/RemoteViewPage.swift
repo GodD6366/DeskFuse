@@ -122,27 +122,22 @@ struct RemoteViewPage: View {
 
     private var peerToolbar: some View {
         HStack(spacing: DFSpace.s + 2) {
-            ScrollView(.horizontal) {
-                DFGlassCapsuleTrack(padding: 3, luminous: true) {
-                    HStack(spacing: 2) {
-                        ForEach(peers, id: \.deviceID.fingerprint) { peer in
-                            peerTabButton(peer)
-                                .onDrag {
-                                    draggingPeer = peer.deviceID.fingerprint
-                                    return NSItemProvider(object: peer.deviceID.fingerprint as NSString)
-                                }
-                                .onDrop(of: [.text], delegate: PeerTabDropDelegate(
-                                    target: peer.deviceID.fingerprint,
-                                    dragging: $draggingPeer,
-                                    reorder: movePeer
-                                ))
-                        }
+            DFScrollableGlassCapsuleTrack(padding: 3, luminous: true, alignment: .leading) {
+                HStack(spacing: 2) {
+                    ForEach(peers, id: \.deviceID.fingerprint) { peer in
+                        peerTabButton(peer)
+                            .onDrag {
+                                draggingPeer = peer.deviceID.fingerprint
+                                return NSItemProvider(object: peer.deviceID.fingerprint as NSString)
+                            }
+                            .onDrop(of: [.text], delegate: PeerTabDropDelegate(
+                                target: peer.deviceID.fingerprint,
+                                dragging: $draggingPeer,
+                                reorder: movePeer
+                            ))
                     }
                 }
             }
-            .scrollIndicators(.never)
-
-            Spacer(minLength: DFSpace.s)
 
             ForEach(sharingLinks, id: \.peerID) { link in
                 RemoteHostSharingControls(link: link)
@@ -1370,19 +1365,13 @@ struct RemoteApplicationsCatalog: View {
             DFGlassSearchField(placeholder: embedded ? "搜索应用…" : "搜索远程应用…", text: $query, shortcut: nil, height: 30)
                 .frame(width: embedded ? 164 : 216)
 
-            ScrollView(.horizontal) {
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    DFGlassCapsuleTrack(padding: 3, luminous: true) {
-                        HStack(spacing: 2) {
-                            ForEach(RemoteAppCategoryFilter.allCases) { item in
-                                categoryChip(item, count: counts[item] ?? 0)
-                            }
-                        }
+            DFScrollableGlassCapsuleTrack(padding: 3, luminous: true, alignment: .trailing) {
+                HStack(spacing: 2) {
+                    ForEach(RemoteAppCategoryFilter.allCases) { item in
+                        categoryChip(item, count: counts[item] ?? 0)
                     }
                 }
             }
-            .scrollIndicators(.never)
 
             if !embedded {
                 Button(action: refresh) {

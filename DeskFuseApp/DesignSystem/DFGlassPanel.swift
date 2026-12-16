@@ -84,6 +84,263 @@ struct DFGlassCapsuleTrack<Content: View>: View {
     }
 }
 
+struct DFHorizontalScrollEdges: Equatable {
+    var canScrollLeading = false
+    var canScrollTrailing = true
+}
+
+/// 可横向滚动的胶囊轨道底座：
+/// - 内容未溢出时自动收紧到内容宽度，不拉伸空白；
+/// - 内容溢出时保持外层完整圆角 `Capsule()` 不被裁成直边，内层在同心 `Capsule()` 内滚动，
+///   并按真实可滚动方向动态叠加柔和边缘渐隐。
+struct DFScrollableGlassCapsuleTrack<Content: View>: View {
+    let padding: CGFloat
+    let luminous: Bool
+    let legible: Bool
+    let alignment: Alignment
+    let fadeWidth: CGFloat
+    let scrollResetID: AnyHashable?
+    let activeScrollTarget: AnyHashable?
+    @ViewBuilder let content: () -> Content
+
+    @State private var edges = DFHorizontalScrollEdges()
+    @Environment(\.colorScheme) private var scheme
+
+    init(
+        padding: CGFloat = 3,
+        luminous: Bool = false,
+        legible: Bool = false,
+        alignment: Alignment = .leading,
+        fadeWidth: CGFloat = 20,
+        scrollResetID: AnyHashable? = nil,
+        activeScrollTarget: AnyHashable? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.padding = padding
+        self.luminous = luminous
+        self.legible = legible
+        self.alignment = alignment
+        self.fadeWidth = fadeWidth
+        self.scrollResetID = scrollResetID
+        self.activeScrollTarget = activeScrollTarget
+        self.content = content
+    }
+
+    private var fill: Color {
+        if luminous { return DFPalette.glassStageTrackFill(scheme) }
+        if legible { return DFPalette.glassLegibleTrack(scheme) }
+        return DFPalette.glassTrack(scheme)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            DFGlassCapsuleTrack(padding: padding, luminous: luminous, legible: legible) {
+                content()
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            scrollableTrack
+        }
+        .frame(maxWidth: .infinity, alignment: alignment)
+    }
+
+    private var scrollableTrack: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                content()
+                    .padding(padding)
+                    .background {
+                        DFHorizontalScrollEdgeObserver { next in
+                            if edges != next {
+                                edges = next
+                            }
+                        }
+                    }
+            }
+            .id(scrollResetID)
+            .scrollIndicators(.never)
+            .fixedSize(horizontal: false, vertical: true)
+            .mask {
+                DFHorizontalEdgeFadeMask(
+                    fadeLeading: edges.canScrollLeading,
+                    fadeTrailing: edges.canScrollTrailing,
+                    fadeWidth: fadeWidth
+                )
+            }
+            .clipShape(Capsule())
+            .background(fill, in: Capsule())
+            .overlay {
+                if luminous {
+                    Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+            }
+            .onChange(of: scrollResetID) { _, _ in
+                edges = DFHorizontalScrollEdges()
+            }
+            .onChange(of: activeScrollTarget) { _, target in
+                guard let target else { return }
+                withMotion(DFMotion.snappy) {
+                    proxy.scrollTo(target, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+private struct DFHorizontalEdgeFadeMask: View {
+    let fadeLeading: Bool
+    let fadeTrailing: Bool
+    let fadeWidth: CGFloat
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(1, proxy.size.width)
+            let ratio = min(0.24, max(0, fadeWidth / width))
+            LinearGradient(
+                stops: stops(ratio: ratio),
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+    }
+
+    private func stops(ratio: CGFloat) -> [Gradient.Stop] {
+        guard ratio > 0, fadeLeading || fadeTrailing else {
+            return [.init(color: .black, location: 0), .init(color: .black, location: 1)]
+        }
+        var result: [Gradient.Stop] = []
+        if fadeLeading {
+            result.append(.init(color: .black.opacity(0), location: 0))
+            result.append(.init(color: .black.opacity(0.75), location: ratio * 0.55))
+            result.append(.init(color: .black, location: ratio))
+        } else {
+            result.append(.init(color: .black, location: 0))
+        }
+        if fadeTrailing {
+            result.append(.init(color: .black, location: 1 - ratio))
+            result.append(.init(color: .black.opacity(0.75), location: 1 - ratio * 0.55))
+            result.append(.init(color: .black.opacity(0), location: 1))
+        } else {
+            result.append(.init(color: .black, location: 1))
+        }
+        return result
+    }
+}
+
+private struct DFHorizontalScrollEdgeObserver: NSViewRepresentable {
+    let onEdgesChanged: @MainActor (DFHorizontalScrollEdges) -> Void
+
+    func makeNSView(context: Context) -> ObserverNSView {
+        let view = ObserverNSView()
+        view.onEdgesChanged = onEdgesChanged
+        return view
+    }
+
+    func updateNSView(_ view: ObserverNSView, context: Context) {
+        view.onEdgesChanged = onEdgesChanged
+        view.attachIfNeeded()
+        DispatchQueue.main.async { [weak view] in
+            view?.syncEdges()
+        }
+    }
+
+    static func dismantleNSView(_ view: ObserverNSView, coordinator: Void) {
+        view.detach()
+    }
+
+    @MainActor
+    final class ObserverNSView: NSView {
+        var onEdgesChanged: (@MainActor (DFHorizontalScrollEdges) -> Void)?
+
+        private weak var observedScrollView: NSScrollView?
+        private weak var observedClipView: NSClipView?
+        private weak var observedDocumentView: NSView?
+        private var lastReported: DFHorizontalScrollEdges?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if superview == nil {
+                detach()
+            } else {
+                attachIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncEdges()
+                }
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                detach()
+            } else {
+                attachIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncEdges()
+                }
+            }
+        }
+
+        func attachIfNeeded() {
+            guard let scrollView = enclosingScrollView else { return }
+            let clipView = scrollView.contentView
+            let documentView = scrollView.documentView
+            if observedScrollView === scrollView,
+               observedClipView === clipView,
+               observedDocumentView === documentView {
+                return
+            }
+            detach()
+            observedScrollView = scrollView
+            observedClipView = clipView
+            observedDocumentView = documentView
+
+            clipView.postsBoundsChangedNotifications = true
+            clipView.postsFrameChangedNotifications = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSView.boundsDidChangeNotification, object: clipView)
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSView.frameDidChangeNotification, object: clipView)
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSScrollView.didLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+            if let documentView {
+                documentView.postsFrameChangedNotifications = true
+                center.addObserver(self, selector: #selector(handleScrollNotification), name: NSView.frameDidChangeNotification, object: documentView)
+            }
+        }
+
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            observedScrollView = nil
+            observedClipView = nil
+            observedDocumentView = nil
+            lastReported = nil
+        }
+
+        @objc private func handleScrollNotification(_ notification: Notification) {
+            syncEdges()
+        }
+
+        func syncEdges() {
+            guard let scrollView = observedScrollView ?? enclosingScrollView,
+                  let documentView = scrollView.documentView else {
+                return
+            }
+            let clipBounds = scrollView.contentView.bounds
+            let originX = Double(clipBounds.origin.x + scrollView.contentInsets.left)
+            let maxX = max(0.0, Double(documentView.frame.width - clipBounds.width))
+            let next = DFHorizontalScrollEdges(
+                canScrollLeading: originX > 1.0,
+                canScrollTrailing: (maxX - originX) > 1.0
+            )
+            guard lastReported != next else { return }
+            lastReported = next
+            onEdgesChanged?(next)
+        }
+    }
+}
+
 /// 底部/顶栏高对比纯黑主操作胶囊（暗色模式反转为纯白）。
 struct DFGlassPrimaryActionPill: View {
     let title: String

@@ -1484,7 +1484,6 @@ struct HistoryPanelView: View {
         HStack(spacing: 10) {
             searchField(width: 232, height: 32)
             filterTabs(compact: false)
-            Spacer(minLength: 8)
             if let peerName = primaryPeerName {
                 DFGlassStatPill(label: "已同步", value: peerName)
             }
@@ -1767,50 +1766,55 @@ struct HistoryPanelView: View {
     }
 
     private func filterTabs(compact: Bool) -> some View {
-        ScrollView(.horizontal) {
-            DFGlassCapsuleTrack(padding: 3, legible: true) {
-                HStack(spacing: 2) {
+        DFScrollableGlassCapsuleTrack(
+            padding: 3,
+            legible: true,
+            alignment: .leading,
+            scrollResetID: AnyHashable(model.sessionID),
+            activeScrollTarget: AnyHashable(activeFilterKey)
+        ) {
+            HStack(spacing: 2) {
+                tabPill(
+                    key: "all",
+                    title: "全部",
+                    symbol: "square.grid.2x2",
+                    compact: compact,
+                    active: activeFilterKey == "all",
+                    action: { withMotion(DFMotion.snappy) { model.selectFilter() } }
+                )
+                .id(AnyHashable("all"))
+                tabPill(
+                    key: "image",
+                    title: "图片",
+                    symbol: "photo",
+                    compact: compact,
+                    active: activeFilterKey == "image",
+                    action: { withMotion(DFMotion.snappy) { model.selectFilter(kind: .image) } }
+                )
+                .id(AnyHashable("image"))
+                tabPill(
+                    key: "favorites",
+                    title: "收藏",
+                    symbol: "star",
+                    compact: compact,
+                    active: activeFilterKey == "favorites",
+                    action: { withMotion(DFMotion.snappy) { model.selectFilter(favorites: true) } }
+                )
+                .id(AnyHashable("favorites"))
+                ForEach(model.lists, id: \.id) { list in
+                    let key = "list:\(list.id)"
                     tabPill(
-                        key: "all",
-                        title: "全部",
-                        symbol: "square.grid.2x2",
-                        compact: compact,
-                        active: activeFilterKey == "all",
-                        action: { withMotion(DFMotion.snappy) { model.selectFilter() } }
+                        key: key,
+                        title: list.name,
+                        symbol: "folder",
+                        compact: false,
+                        active: activeFilterKey == key,
+                        action: { withMotion(DFMotion.snappy) { model.selectFilter(listID: list.id) } }
                     )
-                    tabPill(
-                        key: "image",
-                        title: "图片",
-                        symbol: "photo",
-                        compact: compact,
-                        active: activeFilterKey == "image",
-                        action: { withMotion(DFMotion.snappy) { model.selectFilter(kind: .image) } }
-                    )
-                    tabPill(
-                        key: "favorites",
-                        title: "收藏",
-                        symbol: "star",
-                        compact: compact,
-                        active: activeFilterKey == "favorites",
-                        action: { withMotion(DFMotion.snappy) { model.selectFilter(favorites: true) } }
-                    )
-                    ForEach(model.lists, id: \.id) { list in
-                        let key = "list:\(list.id)"
-                        tabPill(
-                            key: key,
-                            title: list.name,
-                            symbol: "folder",
-                            compact: false,
-                            active: activeFilterKey == key,
-                            action: { withMotion(DFMotion.snappy) { model.selectFilter(listID: list.id) } }
-                        )
-                    }
+                    .id(AnyHashable(key))
                 }
             }
         }
-        .id(model.sessionID)
-        .scrollIndicators(.never)
-        .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 34, alignment: .leading)
     }
 
     private func tabPill(
