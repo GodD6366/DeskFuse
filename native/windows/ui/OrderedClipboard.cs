@@ -78,10 +78,11 @@ internal static class OrderedClipboard
 {
     // The history text preview may be shortened. Read the actual blobs and
     // finish the entire payload before opening the clipboard.
-    internal static (byte[] Data, bool Rich) Prepare(ClipboardItem[] items)
+    internal static (byte[]? Rtf, byte[]? UnicodeText) Prepare(ClipboardItem[] items)
     {
         const int limit = 32 * 1024 * 1024;
         bool rich = items.Any(item => item.Kind == "image");
+        var plain = new StringBuilder();
         var result = new StringBuilder();
         if (rich) result.Append(@"{\rtf1\ansi\uc1 ");
         long remaining = limit;
@@ -94,7 +95,7 @@ internal static class OrderedClipboard
             long length = new FileInfo(path).Length;
             if (length <= 0 || length > remaining) throw new InvalidDataException();
             remaining -= length;
-            if (i > 0) result.Append(rich ? @"\par " : Environment.NewLine);
+            if (rich && i > 0) result.Append(@"\par ");
             if (image)
             {
                 var bytes = File.ReadAllBytes(path);
@@ -104,11 +105,9 @@ internal static class OrderedClipboard
             }
             var text = File.ReadAllText(path, new UTF8Encoding(false, true));
             if (text.Length == 0 || text.Contains('\0')) throw new InvalidDataException();
-            if (!rich)
-            {
-                result.Append(text);
-                continue;
-            }
+            if (plain.Length > 0) plain.AppendLine();
+            plain.Append(text);
+            if (!rich) continue;
             foreach (char c in text.ReplaceLineEndings("\n"))
             {
                 if (result.Length > 2 * limit) throw new InvalidDataException();
@@ -119,8 +118,8 @@ internal static class OrderedClipboard
                 else result.Append(@"\u").Append(unchecked((short)c)).Append('?');
             }
         }
-        return rich
-            ? (Encoding.ASCII.GetBytes(result.Append("}\0").ToString()), true)
-            : (Encoding.Unicode.GetBytes(result.Append('\0').ToString()), false);
+        // Rich targets get the complete selection. Text-only targets skip image attachments.
+        return (rich ? Encoding.ASCII.GetBytes(result.Append("}\0").ToString()) : null,
+                plain.Length > 0 ? Encoding.Unicode.GetBytes(plain.Append('\0').ToString()) : null);
     }
 }
