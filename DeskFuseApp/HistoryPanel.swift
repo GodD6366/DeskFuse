@@ -25,6 +25,24 @@ final class HistoryPanelModel: ObservableObject {
     @Published var favoritesOnly = false
     @Published var selectedKind: HistoryKind?
     @Published var selection: UUID?
+    @Published private(set) var batch = OrderedHistorySelection()
+    @Published private(set) var batchMode = false
+
+    func toggleBatchMode() {
+        batchMode.toggle()
+        batch = OrderedHistorySelection()
+        dismissDockHoverPreview(suppressPointer: true)
+    }
+
+    func click(_ id: UUID, modifiers: NSEvent.ModifierFlags = []) {
+        let extending = modifiers.contains(.shift)
+        select(id, extending: extending)
+        if !extending && (batchMode || modifiers.contains(.command)) {
+            batchMode = true
+            batch.toggle(id)
+        }
+    }
+
     @Published var scrollRequestID: UUID?
     @Published private(set) var loading = false
     @Published private(set) var copying = false
@@ -65,7 +83,7 @@ final class HistoryPanelModel: ObservableObject {
     private var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
     private var loadedPages = 0
-    private var pendingMoves: [(direction: HistoryMasonryNavigation.Direction, mode: ClipboardPresentation)] = []
+    private var pendingMoves: [(direction: HistoryMasonryNavigation.Direction, mode: ClipboardPresentation, extending: Bool)] = []
     private var lastPanelEndedAt: Date?
     private var released = false
 
@@ -126,6 +144,8 @@ final class HistoryPanelModel: ObservableObject {
     func allowsAction(_ generation: Int) -> Bool { search.allows(generation) }
 
     func prepareForPresentation(dockMode: Bool, pasteTargetName: String?) {
+        batchMode = false
+        batch = OrderedHistorySelection()
         self.isDockMode = dockMode
         self.pasteTargetName = pasteTargetName
         loadedSearch = nil
@@ -280,6 +300,7 @@ final class HistoryPanelModel: ObservableObject {
         let filters = currentSearch
         let revision = runtime.historyRevision
         let filterUnchanged = filters == loadedSearch && search.actionable != nil
+        if filters != loadedSearch { batch = OrderedHistorySelection() }
         let requestGeneration = filterUnchanged ? search.beginRefreshing() : search.begin()
         pagination.reset()
         let pages = filters == loadedSearch ? max(1, loadedPages) : 1
@@ -352,6 +373,7 @@ final class HistoryPanelModel: ObservableObject {
                 var unique = Set<UUID>()
                 found = found.filter { unique.insert($0.id).inserted }
                 self.rows = found
+                self.batch.retain(Set(found.map(\.id)))
                 self.totalCount = resolvedTotal ?? found.count
                 if let previewing = self.previewingID, !found.contains(where: { $0.id == previewing }) {
                     self.dismissBubblePreview()
@@ -368,7 +390,7 @@ final class HistoryPanelModel: ObservableObject {
                     let moves = self.pendingMoves
                     self.pendingMoves.removeAll()
                     for move in moves {
-                        self.move(move.direction, displayMode: move.mode)
+                        self.move(move.direction, displayMode: move.mode, extending: move.extending)
                     }
                 }
                 self.status = found.isEmpty
@@ -418,7 +440,13 @@ final class HistoryPanelModel: ObservableObject {
 
     // MARK: - 卡片选中、预取、四向导航与增删改
 
-    func select(_ id: UUID, followPreview: Bool = true) {
+    func select(_ id: UUID, followPreview: Bool = true, extending: Bool = false) {
+        if extending {
+            batch.extend(in: rows.map(\.id), from: selection, to: id)
+            batchMode = true
+        } else if batchMode {
+            batch.endRange()
+        }
         pendingMoves.removeAll()
         if scrollRequestID != id { scrollRequestID = nil }
         selection = id
@@ -465,11 +493,11 @@ final class HistoryPanelModel: ObservableObject {
         }
     }
 
-    func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation) {
+    func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation, extending: Bool = false) {
         dismissDockHoverPreview(suppressPointer: true)
         // Resolve early key presses against the new first page, never the previous session's rows.
         if loadedSearch == nil && loading {
-            pendingMoves.append((direction, displayMode))
+            pendingMoves.append((direction, displayMode, extending))
             return
         }
         guard !rows.isEmpty else { return }
@@ -495,7 +523,7 @@ final class HistoryPanelModel: ObservableObject {
         }
         guard let targetID else { return }
         scrollRequestID = targetID
-        select(targetID, followPreview: true)
+        select(targetID, followPreview: true, extending: extending)
     }
 
     func toggleFavorite(_ entry: HistoryEntry) {
@@ -1000,6 +1028,8 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
+        batch = OrderedHistorySelection()
+        batchMode = false
         pendingMoves.removeAll()
         search.begin()
         pagination.reset()
@@ -1034,6 +1064,7 @@ final class HistoryPanelModel: ObservableObject {
 struct HistoryPanelView: View {
     @ObservedObject var model: HistoryPanelModel
     let onCopy: (UUID) -> Void
+    let onCommitSelection: () -> Void
     let onPaste: (UUID) -> Void
     let onPastePlainText: (UUID) -> Void
     let onSave: (HistoryEntry) -> Void
@@ -1238,9 +1269,10 @@ struct HistoryPanelView: View {
                                 menuContext: menuContext(for: entry, gridMode: true),
                                 onSelect: {
                                     searchFocused = false
-                                    model.select(entry.id)
+                                    model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                 },
                                 onPaste: {
+                                    guard !model.batchMode else { return }
                                     searchFocused = false
                                     model.select(entry.id, followPreview: false)
                                     onPaste(entry.id)
@@ -1249,6 +1281,7 @@ struct HistoryPanelView: View {
                                     model.requestTitleEdit(entry)
                                 }
                             )
+                            .overlay(alignment: .bottomTrailing) { orderBadge(entry.id) }
                             .background {
                                 if selected {
                                     HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
@@ -1275,14 +1308,16 @@ struct HistoryPanelView: View {
                                     menuContext: menuContext(for: entry, gridMode: false),
                                     onSelect: {
                                         searchFocused = false
-                                        model.select(entry.id)
+                                        model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
                                     onPaste: {
+                                        guard !model.batchMode else { return }
                                         searchFocused = false
                                         model.select(entry.id, followPreview: false)
                                         onPaste(entry.id)
                                     }
                                 )
+                                .overlay(alignment: .bottomTrailing) { orderBadge(entry.id) }
                                 .background {
                                     if selected {
                                         HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
@@ -1319,6 +1354,34 @@ struct HistoryPanelView: View {
         model.peerOptions.first(where: \.connected)?.name
     }
 
+    @ViewBuilder
+    private func orderBadge(_ id: UUID) -> some View {
+        if model.batchMode {
+            ClipboardSelectionIndicator(order: model.batch.number(id))
+                .padding(6)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var pasteActions: some View {
+        HStack(spacing: DFSpace.s) {
+            Button(model.batchMode ? "取消" : "多选") {
+                searchFocused = false
+                model.toggleBatchMode()
+            }
+            .buttonStyle(.df(.secondary, compact: true))
+            .disabled(model.copying)
+            DFGlassPrimaryActionPill(
+                model.batchMode ? "按序粘贴 · \(model.batch.ids.count)" : "粘贴",
+                keycap: "↵",
+                disabled: model.copying || (model.batchMode ? model.batch.ids.isEmpty : model.selectedEntry == nil)
+            ) {
+                searchFocused = false
+                onCommitSelection()
+            }
+        }
+    }
+
     private var columnFooter: some View {
         HStack(spacing: 8) {
             if let error = model.error {
@@ -1346,23 +1409,14 @@ struct HistoryPanelView: View {
                 .background(DFPalette.glassPill(scheme), in: Capsule())
             } else {
                 DFGlassStatPill(label: "记录", value: "\(model.totalCount)")
-                if connectedPeerCount > 0 {
+                if connectedPeerCount > 0 && !model.batchMode {
                     DFGlassStatPill(label: "同步", value: "\(connectedPeerCount) 台")
                 }
             }
 
             Spacer(minLength: 4)
 
-            DFGlassPrimaryActionPill(
-                "粘贴",
-                keycap: "↵",
-                disabled: model.selectedEntry == nil || model.copying
-            ) {
-                if let entry = model.selectedEntry {
-                    searchFocused = false
-                    onPaste(entry.id)
-                }
-            }
+            pasteActions
         }
         .padding(.horizontal, 14)
         .padding(.top, 8)
@@ -1393,16 +1447,7 @@ struct HistoryPanelView: View {
                 }
             }
             .fixedSize()
-            DFGlassPrimaryActionPill(
-                "粘贴",
-                keycap: "↵",
-                disabled: model.selectedEntry == nil || model.copying
-            ) {
-                if let entry = model.selectedEntry {
-                    searchFocused = false
-                    onPaste(entry.id)
-                }
-            }
+            pasteActions
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
@@ -1432,9 +1477,10 @@ struct HistoryPanelView: View {
                                     menuContext: menuContext(for: entry, gridMode: true),
                                     onSelect: {
                                         searchFocused = false
-                                        model.select(entry.id)
+                                        model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
                                     onPaste: {
+                                        guard !model.batchMode else { return }
                                         searchFocused = false
                                         model.select(entry.id, followPreview: false)
                                         onPaste(entry.id)
@@ -1450,6 +1496,7 @@ struct HistoryPanelView: View {
                                     }
                                 )
                                 .frame(width: 252, height: 234)
+                                .overlay(alignment: .bottomTrailing) { orderBadge(entry.id) }
                                 .background {
                                     HistoryDockCardAnchorView(
                                         entryID: entry.id,

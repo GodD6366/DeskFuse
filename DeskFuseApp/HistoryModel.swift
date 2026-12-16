@@ -686,6 +686,53 @@ final class AppRuntime: ObservableObject {
         remoteClipboardPaste.supersedeByLocalCopy()
     }
 
+    func copyOrdered(_ ids: [UUID], admitted: @MainActor () -> Bool) async throws {
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        let generation = board.changeCount
+        let sequence = copySequence
+        if ids.count == 1, let id = ids.first {
+            try await copy(id, expectedGeneration: generation, admitted: admitted)
+            return
+        }
+        var batch = OrderedClipboard()
+        for id in ids {
+            try Task.checkCancellation()
+            guard admitted(), !stopping, sequence == copySequence, generation == board.changeCount else {
+                throw AppActionError.clipboardChanged
+            }
+            if let reference = try await session.fileReference(id) {
+                guard case let .local(urls) = reference else { throw OrderedClipboard.fileError }
+                try batch.append(files: urls)
+                continue
+            }
+            let payload: MaterializedClipboard
+            do {
+                payload = try await session.publication(id)
+            } catch let original as HistoryError where original == .referenceOnly || original == .missingBlob {
+                guard admitted(), await devices?.fetchClipboard(historyID: id) == true else { throw original }
+                payload = try await session.publication(id)
+            }
+            try batch.append(payload)
+        }
+        let items = try batch.items()
+        for item in items {
+            item.setData(Data(), forType: NSPasteboard.PasteboardType(ClipboardCaptureWire.originType))
+        }
+        try Task.checkCancellation()
+        guard !stopping, admitted(), sequence == copySequence, generation == board.changeCount else {
+            throw AppActionError.clipboardChanged
+        }
+        supersedeClipboardForExplicitWrite()
+        board.prepareLocalContents()
+        guard board.writeObjects(items) else { throw ClipboardError.publicationFailed }
+        publication?.cancel()
+        publication = nil
+        publishedHistoryID = nil
+        if let currentProtection { retiredProtections.insert(currentProtection); self.currentProtection = nil }
+        ownedGeneration = board.changeCount
+        monitorOwnership()
+    }
+
     func copyPlainText(_ text: String, historyID: UUID) async throws {
         supersedeClipboardForExplicitWrite()
         let item = NSPasteboardItem()
@@ -1291,7 +1338,8 @@ final class HistoryModel: ObservableObject {
     @Published var rows: [HistoryEntry] = []
     @Published var selection: UUID?
     @Published var isSelecting = false
-    @Published var selectedIDs: Set<UUID> = []
+    @Published private(set) var batch = OrderedHistorySelection()
+    var selectedIDs: Set<UUID> { batch.members }
     @Published var pendingDeletion: PendingDeletion?
     @Published var pendingAgeCleanup: AgeCleanupPlan?
     @Published var detail: HistoryDetail?
@@ -1309,7 +1357,6 @@ final class HistoryModel: ObservableObject {
     private var searchGeneration = 0
     private var detailGeneration = 0
     private var pendingSelection: UUID?
-    private var selectionAnchorID: UUID?
     private let pageSize = 100
     private var pagination = HistoryPagination()
     var currentSearch: HistoryPagination.Query {
@@ -1391,10 +1438,7 @@ final class HistoryModel: ObservableObject {
             rows = fetched.filter { unique.insert($0.id).inserted }
             if !selectedIDs.isEmpty {
                 let visibleIDs = Set(rows.map(\.id))
-                selectedIDs = selectedIDs.intersection(visibleIDs)
-                if let anchor = selectionAnchorID, !visibleIDs.contains(anchor) {
-                    selectionAnchorID = nil
-                }
+                batch.retain(visibleIDs)
             }
             if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
             else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
@@ -1559,46 +1603,48 @@ final class HistoryModel: ObservableObject {
             self.error = HistoryPresentation.recovery(error)
         }
     }
+    func copySelection() async {
+        let ids = batch.ids
+        guard !ids.isEmpty, !actionBusy else { return }
+        actionBusy = true
+        defer { actionBusy = false }
+        error = nil
+        do {
+            try await runtime.copyOrdered(ids) { self.batch.ids == ids }
+            showNotice("已按顺序复制 \(ids.count) 项")
+        } catch let failure as OrderedClipboardError {
+            error = failure.message
+        } catch AppActionError.clipboardChanged {
+            error = "选项或剪贴板已变化，请重新复制。"
+        } catch {
+            self.error = HistoryPresentation.recovery(error)
+        }
+    }
+
     func enterSelectionMode(preselecting id: UUID? = nil) {
         isSelecting = true
         if let id, rows.contains(where: { $0.id == id }) {
-            selectedIDs.insert(id)
+            batch.insert(id)
             selection = id
-            selectionAnchorID = id
         }
     }
 
     func exitSelectionMode() {
         isSelecting = false
-        selectedIDs.removeAll()
-        selectionAnchorID = nil
+        batch = OrderedHistorySelection()
     }
 
     func toggleBatchSelection(_ id: UUID) {
         isSelecting = true
-        if selectedIDs.contains(id) {
-            selectedIDs.remove(id)
-        } else {
-            selectedIDs.insert(id)
-        }
+        batch.toggle(id)
         selection = id
-        selectionAnchorID = id
     }
 
     func selectRange(to id: UUID) {
-        guard let targetIndex = rows.firstIndex(where: { $0.id == id }) else { return }
-        let anchorID = selectionAnchorID ?? selection ?? id
-        let anchorIndex = rows.firstIndex(where: { $0.id == anchorID }) ?? targetIndex
-        let lower = min(anchorIndex, targetIndex)
-        let upper = max(anchorIndex, targetIndex)
+        guard rows.contains(where: { $0.id == id }) else { return }
+        batch.extend(in: rows.map(\.id), from: selection, to: id)
         isSelecting = true
-        for index in lower...upper {
-            selectedIDs.insert(rows[index].id)
-        }
         selection = id
-        if selectionAnchorID == nil {
-            selectionAnchorID = anchorID
-        }
     }
 
     func handleItemClick(_ id: UUID, modifiers: NSEvent.ModifierFlags) {
@@ -1611,7 +1657,7 @@ final class HistoryModel: ObservableObject {
             if !isSelecting {
                 isSelecting = true
                 if let current = selection, current != id, rows.contains(where: { $0.id == current }) {
-                    selectedIDs.insert(current)
+                    batch.insert(current)
                 }
             }
             toggleBatchSelection(id)
@@ -1621,14 +1667,13 @@ final class HistoryModel: ObservableObject {
             toggleBatchSelection(id)
         } else {
             selection = id
-            selectionAnchorID = id
         }
     }
 
     func selectAllVisible() {
         guard !rows.isEmpty else { return }
         isSelecting = true
-        selectedIDs = Set(rows.map(\.id))
+        for row in rows { batch.insert(row.id) }
         if selection == nil {
             selection = rows.first?.id
         }
@@ -1636,7 +1681,7 @@ final class HistoryModel: ObservableObject {
 
     func toggleSelectAllVisible() {
         if allVisibleSelected {
-            selectedIDs.removeAll()
+            batch = OrderedHistorySelection()
         } else {
             selectAllVisible()
         }
@@ -1685,7 +1730,7 @@ final class HistoryModel: ObservableObject {
                 self.showNotice("最近 \(plan.days) 天没有可清理的记录")
                 return
             }
-            self.selectedIDs.removeAll()
+            self.batch = OrderedHistorySelection()
             self.isSelecting = false
             self.selection = nil
             self.detail = nil
@@ -1717,7 +1762,7 @@ final class HistoryModel: ObservableObject {
             let result = try await session.remove(ids, options: options)
             let removedSet = Set(result.removedIDs)
             if !removedSet.isEmpty {
-                self.selectedIDs.subtract(removedSet)
+                self.batch.retain(self.selectedIDs.subtracting(removedSet))
                 if self.isSelecting && self.selectedIDs.isEmpty {
                     self.exitSelectionMode()
                 }
