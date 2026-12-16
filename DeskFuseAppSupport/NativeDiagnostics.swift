@@ -20,6 +20,8 @@ public enum NativeDiagnosticBundle {
         case feedback
         /// Manual export from the Help menu: every retained log file.
         case export
+        /// Manual export restricted to the selected window, without raw files or crash reports.
+        case interval
     }
 
     public struct Request: Sendable {
@@ -86,14 +88,23 @@ public enum NativeDiagnosticBundle {
         defer { try? fileManager.removeItem(at: workspace) }
 
         let since = now.addingTimeInterval(-request.recentWindow)
-        let recent = DiagnosticLogReader.entries(in: logDirectory, since: since, maxBytes: request.maxRecentLogBytes)
+        let limited = request.kind == .interval
+        let recent = DiagnosticLogReader.entries(in: logDirectory, since: since, through: limited ? now : nil,
+                                                 maxBytes: limited ? .max : request.maxRecentLogBytes)
         let minutes = Int(request.recentWindow / 60)
-        var recentText = "# DeskFuse 最近 \(minutes) 分钟日志（\(Self.stamp(since)) 至 \(Self.stamp(now))）\n"
+        let title = limited ? "诊断日志" : "最近 \(minutes) 分钟日志"
+        var recentText = "# DeskFuse \(title)（\(Self.stamp(since)) 至 \(Self.stamp(now))）\n"
         recentText += recent.entries.isEmpty && recent.truncatedCount == 0
             ? "（该时间段内没有日志）\n"
             : DiagnosticLogReader.render(recent.entries, truncatedCount: recent.truncatedCount)
         try Data(recentText.utf8).write(to: staging.appendingPathComponent(recentLogsFileName))
 
+        if limited {
+            let categories: Set<String> = ["peer", "devices", "network", "transport", "input"]
+            let events = recent.entries.filter { categories.contains($0.category) }
+            let timeline = events.isEmpty ? "（该时间段内没有连接或键鼠事件）\n" : DiagnosticLogReader.render(events)
+            try Data(timeline.utf8).write(to: staging.appendingPathComponent("connection-input.txt"))
+        }
         if request.kind == .export {
             let raw = staging.appendingPathComponent("logs", isDirectory: true)
             try fileManager.createDirectory(at: raw, withIntermediateDirectories: true)
@@ -102,7 +113,7 @@ public enum NativeDiagnosticBundle {
             }
         }
 
-        let crashes = crashReports(in: crashDirectories, since: now.addingTimeInterval(-request.crashWindow))
+        let crashes = limited ? [] : crashReports(in: crashDirectories, since: now.addingTimeInterval(-request.crashWindow))
         if !crashes.isEmpty {
             let target = staging.appendingPathComponent("crash-reports", isDirectory: true)
             try fileManager.createDirectory(at: target, withIntermediateDirectories: true)
@@ -117,6 +128,8 @@ public enum NativeDiagnosticBundle {
 
         bundle_kind=\(request.kind.rawValue)
         generated_at=\(Self.stamp(now))
+        recent_from=\(Self.stamp(since))
+        time_zone=\(TimeZone.current.identifier)
         recent_window_minutes=\(minutes)
         recent_entries=\(recent.entries.count)
         recent_entries_truncated=\(recent.truncatedCount)
@@ -126,8 +139,14 @@ public enum NativeDiagnosticBundle {
         try Data(summary.utf8).write(to: staging.appendingPathComponent(summaryFileName))
 
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if fileManager.fileExists(atPath: destination.path) { try fileManager.removeItem(at: destination) }
-        try zip(staging, to: destination)
+        let archive = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).zip")
+        defer { try? fileManager.removeItem(at: archive) }
+        try zip(staging, to: archive)
+        if fileManager.fileExists(atPath: destination.path) {
+            _ = try fileManager.replaceItemAt(destination, withItemAt: archive)
+        } else {
+            try fileManager.moveItem(at: archive, to: destination)
+        }
         return Result(archive: destination, recentEntryCount: recent.entries.count,
                       crashReports: crashes.map(\.lastPathComponent))
     }
@@ -154,7 +173,7 @@ public enum NativeDiagnosticBundle {
     private static func stamp(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZZZZZ"
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSZZZZZ"
         return formatter.string(from: date)
     }
 

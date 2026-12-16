@@ -72,6 +72,13 @@ public final class NativeInputTarget {
         session = InputSession(id: binding.sessionID, generation: binding.generation, controller: main.snapshot.peer, target: local)
     }
 
+    private var logTag: String { "peer#\(DFLog.tag(session.controller.spkiSHA256)) target" }
+
+    private func leaseContext(_ lease: InputLease) -> String {
+        "lease=\(DFLog.tag(lease.id.uuidString)) announced=\(announcedLeaseID == lease.id) allowed=\(allowed) "
+            + "applied=\(appliedSequence) acknowledged=\(acknowledgedSequence) mainActive=\(main.isActive)"
+    }
+
     private func startMonitor() {
         timer = Task { [weak self] in
             while !Task.isCancelled {
@@ -152,10 +159,12 @@ public final class NativeInputTarget {
     }
     public func stop() {
         guard !isStopped else { return }
+        let context = lease.map { leaseContext($0) }
         isStopped = true; allowed = false; generation += 1; lease = nil
         timer?.cancel(); timer = nil; processing?.cancel(); pending.removeAll()
         receiptTask?.cancel()
         retireExecutor(); onChanged()
+        if let context { DFLog.info("input", "\(logTag) stopped failed=\(failure != nil) \(context)") }
     }
     /// Await before closing main-associated resources. Does not claim CGEvent
     /// delivery: thread/sink completion and physical release remain separate.
@@ -222,8 +231,8 @@ public final class NativeInputTarget {
                         self.announcedLeaseID = fresh.id
                         return true
                     }
-                    DFLog.info("input", "peer#\(DFLog.tag(session.controller.spkiSHA256)) grant total=\(clock() - receivedAt)ms "
-                        + "executorSetup=\(executorReadyAt - receivedAt)ms")
+                    DFLog.info("input", "\(logTag) grant total=\(clock() - receivedAt)ms executorSetup=\(executorReadyAt - receivedAt)ms "
+                        + "lease=\(DFLog.tag(fresh.id.uuidString)) ttlMs=\(ttl) topology=\(topology)")
                     if operation == generation, !isStopped { onChanged() }
                 case let .renew(id, ttl):
                     if retiredLeaseIDs.contains(id) { continue }
@@ -320,6 +329,7 @@ public final class NativeInputTarget {
     }
     private func revokeLocally(_ reason: InputRevocation) {
         let previous = lease
+        let context = previous.map { leaseContext($0) }
         let announced = announcedLeaseID
         announcedLeaseID = nil
         if let previous { retiredLeaseIDs.insert(previous.id) }
@@ -328,6 +338,7 @@ public final class NativeInputTarget {
         receiptTask?.cancel(); appliedSequence = 0; acknowledgedSequence = 0
         retireExecutor()
         onChanged()
+        if let context { DFLog.info("input", "\(logTag) revoked reason=\(reason.rawValue) \(context)") }
         if !retired.isEmpty {
             // Reporting revocation waits for actual thread stop/release. The
             // event gate has already closed synchronously, before this task.
@@ -340,7 +351,12 @@ public final class NativeInputTarget {
                 }
                 self.retired.removeAll { stopped in threads.contains { $0 === stopped } }
                 guard let previous, previous.id == announced else { return }
-                try? await self.main.sendInputLease(.revoked(leaseID: previous.id, reason: reason))
+                do {
+                    try await self.main.sendInputLease(.revoked(leaseID: previous.id, reason: reason))
+                } catch {
+                    DFLog.warning("input", "\(self.logTag) revocation send failed lease=\(DFLog.tag(previous.id.uuidString)) "
+                        + "reason=\(reason.rawValue) errorType=\(type(of: error))")
+                }
             }
         }
     }
