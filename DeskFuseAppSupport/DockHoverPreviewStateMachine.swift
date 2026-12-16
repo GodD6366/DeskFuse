@@ -157,6 +157,20 @@ public struct DockHoverPreviewStateMachine<ID: Hashable & Sendable>: Equatable, 
         }
     }
 
+    public mutating func pointerEnteredNonPreviewCard(nowMs: Int64) -> DockHoverPreviewEffect<ID> {
+        switch phase {
+        case .idle:
+            return .none
+        case .pendingOpen:
+            phase = .idle
+            return .cancelTimer
+        case .visible, .hoveringPreview, .pendingClose:
+            phase = .idle
+            lastClosedAtMs = nowMs
+            return .hide
+        }
+    }
+
     public mutating func pointerEnteredPreview() -> DockHoverPreviewEffect<ID> {
         switch phase {
         case .visible(let id), .pendingClose(let id, _):
@@ -279,5 +293,77 @@ public enum DockHoverPreviewLayout {
         let fitW = pixelWidth * scale
         let fitH = pixelHeight * scale
         return (max(280, fitW), max(160, fitH + footerHeight))
+    }
+}
+
+public enum DockRailScrollPolicy {
+    public static let jumpToStartThreshold: Double = 12.0
+
+    public static func shouldShowJumpToStart(
+        horizontalOffset: Double,
+        hasItems: Bool,
+        threshold: Double = jumpToStartThreshold
+    ) -> Bool {
+        hasItems && horizontalOffset > threshold
+    }
+}
+
+public enum DockHoverPreviewTextPolicy {
+    /// Upper bound on UTF-8 bytes for a text preview that could possibly fit inside a 252pt-wide
+    /// 6-line dock card without truncating. Larger previews skip hidden layout measurement.
+    public static let maxInlineMeasurementUTF8Bytes = 600
+
+    public static func isDefinitelyTruncated(
+        preview: String,
+        textByteCount: Int,
+        maxLines: Int,
+        isLocal: Bool = true
+    ) -> Bool {
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        if !isLocal && textByteCount == 0 { return true }
+        if textByteCount > 0 && preview.utf8.count < textByteCount { return true }
+        if preview.utf8.count > maxInlineMeasurementUTF8Bytes { return true }
+        return explicitLineCountExceeds(preview, maxLines: maxLines)
+    }
+
+    /// Strips trailing newline characters so an invisible trailing `\n` does not cause
+    /// a fully visible 6-line card to be misclassified as truncated.
+    public static func trimmingTrailingNewlines(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            let ch = text[prev]
+            if ch == "\n" || ch == "\r" || ch == "\r\n" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return end == text.endIndex ? text : String(text[..<end])
+    }
+
+    /// Counts explicit lines ignoring trailing newlines so a short text copied with a trailing
+    /// newline still goes through exact layout measurement.
+    public static func explicitLineCountExceeds(_ text: String, maxLines: Int) -> Bool {
+        let content = trimmingTrailingNewlines(text)
+        guard maxLines > 0 else { return !content.isEmpty }
+        var lineCount = 1
+        for ch in content where ch == "\n" || ch == "\r" || ch == "\r\n" {
+            lineCount += 1
+            if lineCount > maxLines {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func shouldAllowHoverPreview(
+        isTextCard: Bool,
+        isDefinitelyTruncated: Bool,
+        isVisuallyTruncated: Bool
+    ) -> Bool {
+        guard isTextCard else { return true }
+        return isDefinitelyTruncated || isVisuallyTruncated
     }
 }

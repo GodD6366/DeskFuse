@@ -40,6 +40,8 @@ internal sealed partial class ClipboardHistoryWindow
         DockFilterTrack.BorderBrush = blockBorder;
         DockToolTrack.Background = trackBg;
         DockToolTrack.BorderBrush = blockBorder;
+        DockStartHost.Background = DFTheme.Brush("DFGlassActivePillBrush");
+        DockStartHost.BorderBrush = blockBorder;
 
         ColumnSearchIconHost.Child = DFIcons.Make(DFIconKind.Search, 13, DFTheme.Brush("DFTertiaryTextBrush"));
         DockSearchIconHost.Child = DFIcons.Make(DFIconKind.Search, 13, DFTheme.Brush("DFTertiaryTextBrush"));
@@ -217,11 +219,39 @@ internal sealed partial class ClipboardHistoryWindow
         ColumnToolCluster.Children.Add(BuildMoreMenuButton());
 
         DockToolCluster.Children.Clear();
-        var dockStart = BuildClusterActionButton(DFIconKind.ArrowLeftToLine, "回到最左侧", ScrollToStart);
-        dockStart.Height = 44;
-        DockStartHost.Child = dockStart;
+        DockStartHost.Child = BuildDockJumpToStartButton();
         DockToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.LayoutVertical, "切换为竖版面板", ToggleLayout));
         DockToolCluster.Children.Add(BuildMoreMenuButton());
+    }
+
+    private Button BuildDockJumpToStartButton()
+    {
+        var icon = DFIcons.Make(DFIconKind.ArrowLeftToLine, 14, DFTheme.Brush("DFGlassLegibleTextBrush"), strokeWidth: 2.0);
+        var btn = new Button
+        {
+            Style = DFTheme.Style("DFGlassCapsuleButton"),
+            Width = 36,
+            Height = 36,
+            CornerRadius = new CornerRadius(18),
+            Content = icon,
+        };
+        ToolTipService.SetToolTip(btn, "回到最左侧");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, "回到最左侧");
+        btn.Click += (_, _) => ScrollToStart();
+        btn.PointerEntered += (_, _) =>
+        {
+            DismissHoverPreview(suppressPointer: false);
+            DockStartHost.Background = DFTheme.Brush("DFCardHoverBrush");
+            DockStartHost.BorderBrush = DFTheme.Brush("DFGlassBlockHoverBorderBrush");
+            btn.Content = DFIcons.Make(DFIconKind.ArrowLeftToLine, 14, DFTheme.Brush("DFPrimaryTextBrush"), strokeWidth: 2.0);
+        };
+        btn.PointerExited += (_, _) =>
+        {
+            DockStartHost.Background = DFTheme.Brush("DFGlassActivePillBrush");
+            DockStartHost.BorderBrush = DFTheme.Brush("DFGlassBlockBorderBrush");
+            btn.Content = DFIcons.Make(DFIconKind.ArrowLeftToLine, 14, DFTheme.Brush("DFGlassLegibleTextBrush"), strokeWidth: 2.0);
+        };
+        return btn;
     }
 
     private Button BuildModeIconButton(DFIconKind icon, string tooltip, bool active, Action onClick)
@@ -627,12 +657,15 @@ internal sealed partial class ClipboardHistoryWindow
         }
 
         DockEmptyHost.Visibility = Visibility.Collapsed;
-        DockStartHost.Visibility = DockRailScroll.Visibility = Visibility.Visible;
+        DockRailScroll.Visibility = Visibility.Visible;
 
         for (int i = 0; i < _filteredItems.Count; i++)
         {
             DockCardsRow.Children.Add(BuildDockCard(_filteredItems[i], i));
         }
+
+        UpdateDockJumpToStartVisibility();
+        DispatcherQueue.TryEnqueue(() => UpdateDockJumpToStartVisibility());
     }
 
     private UIElement BuildEmptyState()
@@ -919,6 +952,8 @@ internal sealed partial class ClipboardHistoryWindow
 
         // Top content area
         FrameworkElement contentElement;
+        TextBlock? dockBodyTextBlock = null;
+        string? dockBodyText = null;
         if (effectiveKind == "image")
         {
             var img = BuildCardImageElement(item, maxHeight: 158, decodeWidth: 480);
@@ -967,7 +1002,7 @@ internal sealed partial class ClipboardHistoryWindow
             var bodyText = string.IsNullOrWhiteSpace(item.Preview)
                 ? ClipboardPanelFormatting.PanelTitle(item)
                 : item.Preview;
-            contentElement = new TextBlock
+            var textBlock = new TextBlock
             {
                 Text = bodyText,
                 FontSize = 13,
@@ -978,6 +1013,9 @@ internal sealed partial class ClipboardHistoryWindow
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Top,
             };
+            dockBodyTextBlock = textBlock;
+            dockBodyText = bodyText;
+            contentElement = textBlock;
         }
         Grid.SetRow(contentElement, 0);
         layout.Children.Add(contentElement);
@@ -1021,7 +1059,16 @@ internal sealed partial class ClipboardHistoryWindow
 
         bodyHost.Children.Add(layout);
 
-        RegisterAndWireCard(item, card, wash, footerGrid, index, compact: true, isDockCard: true);
+        RegisterAndWireCard(
+            item,
+            card,
+            wash,
+            footerGrid,
+            index,
+            compact: true,
+            isDockCard: true,
+            dockBodyTextBlock: dockBodyTextBlock,
+            dockBodyText: dockBodyText);
         return card;
     }
 
@@ -1175,7 +1222,9 @@ internal sealed partial class ClipboardHistoryWindow
         Grid footerGrid,
         int index,
         bool compact = false,
-        bool isDockCard = false)
+        bool isDockCard = false,
+        TextBlock? dockBodyTextBlock = null,
+        string? dockBodyText = null)
     {
         var itemCopy = item;
         Border? shortcutBadge = null;
@@ -1208,6 +1257,8 @@ internal sealed partial class ClipboardHistoryWindow
             SelectionWash = wash,
             ShortcutBadge = shortcutBadge,
             ShortcutText = shortcutText,
+            DockBodyTextBlock = dockBodyTextBlock,
+            DockBodyText = dockBodyText,
         };
         _cardHandles[item.Id] = handle;
 

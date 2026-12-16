@@ -70,6 +70,7 @@ final class HistoryPanelModel: ObservableObject {
     @Published var isDockMode = false
     @Published var commandHeld = false
     @Published var dockRevealed = false
+    @Published private(set) var dockScrolledFromStart = false
     @Published var pasteTargetName: String?
     @Published var pendingDeleteEntry: HistoryEntry?
     @Published private(set) var previewingID: UUID?
@@ -186,6 +187,7 @@ final class HistoryPanelModel: ObservableObject {
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
+        dockScrolledFromStart = false
         reloadWorkflows()
         reload(immediate: true)
         dockRevealed = true
@@ -201,6 +203,7 @@ final class HistoryPanelModel: ObservableObject {
         self.favoritesOnly = favorites
         self.selectedKind = kind
         self.listID = listID
+        dockScrolledFromStart = false
         reload(immediate: true)
     }
 
@@ -715,10 +718,21 @@ final class HistoryPanelModel: ObservableObject {
         return true
     }
 
-    func dockCardHoverChanged(_ id: UUID, inside: Bool) {
+    func setDockScrolledFromStart(_ scrolled: Bool) {
+        let next = !rows.isEmpty && scrolled
+        guard dockScrolledFromStart != next else { return }
+        dockScrolledFromStart = next
+    }
+
+    func dockCardHoverChanged(_ id: UUID, inside: Bool, allowsPreview: Bool = true) {
         let nowMs = Self.nowMilliseconds()
         if inside {
             guard canTriggerDockHoverPreview else { return }
+            guard allowsPreview else {
+                let effect = dockHoverMachine.pointerEnteredNonPreviewCard(nowMs: nowMs)
+                applyDockHoverEffect(effect)
+                return
+            }
             let effect = dockHoverMachine.pointerEnteredCard(id, at: Self.currentPointer(), nowMs: nowMs)
             applyDockHoverEffect(effect)
         } else {
@@ -727,9 +741,10 @@ final class HistoryPanelModel: ObservableObject {
         }
     }
 
-    func dockCardHoverMoved(_ id: UUID) {
+    func dockCardHoverMoved(_ id: UUID, allowsPreview: Bool = true) {
+        guard allowsPreview else { return }
         guard dockHoverMachine.suppressedPointer != nil else { return }
-        dockCardHoverChanged(id, inside: true)
+        dockCardHoverChanged(id, inside: true, allowsPreview: true)
     }
 
     func dockHoverPreviewSurfaceChanged(inside: Bool) {
@@ -1063,6 +1078,7 @@ final class HistoryPanelModel: ObservableObject {
         commandHeld = false
         copying = false
         dockRevealed = false
+        dockScrolledFromStart = false
         if lastPanelEndedAt == nil { lastPanelEndedAt = Date() }
     }
 
@@ -1106,7 +1122,8 @@ struct HistoryPanelView: View {
 
     @AppStorage("deskfuse.clipboard.displayMode") private var displayModeRaw = ClipboardPresentation.list.rawValue
     @FocusState private var searchFocused: Bool
-    @State private var startRequest = 0
+    @State private var columnStartRequest = 0
+    @State private var dockStartRequest = 0
     @Namespace private var panelMotionNamespace
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1251,16 +1268,16 @@ struct HistoryPanelView: View {
             searchFocused = false
             model.dismissDockHoverPreview(suppressPointer: true)
             model.select(first.id)
-            startRequest += 1
+            columnStartRequest += 1
         } label: {
-            Image(systemName: model.isDockMode ? "arrow.left.to.line" : "arrow.up.to.line")
+            Image(systemName: "arrow.up.to.line")
                 .font(DFType.scaledIcon(12.5, weight: .medium))
                 .foregroundStyle(DFPalette.glassLegibleText(scheme))
-                .frame(width: 28, height: model.isDockMode ? 44 : 26)
+                .frame(width: 28, height: 26)
                 .contentShape(Capsule())
         }
         .buttonStyle(.dfPressScale)
-        .accessibilityLabel(model.isDockMode ? "回到最左侧" : "回到顶部")
+        .accessibilityLabel("回到顶部")
         .disabled(model.rows.isEmpty)
     }
 
@@ -1368,7 +1385,7 @@ struct HistoryPanelView: View {
                 guard let id, !model.isDockMode else { return }
                 proxy.scrollTo(id)
             }
-            .onChange(of: startRequest) { _, _ in
+            .onChange(of: columnStartRequest) { _, _ in
                 proxy.scrollTo("history-start", anchor: .top)
             }
         }
@@ -1459,16 +1476,7 @@ struct HistoryPanelView: View {
     private var dockLayout: some View {
         VStack(spacing: 0) {
             dockNavigation
-            HStack(spacing: 0) {
-                if !model.rows.isEmpty {
-                    DFGlassCapsuleTrack(padding: 0, legible: true) {
-                        jumpToStartButton
-                    }
-                    .padding(.leading, 8)
-                    .padding(.bottom, 10)
-                }
-                dockRail
-            }
+            dockRail
         }
     }
 
@@ -1522,11 +1530,11 @@ struct HistoryPanelView: View {
                                     onEditTitle: {
                                         model.requestTitleEdit(entry)
                                     },
-                                    onHoverChanged: { inside in
-                                        model.dockCardHoverChanged(entry.id, inside: inside)
+                                    onHoverChanged: { inside, allowsPreview in
+                                        model.dockCardHoverChanged(entry.id, inside: inside, allowsPreview: allowsPreview)
                                     },
-                                    onHoverMoved: {
-                                        model.dockCardHoverMoved(entry.id)
+                                    onHoverMoved: { allowsPreview in
+                                        model.dockCardHoverMoved(entry.id, allowsPreview: allowsPreview)
                                     }
                                 )
                                 .frame(width: 252, height: 234)
@@ -1547,11 +1555,28 @@ struct HistoryPanelView: View {
                                 .id(entry.id)
                             }
                         }
-                        .padding(.leading, 6)
-                        .padding(.trailing, 14)
+                        .padding(.horizontal, 14)
                         .padding(.top, 4)
                         .padding(.bottom, 14)
                         .id("history-start")
+                        .background {
+                            DockHorizontalScrollObserver(
+                                hasItems: !model.rows.isEmpty,
+                                isScrolledFromStart: model.dockScrolledFromStart,
+                                scrollToStartToken: dockStartRequest,
+                                onScrolledFromStartChanged: { scrolled in
+                                    guard model.dockScrolledFromStart != scrolled else { return }
+                                    withMotion(DFMotion.snappy) {
+                                        model.setDockScrolledFromStart(scrolled)
+                                    }
+                                },
+                                onFallbackScrollToStart: {
+                                    withMotion(DFMotion.settle) {
+                                        proxy.scrollTo("history-start", anchor: .leading)
+                                    }
+                                }
+                            )
+                        }
                         .historyInfiniteScroll(model.nextPage, axis: .horizontal, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -1559,15 +1584,50 @@ struct HistoryPanelView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .topLeading) {
+                if !model.rows.isEmpty && model.dockScrolledFromStart {
+                    DockJumpToStartFloatingButton(
+                        onAction: {
+                            guard let first = model.rows.first else { return }
+                            searchFocused = false
+                            model.dismissDockHoverPreview(suppressPointer: true)
+                            model.select(first.id)
+                            withMotion(DFMotion.snappy) {
+                                model.setDockScrolledFromStart(false)
+                            }
+                            dockStartRequest += 1
+                        },
+                        onHoverChanged: { inside in
+                            if inside {
+                                model.dismissDockHoverPreview(suppressPointer: false)
+                            }
+                        }
+                    )
+                    .padding(.leading, 14)
+                    .padding(.top, 103)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity
+                                .combined(with: .scale(scale: 0.84))
+                                .combined(with: .offset(x: -10))
+                    )
+                }
+            }
             .onAppear {
                 if let id = model.selection { proxy.scrollTo(id) }
+            }
+            .onChange(of: model.sessionID) { _, _ in
+                model.setDockScrolledFromStart(false)
+            }
+            .onChange(of: model.rows.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    model.setDockScrolledFromStart(false)
+                }
             }
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, model.isDockMode else { return }
                 proxy.scrollTo(id)
-            }
-            .onChange(of: startRequest) { _, _ in
-                proxy.scrollTo("history-start", anchor: .leading)
             }
         }
     }
@@ -2397,12 +2457,22 @@ private struct HistoryDockCard: View {
     let onSelect: () -> Void
     let onPaste: () -> Void
     let onEditTitle: () -> Void
-    let onHoverChanged: (Bool) -> Void
-    let onHoverMoved: () -> Void
+    let onHoverChanged: (Bool, Bool) -> Void
+    let onHoverMoved: (Bool) -> Void
+
+    private struct TextTruncationMeasurement: Equatable {
+        let entryID: UUID
+        let textLength: Int
+        let textHash: Int
+        let maxLines: Int
+        let ready: Bool
+        let truncated: Bool
+    }
 
     @State private var thumbnail: NSImage?
     @State private var loadingThumbnail = false
     @State private var hovering = false
+    @State private var textTruncationMeasurement: TextTruncationMeasurement?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -2414,6 +2484,39 @@ private struct HistoryDockCard: View {
     private var customTitle: String? {
         let trimmed = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+    private var textLineLimit: Int { customTitle != nil ? 5 : 6 }
+    private var bodyText: String {
+        entry.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? HistoryMasonryLayout.panelClipboardTitle(entry)
+            : entry.preview
+    }
+    private var isDefinitelyTruncatedText: Bool {
+        guard kind == .text else { return false }
+        return DockHoverPreviewTextPolicy.isDefinitelyTruncated(
+            preview: entry.preview,
+            textByteCount: entry.textByteCount,
+            maxLines: textLineLimit,
+            isLocal: entry.availability == .local
+        )
+    }
+    private var isCurrentTextMeasuredTruncated: Bool {
+        guard let measurement = textTruncationMeasurement,
+              measurement.ready,
+              measurement.entryID == entry.id,
+              measurement.textLength == bodyText.utf8.count,
+              measurement.textHash == bodyText.hashValue,
+              measurement.maxLines == textLineLimit else {
+            return false
+        }
+        return measurement.truncated
+    }
+    private var allowsHoverPreview: Bool {
+        DockHoverPreviewTextPolicy.shouldAllowHoverPreview(
+            isTextCard: kind == .text,
+            isDefinitelyTruncated: isDefinitelyTruncatedText,
+            isVisuallyTruncated: isCurrentTextMeasuredTruncated
+        )
     }
     private var metaLabel: String { HistoryMasonryLayout.dockMetaLabel(for: entry) }
     private var cardShape: RoundedRectangle {
@@ -2464,15 +2567,20 @@ private struct HistoryDockCard: View {
             case .active:
                 if !hovering {
                     hovering = true
-                    onHoverChanged(true)
+                    onHoverChanged(true, allowsHoverPreview)
                 } else {
-                    onHoverMoved()
+                    onHoverMoved(allowsHoverPreview)
                 }
             case .ended:
                 if hovering {
                     hovering = false
-                    onHoverChanged(false)
+                    onHoverChanged(false, allowsHoverPreview)
                 }
+            }
+        }
+        .onChange(of: allowsHoverPreview) { _, allowed in
+            if hovering {
+                onHoverChanged(true, allowed)
             }
         }
         .historyPanelContextMenu(menuContext)
@@ -2482,7 +2590,14 @@ private struct HistoryDockCard: View {
         .task(id: "\(entry.id.uuidString)-\(entry.lastUsedMilliseconds)-\(sessionID.uuidString)-\(entry.availability)") {
             await loadThumbnail()
         }
-        .onDisappear { thumbnail = nil; loadingThumbnail = false }
+        .onDisappear {
+            if hovering {
+                hovering = false
+                onHoverChanged(false, allowsHoverPreview)
+            }
+            thumbnail = nil
+            loadingThumbnail = false
+        }
     }
 
     private func fusedTitleHeader(_ title: String) -> some View {
@@ -2559,17 +2674,27 @@ private struct HistoryDockCard: View {
             }
             .padding(.top, 4)
         case .text:
-            let bodyText = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? HistoryMasonryLayout.panelClipboardTitle(entry)
-                : entry.preview
-            Text(bodyText)
-                .font(DFType.body)
-                .lineSpacing(2.5)
-                .lineLimit(customTitle != nil ? 5 : 6)
-                .truncationMode(.tail)
-                .multilineTextAlignment(.leading)
-                .foregroundStyle(Color.primary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            let displayText = bodyText
+            let maxLines = textLineLimit
+            let needsMeasurement = !isDefinitelyTruncatedText
+            DockCardMeasurableText(
+                text: displayText,
+                maxLines: maxLines,
+                measureTruncation: needsMeasurement,
+                onTruncationMeasured: { truncated in
+                    let next = TextTruncationMeasurement(
+                        entryID: entry.id,
+                        textLength: displayText.utf8.count,
+                        textHash: displayText.hashValue,
+                        maxLines: maxLines,
+                        ready: true,
+                        truncated: truncated
+                    )
+                    if textTruncationMeasurement != next {
+                        textTruncationMeasurement = next
+                    }
+                }
+            )
         }
     }
 
@@ -2850,5 +2975,301 @@ private struct HistoryDockCardAnchorView: NSViewRepresentable {
         var entryID: UUID?
         var onUnregister: (@MainActor (UUID, NSView) -> Void)?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+private struct DockJumpToStartFloatingButton: View {
+    let onAction: () -> Void
+    let onHoverChanged: (Bool) -> Void
+
+    @State private var hovering = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: onAction) {
+            Image(systemName: "arrow.left.to.line")
+                .font(DFType.scaledIcon(13.5, weight: .semibold))
+                .foregroundStyle(hovering ? Color.primary : DFPalette.glassLegibleText(scheme))
+                .offset(x: hovering && !reduceMotion ? -1.5 : 0)
+                .frame(width: 36, height: 36)
+                .background {
+                    Circle()
+                        .fill(hovering ? DFPalette.glassActivePill(scheme).opacity(0.22) : Color.clear)
+                }
+                .dfGlassPill(interactive: true)
+                .contentShape(Circle())
+        }
+        .buttonStyle(DFPressScaleButtonStyle(pressedScale: 0.94))
+        .scaleEffect(hovering && !reduceMotion ? 1.05 : 1)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: hovering)
+        .onHover { inside in
+            hovering = inside
+            onHoverChanged(inside)
+        }
+        .accessibilityLabel("回到最左侧")
+    }
+}
+
+private struct DockHorizontalScrollObserver: NSViewRepresentable {
+    let hasItems: Bool
+    let isScrolledFromStart: Bool
+    let scrollToStartToken: Int
+    let onScrolledFromStartChanged: @MainActor (Bool) -> Void
+    let onFallbackScrollToStart: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> ObserverNSView {
+        let view = ObserverNSView()
+        view.hasItems = hasItems
+        view.syncExternalScrolledState(isScrolledFromStart)
+        view.lastHandledStartToken = scrollToStartToken
+        view.onScrolledFromStartChanged = onScrolledFromStartChanged
+        view.onFallbackScrollToStart = onFallbackScrollToStart
+        return view
+    }
+
+    func updateNSView(_ view: ObserverNSView, context: Context) {
+        view.hasItems = hasItems
+        view.syncExternalScrolledState(isScrolledFromStart)
+        view.onScrolledFromStartChanged = onScrolledFromStartChanged
+        view.onFallbackScrollToStart = onFallbackScrollToStart
+        view.attachIfNeeded()
+        if view.lastHandledStartToken != scrollToStartToken {
+            view.lastHandledStartToken = scrollToStartToken
+            view.beginScrollToStartTransition()
+            DispatchQueue.main.async { [weak view] in
+                view?.scrollToStart()
+            }
+        } else {
+            DispatchQueue.main.async { [weak view] in
+                view?.syncOffset()
+            }
+        }
+    }
+
+    static func dismantleNSView(_ view: ObserverNSView, coordinator: Void) {
+        view.detach()
+    }
+
+    @MainActor
+    final class ObserverNSView: NSView {
+        var hasItems = false
+        var lastHandledStartToken = 0
+        var onScrolledFromStartChanged: (@MainActor (Bool) -> Void)?
+        var onFallbackScrollToStart: (@MainActor () -> Void)?
+
+        private weak var observedScrollView: NSScrollView?
+        private weak var observedClipView: NSClipView?
+        private weak var observedDocumentView: NSView?
+        private var lastReportedScrolled: Bool?
+        private var isAnimatingToStart = false
+        private var animationGeneration: UInt64 = 0
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func syncExternalScrolledState(_ scrolled: Bool) {
+            if !isAnimatingToStart {
+                lastReportedScrolled = scrolled
+            }
+        }
+
+        func beginScrollToStartTransition() {
+            isAnimatingToStart = true
+            lastReportedScrolled = false
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            if superview == nil {
+                detach()
+            } else {
+                attachIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncOffset()
+                }
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil {
+                detach()
+            } else {
+                attachIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncOffset()
+                }
+            }
+        }
+
+        func attachIfNeeded() {
+            guard let scrollView = enclosingScrollView else { return }
+            let clipView = scrollView.contentView
+            let documentView = scrollView.documentView
+            if observedScrollView === scrollView,
+               observedClipView === clipView,
+               observedDocumentView === documentView {
+                return
+            }
+            detach()
+            observedScrollView = scrollView
+            observedClipView = clipView
+            observedDocumentView = documentView
+
+            clipView.postsBoundsChangedNotifications = true
+            clipView.postsFrameChangedNotifications = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSView.boundsDidChangeNotification, object: clipView)
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSView.frameDidChangeNotification, object: clipView)
+            center.addObserver(self, selector: #selector(handleWillStartLiveScroll), name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSScrollView.didLiveScrollNotification, object: scrollView)
+            center.addObserver(self, selector: #selector(handleScrollNotification), name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
+            if let documentView {
+                documentView.postsFrameChangedNotifications = true
+                center.addObserver(self, selector: #selector(handleScrollNotification), name: NSView.frameDidChangeNotification, object: documentView)
+            }
+        }
+
+        func detach() {
+            NotificationCenter.default.removeObserver(self)
+            observedScrollView = nil
+            observedClipView = nil
+            observedDocumentView = nil
+            lastReportedScrolled = nil
+            isAnimatingToStart = false
+        }
+
+        @objc private func handleWillStartLiveScroll(_ notification: Notification) {
+            isAnimatingToStart = false
+            syncOffset()
+        }
+
+        @objc private func handleScrollNotification(_ notification: Notification) {
+            syncOffset()
+        }
+
+        func syncOffset() {
+            guard let scrollView = observedScrollView ?? enclosingScrollView else {
+                isAnimatingToStart = false
+                report(false)
+                return
+            }
+            let offset = Double(scrollView.contentView.bounds.origin.x + scrollView.contentInsets.left)
+            let scrolled = DockRailScrollPolicy.shouldShowJumpToStart(
+                horizontalOffset: offset,
+                hasItems: hasItems
+            )
+            if isAnimatingToStart {
+                if !scrolled {
+                    isAnimatingToStart = false
+                    report(false)
+                }
+                return
+            }
+            report(scrolled)
+        }
+
+        func scrollToStart() {
+            attachIfNeeded()
+            guard let scrollView = observedScrollView ?? enclosingScrollView else {
+                isAnimatingToStart = false
+                onFallbackScrollToStart?()
+                return
+            }
+            let clipView = scrollView.contentView
+            let target = NSPoint(x: -scrollView.contentInsets.left, y: clipView.bounds.origin.y)
+            report(false)
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                isAnimatingToStart = false
+                clipView.scroll(to: target)
+                scrollView.reflectScrolledClipView(clipView)
+                syncOffset()
+                return
+            }
+            animationGeneration &+= 1
+            let generation = animationGeneration
+            isAnimatingToStart = true
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.24
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                clipView.animator().setBoundsOrigin(target)
+            }, completionHandler: { [weak self, weak scrollView] in
+                MainActor.assumeIsolated {
+                    if let scrollView {
+                        scrollView.reflectScrolledClipView(scrollView.contentView)
+                    }
+                    guard let self, self.animationGeneration == generation else { return }
+                    self.isAnimatingToStart = false
+                    self.syncOffset()
+                }
+            })
+        }
+
+        private func report(_ scrolled: Bool) {
+            guard lastReportedScrolled != scrolled else { return }
+            lastReportedScrolled = scrolled
+            onScrolledFromStartChanged?(scrolled)
+        }
+    }
+}
+
+struct DockCardMeasurableText: View {
+    let text: String
+    let maxLines: Int
+    let measureTruncation: Bool
+    let onTruncationMeasured: (Bool) -> Void
+
+    private struct LayoutSnapshot: Equatable {
+        let textLength: Int
+        let textHash: Int
+        let maxLines: Int
+        let ready: Bool
+        let truncated: Bool
+    }
+
+    var body: some View {
+        let measureText = DockHoverPreviewTextPolicy.trimmingTrailingNewlines(text)
+        Text(text)
+            .font(DFType.body)
+            .lineSpacing(2.5)
+            .lineLimit(maxLines)
+            .truncationMode(.tail)
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(Color.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                if measureTruncation {
+                    GeometryReader { visibleProxy in
+                        let width = visibleProxy.size.width
+                        let visibleHeight = visibleProxy.size.height
+                        Text(measureText)
+                            .font(DFType.body)
+                            .lineSpacing(2.5)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .background {
+                                GeometryReader { fullProxy in
+                                    let fullHeight = fullProxy.size.height
+                                    let ready = width > 0 && visibleHeight > 0 && fullHeight > 0
+                                    let snapshot = LayoutSnapshot(
+                                        textLength: text.utf8.count,
+                                        textHash: text.hashValue,
+                                        maxLines: maxLines,
+                                        ready: ready,
+                                        truncated: ready && fullHeight > visibleHeight + 1.0
+                                    )
+                                    Color.clear.onChange(of: snapshot, initial: true) { _, next in
+                                        guard next.ready else { return }
+                                        onTruncationMeasured(next.truncated)
+                                    }
+                                }
+                            }
+                            .frame(width: width > 0 ? width : nil, alignment: .leading)
+                            .hidden()
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
     }
 }

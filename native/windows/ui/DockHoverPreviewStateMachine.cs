@@ -171,6 +171,30 @@ internal sealed class DockHoverPreviewStateMachine
         return new DockHoverEffect(DockHoverEffectKind.None);
     }
 
+    public DockHoverEffect PointerEnteredNonPreviewCard(long nowMs)
+    {
+        switch (_phase)
+        {
+            case DockHoverPhaseKind.Idle:
+                return new DockHoverEffect(DockHoverEffectKind.None);
+            case DockHoverPhaseKind.PendingOpen:
+                _phase = DockHoverPhaseKind.Idle;
+                _phaseItemId = null;
+                _deadlineMs = 0;
+                return new DockHoverEffect(DockHoverEffectKind.CancelTimer);
+            case DockHoverPhaseKind.Visible:
+            case DockHoverPhaseKind.HoveringPreview:
+            case DockHoverPhaseKind.PendingClose:
+                _phase = DockHoverPhaseKind.Idle;
+                _phaseItemId = null;
+                _deadlineMs = 0;
+                _lastClosedAtMs = nowMs;
+                return new DockHoverEffect(DockHoverEffectKind.Hide);
+            default:
+                return new DockHoverEffect(DockHoverEffectKind.None);
+        }
+    }
+
     public DockHoverEffect PointerEnteredPreview()
     {
         if (_phase is DockHoverPhaseKind.Visible or DockHoverPhaseKind.PendingClose)
@@ -302,5 +326,46 @@ internal sealed class DockHoverPreviewStateMachine
         int y = aboveBottom - h;
 
         return new RectInt32(x, y, w, h);
+    }
+
+    public const double DockJumpToStartThresholdDip = 12.0;
+
+    public static bool ShouldShowDockJumpToStart(
+        double horizontalOffset,
+        bool hasItems,
+        double thresholdDip = DockJumpToStartThresholdDip)
+        => hasItems && horizontalOffset > thresholdDip;
+
+    public static string NormalizeTextForPreviewComparison(string text)
+        => text.Replace("\r\n", "\n", StringComparison.Ordinal)
+               .Replace('\r', '\n')
+               .Trim();
+
+    public static bool IsDockTextFullyDisplayed(
+        string displayedText,
+        string? fullText,
+        bool isTextTrimmed,
+        bool requireFullTextMatch = false)
+    {
+        if (isTextTrimmed || string.IsNullOrWhiteSpace(displayedText))
+        {
+            return false;
+        }
+
+        if (requireFullTextMatch && string.IsNullOrWhiteSpace(fullText))
+        {
+            return false;
+        }
+
+        if (fullText is not null &&
+            !string.Equals(
+                NormalizeTextForPreviewComparison(fullText),
+                NormalizeTextForPreviewComparison(displayedText),
+                StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return true;
     }
 }

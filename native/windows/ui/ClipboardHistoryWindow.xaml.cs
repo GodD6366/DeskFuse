@@ -68,6 +68,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private readonly OrderedHistorySelection _batch = new();
     private bool _isDockMode;
     private bool _isGridMode;
+    private bool _isDockScrollingToStart;
     private bool _isDark;
     private bool _ctrlHeld;
     private bool _searchFocused;
@@ -169,8 +170,15 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
         // Forward vertical mouse wheel to horizontal scrolling in Dock rail and filter tab tracks.
         DockRailScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
+        DockRailScroll.ViewChanged += (_, e) => OnDockRailScrollViewChanged(e);
+        DockRailScroll.SizeChanged += (_, _) => UpdateDockJumpToStartVisibility();
         ColumnFilterScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
         DockFilterScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
+
+        var dockStartShadow = new ThemeShadow();
+        dockStartShadow.Receivers.Add(DockRailScroll);
+        DockStartHost.Shadow = dockStartShadow;
+        DockStartHost.Translation = new System.Numerics.Vector3(0, 0, 16);
     }
 
     public void Toggle(ClipboardHistoryData history, EngineState state, string theme, IntPtr target = default)
@@ -183,6 +191,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
         bool resume = _dismissedAtMs is long dismissed && NowMonotonicMs() - dismissed < PanelStateLifetimeMs;
         _captureMode = false;
+        _isDockScrollingToStart = false;
         DismissHoverPreview(suppressPointer: false);
         _pasteTarget = target != IntPtr.Zero ? target : GetForegroundWindow();
         if (_pasteTarget == _hwnd) _pasteTarget = IntPtr.Zero;
@@ -217,6 +226,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
         Root.UpdateLayout();
         cards.ChangeView(_isDockMode ? cardOffset : 0, _isDockMode ? 0 : cardOffset, null, disableAnimation: true);
         tabs.ChangeView(tabOffset, 0, null, disableAnimation: true);
+        UpdateDockJumpToStartVisibility(_isDockMode ? cardOffset : 0);
+        DispatcherQueue.TryEnqueue(() => UpdateDockJumpToStartVisibility());
         Activate();
         ReleaseInitialSearchFocus();
     }
@@ -313,6 +324,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _multiSelectByClick = false;
         _visible = false;
         _captureMode = false;
+        _isDockScrollingToStart = false;
         _ctrlHeld = false;
         DismissHoverPreview(suppressPointer: true);
         _previewWindow?.HidePreview();
@@ -337,9 +349,36 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void SyncModeVisibility()
     {
+        _isDockScrollingToStart = false;
         ColumnHost.Visibility = _isDockMode ? Visibility.Collapsed : Visibility.Visible;
         DockHost.Visibility = _isDockMode ? Visibility.Visible : Visibility.Collapsed;
+        UpdateDockJumpToStartVisibility();
         UpdateDockStatusToast();
+    }
+
+    private void OnDockRailScrollViewChanged(ScrollViewerViewChangedEventArgs e)
+    {
+        if (_isDockScrollingToStart)
+        {
+            if (!e.IsIntermediate ||
+                DockRailScroll.HorizontalOffset <= DockHoverPreviewStateMachine.DockJumpToStartThresholdDip)
+            {
+                _isDockScrollingToStart = false;
+                UpdateDockJumpToStartVisibility();
+            }
+            return;
+        }
+
+        UpdateDockJumpToStartVisibility();
+    }
+
+    private void UpdateDockJumpToStartVisibility(double? horizontalOffsetOverride = null)
+    {
+        double offset = horizontalOffsetOverride ?? DockRailScroll.HorizontalOffset;
+        bool visible = DockHoverPreviewStateMachine.ShouldShowDockJumpToStart(
+            offset,
+            hasItems: _isDockMode && _filteredItems.Count > 0);
+        DockStartHost.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ScrollToStart()
@@ -347,7 +386,12 @@ internal sealed partial class ClipboardHistoryWindow : Window
         DismissHoverPreview(suppressPointer: true);
         if (_filteredItems.Count > 0) SelectItem(_filteredItems[0].Id);
         var scroll = _isDockMode ? DockRailScroll : ColumnScroll;
-        scroll.ChangeView(0, 0, null, disableAnimation: true);
+        if (_isDockMode)
+        {
+            _isDockScrollingToStart = DockRailScroll.HorizontalOffset > DockHoverPreviewStateMachine.DockJumpToStartThresholdDip;
+            UpdateDockJumpToStartVisibility(horizontalOffsetOverride: 0);
+        }
+        scroll.ChangeView(0, 0, null, disableAnimation: !_isDockMode);
         FocusPanelSink();
     }
 
@@ -388,6 +432,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void SelectFilter(Filter next)
     {
         if (_activeFilter.Key == next.Key) return;
+        _isDockScrollingToStart = false;
         DismissHoverPreview(suppressPointer: true);
         _batch.Clear();
         _activeFilter = next;
@@ -414,6 +459,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void OnSearchTextChanged(TextBox source)
     {
         if (_syncingSearch) return;
+        _isDockScrollingToStart = false;
         DismissHoverPreview(suppressPointer: true);
         _cardLimit = CardPageSize;
         _batch.Clear();
@@ -657,9 +703,59 @@ internal sealed partial class ClipboardHistoryWindow : Window
         return _hoverPreviewWindow;
     }
 
+    private bool ShouldAllowDockHoverPreview(string itemId)
+    {
+        var item = _filteredItems.FirstOrDefault(i => i.Id == itemId);
+        if (item is null) return false;
+        var effectiveKind = ClipboardPanelFormatting.EffectiveKind(item);
+        if (effectiveKind is "image" or "link" or "file")
+        {
+            return true;
+        }
+
+        if (!_cardHandles.TryGetValue(itemId, out var handle) || handle.DockBodyTextBlock is null)
+        {
+            return true;
+        }
+
+        if (handle.DockBodyTextBlock.IsTextTrimmed)
+        {
+            return true;
+        }
+
+        var displayed = handle.DockBodyText ?? "";
+        if (string.IsNullOrWhiteSpace(item.Preview))
+        {
+            return true;
+        }
+
+        bool maybeTruncatedInStore = (item.IsRemote && item.ByteCount == 0) ||
+            item.Preview.EndsWith("…", StringComparison.Ordinal) ||
+            item.ByteCount > System.Text.Encoding.UTF8.GetByteCount(displayed);
+        if (maybeTruncatedInStore)
+        {
+            handle.DockFullTextMatchesPreview ??= DockHoverPreviewStateMachine.IsDockTextFullyDisplayed(
+                displayed,
+                _engine.GetHistoryText(item.Id),
+                isTextTrimmed: false,
+                requireFullTextMatch: true);
+            return !handle.DockFullTextMatchesPreview.Value;
+        }
+
+        return !DockHoverPreviewStateMachine.IsDockTextFullyDisplayed(
+            displayed,
+            fullText: null,
+            isTextTrimmed: false);
+    }
+
     private void OnDockCardPointerEntered(string itemId)
     {
         if (!CanShowDockHoverPreview()) return;
+        if (!ShouldAllowDockHoverPreview(itemId))
+        {
+            ExecuteHoverEffect(_hoverMachine.PointerEnteredNonPreviewCard(NowMonotonicMs()));
+            return;
+        }
         if (!GetCursorPos(out var cursor)) return;
         var effect = _hoverMachine.PointerEnteredCard(
             itemId,
@@ -1035,6 +1131,10 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (delta == 0) return;
 
         DismissHoverPreview(suppressPointer: true);
+        if (ReferenceEquals(sv, DockRailScroll))
+        {
+            _isDockScrollingToStart = false;
+        }
 
         // Vertical wheel translates cleanly to horizontal scroll (macOS forwardWheelToHorizontal parity).
         double step = props.IsHorizontalMouseWheel ? delta : -delta;
@@ -1158,6 +1258,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
         public required Border OrderBadge { get; init; }
         public Border? ShortcutBadge { get; init; }
         public TextBlock? ShortcutText { get; init; }
+        public TextBlock? DockBodyTextBlock { get; init; }
+        public string? DockBodyText { get; init; }
+        public bool? DockFullTextMatchesPreview { get; set; }
         public bool IsHovering { get; set; }
     }
 

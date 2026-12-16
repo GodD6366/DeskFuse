@@ -2,6 +2,7 @@ import AppKit
 @testable import DeskFuseApp
 import DeskFuseCore
 import Foundation
+import SwiftUI
 import Testing
 
 @MainActor
@@ -160,6 +161,185 @@ struct HistoryPanelInteractionTests {
         try await wait { panel.rows.first(where: { $0.id == entryID })?.favorite == false }
         let favoritesAfter = try await session.rows(query: "", favorites: true)
         #expect(!favoritesAfter.contains(where: { $0.id == entryID }))
+
+        try await runtime.close()
+    }
+
+    @Test func dockHoverPreviewSkipsFullyDisplayedTextCardAndHidesPrevious() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("df-panel-hover-\(UUID().uuidString)", isDirectory: true)
+        let board = NSPasteboard.withUniqueName()
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        defer {
+            board.releaseGlobally()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        runtime.start()
+        try await wait { runtime.isReady || runtime.startupError != nil }
+        let session = try #require(runtime.session)
+
+        let shortID = try await session.insertText("短文本")
+        let longID = try await session.insertText(String(repeating: "超长文本内容", count: 80))
+
+        let hostWindow = NSWindow(
+            contentRect: NSRect(x: 40, y: 40, width: 800, height: 320),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hostWindow.orderBack(nil)
+        defer { hostWindow.orderOut(nil) }
+
+        let panel = HistoryPanelModel(runtime: runtime)
+        panel.hostWindowProvider = { hostWindow }
+        defer { panel.release() }
+
+        panel.prepareForPresentation(dockMode: true, pasteTargetName: nil)
+        try await wait {
+            panel.rows.contains(where: { $0.id == shortID })
+                && panel.rows.contains(where: { $0.id == longID })
+        }
+
+        // Hovering a fully displayed text card must never activate hover preview.
+        panel.dockCardHoverChanged(shortID, inside: true, allowsPreview: false)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(panel.dockHoverActiveEntryID == nil)
+
+        // Hovering a truncated card activates hover preview after open delay,
+        // and moving to a fully displayed text card immediately hides it.
+        panel.dockCardHoverChanged(longID, inside: true, allowsPreview: true)
+        try await wait { panel.dockHoverActiveEntryID == longID }
+        panel.dockCardHoverChanged(shortID, inside: true, allowsPreview: false)
+        #expect(panel.dockHoverActiveEntryID == nil)
+
+        try await runtime.close()
+    }
+
+    @Test func dockCardMeasurableTextDetectsVisualWrappingTruncationAccurately() async throws {
+        _ = NSApplication.shared
+
+        func measure(_ text: String, maxLines: Int) async throws -> Bool {
+            var latest: Bool?
+            let host = NSHostingView(
+                rootView: DockCardMeasurableText(
+                    text: text,
+                    maxLines: maxLines,
+                    measureTruncation: true,
+                    onTruncationMeasured: { latest = $0 }
+                )
+                .frame(width: 226, alignment: .topLeading)
+            )
+            let window = NSWindow(
+                contentRect: NSRect(x: 40, y: 40, width: 252, height: 234),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.contentView = host
+            window.orderBack(nil)
+            defer { window.orderOut(nil) }
+            host.layoutSubtreeIfNeeded()
+            try await wait { latest != nil }
+            return try #require(latest as Bool?)
+        }
+
+        // Single short line fits completely.
+        #expect(!(try await measure("brew install deskfuse", maxLines: 6)))
+
+        // 6 short lines with trailing newline fit completely in 6 lines, but truncate in 5-line titled card.
+        let sixLines = "第 1 行\n第 2 行\n第 3 行\n第 4 行\n第 5 行\n第 6 行\n"
+        #expect(!(try await measure(sixLines, maxLines: 6)))
+        #expect(try await measure(sixLines, maxLines: 5))
+
+        // 3 explicit lines that wrap beyond 6 lines at 226pt width (matching screenshot scenario) truncate!
+        let wrappedLong = """
+        请将 https://shop44714196.youzan.com/shopping-mcp 新增为远程 MCP 服务（名称：yz-shop44714196）
+        Token:
+        O_d9I1z65VQJTcGvJ9D6o8pRaoLc1234567890abcdef1234567890
+        """
+        #expect(try await measure(wrappedLong, maxLines: 6))
+    }
+
+    @Test func dockJumpToStartFloatingButtonAppearsOnlyWhenHorizontallyScrolled() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("df-panel-jump-\(UUID().uuidString)", isDirectory: true)
+        let board = NSPasteboard.withUniqueName()
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        defer {
+            board.releaseGlobally()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        runtime.start()
+        try await wait { runtime.isReady || runtime.startupError != nil }
+        let session = try #require(runtime.session)
+
+        for index in 1...10 {
+            _ = try await session.insertText("横向卡片测试内容 #\(index)")
+        }
+
+        let controller = HistoryPanelController(runtime: runtime)
+        controller.autoDismissEnabled = false
+        defer { controller.teardown() }
+
+        controller.present(atPointer: false, statusButton: nil, forceDockMode: true)
+        controller.model.dockRevealed = true
+        try await wait { controller.model.rows.count == 10 }
+        try await Task.sleep(for: .milliseconds(250))
+
+        let rootView = try #require(controller.panelWindow?.contentView)
+
+        func findHorizontalScrollView(in view: NSView) -> NSScrollView? {
+            if let scrollView = view as? NSScrollView,
+               let doc = scrollView.documentView,
+               doc.frame.width > scrollView.contentView.bounds.width + 0.5,
+               doc.frame.height <= scrollView.contentView.bounds.height + 0.5 {
+                return scrollView
+            }
+            for child in view.subviews {
+                if let found = findHorizontalScrollView(in: child) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        func hasVisibleFloatingJumpButtonView(in view: NSView) -> Bool {
+            if view.isHidden || view.alphaValue <= 0.01 {
+                return false
+            }
+            if abs(view.frame.width - 36) < 1 && abs(view.frame.height - 36) < 1 {
+                return true
+            }
+            return view.subviews.contains(where: hasVisibleFloatingJumpButtonView(in:))
+        }
+
+        let scrollView = try #require(findHorizontalScrollView(in: rootView))
+        // Initially at the leftmost edge -> floating jump-to-start button must be hidden.
+        #expect(scrollView.contentView.bounds.origin.x <= 1)
+        #expect(!controller.model.dockScrolledFromStart)
+        #expect(!hasVisibleFloatingJumpButtonView(in: rootView))
+
+        // Scroll right past threshold -> model flips true and 36x36 floating button mounts in overlay.
+        scrollView.contentView.scroll(to: NSPoint(x: 240, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await wait { controller.model.dockScrolledFromStart && hasVisibleFloatingJumpButtonView(in: rootView) }
+
+        // Scroll back to leftmost edge -> model flips false and floating button disappears cleanly.
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await wait { !controller.model.dockScrolledFromStart && !hasVisibleFloatingJumpButtonView(in: rootView) }
+
+        // Scroll right again, then switch to an empty filter -> floating button hides and stays hidden.
+        scrollView.contentView.scroll(to: NSPoint(x: 240, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try await wait { controller.model.dockScrolledFromStart && hasVisibleFloatingJumpButtonView(in: rootView) }
+
+        controller.model.selectFilter(favorites: true)
+        try await wait { controller.model.rows.isEmpty && !controller.model.dockScrolledFromStart && !hasVisibleFloatingJumpButtonView(in: rootView) }
 
         try await runtime.close()
     }
