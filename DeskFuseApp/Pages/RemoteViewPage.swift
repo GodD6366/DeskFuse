@@ -80,7 +80,7 @@ struct RemoteViewPage: View {
                 ContentUnavailableView {
                     Label("还没有已配对的电脑", systemImage: "laptopcomputer")
                 } description: {
-                    Text("先在设备页完成配对并连接另一台电脑，即可打开远程桌面。连接 Mac 时还可以单独打开远程应用。")
+                    Text("先在设备页完成配对并连接另一台电脑，即可打开远程桌面或独立应用窗口。")
                 } actions: {
                     Button("打开设备页", action: openDevices)
                         .buttonStyle(.df(.primary))
@@ -149,12 +149,10 @@ struct RemoteViewPage: View {
             }
 
             if let link = selectedRemoteLink {
-                let busy = link.loadingDisplays || (link.supportsVirtualDisplayAndApplications && link.loadingApplications)
+                let busy = link.loadingDisplays || link.loadingApplications
                 Button {
                     link.refreshDisplays()
-                    if link.supportsVirtualDisplayAndApplications {
-                        link.refreshApplications()
-                    }
+                    link.refreshApplications()
                 } label: {
                     if busy {
                         ProgressView().controlSize(.mini)
@@ -168,7 +166,7 @@ struct RemoteViewPage: View {
                     Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
                 }
                 .disabled(busy)
-                .accessibilityLabel(link.supportsVirtualDisplayAndApplications ? "刷新屏幕与应用" : "刷新屏幕")
+                .accessibilityLabel("刷新屏幕与应用")
             }
         }
         .frame(height: 34)
@@ -320,7 +318,7 @@ private struct RemotePeerUnavailableView: View {
                     Text(
                         unsupported
                             ? "请在两台设备上升级到同一版本的 DeskFuse 并重新连接。"
-                            : "连接这台电脑后，可在这里预览并打开它的屏幕桌面；连接 Mac 时还可以将应用以独立窗口拉到本机运行。"
+                            : "连接这台电脑后，可在这里预览远程桌面，也可以单独打开支持的应用窗口。"
                     )
                     .font(DFType.detail)
                     .foregroundStyle(DFPalette.secondaryText(scheme))
@@ -421,7 +419,7 @@ private struct RemotePeerWorkspaceView: View {
                 id: "error:\(groupID)",
                 groupID: groupID,
                 peerName: link.peerName,
-                kind: .error(notice, supportsVirtualDisplay: link.supportsVirtualDisplayAndApplications)
+                kind: .error(notice, supportsVirtualDisplay: link.supportsVirtualDisplay)
             )]
         }
         return [
@@ -431,7 +429,7 @@ private struct RemotePeerWorkspaceView: View {
                 peerName: link.peerName,
                 kind: .headless(
                     virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID),
-                    supportsVirtualDisplay: link.supportsVirtualDisplayAndApplications
+                    supportsVirtualDisplay: link.supportsVirtualDisplay
                 )
             ),
         ]
@@ -464,8 +462,8 @@ private struct RemotePeerWorkspaceView: View {
     var body: some View {
         RemoteUnifiedWorkspace(
             peerName: link.peerName,
-            supportsVirtualDisplay: link.supportsVirtualDisplayAndApplications,
-            supportsApplications: link.supportsVirtualDisplayAndApplications,
+            supportsVirtualDisplay: link.supportsVirtualDisplay,
+            supportsApplications: !link.isWindowsHost || !link.applications.isEmpty || link.loadingApplications || link.applicationsNotice != nil,
             displayEntries: displayEntries,
             selectedDisplayID: $selectedDisplayID,
             virtualDesktopOpen: windows.hasVirtualDesktopOpen(for: link.peerID),
@@ -523,8 +521,7 @@ private struct RemotePeerWorkspaceView: View {
                 link.refreshDisplays()
             }
         }
-        if link.supportsVirtualDisplayAndApplications,
-           link.applications.isEmpty && !link.loadingApplications && link.applicationsNotice == nil {
+        if link.applications.isEmpty && !link.loadingApplications && link.applicationsNotice == nil {
             link.refreshApplications()
         }
     }
@@ -1456,7 +1453,7 @@ struct RemoteApplicationsCatalog: View {
             ContentUnavailableView {
                 Label("暂无可打开的远程应用", systemImage: "macwindow.on.rectangle")
             } description: {
-                Text(notice ?? "点击右上角刷新，读取对端 Mac 上运行中和已安装的桌面应用。")
+                Text(notice ?? "点击右上角刷新，读取对端运行中和已安装的桌面应用。")
             } actions: {
                 Button("刷新应用", action: refresh)
                     .buttonStyle(.df(.primary))

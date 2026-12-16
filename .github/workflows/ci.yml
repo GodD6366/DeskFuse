@@ -94,6 +94,25 @@ jobs:
         # do not compete for CPU and sockets.
         run: ./native/windows/scripts/test-windows-protocol.sh
 
+  # Interop tests on macOS use the devhost, which excludes the Win32 host.
+  windows-native:
+    name: Windows native host build
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'interop'
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Windows host and native bridge
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          command -v cmake >/dev/null || brew install cmake
+          command -v x86_64-w64-mingw32-g++ >/dev/null || brew install mingw-w64
+          native/windows/scripts/build-openssl-win.sh 3.5.4
+          native/windows/scripts/build-native-core.sh
+
   # WinUI 3 界面由托管 Windows runner 执行与打包一致的 dotnet publish，
   # 合并前可从 Actions 选择 PR 分支手动运行。
   windows-ui:

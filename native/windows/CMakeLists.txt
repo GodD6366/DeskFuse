@@ -42,10 +42,10 @@ if(WIN32)
         URL_HASH SHA256=370baf73845ac516a7acb53394ebf889ca947f7826a0e74f8f8c332b3627adb5
         DOWNLOAD_NAME msquic-sdk.zip)
     FetchContent_MakeAvailable(msquic_sdk)
-    target_sources(dfw-core PRIVATE src/common/quic_client.cpp)
+    target_sources(dfw-core PRIVATE src/common/quic_client.cpp src/app/remote_apps.cpp)
     target_include_directories(dfw-core PRIVATE "${msquic_sdk_SOURCE_DIR}/build/native/include")
     target_link_libraries(dfw-core PUBLIC OpenSSL::SSL OpenSSL::Crypto ws2_32 iphlpapi crypt32 bcrypt user32 gdi32 advapi32
-        ole32 windowscodecs d3d11 dxgi mfplat mfuuid wmcodecdspuuid)
+        ole32 shell32 uuid dwmapi windowscodecs d3d11 dxgi mfplat mfuuid wmcodecdspuuid)
     target_compile_definitions(dfw-core PUBLIC _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
     add_library(dfw-platform-win STATIC src/platform/platform_win.cpp)
     target_include_directories(dfw-platform-win PUBLIC src)

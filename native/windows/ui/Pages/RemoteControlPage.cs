@@ -658,7 +658,7 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
             AppStatus.Child = empty;
         }
         else if (_loading) AppStatus.Child = Status("正在读取应用列表…", _state.DisplayPeerName, true);
-        else AppStatus.Child = Status("暂无可打开的远程应用", "独立应用窗口需要对端 Mac 支持。可点击右上角刷新。", icon: DFIconKind.Grid);
+        else AppStatus.Child = Status("暂无可打开的远程应用", "请在对端打开应用后刷新，或检查对端是否支持独立窗口采集。", icon: DFIconKind.Grid);
     }
 
     private void OpenApplication(object sender, RoutedEventArgs e)
