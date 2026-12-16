@@ -1,5 +1,9 @@
-# actionlint 1.7.12 needs this extra label for GitHub's standard Xcode 27 image.
-# https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+# actionlint 1.7.12 validates self-hosted runner labels against this allowlist.
+# Keep all other runner-label checks enabled; do not accept arbitrary labels.
 self-hosted-runner:
   labels:
+    - self-hosted
+    - macOS
+    - ARM64
+    - deskfuse-macos
     - xcode-27

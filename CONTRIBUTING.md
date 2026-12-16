@@ -27,7 +27,7 @@ python3 -m unittest discover -s scripts/tests -v
 
 ## CI 与 Actions 规则
 
-CI 和发布均运行在 GitHub 标准托管 runner 上。Developer ID 签名和公证只在发行任务中执行。
+CI 静态检查与发布汇总在 GitHub 托管 `ubuntu-24.04` 上运行，Windows UI/安装包在托管 `windows-latest` 上运行，macOS 构建、测试、Windows 核心交叉编译以及 Developer ID 签名与公证运行在自托管 Apple Silicon macOS runner 上。
 
 - **PR 默认只检查代码**。同仓库、fork 和 Dependabot 的 PR 统一在 Ubuntu 上检查工作流、仓库边界、凭据泄漏和 UI 令牌。仅变更站点、Cask 或 Pages 工作流的 PR 也会提交 `Workflow and repository checks` 结果。
 - **手动验证**。在 [Actions → CI](https://github.com/GodD6366/DeskFuse/actions/workflows/ci.yml) 选择 Run workflow 和待测分支。`build` 编译 Swift 与 WinUI 3，`interop` 追加 C++ 和跨端互通，`full` 还运行全部 Swift 测试。外部 fork 的代码须先审阅，再放到本仓库分支运行。
@@ -37,7 +37,7 @@ CI 和发布均运行在 GitHub 标准托管 runner 上。Developer ID 签名和
 - **凭据落盘**：`actions/checkout` 默认设置 `persist-credentials: false`；需要 `git push` 的 job 才例外。签名材料在 `always()` 步骤中清理。
 - **依赖固定**：第三方 action 一律使用完整 commit SHA 并在注释中标注版本，由 Dependabot 升级；CI 工具下载必须校验 SHA-256。
 - **构建缓存**：SwiftPM 的 `.build/` 与并行 worker 的 `.build-workers/` 都在仓库内且被忽略，按 job 或子目录隔离，不要在 runner 上共享同一个 scratch 目录。
-- **runner 标签**：macOS 使用 GitHub 托管的 `xcode-27`。更换镜像时同步更新 CI、发行工作流、`config/distribution.json` 和 actionlint 的标签配置。
+- **runner 标签**：macOS 任务使用自托管 Apple Silicon 标签组合 `[self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]`。新增或更换自托管标签时同步更新 CI、发行工作流、`config/distribution.json` 与 `.github/actionlint.yaml`。
 
 ## 结构和变更边界
 

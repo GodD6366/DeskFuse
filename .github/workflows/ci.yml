@@ -1,7 +1,7 @@
 name: CI
 
 on:
-  # 站点与 cask 的 main 推送由独立的 Pages workflow 处理。
+  # 站点与 cask 的 main 推送由独立的 Pages workflow 处理，不占用自托管 runner。
   push:
     branches: [main]
     paths-ignore: ['web/**', 'Casks/**', '.github/workflows/pages.yml']
@@ -54,12 +54,12 @@ jobs:
     # release.py accepts only the complete test job, never the daily build.
     name: ${{ needs.static.outputs.mode == 'full' && 'macOS arm64 checks' || 'macOS arm64 build' }}
     if: github.event_name != 'pull_request'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 90
     steps:
-      - name: Verify GitHub-hosted Apple Silicon toolchain
+      - name: Verify self-hosted Apple Silicon toolchain
         run: |
-          test "${{ runner.environment }}" = github-hosted
+          test "${{ runner.environment }}" = self-hosted
           test "$(uname -m)" = arm64
           xcodebuild -version
           swift --version
@@ -98,7 +98,7 @@ jobs:
   windows-native:
     name: Windows native host build
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'interop'
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,6 +108,7 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
+          test "${{ runner.environment }}" = self-hosted
           command -v cmake >/dev/null || brew install cmake
           command -v x86_64-w64-mingw32-g++ >/dev/null || brew install mingw-w64
           native/windows/scripts/build-openssl-win.sh 3.5.4

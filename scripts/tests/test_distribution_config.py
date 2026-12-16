@@ -32,19 +32,29 @@ class DistributionConfigTests(unittest.TestCase):
         (self.directory / "active.json").write_text(json.dumps(self.active))
         return MODULE["load"](self.root)
 
-    def test_hosted_macos_jobs_match_distribution(self):
+    def test_self_hosted_macos_jobs_match_distribution(self):
         root = Path(__file__).resolve().parents[2]
         runner = MODULE["load"](root)["macos_runner"]
-        self.assertEqual(runner, ["xcode-27"])
-        for workflow, jobs in (("ci", ["macos"]), ("release", ["macos-arm64", "macos-x86_64", "windows-core"])):
+        expected = ["self-hosted", "macOS", "ARM64", "deskfuse-macos", "xcode-27"]
+        self.assertEqual(runner, expected)
+        runs_on = f"[{', '.join(runner)}]"
+        actionlint = (root / ".github/actionlint.yaml").read_text()
+        for label in expected:
+            self.assertIn(f"    - {label}\n", actionlint)
+        for workflow, jobs in (("ci", ["macos", "windows-native"]), ("release", ["macos-arm64", "macos-x86_64", "windows-core"])):
             text = (root / ".github/workflows" / f"{workflow}.yml").read_text()
-            self.assertNotIn("self-hosted", text)
             for job in jobs:
                 with self.subTest(workflow=workflow, job=job):
                     block = text.split(f"\n  {job}:\n", 1)[1]
                     block = re.split(r"\n  [^ ]", block, maxsplit=1)[0]
-                    self.assertIn(f"    runs-on: {runner[0]}\n", block)
-                    self.assertIn("runner.environment", block)
+                    self.assertIn(f"    runs-on: {runs_on}\n", block)
+                    self.assertIn('test "${{ runner.environment }}" = self-hosted', block)
+                    if workflow == "ci":
+                        self.assertNotIn("github.event_name == 'pull_request'", block)
+                        self.assertTrue(
+                            "github.event_name != 'pull_request'" in block
+                            or "github.event_name == 'workflow_dispatch'" in block
+                        )
                     if job == "windows-core":
                         self.assertLess(block.index("brew install mingw-w64"), block.index("build-openssl-win.sh"))
 
