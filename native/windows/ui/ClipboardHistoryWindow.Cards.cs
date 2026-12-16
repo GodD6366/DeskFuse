@@ -201,8 +201,8 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildToolClusters()
     {
-        // Vertical panel tool cluster: [List | Grid] | [LayoutToggle] [More ...]
         ColumnToolCluster.Children.Clear();
+        ColumnToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.ArrowUpToLine, "回到顶部", ScrollToStart));
         ColumnToolCluster.Children.Add(BuildModeIconButton(DFIconKind.List, "列表视图", active: !_isGridMode, () => SetGridMode(false)));
         ColumnToolCluster.Children.Add(BuildModeIconButton(DFIconKind.Grid, "两列瀑布流", active: _isGridMode, () => SetGridMode(true)));
         ColumnToolCluster.Children.Add(new Border
@@ -216,8 +216,8 @@ internal sealed partial class ClipboardHistoryWindow
         ColumnToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.LayoutDock, "切换为横版面板", ToggleLayout));
         ColumnToolCluster.Children.Add(BuildMoreMenuButton());
 
-        // Dock tool cluster: [LayoutToggle] [More ...]
         DockToolCluster.Children.Clear();
+        DockToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.ArrowLeftToLine, "回到最左侧", ScrollToStart));
         DockToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.LayoutVertical, "切换为竖版面板", ToggleLayout));
         DockToolCluster.Children.Add(BuildMoreMenuButton());
     }
@@ -692,7 +692,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private Border BuildVerticalRowCard(ClipboardItem item, int index)
     {
-        bool selected = item.Id == _selectedItemId;
+        bool selected = IsCardSelected(item.Id);
         var effectiveKind = ClipboardPanelFormatting.EffectiveKind(item);
         var tint = DFTheme.ClipTintBrush(effectiveKind);
 
@@ -787,19 +787,10 @@ internal sealed partial class ClipboardHistoryWindow
         Grid.SetColumn(leftMeta, 0);
         footerGrid.Children.Add(leftMeta);
 
-        Border? shortcutBadge = null;
-        TextBlock? shortcutText = null;
-        if (index < 9)
-        {
-            (shortcutBadge, shortcutText) = BuildShortcutMicroBadge(index, selected);
-            Grid.SetColumn(shortcutBadge, 1);
-            footerGrid.Children.Add(shortcutBadge);
-        }
-
         inner.Children.Add(footerGrid);
         bodyHost.Children.Add(inner);
 
-        RegisterAndWireCard(item, card, wash, shortcutBadge, shortcutText);
+        RegisterAndWireCard(item, card, wash, footerGrid, index);
         return card;
     }
 
@@ -807,7 +798,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private Border BuildVerticalGridCard(ClipboardItem item, int index)
     {
-        bool selected = item.Id == _selectedItemId;
+        bool selected = IsCardSelected(item.Id);
         var effectiveKind = ClipboardPanelFormatting.EffectiveKind(item);
         var tint = DFTheme.ClipTintBrush(effectiveKind);
 
@@ -897,19 +888,10 @@ internal sealed partial class ClipboardHistoryWindow
         Grid.SetColumn(leftMeta, 0);
         footerGrid.Children.Add(leftMeta);
 
-        Border? shortcutBadge = null;
-        TextBlock? shortcutText = null;
-        if (index < 9)
-        {
-            (shortcutBadge, shortcutText) = BuildShortcutMicroBadge(index, selected, compact: true);
-            Grid.SetColumn(shortcutBadge, 1);
-            footerGrid.Children.Add(shortcutBadge);
-        }
-
         inner.Children.Add(footerGrid);
         bodyHost.Children.Add(inner);
 
-        RegisterAndWireCard(item, card, wash, shortcutBadge, shortcutText);
+        RegisterAndWireCard(item, card, wash, footerGrid, index, compact: true);
         return card;
     }
 
@@ -917,7 +899,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private Border BuildDockCard(ClipboardItem item, int index)
     {
-        bool selected = item.Id == _selectedItemId;
+        bool selected = IsCardSelected(item.Id);
         var effectiveKind = ClipboardPanelFormatting.EffectiveKind(item);
         var tint = DFTheme.ClipTintBrush(effectiveKind);
 
@@ -1032,21 +1014,12 @@ internal sealed partial class ClipboardHistoryWindow
         Grid.SetColumn(leftMeta, 0);
         footerGrid.Children.Add(leftMeta);
 
-        Border? shortcutBadge = null;
-        TextBlock? shortcutText = null;
-        if (index < 9)
-        {
-            (shortcutBadge, shortcutText) = BuildShortcutMicroBadge(index, selected, compact: true);
-            Grid.SetColumn(shortcutBadge, 1);
-            footerGrid.Children.Add(shortcutBadge);
-        }
-
         Grid.SetRow(footerGrid, 1);
         layout.Children.Add(footerGrid);
 
         bodyHost.Children.Add(layout);
 
-        RegisterAndWireCard(item, card, wash, shortcutBadge, shortcutText, isDockCard: true);
+        RegisterAndWireCard(item, card, wash, footerGrid, index, compact: true, isDockCard: true);
         return card;
     }
 
@@ -1197,15 +1170,25 @@ internal sealed partial class ClipboardHistoryWindow
         ClipboardItem item,
         Border card,
         Border wash,
-        Border? shortcutBadge,
-        TextBlock? shortcutText,
+        Grid footerGrid,
+        int index,
+        bool compact = false,
         bool isDockCard = false)
     {
         var itemCopy = item;
+        Border? shortcutBadge = null;
+        TextBlock? shortcutText = null;
+        if (index < 9)
+        {
+            (shortcutBadge, shortcutText) = BuildShortcutMicroBadge(index, IsCardSelected(item.Id), compact);
+            Grid.SetColumn(shortcutBadge, 1);
+            footerGrid.Children.Add(shortcutBadge);
+        }
+
         var order = new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
-            CornerRadius = new CornerRadius(10), MinWidth = 20, Height = 20, Margin = new Thickness(6),
+            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+            CornerRadius = new CornerRadius(10), MinWidth = 20, Height = 20, Padding = new Thickness(3, 0, 3, 0),
             BorderThickness = new Thickness(1), BorderBrush = DFTheme.Brush("DFBorderBrush"),
             IsHitTestVisible = false, Visibility = Visibility.Collapsed,
             Child = new TextBlock
@@ -1214,7 +1197,8 @@ internal sealed partial class ClipboardHistoryWindow
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
             },
         };
-        ((Grid)card.Child).Children.Add(order);
+        Grid.SetColumn(order, 1);
+        footerGrid.Children.Add(order);
         var handle = new CardVisualHandle
         {
             OrderBadge = order,
@@ -1228,7 +1212,7 @@ internal sealed partial class ClipboardHistoryWindow
         card.PointerEntered += (_, _) =>
         {
             handle.IsHovering = true;
-            if (_selectedItemId != itemCopy.Id)
+            if (_selectedItemId != itemCopy.Id && !_batch.Contains(itemCopy.Id))
             {
                 card.BorderBrush = DFTheme.Brush("DFGlassBlockHoverBorderBrush");
             }
@@ -1247,7 +1231,7 @@ internal sealed partial class ClipboardHistoryWindow
         card.PointerExited += (_, _) =>
         {
             handle.IsHovering = false;
-            if (_selectedItemId != itemCopy.Id)
+            if (_selectedItemId != itemCopy.Id && !_batch.Contains(itemCopy.Id))
             {
                 card.BorderBrush = DFTheme.Brush("DFGlassBlockBorderBrush");
             }
@@ -1285,15 +1269,19 @@ internal sealed partial class ClipboardHistoryWindow
         };
     }
 
-    private void ApplyCardSelectionVisual(CardVisualHandle handle, bool selected)
+    private bool IsCardSelected(string id) => _batchMode ? _batch.Contains(id) : id == _selectedItemId;
+
+    private void ApplyCardSelectionVisual(CardVisualHandle handle, string id)
     {
+        bool selected = IsCardSelected(id);
+        bool focused = id == _selectedItemId;
         handle.CardBorder.Background = selected
             ? DFTheme.Brush("DFGlassSelectedBlockFillBrush")
             : DFTheme.Brush("DFGlassBlockFillBrush");
-        handle.CardBorder.BorderBrush = selected
+        handle.CardBorder.BorderBrush = selected || focused
             ? DFTheme.Brush("DFAccentBrush")
             : (handle.IsHovering ? DFTheme.Brush("DFGlassBlockHoverBorderBrush") : DFTheme.Brush("DFGlassBlockBorderBrush"));
-        handle.CardBorder.BorderThickness = new Thickness(selected ? 2 : 1);
+        handle.CardBorder.BorderThickness = new Thickness(focused ? 2 : selected ? 1.5 : 1);
         handle.SelectionWash.Visibility = selected ? Visibility.Visible : Visibility.Collapsed;
 
         if (handle.ShortcutBadge is not null && handle.ShortcutText is not null)
@@ -1314,7 +1302,7 @@ internal sealed partial class ClipboardHistoryWindow
         {
             if (handle.ShortcutBadge is not null)
             {
-                bool selected = id == _selectedItemId;
+                bool selected = IsCardSelected(id);
                 handle.ShortcutBadge.Opacity = (selected || _ctrlHeld) ? 1.0 : 0.72;
             }
         }
