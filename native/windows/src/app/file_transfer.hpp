@@ -25,6 +25,7 @@ struct FileTransferCallbacks {
     std::function<void()> ensureBulk;        // 请求建立 Bulk 连接（本机监听并通知对端，或拨向对端）
     std::function<bool(const Bytes&)> sendBulk;       // 入队一条 Bulk 文件消息；队列满返回 false
     std::function<bool(std::size_t)> reserveBulk;     // 为一条分块消息预留队列空间与限速额度（成功即扣费）
+    std::function<void(const std::string&, const char*, const char*)> log;
 };
 
 enum class FileTransferPhase {

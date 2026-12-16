@@ -202,6 +202,7 @@ struct EngineCommand {
         forgetAllPeers,
         waitForPeerConnection,
         createListWithItem,
+        diagnostic,
     };
     Kind kind = Kind::disconnect;
     std::string host;
@@ -220,6 +221,7 @@ struct EngineCommand {
     std::string itemId;
     std::vector<std::string> itemIds;
     std::string auxText;
+    std::string diagnosticLevel;
     std::function<void(std::uint32_t)> clipboardCopyResult;
     std::uint64_t historyCutoffMs = 0;
     std::uint64_t historyRevision = 0;
@@ -260,6 +262,7 @@ class Engine {
     void start();
     void stop();
     void post(EngineCommand command);
+    void postDiagnostic(const char* category, const std::string& event, const char* level);
     EngineSnapshot snapshot();
     std::uint64_t snapshotRevision() const {
         return snapshotRevision_.load(std::memory_order_acquire);
@@ -767,6 +770,7 @@ class Engine {
     std::uint64_t wallpaperRevision_ = 0;
 
     std::deque<std::string> log_;
+    std::uint64_t nextLogPrune_ = 0;
     std::string lastSnapshotSignature_;
 };
 

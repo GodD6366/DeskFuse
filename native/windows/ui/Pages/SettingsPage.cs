@@ -182,7 +182,9 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var startup = LoginStartup.Read();
         var loginSwitch = MakeSwitch(startup == true, enabled =>
         {
-            if (LoginStartup.Set(enabled)) return;
+            var saved = LoginStartup.Set(enabled);
+            _shell.Engine.LogEvent("settings", enabled ? "login-enable" : "login-disable", !saved);
+            if (saved) return;
             _shell.ShowToast("无法保存登录启动设置，请检查系统启动项权限");
             Rebuild();
         });
@@ -197,8 +199,10 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         AutomationProperties.SetName(awake, "保持唤醒");
         awake.SelectionChanged += (_, _) =>
         {
-            if (awake.SelectedIndex < 0 || awake.SelectedIndex == _shell.KeepAwakeMode ||
-                _shell.SetKeepAwakeMode(awake.SelectedIndex)) return;
+            if (awake.SelectedIndex < 0 || awake.SelectedIndex == _shell.KeepAwakeMode) return;
+            var saved = _shell.SetKeepAwakeMode(awake.SelectedIndex);
+            _shell.Engine.LogEvent("settings", "keep-awake", !saved);
+            if (saved) return;
             awake.SelectedIndex = _shell.KeepAwakeMode;
             _shell.ShowToast("无法应用保持唤醒设置，已恢复原选项");
         };
@@ -308,6 +312,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         };
         void ReportShortcutResult(string? message)
         {
+            _shell.Engine.LogEvent("settings", "history-shortcut", message is not null);
             if (message is null) { Rebuild(); return; }
             shortcutError.Text = message;
             shortcutError.Visibility = Visibility.Visible;
@@ -407,9 +412,10 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         };
         try
         {
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && age.SelectedIndex >= 0 && size.SelectedIndex >= 0 &&
-                _shell.SetHistoryPolicy(days[age.SelectedIndex], capacity[size.SelectedIndex], ocr.IsOn))
-                Rebuild();
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || age.SelectedIndex < 0 || size.SelectedIndex < 0) return;
+            var saved = _shell.SetHistoryPolicy(days[age.SelectedIndex], capacity[size.SelectedIndex], ocr.IsOn);
+            _shell.Engine.LogEvent("settings", "history-policy", !saved);
+            if (saved) Rebuild();
         }
         catch (System.Runtime.InteropServices.COMException) { _shell.ShowToast("请先关闭其他对话框。"); }
     }
@@ -470,7 +476,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 ("最近 30 分钟", TimeSpan.FromMinutes(30)),
                 ("最近 1 小时", TimeSpan.FromHours(1)),
                 ("今天（本地零点起）", TimeSpan.Zero),
-                ("全部保留日志", null),
+                ("近 7 天保留日志", null),
             };
             var picker = new ComboBox { Header = "日志范围", HorizontalAlignment = HorizontalAlignment.Stretch };
             foreach (var range in ranges) picker.Items.Add(range.Label);
@@ -500,11 +506,13 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 $"input_role={state.InputRoleState}\ninput_allowed={state.InputAllowed}\ncontrolling={state.Controlling}\n" +
                 $"controlled={state.ControlledByMac}\nreceiver_paused={state.PeerReceiverPaused}";
             await System.Threading.Tasks.Task.Run(() => DiagnosticArchive.Export(root, folder, since, now, summary));
+            _shell.Engine.LogEvent("diagnostics", "exported");
             _shell.OpenFolderInExplorer(folder);
             _shell.ShowToast("已导出诊断日志，可将压缩包发给支持人员");
         }
         catch (Exception)
         {
+            _shell.Engine.LogEvent("diagnostics", "export-failed", true);
             _shell.ShowToast("导出失败，请打开日志目录复制 deskfuse.log");
         }
         finally { _exporting = false; }
@@ -588,7 +596,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             MakeSettingRow("反馈问题", "打开 GitHub 问题页面。诊断日志可在下方单独导出。", feedback),
             MakeSettingRow("官方网站与支持", "", links),
-            Disclosure("诊断日志", "可按最近 5 分钟、30 分钟、1 小时或今天导出 ZIP", _logsExpanded, value => _logsExpanded = value, BuildLogs()),
+            Disclosure("诊断日志", "最多保留 7 天，自动清理过期日志。可按时段导出 ZIP。", _logsExpanded, value => _logsExpanded = value, BuildLogs()),
         }));
 
         // This Windows device info

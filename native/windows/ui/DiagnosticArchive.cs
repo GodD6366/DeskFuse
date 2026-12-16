@@ -26,8 +26,7 @@ internal static class DiagnosticArchive
             }
             using (var archive = ZipFile.Open(temporary, ZipArchiveMode.Create))
             {
-                if (since.HasValue) WriteInterval(archive, logs, since.Value, now, summary);
-                else WriteAll(archive, logs);
+                WriteLogs(archive, logs, since, now, summary);
             }
             File.Move(temporary, destination);
         }
@@ -45,47 +44,27 @@ internal static class DiagnosticArchive
         catch (FileNotFoundException) { return null; }
     }
 
-    private static void WriteAll(ZipArchive archive, List<FileStream> files)
+    private static void WriteLogs(ZipArchive archive, List<FileStream> files, DateTimeOffset? since, DateTimeOffset now, string summary)
     {
-        if (files.Count == 0) throw new IOException();
-        foreach (var input in files)
-        {
-            using var output = archive.CreateEntry(Path.GetFileName(input.Name)).Open();
-            input.CopyTo(output);
-        }
-    }
-
-    private static void WriteInterval(ZipArchive archive, List<FileStream> files, DateTimeOffset since, DateTimeOffset now, string summary)
-    {
+        // Always enforce retention at export, even between scheduled cleanup passes.
+        var start = since ?? now.AddDays(-7);
         int count = 0;
         var timeline = new StringBuilder();
-        using (var logs = new StreamWriter(archive.CreateEntry("recent-logs.txt").Open()))
+        if (since.HasValue)
         {
-            logs.WriteLine($"# DeskFuse 诊断日志（{since:O} 至 {now:O}）");
-            // Continuation lines inherit their UTC entry header's time and category.
+            using var logs = new StreamWriter(archive.CreateEntry("recent-logs.txt").Open());
+            logs.WriteLine($"# DeskFuse 诊断日志（{start:O} 至 {now:O}）");
+            foreach (var input in files)
+                count += CopyEntries(input, logs, timeline, start, now);
+            if (count == 0) logs.WriteLine("（该时间段内没有日志）");
+        }
+        else
+        {
             foreach (var input in files)
             {
-                using var reader = new StreamReader(input);
-                bool included = false, focused = false;
-                while (reader.ReadLine() is string line)
-                {
-                    if (line.Length >= 25 && line[24] == ' ' && DateTimeOffset.TryParseExact(
-                        line.AsSpan(0, 24), "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture,
-                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var timestamp))
-                    {
-                        included = timestamp >= since && timestamp <= now;
-                        if (!included) continue;
-                        ++count;
-                        var category = line.IndexOf(" app [", 25, StringComparison.Ordinal);
-                        focused = category >= 0 && (line.AsSpan(category + 5).StartsWith("[network] ") ||
-                                                    line.AsSpan(category + 5).StartsWith("[input] "));
-                    }
-                    if (!included) continue;
-                    logs.WriteLine(line);
-                    if (focused) timeline.AppendLine(line);
-                }
+                using var output = new StreamWriter(archive.CreateEntry(Path.GetFileName(input.Name)).Open());
+                count += CopyEntries(input, output, timeline, start, now);
             }
-            if (count == 0) logs.WriteLine("（该时间段内没有日志）");
         }
         using (var events = new StreamWriter(archive.CreateEntry("connection-input.txt").Open()))
         {
@@ -94,6 +73,33 @@ internal static class DiagnosticArchive
         }
         using var details = new StreamWriter(archive.CreateEntry("summary.txt").Open());
         details.WriteLine(summary);
-        details.WriteLine($"generated_at={now:O}\nrecent_from={since:O}\ntime_zone={TimeZoneInfo.Local.Id}\nrecent_entries={count}");
+        details.WriteLine($"generated_at={now:O}\nrecent_from={start:O}\ntime_zone={TimeZoneInfo.Local.Id}\nrecent_entries={count}");
+    }
+
+    private static int CopyEntries(FileStream input, StreamWriter output, StringBuilder timeline,
+                                   DateTimeOffset start, DateTimeOffset now)
+    {
+        int count = 0;
+        // Continuation lines inherit their UTC entry header's time and category.
+        using var reader = new StreamReader(input);
+        bool included = false, focused = false;
+        while (reader.ReadLine() is string line)
+        {
+            if (line.Length >= 25 && line[24] == ' ' && DateTimeOffset.TryParseExact(
+                line.AsSpan(0, 24), "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var timestamp))
+            {
+                included = timestamp >= start && timestamp <= now;
+                if (!included) continue;
+                ++count;
+                var category = line.IndexOf(" app [", 25, StringComparison.Ordinal);
+                focused = category >= 0 && (line.AsSpan(category + 5).StartsWith("[network] ") ||
+                                            line.AsSpan(category + 5).StartsWith("[input] "));
+            }
+            if (!included) continue;
+            output.WriteLine(line);
+            if (focused) timeline.AppendLine(line);
+        }
+        return count;
     }
 }

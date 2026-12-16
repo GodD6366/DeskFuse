@@ -145,6 +145,7 @@ final class SharedFileShelf {
             do {
                 try await link.session.offerSharedShelf(itemID: item.id, url: item.url)
             } catch {
+                DFLog.warning("shelf", "\(link.session.logTag) offer failed errorType=\(type(of: error))")
                 if link.revision == revision, link.sent.remove(item.id) != nil, permits(link) {
                     shelf?.report("“\(item.url.lastPathComponent)”未能同步到\(link.session.peer.name)。请移除后重新拖入。")
                 }
@@ -222,6 +223,7 @@ final class SharedFileShelf {
             shelf?.addRemote([item.url])
             for other in links.values where other !== link && permits(other) { offer(item, to: other) }
         case let .failed(id, message):
+            DFLog.warning("shelf", "\(session.logTag) receive failed")
             link.preparing.remove(id); updatePreparing()
             link.sent.remove(id)
             shelf?.report(message)

@@ -63,6 +63,7 @@ void FileShelf::stopSharing() {
 }
 void FileShelf::setPeerParticipation(bool enabled) {
     if (!binding_ || peer_ == enabled) return;
+    if (callbacks_.log) callbacks_.log(enabled ? "对端已开启共享" : "对端已关闭共享", "INFO", "shelf");
     peer_ = enabled;
     if (!peer_) stopSharing(); else if (participating()) beginSharing();
 }
@@ -94,6 +95,7 @@ void FileShelf::announce(const Entry& entry) {
     jobs_[entry.id] = std::move(job);
 }
 void FileShelf::add(const std::vector<std::string>& paths) {
+    const auto before = entries_.size();
     for (const auto& raw : paths) {
         auto path = fromUtf8(raw).lexically_normal();
         std::error_code ec;
@@ -106,6 +108,8 @@ void FileShelf::add(const std::vector<std::string>& paths) {
         entries_.push_back({randomUuid(), path, true, is_directory(type)});
         ++revision_; error_.clear(); announce(entries_.back());
     }
+    if (callbacks_.log) callbacks_.log("添加 requested=" + std::to_string(paths.size()) + " before=" + std::to_string(before) +
+                                       " after=" + std::to_string(entries_.size()), "INFO", "shelf");
 }
 void FileShelf::erase(const Uuid& id) {
     if (auto it = jobs_.find(id); it != jobs_.end()) { it->second->cancel(); jobs_.erase(it); }
@@ -118,19 +122,25 @@ void FileShelf::erase(const Uuid& id) {
     if (std::erase_if(entries_, [&](const auto& entry) { return entry.id == id; })) ++revision_;
 }
 void FileShelf::remove(const std::vector<std::string>& ids) {
+    const auto before = entries_.size();
     for (const auto& raw : ids) if (auto id = parseUuid(raw)) {
         const auto it = std::ranges::find(entries_, *id, &Entry::id);
         if (it == entries_.end()) continue;
         if (participating() && (!it->local || advertised_.contains(*id))) signal(it->local ? 9 : 8, *id);
         erase(*id);
     }
+    if (callbacks_.log) callbacks_.log("移除 requested=" + std::to_string(ids.size()) + " before=" + std::to_string(before) +
+                                       " after=" + std::to_string(entries_.size()), "INFO", "shelf");
 }
 std::optional<std::filesystem::path> FileShelf::path(const std::string& raw) const {
     const auto id = parseUuid(raw);
     if (id) for (const auto& entry : entries_) if (entry.id == *id) return entry.path;
     return {};
 }
-void FileShelf::error(std::string value) { error_ = std::move(value); ++revision_; }
+void FileShelf::error(std::string value) {
+    if (callbacks_.log && !value.empty() && value != error_) callbacks_.log("暂存操作失败", "WARN", "shelf");
+    error_ = std::move(value); ++revision_;
+}
 Json FileShelf::snapshot() const {
     Json::Array entries;
     for (const auto& entry : entries_) entries.emplace_back(Json::Object{{"id", uuidString(entry.id)},

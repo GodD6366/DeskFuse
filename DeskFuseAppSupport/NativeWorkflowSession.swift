@@ -293,6 +293,7 @@ public actor NativeWorkflowSession {
         generation &+= 1
         let runGeneration = generation
         let previous = activeRun
+        DFLog.info("workflows", "run=\(runGeneration) started replacingPrevious=\(previous != nil)")
         previous?.cancellation.cancel()
         let cancellation = WorkflowCancellationToken()
         let executor = self.executor
@@ -322,8 +323,10 @@ public actor NativeWorkflowSession {
                 result.lease?.close()
                 throw WorkflowError.cancelled
             }
+            DFLog.info("workflows", "run=\(runGeneration) completed")
             return result
         } catch {
+            DFLog.warning("workflows", "run=\(runGeneration) stopped superseded=\(generation != runGeneration) errorType=\(type(of: error))")
             if runGeneration == generation, activeRun?.generation == runGeneration {
                 activeRun = nil
             }

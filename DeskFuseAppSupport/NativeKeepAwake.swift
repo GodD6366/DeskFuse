@@ -45,7 +45,10 @@ public final class NativeKeepAwake: ObservableObject {
     public func select(_ mode: Mode) {
         expiry?.cancel()
         expiry = nil
-        if self.mode != mode { self.mode = mode }
+        if self.mode != mode {
+            self.mode = mode
+            DFLog.info("system", "keep awake mode=\(mode)")
+        }
         reconcileAssertion()
         if case let .manual(duration) = mode, let limit = duration.limit {
             let deadline = now().advanced(by: limit)
@@ -89,7 +92,7 @@ public final class NativeKeepAwake: ObservableObject {
             &id
         )
         guard result == kIOReturnSuccess else {
-            NSLog("DeskFuse: unable to prevent idle sleep (IOReturn %d)", result)
+            DFLog.warning("system", "keep awake acquire failed code=\(result)")
             return nil
         }
         return id
@@ -98,7 +101,7 @@ public final class NativeKeepAwake: ObservableObject {
     private nonisolated static func releaseIdleSleepAssertion(_ id: IOPMAssertionID) {
         let result = IOPMAssertionRelease(id)
         if result != kIOReturnSuccess {
-            NSLog("DeskFuse: unable to release idle sleep assertion (IOReturn %d)", result)
+            DFLog.warning("system", "keep awake release failed code=\(result)")
         }
     }
 }

@@ -152,20 +152,44 @@ public actor HistorySession {
     public func remove(_ id: UUID, options: HistoryRemovalOptions = []) async throws {
         try requireOpen()
         try await store.remove(id, options: options)
+        DFLog.info("history", "removed single item")
     }
     @discardableResult
     public func remove(_ ids: [UUID], options: HistoryRemovalOptions = []) async throws -> HistoryRemovalResult {
         try requireOpen()
-        return try await store.remove(ids, options: options)
+        let result = try await store.remove(ids, options: options)
+        DFLog.info("history", "removed=\(result.removedIDs.count) protected=\(result.skippedProtectedIDs.count) missing=\(result.missingIDs.count)")
+        return result
     }
     public func markUsed(_ id: UUID) async throws { try requireOpen(); try await store.markUsed(id) }
-    public func setTitle(_ id: UUID, title: String?) async throws { try requireOpen(); try await store.setTitle(id, title: title) }
+    public func setTitle(_ id: UUID, title: String?) async throws {
+        try requireOpen()
+        try await store.setTitle(id, title: title)
+        DFLog.info("collections", "title changed")
+    }
     public func lists() async throws -> [HistoryList] { try requireOpen(); return try await store.lists() }
     public func list(_ id: String) async throws -> HistoryListContents { try requireOpen(); return try await store.list(id) }
-    public func createList(name: String) async throws -> HistoryList { try requireOpen(); return try await store.createList(name: name) }
-    public func renameList(_ id: String, to name: String) async throws { try requireOpen(); try await store.renameList(id, to: name) }
-    public func deleteList(_ id: String) async throws { try requireOpen(); try await store.deleteList(id) }
-    public func addListMember(_ historyID: UUID, to listID: String) async throws { try requireOpen(); try await store.addListMember(historyID, to: listID) }
+    public func createList(name: String) async throws -> HistoryList {
+        try requireOpen()
+        let created = try await store.createList(name: name)
+        DFLog.info("collections", "list created")
+        return created
+    }
+    public func renameList(_ id: String, to name: String) async throws {
+        try requireOpen()
+        try await store.renameList(id, to: name)
+        DFLog.info("collections", "list renamed")
+    }
+    public func deleteList(_ id: String) async throws {
+        try requireOpen()
+        try await store.deleteList(id)
+        DFLog.info("collections", "list deleted")
+    }
+    public func addListMember(_ historyID: UUID, to listID: String) async throws {
+        try requireOpen()
+        try await store.addListMember(historyID, to: listID)
+        DFLog.info("collections", "list member added")
+    }
     /// User-initiated cleanup for a recent window. Favorites, custom titles,
     /// list members, protected entries and collection-sync tombstones remain.
     public func previewRecentHistory(days: UInt32) async throws -> ClipboardHistoryStore.RecentCleanupPreview {
@@ -176,10 +200,16 @@ public actor HistorySession {
     @discardableResult
     public func clearRecentHistory(_ preview: ClipboardHistoryStore.RecentCleanupPreview) async throws -> Int? {
         try requireOpen()
-        return try await store.clearRecentHistory(preview)
+        let count = try await store.clearRecentHistory(preview)
+        DFLog.info("history", "cleanup removed=\(count ?? 0) previewExpired=\(count == nil)")
+        return count
     }
 
-    public func removeListMember(_ historyID: UUID, from listID: String) async throws { try requireOpen(); try await store.removeListMember(historyID, from: listID) }
+    public func removeListMember(_ historyID: UUID, from listID: String) async throws {
+        try requireOpen()
+        try await store.removeListMember(historyID, from: listID)
+        DFLog.info("collections", "list member removed")
+    }
     public func collectionSyncSnapshot(includePayloads: Bool = true) async throws -> ClipboardCollectionSyncSnapshot {
         try requireOpen()
         return try await store.collectionSyncSnapshot(includePayloads: includePayloads)
@@ -238,7 +268,9 @@ public actor HistorySession {
             guard !result.fileURLs.isEmpty else { throw error }
             try Task.checkCancellation()
             try requireOpen()
-            return try await store.recordFiles(.local(result.fileURLs), names: result.fileURLs.map(\.lastPathComponent), sourceAppID: sourceAppID)
+            let historyID = try await store.recordFiles(.local(result.fileURLs), names: result.fileURLs.map(\.lastPathComponent), sourceAppID: sourceAppID)
+            DFLog.info("clipboard", "files recorded count=\(result.fileURLs.count) automatic=\(automaticSync)")
+            return historyID
         }
         try Task.checkCancellation()
         guard !closed else { throw HistoryError.cancelled }
@@ -246,6 +278,7 @@ public actor HistorySession {
             throw ClipboardCaptureError.ownPublication
         }
         let historyID = try await store.storeMaterialized(snapshot, sourceAppID: sourceAppID)
+        DFLog.info("clipboard", "recorded formats=\(snapshot.offer.representations.count) automatic=\(automaticSync)")
         return historyID
     }
 
@@ -640,20 +673,30 @@ public actor HistorySession {
             return cached
         }
         guard !closed else { throw LocalOCRError.unavailable }
-        let result = try await textRecognizer.recognize(bytes)
+        let result: OCRWorkerResult
+        do { result = try await textRecognizer.recognize(bytes) }
+        catch {
+            let reason = (error as? LocalOCRError).map { String(describing: $0) } ?? String(describing: Swift.type(of: error))
+            DFLog.warning("ocr", "recognition failed reason=\(reason)")
+            throw error
+        }
         if workerMeasurements.count == 32 { workerMeasurements.removeFirst() }
         workerMeasurements.append(result.measurement)
         try Task.checkCancellation()
         guard !closed else { throw LocalOCRError.unavailable }
         let recognized = HistoryRecognizedText(imageSHA256: representation.sha256, text: result.text, truncated: result.truncated)
         try await store.recordRecognizedText(recognized, for: id)
+        DFLog.info("ocr", "recognized elapsedMs=\(result.measurement.elapsedMilliseconds) truncated=\(result.truncated)")
         return recognized
     }
     public func pendingOCRHistoryIDs(limit: Int = 32) async throws -> [UUID] {
         try requireOpen()
         return try await store.pendingOCRHistoryIDs(limit: limit)
     }
-    public func favorite(_ id: UUID, mode: HistoryFavorite) async throws { try await store.favorite(id, mode: mode) }
+    public func favorite(_ id: UUID, mode: HistoryFavorite) async throws {
+        try await store.favorite(id, mode: mode)
+        DFLog.info("collections", "favorite mode=\(mode)")
+    }
     public func protect(_ id: UUID) async throws -> UUID { try await store.protectCurrent(id) }
     public func release(_ token: UUID) async throws { try await store.releaseProtection(token) }
     public func reconcileCurrent(offerID: UUID?) async throws -> UUID? { try await store.reconcileCurrent(offerID: offerID) }
