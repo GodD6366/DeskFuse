@@ -104,7 +104,7 @@ internal sealed partial class ClipboardHistoryWindow
         };
         panel.Children.Add(new TextBlock
         {
-            Text = _batchMode ? $"按序粘贴 · {_batch.Count}" : "粘贴",
+            Text = IsBatchMode ? $"按序粘贴 · {_batch.Count}" : "粘贴",
             FontSize = 12.5,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryCtaFgBrush"),
@@ -217,7 +217,9 @@ internal sealed partial class ClipboardHistoryWindow
         ColumnToolCluster.Children.Add(BuildMoreMenuButton());
 
         DockToolCluster.Children.Clear();
-        DockToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.ArrowLeftToLine, "回到最左侧", ScrollToStart));
+        var dockStart = BuildClusterActionButton(DFIconKind.ArrowLeftToLine, "回到最左侧", ScrollToStart);
+        dockStart.Height = 44;
+        DockStartHost.Child = dockStart;
         DockToolCluster.Children.Add(BuildClusterActionButton(DFIconKind.LayoutVertical, "切换为竖版面板", ToggleLayout));
         DockToolCluster.Children.Add(BuildMoreMenuButton());
     }
@@ -452,7 +454,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void UpdatePasteButtonState()
     {
-        bool enabled = _batchMode ? _batch.Count > 0 : SelectedItem is not null;
+        bool enabled = IsBatchMode ? _batch.Count > 0 : SelectedItem is not null;
         ColumnPasteButton.IsEnabled = enabled;
         DockPasteButton.IsEnabled = enabled;
     }
@@ -618,14 +620,14 @@ internal sealed partial class ClipboardHistoryWindow
 
         if (_filteredItems.Count == 0)
         {
-            DockRailScroll.Visibility = Visibility.Collapsed;
+            DockStartHost.Visibility = DockRailScroll.Visibility = Visibility.Collapsed;
             DockEmptyHost.Visibility = Visibility.Visible;
             DockEmptyHost.Children.Add(BuildEmptyState());
             return;
         }
 
         DockEmptyHost.Visibility = Visibility.Collapsed;
-        DockRailScroll.Visibility = Visibility.Visible;
+        DockStartHost.Visibility = DockRailScroll.Visibility = Visibility.Visible;
 
         for (int i = 0; i < _filteredItems.Count; i++)
         {
@@ -1246,11 +1248,24 @@ internal sealed partial class ClipboardHistoryWindow
             FocusPanelSink();
             bool extending = IsKeyDown(VirtualKey.Shift);
             SelectItem(itemCopy.Id, extending: extending);
-            if (!extending && (_batchMode || IsKeyDown(VirtualKey.Control))) ToggleChecked(itemCopy.Id);
+            if (extending) return;
+            if (_multiSelectByClick || IsKeyDown(VirtualKey.Control))
+            {
+                ToggleChecked(itemCopy.Id);
+            }
+            else if (_batch.Count > 0)
+            {
+                _batch.Clear();
+                RefreshBatch();
+            }
         };
         card.DoubleTapped += (_, e) =>
         {
-            if (_batchMode) { e.Handled = true; return; }
+            if (IsBatchMode || IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift))
+            {
+                e.Handled = true;
+                return;
+            }
             SelectItem(itemCopy.Id, scrollIntoView: false, followPreview: false);
             CommitItem(itemCopy, paste: true, plainText: false);
             e.Handled = true;
@@ -1269,7 +1284,7 @@ internal sealed partial class ClipboardHistoryWindow
         };
     }
 
-    private bool IsCardSelected(string id) => _batchMode ? _batch.Contains(id) : id == _selectedItemId;
+    private bool IsCardSelected(string id) => IsBatchMode ? _batch.Contains(id) : id == _selectedItemId;
 
     private void ApplyCardSelectionVisual(CardVisualHandle handle, string id)
     {
