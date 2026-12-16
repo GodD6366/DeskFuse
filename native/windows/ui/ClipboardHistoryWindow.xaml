@@ -38,13 +38,15 @@
                             BorderThickness="1"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Center">
-                        <ScrollViewer x:Name="ColumnFilterScroll"
-                                      HorizontalScrollMode="Auto"
-                                      HorizontalScrollBarVisibility="Hidden"
-                                      VerticalScrollMode="Disabled"
-                                      VerticalScrollBarVisibility="Disabled">
-                            <StackPanel x:Name="ColumnFilterTabs" Orientation="Horizontal" Spacing="2" />
-                        </ScrollViewer>
+                        <Border CornerRadius="13">
+                            <ScrollViewer x:Name="ColumnFilterScroll"
+                                          HorizontalScrollMode="Auto"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollMode="Disabled"
+                                          VerticalScrollBarVisibility="Disabled">
+                                <StackPanel x:Name="ColumnFilterTabs" Orientation="Horizontal" Spacing="2" />
+                            </ScrollViewer>
+                        </Border>
                     </Border>
 
                     <Border x:Name="ColumnToolTrack"
@@ -206,13 +208,15 @@
                         BorderThickness="1"
                         HorizontalAlignment="Left"
                         VerticalAlignment="Center">
-                    <ScrollViewer x:Name="DockFilterScroll"
-                                  HorizontalScrollMode="Auto"
-                                  HorizontalScrollBarVisibility="Hidden"
-                                  VerticalScrollMode="Disabled"
-                                  VerticalScrollBarVisibility="Disabled">
-                        <StackPanel x:Name="DockFilterTabs" Orientation="Horizontal" Spacing="2" />
-                    </ScrollViewer>
+                    <Border CornerRadius="13">
+                        <ScrollViewer x:Name="DockFilterScroll"
+                                      HorizontalScrollMode="Auto"
+                                      HorizontalScrollBarVisibility="Hidden"
+                                      VerticalScrollMode="Disabled"
+                                      VerticalScrollBarVisibility="Disabled">
+                            <StackPanel x:Name="DockFilterTabs" Orientation="Horizontal" Spacing="2" />
+                        </ScrollViewer>
+                    </Border>
                 </Border>
 
                 <!-- Connected Peer Stat Pill -->

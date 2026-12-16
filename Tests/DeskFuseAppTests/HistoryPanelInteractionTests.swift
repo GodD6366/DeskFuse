@@ -343,4 +343,70 @@ struct HistoryPanelInteractionTests {
 
         try await runtime.close()
     }
+
+    @Test func verticalFilterCapsuleScrollsInsideIntactTrackWhenOverflowing() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("df-panel-filter-capsule-\(UUID().uuidString)", isDirectory: true)
+        let board = NSPasteboard.withUniqueName()
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        defer {
+            board.releaseGlobally()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        runtime.start()
+        try await wait { runtime.isReady || runtime.startupError != nil }
+        let session = try #require(runtime.session)
+
+        _ = try await session.insertText("竖屏顶部胶囊测试条目")
+
+        let controller = HistoryPanelController(runtime: runtime)
+        controller.autoDismissEnabled = false
+        defer { controller.teardown() }
+
+        func findHorizontalScrollView(in view: NSView) -> NSScrollView? {
+            if let scrollView = view as? NSScrollView,
+               let doc = scrollView.documentView,
+               doc.frame.width > scrollView.contentView.bounds.width + 0.5,
+               doc.frame.height <= scrollView.contentView.bounds.height + 0.5 {
+                return scrollView
+            }
+            for child in view.subviews {
+                if let found = findHorizontalScrollView(in: child) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        controller.present(atPointer: false, statusButton: nil, forceDockMode: false)
+        try await wait { !controller.model.rows.isEmpty }
+        try await Task.sleep(for: .milliseconds(200))
+
+        let rootView = try #require(controller.panelWindow?.contentView)
+        // With only built-in tabs (all/image/favorites), ViewThatFits chooses the compact non-scrolling capsule.
+        #expect(findHorizontalScrollView(in: rootView) == nil)
+
+        // Add custom lists so tabs overflow the vertical header's available width (matching BUG/APP screenshot).
+        _ = try await session.createList(name: "BUG")
+        _ = try await session.createList(name: "APP")
+        _ = try await session.createList(name: "DESIGN")
+        controller.model.reload(immediate: true)
+        try await wait { controller.model.lists.count == 3 }
+        try await wait { findHorizontalScrollView(in: rootView) != nil }
+
+        let filterScroll = try #require(findHorizontalScrollView(in: rootView))
+        #expect(abs(filterScroll.frame.height - 32) <= 2.5)
+        let doc = try #require(filterScroll.documentView)
+        #expect(doc.frame.width > filterScroll.contentView.bounds.width + 10)
+
+        // Scrolling inside the intact capsule track moves horizontally to the trailing end cleanly.
+        let maxX = max(0, doc.frame.width - filterScroll.contentView.bounds.width)
+        filterScroll.contentView.scroll(to: NSPoint(x: maxX, y: 0))
+        filterScroll.reflectScrolledClipView(filterScroll.contentView)
+        #expect(filterScroll.contentView.bounds.origin.x > 1)
+
+        try await runtime.close()
+    }
 }
