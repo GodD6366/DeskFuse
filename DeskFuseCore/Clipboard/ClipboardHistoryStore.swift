@@ -161,6 +161,9 @@ public struct HistoryRemovalOptions: OptionSet, Sendable, Equatable {
     /// Allow deleting entries that are favorited, custom-titled, or belong to custom lists.
     public static let includeProtectedCollections = HistoryRemovalOptions(rawValue: 1 << 2)
 
+    /// Explicitly deleting a visible card also removes its folded plain-text copy.
+    public static let includeFoldedText = HistoryRemovalOptions(rawValue: 1 << 3)
+
     /// Explicit deletion for regular history entries (non-favorite and not in any custom list).
     public static let explicitUnprotected: HistoryRemovalOptions = [.withdrawActiveOffers, .releaseCurrentPin]
     /// Explicit confirmed deletion for any selected entries, including favorites and custom lists.
@@ -281,6 +284,7 @@ public actor ClipboardHistoryStore {
     var cachedCollectionDigest: String?
     var cachedMissingBlobs: [CollectionBlobTarget]?
     private var cachedKindCounts: HistoryKindCounts?
+    private var textPairsRevision: Int64?
     private var pendingOCRDirty = true
     private var cachedPendingOCREmpty = false
     public private(set) var maintenanceFailure: String?
@@ -309,6 +313,7 @@ public actor ClipboardHistoryStore {
         lastUptime = now.uptimeMilliseconds
         try Self.prepareDiskReclamation(db)
         try Self.schema(db)
+        try db.execute("CREATE TEMP TABLE text_pairs(plain_id TEXT PRIMARY KEY, rich_id TEXT UNIQUE NOT NULL, last_used INTEGER NOT NULL)")
         // No old process can still own a live read token in this single-owner
         // store. Current-clipboard/favorite protections intentionally survive.
         try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
@@ -468,10 +473,44 @@ public actor ClipboardHistoryStore {
         }
     }
 
+    // A display pair is not a new offer. Keep both immutable hashes for sync,
+    // retention and in-flight reads. Only fold an unannotated plain-only row
+    // into a fully available rich row with exactly the same UTF-8 payload.
+    private func refreshTextPairs() throws {
+        guard try db.scalar("SELECT total_changes()") != textPairsRevision else { return }
+        textPairsRevision = nil
+        cachedKindCounts = nil
+        try db.execute("DELETE FROM text_pairs")
+        try db.execute("""
+            INSERT INTO text_pairs(plain_id,rich_id,last_used)
+            SELECT plain_id,rich_id,used FROM (
+                SELECT p.id AS plain_id, h.id AS rich_id, MAX(p.last_used,h.last_used) AS used,
+                       ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY h.last_used DESC,h.id) AS preference
+                FROM representations fmt
+                JOIN offers ro ON ro.id=fmt.offer_id
+                JOIN history h ON h.id=ro.history_id
+                JOIN representations rt ON rt.offer_id=ro.id AND rt.type='public.utf8-plain-text' AND rt.size>0
+                JOIN representations pt ON pt.hash=rt.hash AND pt.size=rt.size AND pt.type=rt.type
+                JOIN offers po ON po.id=pt.offer_id
+                JOIN history p ON p.id=po.history_id
+                WHERE fmt.type IN ('public.rtf','public.html') AND fmt.size>0
+                  AND ro.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=h.id)
+                  AND po.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=p.id)
+                  AND NOT EXISTS (SELECT 1 FROM representations WHERE offer_id=po.id AND type<>pt.type)
+                  AND NOT EXISTS (SELECT 1 FROM representations r LEFT JOIN blobs b ON b.hash=r.hash
+                                  WHERE r.offer_id=ro.id AND (b.hash IS NULL OR r.type NOT IN ('public.utf8-plain-text','public.rtf','public.html')))
+                  AND p.favorite=0 AND p.offline_favorite=0 AND p.title=''
+                  AND NOT EXISTS (SELECT 1 FROM history_list_members WHERE history_id=p.id)
+            ) WHERE preference=1
+            """)
+        textPairsRevision = try db.scalar("SELECT total_changes()")
+    }
+
     private func searchFilter(_ query: String, favoritesOnly: Bool, listID: String?,
                               kind: HistoryKind?) throws -> (join: String, whereClause: String, arguments: [SQLiteValue]) {
         guard query.utf8.count <= 4096 else { throw HistoryError.invalidData }
-        var predicates: [String] = []
+        try refreshTextPairs()
+        var predicates = ["h.id NOT IN (SELECT plain_id FROM text_pairs)"]
         var arguments: [SQLiteValue] = []
         if favoritesOnly { predicates.append("h.favorite=1") }
         if let kind { predicates.append(Self.kindPredicate(kind)) }
@@ -493,7 +532,7 @@ public actor ClipboardHistoryStore {
                 arguments += Array(repeating: .text(query), count: 3)
             }
         }
-        let filter = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
+        let filter = " WHERE " + predicates.joined(separator: " AND ")
         return (membershipJoin, filter, arguments)
     }
 
@@ -511,15 +550,21 @@ public actor ClipboardHistoryStore {
         let membershipJoin = clause.join
         let filter = clause.whereClause
         var arguments = clause.arguments
-        let order = listID == nil ? "h.last_used DESC,h.id" : "m.position,h.id"
+        // Preserve the recency index when there is nothing to fold.
+        let paired = try db.scalar("SELECT EXISTS(SELECT 1 FROM text_pairs)") != 0
+        let pairJoin = paired ? " LEFT JOIN text_pairs pair ON pair.rich_id=h.id" : ""
+        let used = paired ? "COALESCE(pair.last_used,h.last_used)" : "h.last_used"
+        let order = listID == nil ? "display_used DESC,h.id" : "m.position,h.id"
         let position = listID == nil ? "" : ",m.position AS sort_position"
-        let pageOrder = listID == nil ? "page.last_used DESC,page.id" : "page.sort_position,page.id"
+        let pageOrder = listID == nil ? "page.display_used DESC,page.id" : "page.sort_position,page.id"
         arguments += [.integer(Int64(limit)), .integer(Int64(offset))]
         let ocrHitColumn = query.isEmpty ? "0 AS ocr_hit" : "CASE WHEN ocr.text IS NOT NULL AND history_contains(ocr.text, ?) THEN 1 ELSE 0 END AS ocr_hit"
         let outerArguments: [SQLiteValue] = query.isEmpty ? arguments : [.text(query)] + arguments
         let rows = try db.rows("""
             SELECT page.*,f.local AS finder_local,f.source AS finder_source,substr(ocr.text,1,120) AS ocr_preview,\(ocrHitColumn) FROM (
-                SELECT h.*\(position) FROM history h\(membershipJoin)\(filter) ORDER BY \(order) LIMIT ? OFFSET ?
+                SELECT h.*\(position),\(used) AS display_used
+                FROM history h\(membershipJoin)\(pairJoin)
+                \(filter) ORDER BY \(order) LIMIT ? OFFSET ?
             ) page LEFT JOIN history_ocr ocr ON ocr.history_id=page.id LEFT JOIN finder_history f ON f.history_id=page.id
             ORDER BY \(pageOrder)
             """, outerArguments)
@@ -564,7 +609,7 @@ public actor ClipboardHistoryStore {
             let listIDs = (memberships[text] ?? []).compactMap { $0["list_id"]?.text }
             return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", title: row["title"]?.text ?? "", favorite: row["favorite"]?.int == 1,
                                 offlineFavorite: row["offline_favorite"]?.int == 1, availability: row["finder_local"]?.int == 1 ? .local : availability,
-                                lastUsedMilliseconds: row["last_used"]?.int ?? 0,
+                                lastUsedMilliseconds: row["display_used"]?.int ?? 0,
                                 formats: row["finder_local"]?.int != nil ? [FinderHistoryReference.format] : types.compactMap { $0["type"]?.text },
                                 recognizedPreview: row["ocr_preview"]?.text,
                                 sourceAppID: rawSourceApp.isEmpty ? nil : rawSourceApp,
@@ -676,6 +721,7 @@ public actor ClipboardHistoryStore {
     /// depend on the current search or list filter, matching a library index
     /// rather than pretending the filtered page is the whole library.
     public func kindCounts() throws -> HistoryKindCounts {
+        try refreshTextPairs()
         if let cachedKindCounts { return cachedKindCounts }
         let fileExpr = "EXISTS (SELECT 1 FROM finder_history f WHERE f.history_id=h.id)"
         let imageExpr = "EXISTS (SELECT 1 FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=h.id AND r.type IN ('public.png','public.tiff'))"
@@ -688,7 +734,7 @@ public actor ClipboardHistoryStore {
                 SUM(CASE WHEN \(imageExpr) THEN 1 ELSE 0 END) AS images,
                 SUM(CASE WHEN \(richExpr) THEN 1 ELSE 0 END) AS riches,
                 SUM(CASE WHEN NOT \(fileExpr) AND NOT \(imageExpr) AND NOT \(richExpr) AND \(linkExpr) THEN 1 ELSE 0 END) AS links
-            FROM history h
+            FROM history h WHERE h.id NOT IN (SELECT plain_id FROM text_pairs)
             """).first
         let total = Int(row?["total"]?.int ?? 0)
         let values: [HistoryKind: Int] = [
@@ -1228,9 +1274,19 @@ public actor ClipboardHistoryStore {
         var missingIDs: [UUID] = []
         var removedOfferIDs = Set<UUID>()
         var affectedListIDs = Set<String>()
-
-        try db.transaction {
+        var targets = uniqueIDs
+        if options.contains(.includeFoldedText) {
+            try refreshTextPairs()
             for id in uniqueIDs {
+                guard let plain = try db.rows("SELECT plain_id FROM text_pairs WHERE rich_id=?", [.text(id.uuidString)]).first?["plain_id"]?.text,
+                      let plainID = UUID(uuidString: plain),
+                      try !isProtected(id.uuidString, now: now.uptimeMilliseconds, options: options),
+                      seen.insert(plainID).inserted else { continue }
+                targets.append(plainID)
+            }
+        }
+        try db.transaction {
+            for id in targets {
                 let key = id.uuidString
                 guard try db.scalar("SELECT COUNT(*) FROM history WHERE id=?", [.text(key)]) == 1 else {
                     missingIDs.append(id)
@@ -1489,7 +1545,7 @@ public actor ClipboardHistoryStore {
         // or replaced; the mutation paths still reject such a directory.
         let usage = (try? diskUsage(force: true)) ?? HistoryDiskUsage()
         return HistoryStatistics(
-            entries: Int(try db.scalar("SELECT COUNT(*) FROM history")),
+            entries: try searchCount(),
             offers: Int(try db.scalar("SELECT COUNT(*) FROM offers")),
             blobs: Int(try db.scalar("SELECT COUNT(*) FROM blobs")),
             localBytes: Int(try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")),

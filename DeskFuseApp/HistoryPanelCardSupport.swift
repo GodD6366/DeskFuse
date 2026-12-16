@@ -159,8 +159,8 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 add("粘贴至“\(targetName)”", to: menu) {
                     value.onPaste()
                 }
-                if !hasImage && !hasFiles {
-                    add("粘贴为纯文本", to: menu) {
+                if !hasImage && !hasFiles && entry.formats.contains("public.utf8-plain-text") {
+                    add("粘贴为纯文本", to: menu, key: "\r", modifiers: .shift) {
                         value.onPastePlainText()
                     }
                 }
