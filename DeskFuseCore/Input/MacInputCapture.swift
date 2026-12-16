@@ -454,12 +454,10 @@ private final class MacTapContext {
     let buffer: MacCaptureBuffer
     var reducer: MacCaptureReducer
     private var gestures = MacTrackpadGestureTracker()
-    private lazy var brightnessKeys = MacBrightnessKeys { [weak self] key, down in
+    private lazy var brightnessKeys: MacBrightnessKeys = MacBrightnessKeys { [weak self] key, down in
         guard let self, MacInputEnvironment.cached().canCapture else { return }
-        let now = MacTapContext.now
-        if down, self.brightnessKeys.isDuplicate(key, hid: true, now: now) { return }
         _ = self.reducer.append(.auxiliary(key, down: down, repeating: false),
-                                synthetic: false, to: self.buffer, now: now)
+                                synthetic: false, to: self.buffer, now: MacTapContext.now)
     }
     func startBrightnessKeys() { brightnessKeys.start() }
     func stopBrightnessKeys() { brightnessKeys.stop() }

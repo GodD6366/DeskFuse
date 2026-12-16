@@ -1,4 +1,3 @@
-import CoreGraphics
 import Foundation
 import IOKit
 import IOKit.hid
@@ -24,7 +23,10 @@ final class MacBrightnessKeys {
     }
 
     func start() {
-        guard CGPreflightListenEventAccess() else { return }
+        guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
+            DFLog.info("input", "硬件监听未授权，仅使用系统亮度键事件")
+            return
+        }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, 0)
         let devices = [
             [kIOHIDDeviceUsagePageKey: 1, kIOHIDDeviceUsageKey: 6],
@@ -46,7 +48,9 @@ final class MacBrightnessKeys {
                       vendor.uint32Value == 0x05AC else { return }
             }
             let keys = Unmanaged<MacBrightnessKeys>.fromOpaque(context).takeUnretainedValue()
-            keys.deliver(control.key, IOHIDValueGetIntegerValue(value) != 0)
+            let down = IOHIDValueGetIntegerValue(value) != 0
+            if down, keys.isDuplicate(control.key, hid: true, now: NativePairingClock.milliseconds) { return }
+            keys.deliver(control.key, down)
         }, Unmanaged.passUnretained(self).toOpaque())
         IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetCurrent(), CFRunLoopMode.commonModes.rawValue)
         self.manager = manager
