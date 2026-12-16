@@ -343,18 +343,32 @@ public sealed partial class MainWindow
         uint expected = GetClipboardSequenceNumber();
         try
         {
-            var (data, rich) = await Task.Run(() => OrderedClipboard.Prepare(items));
-            uint format = rich ? RegisterClipboardFormatW("Rich Text Format") : CfUnicodeText;
+            var (rtf, text) = await Task.Run(() => OrderedClipboard.Prepare(items));
+            uint richFormat = rtf is null ? 0 : RegisterClipboardFormatW("Rich Text Format");
             uint origin = RegisterClipboardFormatW("cc.godd.deskfuse.origin");
-            if (format == 0 || origin == 0 || !IsWindow(owner) || !OpenClipboard(owner)) return 0;
+            if ((rtf is not null && richFormat == 0) || origin == 0 || !IsWindow(owner)) return 0;
+            // Match the native writer's retry window without blocking the UI thread.
+            for (int attempt = 1; !OpenClipboard(owner); ++attempt)
+            {
+                if (attempt == 8) return 0;
+                await Task.Delay(8);
+            }
+            bool closed;
             try
             {
-                if (GetClipboardSequenceNumber() != expected) return 0;
-                if (!EmptyClipboard() || !PutClipboardBytes(origin, new byte[] { 1 }) ||
-                    !PutClipboardBytes(format, data)) return 0;
-                return GetClipboardSequenceNumber();
+                if (GetClipboardSequenceNumber() != expected || !EmptyClipboard()) return 0;
+                if ((rtf is not null && !PutClipboardBytes(richFormat, rtf)) ||
+                    (text is not null && !PutClipboardBytes(CfUnicodeText, text)) ||
+                    !PutClipboardBytes(origin, new byte[] { 1 }))
+                {
+                    EmptyClipboard();
+                    return 0;
+                }
             }
-            finally { CloseClipboard(); }
+            finally { closed = CloseClipboard(); }
+            // Windows can synthesize more text formats when the clipboard closes.
+            uint serial = GetClipboardSequenceNumber();
+            return closed && GetClipboardOwner() == owner ? serial : 0;
         }
         catch (Exception) { return 0; }
     }
@@ -468,6 +482,7 @@ public sealed partial class MainWindow
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint RegisterClipboardFormatW(string name);
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] private static extern IntPtr GetClipboardOwner();
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] input, int size);
     [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
     [DllImport("user32.dll")] private static extern bool CloseClipboard();

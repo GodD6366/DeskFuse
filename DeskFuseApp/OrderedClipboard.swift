@@ -58,6 +58,7 @@ struct OrderedClipboardError: LocalizedError {
 struct OrderedClipboard {
     private var text = [String]()
     private var rich: NSMutableAttributedString?
+    private var html = [String]()
     private var files = [URL]()
     private var size = 0
     private static let limit = 32 * 1024 * 1024
@@ -75,6 +76,7 @@ struct OrderedClipboard {
         guard files.isEmpty else { throw Self.fileError }
         if let data = payload.bytes["public.png"] ?? payload.bytes["public.tiff"] {
             try reserve(data.count)
+            if rich == nil { html = text.map(Self.htmlText) }
             let content = rich ?? NSMutableAttributedString(string: text.joined(separator: "\n"))
             if content.length > 0 { content.append(NSAttributedString(string: "\n")) }
             let file = FileWrapper(regularFileWithContents: data)
@@ -82,16 +84,29 @@ struct OrderedClipboard {
             file.preferredFilename = "Image-\(content.length).\(ext)"
             content.append(NSAttributedString(attachment: NSTextAttachment(fileWrapper: file)))
             rich = content
-            text.removeAll()
+            html.append("<img src=\"data:image/\(ext);base64,\(data.base64EncodedString())\">")
         } else {
             guard let bytes = payload.bytes["public.utf8-plain-text"],
                   let value = String(data: bytes, encoding: .utf8), !value.isEmpty else {
                 throw OrderedClipboardError(message: "所选记录缺少完整文本，请单独复制或重新选择。")
             }
             try reserve(bytes.count)
-            if let rich { rich.append(NSAttributedString(string: "\n" + value)) }
-            else { text.append(value) }
+            text.append(value)
+            if let rich {
+                rich.append(NSAttributedString(string: "\n" + value))
+                html.append(Self.htmlText(value))
+            }
         }
+    }
+
+    // Treat clipboard text as literal content, even when it contains markup.
+    private nonisolated static func htmlText(_ value: String) -> String {
+        value.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\n", with: "<br>")
     }
 
     private mutating func reserve(_ bytes: Int) throws {
@@ -110,12 +125,17 @@ struct OrderedClipboard {
         }
         let item = NSPasteboardItem()
         if let rich {
-            guard let data = rich.rtfd(from: NSRange(location: 0, length: rich.length), documentAttributes: [:]),
-                  item.setData(data, forType: .rtfd) else { throw ClipboardError.publicationFailed }
-        } else {
-            guard !text.isEmpty, item.setString(text.joined(separator: "\n"), forType: .string) else {
-                throw ClipboardError.publicationFailed
-            }
+            // Offer one ordered item in native, web and plain-text formats.
+            let data = rich.rtfd(from: NSRange(location: 0, length: rich.length), documentAttributes: [:])
+            let native = data.map { item.setData($0, forType: .rtfd) } ?? false
+            let markup = "<meta charset=\"utf-8\"><div style=\"white-space:pre-wrap\">" + html.joined(separator: "<br>") + "</div>"
+            let web = item.setString(markup, forType: .html)
+            guard native || web else { throw ClipboardError.publicationFailed }
+        }
+        if !text.isEmpty {
+            guard item.setString(text.joined(separator: "\n"), forType: .string) else { throw ClipboardError.publicationFailed }
+        } else if rich == nil {
+            throw ClipboardError.publicationFailed
         }
         return [item]
     }
