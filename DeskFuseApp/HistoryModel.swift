@@ -1759,7 +1759,7 @@ final class HistoryModel: ObservableObject {
         }()
         let options: HistoryRemovalOptions = includeProtected ? .explicitForce : .explicitUnprotected
         await action {
-            let result = try await session.remove(ids, options: options)
+            let result = try await session.remove(ids, options: options.union(.includeFoldedText))
             let removedSet = Set(result.removedIDs)
             if !removedSet.isEmpty {
                 self.batch.retain(self.selectedIDs.subtracting(removedSet))

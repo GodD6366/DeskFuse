@@ -744,6 +744,11 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
         // Return pastes; Option+Return copies without pasting.
         if event.keyCode == 36 || event.keyCode == 76 {
+            if modifiers == .shift, !model.batchMode, let entry = model.selectedEntry,
+               entry.formats.contains("public.utf8-plain-text"), !HistoryMasonryLayout.hasImage(entry) {
+                requestCopy(entry.id, paste: true, plainText: true)
+                return true
+            }
             if modifiers.isEmpty || modifiers == .option {
                 commitSelection(paste: modifiers.isEmpty)
                 return true
@@ -910,10 +915,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             } else if plainText {
                 let materialized = try await ensureLocalMaterialized(id, token: token)
                 guard isActionAdmitted(token) else { return }
-                let text = materialized.bytes["public.utf8-plain-text"]
-                    .map { String(decoding: $0, as: UTF8.self) }
-                    ?? model.rows.first(where: { $0.id == id })?.preview
-                    ?? ""
+                guard let bytes = materialized.bytes["public.utf8-plain-text"],
+                      let text = String(data: bytes, encoding: .utf8), !text.isEmpty else {
+                    throw HistoryPanelActionFailure.message("这条记录没有可用的纯文本，请使用原格式粘贴。")
+                }
                 try await runtime.copyPlainText(text, historyID: id)
             } else {
                 do {

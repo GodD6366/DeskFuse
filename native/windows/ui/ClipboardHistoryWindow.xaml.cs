@@ -840,6 +840,14 @@ internal sealed partial class ClipboardHistoryWindow : Window
             }
         }
 
+        if (e.Key == VirtualKey.Enter && shift && !ctrl && !alt && !_batchMode &&
+            SelectedItem is { } textItem && textItem.Kind != "image" && !string.IsNullOrEmpty(textItem.TextPath))
+        {
+            CommitItem(textItem, paste: true, plainText: true);
+            e.Handled = true;
+            return;
+        }
+
         // Enter pastes; Alt+Enter copies without pasting
         if (e.Key == VirtualKey.Enter && !ctrl && !shift)
         {
