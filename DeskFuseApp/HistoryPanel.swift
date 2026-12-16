@@ -1395,10 +1395,6 @@ struct HistoryPanelView: View {
         model.peerOptions.filter(\.connected).count
     }
 
-    private var primaryPeerName: String? {
-        model.peerOptions.first(where: \.connected)?.name
-    }
-
     private func badge(for id: UUID, index: Int) -> HistoryPanelBadge {
         HistoryPanelBadge(index: index, focused: model.selection == id, showShortcut: model.commandHeld,
                           batchMode: model.batchMode, order: model.batch.number(id))
@@ -1484,9 +1480,6 @@ struct HistoryPanelView: View {
         HStack(spacing: 10) {
             searchField(width: 232, height: 32)
             filterTabs(compact: false)
-            if let peerName = primaryPeerName {
-                DFGlassStatPill(label: "已同步", value: peerName)
-            }
             DFGlassCapsuleTrack(padding: 3, legible: true) {
                 HStack(spacing: 2) {
                     layoutToggleButton
