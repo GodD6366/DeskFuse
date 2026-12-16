@@ -9,6 +9,7 @@ extension DevicesModel {
     static let screenLayoutChangedMessage = "屏幕布局已变化，已回到本机。请重新选择要控制的屏幕。"
     func controlSourceChanged(_ session: DevicesPeerSession, source: NativeInputController) {
         guard controlSession === session, session.inputSource === source else { return }
+        let previousPhase = inputPhase
         inputPhase = source.phase
         switch source.phase {
         case .releasing, .idle, .closed:
@@ -32,6 +33,12 @@ extension DevicesModel {
         } else if source.phase != .requesting, source.phase != .granted {
             // While the lease is pending, capture runs ahead on its own short deadline.
             inputCapture?.stop()
+        }
+        if previousPhase != source.phase {
+            DFLog.info("input", "\(session.logTag) controller \(previousPhase.rawValue)→\(source.phase.rawValue) "
+                + "captureActive=\(inputCapture?.buffer.isActive == true) starting=\(startingInput) switching=\(switchingInput) "
+                + "denial=\(source.denial.map { String(describing: $0) } ?? "none") "
+                + "revocation=\(source.revocation?.rawValue ?? "none") failed=\(source.failure != nil)")
         }
         if let failure = source.failure {
             diagnosticError = failure
@@ -315,6 +322,16 @@ extension DevicesModel {
         }
     }
 
+    private func logRole(_ role: InputLocalRoleState) -> String {
+        switch role {
+        case .activeController: "activeController"
+        case .waitingForController: "waitingForController"
+        case .controllerSuspended: "controllerSuspended"
+        case let .controlled(id): "controlled(\(sessionForFingerprint(id)?.logTag ?? "offline"))"
+        case let .controlledPaused(id): "controlledPaused(\(sessionForFingerprint(id)?.logTag ?? "offline"))"
+        }
+    }
+
     func tickInputEnvironment(broadcastNow: Bool = false) {
         guard !stopping, var engine = inputEnvironmentEngine else { return }
         let nowMs = NativePairingClock.milliseconds
@@ -359,7 +376,9 @@ extension DevicesModel {
         if inputEnvironment != next {
             if inputEnvironment?.roleState != next.roleState {
                 let sceneKind = next.effectiveSSID != nil ? "wifi" : (next.sceneKey.storageKey != nil ? "tb" : "default")
-                DFLog.info("input", "role \(String(describing: inputEnvironment?.roleState))→\(next.roleState) scene=\(sceneKind) conflict=\(next.conflict)")
+                let previous = inputEnvironment.map { logRole($0.roleState) } ?? "none"
+                DFLog.info("input", "role \(previous)→\(logRole(next.roleState)) scene=\(sceneKind) conflict=\(next.conflict) "
+                    + "paused=\(next.receiverPausedByUser) pending=\(next.pendingTransition) connected=\(connected.count) crossing=\(screenCrossing)")
             }
             inputEnvironment = next
         }
@@ -1098,7 +1117,11 @@ extension DevicesModel {
 
     func drainInputCapture() {
         guard let capture = inputCapture, let session = controlSession, let source = session.inputSource else {
+            let orphaned = inputCapture != nil
             inputCapture?.stop(); inputCapture = nil
+            if orphaned {
+                DFLog.warning("input", "capture orphaned session=\(controlSession != nil) phase=\(inputPhase.rawValue) switching=\(switchingInput)")
+            }
             return
         }
         let pending = source.phase == .requesting || source.phase == .granted
@@ -1107,7 +1130,9 @@ extension DevicesModel {
         let batch = capture.buffer.drain()
         if let reason = batch.stopped {
             if pending, startingInput, reason == .localStop { return }
+            let phase = source.phase
             if source.canCapture { source.release() } else if pending { endInputControl() }
+            DFLog.info("input", "\(session.logTag) capture stopped reason=\(reason.rawValue) phase=\(phase.rawValue) mainActive=\(session.mainActive)")
             inputStatus = reason == .emergency ? "已返回本机" : "捕获已停止"
             if reason == .expired {
                 recordInput(MacCaptureError.expired)
@@ -1119,7 +1144,12 @@ extension DevicesModel {
             }
             return
         }
-        guard source.canCapture else { capture.stop(); return }
+        guard source.canCapture else {
+            capture.stop()
+            DFLog.warning("input", "\(session.logTag) capture gate lost phase=\(source.phase.rawValue) "
+                + "mainActive=\(session.mainActive) leased=\(source.lease != nil)")
+            return
+        }
         do {
             for event in batch.events {
                 switch event {
@@ -1171,6 +1201,7 @@ extension DevicesModel {
             }
         } catch {
             capture.stop(); source.cancelLease(); recordInput(error)
+            DFLog.warning("input", "\(session.logTag) capture forwarding failed errorType=\(type(of: error))")
         }
     }
 

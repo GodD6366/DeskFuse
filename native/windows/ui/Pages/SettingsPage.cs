@@ -1,7 +1,6 @@
 using System;
 using System.Linq;
 using System.IO;
-using System.IO.Compression;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -459,39 +458,53 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     private bool _exporting;
 
-    public async void ExportLogs()
+    public async void ExportLogs(XamlRoot dialogRoot)
     {
         if (_exporting) return;
-        var root = _shell.CurrentState.DataDirectory;
-        if (string.IsNullOrWhiteSpace(root)) { _shell.ShowToast("日志目录尚未就绪"); return; }
-        var folder = Path.Combine(root, "Diagnostics");
-        var destination = Path.Combine(folder, $"DeskFuse-{DateTime.Now:yyyyMMdd-HHmmss-fff}.zip");
         _exporting = true;
         try
         {
-            await System.Threading.Tasks.Task.Run(() =>
+            var ranges = new (string Label, TimeSpan? Duration)[]
             {
-                Directory.CreateDirectory(folder);
-                using var archive = ZipFile.Open(destination, ZipArchiveMode.Create);
-                bool added = false;
-                for (int index = 0; index <= 11; ++index)
-                {
-                    var name = index == 0 ? "deskfuse.log" : $"deskfuse.log.{index}";
-                    var path = Path.Combine(root, name);
-                    if (!File.Exists(path)) continue;
-                    using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    using var output = archive.CreateEntry(name).Open();
-                    input.CopyTo(output);
-                    added = true;
-                }
-                if (!added) throw new IOException();
-            });
+                ("最近 5 分钟", TimeSpan.FromMinutes(5)),
+                ("最近 30 分钟", TimeSpan.FromMinutes(30)),
+                ("最近 1 小时", TimeSpan.FromHours(1)),
+                ("今天（本地零点起）", TimeSpan.Zero),
+                ("全部保留日志", null),
+            };
+            var picker = new ComboBox { Header = "日志范围", HorizontalAlignment = HorizontalAlignment.Stretch };
+            foreach (var range in ranges) picker.Items.Add(range.Label);
+            picker.SelectedIndex = 1;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = dialogRoot, Title = "导出诊断日志", Content = picker,
+                PrimaryButtonText = "导出 ZIP", CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Primary,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary || picker.SelectedIndex < 0) return;
+
+            var state = _shell.CurrentState;
+            var root = state.DataDirectory;
+            if (string.IsNullOrWhiteSpace(root)) { _shell.ShowToast("日志目录尚未就绪"); return; }
+            var folder = Path.Combine(root, "Diagnostics");
+            var now = DateTimeOffset.Now;
+            var duration = ranges[picker.SelectedIndex].Duration;
+            DateTimeOffset? since = duration switch
+            {
+                null => null,
+                { } span when span == TimeSpan.Zero => new DateTimeOffset(now.LocalDateTime.Date),
+                { } span => now - span,
+            };
+            var summary = $"DeskFuse {_shell.Updates.GetSnapshot().CurrentRelease.DisplayLabel}\n{Environment.OSVersion.VersionString}\n" +
+                $"phase={state.Phase}\nonline_peers={state.OnlinePeerCount}\nwaiting_for_peer={state.WaitingForPeerConnection}\n" +
+                $"input_role={state.InputRoleState}\ninput_allowed={state.InputAllowed}\ncontrolling={state.Controlling}\n" +
+                $"controlled={state.ControlledByMac}\nreceiver_paused={state.PeerReceiverPaused}";
+            await System.Threading.Tasks.Task.Run(() => DiagnosticArchive.Export(root, folder, since, now, summary));
             _shell.OpenFolderInExplorer(folder);
             _shell.ShowToast("已导出诊断日志，可将压缩包发给支持人员");
         }
         catch (Exception)
         {
-            try { File.Delete(destination); } catch (Exception) { }
             _shell.ShowToast("导出失败，请打开日志目录复制 deskfuse.log");
         }
         finally { _exporting = false; }
@@ -513,7 +526,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         actionsRow.Children.Add(copyLogBtn);
         actionsRow.Children.Add(openLogBtn);
         var exportBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "导出诊断日志" };
-        exportBtn.Click += (_, _) => ExportLogs();
+        exportBtn.Click += (_, _) => ExportLogs(XamlRoot);
         actionsRow.Children.Add(exportBtn);
         _logText = new TextBlock
         {
@@ -575,7 +588,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             MakeSettingRow("反馈问题", "打开 GitHub 问题页面。诊断日志可在下方单独导出。", feedback),
             MakeSettingRow("官方网站与支持", "", links),
-            Disclosure("诊断日志", "查看、复制或导出最近的运行日志", _logsExpanded, value => _logsExpanded = value, BuildLogs()),
+            Disclosure("诊断日志", "可按最近 5 分钟、30 分钟、1 小时或今天导出 ZIP", _logsExpanded, value => _logsExpanded = value, BuildLogs()),
         }));
 
         // This Windows device info

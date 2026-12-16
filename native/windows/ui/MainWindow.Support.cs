@@ -69,7 +69,7 @@ public sealed partial class MainWindow
 
     private void Feedback_Click(object sender, RoutedEventArgs e) => DeskFuseSupport.OpenFeedback(this);
 
-    private void ExportLogs_Click(object sender, RoutedEventArgs e) => ((SettingsPage)_pages[NavPage.Settings]).ExportLogs();
+    private void ExportLogs_Click(object sender, RoutedEventArgs e) => ((SettingsPage)_pages[NavPage.Settings]).ExportLogs(RootGrid.XamlRoot);
 
     private void CopyDiagnostics_Click(object sender, RoutedEventArgs e) => CopyEnvironment();
 
@@ -94,7 +94,7 @@ public sealed partial class MainWindow
         var menu = new MenuFlyout();
         menu.Items.Add(MenuAction("快捷键与使用说明", ShowShortcutHelp));
         menu.Items.Add(MenuAction("反馈问题…", () => DeskFuseSupport.OpenFeedback(this)));
-        menu.Items.Add(MenuAction("导出诊断日志…", () => ((SettingsPage)_pages[NavPage.Settings]).ExportLogs()));
+        menu.Items.Add(MenuAction("导出诊断日志…", () => ((SettingsPage)_pages[NavPage.Settings]).ExportLogs(RootGrid.XamlRoot)));
         menu.Items.Add(MenuAction("复制版本与环境信息", CopyEnvironment));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuAction("官方网站", () => DeskFuseSupport.Open(this, "https://deskfuse.godd.cc")));

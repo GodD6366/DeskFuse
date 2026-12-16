@@ -381,10 +381,10 @@ public enum DiagnosticLogReader {
     }
 
     /// Merged entries from every log file in `directory` written at or after
-    /// `since`, sorted chronologically. When the result exceeds `maxBytes`, the
+    /// `since` up to and including `through`, sorted chronologically. When the result exceeds `maxBytes`, the
     /// oldest entries are dropped and `truncatedCount` reports how many.
-    public static func entries(in directory: URL, since: Date?, minimumLevel: DiagnosticLevel = .debug,
-                               maxBytes: Int = .max) -> (entries: [DiagnosticLogEntry], truncatedCount: Int) {
+    public static func entries(in directory: URL, since: Date?, through: Date? = nil,
+                               minimumLevel: DiagnosticLevel = .debug, maxBytes: Int = .max) -> (entries: [DiagnosticLogEntry], truncatedCount: Int) {
         var all: [DiagnosticLogEntry] = []
         for file in logFiles(in: directory) {
             if let since, let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
@@ -393,6 +393,7 @@ public enum DiagnosticLogReader {
             let parsed = parse(String(decoding: data, as: UTF8.self))
             all.append(contentsOf: parsed.filter { entry in
                 entry.level >= minimumLevel && (since.map { entry.date >= $0 } ?? true)
+                    && (through.map { entry.date <= $0 } ?? true)
             })
         }
         // Stable sort keeps the original per-file order for identical timestamps.
