@@ -385,11 +385,15 @@ public enum DiagnosticLogReader {
     /// oldest entries are dropped and `truncatedCount` reports how many.
     public static func entries(in directory: URL, since: Date?, through: Date? = nil,
                                minimumLevel: DiagnosticLevel = .debug, maxBytes: Int = .max) -> (entries: [DiagnosticLogEntry], truncatedCount: Int) {
-        var all: [DiagnosticLogEntry] = []
-        for file in logFiles(in: directory) {
+        // Pin the live logs before parsing older files. Rotation renames the
+        // current file and creates an empty replacement at the same URL.
+        let snapshot = logFiles(in: directory).compactMap { file -> Data? in
             if let since, let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-               modified < since { continue }
-            guard let data = try? Data(contentsOf: file) else { continue }
+               modified < since { return nil }
+            return try? Data(contentsOf: file, options: .mappedIfSafe)
+        }
+        var all: [DiagnosticLogEntry] = []
+        for data in snapshot {
             let parsed = parse(String(decoding: data, as: UTF8.self))
             all.append(contentsOf: parsed.filter { entry in
                 entry.level >= minimumLevel && (since.map { entry.date >= $0 } ?? true)

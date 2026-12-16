@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -13,16 +14,28 @@ internal static class DiagnosticArchive
         Directory.CreateDirectory(folder);
         var destination = Path.Combine(folder, $"DeskFuse-{now:yyyyMMdd-HHmmss-fff}.zip");
         var temporary = Path.Combine(folder, Path.GetRandomFileName());
+        var logs = new List<FileStream>();
         try
         {
+            // Hold the files across compression: the engine may rename the live
+            // log to .1 and shift every older file while we are reading.
+            for (int index = 11; index >= 0; --index)
+            {
+                var input = OpenLog(root, index);
+                if (input is not null) logs.Add(input);
+            }
             using (var archive = ZipFile.Open(temporary, ZipArchiveMode.Create))
             {
-                if (since.HasValue) WriteInterval(archive, root, since.Value, now, summary);
-                else WriteAll(archive, root);
+                if (since.HasValue) WriteInterval(archive, logs, since.Value, now, summary);
+                else WriteAll(archive, logs);
             }
             File.Move(temporary, destination);
         }
-        finally { File.Delete(temporary); }
+        finally
+        {
+            foreach (var input in logs) input.Dispose();
+            File.Delete(temporary);
+        }
     }
 
     private static FileStream? OpenLog(string root, int index)
@@ -32,33 +45,26 @@ internal static class DiagnosticArchive
         catch (FileNotFoundException) { return null; }
     }
 
-    private static void WriteAll(ZipArchive archive, string root)
+    private static void WriteAll(ZipArchive archive, List<FileStream> files)
     {
-        var added = false;
-        for (int index = 11; index >= 0; --index)
+        if (files.Count == 0) throw new IOException();
+        foreach (var input in files)
         {
-            using var input = OpenLog(root, index);
-            if (input is null) continue;
             using var output = archive.CreateEntry(Path.GetFileName(input.Name)).Open();
             input.CopyTo(output);
-            added = true;
         }
-        if (!added) throw new IOException();
     }
 
-    private static void WriteInterval(ZipArchive archive, string root, DateTimeOffset since, DateTimeOffset now, string summary)
+    private static void WriteInterval(ZipArchive archive, List<FileStream> files, DateTimeOffset since, DateTimeOffset now, string summary)
     {
         int count = 0;
         var timeline = new StringBuilder();
         using (var logs = new StreamWriter(archive.CreateEntry("recent-logs.txt").Open()))
         {
             logs.WriteLine($"# DeskFuse 诊断日志（{since:O} 至 {now:O}）");
-            // Rotation moves the previous live log to .1, up to .11. Filter by
-            // the UTC entry header, not the file date, and retain continuation lines.
-            for (int index = 11; index >= 0; --index)
+            // Continuation lines inherit their UTC entry header's time and category.
+            foreach (var input in files)
             {
-                using var input = OpenLog(root, index);
-                if (input is null) continue;
                 using var reader = new StreamReader(input);
                 bool included = false, focused = false;
                 while (reader.ReadLine() is string line)
