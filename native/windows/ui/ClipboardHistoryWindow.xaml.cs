@@ -64,7 +64,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private Filter _activeFilter = AllFilter;
     private string _query = "";
     private string? _selectedItemId;
-    private bool _batchMode;
+    private bool _multiSelectByClick;
     private readonly OrderedHistorySelection _batch = new();
     private bool _isDockMode;
     private bool _isGridMode;
@@ -198,7 +198,6 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
         else
         {
-            _batchMode = false;
             _activeFilter = AllFilter;
             SetQueryInternal("");
         }
@@ -231,7 +230,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         _captureMode = true;
         _dismissedAtMs = null;
-        _batchMode = false;
+        _multiSelectByClick = false;
         _previewWindow?.HidePreview();
         DismissHoverPreview(suppressPointer: false);
         _history = history;
@@ -311,6 +310,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (!_visible) return;
         _dismissedAtMs = _captureMode ? null : NowMonotonicMs();
         _batch.EndRange();
+        _multiSelectByClick = false;
         _visible = false;
         _captureMode = false;
         _ctrlHeld = false;
@@ -493,7 +493,6 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (extending)
         {
             _batch.Extend(_filteredItems, previousId, itemId);
-            _batchMode = true;
             RefreshBatch();
         }
         else
@@ -516,9 +515,12 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
     }
 
+    // Only the explicit button makes plain clicks toggle items.
+    private bool IsBatchMode => _multiSelectByClick || _batch.Count > 0;
+
     private void ToggleBatchMode()
     {
-        _batchMode = !_batchMode;
+        _multiSelectByClick = !IsBatchMode;
         _batch.Clear();
         DismissHoverPreview(suppressPointer: true);
         FocusPanelSink();
@@ -527,7 +529,6 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void ToggleChecked(string id)
     {
-        _batchMode = true;
         if (!_batch.Add(id)) _batch.Remove(id);
         RefreshBatch();
     }
@@ -539,12 +540,12 @@ internal sealed partial class ClipboardHistoryWindow : Window
             ApplyCardSelectionVisual(handle, id);
             int number = _batch.Number(id);
             if (handle.ShortcutBadge is not null)
-                handle.ShortcutBadge.Visibility = _batchMode ? Visibility.Collapsed : Visibility.Visible;
-            handle.OrderBadge.Visibility = _batchMode ? Visibility.Visible : Visibility.Collapsed;
+                handle.ShortcutBadge.Visibility = IsBatchMode ? Visibility.Collapsed : Visibility.Visible;
+            handle.OrderBadge.Visibility = IsBatchMode ? Visibility.Visible : Visibility.Collapsed;
             handle.OrderBadge.Background = DFTheme.Brush(number > 0 ? "DFAccentBrush" : "DFCardBackgroundBrush");
             ((TextBlock)handle.OrderBadge.Child).Text = number > 0 ? number.ToString() : "";
         }
-        ColumnBatchButton.Content = DockBatchButton.Content = _batchMode ? "取消" : "多选";
+        ColumnBatchButton.Content = DockBatchButton.Content = IsBatchMode ? "取消" : "多选";
         ColumnPasteButton.Content = BuildPrimaryPasteContent();
         DockPasteButton.Content = BuildPrimaryPasteContent();
         UpdatePasteButtonState();
@@ -552,8 +553,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void CommitSelected(bool paste, bool plainText)
     {
-        if (_batchMode && _batch.Count == 0) return;
-        if (_batchMode && _batch.Count > 1)
+        if (IsBatchMode && _batch.Count == 0) return;
+        if (_batch.Count > 1)
         {
             var items = _batch.Resolve(_filteredItems);
             var target = _pasteTarget;
@@ -561,7 +562,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             _host.CommitBatch(items, paste, target);
             return;
         }
-        var item = _batchMode ? _batch.Resolve(_filteredItems)[0] : SelectedItem;
+        var item = IsBatchMode ? _batch.Resolve(_filteredItems)[0] : SelectedItem;
         if (item is null) return;
         CommitItem(item, paste, plainText);
     }
@@ -871,7 +872,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             }
         }
 
-        if (e.Key == VirtualKey.Enter && shift && !ctrl && !alt && !_batchMode &&
+        if (e.Key == VirtualKey.Enter && shift && !ctrl && !alt && !IsBatchMode &&
             SelectedItem is { } textItem && textItem.Kind != "image" && !string.IsNullOrEmpty(textItem.TextPath))
         {
             CommitItem(textItem, paste: true, plainText: true);
@@ -902,7 +903,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (e.Key == VirtualKey.Space)
         {
             if (inSearch) return;
-            if (_batchMode && SelectedItem is { } current) ToggleChecked(current.Id);
+            if (IsBatchMode && SelectedItem is { } current) ToggleChecked(current.Id);
             else ToggleQuickPreview();
             e.Handled = true;
             return;
@@ -921,7 +922,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
                 DismissHoverPreview(suppressPointer: true);
                 FocusPanelSink();
             }
-            else if (_batchMode)
+            else if (IsBatchMode)
             {
                 ToggleBatchMode();
             }
