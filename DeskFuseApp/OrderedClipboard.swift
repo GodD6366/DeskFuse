@@ -8,21 +8,41 @@ struct OrderedHistorySelection {
     private(set) var ids: [UUID] = []
     private(set) var members: Set<UUID> = []
 
+    // Only the suffix added by the current Shift gesture changes as its end moves.
+    private var range: (anchor: UUID, prefixCount: Int)?
+
+    mutating func endRange() { range = nil }
+
+    mutating func extend(in visible: [UUID], from focus: UUID?, to target: UUID) {
+        guard let end = visible.firstIndex(of: target) else { return }
+        let start = (range?.anchor ?? focus).flatMap { visible.firstIndex(of: $0) } ?? end
+        let prefixCount = range?.prefixCount ?? ids.count
+        while ids.count > prefixCount { members.remove(ids.removeLast()) }
+        for index in stride(from: start, through: end, by: start <= end ? 1 : -1) {
+            insert(visible[index])
+        }
+        range = (visible[start], prefixCount)
+    }
+
     func number(_ id: UUID) -> Int? {
         guard members.contains(id) else { return nil }
         return ids.firstIndex(of: id).map { $0 + 1 }
     }
 
     mutating func insert(_ id: UUID) {
+        endRange()
         if members.insert(id).inserted { ids.append(id) }
     }
 
     mutating func toggle(_ id: UUID) {
+        endRange()
         if members.remove(id) != nil { ids.removeAll { $0 == id } }
         else { insert(id) }
     }
 
     mutating func retain(_ visible: Set<UUID>) {
+        guard !members.isSubset(of: visible) else { return }
+        endRange()
         members.formIntersection(visible)
         ids.removeAll { !visible.contains($0) }
     }

@@ -1260,8 +1260,9 @@ internal sealed partial class ClipboardHistoryWindow
         {
             if (!e.GetCurrentPoint(card).Properties.IsLeftButtonPressed) return;
             FocusPanelSink();
-            SelectItem(itemCopy.Id, scrollIntoView: false, followPreview: true);
-            if (_batchMode || IsKeyDown(VirtualKey.Control)) ToggleChecked(itemCopy.Id);
+            bool extending = IsKeyDown(VirtualKey.Shift);
+            SelectItem(itemCopy.Id, extending: extending);
+            if (!extending && (_batchMode || IsKeyDown(VirtualKey.Control))) ToggleChecked(itemCopy.Id);
         };
         card.DoubleTapped += (_, e) =>
         {

@@ -44,7 +44,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private string? _selectedItemId;
     private bool _selectionMode;
     private readonly OrderedHistorySelection _selectedIds = new();
-    private string? _selectionAnchorId;
     private bool _deleteDialogOpen;
 
     private EngineState _state = new();
@@ -119,7 +118,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         if (!_selectionMode && _selectedIds.Count == 0) return;
         _selectionMode = false;
         _selectedIds.Clear();
-        _selectionAnchorId = null;
         RenderToolbar();
         RenderHistoryCards();
         UpdateBatchBar();
@@ -133,7 +131,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         {
             _selectedIds.Add(item.Id);
         }
-        _selectionAnchorId = _filteredItems[0].Id;
         RenderToolbar();
         RenderHistoryCards();
         UpdateBatchBar();
@@ -504,7 +501,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             {
                 _selectionMode = true;
                 _selectedIds.Clear();
-                _selectionAnchorId = _selectedItemId;
                 RenderToolbar();
                 RenderHistoryCards();
                 UpdateBatchBar();
@@ -902,7 +898,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         if (!_selectionMode && _selectedIds.Count == 0) return;
         _selectionMode = false;
         _selectedIds.Clear();
-        _selectionAnchorId = null;
     }
 
     private static bool IsProtectedItem(ClipboardItem item) =>
@@ -1220,16 +1215,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         {
             _selectedItemId = null;
             _selectedIds.Clear();
-            _selectionAnchorId = null;
         }
         else
         {
             var visibleSet = new HashSet<string>(_filteredItems.Select(i => i.Id));
             _selectedIds.RemoveWhere(id => !visibleSet.Contains(id));
-            if (_selectionAnchorId is not null && !visibleSet.Contains(_selectionAnchorId))
-            {
-                _selectionAnchorId = null;
-            }
             if (_selectedItemId is null || !visibleSet.Contains(_selectedItemId))
             {
                 _selectedItemId = _filteredItems[0].Id;
@@ -1343,13 +1333,24 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             old.BorderBrush = DFTheme.Brush("DFBorderBrush");
             old.BorderThickness = new Thickness(1);
         }
-        _selectedItemId = _selectionAnchorId = item.Id;
+        _selectedItemId = item.Id;
         if (_visibleCards.TryGetValue(item.Id, out var current))
         {
             current.Background = SelectedCardBackgroundBrush();
             current.BorderBrush = DFTheme.Brush("DFAccentBrush");
             current.BorderThickness = new Thickness(1.5);
         }
+        RenderInspector();
+    }
+
+    private void ExtendSelection(ClipboardItem target)
+    {
+        _selectedIds.Extend(_filteredItems, _selectedItemId, target.Id);
+        _selectionMode = true;
+        _selectedItemId = target.Id;
+        RenderToolbar();
+        RenderHistoryCards();
+        UpdateBatchBar();
         RenderInspector();
     }
 
@@ -1367,8 +1368,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             e.Handled = true;
             return;
         }
-        if (_selectionMode || (fromSearch && e.Key != VirtualKey.Down)) return;
         if (e.Key is not (VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)) return;
+        bool extending = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+            & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        if ((_selectionMode && !extending) || (fromSearch && (extending || e.Key != VirtualKey.Down))) return;
         if (!GridMode && e.Key is (VirtualKey.Left or VirtualKey.Right)) return;
         if (fromSearch)
         {
@@ -1386,7 +1389,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 RenderHistoryCards();
                 id = ClipboardPanelFormatting.NavigateMasonry(_masonry, _selectedItemId, e.Key, CardSpacing);
             }
-            if (_filteredItems.FirstOrDefault(i => i.Id == id) is { } target) SelectCard(target);
+            if (_filteredItems.FirstOrDefault(i => i.Id == id) is { } target)
+            {
+                if (extending) ExtendSelection(target);
+                else SelectCard(target);
+            }
         }
         RevealSelection();
         e.Handled = true;
@@ -1639,29 +1646,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
             if (shiftDown)
             {
-                _selectionMode = true;
-                var anchorId = _selectionAnchorId ?? _selectedItemId ?? itemCopy.Id;
-                int startIdx = _filteredItems.FindIndex(i => i.Id == anchorId);
-                int endIdx = _filteredItems.FindIndex(i => i.Id == itemCopy.Id);
-                if (startIdx >= 0 && endIdx >= 0)
-                {
-                    int lo = Math.Min(startIdx, endIdx);
-                    int hi = Math.Max(startIdx, endIdx);
-                    for (int idx = lo; idx <= hi; idx++)
-                    {
-                        _selectedIds.Add(_filteredItems[idx].Id);
-                    }
-                }
-                else
-                {
-                    _selectedIds.Add(itemCopy.Id);
-                }
-                _selectionAnchorId ??= itemCopy.Id;
-                _selectedItemId = itemCopy.Id;
-                RenderToolbar();
-                RenderHistoryCards();
-                UpdateBatchBar();
-                RenderInspector();
+                ExtendSelection(itemCopy);
                 return;
             }
 
@@ -1676,7 +1661,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 {
                     _selectedIds.Remove(itemCopy.Id);
                 }
-                _selectionAnchorId = itemCopy.Id;
                 _selectedItemId = itemCopy.Id;
                 RenderToolbar();
                 RenderHistoryCards();
@@ -1685,7 +1669,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 return;
             }
 
-            _selectionAnchorId = itemCopy.Id;
             SelectCard(itemCopy);
         };
         card.DoubleTapped += (_, _) =>
@@ -1933,7 +1916,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 _selectionMode = true;
                 _selectedIds.Clear();
                 _selectedIds.Add(itemCopy.Id);
-                _selectionAnchorId = itemCopy.Id;
                 RenderToolbar();
                 RenderHistoryCards();
                 UpdateBatchBar();

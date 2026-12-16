@@ -760,7 +760,8 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             return true
         }
 
-        guard modifiers.isEmpty else { return false }
+        let extending = modifiers == .shift && (123...126).contains(event.keyCode)
+        guard modifiers.isEmpty || (extending && !editingText) else { return false }
 
         // Space 切换系统快速查看（搜索框未聚焦时生效）。
         if event.keyCode == 49 {
@@ -798,24 +799,24 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         case 126: // Up arrow
             guard !model.isDockMode else { return false }
             window?.makeFirstResponder(nil)
-            model.move(.up, displayMode: displayMode)
+            model.move(.up, displayMode: displayMode, extending: extending)
             return true
         case 125: // Down arrow
             guard !model.isDockMode else { return false }
             window?.makeFirstResponder(nil)
-            model.move(.down, displayMode: displayMode)
+            model.move(.down, displayMode: displayMode, extending: extending)
             return true
         case 123: // Left arrow
             guard !editingText else { return false }
             guard model.isDockMode || displayMode == .grid else { return false }
             window?.makeFirstResponder(nil)
-            model.move(.left, displayMode: displayMode)
+            model.move(.left, displayMode: displayMode, extending: extending)
             return true
         case 124: // Right arrow
             guard !editingText else { return false }
             guard model.isDockMode || displayMode == .grid else { return false }
             window?.makeFirstResponder(nil)
-            model.move(.right, displayMode: displayMode)
+            model.move(.right, displayMode: displayMode, extending: extending)
             return true
         default:
             return false

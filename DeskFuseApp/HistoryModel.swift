@@ -1357,7 +1357,6 @@ final class HistoryModel: ObservableObject {
     private var searchGeneration = 0
     private var detailGeneration = 0
     private var pendingSelection: UUID?
-    private var selectionAnchorID: UUID?
     private let pageSize = 100
     private var pagination = HistoryPagination()
     var currentSearch: HistoryPagination.Query {
@@ -1440,9 +1439,6 @@ final class HistoryModel: ObservableObject {
             if !selectedIDs.isEmpty {
                 let visibleIDs = Set(rows.map(\.id))
                 batch.retain(visibleIDs)
-                if let anchor = selectionAnchorID, !visibleIDs.contains(anchor) {
-                    selectionAnchorID = nil
-                }
             }
             if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
             else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
@@ -1630,37 +1626,25 @@ final class HistoryModel: ObservableObject {
         if let id, rows.contains(where: { $0.id == id }) {
             batch.insert(id)
             selection = id
-            selectionAnchorID = id
         }
     }
 
     func exitSelectionMode() {
         isSelecting = false
         batch = OrderedHistorySelection()
-        selectionAnchorID = nil
     }
 
     func toggleBatchSelection(_ id: UUID) {
         isSelecting = true
         batch.toggle(id)
         selection = id
-        selectionAnchorID = id
     }
 
     func selectRange(to id: UUID) {
-        guard let targetIndex = rows.firstIndex(where: { $0.id == id }) else { return }
-        let anchorID = selectionAnchorID ?? selection ?? id
-        let anchorIndex = rows.firstIndex(where: { $0.id == anchorID }) ?? targetIndex
-        let lower = min(anchorIndex, targetIndex)
-        let upper = max(anchorIndex, targetIndex)
+        guard rows.contains(where: { $0.id == id }) else { return }
+        batch.extend(in: rows.map(\.id), from: selection, to: id)
         isSelecting = true
-        for index in lower...upper {
-            batch.insert(rows[index].id)
-        }
         selection = id
-        if selectionAnchorID == nil {
-            selectionAnchorID = anchorID
-        }
     }
 
     func handleItemClick(_ id: UUID, modifiers: NSEvent.ModifierFlags) {
@@ -1683,7 +1667,6 @@ final class HistoryModel: ObservableObject {
             toggleBatchSelection(id)
         } else {
             selection = id
-            selectionAnchorID = id
         }
     }
 
