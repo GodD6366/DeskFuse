@@ -28,6 +28,10 @@ final class HistoryPanelModel: ObservableObject {
     @Published private(set) var batch = OrderedHistorySelection()
     @Published private(set) var batchMode = false
 
+    func isHighlighted(_ id: UUID) -> Bool {
+        batchMode ? batch.members.contains(id) : selection == id
+    }
+
     func toggleBatchMode() {
         batchMode.toggle()
         batch = OrderedHistorySelection()
@@ -143,22 +147,23 @@ final class HistoryPanelModel: ObservableObject {
 
     func allowsAction(_ generation: Int) -> Bool { search.allows(generation) }
 
-    func prepareForPresentation(dockMode: Bool, pasteTargetName: String?) {
-        batchMode = false
-        batch = OrderedHistorySelection()
+    func prepareForPresentation(dockMode: Bool, pasteTargetName: String?, now: Date = Date()) {
         self.isDockMode = dockMode
         self.pasteTargetName = pasteTargetName
-        loadedSearch = nil
-        loadedPages = 0
-        // A new scroll view starts at the leading edge, even when the model is reused.
-        selection = nil
-        scrollRequestID = nil
         pendingMoves.removeAll()
-        if let ended = lastPanelEndedAt, Date().timeIntervalSince(ended) >= Self.idleResetInterval {
-            query = ""
+        scrollRequestID = nil
+        // Reuse the scroll views and loaded pages for a quick reopen.
+        if now.timeIntervalSince(lastPanelEndedAt ?? .distantPast) >= Self.idleResetInterval {
+            loadedSearch = nil
+            loadedPages = 0
+            selection = nil
+            batchMode = false
+            batch = OrderedHistorySelection()
             favoritesOnly = false
             selectedKind = nil
             listID = nil
+            query = ""
+            sessionID = UUID()
         }
         lastPanelEndedAt = nil
         error = nil
@@ -170,7 +175,6 @@ final class HistoryPanelModel: ObservableObject {
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
-        sessionID = UUID()
         reloadWorkflows()
         reload(immediate: true)
         dockRevealed = true
@@ -1030,8 +1034,7 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
-        batch = OrderedHistorySelection()
-        batchMode = false
+        batch.endRange()
         pendingMoves.removeAll()
         search.begin()
         pagination.reset()
@@ -1049,7 +1052,7 @@ final class HistoryPanelModel: ObservableObject {
         commandHeld = false
         copying = false
         dockRevealed = false
-        lastPanelEndedAt = Date()
+        if lastPanelEndedAt == nil { lastPanelEndedAt = Date() }
     }
 
     func release() {
@@ -1092,6 +1095,7 @@ struct HistoryPanelView: View {
 
     @AppStorage("deskfuse.clipboard.displayMode") private var displayModeRaw = ClipboardPresentation.list.rawValue
     @FocusState private var searchFocused: Bool
+    @State private var startRequest = 0
     @Namespace private var panelMotionNamespace
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1141,7 +1145,7 @@ struct HistoryPanelView: View {
         .onChange(of: model.focusToken) { _, _ in
             searchFocused = true
         }
-        .onChange(of: model.sessionID) { _, _ in
+        .onChange(of: model.dockRevealed) { _, _ in
             searchFocused = false
         }
     }
@@ -1222,11 +1226,31 @@ struct HistoryPanelView: View {
                     .frame(width: DFMetrics.hairline, height: 14)
                     .padding(.horizontal, 2)
 
+                jumpToStartButton
                 layoutToggleButton
                 moreMenu
             }
         }
         .fixedSize()
+    }
+
+    private var jumpToStartButton: some View {
+        Button {
+            guard let first = model.rows.first else { return }
+            searchFocused = false
+            model.dismissDockHoverPreview(suppressPointer: true)
+            model.select(first.id)
+            startRequest += 1
+        } label: {
+            Image(systemName: model.isDockMode ? "arrow.left.to.line" : "arrow.up.to.line")
+                .font(DFType.scaledIcon(12.5, weight: .medium))
+                .foregroundStyle(DFPalette.glassLegibleText(scheme))
+                .frame(width: 28, height: 26)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.dfPressScale)
+        .accessibilityLabel(model.isDockMode ? "回到最左侧" : "回到顶部")
+        .disabled(model.rows.isEmpty)
     }
 
     private var layoutToggleButton: some View {
@@ -1258,14 +1282,13 @@ struct HistoryPanelView: View {
                 } else if displayMode == .grid {
                     ScrollView {
                         HistoryPanelMasonryGrid(entries: model.rows, columnCount: 2) { entry in
-                            let selected = model.selection == entry.id
+                            let focused = model.selection == entry.id
                             HistoryPanelGridCard(
                                 entry: entry,
                                 originDeviceName: model.originDeviceName(for: entry),
                                 isRemote: model.isRemote(entry),
-                                selected: selected,
-                                index: positions[entry.id] ?? 99,
-                                showShortcut: model.commandHeld,
+                                selected: model.isHighlighted(entry.id),
+                                badge: badge(for: entry.id, index: positions[entry.id] ?? 99),
                                 sessionID: model.sessionID,
                                 session: model.runtime.session,
                                 menuContext: menuContext(for: entry, gridMode: true),
@@ -1283,9 +1306,8 @@ struct HistoryPanelView: View {
                                     model.requestTitleEdit(entry)
                                 }
                             )
-                            .overlay(alignment: .bottomTrailing) { orderBadge(entry.id) }
                             .background {
-                                if selected {
+                                if focused {
                                     HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
                                 }
                             }
@@ -1297,14 +1319,13 @@ struct HistoryPanelView: View {
                     ScrollView {
                         LazyVStack(spacing: 8) {
                             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, entry in
-                                let selected = model.selection == entry.id
+                                let focused = model.selection == entry.id
                                 HistoryPanelRow(
                                     entry: entry,
                                     originDeviceName: model.originDeviceName(for: entry),
                                     isRemote: model.isRemote(entry),
-                                    index: index,
-                                    selected: selected,
-                                    showShortcut: model.commandHeld,
+                                    selected: model.isHighlighted(entry.id),
+                                    badge: badge(for: entry.id, index: index),
                                     sessionID: model.sessionID,
                                     session: model.runtime.session,
                                     menuContext: menuContext(for: entry, gridMode: false),
@@ -1319,9 +1340,8 @@ struct HistoryPanelView: View {
                                         onPaste(entry.id)
                                     }
                                 )
-                                .overlay(alignment: .bottomTrailing) { orderBadge(entry.id) }
                                 .background {
-                                    if selected {
+                                    if focused {
                                         HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
                                     }
                                 }
@@ -1345,6 +1365,10 @@ struct HistoryPanelView: View {
                 guard let id, !model.isDockMode else { return }
                 proxy.scrollTo(id)
             }
+            .onChange(of: startRequest) { _, _ in
+                guard let first = model.rows.first else { return }
+                proxy.scrollTo(first.id, anchor: .top)
+            }
         }
     }
 
@@ -1356,13 +1380,9 @@ struct HistoryPanelView: View {
         model.peerOptions.first(where: \.connected)?.name
     }
 
-    @ViewBuilder
-    private func orderBadge(_ id: UUID) -> some View {
-        if model.batchMode {
-            ClipboardSelectionIndicator(order: model.batch.number(id))
-                .padding(6)
-                .allowsHitTesting(false)
-        }
+    private func badge(for id: UUID, index: Int) -> HistoryPanelBadge {
+        HistoryPanelBadge(index: index, focused: model.selection == id, showShortcut: model.commandHeld,
+                          batchMode: model.batchMode, order: model.batch.number(id))
     }
 
     private var pasteActions: some View {
@@ -1444,6 +1464,7 @@ struct HistoryPanelView: View {
             }
             DFGlassCapsuleTrack(padding: 3, legible: true) {
                 HStack(spacing: 2) {
+                    jumpToStartButton
                     layoutToggleButton
                     moreMenu
                 }
@@ -1466,14 +1487,13 @@ struct HistoryPanelView: View {
                     ScrollView(.horizontal) {
                         LazyHStack(alignment: .top, spacing: 10) {
                             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, entry in
-                                let selected = model.selection == entry.id
+                                let focused = model.selection == entry.id
                                 HistoryDockCard(
                                     entry: entry,
                                     originDeviceName: model.originDeviceName(for: entry),
                                     isRemote: model.isRemote(entry),
-                                    index: index,
-                                    selected: selected,
-                                    showShortcut: model.commandHeld,
+                                    selected: model.isHighlighted(entry.id),
+                                    badge: badge(for: entry.id, index: index),
                                     sessionID: model.sessionID,
                                     session: model.runtime.session,
                                     menuContext: menuContext(for: entry, gridMode: true),
@@ -1498,7 +1518,6 @@ struct HistoryPanelView: View {
                                     }
                                 )
                                 .frame(width: 252, height: 234)
-                                .overlay(alignment: .bottomTrailing) { orderBadge(entry.id) }
                                 .background {
                                     HistoryDockCardAnchorView(
                                         entryID: entry.id,
@@ -1509,7 +1528,7 @@ struct HistoryPanelView: View {
                                             model.unregisterDockCardAnchor(id, view: view)
                                         }
                                     )
-                                    if selected {
+                                    if focused {
                                         HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
                                     }
                                 }
@@ -1532,6 +1551,10 @@ struct HistoryPanelView: View {
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, model.isDockMode else { return }
                 proxy.scrollTo(id)
+            }
+            .onChange(of: startRequest) { _, _ in
+                guard let first = model.rows.first else { return }
+                proxy.scrollTo(first.id, anchor: .leading)
             }
         }
     }
@@ -1712,6 +1735,7 @@ struct HistoryPanelView: View {
                 }
             }
         }
+        .id(model.sessionID)
         .scrollIndicators(.never)
         .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 34, alignment: .leading)
     }
@@ -1851,13 +1875,35 @@ private struct HistoryPanelCardImage: View {
 
 // MARK: - 竖版单列独立瓷块（柔雾瓷块风格：纯白大圆角 Block + 语义微点 + 底部元数据微胶囊）
 
+private struct HistoryPanelBadge: View {
+    let index: Int
+    let focused: Bool
+    let showShortcut: Bool
+    let batchMode: Bool
+    let order: Int?
+
+    var body: some View {
+        if batchMode {
+            ClipboardSelectionIndicator(order: order)
+                .overlay {
+                    if focused {
+                        Circle().inset(by: -2).stroke(DFPalette.systemAccent, lineWidth: 1.5)
+                    }
+                }
+                .fixedSize()
+        } else if index < 9 {
+            DFGlassMicroBadge("⌘ \(index + 1)", inverted: focused)
+                .opacity(showShortcut || focused ? 1 : 0.72)
+        }
+    }
+}
+
 private struct HistoryPanelRow: View {
     let entry: HistoryEntry
     let originDeviceName: String
     let isRemote: Bool
-    let index: Int
     let selected: Bool
-    let showShortcut: Bool
+    let badge: HistoryPanelBadge
     let sessionID: UUID
     let session: HistorySession?
     let menuContext: HistoryPanelMenuContext
@@ -1950,10 +1996,7 @@ private struct HistoryPanelRow: View {
 
                     Spacer(minLength: 4)
 
-                    if index < 9 {
-                        DFGlassMicroBadge("⌘ \(index + 1)", inverted: selected)
-                            .opacity(showShortcut || selected ? 1 : 0.72)
-                    }
+                    badge
                 }
             }
             .padding(.horizontal, 12)
@@ -2100,8 +2143,7 @@ private struct HistoryPanelGridCard: View {
     let originDeviceName: String
     let isRemote: Bool
     let selected: Bool
-    let index: Int
-    let showShortcut: Bool
+    let badge: HistoryPanelBadge
     let sessionID: UUID
     let session: HistorySession?
     let menuContext: HistoryPanelMenuContext
@@ -2291,10 +2333,7 @@ private struct HistoryPanelGridCard: View {
                     .foregroundStyle(DFPalette.tertiaryText(scheme))
             }
             Spacer(minLength: 2)
-            if index < 9 {
-                DFGlassMicroBadge("⌘\(index + 1)", inverted: selected)
-                    .opacity(showShortcut || selected ? 1 : 0.72)
-            }
+            badge
         }
         .frame(maxWidth: .infinity)
     }
@@ -2337,9 +2376,8 @@ private struct HistoryDockCard: View {
     let entry: HistoryEntry
     let originDeviceName: String
     let isRemote: Bool
-    let index: Int
     let selected: Bool
-    let showShortcut: Bool
+    let badge: HistoryPanelBadge
     let sessionID: UUID
     let session: HistorySession?
     let menuContext: HistoryPanelMenuContext
@@ -2552,10 +2590,7 @@ private struct HistoryDockCard: View {
                     .foregroundStyle(secondary)
             }
             Spacer(minLength: 2)
-            if index < 9 {
-                DFGlassMicroBadge("⌘ \(index + 1)", inverted: selected)
-                    .opacity(showShortcut || selected ? 1 : 0.72)
-            }
+            badge
         }
         .frame(height: 22)
     }

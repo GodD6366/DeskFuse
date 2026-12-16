@@ -61,6 +61,8 @@ public enum DFIconKind
     File,
     Zap,
     Cable,
+    ArrowLeftToLine,
+    ArrowUpToLine,
 }
 
 public static class DFIcons
@@ -218,6 +220,8 @@ public static class DFIcons
             "M 8.53,16.11 A 6,6 0 0 1 15.47,16.11",
             "M 12,20 H 12.01",
         },
+        [DFIconKind.ArrowLeftToLine] = new[] { "M 3,4 V 20 M 21,12 H 7 M 14,5 L 7,12 L 14,19" },
+        [DFIconKind.ArrowUpToLine] = new[] { "M 4,3 H 20 M 12,21 V 7 M 5,14 L 12,7 L 19,14" },
         [DFIconKind.ArrowRight] = new[] { "M 5,12 H 19 M 12,5 L 19,12 L 12,19" },
         [DFIconKind.Send] = new[]
         {

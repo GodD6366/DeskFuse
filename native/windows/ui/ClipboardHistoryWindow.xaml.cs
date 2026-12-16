@@ -30,6 +30,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private const double DockCardWidth = 252;
     private const double DockCardHeight = 234;
     private const int CardPageSize = 120;
+    private const int PanelStateLifetimeMs = 10 * 60 * 1000;
+    private long? _dismissedAtMs;
     private int _cardLimit = CardPageSize;
 
     private const int GwlExStyle = -20;
@@ -179,9 +181,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
             return;
         }
 
+        bool resume = _dismissedAtMs is long dismissed && NowMonotonicMs() - dismissed < PanelStateLifetimeMs;
         _captureMode = false;
-        _batchMode = false;
-        _batch.Clear();
         DismissHoverPreview(suppressPointer: false);
         _pasteTarget = target != IntPtr.Zero ? target : GetForegroundWindow();
         if (_pasteTarget == _hwnd) _pasteTarget = IntPtr.Zero;
@@ -191,16 +192,32 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _state = state;
         _errorMessage = null;
         _ctrlHeld = false;
-        _activeFilter = AllFilter;
-        SetQueryInternal("");
+        if (resume)
+        {
+            ValidateActiveFilter();
+        }
+        else
+        {
+            _batchMode = false;
+            _activeFilter = AllFilter;
+            SetQueryInternal("");
+        }
 
+        // The hidden window retains its scroll offsets until its cards are rebuilt.
+        var cards = _isDockMode ? DockRailScroll : ColumnScroll;
+        var tabs = _isDockMode ? DockFilterScroll : ColumnFilterScroll;
+        double cardOffset = resume ? (_isDockMode ? cards.HorizontalOffset : cards.VerticalOffset) : 0;
+        double tabOffset = resume ? tabs.HorizontalOffset : 0;
         ApplyTheme(theme);
         SyncModeVisibility();
-        RebuildAllViews(preserveSelection: false);
+        RebuildAllViews(preserveSelection: resume);
         PositionWindow(atPointer: true);
 
         _visible = true;
         AppWindow.Show();
+        Root.UpdateLayout();
+        cards.ChangeView(_isDockMode ? cardOffset : 0, _isDockMode ? 0 : cardOffset, null, disableAnimation: true);
+        tabs.ChangeView(tabOffset, 0, null, disableAnimation: true);
         Activate();
         ReleaseInitialSearchFocus();
     }
@@ -213,6 +230,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
         bool gridMode)
     {
         _captureMode = true;
+        _dismissedAtMs = null;
+        _batchMode = false;
         _previewWindow?.HidePreview();
         DismissHoverPreview(suppressPointer: false);
         _history = history;
@@ -290,6 +309,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
     public void Dismiss()
     {
         if (!_visible) return;
+        _dismissedAtMs = _captureMode ? null : NowMonotonicMs();
+        _batch.EndRange();
         _visible = false;
         _captureMode = false;
         _ctrlHeld = false;
@@ -319,6 +340,15 @@ internal sealed partial class ClipboardHistoryWindow : Window
         ColumnHost.Visibility = _isDockMode ? Visibility.Collapsed : Visibility.Visible;
         DockHost.Visibility = _isDockMode ? Visibility.Visible : Visibility.Collapsed;
         UpdateDockStatusToast();
+    }
+
+    private void ScrollToStart()
+    {
+        DismissHoverPreview(suppressPointer: true);
+        if (_filteredItems.Count > 0) SelectItem(_filteredItems[0].Id);
+        var scroll = _isDockMode ? DockRailScroll : ColumnScroll;
+        scroll.ChangeView(0, 0, null, disableAnimation: true);
+        FocusPanelSink();
     }
 
     private void ToggleLayout()
@@ -459,26 +489,24 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void SelectItem(string itemId, bool scrollIntoView = false, bool followPreview = true, bool extending = false)
     {
         var previousId = _selectedItemId;
+        _selectedItemId = itemId;
         if (extending)
         {
             _batch.Extend(_filteredItems, previousId, itemId);
             _batchMode = true;
             RefreshBatch();
         }
-        else _batch.EndRange();
-        _selectedItemId = itemId;
-
-        if (previousId is not null && previousId != itemId && _cardHandles.TryGetValue(previousId, out var prevHandle))
+        else
         {
-            ApplyCardSelectionVisual(prevHandle, selected: false);
+            _batch.EndRange();
+            if (previousId is not null && previousId != itemId && _cardHandles.TryGetValue(previousId, out var previous))
+                ApplyCardSelectionVisual(previous, previousId);
+            if (_cardHandles.TryGetValue(itemId, out var current))
+                ApplyCardSelectionVisual(current, itemId);
         }
-        if (_cardHandles.TryGetValue(itemId, out var nextHandle))
+        if (scrollIntoView && _cardHandles.TryGetValue(itemId, out var nextHandle))
         {
-            ApplyCardSelectionVisual(nextHandle, selected: true);
-            if (scrollIntoView)
-            {
-                nextHandle.CardBorder.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
-            }
+            nextHandle.CardBorder.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
         }
 
         UpdatePasteButtonState();
@@ -508,7 +536,10 @@ internal sealed partial class ClipboardHistoryWindow : Window
     {
         foreach (var (id, handle) in _cardHandles)
         {
+            ApplyCardSelectionVisual(handle, id);
             int number = _batch.Number(id);
+            if (handle.ShortcutBadge is not null)
+                handle.ShortcutBadge.Visibility = _batchMode ? Visibility.Collapsed : Visibility.Visible;
             handle.OrderBadge.Visibility = _batchMode ? Visibility.Visible : Visibility.Collapsed;
             handle.OrderBadge.Background = DFTheme.Brush(number > 0 ? "DFAccentBrush" : "DFCardBackgroundBrush");
             ((TextBlock)handle.OrderBadge.Child).Text = number > 0 ? number.ToString() : "";
