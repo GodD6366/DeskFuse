@@ -1312,6 +1312,7 @@ struct HistoryPanelView: View {
                                 }
                             }
                         }
+                        .id("history-start")
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -1351,6 +1352,7 @@ struct HistoryPanelView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 2)
                         .padding(.bottom, 8)
+                        .id("history-start")
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -1366,8 +1368,7 @@ struct HistoryPanelView: View {
                 proxy.scrollTo(id)
             }
             .onChange(of: startRequest) { _, _ in
-                guard let first = model.rows.first else { return }
-                proxy.scrollTo(first.id, anchor: .top)
+                proxy.scrollTo("history-start", anchor: .top)
             }
         }
     }
@@ -1538,6 +1539,7 @@ struct HistoryPanelView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 4)
                         .padding(.bottom, 14)
+                        .id("history-start")
                         .historyInfiniteScroll(model.nextPage, axis: .horizontal, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
@@ -1553,8 +1555,7 @@ struct HistoryPanelView: View {
                 proxy.scrollTo(id)
             }
             .onChange(of: startRequest) { _, _ in
-                guard let first = model.rows.first else { return }
-                proxy.scrollTo(first.id, anchor: .leading)
+                proxy.scrollTo("history-start", anchor: .leading)
             }
         }
     }
