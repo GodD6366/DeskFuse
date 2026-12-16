@@ -393,12 +393,6 @@ internal sealed partial class ClipboardHistoryWindow
     private void RebuildFooterAndPeerPills()
     {
         int onlinePeers = ClipboardPanelFormatting.SyncPeerCount(_state);
-        string? primaryPeer = _state.ClipboardEnabled
-            ? _state.Peers.FirstOrDefault(p => p.Connected && p.ClipboardEnabled)?.Name : null;
-        if (string.IsNullOrWhiteSpace(primaryPeer) && onlinePeers > 0)
-        {
-            primaryPeer = _state.DisplayPeerName;
-        }
 
         // Vertical footer left
         ColumnFooterLeft.Children.Clear();
@@ -430,13 +424,6 @@ internal sealed partial class ClipboardHistoryWindow
             {
                 ColumnFooterLeft.Children.Add(BuildStatPill("同步", $"{onlinePeers} 台"));
             }
-        }
-
-        // Dock peer pill
-        DockPeerHost.Children.Clear();
-        if (!string.IsNullOrWhiteSpace(primaryPeer))
-        {
-            DockPeerHost.Children.Add(BuildStatPill("同步中", primaryPeer!));
         }
 
         UpdatePasteButtonState();
