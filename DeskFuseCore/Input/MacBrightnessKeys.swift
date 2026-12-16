@@ -43,8 +43,8 @@ final class MacBrightnessKeys {
             let page = IOHIDElementGetUsagePage(element), usage = IOHIDElementGetUsage(element)
             guard let control = MacBrightnessKeys.controls.first(where: { $0.page == page && $0.usage == usage }) else { return }
             if page != 0x0C {
-                guard let device = IOHIDElementGetDevice(element),
-                      let vendor = IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber,
+                let device = IOHIDElementGetDevice(element)
+                guard let vendor = IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? NSNumber,
                       vendor.uint32Value == 0x05AC else { return }
             }
             let keys = Unmanaged<MacBrightnessKeys>.fromOpaque(context).takeUnretainedValue()
