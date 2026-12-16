@@ -154,6 +154,9 @@ class ClipboardHistoryStore {
                       std::span<const std::string> evicted = {}) const;
     bool save(const ClipboardHistoryItem* changed = nullptr, std::span<const std::string> evicted = {});
     void restoreCommittedState();
+    std::map<std::string, const ClipboardHistoryItem*> textPairs() const;
+    std::size_t eraseItems(const std::set<std::string>& targets, bool includeProtected,
+                           std::uint64_t nowEpochMs, std::string_view currentHistoryId);
     void retireItemBlobs(const ClipboardHistoryItem& item);
     void collectUnreferencedBlobs();
     bool isProtectedFromCleanup(const ClipboardHistoryItem& item, std::string_view currentHistoryId) const;
