@@ -278,6 +278,7 @@ public final class NativeAudioConnection {
         let request = try tracker.makeRequest(direction: direction, transport: transport,
             mediaSessionID: .systemRandom(), parameters: parameters, nowNanos: now())
         runs[direction] = Run(request: request, locallyRequested: true, startedAt: now())
+        DFLog.info("audio", "requested direction=\(direction) transport=\(transport)")
         ensurePollTimer()
         changed()
         do {
@@ -357,6 +358,7 @@ public final class NativeAudioConnection {
             if direction == .capture { await pipeline.setMuted(muted) }
             guard admitted(direction, request: request) else { throw NativeAudioConnectionError.closed }
             runs[direction]?.phase = .active; lastError = nil; changed()
+            DFLog.info("audio", "active direction=\(direction) transport=\(transport)")
         } catch {
             if runs[direction]?.request == request { main.disarmAudio(direction: direction) }
             throw error
@@ -513,6 +515,7 @@ public final class NativeAudioConnection {
 
     private func stop(_ direction: AudioDirection, reason: AudioControlReason, notify: Bool = true) {
         guard let run = runs.removeValue(forKey: direction) else { return }
+        DFLog.info("audio", "stopped direction=\(direction) reason=\(reason) localRequest=\(run.locallyRequested)")
         stopPollTimerIfIdle()
         tracker.cancel(direction: direction)
         if direction == .playback {
@@ -594,6 +597,7 @@ public final class NativeAudioConnection {
         for direction in AudioDirection.allCases { stop(direction, reason: reason) }
     }
     private func record(_ error: any Error) {
+        DFLog.warning("audio", "errorType=\(type(of: error)) reason=\(Self.failureReason(for: error))")
         lastError = String(error.localizedDescription.prefix(512))
         changed()
     }

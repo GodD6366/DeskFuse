@@ -284,6 +284,14 @@ struct FileTransfer::Impl {
         sourceOffset = 0; sourceOffsetValid = false;
     }
 
+    void report(const char* event, const char* level = "INFO") const {
+        if (!callbacks.log) return;
+        callbacks.log(std::string("event=") + event + (state.outgoing ? " direction=send" : " direction=receive") +
+                      (linkMode ? " channel=bulk" : " channel=data") +
+                      " transferred=" + std::to_string(state.transferredBytes) + " bytes=" + std::to_string(state.totalBytes),
+                      level, shelfItem ? "shelf" : (clipboard ? "clipboard-files" : "transfer"));
+    }
+
     void end(FileTransferPhase phase, std::string error = {}, bool notify = false) {
         if (stream) callbacks.resetData(stream);
         if (notify && linkMode && file && !state.outgoing && callbacks.sendBulk) {
@@ -295,6 +303,13 @@ struct FileTransfer::Impl {
         if (notify && file && file->hash.size() == 32) {
             try { callbacks.sendControl(state.outgoing ? file->control(3) : file->control(2, 6)); }
             catch (const std::exception&) {}
+        }
+        if (phase == FileTransferPhase::failed) {
+            report(state.phase == FileTransferPhase::preparing ? "prepare-failed" :
+                   state.phase == FileTransferPhase::offered ? "accept-failed" :
+                   state.phase == FileTransferPhase::waitingForPeer ? "offer-failed" : "transfer-failed", "ERROR");
+        } else {
+            report(phase == FileTransferPhase::completed ? "completed" : "declined");
         }
         clear(); state.phase = phase; state.error = std::move(error);
     }
@@ -511,7 +526,10 @@ FileTransfer::FileTransfer(FileTransferCallbacks callbacks) : impl_(std::make_un
 FileTransfer::~FileTransfer() = default;
 
 void FileTransfer::connect(Binding binding) { disconnect(); impl_->binding = binding; impl_->state.phase = FileTransferPhase::idle; }
-void FileTransfer::disconnect() { impl_->clear(); impl_->binding.reset(); impl_->state = {}; }
+void FileTransfer::disconnect() {
+    if (impl_->file) impl_->report("disconnected", "WARN");
+    impl_->clear(); impl_->binding.reset(); impl_->state = {};
+}
 
 bool FileTransfer::send(std::filesystem::path path, std::optional<Uuid> shelfItem) {
     return sendMany({std::move(path)}, false, shelfItem);
@@ -556,6 +574,7 @@ bool FileTransfer::sendMany(const std::vector<std::filesystem::path>& paths, boo
         job.source.rdbuf()->pubsetbuf(job.sourceBuf.data(), static_cast<std::streamsize>(job.sourceBuf.size()));
         job.shelfItem = shelfItem; job.state.offerId = job.file->id;
         job.state.totalBytes = job.file->size; job.activity = nowMs();
+        job.report("preparing");
         return true;
     } catch (const std::exception& error) { job.fail(error); return false; }
 }
@@ -588,6 +607,7 @@ bool FileTransfer::receive(std::filesystem::path path, bool downloads) {
         job.output.rdbuf()->pubsetbuf(job.outputBuf.data(), static_cast<std::streamsize>(job.outputBuf.size()));
         if (!job.callbacks.sendControl(job.file->control(2, 1))) throw WireError("已断开连接");
         job.state.error.clear(); job.state.phase = FileTransferPhase::receiving; job.activity = nowMs();
+        job.report("accepted");
         job.nextFile();
         return true;
     } catch (const std::exception& error) { job.fail(error); return false; }
@@ -618,6 +638,7 @@ void FileTransfer::onControl(Bytes data, bool singleRootOnly) {
                          .filename = file->roots == 1 ? file->entries.front().name : std::to_string(file->roots) + " 个项目", .totalBytes = file->size};
             job.file = std::move(file); job.activity = nowMs();
             job.linkMode = job.linkNegotiated();
+            job.report("offered");
         } else if ((tag == 2 || tag == 3) && job.file && job.file->hash.size() == 32) {
             Reader reader(std::span<const std::uint8_t>(data).subspan(9));
             if (reader.uuid() != job.file->id) return;
@@ -756,6 +777,7 @@ void FileTransfer::tick(std::uint64_t now) {
                 if (job.shelfItem) { offer[8] = 7; offer.insert(offer.begin() + 9, job.shelfItem->begin(), job.shelfItem->end()); }
                 if (offer.size() > transferMaximumBody || !job.callbacks.sendControl(offer)) throw WireError("无法发送文件请求");
                 job.state.phase = FileTransferPhase::waitingForPeer;
+                job.report("waiting-for-peer");
             }
             job.activity = now; return;
         }

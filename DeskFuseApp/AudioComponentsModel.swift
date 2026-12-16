@@ -43,7 +43,9 @@ final class AudioComponentsModel: ObservableObject {
     @Published private(set) var successMessage: String?
     @Published private(set) var errorMessage: String?
     @Published private(set) var errorDetail: String? {
-        didSet { DFLog.change("audio-components", "errorDetail", from: oldValue, to: errorDetail, level: .warning) }
+        didSet {
+            if errorDetail != nil, errorDetail != oldValue { DFLog.warning("audio-components", "component operation failed") }
+        }
     }
     @Published private(set) var diagnostics = "正在检测本机虚拟麦克风组件状态…"
     @Published private(set) var ready = false
@@ -136,6 +138,7 @@ final class AudioComponentsModel: ObservableObject {
             scriptArgs = [script.path, "restart-audio"]
         }
 
+        DFLog.info("audio-components", "action=\(action) awaiting authorization")
         busyMessage = "请在系统弹出的管理员授权窗口中完成授权。"
         busy = true
         defer { busy = false }
@@ -145,6 +148,7 @@ final class AudioComponentsModel: ObservableObject {
             let result = try await NativeMaintenanceTool.run(
                 executable: URL(fileURLWithPath: "/usr/bin/osascript"), arguments: adminArgs)
             let message = result.diagnostic.trimmingCharacters(in: .whitespacesAndNewlines)
+            DFLog.info("audio-components", "action=\(action) exitCode=\(result.status)")
             if result.status != 0 {
                 if message.contains("(-128)") || message.localizedCaseInsensitiveContains("User canceled") { return }
                 errorDetail = message.isEmpty ? "退出码 \(result.status)" : message
@@ -159,6 +163,7 @@ final class AudioComponentsModel: ObservableObject {
                     snapshot = await inspectSystem()
                 }
                 apply(snapshot)
+                DFLog.info("audio-components", "action=\(action) state=\(snapshot.state) ready=\(snapshot.ready)")
                 if action == .uninstall, snapshot.state == .notInstalled, !snapshot.deviceVisible {
                     successMessage = "虚拟麦克风已卸载。"
                 } else if action != .uninstall, snapshot.ready {

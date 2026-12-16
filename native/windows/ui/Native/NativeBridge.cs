@@ -182,6 +182,16 @@ public sealed class NativeBridge : IDisposable
         InvokeWithUtf8(deviceKey ?? "", ptr => { dfw_wait_for_peer_connection(_handle, ptr); return 0; });
     }
 
+    // Use fixed codes or enum names only, never UI text, paths or exception messages.
+    internal void LogEvent(string category, string eventName, bool failed = false)
+    {
+        if (_handle != IntPtr.Zero) dfw_log_event(_handle, category, eventName, failed ? 1 : 0);
+    }
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_log_event(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string category,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string eventName, int failed);
+
     public void SetClipboardSync(bool enabled)
     {
         if (_handle != IntPtr.Zero) dfw_set_clipboard_sync(_handle, enabled ? 1 : 0);
@@ -282,9 +292,13 @@ public sealed class NativeBridge : IDisposable
     }
 
     public bool OpenRemoteTarget(IntPtr ownerHwnd, string peer, RemoteTargetKind kind,
-                                 uint display = 0, RemoteApplication? app = null) =>
-        _handle != IntPtr.Zero && dfw_open_remote_target(_handle, ownerHwnd, peer, kind, display,
+                                 uint display = 0, RemoteApplication? app = null)
+    {
+        var opened = _handle != IntPtr.Zero && dfw_open_remote_target(_handle, ownerHwnd, peer, kind, display,
             app?.Id ?? "", app?.BundleIdentifier ?? "", app?.Name ?? "") != 0;
+        LogEvent("remote", opened ? $"window-open-{kind}" : $"window-failed-{kind}", !opened);
+        return opened;
+    }
 
     public void CloseRemoteDesktop()
     {

@@ -13,6 +13,7 @@ enum DeskFuseSupport {
     static let feedbackLogWindow: TimeInterval = 30 * 60
     private static var feedbackInFlight = false
     private static var exportInFlight = false
+    private static var logMaintenance: Task<Void, Never>?
 
     static var logsDirectory: URL { DiagnosticLog.shared.logDirectory ?? NativeAppIdentity.logsDirectory() }
     static var feedbackDirectory: URL { logsDirectory.appendingPathComponent("Feedback", isDirectory: true) }
@@ -21,7 +22,7 @@ enum DeskFuseSupport {
     /// summary, the last 30 minutes of logs and recent crash reports. The zip is
     /// selected in Finder so it can be dragged into the issue.
     static func feedback(error: String? = nil) {
-        DFLog.info("feedback", "用户发起反馈" + (error.map { "；界面提示：\($0)" } ?? ""))
+        DFLog.info("feedback", "用户发起反馈 hasError=\(error != nil)")
         guard !feedbackInFlight else { return }
         feedbackInFlight = true
         Task { @MainActor in
@@ -39,7 +40,7 @@ enum DeskFuseSupport {
                     result = try NativeDiagnosticBundle.build(request, logDirectory: logs,
                                                               crashDirectories: NativeDiagnosticBundle.defaultCrashDirectories(),
                                                               destination: destination)
-                    NativeDiagnosticBundle.prune(directory: feedbackDirectory, keep: 5)
+                    NativeDiagnosticBundle.prune(directory: feedbackDirectory, keep: 5, prefix: "DeskFuse-feedback-")
                 } catch {
                     failure = error.localizedDescription
                     DFLog.error("feedback", "反馈诊断包生成失败", error: error)
@@ -71,7 +72,7 @@ enum DeskFuseSupport {
         case thirty = "最近 30 分钟"
         case hour = "最近 1 小时"
         case today = "今天（本地零点起）"
-        case all = "全部保留日志及崩溃报告"
+        case all = "近 7 天保留日志及崩溃报告"
 
         func duration(at now: Date) -> TimeInterval {
             switch self {
@@ -146,6 +147,16 @@ enum DeskFuseSupport {
         do {
             try DiagnosticLog.shared.configure(directory: NativeAppIdentity.logsDirectory(), process: "app",
                                                trackSession: true, version: version)
+            logMaintenance?.cancel()
+            let cachedFeedback = feedbackDirectory
+            logMaintenance = Task.detached(priority: .utility) {
+                NativeDiagnosticBundle.prune(directory: cachedFeedback, keep: 5, prefix: "DeskFuse-feedback-")
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(15 * 60)) } catch { return }
+                    DiagnosticLog.shared.pruneExpiredEntries()
+                    NativeDiagnosticBundle.prune(directory: cachedFeedback, keep: 5, prefix: "DeskFuse-feedback-")
+                }
+            }
         } catch {
             DFLog.error("app", "日志文件不可写，只写入系统日志", error: error)
         }

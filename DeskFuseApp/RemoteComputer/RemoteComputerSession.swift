@@ -250,6 +250,7 @@ final class RemoteComputerSession: ObservableObject {
             callbacks.onFailure("远程画面通道尚未就绪，请检查设备连接。", .generic)
             return
         }
+        DFLog.info("remote", "viewer request desktop session=\(DFLog.tag(sessionID.uuidString)) quality=\(quality.rawValue)")
         enqueueControl(.startDesktop(sessionID: sessionID, displayID: displayID, quality: quality))
     }
 
@@ -270,6 +271,7 @@ final class RemoteComputerSession: ObservableObject {
             callbacks.onFailure("远程画面通道尚未就绪，请检查设备连接。", .generic)
             return
         }
+        DFLog.info("remote", "viewer request virtual desktop session=\(DFLog.tag(sessionID.uuidString)) quality=\(quality.rawValue)")
         enqueueControl(.startVirtualDesktop(
             sessionID: sessionID,
             width: width,
@@ -299,6 +301,7 @@ final class RemoteComputerSession: ObservableObject {
             callbacks.onFailure("远程画面通道尚未就绪，请检查设备连接。", .generic)
             return
         }
+        DFLog.info("remote", "viewer request application session=\(DFLog.tag(sessionID.uuidString)) quality=\(quality.rawValue)")
         enqueueControl(.startApplication(
             sessionID: sessionID,
             appID: appID,
@@ -381,6 +384,7 @@ final class RemoteComputerSession: ObservableObject {
     func stopViewerSession(sessionID: UUID) {
         let existed = viewerCallbacks.removeValue(forKey: sessionID) != nil
         if existed {
+            DFLog.info("remote", "viewer stopped session=\(DFLog.tag(sessionID.uuidString))")
             enqueueControl(.releaseInput(sessionID: sessionID))
             enqueueControl(.stop(sessionID: sessionID))
         }
@@ -495,6 +499,7 @@ final class RemoteComputerSession: ObservableObject {
     }
 
     private func handleStreamClosed() {
+        DFLog.warning("remote", "channel closed viewers=\(viewerCallbacks.count) hosted=\(hostStreams.count)")
         cancelListTimeouts()
         let wasLoadingDisplays = loadingDisplays
         let wasLoadingApplications = loadingApplications
@@ -535,6 +540,9 @@ final class RemoteComputerSession: ObservableObject {
 
     private func enqueueControl(_ packet: RemoteControlPacket, coalescingMoveSession: UUID? = nil) {
         guard main != nil else { return }
+        if case let .failure(sessionID, _, code) = packet {
+            DFLog.warning("remote", "host failure session=\(DFLog.tag(sessionID.uuidString)) code=\(code.rawValue)")
+        }
         if let sid = coalescingMoveSession,
            let lastIndex = controlQueue.indices.last,
            controlQueue[lastIndex].coalescingSessionID == sid {
@@ -670,6 +678,7 @@ final class RemoteComputerSession: ObservableObject {
             }
 
         case let .startDesktop(sessionID, displayID, quality):
+            DFLog.info("remote", "host request desktop session=\(DFLog.tag(sessionID.uuidString))")
             if let blockedReason = hostRequestsBlockedReason {
                 enqueueControl(.failure(sessionID: sessionID, message: blockedReason, code: .generic))
                 return
@@ -677,6 +686,7 @@ final class RemoteComputerSession: ObservableObject {
             startHostDesktop(sessionID: sessionID, displayID: displayID, quality: quality)
 
         case let .startVirtualDesktop(sessionID, width, height, scaleFactor, quality):
+            DFLog.info("remote", "host request virtual desktop session=\(DFLog.tag(sessionID.uuidString))")
             if let blockedReason = hostRequestsBlockedReason {
                 enqueueControl(.failure(sessionID: sessionID, message: blockedReason, code: .generic))
                 return
@@ -690,6 +700,7 @@ final class RemoteComputerSession: ObservableObject {
             )
 
         case let .startApplication(sessionID, appID, bundleIdentifier, clientMaxWidth, clientMaxHeight, scaleFactor, showsMenuBar, quality):
+            DFLog.info("remote", "host request application session=\(DFLog.tag(sessionID.uuidString))")
             if let blockedReason = hostRequestsBlockedReason {
                 enqueueControl(.failure(sessionID: sessionID, message: blockedReason, code: .generic))
                 return
@@ -818,6 +829,7 @@ final class RemoteComputerSession: ObservableObject {
             viewerCallbacks[sessionID]?.onAppWindowDragged()
 
         case let .failure(sessionID, message, code):
+            DFLog.warning("remote", "viewer failure session=\(DFLog.tag(sessionID.uuidString)) code=\(code.rawValue)")
             let trimmed = String(message.prefix(260))
             if sessionID == pendingDisplayRequestID {
                 clearListTimeout(requestID: sessionID)
@@ -851,6 +863,7 @@ final class RemoteComputerSession: ObservableObject {
             guard let self else { return }
             do {
                 try await capture.startDesktop(displayID: displayID)
+                DFLog.info("remote", "host desktop started session=\(DFLog.tag(sessionID.uuidString))")
             } catch let err as RemoteHostCaptureError {
                 guard self.hostStreams[sessionID] === capture else { return }
                 self.stopHostStream(sessionID: sessionID)
@@ -903,6 +916,7 @@ final class RemoteComputerSession: ObservableObject {
                     requestedHeight: height,
                     scaleFactor: scaleFactor
                 )
+                DFLog.info("remote", "host virtual desktop started session=\(DFLog.tag(sessionID.uuidString))")
             } catch let err as RemoteHostCaptureError {
                 guard self.hostStreams[sessionID] === capture else { return }
                 self.stopHostStream(sessionID: sessionID)
@@ -984,6 +998,7 @@ final class RemoteComputerSession: ObservableObject {
                     scaleFactor: scaleFactor,
                     showsMenuBar: showsMenuBar
                 )
+                DFLog.info("remote", "host application started session=\(DFLog.tag(sessionID.uuidString))")
             } catch let err as RemoteHostCaptureError {
                 guard self.hostStreams[sessionID] === capture else { return }
                 self.stopHostStream(sessionID: sessionID)
@@ -1049,6 +1064,7 @@ final class RemoteComputerSession: ObservableObject {
         hostStreamAppKeys.removeValue(forKey: sessionID)
         videoOutbox.remove(sessionID: sessionID)
         if let existing = hostStreams.removeValue(forKey: sessionID) {
+            DFLog.info("remote", "host stopped session=\(DFLog.tag(sessionID.uuidString))")
             Task { await existing.stop(restoreWindows: restoreWindows) }
         }
         updateSharingState()
@@ -1203,10 +1219,12 @@ final class RemoteComputerSession: ObservableObject {
             if isDesktop, self.pendingDisplayRequestID == requestID {
                 self.pendingDisplayRequestID = nil
                 self.loadingDisplays = false
+                DFLog.warning("remote", "display list timed out")
                 self.displaysNotice = "对方没有响应显示器列表请求，请检查连接后重试。"
             } else if !isDesktop, self.pendingAppRequestID == requestID {
                 self.pendingAppRequestID = nil
                 self.loadingApplications = false
+                DFLog.warning("remote", "application list timed out")
                 self.applicationsNotice = "对方没有响应应用列表请求，请检查连接后重试。"
             }
         }

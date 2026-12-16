@@ -35,7 +35,7 @@ final class DevicesModel: ObservableObject {
     private var lastPairWakeBySender: [DeviceID: UInt64] = [:]
     private var rejectedPairWakeCooldown: [DeviceID: UInt64] = [:]
     var meshAutoConnectEnabled = true
-    private var pendingMeshDeliveries: [(sender: DeviceID, senderName: String, message: NetworkMembershipMessage)] = []
+    private var pendingMeshDeliveries: [(sender: DeviceID, message: NetworkMembershipMessage)] = []
     private enum TrustRemoval {
         case peer(DeviceID)
         case all
@@ -566,7 +566,7 @@ final class DevicesModel: ObservableObject {
             let nextSummary = devices.map { "\($0.name)(\($0.purpose.rawValue))" }
             self.discoveredDevices = devices
             if previousSummary != nextSummary {
-                DFLog.info("devices", "发现附近设备(\(devices.count))：\(nextSummary.joined(separator: ", "))")
+                DFLog.info("devices", "discovery changed count=\(devices.count)")
             }
             let known = Set(self.networkInterfaces.map(\.name))
             let hasUnknown = devices.contains { device in
@@ -689,7 +689,7 @@ final class DevicesModel: ObservableObject {
         if now &- lastPairWakeGlobalAt < 4_000 { return }
         lastPairWakeGlobalAt = now
         lastPairWakeBySender[sender] = now
-        DFLog.info("devices", "收到局域网配对唤醒请求，临时开启配对窗口：from=\(remoteHost)")
+        DFLog.info("devices", "pairing wake received peer#\(DFLog.tag(sender.spkiSHA256))")
         Task { @MainActor [weak self] in
             guard let self, !self.stopping, self.connectionBlocks.isEmpty else { return }
             if self.snapshot?.phase == .closed { await self.stopPairing() }
@@ -837,14 +837,14 @@ final class DevicesModel: ObservableObject {
         if hasAttempt { await stopPairing() }
         switch current.purpose {
         case .pairing:
-            DFLog.info("devices", "发起配对连接（pairing）：name=\(current.name) endpoint=\(current.endpoint)")
+            DFLog.info("devices", "pairing start via discovery")
             await begin(role: .initiator, bindHost: nil, duration: 120_000, endpoint: current.endpoint)
         case .presence:
             guard let host = current.discoveryHost, let identity else {
                 error = "请在「\(current.name)」上点击「添加电脑」，然后重试。"
                 return
             }
-            DFLog.info("devices", "正在唤醒在线设备开启配对：name=\(current.name) host=\(host):\(current.beaconPort)")
+            DFLog.info("devices", "pairing wake requested")
             busy = true; error = nil; status = "正在唤醒「\(current.name)」开启配对…"
             let wokenPort = await NativeLanScanner.requestPairingWindow(
                 local: identity.deviceID,
@@ -855,12 +855,12 @@ final class DevicesModel: ObservableObject {
             busy = false
             guard !stopping, !Task.isCancelled else { return }
             guard let wokenPort, let nwPort = NWEndpoint.Port(rawValue: wokenPort) else {
-                DFLog.warning("devices", "唤醒在线设备超时：name=\(current.name) host=\(host)")
+                DFLog.warning("devices", "pairing wake timed out")
                 status = ""
                 error = "未能唤醒「\(current.name)」的配对窗口。请在对端点击「添加电脑」后重试。"
                 return
             }
-            DFLog.info("devices", "已唤醒对端配对端口：name=\(current.name) host=\(host):\(wokenPort)")
+            DFLog.info("devices", "pairing wake confirmed")
             await begin(role: .initiator, bindHost: nil, duration: 120_000,
                         endpoint: .hostPort(host: NWEndpoint.Host(host), port: nwPort))
         case .main:
@@ -919,9 +919,14 @@ final class DevicesModel: ObservableObject {
             let opened = try await preparation.value
             guard operation == generation, !stopping, !Task.isCancelled else { await opened.close(); return }
             node = opened; snapshot = opened.snapshot
+            DFLog.info("devices", "pairing opened accepting=\(role == .acceptor) phase=\(opened.snapshot.phase.rawValue)")
             status = role == .acceptor ? "正在开启配对窗口…" : "正在连接对端…"
             opened.onSnapshot = { [weak self, weak opened] value in
                 guard let self, self.node === opened else { return }
+                if self.snapshot?.phase != value.phase || self.snapshot?.failure != value.failure {
+                    DFLog.info("devices", "pairing phase=\(value.phase.rawValue) verified=\(value.localVerified) "
+                        + "peerConfirmed=\(value.peerConfirmed) committed=\(value.localTrustCommitted) failed=\(value.failure != nil)")
+                }
                 self.snapshot = value
                 if value.phase == .closed || value.localVerified || value.localTrustCommitted { self.pairingRequest = nil }
                 if self.pairingRole == .acceptor, value.phase == .peerObserved, value.peerConfirmed,
@@ -1016,6 +1021,7 @@ final class DevicesModel: ObservableObject {
         guard let node, !node.isStopped, snapshot?.contextID == request.contextID,
               pairingRequest?.contextID == request.contextID, !localTrustCommitted else { return }
         decidedPairingContext = request.contextID; pairingRequest = nil
+        DFLog.info("devices", "pairing approved locally")
         node.approveLocally(contextID: request.contextID)
     }
 
@@ -1026,6 +1032,7 @@ final class DevicesModel: ObservableObject {
             rejectedPairWakeCooldown[peer] = NativePairingClock.milliseconds + 60_000
         }
         decidedPairingContext = request.contextID; pairingRequest = nil
+        DFLog.info("devices", "pairing rejected locally")
         node.cancelLocally()
     }
 
@@ -1276,7 +1283,7 @@ final class DevicesModel: ObservableObject {
     func receiveNetworkMembership(_ message: NetworkMembershipMessage, from session: DevicesPeerSession) {
         guard !stopping, session.mainActive,
               peers.contains(where: { $0.deviceID == session.peer.deviceID }) else { return }
-        pendingMeshDeliveries.append((sender: session.peer.deviceID, senderName: session.peer.name, message: message))
+        pendingMeshDeliveries.append((sender: session.peer.deviceID, message: message))
         processPendingMeshDeliveries()
     }
 
@@ -1289,8 +1296,7 @@ final class DevicesModel: ObservableObject {
                 let delivery = self.pendingMeshDeliveries.removeFirst()
                 await self.processNetworkMembership(
                     delivery.message,
-                    from: delivery.sender,
-                    senderName: delivery.senderName
+                    from: delivery.sender
                 )
             }
         }
@@ -1298,8 +1304,7 @@ final class DevicesModel: ObservableObject {
 
     private func processNetworkMembership(
         _ message: NetworkMembershipMessage,
-        from sender: DeviceID,
-        senderName: String
+        from sender: DeviceID
     ) async {
         guard !stopping, let identity,
               peers.contains(where: { $0.deviceID == sender }) else { return }
@@ -1320,7 +1325,7 @@ final class DevicesModel: ObservableObject {
                 if !addedPeers.isEmpty { peers.append(contentsOf: addedPeers) }
             } catch {
                 recordDiagnostic(error)
-                DFLog.warning("devices", "同步网络成员写入失败：from=\(senderName) error=\(error)")
+                DFLog.warning("devices", "mesh store failed peer#\(DFLog.tag(sender.spkiSHA256)) errorType=\(type(of: error))")
             }
         }
         let trustedIDs = Set(peers.map(\.deviceID))
@@ -1331,8 +1336,7 @@ final class DevicesModel: ObservableObject {
             }
         }
         if !addedPeers.isEmpty {
-            let names = addedPeers.map(\.name).joined(separator: ", ")
-            DFLog.info("devices", "经由「\(senderName)」自动加入网络设备：\(names)")
+            DFLog.info("devices", "mesh admission peer#\(DFLog.tag(sender.spkiSHA256)) added=\(addedPeers.count)")
             broadcastNetworkMembership()
             loadScreenLayout()
         }
@@ -1389,7 +1393,7 @@ final class DevicesModel: ObservableObject {
             return
         }
         guard !pool.isFull else {
-            DFLog.warning("devices", "会话池已满(\(NativePeerSessionPool.maximumSessions))，暂不自动连接网络设备「\(peer.name)」")
+            DFLog.warning("devices", "会话池已满(\(NativePeerSessionPool.maximumSessions))，暂不自动连接网络设备 peer#\(DFLog.tag(peer.deviceID.spkiSHA256))")
             return
         }
         if hasRememberedConnection(peer) {
@@ -1402,7 +1406,7 @@ final class DevicesModel: ObservableObject {
         }
         let shouldDial = NetworkMeshPlanner.shouldDial(local: identity.deviceID, peer: peer.deviceID)
         if !shouldDial {
-            DFLog.info("devices", "网络设备「\(peer.name)」自动建连（本机监听等待）")
+            DFLog.info("devices", "网络设备 peer#\(DFLog.tag(peer.deviceID.spkiSHA256)) 自动建连（本机监听等待）")
             _ = await openSession(
                 peer,
                 accepting: true,
@@ -1413,7 +1417,7 @@ final class DevicesModel: ObservableObject {
             )
             return
         }
-        DFLog.info("devices", "网络设备「\(peer.name)」自动建连（本机发现并拨号）")
+        DFLog.info("devices", "网络设备 peer#\(DFLog.tag(peer.deviceID.spkiSHA256)) 自动建连（本机发现并拨号）")
         let serviceName = NativeDiscovery.serviceName(
             identity: peer.deviceID,
             purpose: .main,

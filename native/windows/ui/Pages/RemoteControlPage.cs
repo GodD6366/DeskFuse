@@ -319,6 +319,7 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
         var peer = _state.ActivePeerKey;
         if (!_shell.Engine.RequestRemoteCatalog(peer))
         {
+            _shell.Engine.LogEvent("remote", "catalog-request-failed", true);
             _catalog = new RemoteCatalog { Error = "请求失败，请检查设备连接后刷新。" };
             Rebuild();
             return;
@@ -338,12 +339,15 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
             result.Applications = result.Applications.Where(a => a != null && !string.IsNullOrWhiteSpace(a.Name) &&
                 a.Name.Length <= 256 && Guid.TryParse(a.Id, out _)).OrderByDescending(a => a.ProcessID.HasValue)
                 .ThenBy(a => a.Name).Take(2048).ToList();
+            var failed = !string.IsNullOrEmpty(result.Error);
+            _shell.Engine.LogEvent("remote", failed ? "catalog-failed" : "catalog-ready", failed);
             _catalog = result;
             _loading = false;
             Rebuild();
             return;
         }
         StopLoading();
+        _shell.Engine.LogEvent("remote", "catalog-timeout", true);
         _catalog = new RemoteCatalog { Error = "未收到远端回复，请检查连接并刷新。" };
         Rebuild();
     }

@@ -236,8 +236,13 @@ internal sealed class MobileSharePanel : UserControl
             _idle.Visibility = Visibility.Collapsed;
             Status("用手机相机扫码。离开此页后仍可传输，新分享会替换上一次的内容。");
             _expiry.Start();
+            _shell.Engine.LogEvent("mobile-share", "started");
         }
-        catch (Exception) { await StopAsync("无法启动扫码，请确认所选地址仍然可用，并检查局域网访问权限。"); }
+        catch (Exception)
+        {
+            _shell.Engine.LogEvent("mobile-share", "start-failed", true);
+            await StopAsync("无法启动扫码，请确认所选地址仍然可用，并检查局域网访问权限。");
+        }
         finally
         {
             _busy.IsActive = _starting = false;
@@ -303,9 +308,14 @@ internal sealed class MobileSharePanel : UserControl
                     await File.WriteAllBytesAsync(path, item.Data);
                 }
                 Finish();
+                _shell.Engine.LogEvent("mobile-share", "received");
                 _shell.ShowToast(message == null ? "已保存手机文件" : "已复制手机文字");
             }
-            catch (Exception) { _shell.ShowToast("接收未完成，请重试或选择其他保存位置。"); }
+            catch (Exception)
+            {
+                _shell.Engine.LogEvent("mobile-share", "receive-failed", true);
+                _shell.ShowToast("接收未完成，请重试或选择其他保存位置。");
+            }
             finally { accept.IsEnabled = decline.IsEnabled = true; }
         };
         row.Children.Add(accept);
@@ -340,11 +350,16 @@ internal sealed class MobileSharePanel : UserControl
         Status(status);
         try
         {
-            if (session != null) await session.DisposeAsync();
+            if (session != null)
+            {
+                await session.DisposeAsync();
+                _shell.Engine.LogEvent("mobile-share", "stopped");
+            }
             return true;
         }
         catch (Exception)
         {
+            _shell.Engine.LogEvent("mobile-share", "stop-failed", true);
             Status("扫码服务未正常退出，请重启 DeskFuse。");
             return false;
         }

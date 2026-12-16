@@ -18,7 +18,7 @@ internal sealed class ClipboardOcrIndex : IDisposable
     private bool _busy;
     private bool _failed;
 
-    public void Update(ClipboardHistoryData history, bool enabled, Action refresh, Action<string> notify)
+    public void Update(ClipboardHistoryData history, bool enabled, Action refresh, Action<string> notify, Action<string, bool> log)
     {
         _history = enabled ? history : null;
         if (!enabled)
@@ -37,12 +37,14 @@ internal sealed class ClipboardOcrIndex : IDisposable
             item.OcrText = _cache.GetValueOrDefault(item.ImagePath, "");
         }
         foreach (var stale in _cache.Keys.Where(key => !paths.Contains(key)).ToArray()) _cache.Remove(stale);
-        if (!_busy && !_failed && paths.Count > _cache.Count) _ = IndexAsync(refresh, notify);
+        if (!_busy && !_failed && paths.Count > _cache.Count) _ = IndexAsync(refresh, notify, log);
     }
 
-    private async Task IndexAsync(Action refresh, Action<string> notify)
+    private async Task IndexAsync(Action refresh, Action<string> notify, Action<string, bool> log)
     {
         _busy = true;
+        var indexed = false;
+        var skipped = false;
         try
         {
             while (_history is not null)
@@ -71,7 +73,7 @@ internal sealed class ClipboardOcrIndex : IDisposable
                                 text[path] = Regex.Replace(recognized[..Math.Min(16384, recognized.Length)],
                                     @"(?<=[\u3400-\u9FFF])\s+(?=[\u3400-\u9FFF])", "");
                             }
-                            catch (Exception) { /* A deleted or unreadable blob must not block the queue. */ }
+                            catch (Exception) { skipped = true; }
                         }
                         return text;
                     });
@@ -80,6 +82,7 @@ internal sealed class ClipboardOcrIndex : IDisposable
                 {
                     if (_generation != generation) continue;
                     _failed = true;
+                    log("engine-failed", true);
                     notify("无法加载图片识别组件，请检查 x64 Visual C++ 运行库和识别模型后重新开启。");
                     return;
                 }
@@ -89,10 +92,15 @@ internal sealed class ClipboardOcrIndex : IDisposable
                     if (results.TryGetValue(item.ImagePath, out var text))
                         item.OcrText = _cache[item.ImagePath] = text;
                 }
+                indexed = true;
                 refresh();
             }
         }
-        finally { _busy = false; }
+        finally
+        {
+            _busy = false;
+            if (indexed && !_failed && _history is not null) log(skipped ? "index-partial" : "index-complete", skipped);
+        }
     }
 
     public void Dispose() => Reset();

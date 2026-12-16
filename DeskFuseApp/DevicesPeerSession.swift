@@ -1382,15 +1382,20 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             for effect in effects {
                 switch effect {
-                case .received: self.runtime?.historyChanged()
-                case let .receipt(_, status):
+                case let .received(_, offerID, available):
+                    DFLog.info("clipboard", "\(self.logTag) received offer=\(DFLog.tag(offerID.uuidString)) available=\(available)")
+                    self.runtime?.historyChanged()
+                case let .receipt(offerID, status):
+                    DFLog.info("clipboard", "\(self.logTag) receipt offer=\(DFLog.tag(offerID.uuidString)) status=\(status)")
                     self.clipboardStatus = status == .accepted ? "对端已接收内容引用" : "对端未接收：\(Self.clipboardRecovery(status))"
                 case let .failed(offerID, status):
+                    DFLog.warning("clipboard", "\(self.logTag) failed offer=\(DFLog.tag(offerID.uuidString)) status=\(status)")
                     self.failedClipboardOffer = offerID
                     let message = Self.clipboardRecovery(status)
                     self.clipboardError = message
                     self.runtime?.remoteClipboardPaste.didFail(offerID: offerID, message: message)
                 case let .rejected(offerID, reason):
+                    DFLog.warning("clipboard", "\(self.logTag) rejected offer=\(DFLog.tag(offerID.uuidString)) reason=\(reason)")
                     self.failedClipboardOffer = offerID
                     let message = switch reason {
                     case .unsupportedFormat: "这条内容的格式不支持同步。请复制为普通文本或图片后重试。"
@@ -1535,6 +1540,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard clipboard === bridge, clipboardConfiguration == configuration else { return }
             receiveClipboard = bridge.receiveAllowed
             automaticClipboardSync = automatically && receiveClipboard
+            DFLog.info("clipboard", "\(logTag) receiving=\(receiveClipboard) automatic=\(automaticClipboardSync)")
             if automaticClipboardSync {
                 clipboardSyncBaseline = runtime?.board.changeCount
                 clipboardError = nil
@@ -1964,7 +1970,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             connection.onChanged = { [weak self, weak connection] state in
                 guard let self, self.clipboardCollectionSync === connection else { return }
-                if case let .failed(reason) = state {
+                switch state {
+                case .synchronized: DFLog.info("collections", "\(self.logTag) synchronized")
+                case .unavailable: DFLog.warning("collections", "\(self.logTag) unavailable")
+                case .checking, .closed, .synchronizing: break
+                case let .failed(reason):
+                    DFLog.warning("collections", "\(self.logTag) sync failed")
                     self.coordinator?.recordDiagnostic("clipboard-collections: \(reason)")
                 }
             }
@@ -1988,9 +1999,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             switch state {
             case .checking: self.workflowSyncStatus = "工作流：正在核对"
             case .synchronizing: self.workflowSyncStatus = "工作流：正在同步"
-            case .synchronized: self.workflowSyncStatus = "工作流：两端目录已确认一致"
+            case .synchronized:
+                DFLog.info("workflows", "\(self.logTag) catalog synchronized")
+                self.workflowSyncStatus = "工作流：两端目录已确认一致"
             case .unavailable: self.workflowSyncStatus = "工作流：暂不可用，稍后重试"
             case let .failed(reason):
+                DFLog.warning("workflows", "\(self.logTag) catalog sync failed")
                 self.workflowSyncStatus = "工作流同步未完成，请重连后重试"
                 self.coordinator?.recordDiagnostic(reason)
             case .closed: self.workflowSyncStatus = ""

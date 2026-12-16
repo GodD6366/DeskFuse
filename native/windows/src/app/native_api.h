@@ -57,6 +57,8 @@ DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_
 
 // Core features: clipboard, input, remote desktop, file transfer
 DFW_API void dfw_set_file_shelf_enabled(DfwHandle* handle, int enabled);
+// UI diagnostics accept short event codes only. Never pass display text or user content.
+DFW_API void dfw_log_event(DfwHandle* handle, const char* category, const char* event_name, int failed);
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled);
 DFW_API void dfw_set_input_allowed(DfwHandle* handle, int enabled);
 DFW_API void dfw_toggle_control_mac(DfwHandle* handle);

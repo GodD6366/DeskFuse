@@ -573,6 +573,7 @@ public final class NativeWorkflowAutomationController {
         }
         performing = true
         performingRunID = activation.runID
+        DFLog.info("workflow-automation", "run=\(DFLog.tag(activation.runID.uuidString)) activated")
         emit(.activated(activation))
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -702,6 +703,7 @@ public final class NativeWorkflowAutomationController {
         performing = false
         switch outcome {
         case .completed(let actionCount):
+            DFLog.info("workflow-automation", "run=\(DFLog.tag(activation.runID.uuidString)) completed actions=\(actionCount)")
             emit(
                 .completed(
                     runID: activation.runID,
@@ -710,6 +712,7 @@ public final class NativeWorkflowAutomationController {
                 )
             )
         case .cancelled(let actionIndex):
+            DFLog.info("workflow-automation", "run=\(DFLog.tag(activation.runID.uuidString)) cancelled")
             emit(
                 .cancelled(
                     runID: activation.runID,
@@ -718,6 +721,7 @@ public final class NativeWorkflowAutomationController {
                 )
             )
         case .failed(let actionIndex, let message):
+            DFLog.warning("workflow-automation", "run=\(DFLog.tag(activation.runID.uuidString)) failed action=\(actionIndex.map { String($0) } ?? "none")")
             lastError = message
             emit(
                 .failed(

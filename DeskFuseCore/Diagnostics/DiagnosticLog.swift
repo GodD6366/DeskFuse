@@ -40,7 +40,7 @@ public struct DiagnosticLogLimits: Sendable, Equatable {
     public var maxFileBytes: Int
     /// Oldest rotated files are deleted once the directory exceeds this size.
     public var maxTotalBytes: Int
-    /// Files whose last write is older than this are deleted.
+    /// Maximum age of an entry, including entries in the active file.
     public var retention: TimeInterval
     /// A single message is truncated to this many UTF-8 bytes.
     public var maxMessageBytes: Int
@@ -89,6 +89,7 @@ public final class DiagnosticLog: @unchecked Sendable {
     private var minimumLevel: DiagnosticLevel = .info
     private var handle: FileHandle?
     private var currentBytes = 0
+    private var oldestEntry: [String: Date] = [:]
     private var mirrors: [String: Logger] = [:]
     private var mirrorToUnifiedLog = true
     private var duplicate: (key: String, level: DiagnosticLevel, category: String, at: Date, count: Int)?
@@ -110,6 +111,7 @@ public final class DiagnosticLog: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         closeLocked()
+        oldestEntry.removeAll()
         self.directory = directory
         self.process = Self.sanitize(process)
         self.limits = limits
@@ -181,6 +183,15 @@ public final class DiagnosticLog: @unchecked Sendable {
         try? handle?.synchronize()
     }
 
+    /// Also run while idle so a small, long-lived file cannot retain stale entries indefinitely.
+    public func pruneExpiredEntries() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard directory != nil else { return }
+        pruneLocked(now: clock())
+        if handle == nil { try? openLocked() }
+    }
+
     /// All log files currently in the directory (live and rotated), oldest first.
     public func logFiles() -> [URL] {
         guard let directory = logDirectory else { return [] }
@@ -231,9 +242,12 @@ public final class DiagnosticLog: @unchecked Sendable {
                                             category: category, message: message)
         let data = Data(line.utf8)
         if currentBytes > 0, currentBytes + data.count > limits.maxFileBytes { rotateLocked(now: date) }
+        if handle == nil { try? openLocked() }
         guard let handle else { return }
         do {
             try handle.write(contentsOf: data)
+            let name = "\(process).log"
+            if currentBytes == 0 || date < (oldestEntry[name] ?? .distantPast) { oldestEntry[name] = date }
             currentBytes += data.count
         } catch {
             // Disk full or revoked access: keep the unified-log mirror only.
@@ -251,7 +265,9 @@ public final class DiagnosticLog: @unchecked Sendable {
             target = directory.appendingPathComponent("\(process)-\(stamp)-\(suffix).log")
             suffix += 1
         }
-        try? FileManager.default.moveItem(at: live, to: target)
+        if (try? FileManager.default.moveItem(at: live, to: target)) != nil {
+            oldestEntry[target.lastPathComponent] = oldestEntry.removeValue(forKey: live.lastPathComponent)
+        }
         pruneLocked(now: now)
         try? openLocked()
     }
@@ -259,14 +275,50 @@ public final class DiagnosticLog: @unchecked Sendable {
     private func pruneLocked(now: Date) {
         guard let directory else { return }
         let live = liveURL?.standardizedFileURL.path
-        var files = DiagnosticLogReader.logFiles(in: directory).compactMap { url -> (URL, Date, Int)? in
-            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
-            return (url, values?.contentModificationDate ?? .distantPast, values?.fileSize ?? 0)
+        let cutoff = now.addingTimeInterval(-limits.retention)
+        let files = DiagnosticLogReader.logFiles(in: directory).compactMap { url -> (URL, Date, Int)? in
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let modified = values.contentModificationDate else { return nil }
+            let isLive = url.standardizedFileURL.path == live
+            var bytes = values.fileSize ?? 0
+            // Never rewrite a different process's live file. Track the oldest
+            // timestamp, not just the first line, so clock changes are harmless.
+            let name = url.lastPathComponent
+            let managed = isLive || name.hasPrefix(process + "-")
+            if managed, bytes > 0, (oldestEntry[name] ?? .distantPast) < cutoff {
+                do {
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    let entries = DiagnosticLogReader.parse(String(decoding: data, as: UTF8.self))
+                    let kept = entries.filter { $0.date >= cutoff }
+                    if kept.count < entries.count || (entries.isEmpty && modified < cutoff) {
+                        if kept.isEmpty && !isLive {
+                            try FileManager.default.removeItem(at: url)
+                            return nil
+                        }
+                        let retained = Data(DiagnosticLogReader.render(kept).utf8)
+                        try retained.write(to: url, options: .atomic)
+                        bytes = retained.count
+                        try? FileManager.default.setAttributes([.posixPermissions: 0o600, .modificationDate: modified],
+                                                               ofItemAtPath: url.path)
+                        if isLive, handle != nil {
+                            try? handle?.close()
+                            handle = nil
+                            try openLocked()
+                        }
+                    }
+                    oldestEntry[name] = kept.map(\.date).min() ?? modified
+                } catch {
+                    // Do not advance the cached cutoff on I/O failure.
+                    oldestEntry[name] = nil
+                }
+            } else if !managed && modified < cutoff {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+            return (url, modified, bytes)
         }
-        for file in files where now.timeIntervalSince(file.1) > limits.retention && file.0.standardizedFileURL.path != live {
-            try? FileManager.default.removeItem(at: file.0)
-        }
-        files.removeAll { !FileManager.default.fileExists(atPath: $0.0.path) }
+        let names = Set(files.map { $0.0.lastPathComponent })
+        oldestEntry = oldestEntry.filter { names.contains($0.key) }
         var total = files.reduce(0) { $0 + $1.2 }
         for file in files.sorted(by: { $0.1 < $1.1 }) where total > limits.maxTotalBytes {
             guard file.0.standardizedFileURL.path != live else { continue }
@@ -348,7 +400,11 @@ public enum DiagnosticLogReader {
     public static func logFiles(in directory: URL) -> [URL] {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey],
                                                                   options: [.skipsHiddenFiles])) ?? []
-        return urls.filter { $0.pathExtension == "log" }
+        return urls.filter { url in
+            guard url.pathExtension == "log",
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
+            return values.isRegularFile == true && values.isSymbolicLink != true
+        }
             .sorted {
                 let lhs = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let rhs = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast

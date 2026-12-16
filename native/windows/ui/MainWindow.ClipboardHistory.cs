@@ -67,7 +67,8 @@ public sealed partial class MainWindow
     private void RefreshHistoryPolicy()
     {
         _engine.ApplyHistoryRetention(HistoryDays, HistoryCapacityMiB);
-        _imageIndex.Update(CurrentHistory, ImageOcrEnabled, RefreshOcrSearch, ShowToast);
+        _imageIndex.Update(CurrentHistory, ImageOcrEnabled, RefreshOcrSearch, ShowToast,
+            (code, failed) => _engine.LogEvent("ocr", code, failed));
     }
 
     private void RefreshOcrSearch()
@@ -221,9 +222,14 @@ public sealed partial class MainWindow
                 historyPanelDisplayMode = _historyPanelGridMode ? "grid" : "list",
             }));
             File.Move(staged, _uiPreferencesFile, overwrite: true);
+            _engine.LogEvent("settings", "saved");
             return true;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _engine.LogEvent("settings", "save-failed", true);
+            return false;
+        }
     }
 
     private bool ApplyHistoryHotkey() => !_historyHotkeyEnabled || _recordingHistoryHotkey ||
@@ -320,6 +326,7 @@ public sealed partial class MainWindow
         {
             if (paste && target != IntPtr.Zero && IsWindow(target)) SetForegroundWindow(target);
             uint serial = await CopyOrderedAsync(_hwnd, items);
+            _engine.LogEvent("history", serial == 0 ? "ordered-copy-failed" : "ordered-copy", serial == 0);
             if (serial == 0)
             {
                 NotifyClipboardAction("未能按序复制，请检查内容是否已下载、总计不超过 32 MB，且剪贴板未变化。");
@@ -380,6 +387,7 @@ public sealed partial class MainWindow
             {
                 // Read the full text blob and mark this as our own write.
                 serial = await CopyOrderedAsync(_hwnd, new[] { item });
+                _engine.LogEvent("history", serial == 0 ? "plain-copy-failed" : "plain-copy", serial == 0);
             }
             else
             {
@@ -401,7 +409,11 @@ public sealed partial class MainWindow
         for (var i = 0; i < 25 && PasteKeysHeld(); i++) await Task.Delay(20);
         if (target == IntPtr.Zero || !IsWindow(target) || GetForegroundWindow() != target || PasteKeysHeld() ||
             GetClipboardSequenceNumber() != serial || !SendClipboardPaste())
+        {
+            _engine.LogEvent("history", "paste-not-sent", true);
             NotifyClipboardAction("未自动粘贴，请回到原窗口按 Ctrl + V。");
+        }
+        else _engine.LogEvent("history", "paste-sent");
     }
 
     private void NotifyClipboardAction(string message)

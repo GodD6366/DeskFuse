@@ -387,7 +387,7 @@ struct SettingsPageView: View {
                     .buttonStyle(.df(.secondary, compact: true))
             }
             DFDivider()
-            DFSettingRow(title: "诊断日志", detail: "可按最近 5 分钟、30 分钟、1 小时或今天导出 ZIP。全部导出含崩溃报告。") {
+            DFSettingRow(title: "诊断日志", detail: "最多保留 7 天，自动清理过期日志。可按时段导出 ZIP。") {
                 HStack(spacing: DFSpace.s) {
                     Button("打开文件夹") { DeskFuseSupport.openLogsFolder() }
                         .buttonStyle(.df(.secondary, compact: true))
@@ -460,8 +460,10 @@ struct SettingsPageView: View {
                 if enabled { try SMAppService.mainApp.register() }
                 else { try await SMAppService.mainApp.unregister() }
                 refreshLogin()
+                DFLog.info("settings", "login enabled=\(loginEnabled) approvalRequired=\(loginRequiresApproval)")
             } catch {
                 refreshLogin()
+                DFLog.warning("settings", "login update failed requested=\(enabled) type=\(type(of: error))")
                 loginMessage = "登录启动未能更新。请从应用程序目录运行，或在系统设置中调整。"
                 runtime.recordFailure(error)
             }
