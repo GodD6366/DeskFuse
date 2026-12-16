@@ -512,6 +512,9 @@ private final class MacTapContext {
             input = auxiliary
         case .keyDown, .keyUp:
             let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
+            if !synthetic, type == .keyDown, key == kVK_F1 || key == kVK_F2 {
+                brightnessKeys.observeFunctionKey(key, now: Self.now)
+            }
             if key == MacHIDKeyMap.capsLockVirtualKey {
                 input = .capsLock(down: type == .keyDown, on: event.flags.contains(.maskAlphaShift))
             } else if key == MacHIDKeyMap.fnVirtualKey {
