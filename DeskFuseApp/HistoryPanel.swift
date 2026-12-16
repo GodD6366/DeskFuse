@@ -26,25 +26,36 @@ final class HistoryPanelModel: ObservableObject {
     @Published var selectedKind: HistoryKind?
     @Published var selection: UUID?
     @Published private(set) var batch = OrderedHistorySelection()
-    @Published private(set) var batchMode = false
+    // Only the toolbar button makes plain clicks toggle checkmarks.
+    @Published private var explicitBatchMode = false
+    var batchMode: Bool { explicitBatchMode || !batch.ids.isEmpty }
 
     func isHighlighted(_ id: UUID) -> Bool {
         batchMode ? batch.members.contains(id) : selection == id
     }
 
     func toggleBatchMode() {
-        batchMode.toggle()
+        explicitBatchMode = !batchMode
         batch = OrderedHistorySelection()
         dismissDockHoverPreview(suppressPointer: true)
     }
 
     func click(_ id: UUID, modifiers: NSEvent.ModifierFlags = []) {
-        let extending = modifiers.contains(.shift)
-        select(id, extending: extending)
-        if !extending && (batchMode || modifiers.contains(.command)) {
-            batchMode = true
-            batch.toggle(id)
+        if modifiers.contains(.shift) {
+            select(id, extending: true)
+            return
         }
+        select(id)
+        if explicitBatchMode || modifiers.contains(.command) {
+            batch.toggle(id)
+        } else if !batch.ids.isEmpty {
+            batch = OrderedHistorySelection()
+        }
+    }
+
+    func toggleFocusedCheckmark() {
+        guard batchMode, let selection else { return }
+        batch.toggle(selection)
     }
 
     @Published var scrollRequestID: UUID?
@@ -157,7 +168,7 @@ final class HistoryPanelModel: ObservableObject {
             loadedSearch = nil
             loadedPages = 0
             selection = nil
-            batchMode = false
+            explicitBatchMode = false
             batch = OrderedHistorySelection()
             favoritesOnly = false
             selectedKind = nil
@@ -447,7 +458,6 @@ final class HistoryPanelModel: ObservableObject {
     func select(_ id: UUID, followPreview: Bool = true, extending: Bool = false) {
         if extending {
             batch.extend(in: rows.map(\.id), from: selection, to: id)
-            batchMode = true
         } else if batchMode {
             batch.endRange()
         }
@@ -1034,6 +1044,7 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
+        explicitBatchMode = false
         batch.endRange()
         pendingMoves.removeAll()
         search.begin()
@@ -1245,7 +1256,7 @@ struct HistoryPanelView: View {
             Image(systemName: model.isDockMode ? "arrow.left.to.line" : "arrow.up.to.line")
                 .font(DFType.scaledIcon(12.5, weight: .medium))
                 .foregroundStyle(DFPalette.glassLegibleText(scheme))
-                .frame(width: 28, height: 26)
+                .frame(width: 28, height: model.isDockMode ? 44 : 26)
                 .contentShape(Capsule())
         }
         .buttonStyle(.dfPressScale)
@@ -1296,12 +1307,7 @@ struct HistoryPanelView: View {
                                     searchFocused = false
                                     model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                 },
-                                onPaste: {
-                                    guard !model.batchMode else { return }
-                                    searchFocused = false
-                                    model.select(entry.id, followPreview: false)
-                                    onPaste(entry.id)
-                                },
+                                onPaste: { pasteOnDoubleClick(entry.id) },
                                 onEditTitle: {
                                     model.requestTitleEdit(entry)
                                 }
@@ -1334,12 +1340,7 @@ struct HistoryPanelView: View {
                                         searchFocused = false
                                         model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
-                                    onPaste: {
-                                        guard !model.batchMode else { return }
-                                        searchFocused = false
-                                        model.select(entry.id, followPreview: false)
-                                        onPaste(entry.id)
-                                    }
+                                    onPaste: { pasteOnDoubleClick(entry.id) }
                                 )
                                 .background {
                                     if focused {
@@ -1384,6 +1385,13 @@ struct HistoryPanelView: View {
     private func badge(for id: UUID, index: Int) -> HistoryPanelBadge {
         HistoryPanelBadge(index: index, focused: model.selection == id, showShortcut: model.commandHeld,
                           batchMode: model.batchMode, order: model.batch.number(id))
+    }
+
+    private func pasteOnDoubleClick(_ id: UUID) {
+        guard !model.batchMode, NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty else { return }
+        searchFocused = false
+        model.select(id, followPreview: false)
+        onPaste(id)
     }
 
     private var pasteActions: some View {
@@ -1451,7 +1459,16 @@ struct HistoryPanelView: View {
     private var dockLayout: some View {
         VStack(spacing: 0) {
             dockNavigation
-            dockRail
+            HStack(spacing: 0) {
+                if !model.rows.isEmpty {
+                    DFGlassCapsuleTrack(padding: 0, legible: true) {
+                        jumpToStartButton
+                    }
+                    .padding(.leading, 8)
+                    .padding(.bottom, 10)
+                }
+                dockRail
+            }
         }
     }
 
@@ -1465,7 +1482,6 @@ struct HistoryPanelView: View {
             }
             DFGlassCapsuleTrack(padding: 3, legible: true) {
                 HStack(spacing: 2) {
-                    jumpToStartButton
                     layoutToggleButton
                     moreMenu
                 }
@@ -1502,12 +1518,7 @@ struct HistoryPanelView: View {
                                         searchFocused = false
                                         model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
-                                    onPaste: {
-                                        guard !model.batchMode else { return }
-                                        searchFocused = false
-                                        model.select(entry.id, followPreview: false)
-                                        onPaste(entry.id)
-                                    },
+                                    onPaste: { pasteOnDoubleClick(entry.id) },
                                     onEditTitle: {
                                         model.requestTitleEdit(entry)
                                     },
@@ -1536,7 +1547,8 @@ struct HistoryPanelView: View {
                                 .id(entry.id)
                             }
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.leading, 6)
+                        .padding(.trailing, 14)
                         .padding(.top, 4)
                         .padding(.bottom, 14)
                         .id("history-start")
