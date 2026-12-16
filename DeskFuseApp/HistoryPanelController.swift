@@ -755,7 +755,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
             }
         }
         if event.keyCode == 49, modifiers.isEmpty, !editingText, model.batchMode {
-            if let id = model.selection { model.click(id) }
+            model.toggleFocusedCheckmark()
             return true
         }
 
