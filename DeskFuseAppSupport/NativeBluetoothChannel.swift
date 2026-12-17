@@ -10,7 +10,7 @@ public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetooth
         Data($0)
     }
     private static let serviceUUID: IOBluetoothSDPUUID? = serviceID.withUnsafeBytes {
-        IOBluetoothSDPUUID(bytes: $0.baseAddress, length: UInt32($0.count))
+        IOBluetoothSDPUUID(bytes: $0.baseAddress, length: $0.count)
     }
     private static var nextCandidate = 0
     private var record: IOBluetoothSDPServiceRecord?

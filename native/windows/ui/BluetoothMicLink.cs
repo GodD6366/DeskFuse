@@ -73,7 +73,7 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         }
         socket.NoDelay = true;
         using var stream = socket.GetStream();
-        await SessionAsync(stream, stream, "局域网", token);
+        await SessionAsync(socket, stream, stream, "局域网", token);
     }
 
     private static async Task<TcpClient> AcceptAsync(CancellationToken token)
@@ -93,7 +93,7 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         if (peer?.DeviceInformation.Pairing.IsPaired != true) throw new IOException();
         using var input = socket.InputStream.AsStreamForRead();
         using var output = socket.OutputStream.AsStreamForWrite();
-        await SessionAsync(input, output, "蓝牙", token);
+        await SessionAsync(socket, input, output, "蓝牙", token);
     }
 
     private static async Task<StreamSocket> AcceptBluetoothAsync(RfcommServiceId id, CancellationToken token)
@@ -140,10 +140,12 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         throw new IOException();
     }
 
-    private async Task SessionAsync(Stream input, Stream output, string route, CancellationToken token)
+    private async Task SessionAsync(IDisposable socket, Stream input, Stream output, string route, CancellationToken token)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         lifetime.CancelAfter(7000);
+        // WinRT stream adapters can leave a read pending after cancellation.
+        using var abort = lifetime.Token.Register(socket.Dispose);
         using var wire = await BluetoothMicWire.OpenAsync(input, output, settings.Provider,
             directory, settings.Peer, lifetime.Token);
         if (Interlocked.CompareExchange(ref _connected, 1, 0) != 0) throw new IOException();
