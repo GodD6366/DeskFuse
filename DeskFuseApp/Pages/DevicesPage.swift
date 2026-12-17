@@ -278,6 +278,8 @@ struct DevicesPageView: View {
             }
             .accessibilityLabel("刷新设备")
 
+            BluetoothPairingButton(model: model)
+
             if model.peers.isEmpty {
                 DFGlassPrimaryActionPill("添加电脑", icon: .plus, keycap: nil) {
                     showingAdd = true
