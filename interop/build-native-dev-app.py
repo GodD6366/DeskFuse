@@ -1064,6 +1064,7 @@ def main() -> None:
             "NSLocalNetworkUsageDescription": "在局域网发现和连接你允许配对的设备，以共享键鼠、剪贴板和文件。",
             "NSLocationWhenInUseUsageDescription": "DeskFuse 需要读取当前 Wi-Fi 名称，以应用你保存的家里或公司主控规则与屏幕排布；不会收集地理位置。",
             "NSLocationUsageDescription": "读取当前 Wi-Fi 名称以记住键鼠主控与屏幕排布，不收集地理位置。",
+            "NSBluetoothAlwaysUsageDescription": "在开启麦克风共享并使用蓝牙传输时，连接已配对的电脑，按需传输麦克风声音。",
             "NSMicrophoneUsageDescription": "仅在你允许并启动音频会话后，采集所选麦克风发送到已配对设备的虚拟麦克风。",
             "NSBonjourServices": ["_deskfuse2._tcp"],
         }

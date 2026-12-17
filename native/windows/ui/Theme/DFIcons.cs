@@ -15,6 +15,7 @@ public enum DFIconKind
     Clipboard,
     Keyboard,
     Monitor,
+    Microphone,
     ArrowUpDown,
     Laptop,
     Settings,
@@ -79,6 +80,11 @@ public static class DFIcons
         {
             "M 4,4 H 20 A 2,2 0 0 1 22,6 V 18 A 2,2 0 0 1 20,20 H 4 A 2,2 0 0 1 2,18 V 6 A 2,2 0 0 1 4,4 Z",
             "M 6,8 H 6.01 M 10,8 H 10.01 M 14,8 H 14.01 M 18,8 H 18.01 M 6,12 H 6.01 M 10,12 H 10.01 M 14,12 H 14.01 M 18,12 H 18.01 M 7,16 H 17",
+        },
+        [DFIconKind.Microphone] = new[]
+        {
+            "M 9,5 A 3,3 0 0 1 15,5 V 12 A 3,3 0 0 1 9,12 Z",
+            "M 5,10 V 12 A 7,7 0 0 0 19,12 V 10 M 12,19 V 22",
         },
         [DFIconKind.Monitor] = new[]
         {
