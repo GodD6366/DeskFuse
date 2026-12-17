@@ -1790,6 +1790,10 @@ final class DevicesModel: ObservableObject {
     }
 
     private func forgetMicrophonePeerHistory(_ fingerprint: String) {
+        if linkPeerID == fingerprint {
+            // Stay disabled until the user explicitly selects a new peer or the main link.
+            configureMicrophoneLink(peer: "revoked", route: linkRoute, host: "")
+        }
         if UserDefaults.standard.string(forKey: Self.microphoneSourceKey) == fingerprint {
             UserDefaults.standard.removeObject(forKey: Self.microphoneSourceKey)
         }

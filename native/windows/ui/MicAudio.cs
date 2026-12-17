@@ -24,7 +24,9 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
     private WasapiOut? _player;
     private MMDevice? _render;
     private long _retryAfter;
-    public Task NextFrame { get; private set; } = Idle;
+    private bool _receiving;
+    public Task NextFrame => _ready ?? Idle;
+    private Task<bool>? _ready;
 
     public async Task ReceiveAsync(byte[] message, CancellationToken token)
     {
@@ -58,6 +60,8 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
                 {
                     if (_buffer.BufferedBytes + pcm.Length > _buffer.BufferLength) _buffer.ClearBuffer();
                     _buffer.AddSamples(pcm, 0, pcm.Length);
+                    if (!_receiving) status("正在接收声音");
+                    _receiving = true;
                 }
                 break;
             case 4 when !settings.Provider && message.Length == 1:
@@ -103,22 +107,22 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
                 offset = 0;
             }
         };
-        _capture.RecordingStopped += (_, _) => frames.Writer.TryComplete(new MicEndpointException());
+        _capture.RecordingStopped += (_, _) => frames.Writer.TryComplete();
         _capture.StartRecording();
-        NextFrame = _frames.WaitToReadAsync().AsTask();
+        _ready = _frames.WaitToReadAsync().AsTask();
     }
 
     public async Task SendFrameAsync(CancellationToken token)
     {
         if (_frames == null || _encoder == null) return;
-        await NextFrame;
+        if (_ready == null || !await _ready) throw new MicEndpointException();
         if (_frames.TryRead(out var pcm)) await wire.SendAsync(_encoder.Encode(pcm), token);
-        NextFrame = _frames.WaitToReadAsync(token).AsTask();
+        _ready = _frames.WaitToReadAsync(token).AsTask();
     }
 
     private void StopCapture()
     {
-        NextFrame = Idle;
+        _ready = null;
         _encoder = null;
         _frames = null;
         _capture?.Dispose();
@@ -200,6 +204,7 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
     private void StopRender()
     {
         _decoder = null;
+        _receiving = false;
         _player?.Dispose();
         _player = null;
         _buffer = null;

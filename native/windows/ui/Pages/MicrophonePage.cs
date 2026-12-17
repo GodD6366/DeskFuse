@@ -29,6 +29,7 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     private EngineState _state;
     private CancellationTokenSource? _running;
     private MicSettings? _active;
+    private string _lastHost = "";
     private bool _locked;
     private bool _sleeping;
     private string SettingsPath => Path.Combine(_directory, "microphone.json");
@@ -88,6 +89,7 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
             _route.SelectedIndex == (int)MicRoute.Bluetooth ? Visibility.Collapsed : Visibility.Visible;
         _direction.SelectedIndex = _route.SelectedIndex = 0;
         _toggle.IsEnabled = !preview && _directory.Length > 0;
+        if (!_toggle.IsEnabled) _status.Text = "当前会话无法监听锁屏或读取身份，未开启共享";
         RefreshPeers();
         if (!_toggle.IsEnabled || !File.Exists(SettingsPath)) return;
         try
@@ -182,8 +184,15 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     public void ObserveTrust(EngineState state)
     {
         _state = state;
-        if (_active != null && !state.Peers.Any(p => p.DeviceKey == _active.Peer))
-            Disable("对端已取消配对，已关闭麦克风共享");
+        if (_active == null) return;
+        var peer = state.Peers.FirstOrDefault(p => p.DeviceKey == _active.Peer);
+        if (peer == null) Disable("对端已取消配对，已关闭麦克风共享");
+        else if (!_active.Provider && _active.Route != MicRoute.Bluetooth && _active.Host.Length == 0 &&
+                 peer.Host.Length > 0 && peer.Host != _lastHost)
+        {
+            Shutdown();
+            Reconcile();
+        }
     }
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
@@ -223,6 +232,7 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
         var peer = _state.Peers.FirstOrDefault(p => p.DeviceKey == settings.Peer);
         if (peer == null) return;
         if (settings.Host.Length == 0) settings = settings with { Host = peer.Host };
+        _lastHost = settings.Host;
         var run = _running = new CancellationTokenSource();
         var dispatcher = DispatcherQueue;
         _status.Text = settings.Provider ? "等待连接" : "正在连接";

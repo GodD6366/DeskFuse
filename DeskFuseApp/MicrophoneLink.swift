@@ -35,8 +35,8 @@ final class MicrophoneLink {
     private var wire: BluetoothMicWire?
     private var buffer = Data()
     private var pipeline: NativeAudioPipeline?
-    private var binding: AudioPeerSession?
     private var streamID: AudioSessionID?
+    private var receivedMedia = false
     private var lastRead = ContinuousClock.now
     private var lastPing = ContinuousClock.now
     private var usingLAN = false
@@ -94,7 +94,6 @@ final class MicrophoneLink {
         buffer = Data()
         pendingWrites = 0
         streamID = nil
-        binding = nil
         if let pipeline { Task { await pipeline.close() } }
         pipeline = nil
     }
@@ -286,7 +285,6 @@ final class MicrophoneLink {
         deadline?.cancel()
         let session = try AudioPeerSession(peer: AudioPeerID(publicKeyHash: config.peer.spkiSHA256),
             mainSessionID: AudioSessionID.systemRandom().rawValue, generation: UInt64(epoch + 1), controlSessionID: UUID())
-        binding = session
         lastRead = .now
         lastPing = .now
         let current = epoch
@@ -349,6 +347,7 @@ final class MicrophoneLink {
                 try Task.checkCancellation()
                 guard demand else { await audio.stop(direction: .playback, fade: false); return }
                 streamID = id
+                receivedMedia = false
                 var value = id.rawValue.littleEndian
                 try send(Data([1]) + withUnsafeBytes(of: &value) { Data($0) })
             } else if !demand && streamID != nil {
@@ -371,7 +370,10 @@ final class MicrophoneLink {
                 await audio.stop(direction: .capture, fade: false)
             case (false, 3):
                 let packet = try AudioPacket.decode(Data(bytes.dropFirst()), parameters: parameters)
-                if packet.sessionID == streamID && demand { await audio.receive(packet, mainSession: session) }
+                if packet.sessionID == streamID && demand {
+                    await audio.receive(packet, mainSession: session)
+                    receivedMedia = true
+                }
                 return
             case (false, 4): throw Failure.disconnected
             default: throw Failure.invalidFrame
@@ -381,9 +383,10 @@ final class MicrophoneLink {
         try Task.checkCancellation()
         let state = config.provider ? snapshot.source : snapshot.sink
         guard streamID == nil || state?.phase == .active else { throw Failure.disconnected }
-        let active = streamID != nil
+        let active = streamID != nil && (config.provider || receivedMedia)
         let label = usingLAN ? "局域网" : "蓝牙"
-        let phase = active ? (config.provider ? "正在发送声音" : "正在接收声音") : "已连接，待命中"
+        let phase = active ? (config.provider ? "正在发送声音" : "正在接收声音")
+            : (streamID == nil ? "已连接，待命中" : "正在请求远端麦克风")
         changed(label + " · " + phase, true, active, config.provider ? snapshot.captureLevel : snapshot.playbackLevel)
     }
 }
