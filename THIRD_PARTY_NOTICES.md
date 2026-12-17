@@ -19,67 +19,6 @@ cd third-party/opus && shasum -a 256 -c SHA256SUMS
 
 Windows 使用 [Microsoft.Native.Quic.MsQuic.OpenSSL 2.6.4](https://www.nuget.org/packages/Microsoft.Native.Quic.MsQuic.OpenSSL/2.6.4)（MIT）。随应用分发的运行库重命名为 `dfw_msquic.dll`，原许可与依赖声明位于 `licenses/msquic/`。
 
-## Windows 麦克风共享
-
-[Concentus 1.1.7](https://www.nuget.org/packages/Concentus/1.1.7) 用于 Opus 语音编解码，采用 [BSD 3-Clause 许可](https://github.com/lostromb/concentus/blob/0043b77835c7e9d75aacb426fdb39f4ce5c5cc89/LICENSE)。
-
-```text
-Copyright (c) by various holding parties, including (but not limited to):
-Skype Limited, Xiph.Org Foundation, CSIRO, Microsoft Corporation,
-Jean-Marc Valin, Gregory Maxwell, Mark Borgerding, Timothy B. Terriberry,
-Logan Stromberg. All rights are reserved by their respective holders.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-* Neither the name of Internet Society, IETF or IETF Trust, nor the
-   names of specific contributors, may be used to endorse or promote
-   products derived from this software without specific prior written
-   permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-[NAudio.Wasapi](https://www.nuget.org/packages/NAudio.Wasapi/2.2.1)、[NAudio.WinMM](https://www.nuget.org/packages/NAudio.WinMM/2.2.1) 和 NAudio.Core 2.2.1 用于音频设备访问，采用 [MIT 许可](https://github.com/naudio/NAudio/blob/v2.2.1/license.txt)。
-
-```text
-Copyright 2020 Mark Heath
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
 ## SQLite
 
 `CSQLite` 是 SwiftPM 的 system library，链接 macOS 自带的 `libsqlite3`。项目的 SQLite 属于公有领域，不随应用复制二进制，也不修改系统库。
