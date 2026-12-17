@@ -41,7 +41,7 @@ extension NativeFeature {
         case .files:
             "用手机或电脑的浏览器，把图片和数据直接发到这台电脑，不经过云端。"
         case .microphone:
-            "把另一台 Mac 的麦克风当作这台 Mac 的输入设备。"
+            "通过蓝牙或局域网共享 Mac 或 Windows 电脑的麦克风。"
         case .mouse:
             "给鼠标侧键分配常用动作。"
         case .workflows:
@@ -74,7 +74,7 @@ extension NativeFeature {
         case .microphone:
             [
                 "应用读取麦克风时才传输，音频不会保存",
-                "两台 Mac 需先在“设备”中完成配对",
+                "可先测试蓝牙连接，无需开启麦克风",
             ]
         case .mouse:
             [
@@ -101,6 +101,7 @@ extension NativeFeature {
 /// 对应旧版 `FeatureGate.vue`：功能在「设置 › 通用 › 功能」中关闭后显示的矢量演示与引导页。
 struct FeatureDisabledGateView: View {
     let feature: NativeFeature
+    var microphoneDevices: DevicesModel? = nil
     let openSettings: () -> Void
     @ObservedObject private var permissions = PermissionCoordinator.shared
 
@@ -164,6 +165,7 @@ struct FeatureDisabledGateView: View {
                         }
                     }
 
+                    if let microphoneDevices { BluetoothPairingButton(model: microphoneDevices) }
                     DFGlassPrimaryActionPill("打开设置开启\(feature.title)", keycap: nil, action: openSettings)
                         .padding(.top, DFSpace.xs)
                 }

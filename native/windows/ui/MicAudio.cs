@@ -46,9 +46,7 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
                 }
                 catch
                 {
-                    StopCapture();
-                    status("无法采集，请检查麦克风权限及默认录音设备");
-                    await wire.SendAsync(new byte[] { 4 }, token);
+                    await CaptureUnavailableAsync(token);
                 }
                 break;
             case 2 when settings.Provider && message.Length == 1:
@@ -115,9 +113,20 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
     public async Task SendFrameAsync(CancellationToken token)
     {
         if (_frames == null || _encoder == null) return;
-        if (_ready == null || !await _ready) throw new MicEndpointException();
+        if (_ready == null || !await _ready)
+        {
+            await CaptureUnavailableAsync(token);
+            return;
+        }
         if (_frames.TryRead(out var pcm)) await wire.SendAsync(_encoder.Encode(pcm), token);
         _ready = _frames.WaitToReadAsync(token).AsTask();
+    }
+
+    private async Task CaptureUnavailableAsync(CancellationToken token)
+    {
+        StopCapture();
+        status("连接保持中，采集已停止。请检查麦克风权限和默认录音设备。");
+        await wire.SendAsync(new byte[] { 4 }, token);
     }
 
     private void StopCapture()
@@ -181,7 +190,17 @@ internal sealed class MicAudio(MicSettings settings, BluetoothMicWire wire, Acti
             }
             if (wanted && _player?.PlaybackState != PlaybackState.Playing) throw new MicEndpointException();
         }
-        catch { throw new MicEndpointException(); }
+        catch
+        {
+            // A disappearing audio endpoint should release the remote microphone,
+            // not retire the authenticated transport or force a new pairing.
+            bool requested = _decoder != null;
+            StopRender();
+            if (requested) await wire.SendAsync(new byte[] { 2 }, token);
+            _retryAfter = Environment.TickCount64 + 5000;
+            status("连接保持中，虚拟声卡不可用。请检查录音和播放端点，5 秒后重试。");
+            return;
+        }
 
         if (wanted && _decoder == null)
         {

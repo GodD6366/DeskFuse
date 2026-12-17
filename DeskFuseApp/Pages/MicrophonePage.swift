@@ -256,7 +256,7 @@ struct MicrophonePageView: View {
     private var linkSettings: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
             Text("常驻连接").font(DFType.bodyMedium)
-            Text("两端选择彼此，一端共享、一端接收。蓝牙需先在系统设置中配对。仅在应用使用虚拟麦克风时采集。")
+            Text("两端选择彼此，一端共享、一端接收。蓝牙可通过“蓝牙配对与测试”连接。仅在应用使用虚拟麦克风时采集。")
                 .fixedSize(horizontal: false, vertical: true)
             Picker("设备", selection: $linkPeer) {
                 Text("不启用常驻，跟随主连接").tag("")
@@ -298,6 +298,7 @@ struct MicrophonePageView: View {
         let side = effectiveSide
         let featured = featuredOnlineSessions
         return HStack(spacing: DFSpace.m) {
+            BluetoothPairingButton(model: model)
             Button(model.usesMicrophoneLink ? "常驻 · " + model.linkRoute.rawValue : "常驻连接") {
                 linkPeer = model.linkPeer?.deviceID.fingerprint ?? ""
                 route = model.linkRoute
@@ -307,7 +308,10 @@ struct MicrophonePageView: View {
             .buttonStyle(.df(.secondary, compact: true))
             .popover(isPresented: $showLinkSettings) { linkSettings }
             if featured.count > 1 {
-                onlineSpotlightBar(side: side, featured: featured)
+                ViewThatFits(in: .horizontal) {
+                    onlineSpotlightBar(side: side, featured: featured).fixedSize()
+                    Color.clear.frame(width: 0, height: 0)
+                }
             }
             Spacer(minLength: 0)
             DFSegmented(

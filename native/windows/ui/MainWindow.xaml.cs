@@ -495,7 +495,7 @@ public sealed partial class MainWindow : Window, IAppShell
         _pages[NavPage.Input] = new InputPage(this);
         _pages[NavPage.RemoteControl] = new RemoteControlPage(this);
         _pages[NavPage.Files] = new FilesPage(this);
-        _pages[NavPage.Microphone] = new MicrophonePage(CurrentState,
+        _pages[NavPage.Microphone] = new MicrophonePage(CurrentState, OpenPairDialog,
             isCaptureMode || !WTSRegisterSessionNotification(_hwnd, 0), DesktopUnavailable());
         _pages[NavPage.Devices] = new DevicesPage(this);
         _pages[NavPage.Settings] = new SettingsPage(this);
