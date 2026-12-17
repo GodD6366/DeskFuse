@@ -11,7 +11,6 @@ public enum NavPage
     Input,
     RemoteControl,
     Files,
-    Microphone,
     Devices,
     Settings,
 }

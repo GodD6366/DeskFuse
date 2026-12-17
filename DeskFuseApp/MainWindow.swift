@@ -573,7 +573,7 @@ struct MainShellView: View {
 
     @ViewBuilder private var page: some View {
         if let feature = state.page.feature, !runtime.preferences.isFeatureEnabled(feature) {
-            FeatureDisabledGateView(feature: feature, microphoneDevices: feature == .microphone ? runtime.devices : nil) {
+            FeatureDisabledGateView(feature: feature) {
                 state.openFeatureSettings(feature)
             }
         } else {

@@ -235,13 +235,11 @@
       <!-- Navigation List -->
       <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Hidden" Padding="10,6,10,8">
         <StackPanel Spacing="2">
-          <!-- Core Features -->
+          <!-- Four Core Features (matching macOS top group) -->
           <Button x:Name="NavClipboard" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Clipboard" />
           <Button x:Name="NavInput" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Input" />
           <Button x:Name="NavRemoteControl" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="RemoteControl" />
           <Button x:Name="NavFiles" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Files" />
-
-          <Button x:Name="NavMicrophone" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Microphone" />
 
           <!-- Configuration Group -->
           <TextBlock Text="配置"
