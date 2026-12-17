@@ -26,12 +26,15 @@
     <Content Include="$(NuGetPackageRoot)microsoft.native.quic.msquic.openssl\2.6.4\LICENSE;$(NuGetPackageRoot)microsoft.native.quic.msquic.openssl\2.6.4\THIRD-PARTY-NOTICES"
              Link="licenses\msquic\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <PackageReference Include="NAudio.WinMM" Version="2.2.1" />
     <PackageReference Include="QRCoder" Version="1.9.0" GeneratePathProperty="true" />
     <PackageReference Include="TesseractOCR" Version="5.5.8" GeneratePathProperty="true" />
     <PackageReference Include="TesseractOCR.Languages.ChineseSimplified" Version="1.0.0" />
     <PackageReference Include="TesseractOCR.Languages.English" Version="1.0.0" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+    <PackageReference Include="Concentus" Version="1.1.7" />
   </ItemGroup>
 
   <ItemGroup>

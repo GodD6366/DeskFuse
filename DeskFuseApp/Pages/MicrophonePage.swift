@@ -23,6 +23,10 @@ struct MicrophonePageView: View {
     @AppStorage(DevicesModel.microphoneSourceKey) private var selectedPeerID: String = ""
     @State private var permission = NativeAudioCapture.microphonePermission
     @State private var componentState: AudioComponentsModel.InstallState = .checking
+    @State private var showLinkSettings = false
+    @State private var linkPeer = ""
+    @State private var route = MicrophoneRoute.automatic
+    @State private var host = ""
     @State private var maintenancePresented = false
     @State private var readerAppNames: [String] = []
     @Environment(\.colorScheme) private var scheme
@@ -68,7 +72,7 @@ struct MicrophonePageView: View {
     }
 
     private var onlineSessions: [DevicesPeerSession] {
-        model.orderedOnlineMicrophoneSessions(forProvider: effectiveSide == .provider)
+        model.usesMicrophoneLink ? [] : model.orderedOnlineMicrophoneSessions(forProvider: effectiveSide == .provider)
     }
 
     private var featuredOnlineSessions: [DevicesPeerSession] {
@@ -80,7 +84,7 @@ struct MicrophonePageView: View {
     }
 
     private var selectedPeer: TrustedPeer? {
-        session?.peer
+        model.usesMicrophoneLink ? model.linkPeer : session?.peer
     }
 
     private var selectedLocalAudioDeviceName: String {
@@ -249,10 +253,59 @@ struct MicrophonePageView: View {
         .ignoresSafeArea()
     }
 
+    private var linkSettings: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            Text("常驻连接").font(DFType.bodyMedium)
+            Text("两端选择彼此，一端共享、一端接收。蓝牙需先在系统设置中配对。仅在应用使用虚拟麦克风时采集。")
+                .fixedSize(horizontal: false, vertical: true)
+            Picker("设备", selection: $linkPeer) {
+                Text("不启用常驻，跟随主连接").tag("")
+                ForEach(model.peers.filter { $0.status == .trusted }, id: \.deviceID) { peer in
+                    Text(peer.name + " · " + String(peer.deviceID.fingerprint.prefix(6))).tag(peer.deviceID.fingerprint)
+                }
+            }
+            if !linkPeer.isEmpty {
+                Picker("传输", selection: $route) {
+                    ForEach(MicrophoneRoute.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                if effectiveSide == .receiver && route != .bluetooth {
+                    TextField("提供端局域网 IP 或主机名", text: $host)
+                    if route == .automatic {
+                        Text("优先尝试局域网，地址留空或连接失败时使用蓝牙。")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("应用") {
+                    model.configureMicrophoneLink(peer: linkPeer, route: route, host: host)
+                    showLinkSettings = false
+                }
+                .buttonStyle(.df(.primary, compact: true))
+                .disabled(!linkPeer.isEmpty && effectiveSide == .receiver && route == .lan
+                    && host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .onChange(of: linkPeer) { _, next in
+            host = model.sessionForFingerprint(next)?.knownHintAddresses.first ?? ""
+        }
+        .frame(width: 320)
+        .padding(DFSpace.l)
+    }
+
     private var topControlsBar: some View {
         let side = effectiveSide
         let featured = featuredOnlineSessions
         return HStack(spacing: DFSpace.m) {
+            Button(model.usesMicrophoneLink ? "常驻 · " + model.linkRoute.rawValue : "常驻连接") {
+                linkPeer = model.linkPeer?.deviceID.fingerprint ?? ""
+                route = model.linkRoute
+                host = model.linkHost
+                showLinkSettings = true
+            }
+            .buttonStyle(.df(.secondary, compact: true))
+            .popover(isPresented: $showLinkSettings) { linkSettings }
             if featured.count > 1 {
                 onlineSpotlightBar(side: side, featured: featured)
             }
@@ -479,6 +532,19 @@ struct MicrophonePageView: View {
             )
         }
 
+        if model.usesMicrophoneLink {
+            let streaming = model.linkStreaming
+            let muted = side == .provider && model.linkMuted
+            return StageStatus(
+                visual: streaming && !muted ? .streaming : .standby,
+                coreLabel: muted ? "已静音" : (streaming ? "\(decibels(for: level)) dB" : (model.linkConnected ? "待命" : "待连接")),
+                title: muted ? "已静音" : model.linkStatus,
+                detail: model.linkConnected ? nil : "请检查两端常驻连接设置",
+                tone: model.linkConnected ? .success : .neutral,
+                leftBroken: !model.linkConnected, rightBroken: !model.linkConnected
+            )
+        }
+
         guard selectedPeer != nil, session?.mainActive == true else {
             let hasPairedPeers = !model.peers.isEmpty
             return StageStatus(
@@ -562,9 +628,9 @@ struct MicrophonePageView: View {
     private func sonicArena(side: MicrophoneSide) -> some View {
         let snapshot = session?.audioSnapshot
         let rawLevel = Double(side == .provider ? snapshot?.captureLevel ?? 0 : snapshot?.playbackLevel ?? 0)
-        let level = Self.galleryPreviewStreaming ? 0.22 : rawLevel
+        let level = Self.galleryPreviewStreaming ? 0.22 : (model.usesMicrophoneLink ? Double(model.linkLevel) : rawLevel)
         let status = evaluateStatus(side: side, level: level)
-        let isMuted = side == .provider && snapshot?.muted == true
+        let isMuted = side == .provider && (model.usesMicrophoneLink ? model.linkMuted : snapshot?.muted == true)
         let shouldAnimate = !reduceMotion
             && !Self.galleryPreviewStreaming
             && (status.visual == .streaming || status.visual == .negotiating)
@@ -903,6 +969,7 @@ struct MicrophonePageView: View {
 
         let subStatus: (text: String, tone: DFTone) = {
             if side == .receiver {
+                if model.usesMicrophoneLink && !model.linkConnected { return ("等待连接", .neutral) }
                 guard selectedPeer != nil else {
                     return model.peers.isEmpty ? ("尚未配对", .neutral) : ("等待设备上线", .neutral)
                 }
@@ -986,7 +1053,11 @@ struct MicrophonePageView: View {
             nodeDotSubtitle(text: subStatus.text, tone: subStatus.tone)
                 .padding(.top, 3)
 
-            if side == .provider,
+            if side == .provider, model.usesMicrophoneLink {
+                Button(isMuted ? "取消静音" : "静音") { model.linkMuted.toggle() }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .padding(.top, DFSpace.s)
+            } else if side == .provider,
                Self.galleryPreviewStreaming || session?.audioSnapshot?.capture == .active,
                let session {
                 Button(isMuted ? "取消静音" : "静音") {
@@ -1110,6 +1181,7 @@ struct MicrophonePageView: View {
                     return ("未就绪", .warning)
                 }
             } else {
+                if model.usesMicrophoneLink && !model.linkConnected { return ("等待连接", .neutral) }
                 guard selectedPeer != nil else {
                     return model.peers.isEmpty ? ("尚未配对", .neutral) : ("等待设备上线", .neutral)
                 }
@@ -1306,6 +1378,8 @@ struct MicrophonePageView: View {
             }
         } else if side == .provider, permission != .authorized {
             permissionActionButton
+        } else if model.usesMicrophoneLink && model.linkPeer != nil {
+            EmptyView()
         } else if session?.mainActive != true {
             Button("前往设备") { navigate(.devices) }
                 .buttonStyle(.df(.secondary, compact: true))

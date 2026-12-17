@@ -142,7 +142,7 @@ public sealed partial class MainWindow : Window, IAppShell
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
-        BuildPages();
+        BuildPages(isCaptureMode);
         BuildPageMenus();
         InitializeUpdater(isCaptureMode);
         NavigateInternal(NavPage.Clipboard, recordHistory: false);
@@ -363,6 +363,26 @@ public sealed partial class MainWindow : Window, IAppShell
         _appWindow.MoveAndResize(new RectInt32(x, y, w, h));
     }
 
+    [DllImport("Wtsapi32.dll")]
+    private static extern bool WTSRegisterSessionNotification(IntPtr hwnd, uint flags);
+
+    [DllImport("Wtsapi32.dll")]
+    private static extern bool WTSUnRegisterSessionNotification(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+
+    [DllImport("user32.dll")]
+    private static extern bool CloseDesktop(IntPtr desktop);
+
+    private static bool DesktopUnavailable()
+    {
+        var desktop = OpenInputDesktop(0, false, 0x0100); // DESKTOP_SWITCHDESKTOP
+        if (desktop == IntPtr.Zero) return true;
+        CloseDesktop(desktop);
+        return false;
+    }
+
     private void InstallWndProcHook()
     {
         _wndProcDelegate = WindowProc;
@@ -375,6 +395,20 @@ public sealed partial class MainWindow : Window, IAppShell
         if (msg == WmQueryEndSession || msg == WmEndSession)
         {
             _allowRealClose = true;
+        }
+        if (_pages.TryGetValue(NavPage.Microphone, out var page) && page is MicrophonePage mic)
+        {
+            if (msg == 0x02B1) // WM_WTSSESSION_CHANGE
+            {
+                if (wParam.ToInt32() is 2 or 4 or 7) mic.SessionChanged(locked: true);
+                if (wParam.ToInt32() is 1 or 3 or 8) mic.SessionChanged(locked: DesktopUnavailable());
+            }
+            if (msg == WmPowerBroadcast)
+            {
+                if (wParam.ToInt32() == 4) mic.SessionChanged(sleeping: true);
+                if (wParam.ToInt32() is PbtApmResumeAutomatic or PbtApmResumeSuspend)
+                    mic.SessionChanged(locked: DesktopUnavailable(), sleeping: false);
+            }
         }
         if (msg == WmPowerBroadcast)
         {
@@ -425,6 +459,8 @@ public sealed partial class MainWindow : Window, IAppShell
         ApplyAwakeMode(0);
         _historyWindow?.Close();
         UnregisterHistoryHotkey();
+        WTSUnRegisterSessionNotification(_hwnd);
+        ((MicrophonePage)_pages[NavPage.Microphone]).Shutdown();
         if (_pages[NavPage.Files] is FilesPage files) files.StopMobileShare();
         _retentionTimer.Stop();
         _imageIndex.Dispose();
@@ -453,12 +489,14 @@ public sealed partial class MainWindow : Window, IAppShell
         Activate();
     }
 
-    private void BuildPages()
+    private void BuildPages(bool isCaptureMode)
     {
         _pages[NavPage.Clipboard] = new ClipboardPage(this);
         _pages[NavPage.Input] = new InputPage(this);
         _pages[NavPage.RemoteControl] = new RemoteControlPage(this);
         _pages[NavPage.Files] = new FilesPage(this);
+        _pages[NavPage.Microphone] = new MicrophonePage(CurrentState,
+            isCaptureMode || !WTSRegisterSessionNotification(_hwnd, 0), DesktopUnavailable());
         _pages[NavPage.Devices] = new DevicesPage(this);
         _pages[NavPage.Settings] = new SettingsPage(this);
 
@@ -540,6 +578,8 @@ public sealed partial class MainWindow : Window, IAppShell
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
         _lastStateRevision = rev;
+        // Revocation must also reach a hidden microphone page while in the tray.
+        ((MicrophonePage)_pages[NavPage.Microphone]).ObserveTrust(state);
         if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
         ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);
         if (!_shelfEnabled)
@@ -724,6 +764,7 @@ public sealed partial class MainWindow : Window, IAppShell
                 "sending" or "receiving" => "传输中",
                 _ => null,
             });
+        ConfigureNavButton(NavMicrophone, NavPage.Microphone, DFIconKind.Microphone, "麦克风共享", null);
         ConfigureNavButton(NavDevices, NavPage.Devices, DFIconKind.Laptop, "设备", devicesTrail);
         ConfigureNavButton(NavSettings, NavPage.Settings, DFIconKind.Settings, "设置", null);
 
@@ -800,6 +841,7 @@ public sealed partial class MainWindow : Window, IAppShell
             NavPage.Input => (DFIconKind.Keyboard, "键鼠共享"),
             NavPage.RemoteControl => (DFIconKind.Monitor, "远程控制"),
             NavPage.Files => (DFIconKind.ArrowUpDown, "局域网传输"),
+            NavPage.Microphone => (DFIconKind.Microphone, "麦克风共享"),
             NavPage.Devices => (DFIconKind.Laptop, "设备"),
             NavPage.Settings => (DFIconKind.Settings, "设置"),
             _ => (DFIconKind.Clipboard, "剪贴板"),
