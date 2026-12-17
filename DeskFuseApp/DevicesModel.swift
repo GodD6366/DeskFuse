@@ -18,7 +18,9 @@ final class DevicesModel: ObservableObject {
     let mouseHardware = MouseHardwareModel()
     let mouseProfilesModel: MouseProfilesModel
     @Published var localFingerprint = ""
-    @Published var peers: [TrustedPeer] = []
+    @Published var peers: [TrustedPeer] = [] {
+        didSet { refreshMicrophoneLink() }
+    }
     @Published var discoveredDevices: [DiscoveredDevice] = []
     @Published var discovering = false
     @Published var discoveryReady = false
@@ -47,7 +49,7 @@ final class DevicesModel: ObservableObject {
             }
         }
     }
-    private var trustRemoval: TrustRemoval?
+    private var trustRemoval: TrustRemoval? { didSet { refreshMicrophoneLink() } }
     private var meshSyncTask: Task<Void, Never>?
     private var meshHintAddressesByPeer: [DeviceID: [String]] = [:]
     @Published var networkInterfaces: [NativeNetworkInterface] = []
@@ -89,6 +91,19 @@ final class DevicesModel: ObservableObject {
     var audioPlaybackOwner: DevicesPeerSession?
     static let microphoneSourceKey = "df.native.microphone.source"
     static let microphoneRecentPeersKey = "df.native.microphone.recentPeers"
+    private var microphoneLink: MicrophoneLink?
+    @Published private(set) var linkPeerID = UserDefaults.standard.string(forKey: "df.mic.link.peer") ?? ""
+    @Published private(set) var linkRoute = MicrophoneRoute(rawValue: UserDefaults.standard.string(forKey: "df.mic.link.route") ?? "") ?? .automatic
+    @Published private(set) var linkHost = UserDefaults.standard.string(forKey: "df.mic.link.host") ?? ""
+    @Published private(set) var linkStatus = ""
+    @Published private(set) var linkConnected = false
+    @Published private(set) var linkStreaming = false
+    @Published private(set) var linkLevel: Float = 0
+    @Published var linkMuted = false { didSet { microphoneLink?.setMuted(linkMuted) } }
+    var usesMicrophoneLink: Bool { !ephemeral && !linkPeerID.isEmpty }
+    var linkPeer: TrustedPeer? {
+        peers.first { $0.deviceID.fingerprint == linkPeerID && $0.status == .trusted }
+    }
     private var microphoneUsage: NativeVirtualMicrophoneUsageObserver?
     @Published private(set) var microphoneInUse = false
     @Published private(set) var microphoneRecentPeerIDs: [String] =
@@ -504,6 +519,7 @@ final class DevicesModel: ObservableObject {
         guard !stopping else { return }
         let wasBlocked = !connectionBlocks.isEmpty
         connectionBlocks = blocks
+        refreshMicrophoneLink()
         if !blocks.isEmpty {
             generation += 1
             stopPresenceAdvertising()
@@ -1533,6 +1549,7 @@ final class DevicesModel: ObservableObject {
 
     func close() async {
         stopping = true; generation += 1
+        refreshMicrophoneLink()
         inputGeneration += 1
         pendingClipboardCapture = nil
         clipboardCaptureTask?.cancel()
@@ -1773,6 +1790,10 @@ final class DevicesModel: ObservableObject {
     }
 
     private func forgetMicrophonePeerHistory(_ fingerprint: String) {
+        if linkPeerID == fingerprint {
+            // Stay disabled until the user explicitly selects a new peer or the main link.
+            configureMicrophoneLink(peer: "revoked", route: linkRoute, host: "")
+        }
         if UserDefaults.standard.string(forKey: Self.microphoneSourceKey) == fingerprint {
             UserDefaults.standard.removeObject(forKey: Self.microphoneSourceKey)
         }
@@ -1781,6 +1802,51 @@ final class DevicesModel: ObservableObject {
             microphoneRecentPeerIDs = filtered
             UserDefaults.standard.set(filtered, forKey: Self.microphoneRecentPeersKey)
         }
+    }
+
+    func configureMicrophoneLink(peer: String, route: MicrophoneRoute, host: String) {
+        linkPeerID = peer
+        linkRoute = route
+        linkHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let defaults = UserDefaults.standard
+        defaults.set(peer, forKey: "df.mic.link.peer")
+        defaults.set(route.rawValue, forKey: "df.mic.link.route")
+        defaults.set(linkHost, forKey: "df.mic.link.host")
+        microphoneDemandChanged()
+    }
+
+    private func refreshMicrophoneLink() {
+        guard usesMicrophoneLink, !stopping, connectionBlocks.isEmpty,
+              runtime?.preferences.isFeatureEnabled(.microphone) == true,
+              let identity, let peer = linkPeer, trustRemoval?.includes(peer.deviceID) != true else {
+            microphoneLink?.stop()
+            microphoneLink = nil
+            if usesMicrophoneLink || linkConnected {
+                updateLinkStatus(linkPeer == nil ? "请重新选择已配对设备" : "已暂停", false, false, 0)
+            }
+            return
+        }
+        let provider = UserDefaults.standard.string(forKey: "df.native.microphone.side") == "provider"
+        let host = provider || linkRoute == .bluetooth ? "" : linkHost
+        let config = MicrophoneLink.Configuration(peer: peer.deviceID, provider: provider,
+            route: linkRoute, host: host, input: provider ? audioDeviceUID : "")
+        if microphoneLink?.config != config {
+            microphoneLink?.stop()
+            let link = MicrophoneLink(config: config, identity: identity) { [weak self] in
+                self?.updateLinkStatus($0, $1, $2, $3)
+            }
+            microphoneLink = link
+            link.setMuted(linkMuted)
+            link.start()
+        }
+        microphoneLink?.setDemand(!provider && microphoneInUse)
+    }
+
+    private func updateLinkStatus(_ status: String, _ connected: Bool, _ streaming: Bool, _ level: Float) {
+        if linkStatus != status { linkStatus = status }
+        if linkConnected != connected { linkConnected = connected }
+        if linkStreaming != streaming { linkStreaming = streaming }
+        if linkLevel != level { linkLevel = level }
     }
 
     private func startMicrophoneUsage() {
@@ -1810,7 +1876,8 @@ final class DevicesModel: ObservableObject {
     /// or first ready online peer.
     func microphoneDemandChanged() {
         for session in sessions { session.applyAudioPolicy() }
-        let wanted = !stopping && microphoneInUse && microphoneEnabled
+        refreshMicrophoneLink()
+        let wanted = !usesMicrophoneLink && !stopping && microphoneInUse && microphoneEnabled
         guard wanted else {
             microphoneRetry?.cancel(); microphoneRetry = nil
             audioPlaybackOwner?.stopAudio(.playback)
@@ -1841,7 +1908,7 @@ final class DevicesModel: ObservableObject {
         lastMicrophoneAttemptPeerID = sourceFP
         microphoneNextRequest = .now + .seconds(3)
         Task { [weak self] in
-            guard let self, !self.stopping, self.microphoneInUse, self.microphoneEnabled,
+            guard let self, !self.stopping, !self.usesMicrophoneLink, self.microphoneInUse, self.microphoneEnabled,
                   self.microphoneSourceSession === source, self.audioPlaybackOwner == nil else { return }
             await source.requestAudio(.playback)
             self.microphoneDemandChanged()
@@ -1864,6 +1931,7 @@ final class DevicesModel: ObservableObject {
     }
 
     private func selectAudioInput() {
+        refreshMicrophoneLink()
         for session in sessions { session.selectAudioInput(audioDeviceUID.isEmpty ? nil : audioDeviceUID) }
     }
 

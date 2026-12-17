@@ -2122,27 +2122,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard let self, let opened else { return }
             defer { self.audioOpening = nil }
             do {
-                let publisher = NativeVirtualMicrophonePublisher()
-                let device = NativeAudioPlaybackDevice(open: { grant in
-                    let endpoint = try NativeVirtualMicrophoneEndpoint(
-                        peer: grant.peer,
-                        mainSessionID: grant.mainSession.mainSessionID,
-                        mainGeneration: grant.mainSession.generation,
-                        audioSessionID: grant.audioSessionID
-                    )
-                    if publisher.isOpen {
-                        publisher.close()
-                    }
-                    try publisher.open(endpoint: endpoint, configuration: .init(channelCount: grant.parameters.channels))
-                    return try NativeVirtualMicrophoneRenderSink(
-                        publisher: publisher,
-                        binding: endpoint,
-                        codecAvailability: OpusCodec.linkedAvailability
-                    )
-                }, close: { publisher.close() })
                 let connection = try await NativeAudioConnection.open(
                     main: opened,
-                    playbackDevice: device,
+                    playbackDevice: .virtualMicrophone(),
                     inputDeviceUID: uid.isEmpty ? nil : uid
                 )
                 guard !Task.isCancelled, !self.stopping, self.main === opened, opened.isActive else {
@@ -2191,7 +2173,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func applyAudioPolicy(to target: NativeAudioConnection? = nil) {
         guard let connection = target ?? audio else { return }
         // Mic permission is checked live per request (rejected as endpointNotPermitted).
-        let enabled = runtime?.preferences.isFeatureEnabled(.microphone) ?? true
+        let enabled = (runtime?.preferences.isFeatureEnabled(.microphone) ?? true)
+            && coordinator?.usesMicrophoneLink != true
         if connection.snapshot.captureAllowed != enabled { connection.setCaptureAllowed(enabled) }
         if connection.snapshot.receivingAllowed != enabled { connection.setReceivingAllowed(enabled) }
     }
