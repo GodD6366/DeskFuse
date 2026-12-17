@@ -1949,6 +1949,9 @@ final class DevicesModel: ObservableObject {
         let wanted = !usesMicrophoneLink && !stopping && microphoneInUse && microphoneEnabled
         guard wanted else {
             microphoneRetry?.cancel(); microphoneRetry = nil
+            // Back off failures only within one continuous reader demand.
+            // The next app opening the mic should be served immediately.
+            lastMicrophoneAttemptPeerID = nil
             audioPlaybackOwner?.stopAudio(.playback)
             return
         }

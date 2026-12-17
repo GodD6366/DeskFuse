@@ -255,11 +255,11 @@ struct MicrophonePageView: View {
 
     private var linkSettings: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            Text("常驻连接").font(DFType.bodyMedium)
-            Text("两端选择彼此，一端共享、一端接收。蓝牙可通过“蓝牙配对与测试”连接。仅在应用使用虚拟麦克风时采集。")
+            Text("麦克风连接方式").font(DFType.bodyMedium)
+            Text("两台 Mac 推荐使用主连接。在线时保持音频通道待命，应用使用麦克风时才采集。连接 Windows 或使用独立通道时，请在两端选择彼此。")
                 .fixedSize(horizontal: false, vertical: true)
-            Picker("设备", selection: $linkPeer) {
-                Text("不启用常驻，跟随主连接").tag("")
+            Picker("连接", selection: $linkPeer) {
+                Text("主连接常驻（推荐）").tag("")
                 ForEach(model.peers.filter { $0.status == .trusted }, id: \.deviceID) { peer in
                     Text(peer.name + " · " + String(peer.deviceID.fingerprint.prefix(6))).tag(peer.deviceID.fingerprint)
                 }
@@ -298,8 +298,7 @@ struct MicrophonePageView: View {
         let side = effectiveSide
         let featured = featuredOnlineSessions
         return HStack(spacing: DFSpace.m) {
-            BluetoothPairingButton(model: model)
-            Button(model.usesMicrophoneLink ? "常驻 · " + model.linkRoute.rawValue : "常驻连接") {
+            Button(model.usesMicrophoneLink ? "独立连接 · " + model.linkRoute.rawValue : "主连接常驻") {
                 linkPeer = model.linkPeer?.deviceID.fingerprint ?? ""
                 route = model.linkRoute
                 host = model.linkHost
@@ -307,6 +306,14 @@ struct MicrophonePageView: View {
             }
             .buttonStyle(.df(.secondary, compact: true))
             .popover(isPresented: $showLinkSettings) { linkSettings }
+            if model.usesMicrophoneLink {
+                Button("切回主连接") {
+                    model.configureMicrophoneLink(peer: "", route: .automatic, host: "")
+                }
+                .buttonStyle(.df(.secondary, compact: true))
+            } else {
+                BluetoothPairingButton(model: model)
+            }
             if featured.count > 1 {
                 ViewThatFits(in: .horizontal) {
                     onlineSpotlightBar(side: side, featured: featured).fixedSize()
@@ -543,7 +550,7 @@ struct MicrophonePageView: View {
                 visual: streaming && !muted ? .streaming : .standby,
                 coreLabel: muted ? "已静音" : (streaming ? "\(decibels(for: level)) dB" : (model.linkConnected ? "待命" : "待连接")),
                 title: muted ? "已静音" : model.linkStatus,
-                detail: model.linkConnected ? nil : "请检查两端常驻连接设置",
+                detail: model.linkConnected ? nil : "请检查两端的独立连接设置",
                 tone: model.linkConnected ? .success : .neutral,
                 leftBroken: !model.linkConnected, rightBroken: !model.linkConnected
             )

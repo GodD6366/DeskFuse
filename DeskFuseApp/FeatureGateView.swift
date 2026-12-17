@@ -41,7 +41,7 @@ extension NativeFeature {
         case .files:
             "用手机或电脑的浏览器，把图片和数据直接发到这台电脑，不经过云端。"
         case .microphone:
-            "通过蓝牙或局域网共享 Mac 或 Windows 电脑的麦克风。"
+            "两台 Mac 可直接通过 DeskFuse 主连接共享麦克风。"
         case .mouse:
             "给鼠标侧键分配常用动作。"
         case .workflows:
@@ -74,7 +74,7 @@ extension NativeFeature {
         case .microphone:
             [
                 "应用读取麦克风时才传输，音频不会保存",
-                "可先测试蓝牙连接，无需开启麦克风",
+                "主连接常驻无需蓝牙配对，连接 Windows 可选独立通道",
             ]
         case .mouse:
             [
