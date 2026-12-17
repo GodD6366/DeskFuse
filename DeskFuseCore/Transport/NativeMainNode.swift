@@ -109,6 +109,7 @@ public final class NativeMainNode {
     public func restrictToIncomingInput() {
         guard isActive, !isInputOnly, let socket else { return }
         isInputOnly = true
+        socket.setAudioStandby(false)
         closeView()
         socket.onDeliveryProbe = { _ in }
         socket.onClipboard = { _ in }
@@ -439,6 +440,11 @@ public final class NativeMainNode {
         guard businessActive, let socket, admitted(), socket.clipboardCollectionsAvailable else { throw ControlProtocolError.notReady }
         try socket.sendClipboardCollections(message)
     }
+    /// Keep the optional media stream available while this main session permits audio.
+    public func setAudioStandby(_ enabled: Bool) {
+        socket?.setAudioStandby(enabled && businessActive)
+    }
+
     /// Audio Control is carried on the same authenticated Control stream. The
     /// caller still owns the local `AudioAuthorization` grant; sending a
     /// request does not enable media by itself.

@@ -154,6 +154,7 @@ public final class NativeControlPeer {
     private var priorityPending: [Pending] = []
     private var priorityPendingBytes = 0
     private var audioID: UInt32?
+    private var keepAudioOpen = false
     private var audioOpenedNanos: UInt64?
     private var audioArmedNanos: UInt64?
     private var audioSend: AudioMediaBinding?
@@ -399,13 +400,36 @@ public final class NativeControlPeer {
         if message.kind == .stop {
             let closeReason = commitSentAudioStopBeforePump(message)
             do { try pump() } catch { close(reason: String(describing: error)); throw error }
-            if let closeReason, audioSend == nil, audioReceive == nil {
+            if let closeReason, !keepAudioOpen, audioSend == nil, audioReceive == nil {
                 closeAudioChannel(reason: String(describing: closeReason), notify: false)
             }
         } else {
             commitSentAudioControl(message, nowNanos: now)
             do { try pump() } catch { close(reason: String(describing: error)); throw error }
         }
+    }
+
+    /// Pre-open only the authenticated transport. No endpoint, grant or media
+    /// session exists until the normal Audio Control exchange completes.
+    func setAudioStandby(_ enabled: Bool) {
+        let standby = enabled && audioAvailable && !isStopped
+        guard standby != keepAudioOpen else { return }
+        keepAudioOpen = standby
+        if standby {
+            // One attempt per enable. Older peers can retire idle streams;
+            // never get into an open/reset loop with them. armAudio retries.
+            try? openAudioChannelIfNeeded(nowNanos: Self.nowNanos)
+        } else if audioID != nil, audioSend == nil, audioReceive == nil {
+            closeAudioChannel(reason: "audio-standby-ended", notify: false)
+        }
+    }
+
+    private func openAudioChannelIfNeeded(nowNanos: UInt64) throws {
+        guard audioID == nil, socket.isInitiator else { return }
+        audioID = try socket.open(.audio, header: Data())
+        audioOpenedNanos = nowNanos
+        audioFramer.reset()
+        audioStatus.channelOpen = true
     }
 
     /// Arms exactly one direction. Both the local grant and the authenticated
@@ -457,9 +481,7 @@ public final class NativeControlPeer {
         audioArmedNanos = nowNanos
         if audioID == nil, socket.isInitiator {
             do {
-                audioID = try socket.open(.audio, header: Data())
-                audioOpenedNanos = nowNanos
-                audioFramer.reset()
+                try openAudioChannelIfNeeded(nowNanos: nowNanos)
             } catch TCPMuxError.invalidState {
                 // A previous Audio stream may still be waiting for its RESET
                 // fence. Keep the binding armed; housekeeping retries inside
@@ -477,8 +499,8 @@ public final class NativeControlPeer {
         audioStatus.lastError = nil
     }
 
-    /// Stops one direction without touching Control or Input. The shared audio
-    /// channel closes only after both directions are disarmed.
+    /// A standby stream keeps its framing across grants. Late packets are
+    /// discarded by media session ID, even after a rapid stop and restart.
     public func disarmAudio(direction: AudioDirection, reason: AudioClosureReason = .manualStop) {
         disarmAudio(direction: direction, reason: reason, closeChannelIfIdle: true)
     }
@@ -496,7 +518,8 @@ public final class NativeControlPeer {
         audioStatus.receiveArmed = audioReceive != nil
         audioStatus.queuedPackets = audioQueue.count
         audioStatus.queuedBytes = audioQueueBytes
-        if closeChannelIfIdle, audioSend == nil, audioReceive == nil {
+        if audioSend == nil, audioReceive == nil { audioArmedNanos = nil }
+        if closeChannelIfIdle, !keepAudioOpen, audioSend == nil, audioReceive == nil {
             closeAudioChannel(reason: String(describing: reason), notify: false)
         }
     }
@@ -792,7 +815,8 @@ public final class NativeControlPeer {
     private func synchronizeAudioBinding() {
         guard let control = session?.binding else { return }
         guard audioBinding != control else { return }
-        if audioSend != nil || audioReceive != nil {
+        if audioBinding != nil {
+            keepAudioOpen = false
             closeAudioChannel(reason: "audio-main-binding-changed", notify: true)
         }
         resetAudioNegotiation()
@@ -1367,9 +1391,7 @@ public final class NativeControlPeer {
         let armed = audioSend != nil || audioReceive != nil
         if audioID == nil, armed, socket.isInitiator {
             do {
-                audioID = try socket.open(.audio, header: Data())
-                audioOpenedNanos = nowNanos
-                audioStatus.channelOpen = true
+                try openAudioChannelIfNeeded(nowNanos: nowNanos)
             } catch {
                 // Retry next tick until the deadline below expires.
             }
@@ -1389,7 +1411,7 @@ public final class NativeControlPeer {
             onAudioMediaClosed(.transportLost)
             return
         }
-        if audioID != nil, !armed,
+        if audioID != nil, !armed, !keepAudioOpen,
            let opened = audioOpenedNanos, nowNanos >= opened,
            nowNanos - opened >= Self.audioChannelDeadlineNanos {
             closeAudioChannel(reason: "audio-channel-idle", notify: false)
