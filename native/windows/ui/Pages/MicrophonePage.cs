@@ -20,6 +20,11 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     private readonly ComboBox _input = new() { Header = "虚拟声卡的播放端（如 CABLE Input）" };
     private readonly ComboBox _output = new() { Header = "虚拟声卡的录音端（如 CABLE Output）" };
     private readonly TextBlock _status = new() { Text = "未开启", TextWrapping = TextWrapping.Wrap };
+    private readonly BluetoothPairingGuide _pairing = new();
+    private readonly Button _probeButton = new() { Content = "开始测试" };
+    private readonly TextBlock _probeStatus = new() { TextWrapping = TextWrapping.Wrap };
+    private CancellationTokenSource? _probe;
+    private string _probePeer = "";
     private readonly Button _toggle = new() { Content = "开启共享" };
     private readonly Button _refresh = new() { Content = "刷新声卡" };
     private readonly StackPanel _receiver = new() { Spacing = 10 };
@@ -34,25 +39,43 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     private bool _sleeping;
     private string SettingsPath => Path.Combine(_directory, "microphone.json");
 
-    public MicrophonePage(EngineState state, bool preview, bool locked)
+    public MicrophonePage(EngineState state, Action openPairDialog, bool preview, bool locked)
     {
         _preview = preview;
         _locked = locked;
         _directory = state.DataDirectory;
         _state = state;
         var panel = new StackPanel { Spacing = 16, MaxWidth = 640, Margin = new Thickness(22) };
+        panel.Children.Add(new TextBlock { Text = "蓝牙配对与测试", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+        var pair = new Button { Content = "1. 在 DeskFuse 添加电脑", IsEnabled = !preview, Style = DFTheme.Style("DFGlassPillButton") };
+        pair.Click += (_, _) => openPairDialog();
+        panel.Children.Add(pair);
+        _pairing.IsEnabled = !preview && !locked;
+        panel.Children.Add(_pairing);
         panel.Children.Add(new TextBlock
         {
-            Text = "选择同一对设备，一端共享，另一端接收。使用蓝牙前，请先在系统设置中完成蓝牙配对。",
+            Text = "3. 在下方选择已配对的 DeskFuse 设备，一端共享，另一端接收。先在共享端点击「开始测试」，再在接收端点击。测试仅用蓝牙，不开麦、无需虚拟声卡。",
             TextWrapping = TextWrapping.Wrap,
         });
+        panel.Children.Add(_direction);
+        panel.Children.Add(_peer);
+        panel.Children.Add(_probeButton);
+        panel.Children.Add(_probeStatus);
+        _probeButton.Style = DFTheme.Style("DFGlassPillButton");
+        _probeButton.IsEnabled = !preview && _directory.Length > 0;
+        if (!_probeButton.IsEnabled) _probeStatus.Text = "当前会话无法监听锁屏或读取身份，无法测试";
+        _probeButton.Click += async (_, _) =>
+        {
+            if (_probe != null) CancelProbe("测试已取消");
+            else await RunProbeAsync();
+        };
+        _peer.SelectionChanged += (_, _) => { if (_probeButton.IsEnabled && _probe == null) _probeStatus.Text = ""; };
+        panel.Children.Add(new TextBlock { Text = "常驻连接", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
         var choices = new StackPanel { Spacing = 12 };
         _options.Content = choices;
         panel.Children.Add(_options);
         foreach (var combo in new[] { _direction, _peer, _route, _input, _output })
             combo.HorizontalAlignment = HorizontalAlignment.Stretch;
-        choices.Children.Add(_direction);
-        choices.Children.Add(_peer);
         choices.Children.Add(_route);
         choices.Children.Add(_receiver);
         _receiver.Children.Add(_address);
@@ -82,6 +105,7 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
         _refresh.Click += (_, _) => RefreshCables();
         _direction.SelectionChanged += (_, _) =>
         {
+            if (_probeButton.IsEnabled) _probeStatus.Text = "";
             _receiver.Visibility = _direction.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
             if (_direction.SelectedIndex == 1 && !_preview) RefreshCables();
         };
@@ -146,6 +170,58 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
         catch { _status.Text = "无法读取虚拟声卡，请检查系统声音设置"; }
     }
 
+    private void CancelProbe(string message)
+    {
+        if (_probe == null || _probe.IsCancellationRequested) return;
+        _probeStatus.Text = message;
+        _probe.Cancel();
+    }
+
+    private async Task RunProbeAsync()
+    {
+        if (_locked || _sleeping) { _probeStatus.Text = "请先解锁电脑再测试"; return; }
+        var peer = _state.Peers.FirstOrDefault(p => p.DeviceKey == Selected(_peer));
+        if (peer == null) { _probeStatus.Text = "请先在 DeskFuse 中添加并选择对方电脑"; return; }
+        var settings = new MicSettings(_direction.SelectedIndex == 0, MicRoute.Bluetooth, peer.DeviceKey, "", "", "");
+        using var run = new CancellationTokenSource();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(run.Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(60));
+        _probe = run;
+        _probePeer = peer.DeviceKey;
+        _probeButton.Content = "取消测试";
+        _direction.IsEnabled = _peer.IsEnabled = false;
+        _toggle.IsEnabled = _active != null;
+        _probeStatus.Text = settings.Provider ? "等待接收端开始测试（60 秒）…" : "正在查找共享端的蓝牙服务（60 秒）…";
+        var dispatcher = DispatcherQueue;
+        var link = new BluetoothMicLink(settings, _directory, text => dispatcher.TryEnqueue(() =>
+        {
+            if (_probe == run && !run.IsCancellationRequested) _probeStatus.Text = text;
+        }));
+        try
+        {
+            string result = await Task.Run(() => link.ProbeAsync(deadline.Token));
+            deadline.Token.ThrowIfCancellationRequested();
+            _probeStatus.Text = result;
+        }
+        catch (Exception) when (run.IsCancellationRequested) { }
+        catch (Exception) when (deadline.IsCancellationRequested)
+        {
+            _probeStatus.Text = "测试超时。请检查两端系统蓝牙配对、方向及设备选择，并在两端重新开始测试。";
+        }
+        catch
+        {
+            _probeStatus.Text = "蓝牙测试失败，请确认蓝牙已开启、允许 DeskFuse 访问蓝牙且对方已开始测试。";
+        }
+        finally
+        {
+            _probe = null;
+            _probePeer = "";
+            _probeButton.Content = "开始测试";
+            _direction.IsEnabled = _peer.IsEnabled = _active == null;
+            _toggle.IsEnabled = true;
+        }
+    }
+
     private void Enable()
     {
         var peer = _state.Peers.FirstOrDefault(p => p.DeviceKey == Selected(_peer));
@@ -165,7 +241,7 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
         try { File.WriteAllText(SettingsPath, JsonSerializer.Serialize(settings)); }
         catch { _status.Text = "无法保存麦克风设置，未开启"; return; }
         _active = settings;
-        _options.IsEnabled = false;
+        _direction.IsEnabled = _peer.IsEnabled = _options.IsEnabled = false;
         _toggle.Content = "关闭共享";
         Reconcile();
     }
@@ -174,7 +250,7 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     {
         _active = null;
         Shutdown();
-        _options.IsEnabled = true;
+        _direction.IsEnabled = _peer.IsEnabled = _options.IsEnabled = true;
         _toggle.Content = "开启共享";
         _status.Text = message;
         try { File.Delete(SettingsPath); }
@@ -184,6 +260,8 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     public void ObserveTrust(EngineState state)
     {
         _state = state;
+        if (_probe != null && !state.Peers.Any(p => p.DeviceKey == _probePeer))
+            CancelProbe("已取消配对，测试已停止");
         if (_active == null) return;
         var peer = state.Peers.FirstOrDefault(p => p.DeviceKey == _active.Peer);
         if (peer == null) Disable("对端已取消配对，已关闭麦克风共享");
@@ -206,6 +284,8 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
 
     public void Shutdown()
     {
+        _pairing.Stop();
+        CancelProbe("测试已停止");
         var run = _running;
         _running = null;
         run?.Cancel();
@@ -215,6 +295,12 @@ internal sealed class MicrophonePage : UserControl, IRefreshablePage
     {
         if (locked.HasValue) _locked = locked.Value;
         if (sleeping.HasValue) _sleeping = sleeping.Value;
+        _pairing.IsEnabled = !_preview && !_locked && !_sleeping;
+        if (_locked || _sleeping)
+        {
+            _pairing.Stop();
+            CancelProbe("电脑已锁屏或休眠，测试已停止");
+        }
         Reconcile();
     }
 
