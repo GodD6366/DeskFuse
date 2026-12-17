@@ -6,12 +6,18 @@ import IOKit
 /// the DeskFuse peer before accepting requests or supplying any audio.
 @MainActor
 public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetoothRFCOMMChannelDelegate {
-    private static let serviceID = withUnsafeBytes(of: UUID(uuidString: "7a6c85e3-6011-4a74-bde1-d6665ef78f93")!.uuid) {
-        Data($0)
-    }
-    private static let serviceUUID: IOBluetoothSDPUUID? = serviceID.withUnsafeBytes {
+    private let serviceID: Data
+    private let requestedChannel: Int
+    private lazy var serviceUUID: IOBluetoothSDPUUID? = serviceID.withUnsafeBytes {
         IOBluetoothSDPUUID(bytes: $0.baseAddress, length: $0.count)
     }
+    private static var pairedComputers: [IOBluetoothDevice] {
+        // Avoid waking paired headsets, mice and keyboards.
+        (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).filter {
+            [0, 1, 31].contains(Int($0.deviceClassMajor)) && $0.isPaired()
+        }
+    }
+    public static var hasPairedComputer: Bool { !pairedComputers.isEmpty }
     private static var nextCandidate = 0
     private var record: IOBluetoothSDPServiceRecord?
     private var registration: IOBluetoothUserNotification?
@@ -26,7 +32,13 @@ public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetooth
     private var outgoing: [NSData] = []
     private var offset = 0
 
-    public override init() { super.init() }
+    public init(probe: Bool) {
+        // Separate SDP records keep probes out of active microphone sessions.
+        let service = probe ? "7a6c85e3-6011-4a74-bde1-d6665ef78f94" : "7a6c85e3-6011-4a74-bde1-d6665ef78f93"
+        requestedChannel = probe ? 4 : 3
+        serviceID = withUnsafeBytes(of: UUID(uuidString: service)!.uuid) { Data($0) }
+        super.init()
+    }
 
     public func start(provider: Bool, onOpen: @escaping @MainActor () -> Void,
                       onData: @escaping @MainActor (Data) -> Void,
@@ -40,10 +52,10 @@ public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetooth
     private func listen() {
         // SDP ProtocolDescriptorList: L2CAP followed by RFCOMM and a UInt8
         // channel. The local SDP server can reassign the requested number.
-        let requested: [String: Int] = ["DataElementType": 1, "DataElementSize": 1, "DataElementValue": 3]
+        let requested: [String: Int] = ["DataElementType": 1, "DataElementSize": 1, "DataElementValue": requestedChannel]
         let protocols: [[Any]] = [[Data([0x01, 0x00])], [Data([0x00, 0x03]), requested]]
         record = IOBluetoothSDPServiceRecord.publishedServiceRecord(with: [
-            "0001 - ServiceClassIDList": [Self.serviceID],
+            "0001 - ServiceClassIDList": [serviceID],
             "0004 - ProtocolDescriptorList": protocols,
             "0005 - BrowseGroupList": [Data([0x10, 0x02])],
             "0100 - ServiceName": "DeskFuse Microphone"
@@ -67,11 +79,8 @@ public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetooth
     }
 
     private func discover() {
-        // Avoid repeatedly waking paired headsets, mice and keyboards.
-        let computers = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] ?? []).filter {
-            [0, 1, 31].contains(Int($0.deviceClassMajor)) && $0.isPaired()
-        }
-        guard !computers.isEmpty, let uuid = Self.serviceUUID else { return finish() }
+        let computers = Self.pairedComputers
+        guard !computers.isEmpty, let uuid = serviceUUID else { return finish() }
         let device = computers[Self.nextCandidate % computers.count]
         Self.nextCandidate = (Self.nextCandidate + 1) % computers.count
         candidate = device
@@ -87,7 +96,7 @@ public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetooth
         candidate = nil
         var id: BluetoothRFCOMMChannelID = 0
         guard status == kIOReturnSuccess, device.isPaired(),
-              let service = device.getServiceRecord(for: Self.serviceUUID),
+              let service = device.getServiceRecord(for: serviceUUID),
               service.getRFCOMMChannelID(&id) == kIOReturnSuccess, id != 0 else { return finish() }
         var link: IOBluetoothRFCOMMChannel?
         let result = device.openRFCOMMChannelAsync(&link, withChannelID: id, delegate: self)
@@ -114,6 +123,10 @@ public final class NativeBluetoothChannel: NSObject, @preconcurrency IOBluetooth
         guard link === channel, length > 0, let data else { return }
         onData?(Data(bytes: data, count: length))
     }
+
+    /// Keep space for control frames. Discarding a packet after encryption
+    /// would desynchronize the implicit AES-GCM counters on both ends.
+    public var canQueueAudio: Bool { outgoing.count < 3 }
 
     /// Never drop fragments from the middle of an encrypted stream. A false
     /// result signals the session owner to discard and reconnect this stream.

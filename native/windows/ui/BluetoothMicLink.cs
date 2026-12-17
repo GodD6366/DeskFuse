@@ -22,6 +22,8 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
 {
     private const int Port = 49873;
     private static readonly Guid Service = new("7a6c85e3-6011-4a74-bde1-d6665ef78f93");
+    // A probe cannot accept a production session or request any microphone data.
+    private static readonly Guid ProbeService = new("7a6c85e3-6011-4a74-bde1-d6665ef78f94");
     private int _connected;
     private int _nextDevice;
 
@@ -54,8 +56,14 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
             catch (Exception error) when (!token.IsCancellationRequested)
             {
                 if (Volatile.Read(ref _connected) == 0)
-                    status(error is MicEndpointException ? "音频设备不可用，请检查设备和权限 · 将重试" :
-                        "连接未就绪，请检查两端配对、传输模式及权限 · 将重试");
+                    status(error switch
+                    {
+                        System.Security.Cryptography.CryptographicException => "身份或加密校验失败，请确认两端选择了彼此 · 将重试",
+                        UnauthorizedAccessException => "访问被拒绝，请检查蓝牙及应用权限 · 将重试",
+                        TimeoutException => "对方心跳或身份验证超时，请检查设备是否休眠 · 将重试",
+                        InvalidDataException => "收到无效数据，请确认两端版本兼容 · 将重试",
+                        _ => "连接未就绪，请检查两端配对、传输模式及权限 · 将重试",
+                    });
             }
             catch when (token.IsCancellationRequested) { return; }
             await Task.Delay(2500, token);
@@ -83,9 +91,34 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         return await listener.AcceptTcpClientAsync(token);
     }
 
-    private async Task BluetoothAsync(CancellationToken token)
+    public async Task<string> ProbeAsync(CancellationToken token)
     {
-        var service = RfcommServiceId.FromUuid(Service);
+        var paired = await DeviceInformation.FindAllAsync(BluetoothDevice.GetDeviceSelectorFromPairingState(true))
+            .AsTask(token);
+        if (paired.Count == 0) return "未找到已配对的蓝牙设备，请先搜索并配对";
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                await BluetoothAsync(token, probe: true);
+                return "蓝牙测试通过，已验证对方身份并交换加密心跳。可继续设置麦克风共享。";
+            }
+            catch (System.Security.Cryptography.CryptographicException)
+            {
+                return "身份校验失败，请确认两端在 DeskFuse 中选中了彼此";
+            }
+            catch (IOException) when (!settings.Provider && !token.IsCancellationRequested)
+            {
+                status("未连上对方，正在重试。请确认提供端已开始测试，并检查两端系统蓝牙配对。");
+                await Task.Delay(1500, token);
+            }
+        }
+    }
+
+    private async Task BluetoothAsync(CancellationToken token, bool probe = false)
+    {
+        var service = RfcommServiceId.FromUuid(probe ? ProbeService : Service);
         using var socket = settings.Provider
             ? await AcceptBluetoothAsync(service, token)
             : await DialBluetoothAsync(service, token);
@@ -93,6 +126,17 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         if (peer?.DeviceInformation.Pairing.IsPaired != true) throw new IOException();
         using var input = socket.InputStream.AsStreamForRead();
         using var output = socket.OutputStream.AsStreamForWrite();
+        if (probe)
+        {
+            status("蓝牙已连接，正在核对设备身份并交换加密心跳…");
+            using var abort = token.Register(socket.Dispose);
+            using var wire = await BluetoothMicWire.OpenAsync(input, output, settings.Provider,
+                directory, settings.Peer, token);
+            await wire.SendAsync(new byte[] { 0 }, token);
+            if (await wire.ReadAsync(token) is not [0]) throw new InvalidDataException();
+            await Task.Delay(500, token);
+            return;
+        }
         await SessionAsync(socket, input, output, "蓝牙", token);
     }
 
@@ -146,6 +190,19 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         lifetime.CancelAfter(7000);
         // WinRT stream adapters can leave a read pending after cancellation.
         using var abort = lifetime.Token.Register(socket.Dispose);
+        try
+        {
+            await RunSessionAsync(input, output, route, lifetime);
+        }
+        catch (Exception error) when (lifetime.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            throw new TimeoutException("Microphone session timed out.", error);
+        }
+        finally { lifetime.Cancel(); }
+    }
+
+    private async Task RunSessionAsync(Stream input, Stream output, string route, CancellationTokenSource lifetime)
+    {
         using var wire = await BluetoothMicWire.OpenAsync(input, output, settings.Provider,
             directory, settings.Peer, lifetime.Token);
         if (Interlocked.CompareExchange(ref _connected, 1, 0) != 0) throw new IOException();
@@ -183,7 +240,6 @@ internal sealed class BluetoothMicLink(MicSettings settings, string directory, A
         }
         finally
         {
-            lifetime.Cancel();
             Interlocked.Exchange(ref _connected, 0);
         }
     }
