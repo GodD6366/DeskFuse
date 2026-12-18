@@ -170,6 +170,7 @@ final class RemoteComputerSession: ObservableObject {
     private static let maximumDesktopHostStreams = 2
     private static let maximumControlQueue = 256
 
+    var hasActiveStreams: Bool { !viewerCallbacks.isEmpty || !hostStreams.isEmpty }
     var isConnected: Bool { main?.supportsRemoteView == true }
     var isWindowsHost: Bool { main?.windowsRdpPort != nil }
     var supportsVirtualDisplay: Bool { !isWindowsHost }

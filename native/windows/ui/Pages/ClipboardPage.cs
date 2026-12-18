@@ -20,6 +20,7 @@ namespace DeskFuse.Windows;
 public sealed class ClipboardPage : UserControl, IRefreshablePage
 {
     private readonly IAppShell _shell;
+    private readonly HistoryCardOrder _cardOrder;
     private static Brush? _selectedCardBrush;
     private static bool _selectedCardBrushForDark;
 
@@ -150,8 +151,9 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         }
     }
 
-    public ClipboardPage(IAppShell shell)
+    internal ClipboardPage(IAppShell shell, HistoryCardOrder cardOrder)
     {
+        _cardOrder = cardOrder;
         _shell = shell;
         _searchDebounceTimer.Tick += (_, _) =>
         {
@@ -1193,6 +1195,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _gridModeBtn.Content = DFIcons.Make(DFIconKind.Grid, 13.5, GridMode ? DFTheme.Brush("DFPrimaryTextBrush") : DFTheme.Brush("DFGlassLegibleTextBrush"));
     }
 
+    internal void RefreshCardOrder() => RenderHistoryCards();
+
     private void ComputeFilteredItems()
     {
         IEnumerable<ClipboardItem> q = _history.Items;
@@ -1209,7 +1213,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 i.Source.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 i.FormatLabel.Contains(term, StringComparison.OrdinalIgnoreCase));
         }
-        _filteredItems = q.ToList();
+        _filteredItems = _cardOrder.Apply(q, _listFilterId).ToList();
 
         if (_filteredItems.Count == 0)
         {
@@ -1635,9 +1639,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private void AttachCardInteractions(Border card, ClipboardItem item)
     {
         var itemCopy = item;
-        card.PointerPressed += (_, e) =>
+        _cardOrder.Attach(card, item.Id, _filteredItems, _listFilterId);
+        // A drag must not toggle a check or rebuild its source on pointer down.
+        card.Tapped += (_, _) =>
         {
-            if (!e.GetCurrentPoint(card).Properties.IsLeftButtonPressed) return;
             _cardsScroll.Focus(FocusState.Pointer);
             var ctrlDown = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(global::Windows.System.VirtualKey.Control)
                 & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;

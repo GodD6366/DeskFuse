@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 /// a short-lived copy-on-write clone on demand so asynchronous uploaders can finish reading
 /// even after the private shelf cache entry is consumed and removed.
 final class FileShelfPasteboardProvider: NSFilePromiseProvider, @unchecked Sendable {
+    static let shelfItem = NSPasteboard.PasteboardType("com.deskfuse.shelf-item")
     private let state = OSAllocatedUnfairLock(initialState: State())
 
     private struct State {
@@ -54,15 +55,17 @@ final class FileShelfPasteboardProvider: NSFilePromiseProvider, @unchecked Senda
         if !types.contains(.fileURL) {
             types.append(.fileURL)
         }
+        types.append(Self.shelfItem)
         return types
     }
 
     override func writingOptions(forType type: NSPasteboard.PasteboardType, pasteboard: NSPasteboard) -> NSPasteboard.WritingOptions {
-        if type == .fileURL { return [] }
+        if type == .fileURL || type == Self.shelfItem { return [] }
         return super.writingOptions(forType: type, pasteboard: pasteboard)
     }
 
     override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        if type == Self.shelfItem { return Data() }
         if type == .fileURL {
             guard let url = resolveFileURLForDrop() else { return nil }
             return (url as NSURL).pasteboardPropertyList(forType: .fileURL)

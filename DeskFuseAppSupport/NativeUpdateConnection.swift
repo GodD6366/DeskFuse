@@ -71,6 +71,7 @@ public final class NativeUpdateConnection {
         let deadline: ContinuousClock.Instant
     }
 
+    public var isTransferring: Bool { activeDownload != nil || !serveTasks.isEmpty }
     private var activeDownload: ActiveDownload?
     private var downloadTimeout: Task<Void, Never>?
     private var chunkRequest: Task<Void, Never>?
