@@ -137,6 +137,7 @@ public final class NativeMainNode {
     /// This is not a physical input delivery or one-way latency measurement.
     public var controlRoundTripMilliseconds: UInt64? { socket?.roundTripMilliseconds }
     public var clipboardAvailable: Bool { businessActive && socket?.clipboardAvailable == true }
+    public var fileTransferAvailable: Bool { businessActive && socket?.fileTransferAvailable == true }
     public var sharedShelfAvailable: Bool { businessActive && socket?.sharedShelfAvailable == true }
     public var sharedShelfSyncAvailable: Bool { businessActive && socket?.sharedShelfSyncAvailable == true }
     public var clipboardFilesAvailable: Bool { businessActive && socket?.clipboardFilesAvailable == true }
