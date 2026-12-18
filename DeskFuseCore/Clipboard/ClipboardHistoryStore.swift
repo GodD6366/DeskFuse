@@ -544,7 +544,7 @@ public actor ClipboardHistoryStore {
 
     public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
                        favoritesOnly: Bool = false, listID: String? = nil,
-                       kind: HistoryKind? = nil) throws -> [HistoryEntry] {
+                       kind: HistoryKind? = nil, manualOrder: Bool = false) throws -> [HistoryEntry] {
         guard (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
         let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
         let membershipJoin = clause.join
@@ -554,16 +554,27 @@ public actor ClipboardHistoryStore {
         let paired = try db.scalar("SELECT EXISTS(SELECT 1 FROM text_pairs)") != 0
         let pairJoin = paired ? " LEFT JOIN text_pairs pair ON pair.rich_id=h.id" : ""
         let used = paired ? "COALESCE(pair.last_used,h.last_used)" : "h.last_used"
-        let order = listID == nil ? "display_used DESC,h.id" : "m.position,h.id"
-        let position = listID == nil ? "" : ",m.position AS sort_position"
-        let pageOrder = listID == nil ? "page.display_used DESC,page.id" : "page.sort_position,page.id"
+        var order = "display_used DESC,h.id"
+        var position = ""
+        var pageOrder = "page.display_used DESC,page.id"
+        var orderJoin = ""
+        if listID != nil {
+            order = "m.position,h.id"
+            position = ",m.position AS sort_position"
+            pageOrder = "page.sort_position,page.id"
+        } else if manualOrder, try db.scalar("SELECT EXISTS(SELECT 1 FROM history_display_order)") != 0 {
+            orderJoin = Self.displayOrderJoin(used: used)
+            position = ",COALESCE(d.slot_time,\(used)) AS slot_time,COALESCE(d.slot_id,h.id) AS slot_id"
+            order = "slot_time DESC,slot_id,h.id"
+            pageOrder = "page.slot_time DESC,page.slot_id,page.id"
+        }
         arguments += [.integer(Int64(limit)), .integer(Int64(offset))]
         let ocrHitColumn = query.isEmpty ? "0 AS ocr_hit" : "CASE WHEN ocr.text IS NOT NULL AND history_contains(ocr.text, ?) THEN 1 ELSE 0 END AS ocr_hit"
         let outerArguments: [SQLiteValue] = query.isEmpty ? arguments : [.text(query)] + arguments
         let rows = try db.rows("""
             SELECT page.*,f.local AS finder_local,f.source AS finder_source,substr(ocr.text,1,120) AS ocr_preview,\(ocrHitColumn) FROM (
                 SELECT h.*\(position),\(used) AS display_used
-                FROM history h\(membershipJoin)\(pairJoin)
+                FROM history h\(membershipJoin)\(pairJoin)\(orderJoin)
                 \(filter) ORDER BY \(order) LIMIT ? OFFSET ?
             ) page LEFT JOIN history_ocr ocr ON ocr.history_id=page.id LEFT JOIN finder_history f ON f.history_id=page.id
             ORDER BY \(pageOrder)
@@ -1001,6 +1012,53 @@ public actor ClipboardHistoryStore {
             try db.execute("UPDATE history_lists SET updated_at=? WHERE id=?", [.integer(now.wallMilliseconds), .text(listID)])
         }
         bestEffortPostWriteMaintenance()
+    }
+
+    // A fresh copy (including a newer plain/rich pair) returns to chronological order.
+    private static func displayOrderJoin(used: String) -> String {
+        " LEFT JOIN history_display_order d ON d.history_id=h.id AND d.used=\(used)"
+    }
+
+    /// Rotate only the visible slots crossed by a drag. Filtered-out rows keep their
+    /// positions and retention, cleanup and synchronization still use real timestamps.
+    public func moveHistoryEntry(_ source: UUID, across visible: [UUID], listID: String?) throws {
+        guard visible.count > 1, source == visible.first || source == visible.last,
+              Set(visible).count == visible.count else { throw HistoryError.invalidData }
+        var moved = visible
+        if source == visible.first { moved.append(moved.removeFirst()) }
+        else { moved.insert(moved.removeLast(), at: 0) }
+
+        if let listID {
+            let members = try db.rows("SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id",
+                                      [.text(listID)]).compactMap { $0["history_id"]?.text.flatMap(UUID.init(uuidString:)) }
+            let included = Set(visible)
+            let indices = members.indices.filter { included.contains(members[$0]) }
+            guard indices.map({ members[$0] }) == visible else { throw HistoryError.missingEntry }
+            var updated = members
+            for (index, id) in zip(indices, moved) { updated[index] = id }
+            try reorderListMembers(listID, historyIDs: updated)
+            return
+        }
+
+        try refreshTextPairs()
+        let used = "COALESCE(pair.last_used,h.last_used)"
+        try db.transaction {
+            let slots = try db.rows("""
+                SELECT h.id,\(used) AS used,COALESCE(d.slot_time,\(used)) AS slot_time,COALESCE(d.slot_id,h.id) AS slot_id
+                FROM history h LEFT JOIN text_pairs pair ON pair.rich_id=h.id\(Self.displayOrderJoin(used: used))
+                WHERE h.id IN (SELECT value FROM json_each(?)) AND h.id NOT IN (SELECT plain_id FROM text_pairs)
+                ORDER BY slot_time DESC,slot_id,h.id
+                """, [try Self.jsonText(visible.map(\.uuidString))])
+            guard slots.compactMap({ $0["id"]?.text }) == visible.map(\.uuidString) else { throw HistoryError.missingEntry }
+            let timestamps = Dictionary(uniqueKeysWithValues: zip(visible, slots))
+            for (slot, id) in zip(slots, moved) {
+                guard let time = timestamps[id]?["used"], let slotTime = slot["slot_time"], let tie = slot["slot_id"] else {
+                    throw HistoryError.invalidData
+                }
+                try db.execute("INSERT OR REPLACE INTO history_display_order(history_id,used,slot_time,slot_id) VALUES(?,?,?,?)",
+                               [.text(id.uuidString), time, slotTime, tie])
+            }
+        }
     }
 
     /// Replaces every member position in one transaction. The caller must pass
@@ -2457,6 +2515,7 @@ public actor ClipboardHistoryStore {
                     try db.execute("ALTER TABLE history ADD COLUMN source_app_id TEXT NOT NULL DEFAULT ''")
                 }
             }
+            try db.execute("CREATE TABLE IF NOT EXISTS history_display_order(history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,used INTEGER NOT NULL,slot_time INTEGER NOT NULL,slot_id TEXT NOT NULL)")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_title_fts USING fts5(id UNINDEXED,title,tokenize='trigram')")
             try db.execute("CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,source BLOB NOT NULL,retention INTEGER NOT NULL,withdrawn INTEGER NOT NULL)")

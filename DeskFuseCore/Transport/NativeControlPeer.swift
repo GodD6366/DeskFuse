@@ -71,6 +71,7 @@ public final class NativeControlPeer {
         session?.requestFastProbing(interval: interval, until: now + duration)
     }
     public var clipboardAvailable: Bool { isActive && session?.negotiated.contains(.clipboard) == true }
+    public var fileTransferAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk]) == true }
     public var sharedShelfAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk, .sharedShelf]) == true }
     public var sharedShelfSyncAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk, .sharedShelf, .sharedShelfSync]) == true }
     public var clipboardFilesAvailable: Bool { isActive && session?.negotiated.contains([.clipboard, .clipboardFiles, .transfer, .bulk]) == true }

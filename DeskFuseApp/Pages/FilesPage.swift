@@ -26,7 +26,8 @@ struct FilesPageView: View {
            let peer = model.peers.first(where: { $0.deviceID.fingerprint == selectedPeerID }) {
             return peer
         }
-        return onlinePeers.first ?? model.peers.first
+        return onlinePeers.first { model.session(for: $0)?.filesAvailable == true }
+            ?? onlinePeers.first ?? model.peers.first
     }
 
     private var session: DevicesPeerSession? {
@@ -36,6 +37,15 @@ struct FilesPageView: View {
 
     private var canSend: Bool {
         session?.filesAvailable == true && session?.transferBusy != true
+    }
+
+    private var sendHint: String {
+        if model.peers.isEmpty { return "请先在设备页添加并连接另一台 Mac" }
+        guard let session else { return "请前往设备页连接电脑" }
+        if let reason = session.fileSendUnavailableReason {
+            return session.mainActive ? "设备已连接 · " + reason : reason
+        }
+        return "点击或拖入 · 自动保存到对方下载文件夹"
     }
 
     private var totalTaskCount: Int {
@@ -73,8 +83,9 @@ struct FilesPageView: View {
         }
         .scrollIndicators(.never)
         .background(Color.clear)
-        .onAppear { selectDefaultPeer() }
-        .onChange(of: model.peers.count) { _, _ in selectDefaultPeer() }
+        .onChange(of: session?.filesAvailable == true ? selectedPeer?.deviceID.fingerprint : nil, initial: true) { _, readyPeer in
+            if let readyPeer { selectedPeerID = readyPeer }
+        }
         .onChange(of: lanWeb.liveAddress) { _, _ in addressCopied = false }
         .confirmationDialog("清理这条传输任务？", isPresented: Binding(
             get: { clearing != nil },
@@ -127,10 +138,10 @@ struct FilesPageView: View {
                 Text("发送文件给 Mac")
                     .font(DFType.section)
                 Spacer(minLength: DFSpace.xs)
-                if onlinePeers.count > 1 {
+                if onlinePeers.count > 1 || (!onlinePeers.isEmpty && session?.mainActive != true) {
                     DFMenuPicker(
                         accessibilityLabel: "发送到",
-                        options: onlinePeers.map { ($0.deviceID.fingerprint, $0.name) },
+                        options: recipientOptions,
                         selection: Binding(
                             get: { selectedPeer?.deviceID.fingerprint ?? "" },
                             set: { selectedPeerID = $0 }
@@ -179,11 +190,19 @@ struct FilesPageView: View {
                     .lineLimit(1)
                 }
                 Spacer(minLength: DFSpace.xs)
-                Button("选择文件") {
-                    Task { await session?.chooseFiles() }
+                if let session, session.needsFileReconnect {
+                    Button("重新连接") {
+                        selectedPeerID = session.peer.deviceID.fingerprint
+                        Task { await session.reconnectForFiles(automatic: false) }
+                    }
+                    .buttonStyle(.df(.primary, compact: true))
+                } else {
+                    Button("选择文件") {
+                        Task { await session?.chooseFiles() }
+                    }
+                    .buttonStyle(.df(.primary, compact: true))
+                    .disabled(!canSend)
                 }
-                .buttonStyle(.df(.primary, compact: true))
-                .disabled(!canSend)
             }
         }
     }
@@ -402,14 +421,10 @@ struct FilesPageView: View {
                 DFIcon(.tray, size: 32, lineWidth: 1.3)
                     .foregroundStyle(dropTargeted ? DFPalette.accent : DFPalette.secondaryText(scheme))
                     .scaleEffect(dropTargeted && !reduceMotion ? 1.08 : 1)
-                Text(dropTargeted ? "松开即可发送" : "拖入文件或文件夹")
+                Text(canSend ? (dropTargeted ? "松开即可发送" : "拖入文件或文件夹") : "暂时无法发送文件")
                     .font(DFType.section)
                     .foregroundStyle(.primary)
-                Text(canSend
-                     ? "点击或拖入 · 自动保存到对方下载文件夹"
-                     : (model.peers.isEmpty
-                        ? "请先在设备页添加并连接另一台 Mac"
-                        : "当前选中的电脑离线或未开启文件传输"))
+                Text(sendHint)
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .multilineTextAlignment(.center)
@@ -704,9 +719,13 @@ struct FilesPageView: View {
     }
 
 
-    private func selectDefaultPeer() {
-        guard selectedPeerID == nil else { return }
-        selectedPeerID = onlinePeers.first?.deviceID.fingerprint ?? model.peers.first?.deviceID.fingerprint
+    // Keep a manually selected offline recipient visible. Never retarget a drop silently.
+    private var recipientOptions: [(value: String, title: String)] {
+        var options = onlinePeers.map { ($0.deviceID.fingerprint, $0.name) }
+        if let peer = selectedPeer, session?.mainActive != true {
+            options.append((peer.deviceID.fingerprint, peer.name + "（未连接）"))
+        }
+        return options
     }
 }
 
@@ -732,7 +751,7 @@ private struct TransferCacheNotice: View {
                 Button("重建文件缓存") { Task { await runtime.resetTransferLibrary() } }
                 Button("取消", role: .cancel) { }
             } message: {
-                Text("旧缓存会移到恢复文件夹，不会直接删除。剪贴板历史不受影响。")
+                Text("旧缓存会移到恢复文件夹，不会直接删除。剪贴板历史不受影响。重建后将重新连接已开启自动重连的空闲设备，以恢复文件传输。")
             }
         }
     }

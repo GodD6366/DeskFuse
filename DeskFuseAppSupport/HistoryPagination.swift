@@ -17,7 +17,7 @@ public struct HistoryPagination: Sendable {
 
         public func page(in session: HistorySession, size: Int, offset: Int) async throws -> Page {
             let fetched = try await session.rows(query: text, favorites: favorites, limit: size + 1,
-                                                 offset: offset, listID: listID, kind: kind)
+                                                 offset: offset, listID: listID, kind: kind, manualOrder: true)
             try Task.checkCancellation()
             return Page(fetched, offset: offset, pageSize: size)
         }

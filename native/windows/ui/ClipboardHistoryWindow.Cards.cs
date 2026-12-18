@@ -496,8 +496,8 @@ internal sealed partial class ClipboardHistoryWindow
     {
         if (!preserveSelection) _cardLimit = CardPageSize;
         var q = _query.Trim();
-        _filteredItems = _history.Items
-            .Where(item => _activeFilter.Matches(item) && MatchesQuery(item, q))
+        var matches = _history.Items.Where(item => _activeFilter.Matches(item) && MatchesQuery(item, q));
+        _filteredItems = _host.CardOrder.Apply(matches, _activeFilter.ListId)
             .Take(_cardLimit + 1)
             .ToList();
         bool hasMore = _filteredItems.Count > _cardLimit;
@@ -562,6 +562,11 @@ internal sealed partial class ClipboardHistoryWindow
             _batch.RemoveWhere(id => !visible.Contains(id));
         }
         RefreshBatch();
+    }
+
+    internal void RefreshCardOrder()
+    {
+        if (_visible) RebuildCards(preserveSelection: true);
     }
 
     internal void RefreshOcrSearch()
@@ -1280,9 +1285,9 @@ internal sealed partial class ClipboardHistoryWindow
                 OnDockCardPointerExited(itemCopy.Id);
             }
         };
-        card.PointerPressed += (_, e) =>
+        _host.CardOrder.Attach(card, item.Id, _filteredItems, _activeFilter.ListId, horizontal: isDockCard);
+        card.Tapped += (_, _) =>
         {
-            if (!e.GetCurrentPoint(card).Properties.IsLeftButtonPressed) return;
             FocusPanelSink();
             bool extending = IsKeyDown(VirtualKey.Shift);
             SelectItem(itemCopy.Id, extending: extending);
