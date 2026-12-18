@@ -246,7 +246,48 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func offerSharedShelf(itemID: UUID, url: URL) async throws { try await shelfConnection().offerSharedShelf(itemID: itemID, url: url) }
     func consumeSharedShelf(itemID: UUID) async throws { try await shelfConnection().consumeSharedShelf(itemID: itemID) }
     func withdrawSharedShelf(itemID: UUID) async throws { try await shelfConnection().withdrawSharedShelf(itemID: itemID) }
-    var filesAvailable: Bool { mainActive && transfer?.isStopped == false }
+    var filesAvailable: Bool { main?.fileTransferAvailable == true && transfer?.isStopped == false }
+
+    var fileSendUnavailableReason: String? {
+        guard mainActive else { return reconnecting ? "正在重新连接" : "设备未连接" }
+        if isLockScreenConnection { return "请先解锁设备" }
+        if runtime?.transfers == nil { return "本机文件缓存不可用" }
+        if transfer == nil { return "本机文件通道尚未就绪，请重新连接" }
+        if main?.fileTransferAvailable != true { return "文件传输未协商成功，请检查对端并重连" }
+        if transfer?.isStopped == true { return "文件通道已停止，请重新连接" }
+        return transferBusy ? "正在传输，请稍后重试" : nil
+    }
+
+    // Hello capabilities are fixed for the lifetime of a connection. Only a
+    // pre-rebuild session without a local transfer owner needs automatic renewal.
+    var needsFileReconnect: Bool {
+        mainActive && !isLockScreenConnection && runtime?.transfers != nil && !filesAvailable
+    }
+
+    func reconnectForFiles(automatic: Bool) async {
+        guard !filesAvailable else { return }
+        guard !stopping, !busy, !reconnecting, reconnectPlan != nil,
+              coordinator?.connectionBlocksAreEmpty == true, runtime?.transfers != nil,
+              !isLockScreenConnection, mainActive || (automatic && mainSnapshot?.phase == .waiting) else {
+            if !automatic { transferError = "当前无法重连，请在设备页检查连接状态后重试。" }
+            return
+        }
+        if automatic {
+            guard automaticReconnect, reconnectArmed, clipboard != nil, transfer == nil else { return }
+        }
+        guard !inputLeaseActive, controlPhase == .idle || controlPhase == .closed,
+              !updateActivityInProgress, !remoteWorkflowBusy, clipboardBulk?.isActive != true,
+              remoteComputer?.hasActiveStreams != true, updateConnection?.isTransferring != true else {
+            if !automatic { transferError = "设备正在使用中，请在当前操作结束后重新连接。" }
+            return
+        }
+        transferError = nil
+        let started = await restartMain(reason: "file-transfer-reconnect")
+        if !started || !hasMainAttempt {
+            transferError = mainError ?? "未能重新连接，请在设备页重试。"
+        }
+    }
+
     var audioAvailable: Bool { mainActive && main?.audioAvailable == true }
     var audioReady: Bool { audioAvailable && audio != nil }
     var remoteWorkflowAvailable: Bool { main?.workflowRemoteAvailable == true }
@@ -521,7 +562,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
             var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
-            if exchange != nil, runtime?.transfers != nil { capabilities.insert([.transfer, .clipboardFiles, .sharedShelf, .sharedShelfSync]) }
+            let transferLibrary = runtime?.transfers
+            if exchange != nil, transferLibrary != nil { capabilities.insert([.transfer, .clipboardFiles, .sharedShelf, .sharedShelfSync]) }
             if exchange != nil { capabilities.insert(.clipboardCollections) }
             if runtime?.workflows != nil { capabilities.insert([.workflows, .workflowRemote]) }
             capabilities.insert(.audio)
@@ -558,7 +600,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 self.coordinator?.receiveNetworkMembership(message, from: self)
             }
             if let exchange {
-                attachClipboard(exchange, to: opened, bindHost: bindHost)
+                attachClipboard(exchange, to: opened, bindHost: bindHost, library: transferLibrary)
                 await setAutomaticClipboardSync(runtime?.preferences.allowsClipboardSync(for: id) == true)
                 guard operation == mainGeneration, !stopping, !Task.isCancelled else { opened.close(); return }
             }
@@ -626,7 +668,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 if let reason = snapshot.reason, snapshot.phase == .closed,
                    !reason.hasPrefix("environment:"),
-                   !["local-disconnected", "route-changed", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
+                   !["local-disconnected", "route-changed", "file-transfer-reconnect", "waiting-window-closed", "local-unpaired", "app-exit"].contains(reason) {
                     self.recordMain(reason)
                 }
             }
@@ -684,7 +726,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                   let port = UInt16(portText), port > 0 else { return nil }
             return DirectRoute(interfaceName: name, host: host, port: port)
         }
-        disconnect(reason: "route-changed")
+        return await restartMain(reason: "route-changed")
+    }
+
+    private func restartMain(reason: String) async -> Bool {
+        disconnect(reason: reason)
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !canReconnect, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(20)) }
         guard canReconnect else { mainError = "暂时无法重新连接，请稍后在设备页点“重新连接”。"; return false }
@@ -1236,10 +1282,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
     }
 
-    private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?) {
+    private func attachClipboard(_ exchange: ClipboardExchange, to opened: NativeMainNode, bindHost: NWEndpoint.Host?, library: TransferLibrary?) {
         let bulk = ClipboardBulkTransport(main: opened, bindHost: bindHost)
         clipboardBulk = bulk
-        if let runtime, let library = runtime.transfers {
+        if let runtime, let library {
             let files = TransferConnection(main: opened, bulk: bulk, library: library, downloadsDirectory: runtime.downloadsDirectory)
             transfer = files; transferItems = []; transferError = nil; transferStatus = ""
             files.shelfAdmitted = { [weak self, weak files] in

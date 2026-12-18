@@ -26,7 +26,7 @@ struct FileShelfView: View {
         let managesContentFrame: Bool
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: .zero)
-            glass.style = .clear
+            glass.style = .regular
             glass.cornerRadius = DFRadius.glassShell
             glass.contentView = host
             trayView = glass
@@ -159,11 +159,14 @@ struct FileShelfView: View {
     private var sendMenu: some View {
         Menu {
             if !runtime.preferences.isFeatureEnabled(.files) { Text("请在设置中打开局域网传输") }
-            else if devices.sessions.filter(\.filesAvailable).isEmpty { Text("没有在线设备") }
+            else if !devices.mainActive { Text("没有在线设备") }
             else {
-                ForEach(devices.sessions.filter(\.filesAvailable)) { session in
-                    Button(session.peer.name) { Task { await controller.send(to: session) } }
-                        .disabled(session.transferBusy)
+                ForEach(devices.sessions.filter(\.mainActive)) { session in
+                    if let reason = session.fileSendUnavailableReason {
+                        Text("\(session.peer.name) · \(reason)")
+                    } else {
+                        Button(session.peer.name) { Task { await controller.send(to: session) } }
+                    }
                 }
             }
         } label: {
@@ -208,7 +211,8 @@ struct FileShelfView: View {
         .overlay {
             FileShelfDrag(
                 urls: entry.isAvailable ? [entry.url] : [], onSelect: { controller.select(entry.url) },
-                onSuccess: controller.remove, onFailure: controller.report
+                onSuccess: controller.remove, onFailure: controller.report,
+                onMove: { source, after in controller.move(source, relativeTo: entry.url, after: after) }
             ).accessibilityHidden(true)
         }
         .overlay(alignment: .topTrailing) {

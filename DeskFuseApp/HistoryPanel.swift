@@ -114,6 +114,13 @@ final class HistoryPanelModel: ObservableObject {
         )
     }
 
+    func reorder(_ source: UUID, _ target: UUID, _ after: Bool) -> Bool {
+        guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return false }
+        return runtime.moveHistoryEntry(source, relativeTo: target, after: after, rows: rows, listID: listID) { [weak self] in
+            self?.error = "未能保存剪贴板顺序，请刷新后重试。"
+        }
+    }
+
     var nextPage: HistoryPagination.Request? {
         guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return nil }
         return pagination.next
@@ -1329,6 +1336,7 @@ struct HistoryPanelView: View {
                                     model.requestTitleEdit(entry)
                                 }
                             )
+                            .historyReorder(entry.id, move: model.reorder)
                             .background {
                                 if focused {
                                     HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
@@ -1359,6 +1367,7 @@ struct HistoryPanelView: View {
                                     },
                                     onPaste: { pasteOnDoubleClick(entry.id) }
                                 )
+                                .historyReorder(entry.id, move: model.reorder)
                                 .background {
                                     if focused {
                                         HistoryPanelQuickLookAnchorView(anchor: model.previewAnchor, entryID: entry.id)
@@ -1530,6 +1539,7 @@ struct HistoryPanelView: View {
                                     }
                                 )
                                 .frame(width: 252, height: 234)
+                                .historyReorder(entry.id, axis: .horizontal, move: model.reorder)
                                 .background {
                                     HistoryDockCardAnchorView(
                                         entryID: entry.id,

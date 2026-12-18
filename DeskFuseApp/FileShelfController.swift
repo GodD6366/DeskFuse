@@ -318,6 +318,11 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         message = nil
     }
 
+    func move(_ source: URL, relativeTo target: URL, after: Bool) {
+        guard expanded, !sending else { return }
+        shelf.move(source, relativeTo: target, after: after)
+    }
+
     func remove(_ urls: [URL]) {
         let old = shelf.urls
         removeRemote(urls)
@@ -342,7 +347,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         } catch NativeFileShelf.SendError.noAvailableFiles {
             message = "原文件不可用，请确认位置后重新拖入。"
         } catch TransferError.closed {
-            message = "设备已断开，请连接后重试。"
+            message = session.fileSendUnavailableReason ?? "文件通道已关闭，请重试。"
         } catch TransferError.inUse {
             message = "该设备正在传输，请稍后重试。"
         } catch {

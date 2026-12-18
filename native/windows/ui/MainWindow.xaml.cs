@@ -139,6 +139,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
         CurrentState = _engine.GetState();
         ApplyFileShelfAvailability(CurrentState.FileShelfEnabled);
+        _cardOrder = new HistoryCardOrder(() => CurrentHistory, HistoryOrderChanged);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
@@ -455,7 +456,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void BuildPages()
     {
-        _pages[NavPage.Clipboard] = new ClipboardPage(this);
+        _pages[NavPage.Clipboard] = new ClipboardPage(this, _cardOrder);
         _pages[NavPage.Input] = new InputPage(this);
         _pages[NavPage.RemoteControl] = new RemoteControlPage(this);
         _pages[NavPage.Files] = new FilesPage(this);

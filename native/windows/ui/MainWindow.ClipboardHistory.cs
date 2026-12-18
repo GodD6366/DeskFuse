@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
@@ -16,6 +17,7 @@ internal sealed class ClipboardHistoryHost
     public required Action<string> SetTheme { get; init; }
     public required Func<string> GetTheme { get; init; }
     public required Action<bool, bool> SavePanelLayout { get; init; }
+    public required HistoryCardOrder CardOrder { get; init; }
     public required Action RefreshNow { get; init; }
     public required Func<string, Task<string?>> PickSaveFileAsync { get; init; }
     public required Action<string> ShowNotification { get; init; }
@@ -35,6 +37,7 @@ public sealed partial class MainWindow
 
     private string _uiPreferencesFile = "";
     private ClipboardHistoryWindow? _historyWindow;
+    private readonly HistoryCardOrder _cardOrder;
     private uint _historyModifiers = DefaultHistoryModifiers;
     private VirtualKey _historyKey = DefaultHistoryKey;
     private bool _historyHotkeyEnabled = true;
@@ -69,6 +72,13 @@ public sealed partial class MainWindow
         _engine.ApplyHistoryRetention(HistoryDays, HistoryCapacityMiB);
         _imageIndex.Update(CurrentHistory, ImageOcrEnabled, RefreshOcrSearch, ShowToast,
             (code, failed) => _engine.LogEvent("ocr", code, failed));
+    }
+
+    private void HistoryOrderChanged()
+    {
+        if (!SaveUiPreferences()) NotifyClipboardAction("剪贴板顺序已调整，但未能保存。");
+        if (_pages[NavPage.Clipboard] is ClipboardPage page) page.RefreshCardOrder();
+        _historyWindow?.RefreshCardOrder();
     }
 
     private void RefreshOcrSearch()
@@ -180,6 +190,8 @@ public sealed partial class MainWindow
                 }
                 if (root.TryGetProperty("historyPanelDisplayMode", out var mode) && mode.ValueKind == JsonValueKind.String)
                     _historyPanelGridMode = string.Equals(mode.GetString(), "grid", StringComparison.OrdinalIgnoreCase);
+                if (root.TryGetProperty("historyCardOrders", out var orders))
+                    _cardOrder.Orders = orders.Deserialize<Dictionary<string, string[]>>() ?? new();
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
         }
@@ -218,6 +230,7 @@ public sealed partial class MainWindow
                 historyDays = HistoryDays,
                 historyCapacityMiB = HistoryCapacityMiB,
                 imageOcr = ImageOcrEnabled,
+                historyCardOrders = _cardOrder.Orders,
                 historyPanelHorizontal = _historyPanelHorizontal,
                 historyPanelDisplayMode = _historyPanelGridMode ? "grid" : "list",
             }));
@@ -302,6 +315,7 @@ public sealed partial class MainWindow
                     _historyPanelGridMode = isGrid;
                     SaveUiPreferences();
                 },
+                CardOrder = _cardOrder,
                 RefreshNow = RefreshNow,
                 PickSaveFileAsync = PickSaveFileAsync,
                 ShowNotification = NotifyClipboardAction,

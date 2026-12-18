@@ -133,11 +133,15 @@ public actor HistorySession {
     }
 
     public func rows(query: String, favorites: Bool, limit: Int = 100, offset: Int = 0, listID: String? = nil,
-                     kind: HistoryKind? = nil) async throws -> [HistoryEntry] {
+                     kind: HistoryKind? = nil, manualOrder: Bool = false) async throws -> [HistoryEntry] {
         try requireOpen()
         try Task.checkCancellation()
         return try await store.search(query, limit: limit, offset: offset, favoritesOnly: favorites,
-                                      listID: listID, kind: kind)
+                                      listID: listID, kind: kind, manualOrder: manualOrder)
+    }
+    public func moveHistoryEntry(_ source: UUID, across visible: [UUID], listID: String?) async throws {
+        try requireOpen()
+        try await store.moveHistoryEntry(source, across: visible, listID: listID)
     }
     public func rowCount(query: String, favorites: Bool, listID: String? = nil,
                          kind: HistoryKind? = nil) async throws -> Int {

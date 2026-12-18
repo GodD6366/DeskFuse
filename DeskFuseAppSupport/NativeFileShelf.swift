@@ -23,6 +23,14 @@ public struct NativeFileShelf: Sendable {
         }
     }
 
+    /// The grid shows the last URL first, so "after" is the lower storage index.
+    public mutating func move(_ source: URL, relativeTo target: URL, after: Bool) {
+        guard source != target, let from = urls.firstIndex(of: source),
+              let to = urls.firstIndex(of: target) else { return }
+        urls.remove(at: from)
+        urls.insert(source, at: to - (from < to ? 1 : 0) + (after ? 0 : 1))
+    }
+
     public mutating func remove(_ urls: [URL]) {
         let removed = Set(urls.map(\.standardizedFileURL))
         self.urls.removeAll(where: removed.contains)

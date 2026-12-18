@@ -586,6 +586,7 @@ struct ClipboardPageView: View {
                                 },
                                 onDelete: { model.requestDelete([entry]) }
                             )
+                            .historyReorder(entry.id, move: model.reorder)
                             .contextMenu { contextMenu(for: entry) }
                         }
                         .transition(.opacity)
@@ -594,6 +595,7 @@ struct ClipboardPageView: View {
                         LazyVStack(spacing: DFSpace.s) {
                             ForEach(model.rows, id: \.id) { entry in
                                 clipboardRow(entry)
+                                    .historyReorder(entry.id, move: model.reorder)
                             }
                         }
                         .padding(.horizontal, 14)

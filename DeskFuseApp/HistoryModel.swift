@@ -254,7 +254,12 @@ final class AppRuntime: ObservableObject {
             }
             try TransferLibrary.setAsideUnavailableCache(directory: transferDirectory)
             await openTransferLibrary()
-            if transfers != nil { transferLibraryError = "文件缓存已重建。请重新连接设备以恢复传输。" }
+            guard transfers != nil, !stopping else { return }
+            devices?.objectWillChange.send()
+            for session in devices?.sessions ?? [] {
+                guard !stopping else { return }
+                await session.reconnectForFiles(automatic: true)
+            }
         } catch {
             recordFailure(error)
             transferLibraryCanReset = !stopping && error as? TransferError != .alreadyOpen
@@ -1381,6 +1386,13 @@ final class HistoryModel: ObservableObject {
     var selectedEntries: [HistoryEntry] { rows.filter { selectedIDs.contains($0.id) } }
     var selectedProtectedCount: Int { selectedEntries.filter(\.isCollectionProtected).count }
     var allVisibleSelected: Bool { !rows.isEmpty && rows.allSatisfy { selectedIDs.contains($0.id) } }
+    func reorder(_ source: UUID, _ target: UUID, _ after: Bool) -> Bool {
+        guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return false }
+        return runtime.moveHistoryEntry(source, relativeTo: target, after: after, rows: rows, listID: listID) { [weak self] in
+            self?.error = "未能保存剪贴板顺序，请刷新后重试。"
+        }
+    }
+
     var nextPage: HistoryPagination.Request? {
         guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return nil }
         return pagination.next
