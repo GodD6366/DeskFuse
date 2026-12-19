@@ -1,4 +1,5 @@
-import AppKit
+import CoreGraphics
+import CoreVideo
 import QuartzCore
 import DeskFuseCore
 import Foundation
@@ -12,11 +13,11 @@ public final class MacScrollWheelEngine {
     private var source: CFRunLoopSource?
     private var retry: Task<Void, Never>?
 
-    private var smoother = MacWheelGlide()
-    private var template: CGEvent?
-    private var targetPID: pid_t = 0
-    private var displayLink: CADisplayLink?
-    private var glideScreen: NSScreen?
+    private let delivery = DispatchQueue(label: "DeskFuse.wheel.delivery", qos: .userInteractive)
+    private var session: MacWheelSession?
+    private var link: CVDisplayLink?
+    private var fallback: DispatchSourceTimer?
+    private var monitor: Task<Void, Never>?
 
     public init() {}
 
@@ -40,67 +41,68 @@ public final class MacScrollWheelEngine {
     /// Returns whether the event continues down the tap chain.
     private func receive(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            stopGlide()
             install()
             return true
         }
-        guard type == .scrollWheel,
-              !MacSyntheticInput.isSynthetic(
-                  userData: event.getIntegerValueField(.eventSourceUserData),
-                  sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID))
-        else { return true }
-        guard MacScrollReversal.isMouseWheel(
-                  scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-                  momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase))
-        else { stopGlide(); return true }
+        guard !MacSyntheticInput.isSynthetic(
+            userData: event.getIntegerValueField(.eventSourceUserData),
+            sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID)
+        ) else { return true }
+        if type == .leftMouseDown { stopGlide(); return true }
+        guard type == .scrollWheel else { return true }
+        guard MacScrollReversal.isMouseWheel(event) else { stopGlide(); return true }
         if MacScrollReversal.isEnabled { MacScrollReversal.reverse(event) }
-        // The annotated session tap knows the receiving app; without one, deliver the step unsmoothed.
         let pid = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
-        if targetPID != pid { stopGlide() }
-        guard MacWheelGlide.isEnabled, pid > 1, let copy = event.copy() else { return true }
-        let point = event.unflippedLocation
-        let screens = NSScreen.screens
-        guard let screen = screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? screens.first,
-              smoother.add(event, reversed: false, now: CACurrentMediaTime()) else { return true }
-        template = copy
-        targetPID = pid
-        startGlide(on: screen)
+        guard MacWheelGlide.isEnabled, pid > 1 else { stopGlide(); return true }
+
+        var display = CGMainDisplayID(), count: UInt32 = 0
+        CGGetDisplaysWithPoint(event.location, 1, &display, &count)
+        if count == 0 { display = CGMainDisplayID() }
+        if let session, session.pid == pid, session.display == display {
+            return !session.add(event, now: CACurrentMediaTime())
+        }
+        stopGlide()
+        let next = MacWheelSession(pid: pid, display: display, queue: delivery)
+        guard next.add(event, now: CACurrentMediaTime()) else { return true }
+        session = next
+        link = next.startLink()
+        if link == nil { startFallback(next) }
+        monitor = Task { [weak self, weak next] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard let self, let next, self.session === next else { return }
+                guard next.isActive else { return self.stopGlide() }
+                if self.link != nil, next.stalled(at: CACurrentMediaTime()) {
+                    self.startFallback(next)
+                }
+            }
+        }
         return false
     }
 
-    private func startGlide(on screen: NSScreen) {
-        guard glideScreen !== screen else { return }
-        displayLink?.invalidate()
-        // A fixed 8 ms timer beats against both 60 and 120 Hz, periodically
-        // delivering an extra delta within one browser frame.
-        let link = screen.displayLink(target: self, selector: #selector(postFrame(_:)))
-        let fps = Float(screen.maximumFramesPerSecond)
-        if fps > 0 {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
-        }
-        glideScreen = screen
-        displayLink = link
-        link.add(to: .main, forMode: .common)
-    }
-
-    @objc private func postFrame(_ link: CADisplayLink) {
-        guard link === displayLink else { return }
-        guard let delta = smoother.frame(now: link.targetTimestamp) else {
-            if !smoother.isActive { stopGlide() }
-            return
-        }
-        guard let frame = template?.copy() else { return stopGlide() }
-        MacWheelGlide.write(delta, to: frame)
-        frame.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)
-        frame.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
-        frame.postToPid(targetPID)
+    // Some virtual displays have no functioning vblank callback.
+    private func startFallback(_ session: MacWheelSession) {
+        if let link { CVDisplayLinkStop(link) }
+        link = nil
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
+        let hz = CGDisplayCopyDisplayMode(session.display)?.refreshRate ?? 0
+        let interval = 1 / (hz > 0 ? hz : 60)
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(1))
+        timer.setEventHandler { [weak session] in session?.refresh(at: CACurrentMediaTime(), period: interval) }
+        fallback = timer
+        timer.resume()
     }
 
     package func stopGlide() {
-        displayLink?.invalidate()
-        displayLink = nil
-        glideScreen = nil
-        template = nil
-        smoother = MacWheelGlide()
+        monitor?.cancel()
+        monitor = nil
+        session?.cancel()
+        session = nil
+        if let link { CVDisplayLinkStop(link) }
+        link = nil
+        fallback?.cancel()
+        fallback = nil
     }
 
     @discardableResult
@@ -111,8 +113,9 @@ public final class MacScrollWheelEngine {
         }
         teardown()
         guard let tap = CGEvent.tapCreate(
-            tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: CGEventMask(1) << CGEventType.scrollWheel.rawValue,
+            tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
+            eventsOfInterest: (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
+                | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue),
             callback: { _, type, event, info in
                 guard let info else { return Unmanaged.passUnretained(event) }
                 nonisolated(unsafe) let callbackEvent = event

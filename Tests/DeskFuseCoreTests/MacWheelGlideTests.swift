@@ -62,6 +62,54 @@ struct MacWheelGlideTests {
         #expect(glide.isActive)
     }
 
+    @Test func mosReferenceCurveAndContiguousTail() throws {
+        let event = try tick()
+        var glide = MacWheelGlide()
+        try #require(glide.add(event, reversed: false, now: 0) == true)
+        // Mos 20 / 3 / 3.9 at 60 Hz with fractional point carry. The first
+        // twenty frames end at its one-point output threshold.
+        let reference = [0, 1, 3, 4, 4, 4, 4, 4, 4, 4, 3, 3, 2, 2, 3, 1, 2, 1, 2, 1]
+        var steps = [Int]()
+        for i in 1...40 {
+            let time = Double(i) / 60
+            steps.append(Int(glide.frame(now: time)?.scrollY ?? 0))
+            if i == 10 { #expect(glide.phase == .tracking) }
+            if i == 11 { #expect(glide.phase == .momentum) }
+        }
+        #expect(Array(steps.prefix(20)) == reference)
+        #expect(Array(steps[20..<27]) == Array(repeating: 1, count: 7))
+        #expect(steps.dropFirst(27).allSatisfy { $0 == 0 })
+        #expect(glide.phase == .idle)
+    }
+
+    @Test func reversingDuringMomentumDiscardsFilteredVelocityAndRestartsTracking() throws {
+        let event = try tick()
+        var glide = MacWheelGlide()
+        try #require(glide.add(event, reversed: false, now: 0) == true)
+        for i in 1...12 { _ = glide.frame(now: Double(i) / 60) }
+        #expect(glide.phase == .momentum)
+        try #require(glide.add(event, reversed: true, now: 0.2) == true)
+        #expect(glide.phase == .tracking)
+        let steps = (13...18).map { glide.frame(now: Double($0) / 60)?.scrollY ?? 0 }
+        #expect(steps == [0, -1, -3, -4, -4, -4])
+    }
+
+    @Test func scrollCountBypassesAndClickCancelsCapturedMomentum() throws {
+        let previous = MacWheelGlide.isEnabled
+        defer { MacWheelGlide.isEnabled = previous }
+        MacWheelGlide.isEnabled = true
+        let event = try tick()
+        let buffer = MacCaptureBuffer(deadline: 1000) {}
+        try #require(buffer.captureWheel(event, now: 0))
+        buffer.flushWheel(now: 0.03, deadlineClock: 30)
+        #expect(!buffer.drain().events.isEmpty)
+        buffer.stopWheel()
+        buffer.flushWheel(now: 0.06, deadlineClock: 60)
+        #expect(buffer.drain().events.isEmpty)
+        event.setIntegerValueField(.scrollWheelEventScrollCount, value: 1)
+        #expect(!buffer.captureWheel(event, now: 0.1))
+    }
+
     @Test func captureMatchesLocalReversalAndStopsOnPhaseDisableOrExpiry() throws {
         let previous = (MacWheelGlide.isEnabled, MacScrollReversal.isEnabled)
         defer { MacWheelGlide.isEnabled = previous.0; MacScrollReversal.isEnabled = previous.1 }

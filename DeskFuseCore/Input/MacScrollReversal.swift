@@ -13,7 +13,11 @@ public enum MacScrollReversal {
 
     /// Trackpads and Magic Mouse report gesture phases and keep the system natural-scrolling direction.
     public static func reverses(_ event: CGEvent) -> Bool {
-        isEnabled && isMouseWheel(
+        isEnabled && isMouseWheel(event)
+    }
+
+    package static func isMouseWheel(_ event: CGEvent) -> Bool {
+        event.getIntegerValueField(.scrollWheelEventScrollCount) == 0 && isMouseWheel(
             scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
             momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase)
         )
