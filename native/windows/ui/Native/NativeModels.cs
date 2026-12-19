@@ -194,6 +194,8 @@ public sealed class EngineState
     public bool ClipboardFilesEnabled { get; set; }
     public long ClipboardNoticeRevision { get; set; }
     public string ClipboardNotice { get; set; } = "";
+    public ulong PendingClipboardId { get; set; }
+    public string PendingClipboardLabel { get; set; } = "";
     public bool FileShelfEnabled { get; set; } = true;
     [JsonPropertyName("phase")] public string Phase { get; set; } = "idle";
     [JsonPropertyName("status")] public string Status { get; set; } = "";
@@ -212,6 +214,7 @@ public sealed class EngineState
     [JsonPropertyName("pendingPairRequest")] public PendingPairRequestInfo? PendingPairRequest { get; set; }
     [JsonPropertyName("nearbyDevices")] public List<NearbyDeviceInfo> NearbyDevices { get; set; } = new();
     [JsonPropertyName("localAddresses")] public List<LocalAddressInfo> LocalAddresses { get; set; } = new();
+    [JsonPropertyName("tailscaleAddress")] public string TailscaleAddress { get; set; } = "";
     [JsonPropertyName("clipboardEnabled")] public bool ClipboardEnabled { get; set; } = true;
     [JsonPropertyName("inputAllowed")] public bool InputAllowed { get; set; }
     [JsonPropertyName("canControl")] public bool CanControl { get; set; }

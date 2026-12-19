@@ -230,6 +230,8 @@
 
                 <!-- Dock Primary Paste CTA -->
                 <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="DockDownloadClipboard" Content="下载并复制" Visibility="Collapsed"
+                            Style="{StaticResource DFGlassPillButton}" Height="30" MinHeight="30" Padding="10,0" CornerRadius="15" />
                     <Button x:Name="DockBatchButton" Content="多选" Style="{StaticResource DFGlassPillButton}"
                             Height="30" MinHeight="30" Padding="10,0" CornerRadius="15" />
                     <Button x:Name="DockPasteButton"

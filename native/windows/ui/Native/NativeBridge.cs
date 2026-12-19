@@ -113,6 +113,12 @@ public sealed class NativeBridge : IDisposable
         if (_handle != IntPtr.Zero) dfw_refresh_discovery(_handle);
     }
 
+    public void ProbeTailscale(string host)
+    {
+        if (_handle == IntPtr.Zero) return;
+        InvokeWithUtf8(host, ptr => { dfw_probe_tailscale(_handle, ptr); return 0; });
+    }
+
     public void PairDiscovered(string deviceKey)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey)) return;
@@ -191,6 +197,11 @@ public sealed class NativeBridge : IDisposable
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_log_event(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string category,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string eventName, int failed);
+
+    public void DownloadClipboard(ulong pendingId)
+    {
+        if (_handle != IntPtr.Zero && pendingId != 0) dfw_download_clipboard(_handle, pendingId);
+    }
 
     public void SetClipboardSync(bool enabled)
     {
@@ -562,6 +573,9 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_refresh_discovery(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_probe_tailscale(IntPtr handle, IntPtr hostUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_pair_discovered(IntPtr handle, IntPtr deviceKeyUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -596,6 +610,9 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_wait_for_peer_connection(IntPtr handle, IntPtr deviceKeyUtf8);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_download_clipboard(IntPtr handle, ulong pendingId);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_sync(IntPtr handle, int enabled);

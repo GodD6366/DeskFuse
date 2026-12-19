@@ -41,7 +41,10 @@ final class RemoteClipboardPasteController: ObservableObject {
 
     private let board: NSPasteboard
     private let isInputControlling: @MainActor () -> Bool
-    private var placeholder: Placeholder?
+    @Published private(set) var pendingDownloadID: UUID?
+    private var placeholder: Placeholder? {
+        didSet { if placeholder == nil { pendingDownloadID = nil } }
+    }
     private var pendingPasteTarget: NativeWorkflowPasteTarget?
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
@@ -70,7 +73,7 @@ final class RemoteClipboardPasteController: ObservableObject {
     /// private-UTI marker so pressing Paste before transfer finishes can never
     /// paste stale content or metadata text.
     @discardableResult
-    func publish(_ offer: Offer, expectedGeneration: Int) -> Int? {
+    func publish(_ offer: Offer, expectedGeneration: Int, deferred: Bool = false, inlineText: String? = nil) -> Int? {
         guard !stopped, !active, incomingGeneration == expectedGeneration else { return nil }
         let markerID = UUID()
         let payload = RemoteClipboardPasteMarker.Payload(
@@ -80,7 +83,7 @@ final class RemoteClipboardPasteController: ObservableObject {
             title: offer.title,
             byteCount: offer.totalBytes
         )
-        guard let generation = RemoteClipboardPasteMarker.writePlaceholder(payload: payload, to: board) else {
+        guard let generation = RemoteClipboardPasteMarker.writePlaceholder(payload: payload, to: board, inlineText: inlineText) else {
             return nil
         }
         DFLog.info("clipboard", "waiting for remote payload offer=\(DFLog.tag(offer.offerID.uuidString))")
@@ -93,6 +96,7 @@ final class RemoteClipboardPasteController: ObservableObject {
             changeCount: generation
         )
         placeholder = Placeholder(offer: offer, marker: marker, precedingGeneration: expectedGeneration)
+        pendingDownloadID = deferred ? offer.offerID : nil
         title = offer.title
         sourceName = offer.sourceName
         totalBytes = offer.totalBytes
@@ -373,10 +377,17 @@ final class RemoteClipboardPasteController: ObservableObject {
         return commitPaste(into: target)
     }
 
+    /// Also works when the user has not granted keyboard event capture.
+    func downloadForCopy(_ offerID: UUID) {
+        refresh()
+        guard pendingDownloadID == offerID, ownsClipboard, !active else { return }
+        commitPaste(into: nil)
+    }
+
     /// Command-V on the placeholder commits the offer: the HUD opens, and from
     /// here only completion, a real failure, or the user's cancel ends it.
     @discardableResult
-    func commitPaste(into target: NativeWorkflowPasteTarget) -> Bool {
+    func commitPaste(into target: NativeWorkflowPasteTarget?) -> Bool {
         guard let placeholder else { return false }
         if active {
             pendingPasteTarget = target
@@ -385,6 +396,7 @@ final class RemoteClipboardPasteController: ObservableObject {
         }
         dismissTask?.cancel()
         dismissTask = nil
+        pendingDownloadID = nil
         active = true
         failed = false
         pendingPasteTarget = target

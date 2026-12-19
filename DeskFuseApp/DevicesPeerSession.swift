@@ -38,8 +38,25 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard mainActive else { return [] }
         return routeInterface.map { [$0] } ?? main?.connectionRoute?.interfaceNames ?? []
     }
+    private(set) var isTailscaleRoute = false
+    /// Resolve once after the authenticated link is ready. CGNAT on a physical
+    /// interface alone must not change clipboard or input behavior.
+    private func connectedTailscaleHost() -> String? {
+        guard let main, main.isActive else { return nil }
+        let route = main.connectionRoute
+        let address = Self.extractIPv4Host(from: route?.remoteEndpoint)
+            ?? Self.extractIPv4Host(from: main.bulkConnectHost.map(NativeConnectionRoute.nwEndpointHostString))
+        guard let address, LanDiscoveryNetworking.isTailscaleIPv4(address) else { return nil }
+        let candidates = NativeNetworkInterface.tailscaleAddresses()
+        if let local = Self.extractIPv4Host(from: route?.localEndpoint) {
+            return candidates.contains(local) ? address : nil
+        }
+        guard !candidates.isEmpty, route?.interfaceNames.contains(where: { $0.hasPrefix("utun") }) == true else { return nil }
+        return address
+    }
     var inputPeerLinkLocality: PeerLinkLocality {
         guard mainActive else { return .unknown }
+        if isTailscaleRoute { return .remoteTunnel }
         let cachedIPv4s = coordinator?.ipv4Interfaces ?? []
         let localIPv4s = cachedIPv4s.isEmpty
             ? NativeNetworkInterfaces.activeIPv4Interfaces(knownInterfaces: coordinator?.networkInterfaces ?? [])
@@ -117,6 +134,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
     var activeRouteDisplayKind: String? {
         guard mainActive else { return nil }
+        if isTailscaleRoute { return "Tailscale" }
         if let routeKind { return routeKind }
         if let name = activeInterfaceNames.first, let kind = coordinator?.interfaceKind(name) {
             return kind
@@ -307,6 +325,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         let automaticAddress: Bool
     }
     private var reconnectPlan: ReconnectPlan?
+    private var tailscaleHost: String?
     private var reconnectArmed = false
     private var reconnectAttempts = 0
     /// Start of the current run of failed automatic reconnects.
@@ -386,6 +405,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         self.reconnectArmed = self.automaticReconnect
         if let savedConnection, (try? savedConnection.validate()) != nil {
             self.restoreOnLaunch = savedConnection.restoreOnLaunch
+            self.tailscaleHost = savedConnection.tailscaleHost
             let accepting: Bool
             let bindHost: NWEndpoint.Host?
             let endpoint: NWEndpoint?
@@ -502,11 +522,17 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             if case .hostPort? = endpoint { hasSavedHost = true } else { hasSavedHost = false }
             let found = !accepting && (isRecovery || discoverOnly || discoverFirst)
                 ? await coordinator?.rediscoverEndpoint(
-                    for: id, hintHosts: meshHintAddresses,
+                    for: id, hintHosts: [tailscaleHost].compactMap { $0 } + meshHintAddresses,
                     hasFallback: !discoverOnly && (preferredDirectRoute != nil || hasSavedHost)
                 ) : nil
             let discovered = found?.endpoint
             guard operation == mainGeneration, !stopping, !Task.isCancelled else { return }
+            if discovered == nil, let tailscaleHost, case let .hostPort(host, _)? = endpoint,
+               NativeConnectionRoute.nwEndpointHostString(host) == tailscaleHost,
+               binding != nil || NativeNetworkInterface.tailscaleAddresses().isEmpty {
+                mainError = "请连接 Tailscale 并将链路设为自动，或等待局域网恢复。"
+                return
+            }
             routeInterface = binding?.name
             routeKind = binding.flatMap { coordinator?.interfaceKind($0.name) }
             if binding == nil, !accepting, let coordinator, let direct = preferredDirectRoute,
@@ -607,6 +633,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             opened.onSnapshot = { [weak self, weak opened] snapshot in
                 guard let self, let opened, self.main === opened else { return }
                 if snapshot.phase == .active, self.mainSnapshot?.phase != .active {
+                    let host = self.connectedTailscaleHost()
+                    self.isTailscaleRoute = host != nil
+                    if let host { self.tailscaleHost = host }
                     if isRecovery {
                         let elapsed = self.reconnectFailingSince.map { NativePairingClock.milliseconds - $0 }
                         DFLog.info("peer", "\(self.logTag) reconnect succeeded generation=\(operation) attempt=\(self.reconnectAttempts) "
@@ -618,6 +647,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 self.stateChanged()
                 if let port = snapshot.listeningPort { self.reconnectPlan?.port = port; self.port = port; self.persistConnection() }
                 if snapshot.phase == .closed {
+                    self.isTailscaleRoute = false
                     let restoreListener = accepting && self.mainReadyAt != nil
                     if let ready = self.mainReadyAt, NativePairingClock.milliseconds - ready >= 30_000 {
                         self.reconnectAttempts = 0
@@ -674,7 +704,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             if accepting {
                 let value = try await opened.startAccepting(bindHost: bindHost, port: listenPort)
-                if operation == mainGeneration { reconnectPlan?.port = value; port = value; persistConnection() }
+                if operation == mainGeneration {
+                    reconnectPlan?.port = value; port = value; persistConnection()
+                    if let tailscaleHost { announceListener(to: tailscaleHost) }
+                }
             } else if let dialEndpoint {
                 try opened.connect(endpoint: dialEndpoint)
             } else {
@@ -776,6 +809,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
         var value = NativePeerConnectionPreference(endpoint: endpoint, transport: plan.mode,
             automaticReconnect: automaticReconnect, restoreOnLaunch: restoreOnLaunch)
+        value.tailscaleHost = tailscaleHost
         if plan.automaticAddress, case .hostPort = endpoint { value.automaticAddress = true }
         guard (try? value.validate()) != nil else { return nil }
         return value
@@ -813,6 +847,36 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard reconnectPlan?.automaticAddress != true,
               case let .hostPort(host, port) = reconnectPlan?.endpoint else { return nil }
         return (String(describing: host), String(port.rawValue))
+    }
+
+    /// A saved peer may be the dialer. In that case send our waiting port to that
+    /// one peer, including when our listener was already running before the lookup.
+    private func announceListener(to host: String) {
+        guard mainSnapshot?.phase == .waiting, routeInterface == nil, let port, port > 0,
+              !NativeNetworkInterface.tailscaleAddresses().isEmpty else { return }
+        coordinator?.lanBeacon?.sendAnnounce(
+            LanDiscoveryAdvertisement(purpose: .main, tcpPort: port, intendedPeer: id,
+                                      name: DevicesModel.localDeviceName()),
+            toHost: host, port: NativeLanBeacon.defaultPort
+        )
+    }
+
+    func connectTailscale(_ device: DiscoveredDevice) async {
+        guard !mainActive, !busy, !stopping, device.advertisedIdentity == id,
+              let host = device.discoveryHost, LanDiscoveryNetworking.isTailscaleIPv4(host) else { return }
+        let mode = reconnectPlan?.mode ?? coordinator?.mainTransport ?? .automatic
+        if device.purpose == .main {
+            if hasMainAttempt { disconnect(reason: "route-changed") }
+            await begin(accepting: false, bindHost: nil, endpoint: device.endpoint, mode: mode, automaticAddress: true)
+        } else if reconnectPlan?.accepting == false {
+            updateMeshHintAddresses([host])
+            await rediscoverAddress()
+        } else {
+            if !hasMainAttempt {
+                await begin(accepting: true, bindHost: nil, endpoint: nil, mode: mode, listenPort: reconnectPlan?.port)
+            }
+            announceListener(to: host)
+        }
     }
 
     func changeAddress(to endpoint: NWEndpoint, defaultMode: MainTransportMode) async {
@@ -922,6 +986,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             availableInterfaces: interfaces
         )
         retryReconnectNow()
+        if let tailscaleHost { announceListener(to: tailscaleHost) }
         if mainActive {
             advertiseLocalRouteEndpoints()
             probeAllIPv4Routes(autoUpgrade: true)
@@ -1388,6 +1453,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                         guard !runtime.remoteClipboardPaste.active else { continue }
                         let expectedGeneration: Int
                         if !item.locallyAvailable {
+                            let deferred = self.isTailscaleRoute && item.hasNonText
                             let incomingBase = runtime.remoteClipboardPaste.incomingGeneration
                             let placeholderGeneration = runtime.remoteClipboardPaste.publish(
                                 .init(
@@ -1401,8 +1467,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                                         return self.clipboard === bridge && !bridge.isStopped && self.clipboardSyncActive
                                             && self.clipboardItems.contains(where: { $0.offerID == item.offerID && !$0.expired })
                                     },
-                                    ensureDownload: { [weak self] in
-                                        self?.startAutomaticReceiver()
+                                    ensureDownload: { [weak self, weak bridge] in
+                                        guard let self, let bridge, self.clipboard === bridge,
+                                              let runtime = self.runtime, self.clipboardSyncActive else { return }
+                                        if deferred {
+                                            self.automaticIncoming = AutomaticIncoming(
+                                                offer: offerID, generation: runtime.board.changeCount, epoch: self.syncEpoch
+                                            )
+                                        }
+                                        self.startAutomaticReceiver()
                                     },
                                     cancelDownload: { [weak self, weak bridge] in
                                         guard let self, let bridge, self.clipboard === bridge, !bridge.isStopped else { return }
@@ -1410,9 +1483,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                                         try? await bridge.cancelDownload(offerID: item.offerID)
                                     }
                                 ),
-                                expectedGeneration: incomingBase
+                                expectedGeneration: incomingBase, deferred: deferred,
+                                inlineText: deferred ? item.inlineText : nil
                             )
                             runtime.monitorOwnership()
+                            // Keep deferred work out of the receiver loop, including when a
+                            // receipt or a previous download later triggers another update.
+                            if deferred {
+                                self.automaticIncoming = nil
+                                continue
+                            }
                             expectedGeneration = placeholderGeneration ?? incomingBase
                         } else {
                             expectedGeneration = runtime.board.changeCount
@@ -1647,13 +1727,26 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard let runtime else { return }
         let paste = runtime.remoteClipboardPaste
         let total = Int(item.manifest.totalBytes)
+        let deferred = isTailscaleRoute
         let title = item.manifest.entries.filter { !$0.path.contains("/") }.prefix(3).map(\.path).joined(separator: "、")
         guard let generation = paste.publish(.init(offerID: item.id, historyID: item.id, title: title,
             sourceName: peer.name, totalBytes: total, online: { [weak self, weak files] in
                 guard let self, let files else { return false }
-                return self.transfer === files && !files.isStopped && self.clipboardFileSyncActive
-            }, ensureDownload: {}, cancelDownload: { [weak self] in self?.clipboardFileReceiver?.cancel() }),
-            expectedGeneration: expectedGeneration) else { return }
+                return self.transfer === files && !files.isStopped && self.canShareClipboardFiles
+                    && files.items.contains { $0.id == item.id && $0.isOffered }
+            }, ensureDownload: { [weak self, weak files] in
+                guard deferred, let self, let files, let runtime = self.runtime else { return }
+                self.startClipboardFileReceiver(item, using: files, generation: runtime.board.changeCount)
+            }, cancelDownload: { [weak self] in self?.clipboardFileReceiver?.cancel() }),
+            expectedGeneration: expectedGeneration, deferred: deferred) else { return }
+        runtime.monitorOwnership()
+        if !deferred { startClipboardFileReceiver(item, using: files, generation: generation) }
+    }
+
+    private func startClipboardFileReceiver(_ item: IncomingTransfer, using files: TransferConnection, generation: Int) {
+        guard let runtime, transfer === files, canShareClipboardFiles else { return }
+        let paste = runtime.remoteClipboardPaste
+        let total = Int(item.manifest.totalBytes)
         let previous = clipboardFileReceiver
         previous?.cancel()
         clipboardFileReceiver = Task {
@@ -1691,7 +1784,6 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 paste.didFail(offerID: item.id, message: message)
             }
         }
-        runtime.monitorOwnership()
     }
 
     private func downloadClipboardFile(_ id: UUID, using files: TransferConnection,
@@ -1910,6 +2002,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard !item.expired, clipboardAvailable, let bridge = clipboard else { return false }
         let offer = item.offerID
         if !allowPreempt {
+            if isTailscaleRoute && item.hasNonText { return false }
             if let active = activeClipboardDownloadOffer, active != offer { return false }
             if let pending = automaticIncoming?.offer, pending != offer { return false }
         }

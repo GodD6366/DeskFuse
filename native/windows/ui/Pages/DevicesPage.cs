@@ -653,6 +653,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 AddTerminalNode(stage, segment.From, tint);
                 AddTerminalNode(stage, segment.To, tint);
                 break;
+            case DeviceLinkMedium.Tailscale:
             case DeviceLinkMedium.Wifi:
                 stage.Children.Add(MakePath(segment, WithOpacity(tint, DFTheme.IsDark ? 0.16 : 0.10), 4.4 * weight));
                 stage.Children.Add(MakePath(
@@ -1133,7 +1134,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var (headline, detail) = LocalInputSummary();
         topStack.Children.Add(InspectorSection("键鼠协同", headline, detail));
         topStack.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
-        topStack.Children.Add(InspectorSection("局域网发现", DiscoveryHeadline(), "在「添加电脑」中查找附近设备"));
+        topStack.Children.Add(InspectorSection("设备发现", DiscoveryHeadline(), "在「添加电脑」中查找附近设备或通过 Tailscale 跨网连接"));
 
         actions.Children.Add(ActionButton("添加电脑", primary: false, () => _shell.OpenPairDialog(), DFIconKind.Plus));
     }
@@ -1399,7 +1400,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         {
             chips.Children.Add(new TextBlock
             {
-                Text = "在「添加电脑」中查找附近设备",
+                Text = "在「添加电脑」中查找附近设备或通过 Tailscale 跨网连接",
                 FontSize = FontCaption,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                 TextWrapping = TextWrapping.Wrap,
@@ -1708,7 +1709,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         if (SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
         _hostDraft = host.Text.Trim();
         _portDraft = port.Text.Trim();
-        ConnectWithDraft(peer);
+        ConnectWithDraft(peer, manual: true);
     }
 
     private Border BuildPeerSideCard(PeerStateInfo peer)
@@ -1811,6 +1812,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     {
         if (!peer.Connected) return DeviceLinkMedium.Offline;
         var host = peer.Host ?? "";
+        if (_state.TailscaleAddress.Length > 0 && DeviceLinkMediumExtensions.IsTailscaleIPv4(host))
+            return DeviceLinkMedium.Tailscale;
         string? label = null;
         if (host.Contains('.'))
         {
@@ -1856,9 +1859,21 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     // MARK: - Manual connect / unpair
     // =========================================================================
 
-    private void ConnectWithDraft(PeerStateInfo peer)
+    private void ConnectWithDraft(PeerStateInfo peer, bool manual = false)
     {
         var host = string.IsNullOrWhiteSpace(_hostDraft) ? peer.Host : _hostDraft;
+        if (!manual && DeviceLinkMediumExtensions.IsTailscaleIPv4(peer.Host))
+        {
+            if (_state.TailscaleAddress.Length == 0)
+            {
+                _shell.ShowToast("请先连接 Tailscale，或重新查找局域网设备。");
+                return;
+            }
+            _shell.Engine.ConnectPeer(peer.DeviceKey, peer.Host);
+            _shell.ShowToast($"正在通过 Tailscale 查找 {peer.DisplayName}…");
+            _shell.RefreshNow();
+            return;
+        }
         ushort port = (ushort)peer.MainPort;
         if (ushort.TryParse(_portDraft, out var parsed) && parsed > 0) port = parsed;
         if (string.IsNullOrWhiteSpace(host) || port == 0)

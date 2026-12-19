@@ -17,6 +17,7 @@ namespace dfw {
 namespace {
 
 constexpr std::string_view kDiscoveryMagic = "DF2DISC1";
+constexpr char kTailscaleLookup[] = "tailscale";
 constexpr std::uint64_t kEntryTtlMs = 25000;
 constexpr std::uint64_t kDirectProbeCooldownMs = 5000;
 constexpr std::uint64_t kRefreshIntervalMs = 5000;
@@ -34,8 +35,9 @@ std::string wideToUtf8(const wchar_t* wstr) {
     if (!wstr || !*wstr) return {};
     const int len = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
     if (len <= 1) return {};
-    std::string out(static_cast<std::size_t>(len - 1), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len - 1, nullptr, nullptr);
+    std::string out(static_cast<std::size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), len, nullptr, nullptr);
+    out.pop_back();
     return out;
 }
 
@@ -53,12 +55,16 @@ std::string formatIPv4HostOrder(std::uint32_t hostOrder) {
     return std::string(buf);
 }
 
-bool isVirtualAdapterName(const std::string& label) {
+std::string lowerAdapterName(const std::string& label) {
     std::string lower;
     lower.reserve(label.size());
     for (unsigned char c : label) {
         lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
     }
+    return lower;
+}
+
+bool isVirtualAdapterName(const std::string& lower) {
     return lower.find("vethernet") != std::string::npos ||
            lower.find("wsl") != std::string::npos ||
            lower.find("vmware") != std::string::npos ||
@@ -71,11 +77,10 @@ bool isVirtualAdapterName(const std::string& label) {
            lower.find("sing-box") != std::string::npos ||
            lower.find("meta") != std::string::npos && lower.find("tun") != std::string::npos ||
            lower.find("zerotier") != std::string::npos ||
-           lower.find("tailscale") != std::string::npos ||
            lower.find("wireguard") != std::string::npos;
 }
 
-std::vector<LocalIPv4Interface> enumerateWin32IPv4Interfaces() {
+std::vector<LocalIPv4Interface> enumerateWin32IPv4Interfaces(std::string* tailscaleAddress = nullptr) {
     std::vector<LocalIPv4Interface> out;
     ULONG bufSize = 16 * 1024;
     std::vector<std::uint8_t> buffer(bufSize);
@@ -96,16 +101,23 @@ std::vector<LocalIPv4Interface> enumerateWin32IPv4Interfaces() {
 
     for (auto* a = adapters; a != nullptr; a = a->Next) {
         if (a->OperStatus != IfOperStatusUp) continue;
-        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL ||
-            a->IfType == IF_TYPE_PROP_VIRTUAL) continue;
         const std::string friendly = wideToUtf8(a->FriendlyName);
-        const std::string desc = wideToUtf8(a->Description);
-        if (isVirtualAdapterName(friendly) || isVirtualAdapterName(desc)) continue;
+        const auto name = lowerAdapterName(friendly);
+        const auto desc = lowerAdapterName(wideToUtf8(a->Description));
+        // Keep the tunnel separate from LAN scans, mDNS and mobile sharing.
+        const bool tailscale = name.find("tailscale") != std::string::npos || desc.find("tailscale") != std::string::npos;
+        if (tailscale && !tailscaleAddress) continue;
+        if (!tailscale && (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL ||
+            a->IfType == IF_TYPE_PROP_VIRTUAL || isVirtualAdapterName(name) || isVirtualAdapterName(desc))) continue;
 
         for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
             if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
             const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
             const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if (tailscale) {
+                if (isTailscaleRange(ip)) *tailscaleAddress = formatIPv4HostOrder(ip);
+                continue;
+            }
             if (isExcludedLanIPv4(ip)) {
                 continue;
             }
@@ -402,6 +414,7 @@ void LanDiscoveryService::stop() {
     closeUdpSocket(wakeupSock_);
 #endif
     entries_.clear();
+    tailscaleTarget_.clear();
     sweepQueue_.clear();
     ads_.clear();
 }
@@ -449,6 +462,12 @@ void LanDiscoveryService::triggerScan(std::uint64_t nowMs) {
     lastRefreshMs_ = nowMs;
     sendBroadcastAndArpQueries(nowMs);
     enqueueSubnetSweep();
+}
+
+void LanDiscoveryService::findTailscaleHost(const std::string& host, std::uint64_t nowMs) {
+    tailscaleTarget_ = host;
+    if (entries_.erase(kTailscaleLookup)) emitDevices();
+    if (!host.empty()) probeHost(host, nowMs, true);
 }
 
 void LanDiscoveryService::probeHost(const std::string& host, std::uint64_t nowMs, bool force) {
@@ -572,14 +591,14 @@ std::optional<LanDiscoveryService::WakeupResult> LanDiscoveryService::poll(std::
 }
 
 std::vector<DiscoveredDevice> LanDiscoveryService::devices() const {
-    // Prefer pairing over presence for the same device fingerprint (exact NativeDiscovery rule).
+    // Prefer pairing over presence on LAN. The user-selected tunnel has its own result.
     std::set<std::string> pairingFps;
     for (const auto& [key, d] : entries_) {
-        if (d.purpose == DiscoveryPurpose::pairing) pairingFps.insert(d.fingerprint);
+        if (key != kTailscaleLookup && d.purpose == DiscoveryPurpose::pairing) pairingFps.insert(d.fingerprint);
     }
     std::vector<DiscoveredDevice> out;
     for (const auto& [key, d] : entries_) {
-        if (d.purpose == DiscoveryPurpose::presence && pairingFps.contains(d.fingerprint)) continue;
+        if (key != kTailscaleLookup && d.purpose == DiscoveryPurpose::presence && pairingFps.contains(d.fingerprint)) continue;
         out.push_back(d);
     }
     std::sort(out.begin(), out.end(), [](const DiscoveredDevice& a, const DiscoveredDevice& b) {
@@ -589,9 +608,10 @@ std::vector<DiscoveredDevice> LanDiscoveryService::devices() const {
     return out;
 }
 
-std::vector<LocalIPv4Interface> LanDiscoveryService::localInterfaces() const {
+std::vector<LocalIPv4Interface> LanDiscoveryService::localInterfaces(std::string* tailscaleAddress) const {
+    if (tailscaleAddress) tailscaleAddress->clear();
 #ifdef _WIN32
-    return enumerateWin32IPv4Interfaces();
+    return enumerateWin32IPv4Interfaces(tailscaleAddress);
 #else
     return {};
 #endif
@@ -613,8 +633,9 @@ void LanDiscoveryService::pollBeaconSocket(std::uint64_t nowMs) {
         }
         if (pkt.sender == localId_) continue;
 
+        const bool tunnel = isTailscaleRange(parseIPv4HostOrder(host).value_or(0));
         if (pkt.kind == LanDiscoveryKind::query) {
-            probeHost(host, nowMs);
+            if (!tunnel) probeHost(host, nowMs);
             if (onPeerSeen_) onPeerSeen_(pkt.sender, host);
             bool hasPairing = false;
             for (const auto& ad : ads_) {
@@ -629,7 +650,7 @@ void LanDiscoveryService::pollBeaconSocket(std::uint64_t nowMs) {
                 sendDirectAnnounce(ad, host, port);
             }
         } else if (pkt.kind == LanDiscoveryKind::pairRequest) {
-            probeHost(host, nowMs);
+            if (!tunnel) probeHost(host, nowMs);
             if (onPeerSeen_) onPeerSeen_(pkt.sender, host);
             if (onPairRequest_) onPairRequest_(pkt.sender, host, port, pkt.nonce);
         } else if (pkt.kind == LanDiscoveryKind::announce) {
@@ -876,11 +897,22 @@ void LanDiscoveryService::ingestAnnounce(const LanDiscoveryPacket& pkt, const st
         return;
     }
     const std::string fp = deviceIdFingerprint(pkt.sender);
-    const std::string key = fp + "|" + discoveryPurposeName(pkt.purpose);
+    std::string key = fp + "|" + discoveryPurposeName(pkt.purpose);
+#ifdef _WIN32
+    // Keep an explicit lookup distinct from LAN advertisements for the same peer.
+    if (isTailscaleRange(parseIPv4HostOrder(host).value_or(0))) {
+        if (pkt.purpose != DiscoveryPurpose::main) {
+            if (host != tailscaleTarget_) return;
+            key = kTailscaleLookup;
+        } else {
+            key += "|tailscale";
+        }
+    }
+#endif
     // Clear superseded presence/pairing state when transitioning (exact NativeLanScanner rule).
-    if (pkt.purpose == DiscoveryPurpose::pairing) {
+    if (key != kTailscaleLookup && pkt.purpose == DiscoveryPurpose::pairing) {
         entries_.erase(fp + "|presence");
-    } else if (pkt.purpose == DiscoveryPurpose::presence) {
+    } else if (key != kTailscaleLookup && pkt.purpose == DiscoveryPurpose::presence) {
         entries_.erase(fp + "|pairing");
     }
     DiscoveredDevice dev;
@@ -896,7 +928,7 @@ void LanDiscoveryService::ingestAnnounce(const LanDiscoveryPacket& pkt, const st
     dev.lastSeenMs = nowMs;
 
     const auto it = entries_.find(key);
-    const bool changed = it == entries_.end() || it->second.name != dev.name ||
+    const bool changed = it == entries_.end() || it->second.deviceId != dev.deviceId || it->second.name != dev.name ||
                          it->second.host != dev.host || it->second.tcpPort != dev.tcpPort ||
                          it->second.purpose != dev.purpose;
     entries_[key] = std::move(dev);

@@ -66,6 +66,8 @@ struct TrustedPeerRecord {
 
     // Local per-peer connection & feature preferences (not synced on wire).
     std::string host;
+    std::string tailscaleHost;
+    std::optional<bool> lastDialed;
     std::uint16_t mainPort = 0;
     bool clipboardEnabled = true;
     bool clipboardFilesEnabled = false;

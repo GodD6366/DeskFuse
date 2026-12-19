@@ -11,6 +11,19 @@ enum ClipboardPresentation: String, CaseIterable {
     var title: String { self == .grid ? "瀑布流" : "列表" }
 }
 
+private struct PendingClipboardDownload: View {
+    @ObservedObject var paste: RemoteClipboardPasteController
+
+    var body: some View {
+        if let id = paste.pendingDownloadID {
+            Button("下载并复制 · " + ByteCountFormatter.string(fromByteCount: Int64(paste.totalBytes), countStyle: .file)) {
+                paste.downloadForCopy(id)
+            }
+            .buttonStyle(.df(.secondary, compact: true))
+        }
+    }
+}
+
 struct ClipboardPageView: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var model: HistoryModel
@@ -492,6 +505,7 @@ struct ClipboardPageView: View {
                     .accessibilityLabel("历史操作")
                 }
 
+                PendingClipboardDownload(paste: runtime.remoteClipboardPaste)
                 DFGlassSearchField(placeholder: "搜索剪贴板", text: $model.query, shortcut: "⌘ F")
 
                 HStack(spacing: DFSpace.s) {

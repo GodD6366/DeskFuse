@@ -1492,7 +1492,7 @@ final class HistoryModel: ObservableObject {
         }
     }
 
-    func loadDetail(force: Bool = false) async {
+    func loadDetail(force: Bool = false, explicitDownload: Bool = false) async {
         // A selection .task can arrive after an explicit load has completed.
         // Keep a current immutable detail instead of clearing/re-reading it.
         if !force, let selection, detail?.historyID == selection { return }
@@ -1526,6 +1526,7 @@ final class HistoryModel: ObservableObject {
         catch let historyError as HistoryError where historyError == .referenceOnly || historyError == .missingBlob {
             guard generation == detailGeneration, self.selection == selection else { return }
             let devices = runtime.devices
+            if !explicitDownload, devices?.defersClipboardDownload(historyID: selection) == true { return }
             let shouldFetch = force || devices?.canFetchClipboard(historyID: selection) == true
             if shouldFetch, let devices {
                 fetchingRemote = true
@@ -1566,7 +1567,7 @@ final class HistoryModel: ObservableObject {
 
     func downloadSelected() async {
         error = nil
-        await loadDetail(force: true)
+        await loadDetail(force: true, explicitDownload: true)
     }
 
     func capture() async {

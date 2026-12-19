@@ -9,6 +9,7 @@
 ### 1.1 发现与认证
 
 - DNS-SD 服务：`_deskfuse2._udp.local.` 与 `_deskfuse2._tcp.local.`，分别公告实际监听端口；支持手动地址与端口，不要求 UDP 阻断时 mDNS 仍可用。
+- Tailscale IPv4 路径复用现有 UDP 47652 单播查询与公告。仅向指定地址或已配对设备的已保存地址定向查找，不向隧道广播或遍历地址段。100.64.0.0/10 只作路由提示，配对确认、主连接身份校验、会话绑定和各功能授权保持不变。
 - TXT 仅包含主版本、平台、能力位图、DeviceId 前缀；前缀和显示名只能用于发现，不能认证。接口筛选、IPv6 scope 与 VPN 限制见 [ADR-002](ADR-002-quic-mtls-transport-and-vpn-bypass.md)。
 - `DeviceId = SHA-256(SPKI DER)`，32 字节；P-256 自签证书与 TLS 1.3 mTLS。双方必须呈现证书、验证私钥持有证明及完整 pin。业务连接拒绝未知／撤销身份。
 - 证书续期不改变同一 SPKI 的身份；换密钥重新配对。关闭连接、清理租约和取消 Blob 访问必须随撤销一起执行。禁用有副作用业务的 TLS/QUIC 0-RTT。
@@ -162,6 +163,7 @@ macOS 复用已认证的主连接。启用麦克风共享且双方已协商 Audi
 ### 5.1 不可变 Offer
 
 - ClipboardOffer 含 entry_id、来源、格式版本、各 representation 的 MIME/UTI、长度、SHA-256、blob_id、可用性及 `retention_ms`；小文本 <=16KiB 可内联。
+- Tailscale 路径上，接收端仍自动处理纯文本。需要下载的图片、富文本及文件清单先保留引用，粘贴或显式请求时再拉取。接受引用的回执不表示正文已下载。写入前复核本机剪贴板代次，文件只发布已验证并在本机生成的路径。沿用原有 Offer、Pull、Bulk 和文件协议，旧版接收端仍按其本地策略决定何时拉取。
 - `blob_id` 对应不可变格式快照；后续复制不修改旧内容。跨端规范化格式清单和 content_hash 算法在 schema 中固定，不对未物化内容伪造 hash。
 - BlobPull 先返回状态（OK/Expired/Unavailable/Denied/Cancelled）、长度和哈希，再发送字节。按实际请求者和当前会话授权；知道 blob_id 不等于有访问权。
 - 保留、GC、限时渲染、离线 UI、OCR 和本地文件引用转换详见 [ADR-005](ADR-005-clipboard-lazy-fetch-and-local-store.md)。禁止把源机器 file URL 直接发布成目标端可用文件。

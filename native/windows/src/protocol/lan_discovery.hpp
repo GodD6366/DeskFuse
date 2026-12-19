@@ -68,9 +68,14 @@ struct LocalIPv4Interface {
 };
 
 // IPs are in host byte order. Direct bridge links commonly use 169.254/16.
+constexpr bool isTailscaleRange(std::uint32_t ip) {
+    return (ip & 0xFFC00000u) == 0x64400000u;
+}
+
 constexpr bool isExcludedLanIPv4(std::uint32_t ip) {
     const auto first = ip >> 24;
-    return first == 0 || first == 127 || first >= 224 || (ip & 0xFFFE0000u) == 0xC6120000u;
+    return first == 0 || first == 127 || first >= 224 || isTailscaleRange(ip) ||
+           (ip & 0xFFFE0000u) == 0xC6120000u;
 }
 
 bool sameLanInterfaces(const std::vector<LocalIPv4Interface>& a,
@@ -121,6 +126,7 @@ class LanDiscoveryService {
     void triggerScan(std::uint64_t nowMs);
     void refreshNetwork(std::uint64_t nowMs, bool invalidateCache);
     void probeHost(const std::string& host, std::uint64_t nowMs, bool force = false);
+    void findTailscaleHost(const std::string& host, std::uint64_t nowMs);
 
     // Non-blocking pairRequest wakeup matching NativeLanScanner.requestPairingWindow.
     void startWakeup(const DeviceId& peerId, const std::string& host,
@@ -139,7 +145,7 @@ class LanDiscoveryService {
     std::optional<WakeupResult> poll(std::uint64_t nowMs);
 
     std::vector<DiscoveredDevice> devices() const;
-    std::vector<LocalIPv4Interface> localInterfaces() const;
+    std::vector<LocalIPv4Interface> localInterfaces(std::string* tailscaleAddress = nullptr) const;
 
   private:
     struct WakeupState {
@@ -186,6 +192,7 @@ class LanDiscoveryService {
 
     std::vector<LanAdvertisement> ads_;
     std::map<std::string, DiscoveredDevice> entries_;
+    std::string tailscaleTarget_;
     std::map<std::string, std::uint64_t> lastDirectProbeMs_;
     std::deque<std::string> sweepQueue_;
     std::uint64_t lastSweepTickMs_ = 0;

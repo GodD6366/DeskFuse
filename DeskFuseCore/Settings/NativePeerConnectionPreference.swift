@@ -15,6 +15,8 @@ public struct NativePeerConnectionPreference: Codable, Equatable, Sendable {
     /// Addresses supplied by the pairing handshake are hints, not user-pinned hosts.
     /// Absent on older bookmarks, which keep their existing address semantics.
     public var automaticAddress: Bool?
+    /// Last authenticated Tailscale path, retained separately when LAN wins a later dial.
+    public var tailscaleHost: String?
 
     public init(endpoint: Endpoint, transport: MainTransportMode,
                 automaticReconnect: Bool = true, restoreOnLaunch: Bool = true) {
@@ -25,6 +27,9 @@ public struct NativePeerConnectionPreference: Codable, Equatable, Sendable {
     }
 
     public func validate() throws {
+        if let tailscaleHost, !LanDiscoveryNetworking.isTailscaleIPv4(tailscaleHost) {
+            throw HistoryError.invalidData
+        }
         func hostValid(_ value: String) -> Bool {
             !value.isEmpty && value.utf8.count <= 253
                 && !value.unicodeScalars.contains { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }

@@ -15,6 +15,7 @@ public enum DeviceLinkMedium
     Wifi,
     Offline,
     LocalNetwork,
+    Tailscale,
 }
 
 public static class DeviceLinkMediumExtensions
@@ -25,6 +26,7 @@ public static class DeviceLinkMediumExtensions
         DeviceLinkMedium.Wired => "有线",
         DeviceLinkMedium.Wifi => "Wi-Fi",
         DeviceLinkMedium.LocalNetwork => "局域网",
+        DeviceLinkMedium.Tailscale => "Tailscale",
         _ => "离线",
     };
 
@@ -33,11 +35,15 @@ public static class DeviceLinkMediumExtensions
         DeviceLinkMedium.Thunderbolt => DFIconKind.Zap,
         DeviceLinkMedium.Wired => DFIconKind.Cable,
         DeviceLinkMedium.Wifi => DFIconKind.Wifi,
-        DeviceLinkMedium.LocalNetwork => DFIconKind.Link,
+        DeviceLinkMedium.LocalNetwork or DeviceLinkMedium.Tailscale => DFIconKind.Link,
         _ => DFIconKind.Unlink,
     };
 
     public static bool IsActive(this DeviceLinkMedium medium) => medium != DeviceLinkMedium.Offline;
+
+    public static bool IsTailscaleIPv4(string host)
+        => System.Net.IPAddress.TryParse(host, out var address) && address.ToString() == host
+           && address.GetAddressBytes() is [100, >= 64 and <= 127, _, _];
 
     /// <summary>
     /// Identify the medium only when the adapter label exposes it. Link-local IPs alone are ambiguous.
