@@ -285,6 +285,8 @@ public actor ClipboardHistoryStore {
     var cachedMissingBlobs: [CollectionBlobTarget]?
     private var cachedKindCounts: HistoryKindCounts?
     private var textPairsRevision: Int64?
+    private var shortSearch = HistoryHanIndex()
+    private var indexingShortText = false
     private var pendingOCRDirty = true
     private var cachedPendingOCREmpty = false
     public private(set) var maintenanceFailure: String?
@@ -402,6 +404,7 @@ public actor ClipboardHistoryStore {
                     let rowid = try db.scalar("SELECT last_insert_rowid()")
                     if let initialText, !initialText.isEmpty {
                         try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(initialText)])
+                        invalidateShortSearch(rowid)
                     }
                 } else if !normalizedSourceAppID.isEmpty {
                     try db.execute("UPDATE history SET last_used=?,source_app_id=? WHERE id=?",
@@ -506,6 +509,35 @@ public actor ClipboardHistoryStore {
         textPairsRevision = try db.scalar("SELECT total_changes()")
     }
 
+    // Re-read committed FTS rows on the store actor. A rolled-back edit just
+    // causes a redundant refresh; a pending row always participates in search.
+    private func invalidateShortSearch(_ rowid: Int64) {
+        guard shortSearch.ready else { return }
+        shortSearch.pending.insert(rowid)
+        scheduleShortSearchIndex()
+    }
+
+    private func shortSearchCandidates(_ query: String) -> String? {
+        guard let key = HistoryHanIndex.key(for: query) else { return nil }
+        // Avoid reading the whole history at startup for users who never search in Han.
+        if !shortSearch.ready || !shortSearch.pending.isEmpty { scheduleShortSearchIndex() }
+        return shortSearch.candidates(for: key)
+    }
+
+    private func scheduleShortSearchIndex() {
+        guard !indexingShortText else { return }
+        indexingShortText = true
+        Task.detached(priority: .utility) { [weak self] in
+            while await self?.refreshShortSearchBatch() == true { await Task.yield() }
+        }
+    }
+
+    private func refreshShortSearchBatch() -> Bool {
+        if !db.isClosed, (try? shortSearch.refresh(db)) != nil, !shortSearch.pending.isEmpty { return true }
+        indexingShortText = false
+        return false
+    }
+
     private func searchFilter(_ query: String, favoritesOnly: Bool, listID: String?,
                               kind: HistoryKind?) throws -> (join: String, whereClause: String, arguments: [SQLiteValue]) {
         guard query.utf8.count <= 4096 else { throw HistoryError.invalidData }
@@ -527,6 +559,15 @@ public actor ClipboardHistoryStore {
                 let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
                 predicates.append("h.rowid IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ? UNION SELECT rowid FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT rowid FROM history_ocr_fts WHERE history_ocr_fts MATCH ?)")
                 arguments += [.text(phrase), .text(phrase), .text(phrase)]
+            } else if let candidates = shortSearchCandidates(query) {
+                predicates.append("""
+                    h.rowid IN (SELECT value FROM json_each(?) AS candidate WHERE
+                        history_contains((SELECT text FROM history_fts WHERE rowid=candidate.value), ?) OR
+                        history_contains((SELECT title FROM history_title_fts WHERE rowid=candidate.value), ?) OR
+                        history_contains((SELECT text FROM history_ocr_fts WHERE rowid=candidate.value), ?))
+                    """)
+                arguments.append(.text(candidates))
+                arguments += Array(repeating: .text(query), count: 3)
             } else {
                 predicates.append("h.rowid IN (SELECT rowid FROM history_fts WHERE history_contains(text, ?) UNION SELECT rowid FROM history_title_fts WHERE history_contains(title, ?) UNION SELECT rowid FROM history_ocr_fts WHERE history_contains(text, ?))")
                 arguments += Array(repeating: .text(query), count: 3)
@@ -714,6 +755,7 @@ public actor ClipboardHistoryStore {
             try db.execute("INSERT INTO finder_history(history_id,reference,local,source) VALUES(?,?,?,?)", [key,.blob(payload),.integer(local),source.map(SQLiteValue.blob) ?? .null])
             if !preview.isEmpty {
                 try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), key, .text(preview)])
+                invalidateShortSearch(rowid)
             }
             cachedKindCounts = nil
             return try trim(excluding: id.uuidString, now: now.uptimeMilliseconds) || evicted
@@ -1625,7 +1667,7 @@ public actor ClipboardHistoryStore {
         guard !db.isClosed else { return }
         for token in Array(streamWriters.keys) { try cancelBlobWrite(token) }
         for token in Array(streamReaders.keys) { try endRead(token) }
-        defer { db.close(); directoryLease.release(); readers.removeAll(); deadlines.removeAll() }
+        defer { db.close(); directoryLease.release(); readers.removeAll(); deadlines.removeAll(); shortSearch = HistoryHanIndex() }
         let now = clock().uptimeMilliseconds
         if now >= lastUptime { _ = try? retireExpiredOffers(now: now) }
         try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
@@ -2012,6 +2054,7 @@ public actor ClipboardHistoryStore {
 
     func replaceHistoryFTS(for id: String, text: String) throws {
         guard let rowid = try historyRowID(for: id) else { return }
+        invalidateShortSearch(rowid)
         try db.execute("DELETE FROM history_fts WHERE rowid=?", [.integer(rowid)])
         if !text.isEmpty {
             try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(text)])
@@ -2020,6 +2063,7 @@ public actor ClipboardHistoryStore {
 
     func replaceTitleFTS(for id: String, title: String) throws {
         guard let rowid = try historyRowID(for: id) else { return }
+        invalidateShortSearch(rowid)
         try db.execute("DELETE FROM history_title_fts WHERE rowid=?", [.integer(rowid)])
         if !title.isEmpty {
             try db.execute("INSERT INTO history_title_fts(rowid,id,title) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(title)])
@@ -2028,6 +2072,7 @@ public actor ClipboardHistoryStore {
 
     func replaceOCRFTS(for id: String, text: String) throws {
         guard let rowid = try historyRowID(for: id) else { return }
+        invalidateShortSearch(rowid)
         try db.execute("DELETE FROM history_ocr_fts WHERE rowid=?", [.integer(rowid)])
         if !text.isEmpty {
             try db.execute("INSERT INTO history_ocr_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(text)])
@@ -2177,6 +2222,7 @@ public actor ClipboardHistoryStore {
     }
     func delete(_ id: String) throws {
         if let rowid = try historyRowID(for: id) {
+            invalidateShortSearch(rowid)
             try db.execute("DELETE FROM history_ocr_fts WHERE rowid=?", [.integer(rowid)])
             try db.execute("DELETE FROM history_fts WHERE rowid=?", [.integer(rowid)])
             try db.execute("DELETE FROM history_title_fts WHERE rowid=?", [.integer(rowid)])
